@@ -6,7 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const WRAPPER_OPEN: &str = "precise::Wrapper::Open(const char *)";
-const TOOLS: [&str; 3] = ["atlas_coverage", "atlas_search", "atlas_trace"];
+const TOOLS: [&str; 5] = [
+    "atlas_coverage",
+    "atlas_graph_diff",
+    "atlas_search",
+    "atlas_symbol",
+    "atlas_trace",
+];
 const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
 
 fn fixture(rel: &str) -> PathBuf {
@@ -320,6 +326,8 @@ fn gate3_stdio_round_trip() {
     assert_eq!(init["protocolVersion"], "2025-03-26");
     assert_eq!(init["serverInfo"]["name"], "repo-atlas");
     assert!(init["capabilities"]["tools"].is_object(), "{init}");
+    let instructions = init["instructions"].as_str().expect("instructions");
+    assert!(instructions.contains("lower bound"), "{instructions}");
 
     // the notification writes nothing: the next frame answers tools/list
     s.send(INITIALIZED);
@@ -346,11 +354,12 @@ fn gate3_stdio_round_trip() {
     assert_eq!(bad.get("id"), Some(&Value::Null), "{bad}");
     assert_eq!(s.request(json!(5), "ping", json!({}))["result"], json!({}));
 
-    // unknown tool is a protocol error; a missing or ambiguous function is a tool error
+    // unknown tool is a protocol error; a missing function is an answer, an ambiguous one a tool error
     let unknown = s.call(6, "atlas_nope", json!({}));
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
-    let missing = s.call(7, "atlas_trace", json!({"target": "app::missing"}));
-    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    let missing = s.tool(7, "atlas_trace", json!({"target": "app::missing"}));
+    let want = json!([false, "not_in_index", "app::missing", {"crates": ["app"]}]);
+    assert_eq!(pick(&missing, "found reason target scope"), want);
     let ambiguous = s.call(8, "atlas_trace", json!({"target": "run"}))["result"].clone();
     assert_eq!(ambiguous["isError"], true, "{ambiguous}");
     let text = ambiguous["content"][0]["text"].as_str().unwrap();
@@ -368,7 +377,7 @@ fn gate3_stdio_round_trip() {
     assert_eq!(sorted(ids(&s.recv(), "id")), ["b1", "b2"]);
     s.finish();
 
-    // 2024-11-05: the same three tools without annotations
+    // 2024-11-05: the same five tools without annotations
     let mut old = Server::start(&path, None);
     let init = old.request(json!(1), "initialize", init_params("2024-11-05"));
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
@@ -468,5 +477,77 @@ fn gate4_coverage_keeps_cpp_rust_and_statechart_reports_apart() {
     for k in compiler.split(' ') {
         assert!(other.get(k).is_none(), "{k}: {other}");
     }
+    s.finish();
+}
+
+#[test]
+fn gate5_symbol_graph_diff_and_direct_only() {
+    let (path, base) = (tmp("gate5-atlas.json"), tmp("gate5-base.json"));
+    write_json(&path, &context_atlas(true));
+    write_json(&base, &context_atlas(false));
+    let mut s = Server::ready(&path, None);
+
+    let sym = s.tool(1, "atlas_symbol", json!({"target": "app::dispatch"}));
+    assert_eq!(
+        pick(&sym, "found outboundCompleteness"),
+        json!([true, "unknown"])
+    );
+    assert_eq!(sym["function"]["signature"], "void dispatch()");
+    assert!(sym["function"].get("code").is_none(), "{sym}");
+    assert!(sym["snapshot"]["loadedAt"].is_u64(), "{sym}");
+    let none = s.tool(2, "atlas_symbol", json!({"target": "app::missing"}));
+    assert_eq!(pick(&none, "found reason"), json!([false, "not_in_index"]));
+
+    // the file served against the one without the InlineImpl edge: one inferred edge added
+    let diff = s.tool(
+        3,
+        "atlas_graph_diff",
+        json!({"basePath": base, "expect": "refactor"}),
+    );
+    assert_eq!(
+        pick(
+            &diff["counts"],
+            "edges.added edges.removed functions.semanticOnly"
+        ),
+        json!([1, 0, 0])
+    );
+    assert_eq!(
+        pick(&diff["base"], "commit functionCount edgeCount"),
+        json!(["0000001", 6, 4])
+    );
+    assert_eq!(
+        pick(&diff["head"], "commit functionCount edgeCount"),
+        json!(["0000001", 6, 5])
+    );
+    assert_eq!(diff["refactorCheck"]["ok"], true, "{diff}");
+    let added = &diff["items"][0];
+    assert_eq!(added["section"], "edges.added", "{diff}");
+    assert_eq!(
+        pick(&added["item"], "to conf"),
+        json!(["app::InlineImpl::run", "inferred"])
+    );
+    let page = s.tool(
+        4,
+        "atlas_graph_diff",
+        json!({"basePath": base, "expect": "refactor", "offset": 2}),
+    );
+    assert_eq!(pick(&page, "items hasMore"), json!([[], false]));
+
+    let args = json!({"target": "app::BgImpl::run", "command": "bin:prod", "direct_only": true});
+    let direct = s.tool(5, "atlas_trace", args);
+    assert_eq!(
+        pick(&direct, "reachable reachableWithInferred"),
+        json!([false, true])
+    );
+    let near = s.tool(
+        6,
+        "atlas_trace",
+        json!({"target": "app::nested", "direct_only": true}),
+    );
+    assert_eq!(
+        pick(&near["outbound"], "direct inferred total completeness"),
+        json!([0, 2, 0, "unknown"])
+    );
+    assert!(near["inbound"].get("completeness").is_none(), "{near}");
     s.finish();
 }

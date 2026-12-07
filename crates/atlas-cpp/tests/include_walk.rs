@@ -23,9 +23,7 @@ extern "C" void setup(httplib::Server& s, void (*cb)()) { s.Get("/test", cb); cb
 
     let scope = Scope {
         root: atlas_cpp::paths::canonical(&dir),
-        exclude: vec![],
-        generated: vec![],
-        public: vec![],
+        ..Scope::default()
     };
     let parser = Parser::new().expect("libclang");
     let parse = |search: &str, forced: &str, macros: &str, active: bool| {

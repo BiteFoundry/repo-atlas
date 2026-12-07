@@ -1763,6 +1763,7 @@ mod tests {
                     lang: None,
                 },
                 index: None,
+                snapshot: None,
                 crates: Vec::new(),
                 base: atlas_model::schema::Base {
                     test_coverage: None,

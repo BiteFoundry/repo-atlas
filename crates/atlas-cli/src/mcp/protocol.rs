@@ -10,6 +10,9 @@ const INVALID_PARAMS: i64 = -32602;
 
 type RpcError = (i64, String);
 
+/// How to read the answers, sent once in the `initialize` result.
+const INSTRUCTIONS: &str = "Repo Atlas answers from a static call graph of one snapshot (snapshot, scope.crates in every answer). Read every answer as a lower bound: a listed edge or path was found in the indexed build configuration; a missing one is not proof of absence. Edges with conf: \"inferred\" (virtual or dynamic dispatch, function pointers, channels) are candidates the analysis could not rule out, and via: \"mono\" edges were recovered from the compiler's instantiated code rather than read in the source. atlas_trace with direct_only: true leaves inferred edges out of the neighbors and of the command path; reachableWithInferred then says whether a path exists only with them. outbound.completeness \"exact_within_scope\" means every call site in the function resolved, for this build configuration and index scope only (other #if branches, targets and code outside scope.crates are not covered); \"lower_bound\" means unresolved or indirect calls remain; \"unknown\" means the data has no such counts. inbound has no completeness: callers are always a lower bound, because a caller outside the index, in another configuration or behind an unresolved call is not seen. found: false with reason \"not_in_index\" means this snapshot has no such function, not that the source has none.";
+
 /// Whether the line is a `tools/call` request, alone or inside a batch.
 pub(crate) fn line_has_tool_call(raw: &str) -> bool {
     let is_call = |v: &Value| v.get("method").and_then(Value::as_str) == Some("tools/call");
@@ -93,6 +96,7 @@ where
                 "protocolVersion": state.version.as_str(),
                 "serverInfo": {"name": "repo-atlas", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {}},
+                "instructions": INSTRUCTIONS,
             }))
         }
         "ping" => Ok(json!({})),
@@ -209,8 +213,19 @@ mod tests {
                     "protocolVersion": version.as_str(),
                     "serverInfo": {"name": "repo-atlas", "version": env!("CARGO_PKG_VERSION")},
                     "capabilities": {"tools": {}},
+                    "instructions": INSTRUCTIONS,
                 }})
             );
+            for word in [
+                "lower bound",
+                "inferred",
+                "mono",
+                "direct_only",
+                "exact_within_scope",
+                "inbound",
+            ] {
+                assert!(INSTRUCTIONS.contains(word), "{word}");
+            }
         }
         let mut state = SessionState::default();
         let resp = send(

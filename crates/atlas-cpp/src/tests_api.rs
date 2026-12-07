@@ -167,8 +167,7 @@ impl Scanner<'_> {
         let rel = match self.files.get(&path) {
             Some(r) => r.clone(),
             None => {
-                let canon = crate::paths::canonical(&path);
-                let r = self.scope.relative(&canon);
+                let r = self.scope.relative(&path);
                 self.files.insert(path, r.clone());
                 r
             }
@@ -185,7 +184,7 @@ impl Scanner<'_> {
         let text = self
             .texts
             .entry(path.clone())
-            .or_insert_with(|| std::fs::read_to_string(&path).ok())
+            .or_insert_with(|| self.scope.read_to_string(&path).ok())
             .as_deref()?;
         let line = text.lines().nth(x.line.checked_sub(1)? as usize)?;
         let rest = line.get(x.column.checked_sub(1)? as usize..)?;
@@ -682,7 +681,7 @@ impl Project {
                     } else {
                         build_root.join(a)
                     };
-                    std::fs::canonicalize(&a).unwrap_or(a)
+                    scope.normalize(&a)
                 })
                 .collect();
             let installed = t.get("install").is_some();
@@ -701,18 +700,16 @@ impl Project {
             } else {
                 source.join(p)
             };
-            scope
-                .relative(&std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone()))
-                .or_else(|| {
-                    let sub = crate::paths::relative_to(&build_root, &p)?;
-                    let source = scope.root.join(sub);
-                    match kind {
-                        "file" if source.is_file() => (),
-                        "directory" if source.is_dir() => (),
-                        _ => return None,
-                    }
-                    scope.relative(&std::fs::canonicalize(source).ok()?)
-                })
+            scope.relative(&p).or_else(|| {
+                let sub = crate::paths::relative_to(&build_root, &p)?;
+                let source = scope.root.join(sub);
+                match kind {
+                    "file" if scope.exists(&source) => (),
+                    "directory" if source.is_dir() => (),
+                    _ => return None,
+                }
+                scope.relative(&source)
+            })
         };
         for d in config["directories"].as_array().into_iter().flatten() {
             let Some(d) = d["jsonFile"].as_str().and_then(|f| read(&reply.join(f))) else {
@@ -759,7 +756,7 @@ impl Project {
                     }
                     self.ctests.push(CTest {
                         name: name.clone(),
-                        program: std::fs::canonicalize(&program).unwrap_or(program),
+                        program: crate::paths::normalize_path(&program, false),
                     });
                 }
             } else if let Some(rest) = line.strip_prefix("subdirs(")

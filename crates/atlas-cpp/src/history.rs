@@ -300,8 +300,10 @@ fn summed(times: Vec<(&'static str, f64)>) -> Vec<(&'static str, f64)> {
 /// Builds the history of `h.options.dir`.
 pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
     let o = &h.options;
-    let root = std::fs::canonicalize(&o.dir)
-        .with_context(|| format!("{} 폴더가 없음", o.dir.display()))?;
+    let root = crate::paths::normalize_path(&o.dir, false);
+    if !root.is_dir() {
+        bail!("{} 폴더가 없음", o.dir.display());
+    }
     let (prev, shas, data) = match &h.range {
         Range::Commits(r) => {
             let Some((from, to)) = r.split_once("..") else {
@@ -408,6 +410,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
             &Extra {
                 cache: h.cache,
                 cmake_build,
+                ..Extra::default()
             },
         )
         .with_context(|| format!("커밋 {sha}"))?;

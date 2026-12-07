@@ -189,6 +189,8 @@ static int chosen(void) { return 0; }
             &Extra {
                 cache: Some(cache),
                 cmake_build: None,
+
+                ..Extra::default()
             },
         )
         .unwrap()
@@ -349,6 +351,7 @@ fn build_units(
     let extra = Extra {
         cache,
         cmake_build: None,
+        ..Extra::default()
     };
     atlas_cpp::build_with(&options, &extra)
 }

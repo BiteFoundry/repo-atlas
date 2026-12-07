@@ -13,6 +13,10 @@ pub struct SourceInput {
     pub git_state: GitState,
     pub files_read: usize,
     pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -30,6 +34,26 @@ impl std::fmt::Display for SourceInput {
             GitState::Dirty => "변경 있음",
             GitState::Unknown => "판별 불가",
         };
+        if self.head.is_none()
+            && let Some(id) = self.snapshot_id.as_deref()
+        {
+            return match self.snapshot_label.as_deref() {
+                Some(label) => write!(
+                    f,
+                    "색인 소스 {}개, SHA-256 {}, 스냅샷 {} ({label})",
+                    self.files_read,
+                    self.source_sha256.as_deref().unwrap_or("판별 불가"),
+                    id
+                ),
+                None => write!(
+                    f,
+                    "색인 소스 {}개, SHA-256 {}, 스냅샷 {}",
+                    self.files_read,
+                    self.source_sha256.as_deref().unwrap_or("판별 불가"),
+                    id
+                ),
+            };
+        }
         write!(
             f,
             "색인 소스 {}개, SHA-256 {}, Git {} ({state})",
@@ -75,8 +99,15 @@ impl<'a> SourceReader<'a> {
 
     /// Hash the very bytes handed to the extractor, including text read for test dependencies.
     pub fn read(&self, rel: &str) -> Option<String> {
+        let disk = self.root.join(Path::new(rel));
+        self.read_from(rel, &disk)
+    }
+
+    /// Hash bytes read from an explicit `disk_path` (e.g. an overlay or external include root)
+    /// while recording the digest under the stable repository-relative key `rel`.
+    pub fn read_from(&self, rel: &str, disk_path: &Path) -> Option<String> {
         let path = Path::new(rel);
-        let text = std::fs::read_to_string(self.root.join(path)).ok()?;
+        let text = std::fs::read_to_string(disk_path).ok()?;
         let key = path
             .components()
             .filter(|c| !matches!(c, std::path::Component::CurDir))
@@ -114,6 +145,8 @@ impl<'a> SourceReader<'a> {
             git_state,
             files_read,
             source_sha256,
+            snapshot_id: None,
+            snapshot_label: None,
         }
     }
 }

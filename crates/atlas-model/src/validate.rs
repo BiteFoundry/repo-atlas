@@ -86,6 +86,8 @@ const U64: Ty = Ty::UInt(u64::MAX);
 const FUNCTION: Ty = Ty::Obj("function");
 const EDGE: Ty = Ty::Obj("edge");
 const EDGE_CTX: Ty = Ty::Obj("edgeCtx");
+const CALL_SITE: Ty = Ty::Obj("callSite");
+const OVERRIDE_REF: Ty = Ty::Obj("overrideRef");
 const COMMAND: Ty = Ty::Obj("command");
 const CRATE: Ty = Ty::Obj("crate");
 const COMMIT: Ty = Ty::Obj("commit");
@@ -109,6 +111,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("schema", Ty::Any, Checked),
             ("repo", Ty::Obj("repo"), Checked),
             ("index", Ty::Obj("index"), Optional),
+            ("snapshot", Ty::Obj("snapshot"), Optional),
             ("crates", Ty::Arr(&CRATE), Required),
             ("base", Ty::Obj("base"), Checked),
             ("commits", Ty::Arr(&COMMIT), Optional),
@@ -129,6 +132,11 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("features", Ty::Arr(&STR), Optional),
             ("allFeatures", Ty::Bool, Optional),
             ("noDefaultFeatures", Ty::Bool, Optional),
+        ],
+        "snapshot" => &[
+            ("id", STR, Required),
+            ("label", STR, Optional),
+            ("toolVersion", STR, Optional),
         ],
         "crate" => &[("id", STR, Required), ("name", STR, Checked)],
         "testPackage" => &[
@@ -165,7 +173,23 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("hub", Ty::Obj("hub"), Optional),
             ("note", STR, Optional),
             ("libTrait", STR, Optional),
+            ("endLine", U32, Optional),
+            ("unresolvedCalls", U32, Optional),
+            ("indirectCalls", U32, Optional),
+            ("meta", Ty::Obj("symbolMeta"), Optional),
         ],
+        "symbolMeta" => &[
+            ("access", STR, Optional),
+            ("qualifiers", Ty::Arr(&STR), Optional),
+            ("declSite", Ty::Obj("declSite"), Optional),
+            ("overrides", Ty::Arr(&OVERRIDE_REF), Optional),
+        ],
+        "declSite" => &[
+            ("file", STR, Required),
+            ("line", U32, Required),
+            ("col", U32, Optional),
+        ],
+        "overrideRef" => &[("symbol", STR, Required), ("name", STR, Required)],
         "hub" => &[("callers", U64, Required)],
         "edge" => &[
             ("from", STR, Checked),
@@ -175,8 +199,10 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("via", STR, Optional),
             ("conf", STR, Checked),
             ("ctx", Ty::Arr(&EDGE_CTX), Optional),
+            ("sites", Ty::Arr(&CALL_SITE), Optional),
         ],
         "edgeCtx" => &[("from", STR, Optional), ("to", STR, Optional)],
+        "callSite" => &[("line", U32, Required), ("col", U32, Optional)],
         "command" => &[
             ("id", STR, Checked),
             ("group", STR, Checked),

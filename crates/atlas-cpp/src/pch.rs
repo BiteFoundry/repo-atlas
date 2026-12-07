@@ -1,5 +1,5 @@
 //! Reuse common system headers across units with the same command.
-use crate::parse::{Unit, clang_args, driver, is_c};
+use crate::parse::{Scope, Unit, clang_args_for_scope, driver, is_c};
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -125,7 +125,12 @@ fn search_dirs(args: &[String], cwd: &Path) -> Vec<PathBuf> {
 /// A file's direct `<system>` names and the `"local"` headers found for it with a group's folders.
 type Edges = (Vec<String>, Vec<PathBuf>);
 
-fn edges(path: &Path, includes: Vec<String>, dirs: &[PathBuf]) -> Option<Edges> {
+fn edges(
+    path: &Path,
+    includes: Vec<String>,
+    dirs: &[PathBuf],
+    symlinks_keep: bool,
+) -> Option<Edges> {
     let (mut system, mut local) = (Vec::new(), Vec::new());
     for inc in includes {
         let name = &inc[1..];
@@ -138,7 +143,7 @@ fn edges(path: &Path, includes: Vec<String>, dirs: &[PathBuf]) -> Option<Edges> 
             .map(|d| d.join(name))
             .find(|p| p.is_file())
         {
-            local.push(crate::paths::canonical(&header));
+            local.push(crate::paths::normalize_path(&header, symlinks_keep));
         }
     }
     Some((system, local))
@@ -148,8 +153,9 @@ fn candidates(
     file: &Path,
     dirs: &[PathBuf],
     seen: &mut HashMap<PathBuf, Edges>,
+    symlinks_keep: bool,
 ) -> Option<BTreeSet<String>> {
-    let (system, mut queue) = edges(file, directives(file, true)?, dirs)?;
+    let (system, mut queue) = edges(file, directives(file, true)?, dirs, symlinks_keep)?;
     let mut headers = BTreeSet::from_iter(system);
     let mut visited = BTreeSet::from([file.to_owned()]);
     while let Some(header) = queue.pop() {
@@ -160,7 +166,7 @@ fn candidates(
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
                 let includes = directives(e.key(), false).unwrap_or_default();
-                let direct = edges(e.key(), includes, dirs)?;
+                let direct = edges(e.key(), includes, dirs, symlinks_keep)?;
                 e.insert(direct)
             }
         };
@@ -171,9 +177,9 @@ fn candidates(
 }
 
 /// `units`, those that share a PCH made to load it (`build`).
-pub(crate) fn prepare(units: &[Unit]) -> GroupPch<'_> {
+pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
     let built = Mutex::new(Vec::new());
-    let mut result = build(units, &|matches, pch| {
+    let mut result = build(units, scope, &|matches, pch| {
         if let Some(pch) = pch {
             built.lock().unwrap().push((matches.to_vec(), pch));
         }
@@ -193,16 +199,21 @@ pub(crate) type Publish<'a> = dyn Fn(&[usize], Option<Arc<Pch>>) + Sync + 'a;
 /// Builds PCHs for the groups of `units` with the same command and hands each unit to `publish`
 /// once: first those in no group; then a group's as soon as their PCH is built, its others when it
 /// has built what it can. The result owns the PCHs' folder.
-pub(crate) fn build<'a>(units: &'a [Unit], publish: &Publish) -> GroupPch<'a> {
+pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> GroupPch<'a> {
     let mut result = GroupPch {
         units: Cow::Borrowed(units),
         dir: None,
         deps: BTreeMap::new(),
     };
+    if scope.overlay.is_some() {
+        let all: Vec<usize> = (0..units.len()).collect();
+        publish(&all, None);
+        return result;
+    }
     let cxx = driver("clang++");
     let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     for (i, u) in units.iter().enumerate().filter(|_| cxx.is_some()) {
-        let args = clang_args(u);
+        let args = clang_args_for_scope(u, scope);
         let incompatible = |a: &String| {
             ["-x", "-include", "-imacros"]
                 .iter()
@@ -232,10 +243,10 @@ pub(crate) fn build<'a>(units: &'a [Unit], publish: &Publish) -> GroupPch<'a> {
         .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()));
     std::thread::scope(|s| {
         for run in groups.chunks(per) {
-            let (dir, cxx) = (&dir, &cxx);
+            let (dir, cxx, symlinks_keep) = (&dir, &cxx, scope.symlinks_keep);
             s.spawn(move || {
                 for ((cwd, args), indices) in run {
-                    prepare_group(units, dir, cwd, args, indices, cxx, publish);
+                    prepare_group(units, dir, cwd, args, indices, cxx, symlinks_keep, publish);
                 }
             });
         }
@@ -244,6 +255,7 @@ pub(crate) fn build<'a>(units: &'a [Unit], publish: &Publish) -> GroupPch<'a> {
 }
 
 /// A group's passes in order: a pass is built only after the one before it.
+#[allow(clippy::too_many_arguments)]
 fn prepare_group(
     units: &[Unit],
     dir: &Path,
@@ -251,6 +263,7 @@ fn prepare_group(
     args: &[String],
     indices: &[usize],
     cxx: &Path,
+    symlinks_keep: bool,
     publish: &Publish,
 ) {
     let mut rest = indices.to_vec();
@@ -258,7 +271,12 @@ fn prepare_group(
     let mut seen = HashMap::new();
     let mut eligible: Vec<_> = indices
         .iter()
-        .filter_map(|&i| Some((i, candidates(&units[i].file, &dirs, &mut seen)?)))
+        .filter_map(|&i| {
+            Some((
+                i,
+                candidates(&units[i].file, &dirs, &mut seen, symlinks_keep)?,
+            ))
+        })
         .collect();
     for pass in 0..2 {
         let mut counts = BTreeMap::new();
@@ -436,7 +454,7 @@ mod tests {
         let (mut seen, mut cache) = (HashMap::new(), BTreeMap::new());
         for (unit, headers) in expected {
             let file = root.join(unit);
-            let found = candidates(&file, &dirs, &mut seen);
+            let found = candidates(&file, &dirs, &mut seen, false);
             assert_eq!(found, walk(&file, &dirs, &mut cache), "{unit}");
             assert_eq!(found, Some(headers.iter().map(|h| h.to_string()).collect()));
         }

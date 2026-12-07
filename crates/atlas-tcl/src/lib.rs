@@ -75,6 +75,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             schema: atlas_model::SCHEMA.into(),
             repo,
             index: None,
+            snapshot: None,
             crates: vec![krate],
             base: Base {
                 test_coverage: None,

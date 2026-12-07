@@ -15,16 +15,43 @@ pub fn canonical(p: &Path) -> PathBuf {
     if let Some(path) = paths.get(p) {
         return path.clone();
     }
-    let path = match std::fs::canonicalize(p) {
-        Ok(c) => simplify(c),
-        Err(_) => lexical(p),
-    };
-    paths.insert(p.to_owned(), path.clone());
-    path
+    match std::fs::canonicalize(p) {
+        Ok(c) => {
+            let path = simplify(c);
+            paths.insert(p.to_owned(), path.clone());
+            path
+        }
+        // not remembered: a file or link made later gets its own answer then
+        Err(_) => absolute_lexical(p),
+    }
+}
+
+/// Normalizes `p` without resolving symlinks when `keep_symlinks` is true (absolute, no `.` or
+/// `..`, nothing remembered), or using [`canonical`] when false. Either way without the Windows
+/// `\\?\` verbatim prefix, which Clang's VFS overlay does not match, and with the drive letter in
+/// upper case.
+pub fn normalize_path(p: &Path, keep_symlinks: bool) -> PathBuf {
+    if keep_symlinks {
+        absolute_lexical(p)
+    } else {
+        canonical(p)
+    }
+}
+
+fn absolute_lexical(p: &Path) -> PathBuf {
+    let p = simplify(p.to_path_buf());
+    let abs = std::path::absolute(&p).unwrap_or(p);
+    let abs = lexical(&abs);
+    match abs.to_str() {
+        Some(s) if is_drive(s) && s.as_bytes()[0].is_ascii_lowercase() => {
+            PathBuf::from(format!("{}{}", s[..1].to_ascii_uppercase(), &s[1..]))
+        }
+        _ => abs,
+    }
 }
 
 /// Collapse native path components when a generated file cannot be canonicalized.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -173,6 +200,72 @@ mod tests {
         assert_eq!(canonical(&spelling), canonical(&source));
     }
 
+    /// A folder link: a symlink on Unix, a junction (no privilege needed) on Windows.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .expect("mklink")
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn keep_and_resolve_modes_do_not_share_answers() {
+        let dir =
+            canonical(&std::env::temp_dir()).join(format!("atlas-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real/sub")).expect("dir");
+        std::fs::write(dir.join("real/sub/a.h"), "").expect("write");
+        let spelled = dir.join("link/sub/../sub/./a.h");
+        // before the link exists both modes give the lexical path, and resolve does not keep it
+        assert_eq!(normalize_path(&spelled, false), dir.join("link/sub/a.h"));
+        link_dir(&dir.join("real"), &dir.join("link"));
+        assert_eq!(normalize_path(&spelled, true), dir.join("link/sub/a.h"));
+        assert_eq!(normalize_path(&spelled, false), dir.join("real/sub/a.h"));
+        assert_eq!(normalize_path(&spelled, true), dir.join("link/sub/a.h"));
+        for keep in [true, false] {
+            let p = normalize_path(&dir.join("real/sub/a.h"), keep);
+            assert!(!p.to_string_lossy().starts_with(r"\\?\"), "{p:?}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_normalize_to_one_path_in_both_modes() {
+        let dir =
+            canonical(&std::env::temp_dir()).join(format!("atlas-paths-w-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("a.h");
+        std::fs::write(&file, "").expect("write");
+        let plain = file.to_str().expect("utf8");
+        assert!(plain.as_bytes()[0].is_ascii_uppercase() && !plain.contains('/'));
+        let lower = format!("{}{}", plain[..1].to_ascii_lowercase(), &plain[1..]);
+        for spelling in [
+            plain.to_string(),
+            lower.clone(),
+            lower.replace('\\', "/"),
+            format!(r"\\?\{plain}"),
+            format!(r"\\?\{lower}"),
+        ] {
+            for keep in [true, false] {
+                assert_eq!(
+                    normalize_path(Path::new(&spelling), keep),
+                    file,
+                    "{spelling} keep={keep}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("remove");
+    }
+
     #[test]
     fn verbatim_prefixes_come_off() {
         let s = |p: &str| simplify(PathBuf::from(p)).to_string_lossy().into_owned();
@@ -228,7 +321,7 @@ mod tests {
             root: PathBuf::from(r"C:\Users\Me\My Repo"),
             exclude: vec!["third_party/".into()],
             generated: vec![".pb.cc".into()],
-            public: Vec::new(),
+            ..crate::parse::Scope::default()
         };
         for p in [
             r"C:\Users\Me\My Repo\src\net\conn.cpp",
@@ -258,9 +351,7 @@ mod tests {
         );
         let unc = crate::parse::Scope {
             root: PathBuf::from(r"\\fileserver\src\repo"),
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..crate::parse::Scope::default()
         };
         assert_eq!(
             unc.relative(Path::new(r"\\?\UNC\FileServer\src\repo\lib\a.c"))

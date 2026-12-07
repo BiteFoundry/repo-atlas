@@ -1,11 +1,17 @@
-//! MCP tool schemas and handlers: `atlas_search`, `atlas_trace`, `atlas_coverage`.
+//! MCP tool schemas and handlers: `atlas_search`, `atlas_trace`, `atlas_symbol`,
+//! `atlas_graph_diff`, `atlas_coverage`.
 
-use super::{ProtocolVersion, ToolCallResult};
-use atlas_engine::View;
+use super::{ProtocolVersion, Session, ToolCallResult};
+use atlas_engine::{GraphDiffOptions, View, extract_signature, graph_diff};
 use atlas_model::Atlas;
-use atlas_model::schema::{Edge, EdgeKind, Function};
+use atlas_model::schema::{Edge, EdgeKind, Function, OverrideRef};
 use serde_json::{Map, Value, json};
 use std::path::Path;
+
+/// The items of one page serialize to at most this many bytes (the first item always goes in).
+const PAGE_BYTES: usize = 8192;
+/// The largest atlas file `atlas_graph_diff` reads.
+const DIFF_FILE_MAX: u64 = 256 << 20;
 
 type Out = Result<Value, ToolCallResult>;
 type Args = Map<String, Value>;
@@ -50,25 +56,51 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
     let mut tools = [
         json!({
             "name": "atlas_search",
-            "description": "Find functions of the call graph by name, summary or keywords (Korean or English). Up to 6 hits in the engine's ranking, with the full ids atlas_trace takes.",
+            "description": "Find functions of the call graph by name, summary or keywords (Korean or English); ~Foo and operator|= find a destructor or operator by name. Up to 6 hits in the engine's ranking, with the full ids atlas_trace takes. file_prefix keeps only functions in files under that path.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string"}},
+                "properties": {"query": {"type": "string"}, "file_prefix": {"type": "string"}},
                 "required": ["query"],
             },
         }),
         json!({
             "name": "atlas_trace",
-            "description": "One function's direct callers (inbound) and callees (outbound) with every edge's kind, condition and context, paged by offset/limit. With command: the shortest call path from that command's handler to the function, or reachable: false. target is a function id or a name only one function has.",
+            "description": "One function's callers (inbound) and callees (outbound) with every edge's kind, condition, context and call sites, counted as direct and inferred, paged by offset/limit; outbound.completeness says whether the callees are all of them. With command: the shortest call path from that command's handler to the function, or reachable: false. direct_only leaves inferred edges out. target is a function id, a symbol (USR) or a name only one function has; found: false when the snapshot has no such function.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {"type": "string"},
                     "command": {"type": "string", "description": "command id, such as bin:prod"},
+                    "direct_only": {"type": "boolean"},
                     "offset": count,
                     "limit": count,
                 },
                 "required": ["target"],
+            },
+        }),
+        json!({
+            "name": "atlas_symbol",
+            "description": "One function's record: signature, file and lines, access and qualifiers, the methods it overrides and the functions that override it (overriddenBy), unresolved and indirect call counts. A pure virtual or declared-only method that others override answers declaredOnly: true with its overriders. target as in atlas_trace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string"}},
+                "required": ["target"],
+            },
+        }),
+        json!({
+            "name": "atlas_graph_diff",
+            "description": "Compare another atlas file (basePath) with this snapshot, or with headPath: functions added, removed, bodyChanged and semanticOnly (same body, direct calls changed), edges added and removed, command reachability. items are paged by offset/limit, each with its section; counts has every section's size. renames maps a base symbol or id to its head one. expect: refactor adds refactorCheck: whether the functions kept still reach each other over direct edges.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "basePath": {"type": "string"},
+                    "headPath": {"type": "string"},
+                    "renames": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "expect": {"type": "string", "enum": ["refactor"]},
+                    "offset": count,
+                    "limit": count,
+                },
+                "required": ["basePath"],
             },
         }),
         json!({
@@ -92,9 +124,10 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
     Value::Array(tools.into())
 }
 
-pub(crate) fn dispatch(
+pub(crate) fn dispatch<'a>(
+    s: &Session<'a>,
     atlas: &Atlas,
-    view: &View<'_>,
+    view: &View<'a>,
     report_path: Option<&Path>,
     name: &str,
     args: Value,
@@ -103,9 +136,11 @@ pub(crate) fn dispatch(
         return invalid(format!("{name}: arguments must be an object"));
     };
     let out = match name {
-        "atlas_search" => search(atlas, view, &args),
-        "atlas_trace" => trace(atlas, view, &args),
-        "atlas_coverage" => coverage(atlas, view, report_path, &args),
+        "atlas_search" => search(s, atlas, view, &args),
+        "atlas_trace" => trace(s, atlas, view, &args),
+        "atlas_symbol" => symbol(s, atlas, view, &args),
+        "atlas_graph_diff" => diff(s, atlas, &args),
+        "atlas_coverage" => coverage(s, atlas, view, report_path, &args),
         _ => return invalid(format!("unknown tool: {name}")),
     };
     match out {
@@ -126,6 +161,19 @@ fn text<'v>(args: &'v Args, key: &str) -> Result<Option<&'v str>, ToolCallResult
     }
 }
 
+fn flag(args: &Args, key: &str) -> Result<bool, ToolCallResult> {
+    match args.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(invalid(format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn required<'v>(args: &'v Args, key: &str) -> Result<&'v str, ToolCallResult> {
+    let given = text(args, key)?.filter(|t| !t.is_empty());
+    given.ok_or_else(|| invalid(format!("`{key}` is required")))
+}
+
 fn count(args: &Args, key: &str, default: usize) -> Result<usize, ToolCallResult> {
     match args.get(key) {
         None => Ok(default),
@@ -136,17 +184,49 @@ fn count(args: &Args, key: &str, default: usize) -> Result<usize, ToolCallResult
     }
 }
 
-/// What every answer starts with: which data it comes from.
-fn head(atlas: &Atlas) -> Value {
+/// What every answer starts with: which data it comes from (`snapshot`) and what it covers
+/// (`scope`).
+fn head(s: &Session<'_>, atlas: &Atlas) -> Value {
     let commit = atlas
         .commits()
         .last()
         .map_or(atlas.base.commit.sha.as_str(), |c| c.sha.as_str());
+    let mut snapshot = json!(
+        atlas
+            .snapshot
+            .as_ref()
+            .map_or_else(|| json!({}), |m| json!(m))
+    );
+    snapshot["commit"] = json!(commit);
+    if let Some(at) = s.loaded_at {
+        snapshot["loadedAt"] = json!(at);
+    }
     json!({
         "project": atlas.repo.name,
         "lang": atlas.repo.lang.as_deref().unwrap_or("rust"),
         "commit": commit,
+        "snapshot": snapshot,
+        "scope": {"crates": atlas.crates.iter().map(|c| &c.id).collect::<Vec<_>>()},
     })
+}
+
+/// The answer for a `target` no function of the snapshot has.
+fn not_found(s: &Session<'_>, atlas: &Atlas, target: &str) -> Value {
+    let mut out = head(s, atlas);
+    out["found"] = json!(false);
+    out["reason"] = json!("not_in_index");
+    out["target"] = json!(target);
+    out
+}
+
+/// Whether the function's listed callees are all of them, for the build configuration and scope
+/// indexed.
+fn completeness(f: &Function) -> &'static str {
+    match (f.unresolved_calls, f.indirect_calls) {
+        (Some(0), Some(0)) => "exact_within_scope",
+        (Some(_), Some(_)) => "lower_bound",
+        _ => "unknown",
+    }
 }
 
 fn function(f: &Function) -> Value {
@@ -164,7 +244,8 @@ fn edge(e: &Edge, drop: &[&str]) -> Value {
     v
 }
 
-/// `items[offset..offset + limit]` under `key`, added to `p` with where the next page starts.
+/// `items[offset..offset + limit]` under `key`, added to `p` with where the next page starts. The
+/// page ends early at [`PAGE_BYTES`].
 fn page<T>(
     mut p: Value,
     items: &[T],
@@ -173,7 +254,15 @@ fn page<T>(
     key: &str,
     item: impl Fn(&T) -> Value,
 ) -> Value {
-    let got: Vec<Value> = items.iter().skip(offset).take(limit).map(item).collect();
+    let mut got: Vec<Value> = Vec::new();
+    let mut bytes = 0;
+    for v in items.iter().skip(offset).take(limit).map(item) {
+        bytes += v.to_string().len();
+        if bytes > PAGE_BYTES && !got.is_empty() {
+            break;
+        }
+        got.push(v);
+    }
     let end = offset.saturating_add(got.len());
     let more = end < items.len();
     p["offset"] = json!(offset);
@@ -184,10 +273,11 @@ fn page<T>(
     p
 }
 
-fn search(atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+fn search(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
     let query = text(args, "query")?.ok_or_else(|| invalid("`query` is required".into()))?;
+    let prefix = text(args, "file_prefix")?.unwrap_or("");
     let hits: Vec<Value> = view
-        .search(query)
+        .search_in(query, |f| f.file.starts_with(prefix))
         .iter()
         .map(|h| {
             let mut v = function(h.function);
@@ -198,33 +288,43 @@ fn search(atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
             v
         })
         .collect();
-    let mut out = head(atlas);
+    let mut out = head(s, atlas);
     out["query"] = json!(query);
     out["hits"] = Value::Array(hits);
     Ok(out)
 }
 
-/// The function `target` names: its id, else the only function with that name.
-fn resolve<'a>(view: &View<'a>, target: &str) -> Result<(&'a str, &'a Function), ToolCallResult> {
-    if let Some((&id, &f)) = view.snapshot.functions.get_key_value(target) {
-        return Ok((id, f));
+/// The function `target` names: its id, else the only function with that symbol (USR), else the
+/// only one with that name. None when no function has it.
+fn resolve<'a>(
+    view: &View<'a>,
+    target: &str,
+) -> Result<Option<(&'a str, &'a Function)>, ToolCallResult> {
+    let functions = &view.snapshot.functions;
+    if let Some((&id, &f)) = functions.get_key_value(target) {
+        return Ok(Some((id, f)));
     }
-    let named: Vec<(&'a str, &'a Function)> = view
-        .snapshot
-        .functions
-        .iter()
-        .filter(|(_, f)| f.name == target)
-        .map(|(&id, &f)| (id, f))
-        .collect();
-    match named.as_slice() {
-        [] => Err(ToolCallResult::ToolError(format!(
-            "해당 함수 없음: {target}"
-        ))),
-        [one] => Ok(*one),
+    let having = |is: &dyn Fn(&Function) -> bool| -> Vec<(&'a str, &'a Function)> {
+        (functions
+            .iter()
+            .filter(|(_, f)| is(f))
+            .map(|(&id, &f)| (id, f)))
+        .collect()
+    };
+    let mut found = having(&|f| f.symbol.as_deref() == Some(target));
+    if found.is_empty() {
+        found = having(&|f| f.name == target);
+    }
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
         all => {
             let lines: Vec<String> = all
                 .iter()
-                .map(|(id, f)| format!("{id} ({}, {}:{})", f.krate, f.file, f.line))
+                .map(|(id, f)| {
+                    let signature = extract_signature(&f.code);
+                    format!("{id} ({}, {}:{}) {signature}", f.krate, f.file, f.line)
+                })
                 .collect();
             Err(ToolCallResult::ToolError(format!(
                 "이름이 {target}인 함수 {}개, id로 다시 호출:\n{}",
@@ -235,14 +335,15 @@ fn resolve<'a>(view: &View<'a>, target: &str) -> Result<(&'a str, &'a Function),
     }
 }
 
-fn trace(atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
-    let target = text(args, "target")?
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| invalid("`target` is required".into()))?;
+fn trace<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, args: &Args) -> Out {
+    let target = required(args, "target")?;
     let command = text(args, "command")?;
+    let direct_only = flag(args, "direct_only")?;
     let offset = count(args, "offset", 0)?;
     let limit = count(args, "limit", 50)?;
-    let (id, f) = resolve(view, target)?;
+    let Some((id, f)) = resolve(view, target)? else {
+        return Ok(not_found(s, atlas, target));
+    };
     let mut t = function(f);
     if let Some(h) = &f.hub {
         t["hub"] = json!(h);
@@ -250,32 +351,29 @@ fn trace(atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
     if let Some(l) = &f.lib_trait {
         t["libTrait"] = json!(l);
     }
-    let mut out = head(atlas);
+    let mut out = head(s, atlas);
     let Some(command) = command else {
-        let inbound = view.callers(id);
+        let inbound: Vec<&Edge> = view.callers(id).into_iter().map(|(_, _, e)| e).collect();
         let outbound: Vec<&Edge> = view
             .graph
             .node(id)
             .map(|n| view.graph.out(n).map(|(_, e)| e).collect())
             .unwrap_or_default();
+        // the edges of one direction: how many are direct and inferred, and a page of those shown
+        let listed = |edges: &[&Edge], end: &str| {
+            let direct = edges.iter().filter(|e| e.conf.is_none()).count();
+            let shown: Vec<&Edge> = (edges.iter().copied())
+                .filter(|e| !direct_only || e.conf.is_none())
+                .collect();
+            let counts =
+                json!({"direct": direct, "inferred": edges.len() - direct, "total": shown.len()});
+            page(counts, &shown, offset, limit, "edges", |e| edge(e, &[end]))
+        };
         out["mode"] = json!("neighbors");
         out["target"] = t;
-        out["inbound"] = page(
-            json!({"total": inbound.len()}),
-            &inbound,
-            offset,
-            limit,
-            "edges",
-            |&(_, _, e)| edge(e, &["to"]),
-        );
-        out["outbound"] = page(
-            json!({"total": outbound.len()}),
-            &outbound,
-            offset,
-            limit,
-            "edges",
-            |e| edge(e, &["from"]),
-        );
+        out["inbound"] = listed(&inbound, "to");
+        out["outbound"] = listed(&outbound, "from");
+        out["outbound"]["completeness"] = json!(completeness(f));
         return Ok(out);
     };
     if !view.snapshot.commands.iter().any(|c| c.id == command) {
@@ -283,11 +381,20 @@ fn trace(atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
             "해당 커맨드 없음: {command}"
         )));
     }
-    let path = view.path_to(command, id);
+    let path = if direct_only {
+        let direct = (s.direct)
+            .get_or_init(|| View::with_hidden(view.snapshot.clone(), |e| e.conf.is_some()));
+        direct.path_to(command, id)
+    } else {
+        view.path_to(command, id)
+    };
     out["mode"] = json!("command_path");
     out["command"] = json!(command);
     out["target"] = t;
     out["reachable"] = json!(path.is_some());
+    if direct_only && path.is_none() {
+        out["reachableWithInferred"] = json!(view.path_to(command, id).is_some());
+    }
     let (ids, edges) = path.unwrap_or_default();
     out["steps"] = ids
         .iter()
@@ -302,7 +409,120 @@ fn trace(atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
     Ok(out)
 }
 
-fn coverage(atlas: &Atlas, view: &View<'_>, report: Option<&Path>, args: &Args) -> Out {
+/// The functions whose `meta.overrides` has a method `is` passes, and the first such method.
+fn overriders<'a>(
+    view: &View<'a>,
+    is: impl Fn(&OverrideRef) -> bool,
+) -> (Option<&'a OverrideRef>, Vec<Value>) {
+    let (mut method, mut by) = (None, Vec::new());
+    for &f in view.snapshot.functions.values() {
+        let overrides = f.meta.as_ref().and_then(|m| m.overrides.as_deref());
+        if let Some(o) = overrides.unwrap_or_default().iter().find(|o| is(o)) {
+            method.get_or_insert(o);
+            by.push(json!({"id": f.id, "symbol": f.symbol, "name": f.name, "file": f.file, "line": f.line}));
+        }
+    }
+    (method, by)
+}
+
+fn symbol(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+    let target = required(args, "target")?;
+    let mut out = head(s, atlas);
+    out["found"] = json!(true);
+    let Some((_, f)) = resolve(view, target)? else {
+        // a pure virtual or declared-only method has no record, only the overrides naming it
+        let (Some(o), by) = overriders(view, |o| o.symbol == target || o.name == target) else {
+            return Ok(not_found(s, atlas, target));
+        };
+        out["declaredOnly"] = json!(true);
+        out["symbol"] = json!(o.symbol);
+        out["name"] = json!(o.name);
+        out["overriddenBy"] = Value::Array(by);
+        return Ok(out);
+    };
+    let mut record = json!(f);
+    for k in ["code", "hash", "keywords", "doc"] {
+        record.as_object_mut().expect("a function").shift_remove(k);
+    }
+    record["signature"] = json!(extract_signature(&f.code));
+    out["function"] = record;
+    out["overriddenBy"] =
+        Value::Array(overriders(view, |o| Some(&o.symbol) == f.symbol.as_ref()).1);
+    out["outboundCompleteness"] = json!(completeness(f));
+    Ok(out)
+}
+
+fn diff(s: &Session<'_>, atlas: &Atlas, args: &Args) -> Out {
+    let base_path = required(args, "basePath")?;
+    let head_path = text(args, "headPath")?;
+    let renames = match args.get("renames") {
+        None => Default::default(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|_| invalid("`renames` must be an object of strings".into()))?,
+    };
+    let expect_refactor = match text(args, "expect")? {
+        None => false,
+        Some("refactor") => true,
+        Some(other) => return Err(invalid(format!("unknown expect: {other} (refactor)"))),
+    };
+    let offset = count(args, "offset", 0)?;
+    let limit = count(args, "limit", 50)?;
+    let fail = |e: anyhow::Error| ToolCallResult::ToolError(format!("{e:#}"));
+    let stamp = |p: &str| {
+        let stamp = super::file_stamp(Path::new(p)).map_err(fail)?;
+        if stamp.len > DIFF_FILE_MAX {
+            let msg = format!("{p}: {} bytes, 상한 {DIFF_FILE_MAX} bytes", stamp.len);
+            return Err(ToolCallResult::ToolError(msg));
+        }
+        Ok(format!("{p} {stamp:?}"))
+    };
+    let head_key = head_path.map(stamp).transpose()?;
+    let key = format!(
+        "{} | {head_key:?} | {renames:?} {expect_refactor}",
+        stamp(base_path)?
+    );
+    let mut last = s.diff.borrow_mut();
+    if last.as_ref().is_none_or(|(k, _)| *k != key) {
+        let read = |p: &str| crate::diff_data::read_atlas(Path::new(p)).map_err(fail);
+        let (base, head) = (read(base_path)?, head_path.map(read).transpose()?);
+        let o = GraphDiffOptions {
+            renames,
+            expect_refactor,
+        };
+        *last = Some((key, graph_diff(&base, head.as_ref().unwrap_or(atlas), &o)));
+    }
+    let d = &last.as_ref().expect("the comparison made above").1;
+    // every list as items of one paged list, each with its section
+    let (mut items, mut counts) = (Vec::new(), Map::new());
+    let mut section = |name: String, list: &Value| {
+        let list = list.as_array().map(Vec::as_slice).unwrap_or_default();
+        counts.insert(name.clone(), json!(list.len()));
+        items.extend(list.iter().map(|v| json!({"section": name, "item": v})));
+    };
+    for group in ["functions", "edges", "commands"] {
+        for (k, list) in d[group].as_object().into_iter().flatten() {
+            section(format!("{group}.{k}"), list);
+        }
+    }
+    let mut out = head(s, atlas);
+    if let Some(check) = d.get("refactorCheck") {
+        section("refactorCheck.violations".into(), &check["violations"]);
+        out["refactorCheck"] = json!({"checked": check["checked"], "ok": check["ok"]});
+    }
+    for k in ["base", "head", "commonFileCount", "edgeMetadataChanged"] {
+        out[k] = d[k].clone();
+    }
+    out["counts"] = Value::Object(counts);
+    Ok(page(out, &items, offset, limit, "items", Value::clone))
+}
+
+fn coverage(
+    s: &Session<'_>,
+    atlas: &Atlas,
+    view: &View<'_>,
+    report: Option<&Path>,
+    args: &Args,
+) -> Out {
     let section = text(args, "section")?.unwrap_or("summary");
     let offset = count(args, "offset", 0)?;
     let limit = count(args, "limit", 50)?;
@@ -311,7 +531,7 @@ fn coverage(atlas: &Atlas, view: &View<'_>, report: Option<&Path>, args: &Args) 
             "unknown section: {section} (summary | unresolved)"
         )));
     }
-    let mut out = head(atlas);
+    let mut out = head(s, atlas);
     out["section"] = json!(section);
     let (mut shown, data) = load_report(report);
     if section == "summary" {
@@ -521,12 +741,21 @@ mod tests {
     }
 
     #[test]
-    fn definitions_list_three_tools_and_annotate_only_2025_03_26() {
+    fn definitions_list_five_tools_and_annotate_only_2025_03_26() {
         for version in [ProtocolVersion::V2024_11_05, ProtocolVersion::V2025_03_26] {
             let tools = definitions(version);
             let tools = tools.as_array().expect("array");
             let names: Vec<&Value> = tools.iter().map(|t| &t["name"]).collect();
-            assert_eq!(names, ["atlas_search", "atlas_trace", "atlas_coverage"]);
+            assert_eq!(
+                names,
+                [
+                    "atlas_search",
+                    "atlas_trace",
+                    "atlas_symbol",
+                    "atlas_graph_diff",
+                    "atlas_coverage"
+                ]
+            );
             for t in tools {
                 assert_eq!(t["inputSchema"]["type"], "object");
                 assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
@@ -551,6 +780,7 @@ mod tests {
         with_view(&atlas, |view| {
             for g in golden.as_array().expect("golden") {
                 let out = ok(dispatch(
+                    &Session::default(),
                     &atlas,
                     view,
                     None,
@@ -570,6 +800,7 @@ mod tests {
                 );
             }
             let out = ok(dispatch(
+                &Session::default(),
                 &atlas,
                 view,
                 None,
@@ -599,21 +830,41 @@ mod tests {
                 ("atlas_trace", json!({"target": "a", "command": 1})),
                 ("atlas_trace", json!({"target": "a", "offset": -1})),
                 ("atlas_trace", json!({"target": "a", "limit": 1.5})),
+                ("atlas_search", json!({"query": "a", "file_prefix": 1})),
+                ("atlas_trace", json!({"target": "a", "direct_only": "yes"})),
+                ("atlas_symbol", json!({})),
+                ("atlas_graph_diff", json!({})),
+                (
+                    "atlas_graph_diff",
+                    json!({"basePath": "x", "expect": "rename"}),
+                ),
+                (
+                    "atlas_graph_diff",
+                    json!({"basePath": "x", "renames": {"a": 1}}),
+                ),
                 ("atlas_coverage", json!({"section": "all"})),
                 ("atlas_coverage", json!({"offset": "1"})),
             ] {
-                let r = dispatch(&atlas, view, None, name, args.clone());
+                let r = dispatch(&Session::default(), &atlas, view, None, name, args.clone());
                 assert!(
                     matches!(r, ToolCallResult::InvalidParams(_)),
                     "{name} {args}: {r:?}"
                 );
             }
             assert_eq!(
-                dispatch(&atlas, view, None, "atlas_nope", json!({})),
+                dispatch(
+                    &Session::default(),
+                    &atlas,
+                    view,
+                    None,
+                    "atlas_nope",
+                    json!({})
+                ),
                 ToolCallResult::InvalidParams("unknown tool: atlas_nope".into())
             );
             // no upper bound on limit
             let all = ok(dispatch(
+                &Session::default(),
                 &atlas,
                 view,
                 None,
@@ -632,7 +883,14 @@ mod tests {
         let atlas = small(&ids, json!([]), &[]);
         with_view(&atlas, |view| {
             let trace = |target: &str| {
-                dispatch(&atlas, view, None, "atlas_trace", json!({"target": target}))
+                dispatch(
+                    &Session::default(),
+                    &atlas,
+                    view,
+                    None,
+                    "atlas_trace",
+                    json!({"target": target}),
+                )
             };
             assert_eq!(ok(trace("m3::dup"))["target"]["id"], "m3::dup");
             assert_eq!(ok(trace("solo"))["target"]["id"], "app::solo");
@@ -644,23 +902,456 @@ mod tests {
                     "{all}"
                 );
             }
-            assert_eq!(tool_error(trace("nope")), "해당 함수 없음: nope");
+            assert_eq!(
+                ok(trace("nope")),
+                json!({"project": "t", "lang": "rust", "commit": "abc", "snapshot": {"commit": "abc"},
+                       "scope": {"crates": ["app"]}, "found": false, "reason": "not_in_index", "target": "nope"})
+            );
         });
+    }
+
+    /// An atlas of the function records given (crate app), with edges and no command.
+    fn records(functions: Value, edges: Value) -> Atlas {
+        Atlas::from_value(json!({
+            "schema": atlas_model::SCHEMA,
+            "repo": {"name": "t"},
+            "crates": [{"id": "app", "name": "app"}],
+            "base": {"commit": {"sha": "abc"}, "functions": functions, "edges": edges, "commands": []},
+        }))
+        .expect("atlas")
+    }
+
+    fn record(id: &str, symbol: &str, code: &str) -> Value {
+        json!({"id": id, "symbol": symbol, "crate": "app", "name": id.split('(').next(), "file": "src/a.cc",
+               "line": 3, "code": code, "hash": "h"})
+    }
+
+    /// `Impl::run` and `Mid::run` override the pure virtual `Base::run`, which has no record;
+    /// `Leaf::run` overrides `Mid::run`.
+    fn override_atlas() -> Atlas {
+        let overrides = |symbol: &str, name: &str| json!([{"symbol": symbol, "name": name}]);
+        let mut run = record(
+            "Impl::run()",
+            "c:@S@Impl@F@run#",
+            "void Impl::run()\n    const override\n{ go(); }",
+        );
+        run["endLine"] = json!(5);
+        run["unresolvedCalls"] = json!(0);
+        run["indirectCalls"] = json!(0);
+        run["meta"] = json!({"access": "public", "qualifiers": ["virtual", "const"],
+                             "overrides": overrides("c:@S@Base@F@run#", "Base::run")});
+        let mut mid = record("Mid::run()", "c:@S@Mid@F@run#", "void Mid::run() {}");
+        mid["meta"] = json!({"overrides": overrides("c:@S@Base@F@run#", "Base::run")});
+        let mut leaf = record("Leaf::run()", "c:@S@Leaf@F@run#", "void Leaf::run() {}");
+        leaf["unresolvedCalls"] = json!(2);
+        leaf["indirectCalls"] = json!(0);
+        leaf["meta"] = json!({"overrides": overrides("c:@S@Mid@F@run#", "Mid::run")});
+        let over = |n: u32, arg: &str| {
+            record(
+                &format!("over({arg})"),
+                &format!("c:@F@over#{n}"),
+                &format!("int over({arg} a)\n{{ return 0; }}"),
+            )
+        };
+        records(
+            json!([run, mid, leaf, over(1, "int"), over(2, "double")]),
+            json!([]),
+        )
+    }
+
+    #[test]
+    fn every_answer_names_its_snapshot_and_scope() {
+        let mut atlas = small(&["app::a"], json!([]), &[]);
+        atlas.snapshot = Some(atlas_model::schema::SnapshotMeta {
+            id: "P4:14679153".into(),
+            label: Some("post-fix".into()),
+            tool_version: Some("0.2.0".into()),
+        });
+        with_view(&atlas, |view| {
+            let session = Session {
+                loaded_at: Some(1_700_000_000),
+                ..Session::default()
+            };
+            for (tool, args) in [
+                ("atlas_search", json!({"query": "a"})),
+                ("atlas_trace", json!({"target": "a"})),
+                ("atlas_trace", json!({"target": "nope"})),
+                ("atlas_symbol", json!({"target": "a"})),
+                ("atlas_coverage", json!({})),
+            ] {
+                let out = ok(dispatch(&session, &atlas, view, None, tool, args));
+                assert_eq!(
+                    (&out["snapshot"], &out["scope"]),
+                    (
+                        &json!({"id": "P4:14679153", "label": "post-fix", "toolVersion": "0.2.0", "commit": "abc",
+                                "loadedAt": 1_700_000_000}),
+                        &json!({"crates": ["app"]})
+                    ),
+                    "{tool}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn search_keeps_only_files_under_the_prefix() {
+        let mut functions: Vec<Value> = (0..30)
+            .map(|i| record(&format!("flush{i}()"), &format!("s{i}"), ""))
+            .collect();
+        for f in &mut functions {
+            f["name"] = json!("flush");
+        }
+        let mut lib = record("flush_all_of_the_pending_buffers()", "lib", "");
+        lib["file"] = json!("lib/b.cc");
+        functions.push(lib);
+        let atlas = records(Value::Array(functions), json!([]));
+        with_view(&atlas, |view| {
+            let files = |args: Value| -> Vec<Value> {
+                let out = ok(dispatch(
+                    &Session::default(),
+                    &atlas,
+                    view,
+                    None,
+                    "atlas_search",
+                    args,
+                ));
+                out["hits"]
+                    .as_array()
+                    .expect("hits")
+                    .iter()
+                    .map(|h| h["file"].clone())
+                    .collect()
+            };
+            assert_eq!(files(json!({"query": "flush"})), vec![json!("src/a.cc"); 6]);
+            assert_eq!(
+                files(json!({"query": "flush", "file_prefix": "lib/"})),
+                [json!("lib/b.cc")]
+            );
+            assert_eq!(
+                files(json!({"query": "flush", "file_prefix": "nowhere/"})),
+                [] as [Value; 0]
+            );
+        });
+    }
+
+    #[test]
+    fn a_page_ends_at_the_byte_budget_and_always_holds_one_item() {
+        let callers: Vec<String> = (0..300)
+            .map(|i| format!("app::{}::caller{i}", "m".repeat(100)))
+            .collect();
+        let mut ids: Vec<&str> = callers.iter().map(String::as_str).collect();
+        ids.push("app::hub");
+        let mut edges: Vec<Value> = callers
+            .iter()
+            .map(|c| json!({"from": c, "to": "app::hub", "kind": "call"}))
+            .collect();
+        edges.push(
+            json!({"from": "app::hub", "to": callers[0], "kind": "call", "via": "v".repeat(9000)}),
+        );
+        edges.push(json!({"from": "app::hub", "to": callers[1], "kind": "call"}));
+        let atlas = small(&ids, Value::Array(edges), &[]);
+        with_view(&atlas, |view| {
+            let page_at = |offset: usize| {
+                let args = json!({"target": "app::hub", "offset": offset, "limit": 1000});
+                ok(dispatch(
+                    &Session::default(),
+                    &atlas,
+                    view,
+                    None,
+                    "atlas_trace",
+                    args,
+                ))
+            };
+            let (mut offset, mut seen) = (0, 0);
+            loop {
+                let inbound = page_at(offset)["inbound"].clone();
+                let edges = inbound["edges"].as_array().expect("edges");
+                let bytes: usize = edges.iter().map(|e| e.to_string().len()).sum();
+                assert!(
+                    bytes <= PAGE_BYTES && !edges.is_empty() && edges.len() < 100,
+                    "{}",
+                    edges.len()
+                );
+                assert_eq!(
+                    (&inbound["total"], &inbound["limit"]),
+                    (&json!(300), &json!(1000))
+                );
+                seen += edges.len();
+                assert_eq!(inbound["hasMore"], json!(seen < 300));
+                let Some(next) = inbound["nextOffset"].as_u64() else {
+                    break;
+                };
+                assert_eq!(next as usize, seen);
+                offset = seen;
+            }
+            assert_eq!(seen, 300);
+            // an item over the budget still goes out, alone
+            let outbound = page_at(0)["outbound"].clone();
+            assert_eq!(
+                (
+                    outbound["edges"].as_array().map(Vec::len),
+                    &outbound["hasMore"],
+                    &outbound["nextOffset"]
+                ),
+                (Some(1), &json!(true), &json!(1))
+            );
+        });
+    }
+
+    #[test]
+    fn direct_only_leaves_inferred_edges_out_of_neighbors_and_command_paths() {
+        let atlas = context_atlas();
+        with_view(&atlas, |view| {
+            let session = Session::default();
+            let trace =
+                |args: Value| ok(dispatch(&session, &atlas, view, None, "atlas_trace", args));
+            let nested = trace(json!({"target": "app::nested", "direct_only": true}));
+            assert_eq!(
+                nested["outbound"],
+                json!({"direct": 0, "inferred": 2, "total": 0, "completeness": "unknown", "offset": 0,
+                       "limit": 50, "hasMore": false, "nextOffset": null, "edges": []})
+            );
+            assert_eq!(
+                pick(&nested["inbound"], "direct inferred total"),
+                json!([1, 0, 1])
+            );
+            assert_eq!(
+                trace(json!({"target": "app::nested"}))["outbound"]["total"],
+                2
+            );
+
+            assert!(session.direct.get().is_none());
+            let path = |target: &str| {
+                trace(json!({"target": target, "command": "bin:prod", "direct_only": true}))
+            };
+            let bg = path("app::BgImpl::run");
+            assert_eq!(
+                pick(&bg, "reachable reachableWithInferred steps"),
+                json!([false, true, []])
+            );
+            assert!(session.direct.get().is_some());
+            let inline = path("app::InlineImpl::run");
+            assert_eq!(
+                pick(&inline, "reachable reachableWithInferred"),
+                json!([false, false])
+            );
+            let direct = path("app::nested");
+            assert_eq!(
+                pick(&direct, "reachable reachableWithInferred"),
+                json!([true, null])
+            );
+            assert_eq!(direct["steps"].as_array().map(Vec::len), Some(3));
+        });
+    }
+
+    /// The fields `keys` (space-separated) of `v`, as one array.
+    fn pick(v: &Value, keys: &str) -> Value {
+        keys.split_whitespace().map(|k| v[k].clone()).collect()
+    }
+
+    #[test]
+    fn symbol_shows_the_record_its_overriders_and_declared_only_methods() {
+        let atlas = override_atlas();
+        with_view(&atlas, |view| {
+            let symbol = |target: &str| {
+                dispatch(
+                    &Session::default(),
+                    &atlas,
+                    view,
+                    None,
+                    "atlas_symbol",
+                    json!({"target": target}),
+                )
+            };
+            let envelope = |mut v: Value| {
+                for (k, x) in [
+                    ("project", json!("t")),
+                    ("lang", json!("rust")),
+                    ("commit", json!("abc")),
+                    ("snapshot", json!({"commit": "abc"})),
+                    ("scope", json!({"crates": ["app"]})),
+                ] {
+                    v[k] = x;
+                }
+                v
+            };
+            // by USR; the signature is the code before the body on one line
+            assert_eq!(
+                ok(symbol("c:@S@Impl@F@run#")),
+                envelope(json!({
+                    "found": true,
+                    "function": {
+                        "id": "Impl::run()", "symbol": "c:@S@Impl@F@run#", "crate": "app", "name": "Impl::run",
+                        "file": "src/a.cc", "line": 3, "endLine": 5, "unresolvedCalls": 0, "indirectCalls": 0,
+                        "meta": {"access": "public", "qualifiers": ["virtual", "const"],
+                                 "overrides": [{"symbol": "c:@S@Base@F@run#", "name": "Base::run"}]},
+                        "signature": "void Impl::run() const override",
+                    },
+                    "overriddenBy": [],
+                    "outboundCompleteness": "exact_within_scope",
+                }))
+            );
+            let leaf = json!({"id": "Leaf::run()", "symbol": "c:@S@Leaf@F@run#", "name": "Leaf::run", "file": "src/a.cc", "line": 3});
+            let mid = ok(symbol("Mid::run"));
+            assert_eq!(
+                pick(&mid, "overriddenBy outboundCompleteness"),
+                json!([[leaf], "unknown"])
+            );
+            assert_eq!(
+                ok(symbol("Leaf::run()"))["outboundCompleteness"],
+                "lower_bound"
+            );
+            // Base::run has no record: found through the overrides that name it, by name or USR
+            for target in ["Base::run", "c:@S@Base@F@run#"] {
+                assert_eq!(
+                    ok(symbol(target)),
+                    envelope(json!({
+                        "found": true, "declaredOnly": true, "symbol": "c:@S@Base@F@run#", "name": "Base::run",
+                        "overriddenBy": [
+                            {"id": "Impl::run()", "symbol": "c:@S@Impl@F@run#", "name": "Impl::run", "file": "src/a.cc", "line": 3},
+                            {"id": "Mid::run()", "symbol": "c:@S@Mid@F@run#", "name": "Mid::run", "file": "src/a.cc", "line": 3},
+                        ],
+                    })),
+                    "{target}"
+                );
+            }
+            assert_eq!(
+                ok(symbol("Nope::run")),
+                envelope(json!({"found": false, "reason": "not_in_index", "target": "Nope::run"}))
+            );
+            // overloads: each candidate with its signature
+            let all = tool_error(symbol("over"));
+            for line in [
+                "over(int) (app, src/a.cc:3) int over(int a)",
+                "over(double) (app, src/a.cc:3) int over(double a)",
+            ] {
+                assert!(all.contains(line), "{all}");
+            }
+            let by_usr = dispatch(
+                &Session::default(),
+                &atlas,
+                view,
+                None,
+                "atlas_trace",
+                json!({"target": "c:@F@over#2"}),
+            );
+            assert_eq!(ok(by_usr)["target"]["id"], "over(double)");
+        });
+    }
+
+    #[test]
+    fn graph_diff_pages_one_cached_comparison_with_both_headers() {
+        let write = |name: &str, atlas: &Atlas| {
+            let p = std::env::temp_dir().join(format!(
+                "atlas-mcp-tools-{}-{name}.json",
+                std::process::id()
+            ));
+            std::fs::write(&p, json!(atlas).to_string()).expect("write atlas");
+            p
+        };
+        let ids = ["app::f", "app::a", "app::b"];
+        let base = small(
+            &ids,
+            json!([{"from": "app::f", "to": "app::a", "kind": "call"}]),
+            &[],
+        );
+        let base_path = write("diff-base", &base);
+        let other_path = write("diff-other", &small(&ids, json!([]), &[]));
+        let atlas = small(
+            &["app::f", "app::a", "app::b", "app::g"],
+            json!([{"from": "app::f", "to": "app::b", "kind": "call"}]),
+            &[],
+        );
+        with_view(&atlas, |view| {
+            let session = Session::default();
+            let diff =
+                |args: Value| dispatch(&session, &atlas, view, None, "atlas_graph_diff", args);
+            let side = |functions: u32, edges: u32| {
+                json!({"snapshot": null, "commit": "abc", "functionCount": functions, "edgeCount": edges,
+                       "fileCount": 1, "crates": ["app"]})
+            };
+            let first = ok(diff(json!({"basePath": base_path, "limit": 2})));
+            assert_eq!(
+                first,
+                json!({
+                    "project": "t", "lang": "rust", "commit": "abc", "snapshot": {"commit": "abc"},
+                    "scope": {"crates": ["app"]},
+                    "base": side(3, 1), "head": side(4, 1), "commonFileCount": 1, "edgeMetadataChanged": 0,
+                    "counts": {"functions.added": 1, "functions.removed": 0, "functions.bodyChanged": 0,
+                               "functions.semanticOnly": 3, "edges.added": 1, "edges.removed": 1,
+                               "commands.added": 0, "commands.removed": 0, "commands.reachabilityChanged": 0},
+                    "offset": 0, "limit": 2, "hasMore": true, "nextOffset": 2,
+                    "items": [
+                        {"section": "functions.added", "item": {"id": "app::g", "name": "g", "file": "src/lib.rs", "line": 1}},
+                        {"section": "functions.semanticOnly", "item": {"id": "app::f", "name": "f", "file": "src/lib.rs", "line": 1}},
+                    ],
+                })
+            );
+            // the next page comes from the comparison kept, not from the files again
+            session.diff.borrow_mut().as_mut().expect("kept").1["commonFileCount"] = json!(999);
+            let last = ok(diff(json!({"basePath": base_path, "offset": 4})));
+            assert_eq!(
+                pick(&last, "commonFileCount base head hasMore"),
+                json!([999, side(3, 1), side(4, 1), false])
+            );
+            let sections: Vec<&Value> = last["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|i| &i["section"])
+                .collect();
+            assert_eq!(sections, ["edges.added", "edges.removed"]);
+            // other options or files: compared again, and that one kept instead
+            let checked = ok(diff(
+                json!({"basePath": base_path, "expect": "refactor", "renames": {"app::a": "app::b"}}),
+            ));
+            assert_eq!(
+                pick(&checked, "commonFileCount refactorCheck"),
+                json!([1, {"checked": "call-graph (direct edges)", "ok": true}])
+            );
+            assert_eq!(checked["counts"]["refactorCheck.violations"], 0);
+            let failed = ok(diff(json!({"basePath": base_path, "expect": "refactor"})));
+            assert_eq!(failed["refactorCheck"]["ok"], false);
+            let two = ok(diff(json!({"basePath": other_path, "headPath": base_path})));
+            assert_eq!(pick(&two, "base head"), json!([side(3, 0), side(3, 1)]));
+            assert_eq!(
+                two["items"][2],
+                json!({"section": "edges.added", "item": {"from": "app::f", "to": "app::a", "kind": "call"}})
+            );
+
+            let missing = std::env::temp_dir().join("atlas-mcp-tools-no-such-atlas.json");
+            assert!(tool_error(diff(json!({"basePath": missing}))).contains("no-such-atlas.json"));
+            std::fs::write(&other_path, "{").expect("rewrite");
+            assert!(tool_error(diff(json!({"basePath": other_path}))).contains("diff-other"));
+        });
+        for p in [base_path, other_path] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]
     fn neighbors_page_both_directions_with_every_edge_field() {
         let atlas = context_atlas();
         with_view(&atlas, |view| {
-            let trace = |args: Value| ok(dispatch(&atlas, view, None, "atlas_trace", args));
+            let trace = |args: Value| {
+                ok(dispatch(
+                    &Session::default(),
+                    &atlas,
+                    view,
+                    None,
+                    "atlas_trace",
+                    args,
+                ))
+            };
             assert_eq!(
                 trace(json!({"target": "app::dispatch", "limit": 1})),
                 json!({
-                    "project": "t", "lang": "rust", "commit": "abc", "mode": "neighbors",
+                    "project": "t", "lang": "rust", "commit": "abc", "snapshot": {"commit": "abc"}, "scope": {"crates": ["app"]}, "mode": "neighbors",
                     "target": {"id": "app::dispatch", "name": "dispatch", "file": "src/lib.rs", "line": 1, "crate": "app"},
-                    "inbound": {"total": 2, "offset": 0, "limit": 1, "hasMore": true, "nextOffset": 1,
+                    "inbound": {"direct": 2, "inferred": 0, "total": 2, "offset": 0, "limit": 1, "hasMore": true, "nextOffset": 1,
                                 "edges": [{"from": "app::prod_main", "kind": "spawn", "ctx": [{"to": "c0"}]}]},
-                    "outbound": {"total": 1, "offset": 0, "limit": 1, "hasMore": false, "nextOffset": null,
+                    "outbound": {"direct": 1, "inferred": 0, "total": 1, "completeness": "unknown",
+                                 "offset": 0, "limit": 1, "hasMore": false, "nextOffset": null,
                                  "edges": [{"to": "app::nested", "kind": "call",
                                             "ctx": [{"from": "c0", "to": "c0"}, {"from": "c1", "to": "c1"}]}]},
                 })
@@ -682,7 +1373,9 @@ mod tests {
     fn command_path_follows_call_contexts() {
         let atlas = context_atlas();
         with_view(&atlas, |view| {
-            let trace = |args: Value| dispatch(&atlas, view, None, "atlas_trace", args);
+            let trace = |args: Value| {
+                dispatch(&Session::default(), &atlas, view, None, "atlas_trace", args)
+            };
             let bg = ok(trace(
                 json!({"target": "app::BgImpl::run", "command": "bin:prod"}),
             ));
@@ -809,6 +1502,7 @@ mod tests {
         );
         let out = with_view(&atlas, |view| {
             ok(dispatch(
+                &Session::default(),
                 &atlas,
                 view,
                 None,
@@ -829,8 +1523,8 @@ mod tests {
         assert_eq!(
             dyns,
             [
-                &json!({"to": disk, "kind": "dyn", "conf": "inferred"}),
-                &json!({"to": mem, "kind": "dyn", "conf": "inferred"})
+                &json!({"to": disk, "kind": "dyn", "conf": "inferred", "sites": [{"line": 21, "col": 48}]}),
+                &json!({"to": mem, "kind": "dyn", "conf": "inferred", "sites": [{"line": 21, "col": 48}]})
             ]
         );
         assert!(
@@ -847,12 +1541,19 @@ mod tests {
     fn coverage_summary_counts_the_graph() {
         let atlas = context_atlas();
         let out = with_view(&atlas, |view| {
-            ok(dispatch(&atlas, view, None, "atlas_coverage", json!({})))
+            ok(dispatch(
+                &Session::default(),
+                &atlas,
+                view,
+                None,
+                "atlas_coverage",
+                json!({}),
+            ))
         });
         assert_eq!(
             out,
             json!({
-                "project": "t", "lang": "rust", "commit": "abc", "section": "summary",
+                "project": "t", "lang": "rust", "commit": "abc", "snapshot": {"commit": "abc"}, "scope": {"crates": ["app"]}, "section": "summary",
                 "graph": {
                     "functions": 6, "edges": 5,
                     "edgesByKind": {"call": 2, "mw": 0, "dyn": 2, "chan": 0, "spawn": 1, "net": 0},
@@ -909,7 +1610,14 @@ mod tests {
         let shown = |p: &Path| json!(p.display().to_string());
         with_view(&atlas, |view| {
             let cov = |report: Option<&Path>, args: Value| {
-                ok(dispatch(&atlas, view, report, "atlas_coverage", args))
+                ok(dispatch(
+                    &Session::default(),
+                    &atlas,
+                    view,
+                    report,
+                    "atlas_coverage",
+                    args,
+                ))
             };
             let summary = |p: &Path| cov(Some(p), json!({}))["report"].clone();
             assert_eq!(
@@ -983,7 +1691,7 @@ mod tests {
             }
             assert_eq!(
                 cov(None, json!({"section": "unresolved"})),
-                json!({"project": "t", "lang": "rust", "commit": "abc", "section": "unresolved",
+                json!({"project": "t", "lang": "rust", "commit": "abc", "snapshot": {"commit": "abc"}, "scope": {"crates": ["app"]}, "section": "unresolved",
                        "report": {"status": "not_provided"}})
             );
         });

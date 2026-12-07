@@ -2039,6 +2039,10 @@ fn build_functions(
                     .into()
                 })
             }),
+            end_line: None,
+            unresolved_calls: None,
+            indirect_calls: None,
+            meta: None,
         });
     }
     functions
@@ -2092,6 +2096,7 @@ fn build_edges(
                 via: s.via.clone(),
                 conf,
                 ctx: None,
+                sites: None,
             });
         }
     }
@@ -2680,6 +2685,7 @@ fn extract_compiler(
         schema: atlas_model::SCHEMA.into(),
         repo: repo_of(input),
         index: None,
+        snapshot: None,
         crates,
         base: Base {
             test_coverage: Some(

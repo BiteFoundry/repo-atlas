@@ -96,6 +96,8 @@ int invoke_any(Root* p) { return p->run(); }
             &Extra {
                 cache: Some(&cache),
                 cmake_build: None,
+
+                ..Extra::default()
             },
         )
         .unwrap()
@@ -245,6 +247,8 @@ fn resource_selection_and_ir_outcomes_survive_cache() {
             &Extra {
                 cache: Some(&cache),
                 cmake_build: None,
+
+                ..Extra::default()
             },
         )
         .unwrap()
@@ -565,6 +569,8 @@ int use_req() { return req(1) + brace(); }
     let extra = Extra {
         cache: Some(&cache),
         cmake_build: None,
+
+        ..Extra::default()
     };
     let cold = atlas_cpp::build_with(&options, &extra).unwrap();
     let warm = atlas_cpp::build_with(&options, &extra).unwrap();

@@ -38,6 +38,7 @@ fn build_fixture(root: &Path, cc: &Path, jobs: usize, cache: Option<&Cache>, nam
         &Extra {
             cache,
             cmake_build: None,
+            ..Extra::default()
         },
     )
     .expect("build fixture");

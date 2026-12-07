@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/16";
+const FORMAT: &str = "repo-atlas-cpp-cache/17";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
@@ -107,7 +107,7 @@ impl Cache {
     /// The cache for one checkout: its canonical root and, when CMake configured it, the build
     /// folder.
     pub fn session<'a>(&'a self, scope: &'a Scope, build: Option<&Path>) -> Session<'a> {
-        let build = build.and_then(|b| std::fs::canonicalize(b).ok());
+        let build = build.map(|b| scope.normalize(b));
         Session {
             cache: self,
             scope,
@@ -181,13 +181,15 @@ impl Session<'_> {
     fn hash(&self, path: &Path) -> Option<String> {
         let inside = path.starts_with(&self.scope.root)
             || self.build.as_ref().is_some_and(|b| path.starts_with(b));
-        if inside {
+        // what the parse read: the overlay's file where it has one (a header only it has too)
+        let disk = self.scope.resolve_disk_path(path);
+        if inside || disk != path {
             return self
                 .local
                 .lock()
                 .unwrap()
                 .entry(path.to_path_buf())
-                .or_insert_with(|| file_hash(path))
+                .or_insert_with(|| file_hash(&disk))
                 .clone();
         }
         let mut outside = self.cache.outside.lock().unwrap_or_else(|e| e.into_inner());
@@ -209,10 +211,24 @@ impl Session<'_> {
         put(&self.scope.generated.join("\n"));
         // the public paths decide which header-only copies count as vendored (C3-5, vendored.rs)
         put(&self.scope.public.join("\n"));
+        // what decides the paths of the result and the builtin headers it read
+        put(if self.scope.symlinks_keep {
+            "keep"
+        } else {
+            "resolve"
+        });
+        for (label, dir) in &self.scope.include_roots {
+            put(label.as_deref().unwrap_or_default());
+            put(&dir.to_string_lossy());
+        }
+        let resource = self.scope.clang_resource_dir.as_deref();
+        put(&resource.map(|d| d.to_string_lossy()).unwrap_or_default());
         put(&self.generic(&unit.file.to_string_lossy()));
         put(&self.generic(&unit.dir.to_string_lossy()));
-        for a in &unit.args {
-            put(&self.generic(a));
+        // the arguments clang gets, without the overlay's temporary VFS file: the overlaid
+        // content is in the hashes
+        for a in crate::parse::clang_args_for_scope(unit, self.scope) {
+            put(&self.generic(&a));
         }
         put(&content);
         let k = hex(&h.finalize());
@@ -482,9 +498,7 @@ mod tests {
     fn scope(root: &str) -> Scope {
         Scope {
             root: PathBuf::from(root),
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         }
     }
 
@@ -541,6 +555,85 @@ mod tests {
         let ka = c.session(&a, None).key(&unit).expect("key").path;
         let kb = c.session(&b, None).key(&unit).expect("key").path;
         assert_ne!(ka, kb);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stage 1 scope fields: the symlink mode, the include roots and clang's resource folder
+    /// are in the key; the overlay is there only as the bytes it shows, wherever its VFS file is.
+    #[test]
+    fn the_key_follows_the_scope_and_the_overlaid_bytes() {
+        let dir = std::env::temp_dir().join(format!("atlas-cache-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in [
+            ("base/a.cpp", "int f() { return 1; }\n"),
+            ("ov1/a.cpp", "int f() { return 2; }\n"),
+            ("ov1/new/n.h", "int n();\n"),
+            ("ov2/a.cpp", "int f() { return 2; }\n"),
+            ("ov2/new/n.h", "int n();\n"),
+            ("ov3/a.cpp", "int f() { return 3; }\n"),
+        ] {
+            std::fs::create_dir_all(dir.join(file).parent().expect("parent")).expect("dir");
+            std::fs::write(dir.join(file), text).expect("write");
+        }
+        let c = Cache {
+            dir: dir.join("cache"),
+            salt: String::new(),
+            outside: Mutex::new(HashMap::new()),
+        };
+        let root = dir.join("base");
+        let unit = Unit {
+            file: root.join("a.cpp"),
+            dir: root.clone(),
+            args: vec!["clang++".into(), "-std=c++17".into()],
+            outputs: Vec::new(),
+        };
+        let base = scope(&root.to_string_lossy());
+        let key = |s: &Scope| c.session(s, None).key(&unit).expect("key").path;
+        let changed = [
+            Scope {
+                symlinks_keep: true,
+                ..base.clone()
+            },
+            Scope {
+                include_roots: vec![(Some("ext".into()), dir.join("ext"))],
+                ..base.clone()
+            },
+            Scope {
+                clang_resource_dir: Some(dir.join("resource")),
+                ..base.clone()
+            },
+        ];
+        let mut keys: Vec<_> = changed.iter().map(&key).collect();
+        keys.push(key(&base));
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 4);
+
+        let overlaid = |ov: &str, yaml: &str| Scope {
+            overlay: Some(dir.join(ov)),
+            vfs_overlay: Some(dir.join(yaml)),
+            ..base.clone()
+        };
+        let (one, two) = (overlaid("ov1", "t1.yaml"), overlaid("ov2", "t2.yaml"));
+        assert_eq!(key(&one), key(&two));
+        assert_ne!(key(&one), key(&overlaid("ov3", "t1.yaml")));
+        assert_ne!(key(&one), key(&base));
+
+        // a result that read a header only the overlay has is stored, and found again by the
+        // same bytes in another overlay, not without it
+        let mut tu = Tu {
+            file: "a.cpp".into(),
+            includes: vec![root.join("new/n.h")],
+            ..Tu::default()
+        };
+        let mut session = c.session(&one, None);
+        let k = session.key(&unit).expect("key");
+        session.put(&k, &unit, &mut tu);
+        assert_eq!((session.stats.stored, session.stats.not_stored), (1, 0));
+        let other = c.session(&two, None);
+        assert!(other.get(&other.key(&unit).expect("key")).is_some());
+        let plain = c.session(&base, None);
+        assert!(plain.get(&k).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

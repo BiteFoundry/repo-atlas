@@ -193,7 +193,7 @@ impl<'tu> Collect<'_, 'tu> {
         let rel = self
             .files
             .entry(file.get_path())
-            .or_insert_with_key(|p| scope.relative(&crate::paths::canonical(p)));
+            .or_insert_with_key(|p| scope.relative(p));
         Some(rel.clone())
     }
 
@@ -2030,9 +2030,7 @@ mod tests {
         };
         let scope = Scope {
             root,
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         };
         let tu = {
             let _guard = crate::lock();

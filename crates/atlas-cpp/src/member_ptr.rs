@@ -465,9 +465,7 @@ int pick(V& v, const Row& r) {
         .unwrap();
         let scope = Scope {
             root: crate::paths::simplify(std::fs::canonicalize(&dir).unwrap()),
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         };
         let unit = Unit {
             file: file.clone(),

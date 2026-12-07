@@ -461,6 +461,7 @@ impl Graph {
             conf: (via.is_some() && via != Some("decorator")).then_some(Confidence::Inferred),
             cond: None,
             ctx: None,
+            sites: None,
         };
         let slot = self.edges.entry((from.into(), to.into(), kind.as_str()));
         if edge.conf.is_none() {

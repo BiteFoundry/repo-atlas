@@ -387,6 +387,10 @@ impl GoFile {
             hub: None,
             note: None,
             lib_trait: None,
+            end_line: None,
+            unresolved_calls: None,
+            indirect_calls: None,
+            meta: None,
         }
     }
 }

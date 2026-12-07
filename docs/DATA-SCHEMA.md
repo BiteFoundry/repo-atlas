@@ -9,6 +9,7 @@
 | 데이터 만들기 | `repo-atlas build <cargo workspace 폴더>` (BUILD-GUIDE 2장) | `atlas-data.json` |
 | 검사 | `repo-atlas validate <파일>` | 오류가 있으면 종료 코드 1 |
 | 비교 | `repo-atlas diff <파일> [--base <sha>] [--head <sha>]` | 판정, 영향받는 커맨드, 다시 돌릴 테스트. `--format json`은 10장 형식 |
+| 스냅샷 비교 | `repo-atlas diff-data <base 파일> <head 파일> [--format text\|json] [--renames <json>] [--expect refactor]` | 두 파일의 호출 그래프 차이: 함수(`added`, `removed`, `bodyChanged`, `semanticOnly`), 엣지, 커맨드 도달. 종료 코드 0, `--expect refactor` 위반이면 1, 못 읽으면 2 |
 | 패킹 | `repo-atlas pack <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 묶은 형식(9장)으로 들어감 |
 
 - 패킹은 검사를 먼저 돌리고, 오류가 하나라도 있으면 파일을 만들지 않음
@@ -21,6 +22,7 @@
 |---|---|---|
 | `schema` | 필수 | `"repo-atlas/1"`. 다르면 뷰어가 열지 않음 |
 | `repo` | 필수 | `name`, 선택: `badge`(헤더에 붙는 표시), `example`, `version`, `lang`(소스 언어. 아래) |
+| `snapshot` | 선택 | 이 데이터가 어느 소스 상태인지: `{id, label?, toolVersion?}`. `id`는 `build --snapshot-id`에 준 이름(`P4:14679153`, git sha 등), `label`은 `--snapshot-label`, `toolVersion`은 만든 repo-atlas의 버전. C/C++ 빌드에 `--snapshot-id`를 줄 때만 들어가고, 없는 데이터는 전과 같음. `diff-data`와 MCP 답의 머리글이 그대로 보여 줌 |
 | `index` | 선택 | `repo-atlas build`가 기본이 아닌 cargo feature로 색인했을 때 그 설정: `{features?: [이름], allFeatures?: true, noDefaultFeatures?: true}`. `features`는 `--features`(또는 `atlas.toml`의 `[index]`)에 준 이름을 정렬하고 겹친 것을 뺀 것(`["render", "self-update"]`, `uv-dev/render` 같은 이름도 그대로). 없으면 기본 feature로 색인한 데이터. 히스토리의 모든 스냅샷이 같은 설정. 화면과 엔진은 읽지 않고, `build --append`가 설정이 같은지 볼 때 씀(BUILD-GUIDE 2.7) |
 | `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
 | `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands` |
@@ -58,8 +60,15 @@
 | `hash` | 필수 | `code`의 본문 해시 (5장) |
 | `hub` | 선택 | 공통 유틸이면 `{callers: 호출 지점 수}` |
 | `note` | 선택 | 함수 상세에 보일 메모 |
+| `endLine` | 선택 | 정의가 끝나는 줄(1부터, 그 줄 포함). C/C++ 추출기가 넣음 |
+| `unresolvedCalls` | 선택 | 이 함수 안에서 IR 복원 뒤에도 대상을 정하지 못한 호출 지점 수. C/C++ 추출기가 넣음 |
+| `indirectCalls` | 선택 | 이 함수 안의 간접 호출 지점 중 대상이 하나도 없는 것의 수. C/C++ 추출기가 넣음 |
+| `meta` | 선택 | 언어 심볼 정보: `{access?, qualifiers?, declSite?, overrides?}`. 아래 |
 | `libTrait` | 선택 | 저장소 밖에 정의된 trait의 구현 메서드이면 그 trait의 경로(`core::fmt::Display`). `#[serde(...)]` 속성이 이름으로 적은 함수이면 `serde::Serialize`나 `serde::Deserialize`. 라이브러리 코드가 부르는 함수라 그래프 엣지가 닿지 않아도 됨 |
 
+- `meta.access`: `public`, `protected`, `private`. `meta.qualifiers`: `virtual`, `const`, `static` 같은 한정어 목록. `meta.declSite`: 선언 위치 `{file, line, col?}`(정의와 다른 헤더의 선언). `meta.overrides`: 이 메서드가 재정의하는 기반 메서드 `[{symbol, name}]`(`symbol`은 Clang USR, `name`은 `Base::predict`). 순수 가상 메서드처럼 본문이 없는 기반 메서드는 함수 목록에 없고 이 목록으로만 나타남(MCP `atlas_symbol`의 `declaredOnly`)
+- `unresolvedCalls`와 `indirectCalls`가 둘 다 0이면 그 함수의 나가는 엣지는 색인한 빌드 설정과 범위 안에서 전부(MCP의 `exact_within_scope`), 하나라도 0이 아니면 하한(`lower_bound`), 필드가 없으면 알 수 없음(`unknown`). 들어오는 엣지는 언제나 하한
+- `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`가 없는 데이터는 전과 똑같이 읽히고 검사됨
 - 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
 - `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임. 그래도 한 파일 안에서 겹치면(두 함수 안에 따로 둔 `struct Visitor`의 같은 trait 구현 등) 둘째부터 적힌 차례대로 `#2`, `#3`을 붙임
 - `name`은 `Type::method`나 함수 이름. 같은 이름이 여럿이면 trait 메서드는 뒤에 trait을, 나머지는 앞에 모듈을 붙임(`build::execute`)
@@ -73,14 +82,43 @@
 
 ## 4. 엣지, 커맨드
 
-**엣지 (edge)**: `{from, to, kind, cond?, via?, conf?, ctx?}`
+**엣지 (edge)**: `{from, to, kind, cond?, via?, conf?, ctx?, sites?}`
 - `kind`: `call`, `mw`, `dyn`, `chan`, `spawn`, `net`
 - `cond`는 같은 호출자·대상·종류의 모든 지점을 감싸는 공통 조건이다. 중첩된 조건은 바깥쪽부터 `[outer] && [inner]`처럼 표시한다. 공통 조건이 없으면 생략한다. 같은 함수를 직접 호출하고 스레드에서도 실행하면 `call`과 `spawn` 엣지가 각각 기록된다.
 - `via`: 연결의 근거를 표시하는 이름. `flush 채널 ⇢`는 채널을 통한 전달을, `implicit Drop`은 해당 함수에서 소유한 값이 정상 종료 또는 언와인드 경로에서 정리될 수 있음을 나타낸다. 소멸 호출은 `kind: "call"`, `conf: "inferred"`로 저장한다. `MIR call`은 stable MIR에서 확인한 직접 호출을 나타낸다.
 - `conf`: 타입으로 확정하지 못한 엣지면 `"inferred"`
 - `ctx`는 공용 함수가 전달받은 채널이나 trait 구현에 따라 다음 호출이 달라질 때 사용한다. 예를 들어 호출자의 엣지에 `[{"to":"c0"}]`가 있으면 도착 함수에 `c0`로 들어간다. 그 함수에서 `[{"from":"c0"}]`인 엣지는 따라갈 수 있고 `[{"from":"c1"}]`인 엣지는 제외된다. 이름은 각 함수 안에서만 의미가 있다.
 - 문맥을 모르는 진입점에서는 가능한 경로를 보수적으로 유지한다. `ctx`가 없는 기존 엣지는 그대로 따라가며 도착 함수는 기본 상태에서 시작한다. 같은 함수를 서로 다른 문맥으로 방문할 수 있으므로 순회를 구현할 때는 함수 ID와 문맥을 함께 기록한다.
+- `sites`: 이 엣지의 호출 지점 `[{line, col?}]`. `from` 함수의 파일 안 위치이고 줄, 칸 순으로 정렬해 겹친 것을 뺌. 위치를 모르면 필드가 없음. C/C++ 추출기가 넣고, `diff-data`의 `edges.added`/`removed`와 MCP `atlas_trace`가 그대로 보여 줌. 엣지의 같고 다름은 `(from, to, kind)`로만 보므로 `sites`, `via`, `conf`, `ctx`만 바뀐 엣지는 `diff-data`의 `edgeMetadataChanged`에만 세어짐
 - 촌수의 간접 판정은 `chan`, `spawn`, `net`을 건널 때
+
+**`via` 값**: 화면에 그대로 보이는 글이라 고정 값과 이름을 끼운 값이 섞여 있음. `<…>`는 소스의 이름
+
+| 값 | 만드는 곳 | 뜻 |
+|---|---|---|
+| (없음) | 전부 | 소스에 적힌 직접 호출 |
+| `mono` | C/C++, Rust | 소스가 아니라 컴파일러가 인스턴스화한 코드(LLVM IR, 단형화 결과)에서 찾은 호출 |
+| `template receiver` | C/C++ | 템플릿 인자 타입의 메서드 호출 |
+| `implicit dtor` | C/C++ | 범위를 벗어나거나 임시 값이 없어질 때 불리는 소멸자 |
+| `<표> 표`, `<이름> 콜백`, `<이름> 함수 포인터` | C/C++ | 함수 포인터 표, 콜백 인자, 함수 포인터 변수를 거친 간접 호출 |
+| `<구조체>.<필드>` | C/C++ | 멤버 함수 포인터나 함수 포인터 필드를 거친 호출 |
+| `<이름> 채널 ⇢` | C/C++, Rust | 채널이나 큐로 넘긴 값을 받는 쪽 |
+| `cpython`, `pybind11`, `ctypes`, `py embed` | C/C++ ↔ Python 다리 | 확장 모듈 등록, ctypes 호출, 내장 인터프리터 |
+| `tcl file`, `tcl eval` | C/C++ ↔ Tcl 다리 | Tcl 스크립트 실행 |
+| `MIR call`, `MIR dyn closure` | Rust | stable MIR에서 확인한 호출 |
+| `implicit Drop` | Rust | 소유한 값이 정리될 때 불리는 `Drop` |
+| `spawn evidence` | Rust | 스레드나 태스크로 실행한 근거 |
+| `vtable as <trait>`, `unsize as <trait>` | Rust | trait 객체로 바뀐 타입의 구현 |
+| `std bound(<trait>) <타입>` | Rust | 표준 라이브러리 제네릭이 trait 경계로 부르는 구현 |
+| `fn pointer table` | Rust | 함수 포인터 표 |
+| `const <이름>`, `static <이름>` | Rust | 상수나 static 초기값에 든 함수 |
+| `callback <패키지>::<메서드>` | Rust | 외부 crate에 넘긴 콜백 |
+| `log::<매크로>!`, `log::logger` | Rust | 로그 매크로가 부르는 `Log` 구현 |
+| `clap value_parser` | Rust | clap이 부르는 값 파서 |
+| `gRPC <이름> ⇢`, `CLI <이름> ⇢`, `<동사> <경로> ⇢`, `bin:<이름>` | Rust | 네트워크나 프로세스 경계를 건너는 연결 |
+| `http`, `tauri invoke`, `ts callback`, `ts spawn` | TypeScript | fetch, Tauri 명령, 콜백, 비동기 실행 |
+
+Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새 값이 생겨도 읽는 쪽은 `via`를 글로만 다루고, MCP 안내문이 뜻을 정해 둔 것은 `mono`뿐
 
 단일 스냅샷의 `report.inferredEdges`는 `atlas-data.json`에서
 `jq '[.base.edges[] | select(.conf == "inferred")] | length'`로 검산한다.
@@ -196,6 +234,7 @@
 - 예시 데이터: 함수 58개, 커밋 5개. 원본 62KB, 패킹해 넣은 크기 16KB
 - 1.2M줄 규모 추정은 BUILD-GUIDE 3장. 소스 코드가 대부분을 차지함
 - `pack`은 이 JSON을 그대로 넣지 않고 묶은 형식(`atlas_model::packed`)으로 넣음. 이 문서의 JSON 형식(repo-atlas/1)과 `validate`, `diff`는 그대로
+  - 묶은 형식에 일부러 넣지 않는 것: 함수의 `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`와 엣지의 `sites`. 화면이 쓰지 않는 리팩터링용 정보라서 빼며, 묶은 것을 다시 풀면 이 필드들은 없음. `snapshot`은 들어감. 이 정보가 필요한 `diff-data`와 MCP는 `atlas-data.json`을 읽음
   - 머리글의 판 번호: 3(2에서 함수 열에 `doc`을, 3에서 `libTrait`을 더함). 페이지는 자기 엔진을 함께 담으므로 다른 판을 읽을 일이 없음
   - 구조: 문자열 표 하나와, base와 커밋마다의 함수, 엣지, 커맨드 목록을 문자열 번호의 열 배열로. 나머지(저장소, crate, 커밋 머리, 테스트, 결합, 정책, ui)는 JSON. gzip 후 base64
   - 코드 본문: 함수 256개씩 묶어 묶음마다 gzip 후 base64. 화면은 그 묶음의 함수를 처음 보여 줄 때 풂

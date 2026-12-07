@@ -1626,6 +1626,7 @@ impl Flow<'_, '_> {
                     via: (!via.is_empty()).then(|| via.into()),
                     conf: inferred.then_some(Confidence::Inferred),
                     ctx: None,
+                    sites: None,
                 },
             );
         }

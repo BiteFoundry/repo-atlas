@@ -2506,6 +2506,7 @@ fn binary_spawn_resets_program_before_entering_the_child_main() {
         ctx: None,
         cond: None,
         conf: None,
+        sites: None,
     })
     .collect();
     attach_edge_contexts(

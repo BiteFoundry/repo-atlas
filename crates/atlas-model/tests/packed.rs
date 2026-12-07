@@ -31,7 +31,7 @@ fn round_trip() {
         let (structure, code) = encode(&atlas);
         assert_eq!(
             decode_with_code(&structure, &code).unwrap(),
-            atlas,
+            strip_unpacked(&atlas),
             "{name}"
         );
         // without the code part: everything but the bodies, and the bodies by number
@@ -133,4 +133,78 @@ fn bodies_across_chunks() {
     }
     // a chunk is checked against its own lengths
     assert!(c.add(2, chunks[1].to_vec()).is_err() || chunks[1].len() == chunks[2].len());
+}
+
+fn strip_unpacked(atlas: &Atlas) -> Atlas {
+    let mut a = atlas.clone();
+    let clear_fn = |f: &mut atlas_model::schema::Function| {
+        f.end_line = None;
+        f.unresolved_calls = None;
+        f.indirect_calls = None;
+        f.meta = None;
+    };
+    let clear_edge = |e: &mut atlas_model::schema::Edge| {
+        e.sites = None;
+    };
+    for f in &mut a.base.functions {
+        clear_fn(f);
+    }
+    for e in &mut a.base.edges {
+        clear_edge(e);
+    }
+    if let Some(commits) = &mut a.commits {
+        for c in commits {
+            if let Some(delta) = &mut c.delta {
+                if let Some(df) = &mut delta.functions {
+                    if let Some(v) = &mut df.added {
+                        v.iter_mut().for_each(clear_fn);
+                    }
+                    if let Some(v) = &mut df.modified {
+                        v.iter_mut().for_each(clear_fn);
+                    }
+                }
+                if let Some(de) = &mut delta.edges
+                    && let Some(v) = &mut de.added
+                {
+                    v.iter_mut().for_each(clear_edge);
+                }
+            }
+        }
+    }
+    a
+}
+
+#[test]
+fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
+    use atlas_model::schema::{CallSite, DeclSite, OverrideRef, SnapshotMeta, SymbolMeta};
+    let mut atlas = Atlas::from_json(FIXTURES[0].1).unwrap();
+    atlas.snapshot = Some(SnapshotMeta {
+        id: "P4:14679153".into(),
+        label: Some("post-fix".into()),
+        tool_version: Some("0.2.0".into()),
+    });
+    atlas.base.functions[0].end_line = Some(42);
+    atlas.base.functions[0].unresolved_calls = Some(1);
+    atlas.base.functions[0].indirect_calls = Some(0);
+    atlas.base.functions[0].meta = Some(SymbolMeta {
+        access: Some("public".into()),
+        qualifiers: Some(vec!["virtual".into()]),
+        decl_site: Some(DeclSite {
+            file: "inc/a.h".into(),
+            line: 3,
+            col: Some(2),
+        }),
+        overrides: Some(vec![OverrideRef {
+            symbol: "c:@F@base#".into(),
+            name: "Base::f".into(),
+        }]),
+    });
+    atlas.base.edges[0].sites = Some(vec![CallSite {
+        line: 10,
+        col: Some(5),
+    }]);
+    let (structure, code) = encode(&atlas);
+    let decoded = decode_with_code(&structure, &code).unwrap();
+    assert_eq!(decoded.snapshot, atlas.snapshot);
+    assert_eq!(decoded, strip_unpacked(&atlas));
 }

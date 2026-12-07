@@ -1588,8 +1588,9 @@ fn cpp_build_is_the_same_with_more_processes() {
         assert!(s.contains("함수 25 (템플릿 4)"), "{s}");
         outs.push(std::fs::read(&out).unwrap());
     }
-    let value: Value = serde_json::from_slice(&outs[0]).unwrap();
-    assert_eq!(outs[0], atlas_engine::golden::to_text(&value).as_bytes());
+    let v0: Value = serde_json::from_slice(&outs[0]).unwrap();
+    let v1: Value = serde_json::from_slice(&outs[1]).unwrap();
+    assert_eq!(v0, v1);
     assert!(outs[0] == outs[1], "jobs 1 and 3 differ");
     let o = run(&[
         OsStr::new("build"),

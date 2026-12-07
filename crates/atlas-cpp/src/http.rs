@@ -406,7 +406,7 @@ impl Reader<'_> {
         if let Some(r) = self.files.get(&path) {
             return r.clone();
         }
-        let r = self.scope.relative(&crate::paths::canonical(&path));
+        let r = self.scope.relative(&path);
         self.files.insert(path, r.clone());
         r
     }
@@ -1990,6 +1990,7 @@ fn net_edges(
                     via: Some(via),
                     conf: Some(Confidence::Inferred),
                     ctx: None,
+                    sites: None,
                 });
             }
         }

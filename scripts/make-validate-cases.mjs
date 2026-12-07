@@ -99,6 +99,28 @@ add('fn_unreachable beside fn_library_called', d => {
   F(d).push(Object.assign(fn('d', 'Item::fmt', 'b', 'fn fmt(&self) {}'), { libTrait: 'core::fmt::Display' }), fn('o', 'orphan', 'b', 'fn orphan() {}'));
 }, [], ['fn_unreachable'], ['fn_library_called']);
 add('field_type_invalid (libTrait)', d => { F(d).push(Object.assign(fn('d', 'Item::fmt', 'b', 'fn fmt(&self) {}'), { libTrait: 7 })); }, ['field_type_invalid'], ['fn_unreachable']);
+// stage 1 optional refactoring metadata fields
+add('stage1 optional metadata ok', d => {
+  d.snapshot = { id: 'P4:14679153', label: 'post-fix', toolVersion: '0.2.0' };
+  Object.assign(F(d)[0], {
+    endLine: 10,
+    unresolvedCalls: 0,
+    indirectCalls: 0,
+    meta: {
+      access: 'public',
+      qualifiers: ['virtual', 'const'],
+      declSite: { file: 'include/a.h', line: 4, col: 3 },
+      overrides: [{ symbol: 'c:@S@Base@F@handle#', name: 'Base::handle' }],
+    },
+  });
+  d.base.edges[0].sites = [{ line: 3, col: 5 }];
+}, []);
+add('field_type_invalid (snapshot and stage1 metadata)', d => {
+  d.snapshot = { id: 123 };
+  F(d)[0].endLine = '10';
+  F(d)[0].meta = { overrides: [{ symbol: 'u', name: 7 }] };
+  d.base.edges[0].sites = [{ line: 'bad' }];
+}, ['field_type_invalid', 'field_type_invalid', 'field_type_invalid', 'field_type_invalid']);
 // an edge added before its target exists stays in the list and is not reported as removable twice
 add('edge_to_unknown, then added', d => {
   delta(d).edges = { added: [{ from: 'w', to: 'late', kind: 'call' }] };

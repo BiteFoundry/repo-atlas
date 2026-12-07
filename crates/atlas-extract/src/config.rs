@@ -80,6 +80,18 @@ pub struct CppConfig {
     /// variable registering a function (gtest, Catch2 and doctest are found without it)
     #[serde(default)]
     pub test_macros: Vec<String>,
+    /// how symlinks are handled during path normalization: `"resolve"` (default) or `"keep"`
+    pub symlinks: Option<String>,
+    /// additional source roots outside the repository (`"dir"` or `"label=dir"`)
+    #[serde(default)]
+    pub include_roots: Vec<String>,
+    /// prefix rewrites applied to compile_commands paths (`"from=to"`)
+    #[serde(default)]
+    pub path_map: Vec<String>,
+    /// explicit Clang builtin resource directory (`-resource-dir`)
+    pub clang_resource_dir: Option<String>,
+    /// optional comment labels prioritized for function summaries (e.g. `["ABSTRACT:", "PURPOSE:"]`)
+    pub summary_labels: Option<Vec<String>>,
 }
 
 /// `[index]`: the cargo feature options for indexing, as on cargo's command line.

@@ -1,6 +1,6 @@
 //! One translation unit through libclang: the function definitions in repository files, the calls
 //! in their bodies and the virtual methods they override. What a worker process sends back.
-use crate::{paths::canonical, sfinae};
+use crate::sfinae;
 use atlas_extract::mono_ir::{self, Lang, UnitIr};
 use clang::{
     Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage, StorageClass, TemplateArgument,
@@ -27,9 +27,9 @@ pub struct Unit {
 }
 
 /// What the parser is told about the repository.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Scope {
-    /// the repository folder, canonical
+    /// the repository folder, normalized (canonical unless `symlinks_keep` is set)
     pub root: PathBuf,
     /// path prefixes relative to the root whose definitions are left out
     pub exclude: Vec<String>,
@@ -42,13 +42,63 @@ pub struct Scope {
     /// (`vendored.rs`)
     #[serde(default)]
     pub public: Vec<String>,
+    /// preserve symlink paths instead of resolving them via `std::fs::canonicalize`
+    #[serde(default)]
+    pub symlinks_keep: bool,
+    /// extra source roots outside `root`, with optional label (`@label/...`)
+    #[serde(default)]
+    pub include_roots: Vec<(Option<String>, PathBuf)>,
+    /// overlay directory shadowing files under `root` without mutating the base checkout
+    #[serde(default)]
+    pub overlay: Option<PathBuf>,
+    /// generated Clang `-ivfsoverlay` YAML path for the active overlay
+    #[serde(default)]
+    pub vfs_overlay: Option<PathBuf>,
+    /// explicit or auto-detected Clang builtin resource directory (`-resource-dir`)
+    #[serde(default)]
+    pub clang_resource_dir: Option<PathBuf>,
+    /// optional comment labels prioritized for function summaries
+    #[serde(default)]
+    pub summary_labels: Option<Vec<String>>,
 }
 
 impl Scope {
-    /// The path relative to the root of a file inside the repository and not excluded, with `/`.
-    /// Windows paths also match in another case or form (`\\?\`, `/`): [`crate::paths::relative`].
-    pub fn relative(&self, canonical: &Path) -> Option<String> {
-        let rel = crate::paths::relative_to(&self.root, canonical)?;
+    /// Normalizes a raw path according to this scope's symlink mode (always stripping Windows `\\?\`).
+    pub fn normalize(&self, path: &Path) -> PathBuf {
+        crate::paths::normalize_path(path, self.symlinks_keep)
+    }
+
+    /// Resolves a file path through the active overlay if an overlaid copy exists.
+    pub fn resolve_disk_path(&self, path: &Path) -> PathBuf {
+        crate::vfs::resolve_disk_path(&self.root, self.overlay.as_deref(), path)
+    }
+
+    /// Reads a source/header file through the active overlay when present.
+    pub fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(self.resolve_disk_path(path))
+    }
+
+    /// Checks whether a source/header file exists in either the overlay or the base checkout.
+    pub fn exists(&self, path: &Path) -> bool {
+        self.resolve_disk_path(path).is_file()
+    }
+
+    /// The path relative to the root (or an `--include-root` as `@label/...`) of a file inside
+    /// scope and not excluded, with `/`. Normalizes `raw` internally according to `symlinks_keep`.
+    pub fn relative(&self, raw: &Path) -> Option<String> {
+        let norm = self.normalize(raw);
+        let rel = if let Some(r) = crate::paths::relative_to(&self.root, &norm) {
+            r
+        } else {
+            self.include_roots.iter().find_map(|(label, dir)| {
+                let sub = crate::paths::relative_to(dir, &norm)?;
+                if sub.is_empty() {
+                    return None;
+                }
+                let prefix = crate::vfs::include_root_prefix(label.as_deref(), dir);
+                Some(format!("{prefix}/{sub}"))
+            })?
+        };
         if rel.is_empty() || self.excluded(&rel) {
             return None;
         }
@@ -67,8 +117,8 @@ impl Scope {
     }
 
     /// [`Scope::relative`] for a file whose functions are shown: not generated code.
-    pub fn shown(&self, canonical: &Path) -> Option<String> {
-        self.relative(canonical)
+    pub fn shown(&self, raw: &Path) -> Option<String> {
+        self.relative(raw)
             .filter(|r| !self.generated.iter().any(|g| r.ends_with(g.as_str())))
     }
 }
@@ -208,6 +258,21 @@ pub struct Def {
     /// specialized template receiver bindings observed at call sites in this body
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub template_bindings: Vec<TemplateBinding>,
+    /// C++ qualifiers (`virtual`, `pure`, `static`, `const`, `noexcept`; excludes `override`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualifiers: Vec<String>,
+    /// member accessibility (`public` | `protected` | `private`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    /// canonical declaration location `(rel_file, line, col)` when distinct from this definition
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decl_site: Option<(String, u32, u32)>,
+    /// directly overridden base methods as `(usr, qualified_name)`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub override_refs: Vec<(String, String)>,
+    /// unresolved call locations inside this definition (merged across TUs by `At` set-union)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_at: Vec<At>,
 }
 
 /// A virtual method declared in a repository file and what it overrides, for the chain of
@@ -385,7 +450,9 @@ pub fn clang_args(unit: &Unit) -> Vec<String> {
         } else {
             unit.dir.join(p)
         };
-        p == unit.file || std::fs::canonicalize(&p).ok() == std::fs::canonicalize(&unit.file).ok()
+        p == unit.file
+            || crate::paths::normalize_path(&p, false)
+                == crate::paths::normalize_path(&unit.file, false)
     };
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -434,6 +501,49 @@ pub fn clang_args(unit: &Unit) -> Vec<String> {
     fixed
 }
 
+/// Stable clang arguments for `unit` under `scope` (shared by libclang, IR, PCH, and cache keys).
+/// Excludes transient `-ivfsoverlay` temp paths.
+pub fn clang_args_for_scope(unit: &Unit, scope: &Scope) -> Vec<String> {
+    let mut args = clang_args(unit);
+    // F3: the builtin headers of the clang that parses, unless the command names its own
+    if !args
+        .iter()
+        .any(|a| a == "-resource-dir" || a.starts_with("-resource-dir="))
+        && let Some(dir) = scope
+            .clang_resource_dir
+            .clone()
+            .or_else(detect_resource_dir)
+    {
+        args.push("-resource-dir".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args
+}
+
+/// What `clang -print-resource-dir` says, for the clang beside libclang; asked once.
+pub fn detect_resource_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let out = Command::new(driver("clang")?)
+            .arg("-print-resource-dir")
+            .output()
+            .ok()?;
+        let dir = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !dir.trim().is_empty()).then(|| PathBuf::from(dir.trim()))
+    })
+    .clone()
+}
+
+/// Clang arguments including transient tail flags (such as `-ivfsoverlay`) for actual invocation.
+pub fn clang_args_with_tail(unit: &Unit, scope: &Scope) -> Vec<String> {
+    let mut args = clang_args_for_scope(unit, scope);
+    if let Some(vfs) = &scope.vfs_overlay {
+        args.push("-ivfsoverlay".into());
+        args.push(vfs.to_string_lossy().into_owned());
+    }
+    args
+}
+
 fn absolute(dir: &Path, p: &str) -> String {
     let path = Path::new(p);
     if path.is_absolute() {
@@ -465,13 +575,13 @@ impl Parser {
         let mut prof = Profile::start(unit);
         let index = Index::new(&self.clang, false, false);
         let shown = scope
-            .relative(&canonical(&unit.file))
+            .relative(&unit.file)
             .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
         let mut tu = Tu {
             file: shown,
             ..Tu::default()
         };
-        let args = clang_args(unit);
+        let args = clang_args_with_tail(unit, scope);
         // relative paths in the arguments and #include are relative to the command's folder;
         // libclang reads them against the process's, so the unit is parsed by absolute paths
         let parsed = index
@@ -498,7 +608,7 @@ impl Parser {
                     let at = loc
                         .file
                         .map(|f| {
-                            let p = canonical(&f.get_path());
+                            let p = scope.normalize(&f.get_path());
                             let shown = scope
                                 .relative(&p)
                                 .unwrap_or_else(|| p.to_string_lossy().into_owned());
@@ -538,6 +648,7 @@ impl Parser {
             base_arguments: HashMap::new(),
             poly: crate::poly::Collect::new(scope),
             external_template_cb: false,
+            unresolved: Vec::new(),
         };
         // Base specializations bind typed lambda parameters even without a direct caller.
         let mut functions = Vec::new();
@@ -753,6 +864,8 @@ struct Walker<'a, 'tu> {
     poly: crate::poly::Collect<'a, 'tu>,
     /// a standard algorithm runs a repository lambda or functor: only IR shows the call
     external_template_cb: bool,
+    /// where the calls of the function being read stay unresolved (`Def::unresolved_at`)
+    unresolved: Vec<At>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,7 +952,7 @@ pub(crate) fn visit_decls<'tu>(
                     let in_repo = l.get_expansion_location().file.is_some_and(|f| {
                         *system_in_repo
                             .entry(f.get_path())
-                            .or_insert_with_key(|p| scope.shown(&canonical(p)).is_some())
+                            .or_insert_with_key(|p| scope.shown(p).is_some())
                     });
                     if in_repo {
                         EntityVisitResult::Recurse
@@ -891,7 +1004,7 @@ impl<'tu> Walker<'_, 'tu> {
         let path = e.get_location()?.get_expansion_location().file?.get_path();
         self.files
             .entry(path)
-            .or_insert_with_key(|path| self.scope.shown(&canonical(path)))
+            .or_insert_with_key(|path| self.scope.shown(path))
             .as_deref()
     }
 
@@ -1054,6 +1167,53 @@ impl<'tu> Walker<'_, 'tu> {
             self.poly.function(e);
         }
         self.calls(e, &mut calls, &mut template_bindings);
+        let unresolved_at = std::mem::take(&mut self.unresolved);
+        let access = e.get_accessibility().map(|a| {
+            match a {
+                clang::Accessibility::Public => "public",
+                clang::Accessibility::Protected => "protected",
+                clang::Accessibility::Private => "private",
+            }
+            .to_string()
+        });
+        let qualifiers = [
+            (e.is_virtual_method(), "virtual"),
+            (e.is_pure_virtual_method(), "pure"),
+            (
+                e.is_static_method() || e.get_storage_class() == Some(clang::StorageClass::Static),
+                "static",
+            ),
+            (e.is_const_method(), "const"),
+            (
+                e.get_exception_specification()
+                    == Some(clang::ExceptionSpecification::BasicNoexcept),
+                "noexcept",
+            ),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, q)| q.to_string())
+        .collect();
+        // the declaration clang calls canonical (the first one), when it is not this definition
+        let canon = e.get_canonical_entity();
+        let decl_site = (canon != e)
+            .then(|| self.file_of(&canon))
+            .flatten()
+            .map(|f| (f, at_of(&canon)))
+            .filter(|(f, at)| (f.as_str(), at.line) != (file.as_str(), s.line))
+            .map(|(f, at)| (f, at.line, at.col));
+        let mut override_refs: Vec<(String, String)> = e
+            .get_overridden_methods()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| {
+                let mut name = scope_of(&m).0;
+                name.push(plain_name(&m.get_name()?));
+                Some((origin(m).get_usr()?.0, name.join("::")))
+            })
+            .collect();
+        override_refs.sort();
+        override_refs.dedup();
         let mut implicit_dtors = Vec::new();
         let mut dead_dtors = Vec::new();
         if !self.tu.c {
@@ -1094,6 +1254,11 @@ impl<'tu> Walker<'_, 'tu> {
             implicit_dtors,
             dead_dtors,
             template_bindings,
+            qualifiers,
+            access,
+            decl_site,
+            override_refs,
+            unresolved_at,
         });
     }
 
@@ -1267,13 +1432,14 @@ impl<'tu> Walker<'_, 'tu> {
                     continue;
                 }
                 self.tu.sites.unresolved += 1;
+                self.unresolved.push(at);
                 if matches!(found, Dependent::TypeParam) {
                     self.tu.sites.type_param += 1;
                 }
                 let file = c
                     .get_location()
                     .and_then(|l| l.get_expansion_location().file)
-                    .and_then(|f| self.scope.relative(&canonical(&f.get_path())))
+                    .and_then(|f| self.scope.relative(&f.get_path()))
                     .unwrap_or_default();
                 let name = called_name(&c).unwrap_or_else(|| format!("{}:{}", at.line, at.col));
                 self.tu
@@ -4102,9 +4268,7 @@ mod tests {
         let root = std::fs::canonicalize(&dir).expect("canonical");
         let scope = Scope {
             root: root.clone(),
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         };
         let file = std::fs::canonicalize(&file).expect("canonical source");
         let u = Unit {
@@ -4357,8 +4521,7 @@ int use() {
         let scope = Scope {
             root: PathBuf::from("/repo"),
             exclude: vec!["vendor/".into()],
-            generated: vec![],
-            public: vec![],
+            ..Scope::default()
         };
         let mut tu = Tu {
             includes: vec!["/repo/main.cpp".into(), "/external/vendor/x.h".into()],
@@ -4467,9 +4630,7 @@ int use() {
         let root = std::fs::canonicalize(&dir).expect("canonical");
         let scope = Scope {
             root: root.clone(),
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         };
         let u = Unit {
             file: std::fs::canonicalize(&source).expect("canonical source"),
@@ -4527,9 +4688,7 @@ int use() {
         let root = std::fs::canonicalize(&dir).expect("canonical");
         let scope = Scope {
             root: root.clone(),
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         };
         let u = Unit {
             file: std::fs::canonicalize(&source).expect("canonical source"),

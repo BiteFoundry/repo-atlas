@@ -438,6 +438,11 @@ mod tests {
                     implicit_dtors: Vec::new(),
                     dead_dtors: Vec::new(),
                     template_bindings: Vec::new(),
+                    qualifiers: Vec::new(),
+                    access: None,
+                    decl_site: None,
+                    override_refs: Vec::new(),
+                    unresolved_at: Vec::new(),
                 },
                 units: units.to_vec(),
                 calls: Vec::new(),
@@ -472,6 +477,7 @@ mod tests {
             via: None,
             conf: None,
             ctx: None,
+            sites: None,
         };
         let mut edges: Vec<Edge> = [
             (0, 4, EdgeKind::Call),
@@ -629,6 +635,11 @@ mod tests {
                     implicit_dtors: Vec::new(),
                     dead_dtors: Vec::new(),
                     template_bindings: Vec::new(),
+                    qualifiers: Vec::new(),
+                    access: None,
+                    decl_site: None,
+                    override_refs: Vec::new(),
+                    unresolved_at: Vec::new(),
                 },
                 units: vec![unit],
                 calls: Vec::new(),
@@ -647,6 +658,7 @@ mod tests {
                 via: None,
                 conf: None,
                 ctx: None,
+                sites: None,
             })
             .collect();
         let mut report = BuildReport::default();

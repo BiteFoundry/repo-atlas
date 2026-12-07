@@ -206,7 +206,7 @@ impl<'tu> Reader<'_, 'tu> {
         let path = e.get_location()?.get_expansion_location().file?.get_path();
         self.files
             .entry(path)
-            .or_insert_with_key(|p| self.scope.shown(&crate::paths::canonical(p)))
+            .or_insert_with_key(|p| self.scope.shown(p))
             .as_deref()
     }
 

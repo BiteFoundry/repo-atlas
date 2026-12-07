@@ -21,6 +21,7 @@ pub mod cache;
 pub mod cli;
 pub mod compdb;
 mod context;
+pub mod extract_meta;
 pub mod history;
 pub mod http;
 pub mod indirect;
@@ -37,12 +38,13 @@ pub mod tcl_bridge;
 pub mod tests_api;
 mod tpl_inst;
 pub mod vendored;
+pub mod vfs;
 
 use anyhow::{Context, bail};
 use atlas_extract::config::Config;
 use atlas_model::schema::{
-    Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeContext, EdgeKind, Function,
-    Hub, Policy, Repo,
+    Atlas, Base, BaseCommit, CallSite, Command, Confidence, Crate, Edge, EdgeContext, EdgeKind,
+    Function, Hub, Policy, Repo, SnapshotMeta,
 };
 use indexmap::{IndexMap, IndexSet};
 use parse::{Call, Def, FnKind, ImplicitDtor, Scope, Sites, TemplateBinding, Tu, Unit};
@@ -341,7 +343,7 @@ fn parse_all(
 ) -> anyhow::Result<()> {
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
-        let pch = pch::prepare(units);
+        let pch = pch::prepare(units, scope);
         return parse_here(scope, pch.units.as_ref(), &mut |i, mut tu| {
             pch.includes(i, &mut tu.includes);
             done(i, tu);
@@ -387,7 +389,7 @@ fn parse_all(
     let (results, built) = std::thread::scope(|s| {
         let producer = s.spawn(|| {
             let _producing = ProducerGuard(queue, cv);
-            pch::build(units, &publish)
+            pch::build(units, scope, &publish)
         });
         let handles: Vec<_> = (0..jobs)
             .map(|_| {
@@ -786,7 +788,7 @@ fn select_units(
     build: Option<&Path>,
 ) -> (Vec<(String, Unit)>, usize) {
     let total = all.len();
-    let build = build.and_then(|b| std::fs::canonicalize(b).ok().map(paths::simplify));
+    let build = build.map(|b| scope.normalize(b));
     let mut out: Vec<(String, Unit)> = all
         .into_iter()
         .filter(|u| build.as_ref().is_none_or(|b| !paths::within(&u.file, b)))
@@ -839,6 +841,13 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
 pub struct Extra<'a> {
     pub cache: Option<&'a cache::Cache>,
     pub cmake_build: Option<PathBuf>,
+    pub snapshot_id: Option<String>,
+    pub snapshot_label: Option<String>,
+    pub symlinks_keep: Option<bool>,
+    pub include_roots: Vec<String>,
+    pub path_map: Vec<String>,
+    pub overlay: Option<PathBuf>,
+    pub clang_resource_dir: Option<PathBuf>,
 }
 
 /// [`build`] with a parse cache: units whose result is in the cache are not parsed. The data is
@@ -847,12 +856,32 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let mut times = Vec::new();
     let t = Instant::now();
     libclang_available().map_err(|e| anyhow::anyhow!(e))?;
-    let root = std::fs::canonicalize(&o.dir)
-        .map(paths::simplify)
-        .with_context(|| format!("{} 폴더가 없음", o.dir.display()))?;
     let cpp = o.config.cpp.clone().unwrap_or_default();
+    let symlinks_keep = extra
+        .symlinks_keep
+        .unwrap_or_else(|| cpp.symlinks.as_deref() == Some("keep"));
+    if !o.dir.is_dir() {
+        bail!("{} 폴더가 없음", o.dir.display());
+    }
+    let root = paths::normalize_path(&o.dir, symlinks_keep);
     let mut exclude = o.config.exclude.clone();
     exclude.extend(cpp.exclude.iter().cloned());
+    let mut raw_include_roots = cpp.include_roots.clone();
+    raw_include_roots.extend(extra.include_roots.iter().cloned());
+    let include_roots = vfs::parse_include_roots(&raw_include_roots, symlinks_keep)?;
+    let mut raw_path_map = cpp.path_map.clone();
+    raw_path_map.extend(extra.path_map.iter().cloned());
+    let path_map = vfs::PathMap::parse(&raw_path_map)?;
+    let overlay = extra
+        .overlay
+        .as_deref()
+        .map(|p| paths::normalize_path(p, symlinks_keep));
+    let overlay_vfs = vfs::OverlayVfs::prepare(&root, overlay.as_deref())?;
+    let clang_resource_dir = extra
+        .clang_resource_dir
+        .clone()
+        .or_else(|| cpp.clang_resource_dir.as_deref().map(PathBuf::from))
+        .or_else(parse::detect_resource_dir);
     let scope = Scope {
         root: root.clone(),
         exclude,
@@ -861,6 +890,12 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
             .clone()
             .unwrap_or_else(|| vec![".pb.h".into(), ".pb.cc".into()]),
         public: Vec::new(),
+        symlinks_keep,
+        include_roots,
+        overlay,
+        vfs_overlay: overlay_vfs.yaml_path().map(Path::to_path_buf),
+        clang_resource_dir,
+        summary_labels: cpp.summary_labels.clone(),
     };
     let given = o
         .compile_commands
@@ -878,7 +913,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
             root.display()
         ),
     };
-    let units = compdb::read(&cc)?;
+    let units = compdb::read_with_options(&cc, &path_map, symlinks_keep)?;
     // the File API reply next to the compile commands (CMake's build folder)
     let build_of_cc = cc.parent().map(Path::to_path_buf);
     let api_dir = cmake_build.clone().or(build_of_cc);
@@ -901,7 +936,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let targets = if cmake_build.is_some() {
         match api_dir
             .as_deref()
-            .map(compdb::file_api_targets)
+            .map(|d| compdb::file_api_targets_with(d, symlinks_keep))
             .transpose()?
             .flatten()
         {
@@ -1000,11 +1035,29 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
 
     let t = Instant::now();
     let source = atlas_extract::source_input::SourceReader::new(&root);
-    let read = |rel: &str| source.read(rel);
-    let (atlas, tcl, py, mut report) =
-        assemble(o, &scope, &targets, &project, &units, gathered, &read);
+    let read = |rel: &str| {
+        let disk = vfs::resolve_relative(
+            &scope.root,
+            scope.overlay.as_deref(),
+            &scope.include_roots,
+            rel,
+        );
+        source.read_from(rel, &disk)
+    };
+    let snapshot = extra.snapshot_id.as_ref().map(|id| SnapshotMeta {
+        id: id.clone(),
+        label: extra.snapshot_label.clone(),
+        tool_version: Some(env!("CARGO_PKG_VERSION").into()),
+    });
+    let (atlas, tcl, py, mut report) = assemble(
+        o, &scope, &targets, &project, &units, gathered, &read, snapshot,
+    );
+    drop(overlay_vfs);
     report.compile_commands = cc.display().to_string();
-    report.source_input = Some(source.finish());
+    let mut src_input = source.finish();
+    src_input.snapshot_id = extra.snapshot_id.clone();
+    src_input.snapshot_label = extra.snapshot_label.clone();
+    report.source_input = Some(src_input);
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
     report.skipped_units = skipped;
     report.targets_note = targets_note;
@@ -1479,6 +1532,27 @@ impl Gather {
                         }
                     }
                 }
+                if m.def.decl_site.is_none() && d.decl_site.is_some() {
+                    m.def.decl_site = d.decl_site;
+                }
+                if m.def.access.is_none() && d.access.is_some() {
+                    m.def.access = d.access;
+                }
+                for q in d.qualifiers {
+                    if !m.def.qualifiers.contains(&q) {
+                        m.def.qualifiers.push(q);
+                    }
+                }
+                for ov in d.override_refs {
+                    if !m.def.override_refs.contains(&ov) {
+                        m.def.override_refs.push(ov);
+                    }
+                }
+                for at in d.unresolved_at {
+                    if !m.def.unresolved_at.contains(&at) {
+                        m.def.unresolved_at.push(at);
+                    }
+                }
             }
             None => {
                 let i = self.merged.len();
@@ -1787,6 +1861,7 @@ struct Placed<'a> {
 /// One edge out of a function before the edge list: where it goes and how.
 struct Site {
     line: u32,
+    at: Option<parse::At>,
     to: usize,
     kind: EdgeKind,
     inferred: bool,
@@ -1887,6 +1962,7 @@ fn direct_sites(
                 let dynamic = !overrides.is_empty();
                 out[from].push(Site {
                     line: c.at.line,
+                    at: Some(c.at),
                     to,
                     kind: if dynamic {
                         EdgeKind::Dyn
@@ -1911,6 +1987,7 @@ fn direct_sites(
                     {
                         out[from].push(Site {
                             line: c.at.line,
+                            at: Some(c.at),
                             to,
                             kind: EdgeKind::Dyn,
                             inferred: true,
@@ -1947,6 +2024,7 @@ fn direct_sites(
                 {
                     let site = Site {
                         line: 0,
+                        at: None,
                         to,
                         kind,
                         inferred: true,
@@ -2125,6 +2203,7 @@ fn resolve_template_contexts<'b>(
             if emitted_targets.insert((tpl, to)) {
                 out[tpl].push(Site {
                     line: 0,
+                    at: None,
                     to,
                     kind: if is_dyn {
                         EdgeKind::Dyn
@@ -2142,6 +2221,7 @@ fn resolve_template_contexts<'b>(
             if !out[sf].iter().any(|s| s.to == st) {
                 out[sf].push(Site {
                     line: 0,
+                    at: None,
                     to: st,
                     kind: EdgeKind::Call,
                     inferred: true,
@@ -2291,6 +2371,21 @@ fn edge_list(
             .rev()
             .map(|s| (s.to, s))
             .collect();
+        let mut sites_by_to: HashMap<usize, Vec<CallSite>> = HashMap::new();
+        for s in list {
+            if let Some(a) = s.at
+                && a.line > 0
+            {
+                sites_by_to.entry(s.to).or_default().push(CallSite {
+                    line: a.line,
+                    col: (a.col > 0).then_some(a.col),
+                });
+            }
+        }
+        for v in sites_by_to.values_mut() {
+            v.sort_by_key(|c| (c.line, c.col.unwrap_or(0)));
+            v.dedup();
+        }
         for s in list {
             let s = if s.kind == EdgeKind::Call {
                 concurrent.get(&s.to).copied().unwrap_or(s)
@@ -2304,6 +2399,7 @@ fn edge_list(
             let inferred = s.inferred && !is_certain;
             let via = if is_certain { None } else { s.via.clone() };
             let ctx = edge_ctxs.get(&(from, s.to)).cloned();
+            let call_sites = sites_by_to.remove(&s.to).filter(|v| !v.is_empty());
             report.inferred_edges += usize::from(inferred);
             *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
             edges.push(Edge {
@@ -2314,6 +2410,7 @@ fn edge_list(
                 via,
                 conf: inferred.then_some(Confidence::Inferred),
                 ctx,
+                sites: call_sites,
             });
         }
     }
@@ -2582,7 +2679,8 @@ fn merge_mono_ir<'a>(
     // Preserve existing AST and indirect call kinds before filling gaps from Mono-IR.
     for e in indirect {
         out[e.from].push(Site {
-            line: 0,
+            line: e.at.map_or(0, |a| a.line),
+            at: e.at,
             to: e.to,
             kind: e.kind,
             inferred: e.inferred,
@@ -2630,6 +2728,7 @@ fn merge_mono_ir<'a>(
             if existing.insert((from, to)) {
                 out[from].push(Site {
                     line: 0,
+                    at: None,
                     to,
                     kind: EdgeKind::Call,
                     inferred: !direct,
@@ -2643,11 +2742,15 @@ fn merge_mono_ir<'a>(
 
 /// The graph functions' records, with their code moved in; summaries, templates, hubs and files
 /// counted in the report.
+#[allow(clippy::too_many_arguments)]
 fn function_records(
     p: &Placed,
+    scope: &Scope,
     codes: Vec<String>,
     names: &[String],
     call_sites: &[u64],
+    recovered: &HashSet<(&str, u32)>,
+    unresolved_indirect: &HashMap<usize, u32>,
     c2: &tests_api::Found,
     report: &mut BuildReport,
 ) -> Vec<Function> {
@@ -2659,7 +2762,10 @@ fn function_records(
         }
         let d = &m.def;
         files.insert(d.file.as_str());
-        let comment = d.comment.as_deref().and_then(doc_comment);
+        let comment = d
+            .comment
+            .as_deref()
+            .and_then(|c| extract_meta::clean_summary(c, scope.summary_labels.as_deref()));
         let summary = comment
             .as_deref()
             .and_then(atlas_extract::source::first_sentence);
@@ -2674,6 +2780,16 @@ fn function_records(
         if hub.is_some() {
             report.hubs.push(p.ids[i].clone());
         }
+        let mut uniq_unres: Vec<parse::At> = d.unresolved_at.clone();
+        uniq_unres.sort_unstable();
+        uniq_unres.dedup();
+        let unresolved_calls = uniq_unres
+            .into_iter()
+            .filter(|at| !recovered.contains(&(d.file.as_str(), at.line)))
+            .count() as u32;
+        let indirect_calls = unresolved_indirect.get(&i).copied().unwrap_or(0);
+        let end_line = (d.end.line >= d.start.line).then_some(d.end.line);
+        let meta = extract_meta::meta_of(d);
         functions.push(Function {
             id: p.ids[i].clone(),
             symbol: Some(d.usr.clone()),
@@ -2689,6 +2805,10 @@ fn function_records(
             hub,
             note: None,
             lib_trait: None,
+            end_line,
+            unresolved_calls: Some(unresolved_calls),
+            indirect_calls: Some(indirect_calls),
+            meta,
         });
     }
     report.files = files.len();
@@ -2851,6 +2971,7 @@ fn build_commands(
 }
 
 /// The data from the gathered units. `read` gives a repository file by its relative path.
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     o: &Options,
     scope: &Scope,
@@ -2859,6 +2980,7 @@ fn assemble(
     units: &[(String, Unit)],
     gathered: Gather,
     read: &dyn Fn(&str) -> Option<String>,
+    snapshot: Option<SnapshotMeta>,
 ) -> (
     Atlas,
     tcl_bridge::ResolvedTclBridge,
@@ -2984,7 +3106,8 @@ fn assemble(
     // a test's calls through values stay for its entries (`Found::tests`), out of the graph
     for e in ind.test_edges.iter().filter(|e| !c2.graph(e.from)) {
         out[e.from].push(Site {
-            line: 0,
+            line: e.at.map_or(0, |a| a.line),
+            at: e.at,
             to: e.to,
             kind: e.kind,
             inferred: e.inferred,
@@ -3009,7 +3132,17 @@ fn assemble(
     // 5. hubs and names
     report.hub_threshold = hub_threshold(&call_sites);
     // 6. records
-    let functions = function_records(&placed, codes, &names, &call_sites, &c2, &mut report);
+    let functions = function_records(
+        &placed,
+        scope,
+        codes,
+        &names,
+        &call_sites,
+        &recovered,
+        &ind.unresolved_by_owner,
+        &c2,
+        &mut report,
+    );
     let unit_target =
         |unit: usize| unit_targets[unit].map(|target| targets.list[target].name.as_str());
     let tcl = tcl_bridge::resolve(&tus, &functions, unit_target);
@@ -3059,6 +3192,7 @@ fn assemble(
         schema: atlas_model::SCHEMA.into(),
         repo: repo_record(&o.repo, cfg, lang),
         index: None,
+        snapshot,
         crates,
         base: Base {
             test_coverage: None,
@@ -3281,6 +3415,11 @@ mod tests {
             implicit_dtors: Vec::new(),
             dead_dtors: Vec::new(),
             template_bindings: Vec::new(),
+            qualifiers: Vec::new(),
+            access: None,
+            decl_site: None,
+            override_refs: Vec::new(),
+            unresolved_at: Vec::new(),
         };
         // read by the program's unit, the first library's one and two of the second library's
         let merged = [Merged {
@@ -3292,9 +3431,7 @@ mod tests {
         }];
         let scope = Scope {
             root: root.clone(),
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         };
         let units = [Some(0), Some(1), Some(2), Some(2)];
         let got = function_targets(&targets, &scope, &merged, &units, "top");
@@ -3353,6 +3490,11 @@ mod tests {
             implicit_dtors: Vec::new(),
             dead_dtors: Vec::new(),
             template_bindings: Vec::new(),
+            qualifiers: Vec::new(),
+            access: None,
+            decl_site: None,
+            override_refs: Vec::new(),
+            unresolved_at: Vec::new(),
         };
         let merged = [
             // Header listed under `util`, compiled in `cli`'s TU: must stay `util`, not `cli`.
@@ -3381,9 +3523,7 @@ mod tests {
         ];
         let scope = Scope {
             root,
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         };
         let units = [Some(0), Some(2), Some(3)];
         let got = function_targets(&targets, &scope, &merged, &units, "top");

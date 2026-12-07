@@ -1105,7 +1105,7 @@ impl Collect<'_> {
         let file = loc.get_expansion_location().file?;
         self.files
             .entry(file.get_path())
-            .or_insert_with_key(|path| self.scope.relative(&crate::paths::canonical(path)))
+            .or_insert_with_key(|path| self.scope.relative(path))
             .as_deref()
     }
 
@@ -3468,6 +3468,7 @@ pub struct Found {
     pub kind: EdgeKind,
     pub via: Option<String>,
     pub inferred: bool,
+    pub at: Option<At>,
 }
 
 /// A spawned function whose loop waits on a sleep: an internal trigger command.
@@ -3483,6 +3484,8 @@ pub struct Resolved {
     /// every unit's sites through every unit's values, with tests: tests' entries (C-1)
     pub test_edges: Vec<Found>,
     pub timers: Vec<Timer>,
+    /// count of indirect call sites with zero resolved targets per merged function index
+    pub unresolved_by_owner: HashMap<usize, u32>,
     pub report: Report,
 }
 
@@ -4265,7 +4268,7 @@ fn site_edges(
     held: &mut HashMap<String, Held>,
     leafy: &HashSet<String>,
     report: &mut Report,
-) -> (Vec<Found>, Vec<Timer>, Vec<String>) {
+) -> (Vec<Found>, Vec<Timer>, Vec<String>, HashMap<usize, u32>) {
     let thread_ctors = thread_ctors(tus);
     let bindings = Bindings::new(tus, ix, held);
     let mut sites: Vec<(usize, usize, &Site)> = Vec::new();
@@ -4295,6 +4298,7 @@ fn site_edges(
     let mut edges = Vec::new();
     let mut timers: Vec<Timer> = Vec::new();
     let mut unresolved_at = Vec::new();
+    let mut unresolved_by_owner: HashMap<usize, u32> = HashMap::new();
     for (from, unit, s) in &sites {
         let mut reach: Vec<Reach> = Vec::new();
         let field = match s.from.as_slice() {
@@ -4342,6 +4346,7 @@ fn site_edges(
                 });
             if s.kind != SiteKind::Call && !(s.lambda && s.moved.is_empty()) && !leaf {
                 report.unresolved += 1;
+                *unresolved_by_owner.entry(*from).or_insert(0) += 1;
                 unresolved_at.push(format!("{}:{} {}", s.owner.file, s.at.line, s.what));
             }
             continue;
@@ -4373,6 +4378,8 @@ fn site_edges(
                 kind,
                 via: via.clone(),
                 inferred,
+                // the site's place, for an edge that starts in the function the site is in
+                at: (source == *from).then_some(s.at),
             });
             if s.kind == SiteKind::Spawn
                 && let Some(p) = timers_of.get(&t)
@@ -4386,7 +4393,7 @@ fn site_edges(
             }
         }
     }
-    (edges, timers, unresolved_at)
+    (edges, timers, unresolved_at, unresolved_by_owner)
 }
 
 pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
@@ -4424,7 +4431,7 @@ fn pass(tus: &[crate::parse::Tu], ix: &Index) -> Resolved {
 
     laps.lap("fixpoint");
     // 2. sites, each once, in function and source order
-    let (mut edges, timers, mut unresolved_at) =
+    let (mut edges, timers, mut unresolved_at, unresolved_by_owner) =
         site_edges(tus, ix, &mut held, &leafy, &mut report);
     // 17-2: a set beside the list, which keeps its order
     let mut listed: HashSet<String> = unresolved_at.iter().cloned().collect();
@@ -4452,6 +4459,7 @@ fn pass(tus: &[crate::parse::Tu], ix: &Index) -> Resolved {
         edges,
         test_edges: Vec::new(),
         timers,
+        unresolved_by_owner,
         report,
     }
 }
@@ -4708,6 +4716,7 @@ fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
             kind: EdgeKind::Chan,
             via: Some(format!("{t} 채널 ⇢")),
             inferred: true,
+            at: None,
         });
     }
     (out, found.len())
@@ -4840,9 +4849,7 @@ mod tests {
         let file = root.join("a.cpp");
         let scope = Scope {
             root: root.clone(),
-            exclude: Vec::new(),
-            generated: Vec::new(),
-            public: Vec::new(),
+            ..Scope::default()
         };
         let unit = crate::parse::Unit {
             args: vec![

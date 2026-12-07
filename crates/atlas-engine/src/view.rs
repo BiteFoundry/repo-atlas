@@ -3,7 +3,7 @@
 use crate::graph::{Graph, Ids, Node, Reach, Toward};
 use crate::search::{SearchHit, SearchIndex};
 use atlas_model::Snapshot;
-use atlas_model::schema::{Command, Edge, EdgeKind};
+use atlas_model::schema::{Command, Edge, EdgeKind, Function};
 use std::cell::{OnceCell, RefCell};
 
 pub struct View<'a> {
@@ -407,10 +407,15 @@ impl<'a> View<'a> {
 
     /// The first search of a view finishes its index; later ones reuse it.
     pub fn search(&self, query: &str) -> Vec<SearchHit<'a>> {
+        self.search_in(query, |_| true)
+    }
+
+    /// [`View::search`] among the functions `keep` passes (see [`SearchIndex::search_in`]).
+    pub fn search_in(&self, query: &str, keep: impl Fn(&Function) -> bool) -> Vec<SearchHit<'a>> {
         while !self.prepare_search(usize::MAX) {}
         let ix = self.index.borrow();
         ix.as_ref()
-            .map(|ix| ix.search(query, &self.graph))
+            .map(|ix| ix.search_in(query, &self.graph, keep))
             .unwrap_or_default()
     }
 

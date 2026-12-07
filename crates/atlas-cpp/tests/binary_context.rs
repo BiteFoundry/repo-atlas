@@ -64,9 +64,19 @@ fn build(dir: &Path, sources: &[(&str, &str)]) -> Atlas {
 /// Each case's root is a command id, or else a function whose base state the walk starts from.
 fn check(atlas: &Atlas, cases: &[(&str, &[&str], &[&str])]) {
     let unpacked = packed::decode(&packed::encode(atlas).0).unwrap().0;
-    // the packed graph keeps every edge's base and specialized context rules
+    // the packed graph keeps every edge's base and specialized context rules (sites are stripped)
     let rules = |a: &Atlas| {
-        let mut rules: Vec<_> = a.base.edges.iter().map(|e| format!("{e:?}")).collect();
+        let mut rules: Vec<_> = a
+            .base
+            .edges
+            .iter()
+            .map(|e| {
+                format!(
+                    "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                    e.from, e.to, e.kind, e.cond, e.via, e.conf, e.ctx
+                )
+            })
+            .collect();
         rules.sort();
         rules
     };

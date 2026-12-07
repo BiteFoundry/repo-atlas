@@ -114,8 +114,20 @@ fn push_ascii(word: &str, buf: &mut String, emit: &mut impl FnMut(&str)) {
 }
 
 /// One ASCII word (letters, digits, `_`): its `_` and CamelCase parts, then, when it has more than
-/// one part, the whole word.
+/// one part, the whole word. A destructor or operator name ([`runs`]) is first one term as it is
+/// written (`~foo`, `operator|=`), then its word.
 fn ascii_terms(word: &str, buf: &mut String, emit: &mut impl FnMut(&str)) {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let word = match word.find(|c| !plain(c)) {
+        None => word,
+        Some(at) => {
+            buf.clear();
+            buf.push_str(word);
+            buf.make_ascii_lowercase();
+            emit(buf);
+            if at == 0 { &word[1..] } else { &word[..at] }
+        }
+    };
     let mut parts = 0;
     for piece in word.split('_').filter(|p| !p.is_empty()) {
         let c = piece.as_bytes();
@@ -162,8 +174,16 @@ fn analyze(text: &str, buf: &mut String, emit: &mut impl FnMut(&str)) {
     });
 }
 
+/// The operator symbols that stay in one run with the word `operator` before them, longest first.
+const OPERATORS: [&str; 26] = [
+    "<=>", "|=", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=", "()", "[]", "->", "+",
+    "-", "*", "/", "<", ">", "=", "!", "&", "|", "^",
+];
+
 /// The runs of `text` that [`analyze`] makes terms of, in order: an ASCII word (letters, digits,
-/// `_`) or a Hangul run (`true`). A run's terms depend on the run alone.
+/// `_`) or a Hangul run (`true`). A `~` right before a word is part of it (`~Foo`), and so is an
+/// operator symbol right after the word `operator` (`operator|=`). A run's terms depend on the run
+/// alone.
 fn runs<'t>(text: &'t str, each: &mut impl FnMut(&'t str, bool)) {
     // the current run: its start, and whether it is Hangul
     let mut run: Option<(usize, bool)> = None;
@@ -172,12 +192,33 @@ fn runs<'t>(text: &'t str, each: &mut impl FnMut(&'t str, bool)) {
             each(&text[s..to], korean);
         }
     };
+    // where the operator symbol that ended the last run ends
+    let mut symbol_end = 0;
     for (i, ch) in text.char_indices() {
+        if i < symbol_end {
+            continue;
+        }
+        let rest = &text[i..];
+        let word_next = |at: usize| {
+            (rest[at..].bytes().next()).is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        };
         let k = if ch.is_ascii_alphanumeric() || ch == '_' {
             Some(false)
         } else if hangul(ch) {
             Some(true)
+        } else if ch == '~' && word_next(1) {
+            flush(run, i);
+            run = Some((i, false));
+            continue;
         } else {
+            if let Some((s, false)) = run
+                && &text[s..i] == "operator"
+                && let Some(op) = OPERATORS.iter().find(|op| rest.starts_with(**op))
+            {
+                symbol_end = i + op.len();
+                flush(run.take(), symbol_end);
+                continue;
+            }
             None
         };
         match (run, k) {
@@ -195,30 +236,18 @@ fn runs<'t>(text: &'t str, each: &mut impl FnMut(&'t str, bool)) {
 fn query_words(query: &str) -> Vec<(Vec<String>, bool)> {
     let mut words: Vec<(Vec<String>, bool)> = Vec::new();
     let mut buf = String::new();
-    for piece in query.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || hangul(c))) {
-        // a piece can hold an ASCII word and a Hangul one (`fsync한다`); each is a word
-        let mut start = 0;
-        let cut: Vec<usize> = piece
-            .char_indices()
-            .zip(piece.chars().skip(1))
-            .filter(|((_, a), b)| hangul(*a) != hangul(*b))
-            .map(|((i, a), _)| i + a.len_utf8())
-            .chain([piece.len()])
-            .collect();
-        for end in cut {
-            let w = &piece[start..end];
-            start = end;
-            let mut terms: Vec<String> = Vec::new();
-            analyze(w, &mut buf, &mut |t| {
-                if !terms.iter().any(|o| o == t) {
-                    terms.push(t.to_string());
-                }
-            });
-            if !terms.is_empty() {
-                words.push((terms, w.chars().next().is_some_and(hangul)));
+    // each run is a word: `fsync한다` is an ASCII word and a Hangul one
+    runs(query, &mut |w, korean| {
+        let mut terms: Vec<String> = Vec::new();
+        analyze(w, &mut buf, &mut |t| {
+            if !terms.iter().any(|o| o == t) {
+                terms.push(t.to_string());
             }
+        });
+        if !terms.is_empty() {
+            words.push((terms, korean));
         }
-    }
+    });
     words
 }
 
@@ -859,6 +888,18 @@ impl<'s> SearchIndex<'s> {
     /// by the corrected score × 100 rounded, ties in function order. The index must be complete
     /// ([`SearchIndex::is_built`]).
     pub fn search(&self, query: &str, graph: &Graph<'_>) -> Vec<SearchHit<'s>> {
+        self.search_in(query, graph, |_| true)
+    }
+
+    /// [`Self::search`] among the functions `keep` passes, left out before the top candidates are
+    /// taken. A destructor or operator the query names as written (`~Foo`, `operator|=`) comes
+    /// before every function not named so.
+    pub fn search_in(
+        &self,
+        query: &str,
+        graph: &Graph<'_>,
+        keep: impl Fn(&Function) -> bool,
+    ) -> Vec<SearchHit<'s>> {
         let g = self.graphed.as_ref().expect("a complete search index");
         let (mut score, touched) = self.bm25(query);
         for &d in &touched {
@@ -866,9 +907,24 @@ impl<'s> SearchIndex<'s> {
                 score[d as usize] *= UNREACHED;
             }
         }
+        let symbols = tokens(query)
+            .into_iter()
+            .filter(|t| t.contains(|c: char| c.is_ascii_punctuation() && c != '_'));
+        let named: Vec<u32> = (symbols.filter_map(|t| self.t.ids.get(t.as_str())))
+            .flat_map(|&id| self.t.postings[id as usize].iter())
+            .filter(|(_, count)| count[0] > 0)
+            .map(|(d, _)| *d)
+            .collect();
+        if !named.is_empty() {
+            let best = touched
+                .iter()
+                .map(|&d| score[d as usize])
+                .fold(0.0, f64::max);
+            named.iter().for_each(|&d| score[d as usize] += best);
+        }
         let mut top: Vec<u32> = touched
             .into_iter()
-            .filter(|&d| score[d as usize] > 0.0)
+            .filter(|&d| score[d as usize] > 0.0 && keep(self.functions[d as usize]))
             .collect();
         let order = |a: &u32, b: &u32| {
             score[*b as usize]
@@ -980,12 +1036,98 @@ mod tests {
         assert!(STOP.windows(2).all(|w| w[0] < w[1]));
     }
 
-    /// The terms and postings of the functions added from the snapshot `path`'s last snapshot in
-    /// `parts` ranges at a time, `step` functions at a time.
-    fn terms_in_parts(path: &str, cases: &[(usize, usize)]) {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
-        let atlas = atlas_model::Atlas::from_json(&text).expect("atlas");
-        let engine = crate::Engine::new(&atlas).expect("engine");
+    #[test]
+    fn destructors_and_operators_are_one_run() {
+        assert_eq!(tokens("~Foo"), ["~foo", "foo"]);
+        assert_eq!(
+            tokens("Cache::~BlockCache()"),
+            ["cache", "~blockcache", "block", "blockcache"]
+        );
+        assert_eq!(tokens("operator|="), ["operator|=", "operator"]);
+        assert_eq!(
+            tokens("Mask::operator<=>(const Mask&)"),
+            ["mask", "operator<=>", "operator", "const"]
+        );
+        for op in OPERATORS {
+            assert_eq!(
+                tokens(&format!("operator{op}x")),
+                [&format!("operator{op}"), "operator"],
+                "{op}"
+            );
+        }
+        // not a name: a ~ or a symbol away from its word, and other words before a symbol
+        assert_eq!(
+            tokens("a ~ b, ~1 operator == cooperator=="),
+            ["operator", "cooperator"]
+        );
+        let words: Vec<Vec<String>> = query_words("~Foo operator|=")
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        assert_eq!(words, [["~foo", "foo"], ["operator|=", "operator"]]);
+    }
+
+    /// Functions `(name, file)`, each its own id, with no edges and no commands.
+    fn named(names: &[(&str, &str)]) -> atlas_model::Atlas {
+        let functions: Vec<serde_json::Value> = (names.iter().enumerate())
+            .map(|(i, (name, file))| {
+                serde_json::json!({"id": format!("f{i}"), "crate": "app", "name": name, "file": file,
+                                   "line": 1, "code": "", "hash": ""})
+            })
+            .collect();
+        atlas_model::Atlas::from_value(serde_json::json!({
+            "schema": atlas_model::SCHEMA, "repo": {"name": "t"}, "crates": [{"id": "app", "name": "app"}],
+            "base": {"commit": {"sha": "abc"}, "functions": functions, "edges": [], "commands": []},
+        }))
+        .expect("atlas")
+    }
+
+    fn first<'a>(atlas: &'a atlas_model::Atlas, query: &str) -> &'a str {
+        let hits = search(atlas_model::History::new(atlas).snapshot(0), query);
+        &hits
+            .first()
+            .unwrap_or_else(|| panic!("no hit: {query}"))
+            .function
+            .name
+    }
+
+    #[test]
+    fn a_destructor_or_operator_asked_by_name_comes_first() {
+        let mut names = vec![("Foo::Foo", "a.cc"), ("Foo", "a.cc"), ("foo", "a.cc")];
+        names.extend((0..20).map(|_| ("Foo::operator==", "a.cc")));
+        names.extend([
+            ("FooBar::~FooBar", "a.cc"),
+            ("Foo::operator|", "a.cc"),
+            ("Foo::operator|=", "a.cc"),
+        ]);
+        names.push(("LongerNameOf::Foo::~Foo", "a.cc"));
+        let atlas = named(&names);
+        assert_eq!(first(&atlas, "~Foo"), "LongerNameOf::Foo::~Foo");
+        assert_eq!(first(&atlas, "operator|="), "Foo::operator|=");
+        assert_eq!(first(&atlas, "Foo operator|"), "Foo::operator|");
+    }
+
+    #[test]
+    fn search_in_filters_before_the_top_candidates_are_taken() {
+        let mut names: Vec<(&str, &str)> = (0..30).map(|_| ("flush", "src/a.cc")).collect();
+        names.push(("flush_all_of_the_pending_buffers", "lib/b.cc"));
+        let atlas = named(&names);
+        let view = crate::View::new(atlas_model::History::new(&atlas).snapshot(0));
+        assert!(
+            view.search("flush")
+                .iter()
+                .all(|h| h.function.file == "src/a.cc")
+        );
+        let lib = view.search_in("flush", |f| f.file.starts_with("lib/"));
+        let found: Vec<&str> = lib.iter().map(|h| h.function.name.as_str()).collect();
+        assert_eq!(found, ["flush_all_of_the_pending_buffers"]);
+        assert_eq!(view.search_in("flush", |_| true), view.search("flush"));
+    }
+
+    /// The terms and postings of the functions added from `atlas`'s last snapshot in `parts` ranges
+    /// at a time, `step` functions at a time.
+    fn terms_in_parts(path: &str, atlas: &atlas_model::Atlas, cases: &[(usize, usize)]) {
+        let engine = crate::Engine::new(atlas).expect("engine");
         let h = engine.history();
         let snapshot = h.snapshot(h.len() - 1);
         let n = snapshot.functions.len();
@@ -1006,6 +1148,25 @@ mod tests {
     /// posted as when one thread adds them one after another.
     #[test]
     fn functions_added_in_parts_index_the_same() {
+        let cases = [
+            (2, usize::MAX),
+            (3, usize::MAX),
+            (7, usize::MAX),
+            (2, 5),
+            (4, 7),
+            (9, 3),
+        ];
+        // destructors and operators: runs remembered per part, the same terms in the same order
+        let names = [
+            "Foo::~Foo",
+            "Foo::operator|=",
+            "Bar::~Bar",
+            "Bar::operator|=",
+            "Foo::operator()",
+            "~Foo",
+        ];
+        let names: Vec<(&str, &str)> = (0..60).map(|i| (names[i % names.len()], "a.cc")).collect();
+        terms_in_parts("symbols", &named(&names), &cases);
         for name in [
             "strata",
             "synth-small",
@@ -1017,17 +1178,9 @@ mod tests {
                 "{}/../../fixtures/{name}/atlas-data.json",
                 env!("CARGO_MANIFEST_DIR")
             );
-            terms_in_parts(
-                &path,
-                &[
-                    (2, usize::MAX),
-                    (3, usize::MAX),
-                    (7, usize::MAX),
-                    (2, 5),
-                    (4, 7),
-                    (9, 3),
-                ],
-            );
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let atlas = atlas_model::Atlas::from_json(&text).expect("atlas");
+            terms_in_parts(&path, &atlas, &cases);
         }
     }
 

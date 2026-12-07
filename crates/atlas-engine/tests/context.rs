@@ -28,6 +28,10 @@ fn func(id: &str) -> Function {
         hub: None,
         note: None,
         lib_trait: None,
+        end_line: None,
+        unresolved_calls: None,
+        indirect_calls: None,
+        meta: None,
     }
 }
 
@@ -40,6 +44,7 @@ fn edge(from: &str, to: &str, kind: EdgeKind, ctx: Option<Vec<EdgeContext>>) -> 
         via: None,
         conf: (kind == EdgeKind::Dyn || kind == EdgeKind::Chan).then_some(Confidence::Inferred),
         ctx,
+        sites: None,
     }
 }
 
@@ -95,6 +100,7 @@ fn base_atlas(
             lang: None,
         },
         index: None,
+        snapshot: None,
         crates: vec![Crate {
             id: "app".into(),
             name: "app".into(),

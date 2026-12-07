@@ -58,6 +58,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
                 ..options.repo.clone()
             },
             index: None,
+            snapshot: None,
             crates,
             base: Base {
                 test_coverage: None,

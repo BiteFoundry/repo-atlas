@@ -112,6 +112,7 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
                         via: Some(via.into()),
                         conf: inferred.then_some(Confidence::Inferred),
                         ctx: None,
+                        sites: None,
                     },
                 );
             }
@@ -161,6 +162,7 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
                         via: Some("tcl file".into()),
                         conf: Some(Confidence::Inferred),
                         ctx: None,
+                        sites: None,
                     },
                 );
             }
@@ -179,6 +181,7 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
                         via: Some("tcl eval".into()),
                         conf: Some(Confidence::Inferred),
                         ctx: None,
+                        sites: None,
                     },
                 );
             } else {
@@ -349,6 +352,7 @@ fn inferred_bridge(from: &str, to: &str, kind: EdgeKind, via: &str) -> Edge {
         conf: Some(Confidence::Inferred),
         cond: None,
         ctx: None,
+        sites: None,
     }
 }
 
@@ -594,6 +598,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
                         via: Some(via),
                         conf: inferred.then_some(Confidence::Inferred),
                         ctx: None,
+                        sites: None,
                     },
                 );
             }
@@ -615,6 +620,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
                             via: Some("ctypes".into()),
                             conf: Some(Confidence::Inferred),
                             ctx: None,
+                            sites: None,
                         },
                     );
                 }
@@ -673,6 +679,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
                     via: Some("py embed".into()),
                     conf: Some(Confidence::Inferred),
                     ctx: None,
+                    sites: None,
                 },
             );
         }

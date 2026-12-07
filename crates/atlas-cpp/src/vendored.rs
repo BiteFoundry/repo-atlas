@@ -26,7 +26,7 @@ fn defined_in_repo(e: &Entity, scope: &Scope) -> bool {
     };
     d.get_location()
         .and_then(|l| l.get_expansion_location().file)
-        .and_then(|f| scope.relative(&crate::paths::canonical(&f.get_path())))
+        .and_then(|f| scope.relative(&f.get_path()))
         .is_some_and(|r| !scope.is_public(&r))
 }
 

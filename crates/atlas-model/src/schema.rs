@@ -27,6 +27,9 @@ pub struct Atlas {
     /// the cargo features the index was made with, when not the default ones
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<IndexSettings>,
+    /// explicit snapshot identity (e.g. Perforce CL), written only when requested
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotMeta>,
     pub crates: Vec<Crate>,
     pub base: Base,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +153,18 @@ record!(
     }
 );
 
+record!(
+    /// Explicit snapshot metadata for VCS-neutral builds (e.g. `--snapshot-id P4:14679153`).
+    /// Written only when `--snapshot-id` is provided so default builds stay byte-identical.
+    SnapshotMeta {
+        pub id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_version: Option<String>,
+    }
+);
+
 record!(Crate { pub id: String, pub name: String });
 
 record!(Base {
@@ -202,6 +217,43 @@ record!(Function {
     /// code calls it, so no edge of the graph has to reach it (DATA-SCHEMA 3장)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lib_trait: Option<String>,
+    /// 1-based inclusive ending line of the function definition
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    /// unresolved call sites remaining in this function after IR recovery
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_calls: Option<u32>,
+    /// indirect call sites in this function with zero resolved targets
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indirect_calls: Option<u32>,
+    /// optional language symbol metadata (access, qualifiers, canonical declaration, overrides)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SymbolMeta>,
+});
+
+record!(DeclSite {
+    pub file: String,
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+});
+
+record!(OverrideRef {
+    /// stable Clang USR of the overridden base method
+    pub symbol: String,
+    /// human-readable qualified name (e.g. `Base::predict`)
+    pub name: String,
+});
+
+record!(SymbolMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifiers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decl_site: Option<DeclSite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<Vec<OverrideRef>>,
 });
 
 record!(Hub { pub callers: u64 });
@@ -250,6 +302,12 @@ record!(EdgeContext {
     pub to: Option<String>,
 });
 
+record!(CallSite {
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+});
+
 record!(Edge {
     pub from: String,
     pub to: String,
@@ -263,6 +321,9 @@ record!(Edge {
     /// Optional call-context transition/guard rules (absent for normal context-free edges).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctx: Option<Vec<EdgeContext>>,
+    /// Call-site locations inside `from`'s file (sorted, deduped); absent when location is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sites: Option<Vec<CallSite>>,
 });
 
 impl Edge {

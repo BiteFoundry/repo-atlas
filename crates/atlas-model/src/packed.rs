@@ -246,6 +246,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         schema,
         repo,
         index,
+        snapshot,
         crates,
         base,
         commits,
@@ -302,6 +303,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         schema: schema.clone(),
         repo: repo.clone(),
         index: index.clone(),
+        snapshot: snapshot.clone(),
         crates: crates.clone(),
         base: Base {
             test_coverage: base.test_coverage.clone(),
@@ -511,6 +513,11 @@ impl<'b> Reader<'b> {
                 hub: cols.9.next().ok_or_else(next)?,
                 note: cols.10.next().ok_or_else(next)?,
                 lib_trait: cols.12.next().ok_or_else(next)?,
+                // Viewer-unused refactoring metadata is intentionally omitted from packed bundles.
+                end_line: None,
+                unresolved_calls: None,
+                indirect_calls: None,
+                meta: None,
             });
         }
         Ok(out)
@@ -565,6 +572,7 @@ impl<'b> Reader<'b> {
                 via,
                 conf,
                 ctx,
+                sites: None,
             })
             .collect())
     }

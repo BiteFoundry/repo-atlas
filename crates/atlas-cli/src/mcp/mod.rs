@@ -1,5 +1,5 @@
 //! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot (`atlas_search`,
-//! `atlas_trace`, `atlas_coverage`) with mtime+len hot reload.
+//! `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`) with mtime+len hot reload.
 
 pub(crate) mod protocol;
 pub(crate) mod tools;
@@ -8,6 +8,7 @@ use crate::Failure;
 use anyhow::{Context, bail};
 use atlas_engine::{Engine, View};
 use atlas_model::{Atlas, validate};
+use std::cell::{OnceCell, RefCell};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::SystemTime;
@@ -52,13 +53,24 @@ pub(crate) enum ToolCallResult {
     InvalidParams(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
+/// What the tools keep between calls while one atlas is loaded.
+#[derive(Default)]
+pub(crate) struct Session<'a> {
+    /// when the atlas file was written, in seconds since 1970
+    pub(crate) loaded_at: Option<u64>,
+    /// the view without inferred edges, made by the first `direct_only` command path
+    pub(crate) direct: OnceCell<View<'a>>,
+    /// the last `atlas_graph_diff`: its key (the files' stamps and the options) and its result
+    pub(crate) diff: RefCell<Option<(String, serde_json::Value)>>,
 }
 
-fn file_stamp(path: &Path) -> anyhow::Result<FileStamp> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    modified: Option<SystemTime>,
+    pub(crate) len: u64,
+}
+
+pub(crate) fn file_stamp(path: &Path) -> anyhow::Result<FileStamp> {
     let meta =
         std::fs::metadata(path).with_context(|| format!("{} 상태 확인 실패", path.display()))?;
     Ok(FileStamp {
@@ -115,6 +127,7 @@ fn serve_epoch<'a>(
     ctx: &mut EpochState<'_>,
     loaded: &'a LoadedAtlas,
     view: &View<'a>,
+    session: &Session<'a>,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
 ) -> anyhow::Result<EpochExit> {
@@ -149,7 +162,7 @@ fn serve_epoch<'a>(
 
         let mut call_tool = |name: &str, args: serde_json::Value| match &reload_err {
             Some(msg) => ToolCallResult::ToolError(msg.clone()),
-            None => tools::dispatch(&loaded.atlas, view, ctx.report_path, name, args),
+            None => tools::dispatch(session, &loaded.atlas, view, ctx.report_path, name, args),
         };
 
         if let Some(resp) = protocol::handle_line(&line, &mut ctx.session, &mut call_tool) {
@@ -178,7 +191,12 @@ pub(crate) fn run(
             let engine = Engine::new(&loaded.atlas).context("policy 정규식")?;
             let last = engine.history().len().saturating_sub(1);
             let view = engine.view(last);
-            serve_epoch(&mut ctx, &loaded, &view, &mut stdin, stdout)?
+            let since = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).ok();
+            let session = Session {
+                loaded_at: loaded.stamp.modified.and_then(since).map(|d| d.as_secs()),
+                ..Session::default()
+            };
+            serve_epoch(&mut ctx, &loaded, &view, &session, &mut stdin, stdout)?
         };
         match exit {
             EpochExit::Eof => return Ok(()),

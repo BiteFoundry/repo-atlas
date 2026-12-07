@@ -459,6 +459,33 @@ fn extract_output(output: Option<PathBuf>, args: &[String]) -> Option<PathBuf> {
 /// response files are read, MSVC commands become clang options ([`msvc_to_clang`]), and on macOS
 /// the SDK is added when the command names none.
 pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
+    read_with_options(path, &crate::vfs::PathMap::default(), false)
+}
+
+/// `--path-map` on the paths a command names: the values of the include options (their own word
+/// or joined) and the words that are no option (the source file).
+fn map_arg_paths(args: &mut [String], map: &crate::vfs::PathMap) {
+    const OPTIONS: [&str; 5] = ["-isystem", "-iquote", "-idirafter", "-include", "-I"];
+    let mut value = false;
+    for a in args.iter_mut().skip(1) {
+        if value || !a.starts_with('-') {
+            *a = map.apply_str(a);
+            value = false;
+        } else if OPTIONS.contains(&a.as_str()) {
+            value = true;
+        } else if let Some(o) = OPTIONS.iter().find(|o| a.starts_with(**o)) {
+            *a = format!("{o}{}", map.apply_str(&a[o.len()..]));
+        }
+    }
+}
+
+/// [`read`] with `--path-map` applied to each command's folder, file and include paths, and the
+/// folder and file normalized as `--symlinks` says (never with a `\\?\` prefix).
+pub fn read_with_options(
+    path: &Path,
+    path_map: &crate::vfs::PathMap,
+    symlinks_keep: bool,
+) -> anyhow::Result<Vec<Unit>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
     let entries: Vec<Entry> = serde_json::from_str(&text)
@@ -468,17 +495,20 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
     let mut files: Vec<Vec<Unit>> = Vec::new();
     let mut sdk: Option<Option<String>> = None;
     for e in entries {
-        let dir = if e.directory.is_absolute() {
-            e.directory
+        let dir = path_map.apply_path(&e.directory);
+        let dir = if dir.is_absolute() {
+            dir
         } else {
-            base.join(e.directory)
+            base.join(dir)
         };
-        let file = if e.file.is_absolute() {
-            e.file
+        let dir = crate::paths::normalize_path(&dir, symlinks_keep);
+        let raw_file = path_map.apply_path(&e.file);
+        let file = if raw_file.is_absolute() {
+            raw_file
         } else {
-            dir.join(e.file)
+            dir.join(raw_file)
         };
-        let file = crate::paths::canonical(&file);
+        let file = crate::paths::normalize_path(&file, symlinks_keep);
         let (args, syntax) = match (e.arguments, e.command) {
             (Some(a), _) => {
                 let s = a.first().map_or(Syntax::Gnu, |c| compiler_syntax(c));
@@ -505,6 +535,9 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
         }
         if let Some(s) = sdk.get_or_insert_with(macos_sdk) {
             args = with_sysroot(args, s);
+        }
+        if !path_map.is_empty() {
+            map_arg_paths(&mut args, path_map);
         }
         let unit = Unit {
             file,
@@ -789,6 +822,13 @@ pub struct Target {
 /// The executables and libraries of the File API reply in `build`, in the code model's order
 /// (CMake sorts them by name). None when there is no reply.
 pub fn file_api_targets(build: &Path) -> anyhow::Result<Option<Vec<Target>>> {
+    file_api_targets_with(build, false)
+}
+
+pub fn file_api_targets_with(
+    build: &Path,
+    symlinks_keep: bool,
+) -> anyhow::Result<Option<Vec<Target>>> {
     let reply = build.join(".cmake/api/v1/reply");
     let Ok(list) = std::fs::read_dir(&reply) else {
         return Ok(None);
@@ -856,7 +896,7 @@ pub fn file_api_targets(build: &Path) -> anyhow::Result<Option<Vec<Target>>> {
             } else {
                 source_root.join(p)
             };
-            sources.push(std::fs::canonicalize(&p).unwrap_or(p));
+            sources.push(crate::paths::normalize_path(&p, symlinks_keep));
             source_groups.push(s["compileGroupIndex"].as_u64().map(|n| n as usize));
         }
         out.push(Target {
@@ -1212,6 +1252,62 @@ mod tests {
             args: words(args),
             outputs: vec![PathBuf::from(output)],
         }
+    }
+
+    #[test]
+    fn path_map_rewrites_the_folder_the_file_and_the_include_paths() {
+        let dir = crate::paths::canonical(&std::env::temp_dir())
+            .join(format!("atlas-compdb-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let old = if cfg!(windows) {
+            "X:/atlas-old"
+        } else {
+            "/atlas-old"
+        };
+        let args = |at: &str| {
+            let w = |s: &str| s.replace('@', at);
+            words(&[
+                "clang++",
+                &w("-I@/inc"),
+                "-I",
+                &w("@/inc2"),
+                &w("-isystem@/sys"),
+                "-isystem",
+                &w("@/sys2"),
+                "-iquote",
+                &w("@/q"),
+                "-idirafter",
+                &w("@/after"),
+                "-include",
+                &w("@/pre.h"),
+                &format!("-DX={old}/kept"),
+                "-Irel",
+                "-c",
+                &w("@/src/a.cc"),
+            ])
+        };
+        let db = dir.join("compile_commands.json");
+        let entry = serde_json::json!([{
+            "directory": format!("{old}/build"),
+            "file": format!("{old}/src/a.cc"),
+            "arguments": args(old),
+        }]);
+        std::fs::write(&db, entry.to_string()).expect("write");
+        let new = dir.to_string_lossy().replace('\\', "/");
+        let map = crate::vfs::PathMap::parse(&[format!("{old}={new}")]).expect("map");
+        for keep in [false, true] {
+            let units = read_with_options(&db, &map, keep).expect("read");
+            assert_eq!(units.len(), 1);
+            let u = &units[0];
+            assert_eq!(
+                (&u.dir, &u.file),
+                (&dir.join("build"), &dir.join("src/a.cc"))
+            );
+            assert!(!u.file.to_string_lossy().starts_with(r"\\?\"));
+            let expected = args(&new);
+            assert_eq!(u.args[..expected.len()], expected[..]);
+        }
+        std::fs::remove_dir_all(&dir).expect("remove");
     }
 
     #[test]

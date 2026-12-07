@@ -5,6 +5,7 @@
 mod build;
 mod chart;
 mod diff;
+mod diff_data;
 mod mcp;
 mod merge;
 mod mir;
@@ -63,7 +64,23 @@ enum Command {
         /// atlas-data JSON 파일
         file: PathBuf,
     },
-    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_coverage)
+    /// 두 atlas-data 파일을 호출 그래프로 비교한다: 추가·삭제·본문 변경 함수, 본문은 같고 직접 호출만 바뀐 함수, 엣지, 커맨드 도달. --expect refactor 위반이면 종료 코드 1
+    DiffData {
+        /// 기준 atlas-data JSON 파일
+        base: PathBuf,
+        /// 비교할 atlas-data JSON 파일
+        head: PathBuf,
+        /// 출력 형식
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
+        /// 이름이 바뀐 함수: {"옛 symbol/id": "새 symbol/id"} JSON, 또는 그 JSON 파일
+        #[arg(long)]
+        renames: Option<String>,
+        /// refactor: 남은 함수 사이의 직접 호출 도달 관계가 그대로인지(추가·삭제된 함수를 거치는 경로는 이어 붙여) 검사한다
+        #[arg(long, value_parser = ["refactor"])]
+        expect: Option<String>,
+    },
+    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_symbol, atlas_graph_diff, atlas_coverage)
     Mcp {
         /// atlas-data JSON 파일
         file: PathBuf,
@@ -156,6 +173,34 @@ struct BuildArgs {
     /// C/C++: 파싱 결과 캐시를 쓰지 않음
     #[arg(long)]
     no_cache: bool,
+    #[command(flatten)]
+    cpp: CppArgs,
+}
+
+/// `build`'s snapshot and path options of one C/C++ snapshot (`atlas_cpp::Extra`).
+#[derive(clap::Args, Default, PartialEq)]
+struct CppArgs {
+    /// C/C++: 데이터의 snapshot.id (예: P4:14679153). 주면 데이터에 snapshot을 적음
+    #[arg(long)]
+    snapshot_id: Option<String>,
+    /// C/C++: 데이터의 snapshot.label
+    #[arg(long, requires = "snapshot_id")]
+    snapshot_label: Option<String>,
+    /// C/C++: symlink를 실제 경로로 풀지(resolve, 기본) 적힌 대로 둘지(keep)
+    #[arg(long, value_parser = ["resolve", "keep"])]
+    symlinks: Option<String>,
+    /// C/C++: 저장소 밖에서 함께 색인할 폴더. "폴더"나 "이름=폴더", 여러 번 줄 수 있음
+    #[arg(long)]
+    include_root: Vec<String>,
+    /// C/C++: 컴파일 명령의 경로 앞부분을 바꿈 "from=to", 여러 번 줄 수 있음
+    #[arg(long)]
+    path_map: Vec<String>,
+    /// C/C++: 저장소 파일 대신 읽을 파일이 든 폴더 (저장소는 그대로 둠)
+    #[arg(long)]
+    overlay: Option<PathBuf>,
+    /// C/C++: clang에 넘길 -resource-dir
+    #[arg(long)]
+    clang_resource_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -363,11 +408,103 @@ fn json_value_pretty(v: &Value) -> String {
     atlas_engine::golden::to_text(v).trim_end().to_string()
 }
 
+/// Pretty JSON with one-space indentation up to depth 4 (root -> base -> functions/edges ->
+/// record fields), keeping deeper nested structures (`sites`, `meta`, `ctx`) compact on one line
+/// so large C++ atlases do not bloat with per-site whitespace.
+struct DepthFormatter {
+    depth: usize,
+    has_value: bool,
+}
+
+impl DepthFormatter {
+    const MAX_PRETTY_DEPTH: usize = 4;
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            has_value: false,
+        }
+    }
+    fn indent<W: Write + ?Sized>(&self, w: &mut W) -> std::io::Result<()> {
+        const SPACES: &[u8] = b"    ";
+        w.write_all(b"\n")?;
+        w.write_all(&SPACES[..self.depth.min(SPACES.len())])
+    }
+}
+
+impl serde_json::ser::Formatter for DepthFormatter {
+    fn begin_array<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.depth += 1;
+        self.has_value = false;
+        w.write_all(b"[")
+    }
+    fn end_array<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
+        let was_pretty = self.depth <= Self::MAX_PRETTY_DEPTH;
+        self.depth -= 1;
+        if was_pretty && self.has_value {
+            self.indent(w)?;
+        }
+        w.write_all(b"]")
+    }
+    fn begin_array_value<W: Write + ?Sized>(
+        &mut self,
+        w: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        if !first {
+            w.write_all(b",")?;
+        }
+        if self.depth <= Self::MAX_PRETTY_DEPTH {
+            self.indent(w)?;
+        }
+        Ok(())
+    }
+    fn end_array_value<W: Write + ?Sized>(&mut self, _w: &mut W) -> std::io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+    fn begin_object<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.depth += 1;
+        self.has_value = false;
+        w.write_all(b"{")
+    }
+    fn end_object<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
+        let was_pretty = self.depth <= Self::MAX_PRETTY_DEPTH;
+        self.depth -= 1;
+        if was_pretty && self.has_value {
+            self.indent(w)?;
+        }
+        w.write_all(b"}")
+    }
+    fn begin_object_key<W: Write + ?Sized>(
+        &mut self,
+        w: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        if !first {
+            w.write_all(b",")?;
+        }
+        if self.depth <= Self::MAX_PRETTY_DEPTH {
+            self.indent(w)?;
+        }
+        Ok(())
+    }
+    fn begin_object_value<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
+        w.write_all(if self.depth <= Self::MAX_PRETTY_DEPTH {
+            b": "
+        } else {
+            b":"
+        })
+    }
+    fn end_object_value<W: Write + ?Sized>(&mut self, _w: &mut W) -> std::io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+}
+
 fn write_json_value(mut writer: impl Write, value: &Value) -> std::io::Result<()> {
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
     serde::Serialize::serialize(
         value,
-        &mut serde_json::Serializer::with_formatter(&mut writer, formatter),
+        &mut serde_json::Serializer::with_formatter(&mut writer, DepthFormatter::new()),
     )?;
     writer.write_all(b"\n")?;
     writer.flush()
@@ -451,6 +588,7 @@ struct CppMore<'a> {
     to: Option<String>,
     cache_dir: Option<PathBuf>,
     no_cache: bool,
+    cpp: CppArgs,
 }
 
 /// `build` of a C/C++ repository (docs/PLAN-cpp.md, BUILD-GUIDE 2.8).
@@ -547,6 +685,13 @@ fn build_cpp(
                 &atlas_cpp::Extra {
                     cache: cache.as_ref(),
                     cmake_build: None,
+                    snapshot_id: more.cpp.snapshot_id,
+                    snapshot_label: more.cpp.snapshot_label,
+                    symlinks_keep: more.cpp.symlinks.map(|s| s == "keep"),
+                    include_roots: more.cpp.include_root,
+                    path_map: more.cpp.path_map,
+                    overlay: more.cpp.overlay,
+                    clang_resource_dir: more.cpp.clang_resource_dir,
                 },
             )?;
             let bridge_start = std::time::Instant::now();
@@ -783,6 +928,20 @@ fn run(cli: Cli) -> Result<(), Failure> {
             head,
             format,
         } => run_diff(&file, base.as_deref(), head.as_deref(), format, &mut stdout),
+        Command::DiffData {
+            base,
+            head,
+            format,
+            renames,
+            expect,
+        } => diff_data::run(
+            &base,
+            &head,
+            format,
+            renames.as_deref(),
+            expect.is_some(),
+            &mut stdout,
+        ),
         Command::Tui { file } => run_tui(&file),
         Command::Mcp { file, report } => mcp::run(
             &file,
@@ -823,6 +982,7 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
         no_default_features,
         cache_dir,
         no_cache,
+        cpp,
     } = args;
     if let Some(data) = data {
         let sc = statechart.context("--statechart")?;
@@ -830,6 +990,12 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     }
     let dir = dir.context("cargo workspace 폴더")?;
     let lang = lang.unwrap_or_else(|| detect_lang(&dir, compile_commands.is_some()));
+    let history = commits.is_some() || last.is_some() || append.is_some();
+    if cpp != CppArgs::default() && (lang != Lang::Cpp || history) {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀"
+        )));
+    }
     if lang == Lang::Cpp {
         let not = NotForCpp {
             given: [
@@ -868,6 +1034,7 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
                 to,
                 cache_dir,
                 no_cache,
+                cpp,
             },
             stdout,
         );
@@ -1094,11 +1261,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn streaming_value_matches_golden_bytes() {
-        let value = serde_json::json!({"z": ["\n\"\\한글", {}], "a": []});
+    fn streaming_value_matches_golden_bytes_and_compacts_deep_nesting() {
+        let shallow = serde_json::json!({"z": ["\n\"\\한글", {}], "a": []});
         let mut bytes = Vec::new();
-        write_json_value(&mut bytes, &value).unwrap();
-        assert_eq!(bytes, (json_value_pretty(&value) + "\n").as_bytes());
+        write_json_value(&mut bytes, &shallow).unwrap();
+        assert_eq!(bytes, (json_value_pretty(&shallow) + "\n").as_bytes());
+
+        let deep = serde_json::json!({
+            "base": {
+                "edges": [
+                    {"from": "a", "to": "b", "sites": [{"line": 10, "col": 2}]}
+                ]
+            }
+        });
+        let mut deep_bytes = Vec::new();
+        write_json_value(&mut deep_bytes, &deep).unwrap();
+        let text = String::from_utf8(deep_bytes).unwrap();
+        assert!(
+            text.contains("\"sites\": [{\"line\":10,\"col\":2}]"),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), deep);
     }
 
     #[test]
