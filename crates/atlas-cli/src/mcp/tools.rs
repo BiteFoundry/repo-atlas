@@ -1,9 +1,10 @@
 //! MCP tool schemas and handlers: `atlas_search`, `atlas_trace`, `atlas_symbol`,
-//! `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`.
+//! `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`, `atlas_hotspots`.
 
 use super::{ProtocolVersion, Session, ToolCallResult};
 use atlas_engine::{
-    ChangeKind, GraphDiffOptions, ImpactCaller, ImpactOptions, View, extract_signature, graph_diff,
+    ChangeKind, GraphDiffOptions, HotspotOptions, HotspotSort, HotspotWeights, ImpactCaller,
+    ImpactOptions, View, extract_signature, graph_diff,
 };
 use atlas_model::Atlas;
 use atlas_model::schema::{Edge, EdgeKind, Function, OverrideRef};
@@ -55,6 +56,7 @@ const OTHER: &[Field] = &[("statechart", "/statechart")];
 
 pub(crate) fn definitions(version: ProtocolVersion) -> Value {
     let count = json!({"type": "integer", "minimum": 0});
+    let weight = json!({"type": "number", "minimum": 0});
     let mut tools = [
         json!({
             "name": "atlas_search",
@@ -143,6 +145,29 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
                 "required": ["target"],
             },
         }),
+        json!({
+            "name": "atlas_hotspots",
+            "description": "Functions worth refactoring first, ranked by a weighted score of static complexity (cyclomatic, nesting, lines), fan-in and fan-out and, from a metrics sidecar when one is loaded (hasProfile, hasHistory), profile CPU share and change history. History is per file (historyGranularity: file): every function of a file shares its churn, authors and OWNERS. Each row has its metrics and the factors behind its score. scope_prefix keeps functions in files under that path, crate one crate, min_lines functions at least that long; sort_by orders by the score or one metric; weights replaces the default weights (complexity 0.30, fan_in 0.25, fan_out 0.15, churn 0.15, profile 0.15) factor by factor. Paged by offset/limit, 20 by default.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope_prefix": {"type": "string"},
+                    "crate": {"type": "string"},
+                    "min_lines": count,
+                    "sort_by": {"type": "string", "enum": HOTSPOT_SORTS, "default": "score"},
+                    "weights": {
+                        "type": "object",
+                        "properties": {
+                            "complexity": weight, "fan_in": weight, "fan_out": weight,
+                            "churn": weight, "profile": weight,
+                        },
+                        "additionalProperties": false,
+                    },
+                    "offset": count,
+                    "limit": count,
+                },
+            },
+        }),
     ];
     if version == ProtocolVersion::V2025_03_26 {
         for tool in &mut tools {
@@ -171,6 +196,7 @@ pub(crate) fn dispatch<'a>(
         "atlas_coverage" => coverage(s, atlas, view, report_path, &args),
         "atlas_impact" => impact(s, atlas, view, &args),
         "atlas_tests_for" => tests_for(s, atlas, view, &args),
+        "atlas_hotspots" => hotspots(s, atlas, view, &args),
         _ => return invalid(format!("unknown tool: {name}")),
     };
     match out {
@@ -692,7 +718,10 @@ fn impact(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
         depth,
         direct_only,
     };
-    let res = atlas_engine::impact(atlas, view, &ids, &options, None);
+    s.ensure_coverage().map_err(ToolCallResult::ToolError)?;
+    let sidecar = s.coverage_cache.borrow();
+    let sidecar = sidecar.as_ref().map(|(_, c)| c);
+    let res = atlas_engine::impact(atlas, view, &ids, &options, sidecar);
     // callers of a declaration's overriders, or found through inferred edges, are candidates
     let complete = match f {
         Some(f) if !res.has_inferred_callers => completeness(f),
@@ -710,6 +739,7 @@ fn impact(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
         "commands": res.commands.len(), "surfaces": res.surfaces.len(), "tests": res.tests.len(),
     });
     out["risk"] = json!(res.risk);
+    out["hasCoverageSidecar"] = json!(sidecar.is_some());
     Ok(match section {
         "transitive" => page(out, &res.transitive, offset, limit, section, |c| {
             caller(c, true)
@@ -730,12 +760,94 @@ fn tests_for(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Ou
     let limit = count(args, "limit", 100)?;
     let (ids, shown, _) = targets(s, atlas, view, target)?;
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let res = atlas_engine::tests_for(atlas, view, &ids, None);
+    s.ensure_coverage().map_err(ToolCallResult::ToolError)?;
+    let sidecar = s.coverage_cache.borrow();
+    let res = atlas_engine::tests_for(atlas, view, &ids, sidecar.as_ref().map(|(_, c)| c));
     let mut out = head(s, atlas);
     out["target"] = shown;
     out["counts"] = json!({"total": res.tests.len(), "static": res.static_count, "coverage": res.coverage_count});
     out["hasCoverageSidecar"] = json!(res.has_coverage_sidecar);
     Ok(page(out, &res.tests, offset, limit, "tests", |t| json!(t)))
+}
+
+const HOTSPOT_SORTS: [&str; 7] = [
+    "score",
+    "complexity",
+    "fan_in",
+    "fan_out",
+    "churn",
+    "profile",
+    "lines",
+];
+const WEIGHTS: [&str; 5] = ["complexity", "fan_in", "fan_out", "churn", "profile"];
+
+/// The default weights with the ones `weights` gives in their place.
+fn weights(args: &Args) -> Result<HotspotWeights, ToolCallResult> {
+    let mut w = HotspotWeights::default();
+    let Some(given) = args.get("weights") else {
+        return Ok(w);
+    };
+    let given = given
+        .as_object()
+        .ok_or_else(|| invalid("`weights` must be an object".into()))?;
+    for (k, v) in given {
+        let slot = match k.as_str() {
+            "complexity" => &mut w.complexity,
+            "fan_in" => &mut w.fan_in,
+            "fan_out" => &mut w.fan_out,
+            "churn" => &mut w.churn,
+            "profile" => &mut w.profile,
+            _ => {
+                let known = WEIGHTS.join(" | ");
+                return Err(invalid(format!("unknown weight: {k} ({known})")));
+            }
+        };
+        *slot = v
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or_else(|| invalid(format!("weight `{k}` must be a number >= 0, got {v}")))?;
+    }
+    Ok(w)
+}
+
+fn hotspots(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+    let sort = text(args, "sort_by")?.unwrap_or("score");
+    let sort_by = HotspotSort::parse(sort).ok_or_else(|| {
+        let known = HOTSPOT_SORTS.join(" | ");
+        invalid(format!("unknown sort_by: {sort} ({known})"))
+    })?;
+    let min_lines = match args.get("min_lines") {
+        None => None,
+        Some(_) => Some(u32::try_from(count(args, "min_lines", 0)?).unwrap_or(u32::MAX)),
+    };
+    let opts = HotspotOptions {
+        scope_prefix: text(args, "scope_prefix")?.map(String::from),
+        krate: text(args, "crate")?.map(String::from),
+        min_lines,
+        sort_by,
+        weights: weights(args)?,
+    };
+    let offset = count(args, "offset", 0)?;
+    let limit = count(args, "limit", 20)?;
+    let index = s
+        .static_metrics
+        .get_or_init(|| atlas_engine::compute_static_metrics(atlas, view));
+    s.ensure_metrics().map_err(ToolCallResult::ToolError)?;
+    let sidecar = s.metrics_cache.borrow();
+    let metrics = sidecar.as_ref().map(|(_, m)| m);
+    let res = atlas_engine::hotspots(atlas, view, index, metrics, &opts);
+    let mut out = head(s, atlas);
+    out["sortBy"] = json!(sort_by.as_str());
+    out["totalCandidates"] = json!(res.total_candidates);
+    out["hasProfile"] = json!(res.has_profile);
+    out["hasHistory"] = json!(res.has_history);
+    if let Some(g) = &res.history_granularity {
+        out["historyGranularity"] = json!(g);
+    }
+    out["total"] = json!(res.rows.len());
+    Ok(page(out, &res.rows, offset, limit, "hotspots", |r| {
+        json!(r)
+    }))
 }
 
 /// The `report` block's status, and the report when it reads as JSON. Read on every call: a build
@@ -909,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn definitions_list_seven_tools_and_annotate_only_2025_03_26() {
+    fn definitions_list_eight_tools_and_annotate_only_2025_03_26() {
         for version in [ProtocolVersion::V2024_11_05, ProtocolVersion::V2025_03_26] {
             let tools = definitions(version);
             let tools = tools.as_array().expect("array");
@@ -923,7 +1035,8 @@ mod tests {
                     "atlas_graph_diff",
                     "atlas_coverage",
                     "atlas_impact",
-                    "atlas_tests_for"
+                    "atlas_tests_for",
+                    "atlas_hotspots"
                 ]
             );
             for t in tools {
@@ -1035,6 +1148,16 @@ mod tests {
                 ),
                 ("atlas_tests_for", json!({})),
                 ("atlas_tests_for", json!({"target": "a", "limit": "1"})),
+                ("atlas_hotspots", json!({"sort_by": "size"})),
+                ("atlas_hotspots", json!({"sort_by": 1})),
+                ("atlas_hotspots", json!({"min_lines": -1})),
+                ("atlas_hotspots", json!({"scope_prefix": 1})),
+                ("atlas_hotspots", json!({"crate": false})),
+                ("atlas_hotspots", json!({"weights": [1]})),
+                ("atlas_hotspots", json!({"weights": {"complexity": -0.1}})),
+                ("atlas_hotspots", json!({"weights": {"churn": "1"}})),
+                ("atlas_hotspots", json!({"weights": {"fanIn": 1}})),
+                ("atlas_hotspots", json!({"offset": 1.5})),
             ] {
                 let r = dispatch(&Session::default(), &atlas, view, None, name, args.clone());
                 assert!(
@@ -1169,6 +1292,7 @@ mod tests {
                 ("atlas_trace", json!({"target": "nope"})),
                 ("atlas_symbol", json!({"target": "a"})),
                 ("atlas_coverage", json!({})),
+                ("atlas_hotspots", json!({})),
             ] {
                 let out = ok(dispatch(&session, &atlas, view, None, tool, args));
                 assert_eq!(
@@ -1791,6 +1915,173 @@ mod tests {
                 let ambiguous = tool_error(call(name, json!({"target": "over", "change": "body"})));
                 assert!(ambiguous.contains("over(int)") && ambiguous.contains("over(double)"));
             }
+        });
+    }
+
+    #[test]
+    fn hotspots_compute_static_metrics_once_and_answer_the_sort_by_its_listed_name() {
+        let edges = json!([{"from": "app::a", "to": "app::b", "kind": "call"}]);
+        let atlas = small(&["app::a", "app::b"], edges, &[]);
+        with_view(&atlas, |view| {
+            let session = Session::default();
+            let call = |args: Value| {
+                ok(dispatch(
+                    &session,
+                    &atlas,
+                    view,
+                    None,
+                    "atlas_hotspots",
+                    args,
+                ))
+            };
+            assert!(session.static_metrics.get().is_none());
+            let out = call(json!({}));
+            assert!(session.static_metrics.get().is_some());
+            assert_eq!(
+                pick(&out, "sortBy hasProfile hasHistory offset limit"),
+                json!(["score", false, false, 0, 20])
+            );
+            assert!(out.get("historyGranularity").is_none(), "{out}");
+            assert!(out["totalCandidates"].is_u64(), "{out}");
+            let rows = out["hotspots"].as_array().expect("hotspots").len();
+            assert_eq!(out["total"].as_u64(), Some(rows as u64));
+            let out = call(json!({"sort_by": "fanOut", "min_lines": 0, "limit": 1}));
+            assert_eq!(pick(&out, "sortBy limit"), json!(["fan_out", 1]));
+        });
+    }
+
+    #[test]
+    fn weights_replace_the_defaults_one_by_one() {
+        let args = |v: Value| v.as_object().expect("object").clone();
+        assert_eq!(weights(&args(json!({}))), Ok(HotspotWeights::default()));
+        let w = weights(&args(json!({"weights": {"churn": 1, "profile": 0}})));
+        let want = HotspotWeights {
+            churn: 1.0,
+            profile: 0.0,
+            ..HotspotWeights::default()
+        };
+        assert_eq!(w, Ok(want));
+        for bad in [
+            json!({"weights": {"churn": -1}}),
+            json!({"weights": {"lines": 1}}),
+            json!({"weights": {"fan_in": null}}),
+            json!({"weights": 1}),
+        ] {
+            let got = weights(&args(bad.clone()));
+            assert!(
+                matches!(got, Err(ToolCallResult::InvalidParams(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A path in the temp folder with no file there yet.
+    fn sidecar_path(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "atlas-mcp-sidecar-{}-{name}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn sidecars_follow_their_file_and_keep_the_last_good_one() {
+        let atlas = small(&["app::a"], json!([]), &[]);
+        let (cov, met) = (sidecar_path("coverage"), sidecar_path("metrics"));
+        let coverage = |tests: &[&str]| {
+            let tests: Vec<Value> = (tests.iter())
+                .map(|t| json!({"id": t, "symbolIndices": [0]}))
+                .collect();
+            json!({"schema": "repo-atlas-coverage/1", "symbols": ["app::a"], "tests": tests})
+                .to_string()
+        };
+        with_view(&atlas, |view| {
+            let session = Session {
+                coverage_path: Some(cov.clone()),
+                metrics_path: Some(met.clone()),
+                ..Session::default()
+            };
+            let call = |name: &str, args: Value| dispatch(&session, &atlas, view, None, name, args);
+            let a = json!({"target": "app::a"});
+            let cached = || {
+                let cache = session.coverage_cache.borrow();
+                cache
+                    .as_ref()
+                    .map(|(_, c)| c.tests.iter().map(|t| t.id.clone()).collect::<Vec<_>>())
+            };
+
+            // no file yet: no sidecar
+            assert_eq!(session.ensure_coverage(), Ok(()));
+            assert_eq!(cached(), None);
+            assert_eq!(
+                ok(call("atlas_tests_for", a.clone()))["hasCoverageSidecar"],
+                false
+            );
+
+            std::fs::write(&cov, coverage(&["t1"])).unwrap();
+            let out = ok(call("atlas_tests_for", a.clone()));
+            assert_eq!(
+                pick(&out, "hasCoverageSidecar counts"),
+                json!([true, {"total": 1, "static": 0, "coverage": 1}])
+            );
+            assert_eq!(cached(), Some(vec!["t1".to_string()]));
+            std::fs::write(&cov, coverage(&["t1", "t22"])).unwrap();
+            let out = ok(call(
+                "atlas_impact",
+                json!({"target": "app::a", "change": "body"}),
+            ));
+            assert_eq!(pick(&out, "hasCoverageSidecar"), json!([true]));
+            assert_eq!(out["counts"]["tests"], 2, "{out}");
+
+            // a broken file is an error that keeps the last good sidecar, until it is fixed
+            std::fs::write(&cov, "{").unwrap();
+            let err = tool_error(call("atlas_tests_for", a.clone()));
+            assert!(
+                err.contains("coverage JSON") && err.contains("coverage.json"),
+                "{err}"
+            );
+            assert_eq!(cached(), Some(vec!["t1".to_string(), "t22".to_string()]));
+            std::fs::write(&cov, coverage(&["t333"])).unwrap();
+            assert_eq!(
+                ok(call("atlas_tests_for", a.clone()))["counts"]["coverage"],
+                1
+            );
+            assert_eq!(cached(), Some(vec!["t333".to_string()]));
+            std::fs::remove_file(&cov).unwrap();
+            assert_eq!(
+                ok(call("atlas_tests_for", a.clone()))["hasCoverageSidecar"],
+                false
+            );
+            assert_eq!(cached(), None);
+
+            // the metrics sidecar the same way, through atlas_hotspots
+            let shape = "hasProfile hasHistory historyGranularity";
+            let full = json!({"schema": "repo-atlas-metrics/1", "historyGranularity": "file",
+                              "profile": {"app::a": {"selfPct": 50.0}},
+                              "history": {"src/lib.rs": {"commits": 4, "owners": ["bob"]}}});
+            std::fs::write(&met, full.to_string()).unwrap();
+            let out = ok(call("atlas_hotspots", json!({})));
+            assert_eq!(pick(&out, shape), json!([true, true, "file"]));
+            std::fs::write(&met, r#"{"schema": "repo-atlas-metrics/1", "bogus": 1}"#).unwrap();
+            let err = tool_error(call("atlas_hotspots", json!({})));
+            assert!(err.contains("metrics JSON"), "{err}");
+            let kept = session
+                .metrics_cache
+                .borrow()
+                .as_ref()
+                .map(|(_, m)| m.history.len());
+            assert_eq!(kept, Some(1));
+            std::fs::write(
+                &met,
+                r#"{"schema": "repo-atlas-metrics/1", "profile": {"app::a": {"selfPct": 5.5}}}"#,
+            )
+            .unwrap();
+            let out = ok(call("atlas_hotspots", json!({})));
+            assert_eq!(pick(&out, shape), json!([true, false, null]));
+            std::fs::remove_file(&met).unwrap();
+            assert_eq!(session.ensure_metrics(), Ok(()));
+            assert!(session.metrics_cache.borrow().is_none());
         });
     }
 

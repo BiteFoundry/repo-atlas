@@ -7,6 +7,7 @@ mod chart;
 mod diff;
 mod diff_data;
 mod gate;
+mod ingest;
 mod mcp;
 mod merge;
 mod mir;
@@ -82,7 +83,7 @@ enum Command {
         #[arg(long, value_parser = ["refactor"])]
         expect: Option<String>,
     },
-    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_symbol, atlas_graph_diff, atlas_coverage)
+    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_symbol, atlas_graph_diff, atlas_coverage, atlas_impact, atlas_tests_for, atlas_hotspots)
     Mcp {
         /// atlas-data JSON 파일
         file: PathBuf,
@@ -92,6 +93,75 @@ enum Command {
         /// repo-atlas update로 만든 개인 작업 공간 delta (선택). 파일이 바뀌면 다음 호출에서 다시 읽고, 아직 없으면 기준 데이터만 보임
         #[arg(long)]
         delta: Option<PathBuf>,
+        /// ingest-coverage로 만든 커버리지 사이드카(repo-atlas-coverage/1, 선택). atlas_impact와 atlas_tests_for가 쓰고, 파일이 바뀌면 다음 호출에서 다시 읽음
+        #[arg(long)]
+        coverage: Option<PathBuf>,
+        /// ingest-profile, ingest-history로 만든 지표 사이드카(repo-atlas-metrics/1, 선택). atlas_hotspots가 쓰고, 파일이 바뀌면 다음 호출에서 다시 읽음
+        #[arg(long)]
+        metrics: Option<PathBuf>,
+    },
+    /// 테스트 커버리지를 atlas 함수에 맞춰 커버리지 사이드카(repo-atlas-coverage/1)로 쓴다. mcp --coverage가 읽음
+    IngestCoverage {
+        /// atlas-data JSON 파일
+        atlas: PathBuf,
+        /// 테스트 하나의 커버리지 파일 (여러 번 쓸 수 있음)
+        #[arg(long = "test", value_name = "ID=PATH")]
+        tests: Vec<String>,
+        /// 커버리지 입력: 일반 JSON이나 llvm-cov JSON 파일, 또는 테스트별 JSON 폴더
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// 입력 형식: auto, json, llvm-cov
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
+        #[arg(long, value_name = "PREFIX")]
+        strip_prefix: Vec<String>,
+        /// 쓸 사이드카 파일
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// 프로파일(CPU 비율, 샘플 수)을 atlas 함수에 맞춰 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
+    IngestProfile {
+        /// atlas-data JSON 파일
+        atlas: PathBuf,
+        /// 프로파일 입력 파일 (JSON, perf report --stdio)
+        #[arg(long)]
+        input: PathBuf,
+        /// 입력 형식: auto, json, perf
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
+        #[arg(long, value_name = "PREFIX")]
+        strip_prefix: Vec<String>,
+        /// 이 지표 사이드카에 합쳐 쓴다 (history는 그대로 둠)
+        #[arg(long)]
+        merge: Option<PathBuf>,
+        /// 쓸 사이드카 파일
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// 파일 단위 변경 이력(커밋, 줄 수, 작성자, OWNERS)을 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
+    IngestHistory {
+        /// atlas-data JSON 파일
+        atlas: PathBuf,
+        /// 이력 입력 파일 (JSON, git log --numstat, p4 filelog)
+        #[arg(long)]
+        input: PathBuf,
+        /// 입력 형식: auto, json, git, p4
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
+        #[arg(long, value_name = "PREFIX")]
+        strip_prefix: Vec<String>,
+        /// 폴더마다 OWNERS 파일을 찾을 저장소 루트
+        #[arg(long)]
+        owners_root: Option<PathBuf>,
+        /// 이 지표 사이드카에 합쳐 쓴다 (profile은 그대로 둠)
+        #[arg(long)]
+        merge: Option<PathBuf>,
+        /// 쓸 사이드카 파일
+        #[arg(short, long)]
+        out: PathBuf,
     },
     /// 기준 atlas-data와 지금의 C/C++ 작업 트리를 비교해 delta(repo-atlas-delta/1)를 쓴다. mcp --delta가 읽음
     Update(update::UpdateArgs),
@@ -980,11 +1050,71 @@ fn run(cli: Cli) -> Result<(), Failure> {
             file,
             report,
             delta,
+            coverage,
+            metrics,
         } => mcp::run(
             &file,
             report.as_deref(),
             delta.as_deref(),
+            coverage.as_deref(),
+            metrics.as_deref(),
             std::io::stdin().lock(),
+            &mut stdout,
+        ),
+        Command::IngestCoverage {
+            atlas,
+            tests,
+            input,
+            format,
+            strip_prefix,
+            out,
+        } => print_summary(
+            ingest::run_ingest_coverage(ingest::IngestCoverageArgs {
+                atlas,
+                tests,
+                input,
+                format,
+                strip_prefix,
+                out,
+            })?,
+            &mut stdout,
+        ),
+        Command::IngestProfile {
+            atlas,
+            input,
+            format,
+            strip_prefix,
+            merge,
+            out,
+        } => print_summary(
+            ingest::run_ingest_profile(ingest::IngestProfileArgs {
+                atlas,
+                input,
+                format,
+                strip_prefix,
+                merge,
+                out,
+            })?,
+            &mut stdout,
+        ),
+        Command::IngestHistory {
+            atlas,
+            input,
+            format,
+            strip_prefix,
+            owners_root,
+            merge,
+            out,
+        } => print_summary(
+            ingest::run_ingest_history(ingest::IngestHistoryArgs {
+                atlas,
+                input,
+                format,
+                strip_prefix,
+                owners_root,
+                merge,
+                out,
+            })?,
             &mut stdout,
         ),
         Command::Update(args) => update::run(args, &mut stdout),
@@ -996,6 +1126,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
             template,
         } => run_pack(&file, out, encoding, template.as_deref(), &mut stdout),
     }
+}
+
+/// Writes the summary JSON an `ingest-*` command returns.
+fn print_summary(summary: String, stdout: &mut impl Write) -> Result<(), Failure> {
+    writeln!(stdout, "{summary}").context("출력 실패")?;
+    Ok(())
 }
 
 /// `repo-atlas build`: index the repository, write the data and the report, check the data.

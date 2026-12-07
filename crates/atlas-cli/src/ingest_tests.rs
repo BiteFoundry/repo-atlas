@@ -1,0 +1,678 @@
+use super::*;
+use pretty_assertions::assert_eq;
+
+/// A scratch folder of its own for each test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("atlas-ingest-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch folder");
+    dir
+}
+
+/// Writes `text` to `dir/rel`, making its folders.
+fn put(dir: &Path, rel: &str, text: &str) -> PathBuf {
+    let path = dir.join(rel);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+    std::fs::write(&path, text).expect("write");
+    path
+}
+
+/// A C++ atlas in `dir`: two `Store::put` overloads, `main` without an end line, a C helper.
+fn atlas(dir: &Path) -> PathBuf {
+    let f = |id: &str, name: &str, file: &str, line: u32, end: u32| {
+        let mut f = json!({"id": id, "crate": "app", "name": name, "file": file, "line": line,
+                           "code": "", "hash": atlas_model::hash::body_hash("")});
+        if end > 0 {
+            f["endLine"] = end.into();
+        }
+        f
+    };
+    let mut get = f(
+        "app::kv::Store::get(const std::string &)",
+        "Store::get",
+        "src/store.cpp",
+        10,
+        20,
+    );
+    get["symbol"] = "cxx app kv::Store::get".into();
+    let functions = json!([
+        get,
+        f(
+            "app::kv::Store::put(int)",
+            "Store::put",
+            "src/store.cpp",
+            22,
+            30
+        ),
+        f(
+            "app::kv::Store::put(double)",
+            "Store::put",
+            "src/store.cpp",
+            32,
+            40
+        ),
+        f("app::kv::Cache::get()", "Cache::get", "src/cache.cpp", 5, 9),
+        f("app::main", "main", "src/main.cpp", 3, 0),
+        f("app::helper", "helper", "lib/util/helper.c", 7, 12),
+    ]);
+    let data = json!({
+        "schema": atlas_model::SCHEMA,
+        "repo": {"name": "t"},
+        "crates": [{"id": "app", "name": "app"}],
+        "base": {"commit": {"sha": "abc"}, "functions": functions, "edges": [],
+                 "commands": [{"id": "app", "group": "bin", "verb": "RUN", "label": "app", "root": "app::main"}]},
+    });
+    put(dir, "atlas-data.json", &data.to_string())
+}
+
+fn done(result: Result<String, Failure>) -> Value {
+    match result {
+        Ok(summary) => serde_json::from_str(&summary).expect("summary JSON"),
+        Err(Failure::Data) => panic!("the atlas has data errors"),
+        Err(Failure::Other(e)) => panic!("{e:#}"),
+    }
+}
+
+fn failed(result: Result<String, Failure>) -> String {
+    match result {
+        Err(Failure::Other(e)) => format!("{e:#}"),
+        _ => panic!("expected a failure"),
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+fn coverage(
+    dir: &Path,
+    tests: &[String],
+    input: Option<PathBuf>,
+    strip: &[&str],
+) -> (Value, CoverageSidecar) {
+    let out = dir.join("out/coverage.json");
+    let summary = done(run_ingest_coverage(IngestCoverageArgs {
+        atlas: dir.join("atlas-data.json"),
+        tests: tests.to_vec(),
+        input,
+        format: "auto".into(),
+        strip_prefix: strings(strip),
+        out: out.clone(),
+    }));
+    let sidecar = CoverageSidecar::from_json(&std::fs::read_to_string(out).expect("sidecar"))
+        .expect("coverage sidecar");
+    let again = serde_json::to_string(&sidecar).expect("JSON");
+    assert_eq!(
+        CoverageSidecar::from_json(&again).expect("round trip"),
+        sidecar
+    );
+    (summary, sidecar)
+}
+
+/// Reads a metrics sidecar back and checks it survives a round trip.
+fn metrics(path: &Path) -> MetricsSidecar {
+    let sidecar = MetricsSidecar::from_json(&std::fs::read_to_string(path).expect("sidecar"))
+        .expect("metrics sidecar");
+    let again = serde_json::to_string(&sidecar).expect("JSON");
+    assert_eq!(
+        MetricsSidecar::from_json(&again).expect("round trip"),
+        sidecar
+    );
+    sidecar
+}
+
+fn profile(
+    dir: &Path,
+    input: &Path,
+    merge: Option<PathBuf>,
+    out: &Path,
+) -> (Value, MetricsSidecar) {
+    let summary = done(run_ingest_profile(IngestProfileArgs {
+        atlas: dir.join("atlas-data.json"),
+        input: input.into(),
+        format: "auto".into(),
+        strip_prefix: strings(&["/build/ws"]),
+        merge,
+        out: out.into(),
+    }));
+    (summary, metrics(out))
+}
+
+fn history(
+    dir: &Path,
+    input: &Path,
+    format: &str,
+    strip: &[&str],
+    owners_root: Option<PathBuf>,
+    merge: Option<PathBuf>,
+) -> (Value, MetricsSidecar) {
+    let out = dir.join("out/metrics.json");
+    let summary = done(run_ingest_history(IngestHistoryArgs {
+        atlas: dir.join("atlas-data.json"),
+        input: input.into(),
+        format: format.into(),
+        strip_prefix: strings(strip),
+        owners_root,
+        merge,
+        out: out.clone(),
+    }));
+    (summary, metrics(&out))
+}
+
+fn counts(stats: Option<MetricsIngestStats>) -> (usize, usize, usize, Vec<String>) {
+    let s = stats.expect("stats");
+    (
+        s.total_records,
+        s.mapped_records,
+        s.unmapped_records,
+        s.unmapped_sample,
+    )
+}
+
+fn pm(
+    self_pct: f64,
+    total_pct: Option<f64>,
+    samples: Option<u64>,
+    ambiguous: bool,
+) -> ProfileMetric {
+    ProfileMetric {
+        self_pct,
+        total_pct,
+        samples,
+        ambiguous,
+    }
+}
+
+fn hm(
+    commits: u32,
+    lines: (u64, u64),
+    authors: u32,
+    last: Option<&str>,
+    owners: &[&str],
+) -> HistoryFileMetric {
+    HistoryFileMetric {
+        commits,
+        lines_added: lines.0,
+        lines_deleted: lines.1,
+        authors,
+        last_changed: last.map(Into::into),
+        owners: strings(owners),
+    }
+}
+
+fn test_entry(
+    id: &str,
+    name: Option<&str>,
+    kind: Option<&str>,
+    indices: &[u32],
+) -> CoverageTestEntry {
+    CoverageTestEntry {
+        id: id.into(),
+        name: name.map(Into::into),
+        kind: kind.map(Into::into),
+        symbol_indices: indices.to_vec(),
+    }
+}
+
+#[test]
+fn coverage_from_llvm_cov_export_strips_prefixes_and_skips_functions_that_never_ran() {
+    let dir = scratch("llvm");
+    atlas(&dir);
+    let region = |line: u32| json!([[line, 1, line + 5, 2, 1, 0, 0, 0]]);
+    let export = json!({"type": "llvm.coverage.json.export", "version": "2.0.1", "data": [{
+        "files": [],
+        "functions": [
+            {"name": "_ZNK2kv5Store3getERKSs", "count": 3, "regions": region(11),
+             "filenames": ["/build/ws/src/store.cpp"]},
+            {"name": "_ZN2kv5Store3putEi", "count": 0, "regions": region(23),
+             "filenames": ["/build/ws/src/store.cpp"]},
+            {"name": "main", "count": 1, "regions": region(4),
+             "filenames": ["C:\\build\\ws\\src\\main.cpp"]},
+            {"name": "helper", "count": 2, "regions": region(100), "filenames": ["/elsewhere/helper.c"]},
+            {"name": "_ZL6unseenv", "count": 1, "regions": region(1),
+             "filenames": ["/build/ws/src/gen.cpp"]},
+        ],
+        "totals": {},
+    }]});
+    let file = put(&dir, "unit_store.json", &export.to_string());
+    let spec = format!("unit-store={}", file.display());
+    let (summary, sidecar) = coverage(&dir, &[spec], None, &["/build/ws/", "C:\\build\\ws"]);
+    assert_eq!(sidecar.source.as_deref(), Some("llvm-cov"));
+    assert_eq!(
+        sidecar.symbols,
+        [
+            "app::helper",
+            "app::kv::Store::get(const std::string &)",
+            "app::main"
+        ]
+    );
+    assert_eq!(
+        sidecar.tests,
+        [test_entry("unit-store", None, None, &[0, 1, 2])]
+    );
+    let stats = sidecar.stats.expect("stats");
+    assert_eq!(
+        (
+            stats.total_records,
+            stats.mapped_records,
+            stats.unmapped_records
+        ),
+        (4, 3, 1)
+    );
+    assert_eq!(
+        stats.unmapped_sample,
+        ["/build/ws/src/gen.cpp:1 _ZL6unseenv"]
+    );
+    assert_eq!(summary["tests"], 1);
+}
+
+#[test]
+fn coverage_from_generic_json_files_and_a_folder_of_tests() {
+    let dir = scratch("generic");
+    atlas(&dir);
+    let suite = json!({"tests": [
+        {"id": "t-put", "name": "puts", "kind": "unit", "functions": [
+            "app::kv::Store::put(int)",
+            {"file": ".\\src\\cache.cpp", "line": 6},
+            {"symbol": "cxx app kv::Store::get", "count": 0},
+            "Store::put",
+        ]},
+        {"id": "t-main", "functions": [{"id": "app::main", "count": 4}, "ghost"]},
+    ]});
+    let suite = put(&dir, "suite.json", &suite.to_string());
+    let (_, sidecar) = coverage(&dir, &[], Some(suite), &[]);
+    assert_eq!(sidecar.source.as_deref(), Some("json"));
+    assert_eq!(
+        sidecar.symbols,
+        [
+            "app::kv::Cache::get()",
+            "app::kv::Store::put(int)",
+            "app::main"
+        ]
+    );
+    let want = [
+        test_entry("t-main", None, None, &[2]),
+        test_entry("t-put", Some("puts"), Some("unit"), &[0, 1]),
+    ];
+    assert_eq!(sidecar.tests, want);
+    // the overloads make "Store::put" name no one function
+    let stats = sidecar.stats.expect("stats");
+    assert_eq!((stats.total_records, stats.mapped_records), (5, 3));
+    assert_eq!(stats.unmapped_sample, ["Store::put", "ghost"]);
+
+    // a folder of tests named by file, and a test named on the command line
+    let folder = dir.join("per-test");
+    let renamed = json!({"id": "b-renamed", "kind": "integration",
+                         "functions": [{"file": "src/store.cpp", "line": 35}]});
+    put(&folder, "b.json", &renamed.to_string());
+    put(
+        &folder,
+        "a.json",
+        &json!({"functions": ["helper"]}).to_string(),
+    );
+    put(&folder, "notes.txt", "not coverage");
+    let smoke = put(
+        &dir,
+        "smoke.json",
+        &json!({"functions": ["app::main"]}).to_string(),
+    );
+    let spec = format!("smoke={}", smoke.display());
+    let (summary, sidecar) = coverage(&dir, &[spec], Some(folder), &[]);
+    assert_eq!(
+        sidecar.symbols,
+        ["app::helper", "app::kv::Store::put(double)", "app::main"]
+    );
+    let want = [
+        test_entry("a", None, None, &[0]),
+        test_entry("b-renamed", None, Some("integration"), &[1]),
+        test_entry("smoke", None, None, &[2]),
+    ];
+    assert_eq!(sidecar.tests, want);
+    assert_eq!(summary["tests"], 3);
+}
+
+#[test]
+fn coverage_refuses_missing_inputs_bad_specs_and_formats() {
+    let dir = scratch("coverage-errors");
+    atlas(&dir);
+    let args = |tests: &[&str], format: &str, input: Option<PathBuf>| IngestCoverageArgs {
+        atlas: dir.join("atlas-data.json"),
+        tests: strings(tests),
+        input,
+        format: format.into(),
+        strip_prefix: Vec::new(),
+        out: dir.join("coverage.json"),
+    };
+    assert!(failed(run_ingest_coverage(args(&[], "auto", None))).contains("--test"));
+    assert!(failed(run_ingest_coverage(args(&["no-equals"], "auto", None))).contains("no-equals"));
+    assert!(failed(run_ingest_coverage(args(&["t=x.json"], "lcov", None))).contains("lcov"));
+    let generic = put(&dir, "generic.json", r#"{"functions": ["app::main"]}"#);
+    let error = failed(run_ingest_coverage(args(&[], "llvm-cov", Some(generic))));
+    assert!(error.contains("llvm-cov"), "{error}");
+    assert!(!dir.join("coverage.json").exists());
+}
+
+#[test]
+fn profile_from_perf_report_sums_rows_and_marks_overloads_ambiguous() {
+    let dir = scratch("perf");
+    atlas(&dir);
+    let report = "\
+# To display the perf.data header info, please use --header/--header-only options.
+#
+# Samples: 1K of event 'cycles'
+# Overhead       Samples  Command  Shared Object  Symbol
+# ........  ............  .......  .............  ......
+#
+    40.00%           400  app      app            [.] kv::Store::get(std::string const&) const
+    25.00%           250  app      app            [.] kv::Store::put
+    10.00%           100  app      libc.so.6      [.] __memmove_avx_unaligned_erms
+     5.00%            50  app      app            [.] main
+     2.50%            25  app      app            [.] kv::Store::get(std::string const&) const [clone .isra.0]
+     1.00%            10  app      [kernel]       [k] do_syscall_64
+
+";
+    let out = dir.join("metrics.json");
+    let (summary, sidecar) = profile(&dir, &put(&dir, "perf.txt", report), None, &out);
+    let want = BTreeMap::from([
+        (
+            "app::kv::Store::get(const std::string &)".to_string(),
+            pm(42.5, None, Some(425), false),
+        ),
+        (
+            "app::kv::Store::put(double)".to_string(),
+            pm(25.0, None, Some(250), true),
+        ),
+        (
+            "app::kv::Store::put(int)".to_string(),
+            pm(25.0, None, Some(250), true),
+        ),
+        ("app::main".to_string(), pm(5.0, None, Some(50), false)),
+    ]);
+    assert_eq!(sidecar.profile, want);
+    assert_eq!(sidecar.profile_source.as_deref(), Some("perf"));
+    let unmapped = strings(&["__memmove_avx_unaligned_erms", "do_syscall_64"]);
+    assert_eq!(counts(sidecar.profile_stats), (6, 4, 2, unmapped));
+    assert!(sidecar.history.is_empty() && sidecar.history_source.is_none());
+    assert_eq!(summary["functions"], 4);
+
+    // `perf report --children`: the share with callees first, then its own
+    let children = "\
+# Children      Self  Command  Shared Object  Symbol
+    60.00%    12.00%  app      app            [.] main
+    48.00%    40.00%  app      app            [.] kv::Store::get(std::string const&) const
+";
+    let (_, sidecar) = profile(&dir, &put(&dir, "children.txt", children), None, &out);
+    let want = BTreeMap::from([
+        (
+            "app::kv::Store::get(const std::string &)".to_string(),
+            pm(40.0, Some(48.0), None, false),
+        ),
+        ("app::main".to_string(), pm(12.0, Some(60.0), None, false)),
+    ]);
+    assert_eq!(sidecar.profile, want);
+}
+
+#[test]
+fn profile_from_generic_json_replaces_the_profile_and_keeps_the_merged_history() {
+    let dir = scratch("profile-json");
+    atlas(&dir);
+    let old = json!({
+        "schema": METRICS_SCHEMA, "historySource": "git", "historyGranularity": "file",
+        "history": {"src/store.cpp": {"commits": 3, "owners": ["alice"]}},
+        "historyStats": {"totalRecords": 1, "mappedRecords": 1, "unmappedRecords": 0},
+        "profile": {"app::main": {"selfPct": 99.0}},
+    });
+    let merged = put(&dir, "metrics.json", &old.to_string());
+    let entries = json!({"entries": [
+        {"id": "app::main", "selfPct": 5.5, "samples": 11},
+        {"symbol": "cxx app kv::Store::get", "selfPct": 1.0, "totalPct": 2.0},
+        {"file": "/build/ws/lib/util/helper.c", "line": 9, "selfPct": 0.5},
+        {"function": "Store::put", "selfPct": 3.0},
+        {"function": "ghost", "file": "src/ghost.cpp", "line": 1, "selfPct": 7.0},
+    ]});
+    let input = put(&dir, "profile.json", &entries.to_string());
+    let (_, sidecar) = profile(&dir, &input, Some(merged.clone()), &merged);
+    let want = BTreeMap::from([
+        ("app::helper".to_string(), pm(0.5, None, None, false)),
+        (
+            "app::kv::Store::get(const std::string &)".to_string(),
+            pm(1.0, Some(2.0), None, false),
+        ),
+        (
+            "app::kv::Store::put(double)".to_string(),
+            pm(3.0, None, None, true),
+        ),
+        (
+            "app::kv::Store::put(int)".to_string(),
+            pm(3.0, None, None, true),
+        ),
+        ("app::main".to_string(), pm(5.5, None, Some(11), false)),
+    ]);
+    assert_eq!(sidecar.profile, want);
+    assert_eq!(sidecar.profile_source.as_deref(), Some("json"));
+    assert_eq!(
+        counts(sidecar.profile_stats),
+        (5, 4, 1, strings(&["src/ghost.cpp:1 ghost"]))
+    );
+    let kept = BTreeMap::from([(
+        "src/store.cpp".to_string(),
+        hm(3, (0, 0), 0, None, &["alice"]),
+    )]);
+    assert_eq!(sidecar.history, kept);
+    assert_eq!(sidecar.history_source.as_deref(), Some("git"));
+    assert_eq!(counts(sidecar.history_stats), (1, 1, 0, Vec::new()));
+}
+
+#[test]
+fn history_from_git_numstat_follows_renames_and_keeps_the_merged_profile() {
+    let dir = scratch("git");
+    atlas(&dir);
+    let log = "\
+commit 1111111111111111111111111111111111111111
+Author: Alice Kim <alice@example.com>
+Date:   2026-11-20 10:00:00 +0900
+
+    tweak the store
+
+5\t2\tsrc/store.cpp
+-\t-\tassets/logo.png
+3\t1\tsrc/{old_cache.cpp => cache.cpp}
+
+commit 2222222222222222222222222222222222222222
+Author: Bob Lee <bob@example.com>
+Date:   2026-11-02 09:00:00 +0900
+
+    start
+
+10\t0\tsrc/store.cpp
+4\t0\tlib/util/helper.c
+1\t1\tdocs/main.cpp => src/main.cpp
+";
+    let old = json!({"schema": METRICS_SCHEMA, "profileSource": "perf",
+                     "profile": {"app::main": {"selfPct": 9.0}},
+                     "history": {"stale.c": {"commits": 1}}});
+    let merge = put(&dir, "old-metrics.json", &old.to_string());
+    let input = put(&dir, "git.log", log);
+    let (summary, sidecar) = history(&dir, &input, "auto", &[], None, Some(merge));
+    let (nov20, nov02) = (
+        Some("2026-11-20 10:00:00 +0900"),
+        Some("2026-11-02 09:00:00 +0900"),
+    );
+    let want = BTreeMap::from([
+        (
+            "lib/util/helper.c".to_string(),
+            hm(1, (4, 0), 1, nov02, &[]),
+        ),
+        ("src/cache.cpp".to_string(), hm(1, (3, 1), 1, nov20, &[])),
+        ("src/main.cpp".to_string(), hm(1, (1, 1), 1, nov02, &[])),
+        ("src/store.cpp".to_string(), hm(2, (15, 2), 2, nov20, &[])),
+    ]);
+    assert_eq!(sidecar.history, want);
+    assert_eq!(sidecar.history_source.as_deref(), Some("git"));
+    assert_eq!(sidecar.history_granularity.as_deref(), Some("file"));
+    assert_eq!(
+        counts(sidecar.history_stats),
+        (5, 4, 1, strings(&["assets/logo.png"]))
+    );
+    let kept = BTreeMap::from([("app::main".to_string(), pm(9.0, None, None, false))]);
+    assert_eq!(
+        (sidecar.profile, sidecar.profile_source.as_deref()),
+        (kept, Some("perf"))
+    );
+    assert_eq!(summary["files"], 4);
+
+    // `--format=COMMIT|%an|%ad` headers, saved as UTF-16 by Windows PowerShell
+    let piped = "COMMIT|Carol|2026-12-01\n2\t0\tsrc/main.cpp\n\nCOMMIT|Dave|2026-11-28\n1\t1\tsrc/main.cpp\n";
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(piped.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let input = dir.join("piped.log");
+    std::fs::write(&input, utf16).expect("write");
+    let (_, sidecar) = history(&dir, &input, "git", &[], None, None);
+    let want = BTreeMap::from([(
+        "src/main.cpp".to_string(),
+        hm(2, (3, 1), 2, Some("2026-12-01"), &[]),
+    )]);
+    assert_eq!(sidecar.history, want);
+}
+
+#[test]
+fn history_from_p4_filelog() {
+    let dir = scratch("p4");
+    atlas(&dir);
+    let filelog = "\
+//depot/proj/src/store.cpp
+... #3 change 1203 edit on 2026/11/30 by alice@alice-ws (text) 'fix get'
+... #2 change 1100 edit on 2026/10/01 10:20:30 by bob@bob-ws (text) 'put'
+... ... branch into //depot/rel/src/store.cpp#1
+... #1 change 900 add on 2026/09/01 by alice@alice-ws (text) 'add'
+//depot/proj/lib/util/helper.c
+... #1 change 901 add on 2026/09/02 by carol (text) 'helper'
+//depot/other/x.c
+... #1 change 5 add on 2020/01/01 by dave@d (text) 'x'
+";
+    let input = put(&dir, "filelog.txt", filelog);
+    let (summary, sidecar) = history(&dir, &input, "auto", &["//depot/proj/"], None, None);
+    let want = BTreeMap::from([
+        (
+            "lib/util/helper.c".to_string(),
+            hm(1, (0, 0), 1, Some("2026-09-02"), &[]),
+        ),
+        (
+            "src/store.cpp".to_string(),
+            hm(3, (0, 0), 2, Some("2026-11-30"), &[]),
+        ),
+    ]);
+    assert_eq!(sidecar.history, want);
+    assert_eq!(sidecar.history_source.as_deref(), Some("p4"));
+    assert_eq!(
+        counts(sidecar.history_stats),
+        (3, 2, 1, strings(&["depot/other/x.c"]))
+    );
+    assert_eq!(summary["files"], 2);
+}
+
+#[test]
+fn history_from_generic_json_with_owners_inherited_until_noparent() {
+    let dir = scratch("owners");
+    atlas(&dir);
+    let repo = dir.join("repo");
+    put(
+        &repo,
+        "OWNERS",
+        "# everyone\nroot-owner@example.com\n\nper-file *.md=docs@example.com\n",
+    );
+    put(
+        &repo,
+        "src/OWNERS",
+        "src-lead@example.com  # lead\nroot-owner@example.com\n",
+    );
+    put(
+        &repo,
+        "lib/util/OWNERS",
+        "set noparent\nutil-owner@example.com\n",
+    );
+    let files = json!({"files": [
+        {"file": "src/store.cpp", "commits": 4, "linesAdded": 40, "authors": 2,
+         "lastChanged": "2026-12-01"},
+        {"file": "vendor/zlib.c", "commits": 9},
+    ]});
+    let input = put(&dir, "history.json", &files.to_string());
+    let (summary, sidecar) = history(&dir, &input, "auto", &[], Some(repo), None);
+    let src = ["src-lead@example.com", "root-owner@example.com"];
+    // files the log never touched still get their owners, without commits
+    let want = BTreeMap::from([
+        (
+            "lib/util/helper.c".to_string(),
+            hm(0, (0, 0), 0, None, &["util-owner@example.com"]),
+        ),
+        ("src/cache.cpp".to_string(), hm(0, (0, 0), 0, None, &src)),
+        ("src/main.cpp".to_string(), hm(0, (0, 0), 0, None, &src)),
+        (
+            "src/store.cpp".to_string(),
+            hm(4, (40, 0), 2, Some("2026-12-01"), &src),
+        ),
+    ]);
+    assert_eq!(sidecar.history, want);
+    assert_eq!(sidecar.history_source.as_deref(), Some("json"));
+    assert_eq!(sidecar.history_granularity.as_deref(), Some("file"));
+    assert_eq!(
+        counts(sidecar.history_stats),
+        (2, 1, 1, strings(&["vendor/zlib.c"]))
+    );
+    assert_eq!(summary["withOwners"], 4);
+}
+
+#[test]
+fn skeleton_keeps_the_qualified_name_of_a_demangled_signature() {
+    for (signature, want) in [
+        ("void kv::Store::put(int)", "kv::Store::put"),
+        ("kv::Store::get(std::string const&) const", "kv::Store::get"),
+        (
+            "std::vector<int, std::allocator<int> > kv::Lru<K, V>::keys() const &",
+            "kv::Lru::keys",
+        ),
+        (
+            "LruCache<std::string, std::shared_ptr<Entry>>::get(const std::string &)",
+            "LruCache::get",
+        ),
+        (
+            "kv::Less::operator()(int, int) const",
+            "kv::Less::operator()",
+        ),
+        (
+            "bool kv::operator<(kv::Key const&, kv::Key const&)",
+            "kv::operator<",
+        ),
+        ("kv::Stream::operator<<(int)", "kv::Stream::operator<<"),
+        ("kv::Ptr::operator->() const", "kv::Ptr::operator->"),
+        (
+            "void* kv::Pool::operator new(unsigned long)",
+            "kv::Pool::operator new",
+        ),
+        ("kv::Flag::operator bool() const", "kv::Flag::operator bool"),
+        ("(anonymous namespace)::helper(int)", "helper"),
+        (
+            "kv::Store::get(std::string const&) [clone .isra.0]",
+            "kv::Store::get",
+        ),
+        ("main", "main"),
+    ] {
+        assert_eq!(skeleton(signature), want, "{signature}");
+    }
+}
+
+#[test]
+fn norm_path_strips_whole_folder_prefixes_and_leading_dots() {
+    let strip = strings(&["/build/ws/", "C:\\src\\repo"]);
+    for (raw, want) in [
+        ("/build/ws/src/a.cpp", "src/a.cpp"),
+        ("/build/ws2/src/a.cpp", "build/ws2/src/a.cpp"),
+        ("C:\\src\\repo\\lib\\b.c", "lib/b.c"),
+        ("./src/c.h", "src/c.h"),
+        ("//depot/x.c", "depot/x.c"),
+    ] {
+        assert_eq!(norm_path(raw, &strip), want, "{raw}");
+    }
+}

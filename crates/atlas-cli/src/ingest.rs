@@ -1,0 +1,691 @@
+//! Telemetry sidecars (C7, C9): `ingest-coverage`, `ingest-profile` and `ingest-history` match
+//! the coverage, profile and change-history reports of outside tools to the atlas's functions and
+//! files, and write them as `repo-atlas-coverage/1` / `repo-atlas-metrics/1` files, so that
+//! telemetry stays out of `atlas-data.json`.
+
+use crate::Failure;
+use anyhow::{Context, anyhow};
+use atlas_engine::{
+    COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
+    METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
+};
+use atlas_model::{Atlas, schema::Function};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+pub(crate) struct IngestCoverageArgs {
+    pub atlas: PathBuf,
+    /// `test_id=path` pairs (repeatable) or a generic JSON / llvm-cov JSON file via `--input`.
+    pub tests: Vec<String>,
+    /// Optional single input file (generic JSON or directory of per-test coverage JSONs).
+    pub input: Option<PathBuf>,
+    /// Optional format override: `"auto"`, `"json"`, or `"llvm-cov"`.
+    pub format: String,
+    /// Optional path prefixes to strip when normalizing coverage paths to repo-relative paths.
+    pub strip_prefix: Vec<String>,
+    pub out: PathBuf,
+}
+
+pub(crate) struct IngestProfileArgs {
+    pub atlas: PathBuf,
+    pub input: PathBuf,
+    /// Optional format override: `"auto"`, `"json"`, or `"perf"`.
+    pub format: String,
+    pub strip_prefix: Vec<String>,
+    /// Optional existing `repo-atlas-metrics/1` file to merge into (preserving history section).
+    pub merge: Option<PathBuf>,
+    pub out: PathBuf,
+}
+
+pub(crate) struct IngestHistoryArgs {
+    pub atlas: PathBuf,
+    pub input: PathBuf,
+    /// Optional format override: `"auto"`, `"json"`, `"git"`, or `"p4"`.
+    pub format: String,
+    pub strip_prefix: Vec<String>,
+    /// Optional repository root used to discover `OWNERS` files per directory.
+    pub owners_root: Option<PathBuf>,
+    /// Optional existing `repo-atlas-metrics/1` file to merge into (preserving profile section).
+    pub merge: Option<PathBuf>,
+    pub out: PathBuf,
+}
+
+/// Which atlas functions each test ran, from `llvm-cov export` JSON or the generic JSON: the
+/// `--test id=file` files, and `--input`, a file or a folder of `*.json` files named by test.
+pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Failure> {
+    let atlas = crate::read_checked(&args.atlas)?;
+    let forced = match args.format.as_str() {
+        "" | "auto" => None,
+        f @ ("json" | "llvm-cov") => Some(f == "llvm-cov"),
+        f => return Err(anyhow!("--format {f}: auto, json, llvm-cov 중 하나").into()),
+    };
+    // (test id from the command line, file)
+    let mut inputs: Vec<(Option<&str>, PathBuf)> = Vec::new();
+    let both = |(id, file): &(&str, &str)| !id.is_empty() && !file.is_empty();
+    for spec in &args.tests {
+        let pair = spec.split_once('=').filter(both);
+        let (id, file) = pair.with_context(|| format!("--test {spec}: 아이디=파일 형식이 아님"))?;
+        inputs.push((Some(id), file.into()));
+    }
+    if let Some(input) = &args.input {
+        let json = |p: &PathBuf| p.extension().is_some_and(|x| x == "json");
+        let mut files: Vec<PathBuf> = match std::fs::read_dir(input) {
+            Ok(dir) => dir.flatten().map(|e| e.path()).filter(json).collect(),
+            Err(_) => vec![input.clone()],
+        };
+        files.sort();
+        inputs.extend(files.into_iter().map(|p| (None, p)));
+    }
+    if inputs.is_empty() {
+        return Err(anyhow!("커버리지 입력 없음: --test 아이디=파일 또는 --input을 주세요").into());
+    }
+    let ix = AtlasIndex::build(&atlas);
+    let (mut stats, mut sources) = (MetricsIngestStats::default(), BTreeSet::new());
+    let mut tests: BTreeMap<String, (CoverageTestEntry, BTreeSet<&str>)> = BTreeMap::new();
+    for (cli_id, path) in inputs {
+        let shown = path.display();
+        let mut doc: CovDoc = serde_json::from_str(&read_text(&path)?)
+            .with_context(|| format!("{shown}: 커버리지 JSON 형식 오류"))?;
+        let llvm = forced.unwrap_or(doc.data.is_some());
+        let list = match (if llvm { &mut doc.data } else { &mut doc.tests }).take() {
+            Some(list) => list,
+            None if !llvm && doc.functions.is_some() => vec![doc],
+            None if llvm => return Err(anyhow!("{shown}: llvm-cov export(data)가 아님").into()),
+            None => return Err(anyhow!("{shown}: tests나 functions가 없음").into()),
+        };
+        sources.insert(if llvm { "llvm-cov" } else { "json" });
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        for t in list {
+            let id =
+                t.id.or_else(|| cli_id.map(String::from))
+                    .or_else(|| stem.clone());
+            let (test, covered) = tests.entry(id.unwrap_or_default()).or_default();
+            test.name = t.name.or(test.name.take());
+            test.kind = t.kind.or(test.kind.take());
+            for at in t.functions.into_iter().flatten().map(CovFunction::locator) {
+                if at.count == Some(0) {
+                    continue;
+                }
+                let fns = ix.find(&at, &args.strip_prefix);
+                let hit = (fns.len() == 1).then(|| fns[0].id.as_str());
+                tally(&mut stats, hit.is_some(), || at.label());
+                covered.extend(hit);
+            }
+        }
+    }
+    let symbols: BTreeSet<&str> = tests.values().flat_map(|t| t.1.iter().copied()).collect();
+    let index: HashMap<&str, u32> = symbols.iter().copied().zip(0..).collect();
+    let mut entries = Vec::new();
+    for (id, (mut test, covered)) in tests {
+        test.symbol_indices = covered.iter().map(|s| index[s]).collect();
+        entries.push(CoverageTestEntry { id, ..test });
+    }
+    let sidecar = CoverageSidecar {
+        schema: COVERAGE_SCHEMA.into(),
+        source: Some(sources.into_iter().collect::<Vec<_>>().join("+")),
+        symbols: symbols.into_iter().map(String::from).collect(),
+        tests: entries,
+        stats: Some(CoverageIngestStats {
+            total_records: stats.total_records,
+            mapped_records: stats.mapped_records,
+            unmapped_records: stats.unmapped_records,
+            unmapped_sample: stats.unmapped_sample,
+        }),
+    };
+    let summary = json!({"source": sidecar.source, "tests": sidecar.tests.len(),
+                         "symbols": sidecar.symbols.len(), "stats": sidecar.stats});
+    finish(&args.out, &sidecar, summary)
+}
+
+/// CPU share per atlas function, from `perf report --stdio` or the generic JSON, into the metrics
+/// sidecar; a `--merge` file keeps its history part.
+pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
+    let atlas = crate::read_checked(&args.atlas)?;
+    let mut sidecar = load_metrics(args.merge.as_deref())?;
+    let text = read_text(&args.input)?;
+    let format = match args.format.as_str() {
+        "" | "auto" if text.trim_start().starts_with(['{', '[']) => "json",
+        "" | "auto" => "perf",
+        f @ ("json" | "perf") => f,
+        f => return Err(anyhow!("--format {f}: auto, json, perf 중 하나").into()),
+    };
+    let ix = AtlasIndex::build(&atlas);
+    let rows: Vec<(Vec<&Function>, String, ProfileMetric)> = if format == "perf" {
+        let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
+        text.lines().filter_map(perf_row).map(row).collect()
+    } else {
+        let row = |e: ProfileEntry| (ix.find(&e.at, &args.strip_prefix), e.at.label(), e.metric);
+        json_list(&text, "entries")?.into_iter().map(row).collect()
+    };
+    let mut stats = MetricsIngestStats::default();
+    sidecar.profile.clear();
+    for (fns, what, m) in rows {
+        tally(&mut stats, !fns.is_empty(), || what);
+        // a record naming several functions counts in full on each of them, marked ambiguous
+        for f in &fns {
+            let sum = sidecar.profile.entry(f.id.clone()).or_default();
+            sum.self_pct += m.self_pct;
+            sum.total_pct = m
+                .total_pct
+                .map(|t| t + sum.total_pct.unwrap_or(0.0))
+                .or(sum.total_pct);
+            sum.samples = m
+                .samples
+                .map(|n| n + sum.samples.unwrap_or(0))
+                .or(sum.samples);
+            sum.ambiguous |= fns.len() > 1;
+        }
+    }
+    sidecar.profile_source = Some(format.into());
+    sidecar.profile_stats = Some(stats);
+    let summary = json!({"source": format, "functions": sidecar.profile.len(),
+                         "stats": sidecar.profile_stats});
+    finish(&args.out, &sidecar, summary)
+}
+
+/// Per-file churn from `git log --numstat`, `p4 filelog` or the generic JSON, with the owners
+/// in `OWNERS` files under `--owners-root`, into the metrics sidecar; a `--merge` file keeps its
+/// profile part.
+pub(crate) fn run_ingest_history(args: IngestHistoryArgs) -> Result<String, Failure> {
+    let atlas = crate::read_checked(&args.atlas)?;
+    let mut sidecar = load_metrics(args.merge.as_deref())?;
+    let text = read_text(&args.input)?;
+    let has = |start: &str| text.lines().any(|l| l.starts_with(start));
+    let format = match args.format.as_str() {
+        "" | "auto" if text.trim_start().starts_with(['{', '[']) => "json",
+        "" | "auto" if has("//") && has("... #") => "p4",
+        "" | "auto" => "git",
+        f @ ("json" | "git" | "p4") => f,
+        f => return Err(anyhow!("--format {f}: auto, json, git, p4 중 하나").into()),
+    };
+    let strip = &args.strip_prefix;
+    let files: Files = match format {
+        "json" => (json_list::<HistoryEntry>(&text, "files")?.into_iter())
+            .map(|e| (norm_path(&e.file, strip), (e.metric, BTreeSet::new())))
+            .collect(),
+        "p4" => history_p4(&text, strip),
+        _ => history_git(&text, strip),
+    };
+    let ix = AtlasIndex::build(&atlas);
+    let mut stats = MetricsIngestStats::default();
+    sidecar.history.clear();
+    for (path, (mut metric, mut authors)) in files {
+        let file = ix.atlas_files.get(&path);
+        tally(&mut stats, file.is_some(), || path);
+        if let Some(file) = file {
+            authors.remove("");
+            let seen = u32::try_from(authors.len()).unwrap_or(u32::MAX);
+            metric.authors = metric.authors.max(seen);
+            sidecar.history.insert(file.clone(), metric);
+        }
+    }
+    if let Some(root) = &args.owners_root {
+        attach_owners(root, &ix.atlas_files, &mut sidecar.history);
+    }
+    let owned = sidecar.history.values().filter(|m| !m.owners.is_empty());
+    let summary = json!({"source": format, "files": sidecar.history.len(),
+                         "withOwners": owned.count(), "stats": stats});
+    sidecar.history_source = Some(format.into());
+    sidecar.history_granularity = Some("file".into());
+    sidecar.history_stats = Some(stats);
+    finish(&args.out, &sidecar, summary)
+}
+
+/// A coverage file, or a test in one: an `llvm-cov export` (`data`), or the generic JSON with
+/// several tests (`tests`) or one (`functions`).
+#[derive(Default, Deserialize)]
+struct CovDoc {
+    data: Option<Vec<CovDoc>>,
+    tests: Option<Vec<CovDoc>>,
+    id: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+    functions: Option<Vec<CovFunction>>,
+}
+
+/// A function a test ran: a key (an id, a symbol or a name), a function of an `llvm-cov export`,
+/// or a record.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CovFunction {
+    Key(String),
+    Llvm {
+        name: String,
+        count: u64,
+        /// `[line, col, end line, end col, count, file, expanded file, kind]`
+        regions: Vec<Vec<u64>>,
+        filenames: Vec<String>,
+    },
+    At(Locator),
+}
+
+impl CovFunction {
+    fn locator(self) -> Locator {
+        match self {
+            Self::Key(key) => Locator {
+                function: Some(key),
+                ..Locator::default()
+            },
+            Self::At(at) => at,
+            // its first region is the body
+            Self::Llvm {
+                name,
+                count,
+                regions,
+                filenames,
+            } => Locator {
+                file: filenames.into_iter().next(),
+                line: regions
+                    .first()
+                    .and_then(|r| u32::try_from(*r.first()?).ok()),
+                function: Some(name),
+                count: Some(count),
+                ..Locator::default()
+            },
+        }
+    }
+}
+
+/// How a coverage or profile record names its function.
+#[derive(Default, Deserialize)]
+struct Locator {
+    id: Option<String>,
+    symbol: Option<String>,
+    file: Option<String>,
+    line: Option<u32>,
+    function: Option<String>,
+    count: Option<u64>,
+}
+
+impl Locator {
+    /// What the record named, for the examples of records that matched nothing.
+    fn label(&self) -> String {
+        let at = (self.file.as_ref()).map(|f| format!("{f}:{}", self.line.unwrap_or(0)));
+        let parts = [&self.id, &self.symbol, &at, &self.function];
+        parts
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+#[derive(Deserialize)]
+struct ProfileEntry {
+    #[serde(flatten)]
+    at: Locator,
+    #[serde(flatten)]
+    metric: ProfileMetric,
+}
+
+#[derive(Deserialize)]
+struct HistoryEntry {
+    file: String,
+    #[serde(flatten)]
+    metric: HistoryFileMetric,
+}
+
+/// Normalized path -> its history, and the authors seen for it.
+type Files = BTreeMap<String, (HistoryFileMetric, BTreeSet<String>)>;
+
+/// A `perf report --stdio` row, `[children%] self% [samples] command object [.] symbol`: the
+/// symbol and its share. Headers, blank lines and call-graph lines give nothing.
+fn perf_row(line: &str) -> Option<(&str, ProfileMetric)> {
+    let marks = ["[.]", "[k]", "[g]", "[u]"].map(|m| line.find(m));
+    let at = marks.into_iter().flatten().min()?;
+    let pct = |w: &str| w.strip_suffix('%')?.parse::<f64>().ok();
+    let mut cols = line[..at].split_whitespace().peekable();
+    let first = pct(cols.next()?)?;
+    let own = cols.next_if(|w| pct(w).is_some()).and_then(pct);
+    let mut m = ProfileMetric::default();
+    (m.self_pct, m.total_pct) = own.map_or((first, None), |own| (own, Some(first)));
+    m.samples = cols.next().and_then(|w| w.parse().ok());
+    Some((line[at + 3..].trim(), m))
+}
+
+/// `git log --numstat`, headed by `Author:`/`Date:` lines or by `COMMIT|author|date` lines
+/// (`--format=COMMIT|%an|%ad`). A rename counts for its new path, a binary file (`-`) for no lines.
+fn history_git(text: &str, strip: &[String]) -> Files {
+    let (mut files, mut author, mut date) = (Files::new(), "", "");
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("COMMIT|") {
+            (author, date) = rest.split_once('|').unwrap_or((rest, ""));
+        } else if let Some(name) = line.strip_prefix("Author:") {
+            author = name.split('<').next().unwrap_or(name);
+        } else if let Some(when) = line.strip_prefix("Date:") {
+            date = when;
+        } else if let Some((added, deleted, path)) = numstat(line) {
+            let file = norm_path(&rename_target(path), strip);
+            let (metric, authors) = files.entry(file).or_default();
+            metric.commits += 1;
+            metric.lines_added += added;
+            metric.lines_deleted += deleted;
+            authors.insert(author.trim().into());
+            later(&mut metric.last_changed, date.trim());
+        }
+    }
+    files
+}
+
+/// A `--numstat` line, `added\tdeleted\tpath`, with `-` for the lines of a binary file.
+fn numstat(line: &str) -> Option<(u64, u64, &str)> {
+    let count = |s: &str| (s == "-").then_some(0).or_else(|| s.parse().ok());
+    let mut cols = line.splitn(3, '\t');
+    Some((count(cols.next()?)?, count(cols.next()?)?, cols.next()?))
+}
+
+/// The path a `git log --numstat` rename (`a/{b => c}/d` or `a => b`) ends at.
+fn rename_target(path: &str) -> String {
+    if let (Some(open), Some(close)) = (path.find('{'), path.rfind('}'))
+        && let Some((_, to)) = path.get(open + 1..close).and_then(|s| s.split_once(" => "))
+    {
+        return format!("{}{to}{}", &path[..open], &path[close + 1..]).replace("//", "/");
+    }
+    path.split_once(" => ").map_or(path, |(_, to)| to).into()
+}
+
+/// `p4 filelog`: a `//depot/...` line names a file, and each `... #rev change N action on
+/// YYYY/MM/DD [time] by user@client` line under it is one change.
+fn history_p4(text: &str, strip: &[String]) -> Files {
+    let (mut files, mut current) = (Files::new(), None);
+    for line in text.lines() {
+        if line.starts_with("//") {
+            current = Some(norm_path(line, strip));
+        } else if let (Some(rev), Some(file)) = (line.strip_prefix("... #"), &current) {
+            let (metric, authors) = files.entry(file.clone()).or_default();
+            metric.commits += 1;
+            let mut words = rev
+                .split_once(" on ")
+                .map_or("", |p| p.1)
+                .split_whitespace();
+            let date = words.next().unwrap_or("").replace('/', "-");
+            later(&mut metric.last_changed, &date);
+            let user = words.skip_while(|w| *w != "by").nth(1).unwrap_or("");
+            authors.insert(user.split('@').next().unwrap_or(user).into());
+        }
+    }
+    files
+}
+
+/// Keeps the later date. Dates that start with the year compare as text; otherwise the first one
+/// seen stays, as logs list the newest change first.
+fn later(slot: &mut Option<String>, date: &str) {
+    let dated = |d: &str| d.starts_with(|c: char| c.is_ascii_digit());
+    let old = slot.as_deref().unwrap_or("");
+    if !date.is_empty() && (old.is_empty() || dated(old) && dated(date) && date > old) {
+        *slot = Some(date.into());
+    }
+}
+
+/// Gives each atlas file the owners of its folder (see [`owners_of`]). A file the log never
+/// touched gets an entry without commits, so its owners still show.
+fn attach_owners(
+    root: &Path,
+    atlas_files: &HashMap<String, String>,
+    history: &mut BTreeMap<String, HistoryFileMetric>,
+) {
+    let mut memo = HashMap::new();
+    for (path, file) in atlas_files {
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let owners = owners_of(root, dir, &mut memo);
+        if !owners.is_empty() {
+            let metric = history.entry(file.clone()).or_default();
+            if metric.owners.is_empty() {
+                metric.owners = owners;
+            }
+        }
+    }
+}
+
+/// The owners of a folder, nearest first: the first word of each line of its `OWNERS` file
+/// (comments and `per-file`, `set`, `include` and `file:` lines left out), then its
+/// parent's, unless the file says `set noparent`.
+fn owners_of(root: &Path, dir: &str, memo: &mut HashMap<String, Vec<String>>) -> Vec<String> {
+    if let Some(owners) = memo.get(dir) {
+        return owners.clone();
+    }
+    let text = std::fs::read_to_string(root.join(dir).join("OWNERS")).unwrap_or_default();
+    let directive = |w: &&str| matches!(*w, "per-file" | "set" | "include") || w.contains(':');
+    let words = text.lines().filter_map(|l| l.split_whitespace().next());
+    let mut owners: Vec<String> = Vec::new();
+    for word in words.filter(|w| !w.starts_with('#') && !directive(w)) {
+        if !owners.iter().any(|o| o == word) {
+            owners.push(word.into());
+        }
+    }
+    if !dir.is_empty() && !text.lines().any(|l| l.trim() == "set noparent") {
+        let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+        for owner in owners_of(root, parent, memo) {
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+    }
+    memo.insert(dir.into(), owners.clone());
+    owners
+}
+
+/// The atlas's functions by id, symbol, file and line, and name.
+#[derive(Default)]
+struct AtlasIndex<'a> {
+    by_id: HashMap<&'a str, &'a Function>,
+    by_symbol: HashMap<&'a str, &'a Function>,
+    /// normalized file -> its functions by first line
+    by_file: HashMap<String, Vec<&'a Function>>,
+    /// the [`skeleton`] of each name, and its last `::` part
+    by_name: HashMap<String, Vec<&'a Function>>,
+    /// normalized file -> the file as the atlas writes it
+    atlas_files: HashMap<String, String>,
+}
+
+impl<'a> AtlasIndex<'a> {
+    fn build(atlas: &'a Atlas) -> Self {
+        let mut ix = Self::default();
+        for f in &atlas.base.functions {
+            ix.by_id.insert(&f.id, f);
+            if let Some(symbol) = &f.symbol {
+                ix.by_symbol.insert(symbol, f);
+            }
+            let file = norm_path(&f.file, &[]);
+            ix.atlas_files
+                .entry(file.clone())
+                .or_insert_with(|| f.file.clone());
+            ix.by_file.entry(file).or_default().push(f);
+            let name = skeleton(&f.name);
+            let tail = name.rsplit("::").next().unwrap_or_default();
+            if tail != name {
+                ix.by_name.entry(tail.into()).or_default().push(f);
+            }
+            ix.by_name.entry(name).or_default().push(f);
+        }
+        ix.by_file
+            .values_mut()
+            .for_each(|fns| fns.sort_by_key(|f| f.line));
+        ix
+    }
+
+    /// The narrowest function of `file` whose lines hold `line`; else the nearest function
+    /// without an end line that starts at most two lines away.
+    fn resolve_file_line(&self, file: &str, line: u32) -> Option<&'a Function> {
+        let fns = self.by_file.get(file)?;
+        let end = |f: &Function| f.end_line.unwrap_or(f.line);
+        let holding = fns.iter().filter(|f| f.line <= line && line <= end(f));
+        let near = fns
+            .iter()
+            .filter(|f| f.end_line.is_none() && f.line.abs_diff(line) <= 2);
+        let nearest = || near.min_by_key(|f| f.line.abs_diff(line));
+        holding
+            .min_by_key(|f| end(f) - f.line)
+            .or_else(nearest)
+            .copied()
+    }
+
+    /// The functions a record names: by id, by symbol, or by file and line, else by its function.
+    fn find(&self, at: &Locator, strip: &[String]) -> Vec<&'a Function> {
+        let by_id = at.id.as_deref().and_then(|k| self.by_id.get(k));
+        let by_symbol = || at.symbol.as_deref().and_then(|k| self.by_symbol.get(k));
+        let by_line = || {
+            let file = norm_path(at.file.as_deref()?, strip);
+            self.resolve_file_line(&file, at.line?)
+        };
+        match by_id.or_else(by_symbol).copied().or_else(by_line) {
+            Some(f) => vec![f],
+            None => at
+                .function
+                .as_deref()
+                .map_or_else(Vec::new, |k| self.resolve(k)),
+        }
+    }
+
+    /// The functions a key names: an id, a symbol, else a (demangled) name.
+    fn resolve(&self, key: &str) -> Vec<&'a Function> {
+        match self.by_id.get(key).or_else(|| self.by_symbol.get(key)) {
+            Some(f) => vec![*f],
+            None => self.named(key),
+        }
+    }
+
+    /// The functions with a name, else with its last `::` part; narrowed to those whose id ends
+    /// with the whole name when there are any: `gfx::Widget::draw` keeps
+    /// `app::gfx::Widget::draw(int)`, not `app::gfx::Gadget::draw()`.
+    fn named(&self, raw: &str) -> Vec<&'a Function> {
+        let name = skeleton(raw);
+        let tail = name.rsplit("::").next().unwrap_or_default();
+        let fns = self.by_name.get(&name).or_else(|| self.by_name.get(tail));
+        let fns = fns.cloned().unwrap_or_default();
+        let scoped = |f: &&&Function| {
+            let id = skeleton(&f.id);
+            id == name || id.ends_with(&format!("::{name}"))
+        };
+        let narrow: Vec<&Function> = fns.iter().filter(scoped).copied().collect();
+        if narrow.is_empty() { fns } else { narrow }
+    }
+}
+
+/// A demangled name or signature as a bare qualified name, without return type, template
+/// arguments, parameters or qualifiers (`void ns::A<int>::f(int) const` -> `ns::A::f`); operator
+/// names stay whole (`ns::A::operator()`, `operator<`).
+fn skeleton(sig: &str) -> String {
+    let sig = sig.split(" [clone ").next().unwrap_or(sig).trim();
+    let (mut out, mut depth, mut rest) = (String::new(), 0usize, sig);
+    while let Some(c) = rest.chars().next() {
+        let mut step = c.len_utf8();
+        let in_word = out.ends_with(|p: char| p.is_alphanumeric() || p == '_');
+        if let Some(op) = rest
+            .strip_prefix("operator")
+            .filter(|_| depth == 0 && !in_word)
+        {
+            let spelled = op.trim_start_matches(|p: char| "<>=!+-*/%^&|~,".contains(p));
+            let called = op.starts_with("()") || op.starts_with("[]");
+            step = 8 + if called { 2 } else { op.len() - spelled.len() };
+            out.push_str(&rest[..step]);
+        } else if matches!(c, '<' | '(') {
+            depth += 1;
+        } else if matches!(c, '>' | ')') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            out.push(c);
+        }
+        rest = &rest[step..];
+    }
+    let mut s = out.trim_end();
+    let qualifiers = [" const", " volatile", " noexcept", " &&", " &"];
+    while let Some(t) = qualifiers.iter().find_map(|q| s.strip_suffix(q)) {
+        s = t.trim_end();
+    }
+    let start = match s.rfind(' ') {
+        Some(i) if s[..i].ends_with("operator") => s[..i].rfind(' ').map_or(0, |j| j + 1),
+        Some(i) => i + 1,
+        None => 0,
+    };
+    s[start..].trim_start_matches(['*', '&', ':']).into()
+}
+
+/// A path as the atlas writes it: `/` separators, without the first `strip` prefix it starts with
+/// (whole folder names only) or leading `./` and `/`.
+fn norm_path(raw: &str, strip: &[String]) -> String {
+    let path = raw.trim().replace('\\', "/");
+    let stripped = strip.iter().find_map(|p| {
+        let p = p.replace('\\', "/");
+        let rest = path.strip_prefix(p.trim_end_matches('/'))?;
+        (!p.is_empty() && (rest.is_empty() || rest.starts_with('/'))).then_some(rest)
+    });
+    let mut rest = stripped.unwrap_or(&path);
+    while let Some(r) = rest.strip_prefix("./").or_else(|| rest.strip_prefix('/')) {
+        rest = r;
+    }
+    rest.into()
+}
+
+/// Counts a record, keeping the first 20 different ones that matched nothing as examples.
+fn tally(stats: &mut MetricsIngestStats, mapped: bool, what: impl FnOnce() -> String) {
+    stats.total_records += 1;
+    stats.mapped_records += usize::from(mapped);
+    stats.unmapped_records = stats.total_records - stats.mapped_records;
+    let sample = &mut stats.unmapped_sample;
+    if !mapped && sample.len() < 20 {
+        let what = what();
+        if !sample.contains(&what) {
+            sample.push(what);
+        }
+    }
+}
+
+/// The text of `path`: UTF-8, with or without a byte order mark, or UTF-16 with its mark, as
+/// Windows PowerShell's `>` writes it.
+fn read_text(path: &Path) -> anyhow::Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
+    if let Some(utf16) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units = utf16.as_chunks().0.iter().map(|p| u16::from_le_bytes(*p));
+        return Ok(String::from_utf16_lossy(&units.collect::<Vec<_>>()));
+    }
+    let utf8 = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    Ok(String::from_utf8_lossy(utf8).into_owned())
+}
+
+/// `[...]` or `{"<key>": [...]}`.
+fn json_list<T: DeserializeOwned>(text: &str, key: &str) -> anyhow::Result<Vec<T>> {
+    let mut doc: Value = serde_json::from_str(text).context("JSON 형식 오류")?;
+    let list = doc.get_mut(key).map(Value::take).unwrap_or(doc);
+    serde_json::from_value(list).with_context(|| format!("[...] 또는 {{\"{key}\": [...]}}가 아님"))
+}
+
+/// The metrics sidecar of `--merge` when it exists, else a new one.
+fn load_metrics(merge: Option<&Path>) -> anyhow::Result<MetricsSidecar> {
+    let text = match merge.filter(|p| p.exists()) {
+        Some(path) => read_text(path)?,
+        None => json!({"schema": METRICS_SCHEMA}).to_string(),
+    };
+    MetricsSidecar::from_json(&text)
+        .map_err(|e| anyhow!("--merge {}: {e}", merge.unwrap_or(Path::new("")).display()))
+}
+
+/// Writes `sidecar` to `out`; the summary says where.
+fn finish(out: &Path, sidecar: &impl Serialize, mut summary: Value) -> Result<String, Failure> {
+    write_atomic(out, &serde_json::to_vec(sidecar).context("JSON 직렬화")?)?;
+    summary["out"] = out.display().to_string().into();
+    Ok(summary.to_string())
+}
+
+/// Writes beside `out` (making its folder) and renames over it, so a reader never sees half a
+/// file. A destination some reader holds open cannot be replaced on Windows: remove, retry.
+fn write_atomic(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("{} 만들기 실패", dir.display()))?;
+    }
+    let tmp = out.with_extension(format!("tmp{}", std::process::id()));
+    let rename = || std::fs::rename(&tmp, out);
+    let written = std::fs::write(&tmp, bytes)
+        .and_then(|()| rename().or_else(|_| std::fs::remove_file(out).and_then(|()| rename())));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("{} 쓰기 실패", out.display()))
+}
+
+#[cfg(test)]
+#[path = "ingest_tests.rs"]
+mod tests;

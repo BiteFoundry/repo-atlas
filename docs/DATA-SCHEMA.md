@@ -11,6 +11,9 @@
 | 비교 | `repo-atlas diff <파일> [--base <sha>] [--head <sha>]` | 판정, 영향받는 커맨드, 다시 돌릴 테스트. `--format json`은 10장 형식 |
 | 스냅샷 비교 | `repo-atlas diff-data <base 파일> <head 파일> [--format text\|json] [--renames <json>] [--expect refactor]` | 두 파일의 호출 그래프 차이: 함수(`added`, `removed`, `bodyChanged`, `semanticOnly`), 엣지, 커맨드 도달. 종료 코드 0, `--expect refactor` 위반이면 1, 못 읽으면 2 |
 | 개인 작업 공간 | `repo-atlas update <기준 파일> <저장소> --out <delta.json>` | 기준 데이터와 지금 작업 트리의 차이만 담은 delta (12장). `repo-atlas mcp <기준 파일> --delta <delta.json>`이 기준 위에 얹어 답함 |
+| MCP 서버 | `repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>]` | 에이전트가 쓰는 stdio MCP 서버. 도구 8개 (16장) |
+| 테스트 커버리지 | `repo-atlas ingest-coverage <파일> [--test <ID=PATH>]… [--input <파일\|폴더>] -o <coverage.json>` | 커버리지 사이드카 (14장). `mcp --coverage`가 읽음 |
+| 프로파일, 변경 이력 | `repo-atlas ingest-profile <파일> --input <파일> -o <metrics.json>`, `repo-atlas ingest-history <파일> --input <파일> -o <metrics.json>` | 지표 사이드카 (15장). `mcp --metrics`가 읽음 |
 | 품질 기준 | `repo-atlas gate <파일> --report <report.json> [--prev <이전 파일>] [기준 옵션…]` | 검사마다 통과 여부. 종료 코드 0, 기준 미달이면 1, 인자나 파일 문제면 2 |
 | 패킹 | `repo-atlas pack <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 묶은 형식(9장)으로 들어감 |
 
@@ -378,4 +381,90 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 - 함수 이름을 테스트마다 되풀이하지 않고 `symbols` 표의 위치로 적어, 테스트와 함수가 많아도 파일이 작음
 - `symbolIndices`에 `symbols` 길이 이상인 값이 있으면 파일 전체를 읽지 않음. 모르는 필드가 있어도 읽지 않음
 - 엔진의 `tests_for`와 `impact`가 받아, 정적으로 찾은 테스트와 합침. 테스트의 `source`는 `static`(호출 그래프만), `coverage`(사이드카만), `static+coverage`(둘 다)
-- MCP `atlas_tests_for`의 `hasCoverageSidecar`는 사이드카를 읽어 답했는지를 말함. `false`면 답은 정적 도달만 본 것
+- MCP `atlas_tests_for`와 `atlas_impact`의 `hasCoverageSidecar`는 사이드카를 읽어 답했는지를 말함. `false`면 답은 정적 도달만 본 것
+
+**만드는 법**: `repo-atlas ingest-coverage <atlas 파일> [--test <ID=PATH>]… [--input <파일|폴더>] [--format auto|json|llvm-cov] [--strip-prefix <앞부분>]… -o <coverage.json>`
+
+- `--test <ID=PATH>`: 테스트 `ID` 하나가 지나간 곳을 담은 커버리지 파일. 테스트마다 되풀이함
+- `--input`: 여러 테스트를 담은 일반 JSON이나 llvm-cov JSON 파일, 또는 테스트별 JSON 파일을 모은 폴더
+- `--format`: 입력 형식. `auto`(기본)는 입력을 보고 정함
+- `--strip-prefix`: 입력의 파일 경로에서 떼어 낼 앞부분(커버리지를 돌린 머신의 체크아웃 경로 등). 남은 경로를 atlas의 저장소 기준 경로와 맞춤. 여러 번 쓸 수 있음
+- stdout에 요약 JSON을 씀
+
+**MCP에서**: `repo-atlas mcp <파일> --coverage <coverage.json>`
+
+- `atlas_tests_for`와 `atlas_impact`가 사이드카의 테스트를 정적 도달과 합쳐 답함
+- 두 도구를 부를 때마다 파일의 수정 시각과 크기를 보고, 바뀌었으면 다시 읽음. 파일이 없으면(아직 안 만들었거나 지움) 사이드카 없이 답함
+- 파일을 읽거나 해석하지 못하면(쓰는 도중, 형식이 다름 등) 두 도구는 `isError: true`로 답하고, 그 전에 읽은 사이드카는 버리지 않음. 파일이 고쳐지면 다음 호출부터 다시 읽음. 다른 도구의 답은 영향이 없음
+
+## 15. 지표 사이드카 (repo-atlas-metrics/1)
+
+함수별 프로파일(CPU 비율, 샘플 수)과 파일별 변경 이력(커밋, 바뀐 줄, 작성자, OWNERS)을 담는 별도 파일. MCP `atlas_hotspots`가 정적 지표(복잡도, fan-in, fan-out)와 함께 점수에 씀(16장). atlas-data가 아니므로 `validate`, `pack`, 뷰어는 읽지 않음.
+
+| 필드 | 필수 | 내용 |
+|---|---|---|
+| `schema` | 필수 | `"repo-atlas-metrics/1"`. 다르면 읽지 않음 |
+| `profileSource` | 선택 | 프로파일이 어디서 왔는지(`perf`, `json` 등) |
+| `historySource` | 선택 | 이력이 어디서 왔는지(`git`, `p4`, `json` 등) |
+| `historyGranularity` | 선택 | `history`의 단위. 지금은 `"file"`뿐: `git log --numstat`과 `p4 filelog`는 파일 단위로만 알려 줌 |
+| `profile` | 선택 | `{함수 id: {selfPct, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `samples`는 샘플 수. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
+| `history` | 선택 | `{저장소 기준 파일 경로: {commits, linesAdded?, linesDeleted?, authors?, lastChanged?, owners?}}`. 그 파일을 바꾼 커밋 수(필수), 더하고 뺀 줄 수, 작성자 수(없으면 0), 마지막으로 바뀐 때, 그 파일에 적용되는 OWNERS 목록 |
+| `profileStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, unmappedSample?}`. 14장의 `stats`와 같음 |
+
+```json
+{
+  "schema": "repo-atlas-metrics/1",
+  "profileSource": "perf",
+  "historySource": "git",
+  "historyGranularity": "file",
+  "profile": {
+    "db::Table::flush": {"selfPct": 12.5, "totalPct": 31.0, "samples": 1250},
+    "db::Table::scan": {"selfPct": 4.0, "ambiguous": true}
+  },
+  "history": {
+    "src/db/table.cc": {"commits": 42, "linesAdded": 1200, "linesDeleted": 640, "authors": 7,
+                        "lastChanged": "2026-11-30", "owners": ["alice", "storage-team"]}
+  },
+  "profileStats": {"totalRecords": 310, "mappedRecords": 287, "unmappedRecords": 23, "unmappedSample": ["__libc_start_main"]},
+  "historyStats": {"totalRecords": 96, "mappedRecords": 90, "unmappedRecords": 6}
+}
+```
+
+- 모르는 필드가 어디에든 있으면 파일 전체를 읽지 않음. 비어 있는 선택 필드는 쓰지 않음
+- **이력은 파일 단위**(`historyGranularity: "file"`): 한 파일의 함수는 모두 그 파일의 churn, 작성자, OWNERS를 나눠 가짐. 어느 파일이 자주 바뀌는지는 알려 주지만, 그 안의 어느 함수가 바뀌었는지는 알려 주지 않음
+- `profile`과 `history`는 따로 만들어 한 파일에 합칠 수 있음(`--merge`)
+
+**만드는 법**
+
+- `repo-atlas ingest-profile <atlas 파일> --input <파일> [--format auto|json|perf] [--strip-prefix <앞부분>]… [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`, `profileSource`, `profileStats`를 씀. `perf`는 `perf report --stdio` 출력
+- `repo-atlas ingest-history <atlas 파일> --input <파일> [--format auto|json|git|p4] [--strip-prefix <앞부분>]… [--owners-root <폴더>] [--merge <metrics.json>] -o <metrics.json>`: 파일별 변경 이력을 `history`, `historySource`, `historyGranularity`, `historyStats`로 씀. `git`은 `git log --numstat` 출력, `p4`는 `p4 filelog` 출력. `--owners-root`를 주면 그 저장소 루트에서 폴더마다 `OWNERS` 파일을 찾아 `owners`를 채움
+- `--merge <metrics.json>`: 이미 있는 지표 사이드카에 합쳐 씀. `ingest-profile`은 그 파일의 이력을, `ingest-history`는 프로파일을 그대로 둠
+- `--format`과 `--strip-prefix`는 14장의 `ingest-coverage`와 같음. stdout에 요약 JSON을 씀
+
+**MCP에서**: `repo-atlas mcp <파일> --metrics <metrics.json>`
+
+- `atlas_hotspots`가 읽음. 답의 `hasProfile`과 `hasHistory`는 사이드카에 `profile`과 `history`가 있는지, `historyGranularity`는 사이드카의 값(있을 때만)
+- 다시 읽기와 오류는 14장의 `--coverage`와 같음: 부를 때마다 수정 시각과 크기를 보고, 파일이 없으면 사이드카 없이(정적 지표만으로) 답하고, 읽지 못하는 동안 `atlas_hotspots`는 `isError: true`
+
+## 16. MCP 서버 (repo-atlas mcp)
+
+`repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>]`은 한 스냅샷의 호출 그래프를 stdio MCP 서버(한 줄에 JSON-RPC 메시지 하나)로 답함. 도구는 모두 읽기 전용이고 프로토콜 `2025-03-26`에서는 `annotations.readOnlyHint: true`가 붙음. atlas 파일과 `--delta`(12장) 파일은 `tools/call`마다, `--coverage`(14장)와 `--metrics`(15장) 파일은 그것을 쓰는 도구를 부를 때마다 수정 시각과 크기를 보고 바뀌었으면 다시 읽음.
+
+| 도구 | 답하는 것 |
+|---|---|
+| `atlas_search` | 이름, 요약, 키워드로 찾은 함수(최대 6개) |
+| `atlas_trace` | 한 함수의 호출자와 피호출자(엣지마다 종류, 조건, 호출 지점), 또는 커맨드에서 그 함수까지의 경로 |
+| `atlas_symbol` | 한 함수의 레코드: 시그니처, 위치, 재정의 관계, 풀리지 않은 호출 수 |
+| `atlas_graph_diff` | 다른 atlas 파일과의 호출 그래프 차이 |
+| `atlas_coverage` | 그래프 합계와 빌드 보고서의 풀리지 않은 호출 |
+| `atlas_impact` | 한 함수를 바꿀 때 닿는 호출자, 커맨드, 공개 접점(13장), 테스트(`--coverage`면 사이드카 포함)와 위험 점수 |
+| `atlas_tests_for` | 한 함수에 닿는 테스트: 정적 도달과 커버리지 사이드카(14장) |
+| `atlas_hotspots` | 먼저 리팩터링할 함수 순위: 정적 복잡도, fan-in, fan-out과 지표 사이드카(15장)의 프로파일, 변경 이력을 가중 합한 점수 |
+
+**`atlas_hotspots`**
+
+- 인자(모두 선택): `scope_prefix`(이 경로 아래 파일의 함수만), `crate`(한 crate만), `min_lines`(이 줄 수 이상인 함수만), `sort_by`(`score`(기본), `complexity`, `fan_in`, `fan_out`, `churn`, `profile`, `lines`), `weights`(`complexity`, `fan_in`, `fan_out`, `churn`, `profile` 중 바꿀 것만 0 이상의 수로. 기본은 0.30, 0.25, 0.15, 0.15, 0.15), `offset`, `limit`(기본 20). 모르는 `sort_by`나 가중치 이름, 음수, 타입이 틀린 값은 JSON-RPC 오류 `-32602`
+- 답: `sortBy`, `totalCandidates`(엔진이 본 후보 함수 수), `hasProfile`, `hasHistory`, `historyGranularity`(사이드카에 있을 때만), `total`(순위에 든 행 수), `offset`, `limit`, `hasMore`, `nextOffset`, `hotspots`
+- `hotspots`의 행: `{id, name, file, line, crate, score, metrics, profile?, history?, owners?, factors}`. `metrics`는 `{lines, cyclomatic, maxNesting, params, fanIn, fanOut}`, `profile`과 `history`는 15장의 레코드, `factors`는 점수를 이루는 요소마다 `{name, normalized, weight, contribution}`
+- 정적 지표는 atlas-data에 저장하지 않음. 스냅샷을 읽은 뒤 첫 `atlas_hotspots`가 한 번 계산하고, 스냅샷을 다시 읽으면 다시 계산함
+- 이력은 파일 단위(15장): 같은 파일의 함수는 `churn`, `history`, `owners`가 같음. 어느 함수가 아니라 어느 파일이 자주 바뀌었는지를 말함

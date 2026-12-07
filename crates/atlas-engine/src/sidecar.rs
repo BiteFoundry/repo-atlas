@@ -2,9 +2,10 @@
 //! Keeps external test-coverage telemetry out of `atlas-data.json` (C7).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub const COVERAGE_SCHEMA: &str = "repo-atlas-coverage/1";
+pub const METRICS_SCHEMA: &str = "repo-atlas-metrics/1";
 
 /// Compact test-to-function coverage sidecar (`repo-atlas-coverage/1`).
 /// Uses a deduplicated `symbols` table plus per-test index arrays to stay small at scale.
@@ -80,5 +81,85 @@ impl CoverageSidecar {
             }
         }
         by_sym
+    }
+}
+
+/// External profile + file-level change history + OWNERS sidecar (`repo-atlas-metrics/1`) (C9).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MetricsSidecar {
+    pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_source: Option<String>,
+    /// Granularity of `history` entries (`"file"` for `git log --numstat` / `p4 filelog`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_granularity: Option<String>,
+    /// Function ID -> profile metrics (CPU %, sample count, self/total time).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile: BTreeMap<String, ProfileMetric>,
+    /// Repo-relative file path -> file-level churn, authors, and optional OWNERS.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history: BTreeMap<String, HistoryFileMetric>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_stats: Option<MetricsIngestStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_stats: Option<MetricsIngestStats>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ProfileMetric {
+    /// Self CPU / time percentage (0.0..=100.0).
+    #[serde(default)]
+    pub self_pct: f64,
+    /// Total (inclusive) CPU / time percentage (0.0..=100.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u64>,
+    /// True when matched by name without file/overload disambiguation (e.g. `perf report --stdio`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryFileMetric {
+    pub commits: u32,
+    #[serde(default)]
+    pub lines_added: u64,
+    #[serde(default)]
+    pub lines_deleted: u64,
+    #[serde(default)]
+    pub authors: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_changed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MetricsIngestStats {
+    pub total_records: usize,
+    pub mapped_records: usize,
+    pub unmapped_records: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmapped_sample: Vec<String>,
+}
+
+impl MetricsSidecar {
+    /// Parses and validates a `repo-atlas-metrics/1` JSON document.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let sidecar: Self = serde_json::from_str(text).map_err(|e| format!("metrics JSON: {e}"))?;
+        if sidecar.schema != METRICS_SCHEMA {
+            return Err(format!(
+                "unsupported metrics schema: expected {METRICS_SCHEMA}, got {}",
+                sidecar.schema
+            ));
+        }
+        Ok(sidecar)
     }
 }

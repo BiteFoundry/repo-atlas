@@ -1,19 +1,23 @@
 //! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot (`atlas_search`,
 //! `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`,
-//! `atlas_tests_for`) with mtime+len hot reload,
-//! and an optional personal-workspace delta (`--delta`) applied over it in memory.
+//! `atlas_tests_for`, `atlas_hotspots`) with mtime+len hot reload, an optional personal-workspace
+//! delta (`--delta`) applied over it in memory, and optional coverage (`--coverage`) and metrics
+//! (`--metrics`) sidecars, read again whenever their files change.
 
 pub(crate) mod protocol;
 pub(crate) mod tools;
 
 use crate::Failure;
 use anyhow::{Context, bail};
-use atlas_engine::{AtlasDelta, DELTA_SCHEMA, DeltaApplyOutcome, Engine, View, apply_delta};
+use atlas_engine::{
+    AtlasDelta, CoverageSidecar, DELTA_SCHEMA, DeltaApplyOutcome, Engine, MetricsSidecar,
+    StaticMetricsIndex, View, apply_delta,
+};
 use atlas_model::{Atlas, validate};
 use serde_json::json;
 use std::cell::{OnceCell, RefCell};
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +71,51 @@ pub(crate) struct Session<'a> {
     pub(crate) diff: RefCell<Option<(String, serde_json::Value)>>,
     /// `snapshot.overlay` of every answer: what `--delta` did, when its file exists
     pub(crate) overlay: Option<serde_json::Value>,
+    /// every function's static metrics, computed by the first `atlas_hotspots`
+    pub(crate) static_metrics: OnceCell<StaticMetricsIndex>,
+    /// the `--coverage` and `--metrics` sidecar files
+    pub(crate) coverage_path: Option<PathBuf>,
+    pub(crate) metrics_path: Option<PathBuf>,
+    /// each sidecar as last read, with its file's stamp then; None while the file does not exist
+    pub(crate) coverage_cache: RefCell<Option<(FileStamp, CoverageSidecar)>>,
+    pub(crate) metrics_cache: RefCell<Option<(FileStamp, MetricsSidecar)>>,
+}
+
+impl Session<'_> {
+    /// Brings `coverage_cache` up to date with the `--coverage` file (see [`refresh`]).
+    pub(crate) fn ensure_coverage(&self) -> Result<(), String> {
+        let path = self.coverage_path.as_deref();
+        refresh(path, &self.coverage_cache, CoverageSidecar::from_json)
+    }
+
+    /// Brings `metrics_cache` up to date with the `--metrics` file (see [`refresh`]).
+    pub(crate) fn ensure_metrics(&self) -> Result<(), String> {
+        let path = self.metrics_path.as_deref();
+        refresh(path, &self.metrics_cache, MetricsSidecar::from_json)
+    }
+}
+
+/// Reads the sidecar at `path` into `cache` again when its file's stamp changed, and empties
+/// `cache` while the file does not exist. A file that cannot be read or parsed is an error that
+/// leaves `cache` as it was.
+fn refresh<T>(
+    path: Option<&Path>,
+    cache: &RefCell<Option<(FileStamp, T)>>,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<(), String> {
+    let Some(stamp) = existing_stamp(path).map_err(|e| format!("{e:#}"))? else {
+        *cache.borrow_mut() = None;
+        return Ok(());
+    };
+    if cache.borrow().as_ref().is_some_and(|(s, _)| *s == stamp) {
+        return Ok(());
+    }
+    let path = path.expect("a stamp is of a path");
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("{} 읽기 실패: {e}", path.display()))?;
+    let sidecar = parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    *cache.borrow_mut() = Some((stamp, sidecar));
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,12 +176,13 @@ fn load_reload(path: &Path) -> anyhow::Result<(Atlas, FileStamp)> {
     Ok((Atlas::from_value(data).context("데이터 읽기")?, stamp))
 }
 
-fn delta_stamp(path: Option<&Path>) -> anyhow::Result<Option<FileStamp>> {
+/// The stamp of the file at `path`, None without a path or while the file does not exist.
+fn existing_stamp(path: Option<&Path>) -> anyhow::Result<Option<FileStamp>> {
     path.filter(|p| p.exists()).map(file_stamp).transpose()
 }
 
 fn load_delta(base: &Atlas, path: Option<&Path>) -> anyhow::Result<Delta> {
-    let Some(stamp) = delta_stamp(path)? else {
+    let Some(stamp) = existing_stamp(path)? else {
         return Ok(Delta::default());
     };
     let path = path.expect("a stamp is of a path");
@@ -182,7 +232,7 @@ fn reload(ctx: &EpochState<'_>, loaded: &LoadedAtlas) -> anyhow::Result<Option<R
         let path = ctx.atlas_path.display().to_string();
         Some(load_reload(ctx.atlas_path).context(path)?)
     };
-    if base.is_none() && delta_stamp(ctx.delta_path)? == loaded.delta.stamp {
+    if base.is_none() && existing_stamp(ctx.delta_path)? == loaded.delta.stamp {
         return Ok(None);
     }
     let delta = load_delta(base.as_ref().map_or(&loaded.base, |b| &b.0), ctx.delta_path)?;
@@ -198,6 +248,8 @@ struct EpochState<'p> {
     atlas_path: &'p Path,
     report_path: Option<&'p Path>,
     delta_path: Option<&'p Path>,
+    coverage_path: Option<&'p Path>,
+    metrics_path: Option<&'p Path>,
     session: SessionState,
     pending: Option<String>,
 }
@@ -252,6 +304,8 @@ pub(crate) fn run(
     file: &Path,
     report: Option<&Path>,
     delta: Option<&Path>,
+    coverage: Option<&Path>,
+    metrics: Option<&Path>,
     mut stdin: impl BufRead,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
@@ -265,6 +319,8 @@ pub(crate) fn run(
         atlas_path: file,
         report_path: report,
         delta_path: delta,
+        coverage_path: coverage,
+        metrics_path: metrics,
         session: SessionState::default(),
         pending: None,
     };
@@ -278,6 +334,8 @@ pub(crate) fn run(
             let session = Session {
                 loaded_at: loaded.stamp.modified.and_then(since).map(|d| d.as_secs()),
                 overlay: loaded.delta.overlay.clone(),
+                coverage_path: ctx.coverage_path.map(Path::to_path_buf),
+                metrics_path: ctx.metrics_path.map(Path::to_path_buf),
                 ..Session::default()
             };
             serve_epoch(&mut ctx, &loaded, &view, &session, &mut stdin, stdout)?
