@@ -41,6 +41,8 @@ const CPP: &[Field] = &[
     ("irComplete", "/irComplete"),
     ("unreached", "/unreached"),
     ("refsOpUnknown", "/refsOpUnknown"),
+    ("peakRssBytes", "/peakRssBytes"),
+    ("workerPeakRssBytes", "/workerPeakRssBytes"),
 ];
 
 /// Rust report fields (atlas-extract `BuildReport`).
@@ -56,6 +58,11 @@ const RUST: &[Field] = &[
 
 /// A report with neither, such as the state chart one.
 const OTHER: &[Field] = &[("statechart", "/statechart")];
+
+/// The declaration of `f`: stored in `--no-code` data, else read from its code.
+fn signature_of(f: &Function) -> String {
+    (f.signature.clone()).unwrap_or_else(|| extract_signature(&f.code))
+}
 
 pub(crate) fn definitions(version: ProtocolVersion) -> Value {
     let count = json!({"type": "integer", "minimum": 0});
@@ -405,7 +412,7 @@ pub(crate) fn resolve<'a>(
             let lines: Vec<String> = all
                 .iter()
                 .map(|(id, f)| {
-                    let signature = extract_signature(&f.code);
+                    let signature = signature_of(f);
                     format!("{id} ({}, {}:{}) {signature}", f.krate, f.file, f.line)
                 })
                 .collect();
@@ -536,7 +543,7 @@ fn symbol(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
             .expect("a function")
             .shift_remove("partial");
     }
-    record["signature"] = json!(extract_signature(&f.code));
+    record["signature"] = json!(signature_of(f));
     out["function"] = record;
     out["overriddenBy"] =
         Value::Array(overriders(view, |o| Some(&o.symbol) == f.symbol.as_ref()).1);

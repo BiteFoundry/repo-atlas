@@ -32,6 +32,7 @@
 | `compileConfig` | 선택 | C/C++ 데이터가 어느 컴파일 설정으로 색인됐는지: `{target?, stds?, defines?, defineSets?}`. 컴파일 명령의 인자에서만 만들어 같은 명령이면 언제나 같음. `target`은 모든 번역 단위가 같은 `--target`을 줄 때만 그 값, `stds`는 쓰인 `-std=` 값을 정렬한 목록, `defines`는 모든 번역 단위에 공통인 매크로 정의(`NAME`, 값이 1이 아니면 `NAME=값`), `defineSets`는 서로 다른 정의 집합의 수(2 이상이면 번역 단위마다 `#if` 가지가 다를 수 있음). 해당 인자가 하나도 없으면 필드가 없고, 화면과 엔진은 읽지 않음 |
 | `surfaces` | 선택 | 저장소 밖에서 이름으로 쓰는 공개 접점(Tcl 커맨드, 앱 변수, 메시지) 목록 (13장). 없으면 전과 같고, 화면은 읽지 않음. 엔진의 영향 분석(`atlas_impact`)이 읽음 |
 | `refs` | 선택 | 호출이 아닌 저장소 심볼(타입, 필드, 전역 변수, 열거자, 매크로)을 어느 함수가 참조하는지의 색인 (17장). C/C++ 추출기가 넣음. 없으면 전과 같고, 화면은 읽지 않음. MCP `atlas_refs`가 읽음 |
+| `noCode` | 선택 | `true`면 `build --no-code`로 만든 본문 없는 데이터: 모든 함수의 `code`가 `""`이고 `signature`와 `metrics`가 대신 있음 (18장). 없으면 전과 같음 |
 | `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
 | `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands` |
 | `commits` | 선택 | 기준 이후 머지된 커밋. 오래된 것부터. 없으면 히스토리 띠와 영향 범위 탭이 숨음 |
@@ -64,8 +65,10 @@
 | `summary` | 권장 | 한국어 요약 한두 문장 |
 | `keywords` | 선택 | 검색어 목록 |
 | `doc` | 선택 | 문서 주석의 첫 문단을 한 줄로 이은 것. 첫 문단이 한 문장뿐이라 `summary`와 같으면 넣지 않음. 검색이 보고, 함수 상세에 요약 다음으로 보임 |
-| `code` | 필수 | 함수 본문 원문 |
-| `hash` | 필수 | `code`의 본문 해시 (5장) |
+| `code` | 필수 | 함수 본문 원문. 최상위 `noCode: true`인 데이터에서는 `""` (18장) |
+| `hash` | 필수 | `code`의 본문 해시 (5장). `noCode` 데이터에서는 지우기 전 본문의 해시 |
+| `signature` | 선택 | 선언부 한 줄(본문의 `{` 앞까지, 공백은 하나로). `build --no-code`가 넣음 (18장) |
+| `metrics` | 선택 | 본문에서 잰 정적 지표 `{cyclomatic, maxNesting, params}`(모두 0 이상 정수). `build --no-code`가 넣음 (18장) |
 | `hub` | 선택 | 공통 유틸이면 `{callers: 호출 지점 수}` |
 | `note` | 선택 | 함수 상세에 보일 메모 |
 | `endLine` | 선택 | 정의가 끝나는 줄(1부터, 그 줄 포함). C/C++ 추출기가 넣음 |
@@ -80,7 +83,7 @@
 - `meta.access`: `public`, `protected`, `private`. `meta.qualifiers`: `virtual`, `const`, `static` 같은 한정어 목록. `meta.declSite`: 선언 위치 `{file, line, col?}`(정의와 다른 헤더의 선언). `meta.overrides`: 이 메서드가 재정의하는 기반 메서드 `[{symbol, name}]`(`symbol`은 Clang USR, `name`은 `Base::predict`). 순수 가상 메서드처럼 본문이 없는 기반 메서드는 함수 목록에 없고 이 목록으로만 나타남(MCP `atlas_symbol`의 `declaredOnly`)
 - `unresolvedCalls`와 `indirectCalls`가 둘 다 0이면 그 함수의 나가는 엣지는 색인한 빌드 설정과 범위 안에서 전부(MCP의 `exact_within_scope`), 하나라도 0이 아니면 하한(`lower_bound`), 필드가 없으면 알 수 없음(`unknown`). 들어오는 엣지는 언제나 하한
 - `partial: true`인 함수는 `unresolvedCalls`와 `indirectCalls`가 0이어도 하한(`lower_bound`): 오류가 난 번역 단위에서는 clang이 호출 지점 자체를 못 봤을 수 있어 그 수를 믿을 수 없음. MCP `atlas_trace`의 `target`과 `atlas_symbol`의 `function`에 `partial: true`로 보이고, `false`나 없는 것은 보이지 않음
-- `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `depHash`가 없는 데이터는 전과 똑같이 읽히고 검사됨
+- `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `depHash`, `signature`, `metrics`가 없는 데이터는 전과 똑같이 읽히고 검사됨
 - `semHash`와 `depHash`는 `hash`(5장, 본문 글자의 해시)와 따로 있음. MCP `atlas_symbol`의 `function`에 있을 때만 보이고, `atlas_graph_diff`가 두 데이터 모두에 있을 때 비교에 씀(16장)
 - 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
 - `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임. 그래도 한 파일 안에서 겹치면(두 함수 안에 따로 둔 `struct Visitor`의 같은 trait 구현 등) 둘째부터 적힌 차례대로 `#2`, `#3`을 붙임
@@ -159,6 +162,7 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 - 경계 사례 43개가 `fixtures/hash/cases.json`에 있고, 다른 언어 구현도 이 사례를 모두 통과해야 함
 - 뷰어는 두 스냅샷에서 같은 `id`의 `hash`가 다르면 "수정"으로 표시. 주석만 고친 커밋은 수정으로 잡히지 않음
 - 추출 파이프라인도 같은 규칙을 써야 함 (Rust는 `atlas_model::hash::body_hash`). `repo-atlas validate`가 모든 함수의 해시를 다시 계산해 대조
+- 최상위 `noCode: true`인 데이터에서 `code`가 `""`인 함수는 다시 계산할 본문이 없으므로 `hash`가 16진수 소문자 16자리인지만 봄. 아니면 `fn_hash_mismatch`. `code`가 남아 있는 함수와 `noCode`가 없는 데이터는 전처럼 다시 계산해 대조 (18장)
 
 ## 6. 커밋 (commit)
 
@@ -314,6 +318,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 - `--changed-files`: 바꾼 파일 목록(한 줄에 하나, 빈 줄과 `#` 줄은 건너뜀, `\`는 `/`로, 앞의 `./`는 뗌). 비교 범위를 줄이지 않고, 색인된 함수가 없는 파일(컴파일 명령에 없는 소스, 문서 등)을 stderr에 `WARN`으로 알릴 뿐
 - 파일은 옆의 임시 파일(`<out>.tmp.<pid>`)에 쓴 뒤 이름을 바꿔 넣으므로 읽는 쪽이 반쯤 쓰인 파일을 보지 않음
 - 출력: delta 경로, 캐시 적중과 파싱 수, `functionsChanged`, `functionsRemoved`, `edgeSourcesChanged`, 걸린 시간
+- 기준이 `noCode: true`면 옵션 없이도 작업 트리 쪽을 같은 방법으로 본문 없이 만들어 비교함(18장). 그래서 바뀌지 않은 함수는 delta에 들어가지 않고, delta의 함수 레코드에도 본문이 없음
 
 | 필드 | 필수 | 내용 |
 |---|---|---|
@@ -489,7 +494,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 - 답의 `hasSemHash`는 비교한 두 데이터에 `semHash`가 있는지(`true`/`false`). `true`이면 함수 구획에 `functions.semChanged`(`semHash`가 달라짐: 뜻이 바뀜), `functions.depChanged`(`depHash`가 달라짐: 부르거나 참조하는 것이 바뀜), `functions.cosmeticOnly`(`hash`는 달라졌는데 `semHash`와 `depHash`는 같음: 주석이나 서식만 바뀜)가 더해지고 `counts`에 그 수가 들어감
 - `semHash`가 없는 데이터(Rust, 예전 C/C++)의 답은 전과 같음
 
-**`atlas_coverage`**: C/C++ 빌드 보고서에 `refsOpUnknown`(매크로 안의 연산자라 읽기인지 쓰기인지 정하지 못한 참조 수)이 있으면 요약에 그대로 보임. 0이면 보고서에 없음.
+**`atlas_coverage`**: C/C++ 빌드 보고서에 `peakRssBytes`, `workerPeakRssBytes`(19장)가 있으면 요약에 그대로 보임. C/C++ 빌드 보고서에 `refsOpUnknown`(매크로 안의 연산자라 읽기인지 쓰기인지 정하지 못한 참조 수)이 있으면 요약에 그대로 보임. 0이면 보고서에 없음.
 
 ## 17. 비호출 참조 색인 (refs)
 
@@ -522,3 +527,36 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 - 비어 있는 `symbols`와 `byFn`은 쓰지 않음. `refs`가 없는 데이터는 전과 똑같이 읽히고 검사됨
 - 개인 작업 공간 delta(12장)는 색인이 달라지면 `refs` 전체를 실음
 - MCP `atlas_refs`(16장)가 이 색인을 뒤집어(심볼에서 함수로) 답함
+
+## 18. 본문 없는 데이터 (`build --no-code`)
+
+소스 본문을 데이터에 담을 수 없는 저장소(접근 제한, IP 보호)를 위한 형식. `repo-atlas build <폴더> --no-code`는 평소대로 추출하고 언어 브리지까지 합친 뒤, 검사하고 쓰기 직전에 본문을 지움. 모든 언어(Rust, C/C++, Go, Python, TS/JS, Tcl)에서 같음.
+
+| 필드 | 지운 뒤 |
+|---|---|
+| 최상위 `noCode` | `true` |
+| `code` | `""`. `base.functions`와 커밋 delta의 `added`, `modified` 함수 모두 |
+| `hash` | 그대로(지우기 전 본문의 해시). 커밋 사이의 "수정" 판정과 `diff`가 전과 같음 |
+| `signature` | 본문의 `{` 앞까지를 한 줄로 이은 선언부. Python 파일(`.py`)과 `{`가 없는 본문은 첫 줄만. 추출기가 이미 넣었으면 그 값 |
+| `metrics` | `{cyclomatic, maxNesting, params}`: 지우기 전 본문에서 `atlas_hotspots`와 같은 방법으로 잰 값. 추출기가 이미 넣었으면 그 값 |
+| `endLine` | 없던 함수는 `line` + 본문 줄 수 - 1. 줄 수 지표가 지우기 전과 같게 남음 |
+
+- `validate`: `noCode: true`이고 `code`가 `""`이면 `hash`의 형식만 봄(5장의 `fn_hash_mismatch`). 그 밖의 검사는 같음
+- MCP: `atlas_symbol`의 `function.signature`와 이름이 겹칠 때의 후보 목록은 저장된 `signature`를, `atlas_hotspots`의 `metrics`는 저장된 `metrics`와 `endLine`을 씀. 본문을 읽지 않는 `atlas_search`, `atlas_trace`, `atlas_impact`, `atlas_tests_for`, `atlas_refs`는 전과 같음
+- `update`: 기준이 `noCode: true`면 작업 트리 쪽도 같은 방법으로 지운 뒤 비교함 (12장)
+- `pack`, `tui`: 그대로 열리고 코드 칸만 비어 보임. 본문 없는 데이터용 화면은 따로 없음
+- `signature`에는 선언부(매개변수 이름과 타입)가 남음. 파일 단위 의사 함수(Python `<module>`, Tcl `<init>` 등)는 첫 `{` 앞의 최상위 문장이 `signature`에 들어갈 수 있음. `summary`, `doc`, `keywords`, 파일 경로, 함수 이름도 그대로 남으므로 파일 권한은 소스와 같은 기준으로 둘 것
+
+## 19. 빌드 보고서의 단계 시간과 메모리 (C/C++)
+
+`build --report <파일>`이 쓰는 C/C++ 보고서(atlas-data가 아님)의 선택 필드. 없는 보고서는 전과 같이 읽힘.
+
+| 필드 | 내용 |
+|---|---|
+| `timings` | `[{phase, wallMs, peakRssBytes?}]`. 빌드 단계마다 걸린 시간(밀리초)과, 잴 수 있으면 최대 상주 메모리(바이트). 비어 있으면 쓰지 않음 |
+| `peakRssBytes` | build 프로세스의 최대 상주 메모리(바이트) |
+| `workerPeakRssBytes` | 번역 단위를 파싱한 worker 프로세스들의 최대 상주 메모리 중 가장 큰 값(바이트) |
+
+- 메모리 값은 Linux에서만 있음(`/proc/self/status`의 `VmHWM`). Windows와 macOS에서는 필드가 없음
+- `repo-atlas mcp --report`의 `atlas_coverage`가 `peakRssBytes`, `workerPeakRssBytes`를 있을 때 그대로 보임 (16장)
+- `build --shard K/N`은 atlas-data를 쓰지 않고 `--report`를 주면 이 보고서만 씀

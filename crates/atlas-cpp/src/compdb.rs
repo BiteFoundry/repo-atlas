@@ -16,15 +16,15 @@ pub enum Source {
 }
 
 #[derive(Debug, Deserialize)]
-struct Entry {
-    directory: PathBuf,
-    file: PathBuf,
+pub(crate) struct Entry {
+    pub(crate) directory: PathBuf,
+    pub(crate) file: PathBuf,
     #[serde(default)]
-    output: Option<PathBuf>,
+    pub(crate) output: Option<PathBuf>,
     #[serde(default)]
-    arguments: Option<Vec<String>>,
+    pub(crate) arguments: Option<Vec<String>>,
     #[serde(default)]
-    command: Option<String>,
+    pub(crate) command: Option<String>,
 }
 
 /// Splits a `command` string as a POSIX shell would for plain words, quotes and backslashes.
@@ -422,7 +422,7 @@ fn macos_sdk() -> Option<String> {
 }
 
 /// The object output path from the database entry, or `-o` / `/Fo` in pre-normalization `args`.
-fn extract_output(output: Option<PathBuf>, args: &[String]) -> Option<PathBuf> {
+pub(crate) fn extract_output(output: Option<PathBuf>, args: &[String]) -> Option<PathBuf> {
     if let Some(p) = output.filter(|p| !p.as_os_str().is_empty()) {
         return Some(p);
     }
@@ -464,7 +464,7 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
 
 /// `--path-map` on the paths a command names: the values of the include options (their own word
 /// or joined) and the words that are no option (the source file).
-fn map_arg_paths(args: &mut [String], map: &crate::vfs::PathMap) {
+pub(crate) fn map_arg_paths(args: &mut [String], map: &crate::vfs::PathMap) {
     const OPTIONS: [&str; 5] = ["-isystem", "-iquote", "-idirafter", "-include", "-I"];
     let mut value = false;
     for a in args.iter_mut().skip(1) {

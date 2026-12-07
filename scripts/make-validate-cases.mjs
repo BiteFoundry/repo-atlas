@@ -187,6 +187,20 @@ add('ref_sym_unknown', d => {
     byFn: { h: [{ sym: 0, access: 1, lines: [12] }] },
   };
 }, ['ref_sym_unknown']);
+add('no_code ok', d => {
+  d.noCode = true;
+  F(d)[0].code = '';
+  F(d)[0].signature = 'fn h()';
+  F(d)[0].metrics = { cyclomatic: 1, maxNesting: 0, params: 0 };
+}, []);
+add('no_code bad hash', d => {
+  d.noCode = true;
+  F(d)[0].code = '';
+  F(d)[0].hash = 'not-a-hex-hash';
+}, ['fn_hash_mismatch']);
+add('normal empty code fails without noCode', d => {
+  F(d)[0].code = '';
+}, ['fn_hash_mismatch']);
 // several issues in one file, reported in check order
 add('several', d => { F(d)[2].crate = 'z'; d.base.edges[1].kind = 'jump'; d.tests[0].since = 'ccccccc'; delete d.commits[0].title; },
   ['fn_crate_unknown', 'edge_kind_invalid', 'test_since_unknown'], ['commit_title_missing']);

@@ -2046,6 +2046,8 @@ fn build_functions(
             partial: None,
             sem_hash: None,
             dep_hash: None,
+            signature: None,
+            metrics: None,
         });
     }
     functions
@@ -2693,6 +2695,7 @@ fn extract_compiler(
         compile_config: None,
         surfaces: None,
         refs: None,
+        no_code: None,
         crates,
         base: Base {
             test_coverage: Some(

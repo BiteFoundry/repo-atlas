@@ -43,6 +43,9 @@ pub struct Atlas {
     /// non-call repository symbol reference index (types, fields, globals, enumerators, macros) (C1)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<RefIndex>,
+    /// true when `--no-code` stripped `Function.code` bodies (B8)
+    #[serde(rename = "noCode", default, skip_serializing_if = "Option::is_none")]
+    pub no_code: Option<bool>,
     pub crates: Vec<Crate>,
     pub base: Base,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,7 +371,23 @@ record!(Function {
     /// hash of merged callees and referenced non-call symbol signatures (C5)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dep_hash: Option<String>,
+    /// Pre-extracted one-line declaration signature (populated under `--no-code`, B8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Pre-computed static complexity metrics (populated under `--no-code`, B8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<FunctionMetrics>,
 });
+
+record!(
+    /// Static complexity metrics stored on [`Function::metrics`] when code bodies are stripped (B8).
+    #[derive(Eq)]
+    FunctionMetrics {
+        pub cyclomatic: u32,
+        pub max_nesting: u32,
+        pub params: u32,
+    }
+);
 
 record!(DeclSite {
     pub file: String,

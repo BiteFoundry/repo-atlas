@@ -22,6 +22,14 @@ pub struct StaticMetrics {
     pub fan_out: u32,
 }
 
+impl StaticMetrics {
+    /// One function's metrics from its code alone, or from its stored `metrics` when the code
+    /// was stripped (fan-in and fan-out stay 0).
+    pub fn of(f: &Function) -> Self {
+        function_metrics(f)
+    }
+}
+
 /// Precomputed per-function static metrics for one loaded snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct StaticMetricsIndex {
@@ -238,6 +246,18 @@ fn function_metrics(f: &Function) -> StaticMetrics {
         _ if f.code.is_empty() => 1,
         _ => f.code.lines().count() as u32,
     };
+    // `--no-code` data: the body is gone and what was measured from it is stored
+    if f.code.is_empty()
+        && let Some(m) = &f.metrics
+    {
+        return StaticMetrics {
+            lines,
+            cyclomatic: m.cyclomatic,
+            max_nesting: m.max_nesting,
+            params: m.params,
+            ..StaticMetrics::default()
+        };
+    }
     let code = strip(f.code.as_bytes());
     let (cyclomatic, max_nesting) = branches_and_nesting(&code);
     let params = params(&code, &f.name);
@@ -525,4 +545,33 @@ fn round(x: f64, places: i32) -> f64 {
 /// A path with `/` separators and no leading `./`.
 fn norm_path(p: &str) -> String {
     p.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atlas_model::schema::FunctionMetrics;
+
+    #[test]
+    fn stripped_function_keeps_its_metrics() {
+        let code =
+            "int pick(int a, int b) {\n  if (a > b) {\n    while (b) { b--; }\n  }\n  return a;\n}";
+        let mut f: Function = serde_json::from_value(serde_json::json!({
+            "id": "pick", "crate": "app", "name": "pick", "file": "a.cc", "line": 20, "endLine": 25,
+            "hash": "0123456789abcdef", "code": code,
+        }))
+        .unwrap();
+        let full = StaticMetrics::of(&f);
+        assert_eq!(
+            (full.lines, full.cyclomatic, full.max_nesting, full.params),
+            (6, 3, 2, 2)
+        );
+        f.metrics = Some(FunctionMetrics {
+            cyclomatic: full.cyclomatic,
+            max_nesting: full.max_nesting,
+            params: full.params,
+        });
+        f.code.clear();
+        assert_eq!(StaticMetrics::of(&f), full);
+    }
 }

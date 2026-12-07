@@ -118,6 +118,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("compileConfig", Ty::Obj("compileConfig"), Optional),
             ("surfaces", Ty::Arr(&PUBLIC_SURFACE), Optional),
             ("refs", Ty::Obj("refIndex"), Optional),
+            ("noCode", Ty::Bool, Optional),
             ("crates", Ty::Arr(&CRATE), Required),
             ("base", Ty::Obj("base"), Checked),
             ("commits", Ty::Arr(&COMMIT), Optional),
@@ -215,6 +216,13 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("partial", Ty::Bool, Optional),
             ("semHash", STR, Optional),
             ("depHash", STR, Optional),
+            ("signature", STR, Optional),
+            ("metrics", Ty::Obj("functionMetrics"), Optional),
+        ],
+        "functionMetrics" => &[
+            ("cyclomatic", U32, Required),
+            ("maxNesting", U32, Required),
+            ("params", U32, Required),
         ],
         "symbolMeta" => &[
             ("access", STR, Optional),
@@ -410,6 +418,8 @@ struct Checker {
     /// threads ([`hash_checks`]); by the record's address. A record not in it is hashed when
     /// checked.
     hashes: FxHashMap<usize, bool>,
+    /// true when root `noCode: true` allows empty `code` with a valid 16-hex `hash` (B8).
+    no_code: bool,
 }
 
 impl Checker {
@@ -483,7 +493,7 @@ impl Checker {
             Some(Value::String(code)) => {
                 let ok = match self.hashes.get(&addr(f)) {
                     Some(&ok) => ok,
-                    None => hash_matches(f, code),
+                    None => hash_matches(f, code, self.no_code),
                 };
                 if !ok {
                     self.err(
@@ -745,8 +755,16 @@ fn addr(v: &Value) -> usize {
     std::ptr::from_ref(v) as usize
 }
 
-/// Whether function record `f`'s `hash` is the body hash of its `code`.
-fn hash_matches(f: &Value, code: &str) -> bool {
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether function record `f`'s `hash` is the body hash of its `code` (or a valid 16-hex hash
+/// when `noCode: true` stripped `code` to `""`).
+fn hash_matches(f: &Value, code: &str, no_code: bool) -> bool {
+    if no_code && code.is_empty() {
+        return get(f, "hash").and_then(Value::as_str).is_some_and(is_hex16);
+    }
     get(f, "hash").and_then(Value::as_str) == Some(body_hash(code).as_str())
 }
 
@@ -802,7 +820,7 @@ fn beside<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A
 /// Whether each function record's hash matches its code, for the base functions and the commits'
 /// added and modified ones: the body hash is most of [`Checker::check_fn`]'s time on large data,
 /// and each record's is its own, so they are made at once on the machine's threads.
-fn hash_checks(d: &Value, base: &Value) -> FxHashMap<usize, bool> {
+fn hash_checks(d: &Value, base: &Value, no_code: bool) -> FxHashMap<usize, bool> {
     let mut records: Vec<&Value> = items(base, "functions").iter().collect();
     for c in items(d, "commits") {
         for list in ["added", "modified"] {
@@ -811,7 +829,7 @@ fn hash_checks(d: &Value, base: &Value) -> FxHashMap<usize, bool> {
         }
     }
     let ok = par_map(&records, 64, |f| match get(f, "code") {
-        Some(Value::String(code)) => hash_matches(f, code),
+        Some(Value::String(code)) => hash_matches(f, code, no_code),
         _ => true,
     });
     records.iter().map(|f| addr(f)).zip(ok).collect()
@@ -1898,7 +1916,8 @@ fn checks<'a>(
     base_sha: &str,
     crates: &JsSet,
 ) -> Unreached<'a> {
-    ck.hashes = hash_checks(d, base);
+    ck.no_code = get(d, "noCode") == Some(&Value::Bool(true));
+    ck.hashes = hash_checks(d, base, ck.no_code);
     let (mut ids, base_fns) = check_base_functions(ck, base, crates);
     // the live edge list as (from, to), each end as its `===` key so that the filters in the
     // replay compare integers instead of reading 200k scattered values. `stale` means some edge

@@ -51,6 +51,26 @@ repo-atlas.exe build C:\src\mycpp --out mycpp.json
 - Windows의 `cl.exe`, `clang-cl` 컴파일 명령도 읽는다. Visual Studio 생성기는 `compile_commands.json`을 만들지 않으므로 Ninja로 configure한다. 데이터의 파일 경로와 id는 OS와 상관없이 `/`로 나눈 상대 경로
 - OS마다 시험한 것, 될 것으로 보는 것, Windows에서 시험하는 순서는 `docs/OS-SUPPORT.md`. 추출 규칙은 `docs/BUILD-GUIDE.md` 2.8
 
+큰 저장소: 컴파일 명령 만들기, 나눠 파싱하기, 본문 없이 만들기
+
+```
+# Makefile 저장소: make -n 로그에서 compile_commands.json을 만들고 점검
+make -n > make.log && repo-atlas cdb generate . --log make.log --out compile_commands.json
+synmake -n -echo | repo-atlas cdb generate . --log - --out compile_commands.json
+repo-atlas cdb audit compile_commands.json --dir .
+
+# 러너 4대가 번역 단위를 넷으로 나눠 같은 캐시 폴더를 채운 뒤, 한 번 평소대로 빌드
+repo-atlas build . --compile-commands compile_commands.json --cache-dir /shared/atlas-cache --shard 0/4   # 1/4, 2/4, 3/4도
+repo-atlas build . --compile-commands compile_commands.json --cache-dir /shared/atlas-cache --out mycpp.json
+
+# 소스 본문을 담지 않는 데이터
+repo-atlas build . --no-code --out mycpp.json
+```
+
+- `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함
+- `build --shard K/N --cache-dir <폴더>`: 번역 단위 중 `i % N == K`인 조각만 파싱해 캐시에 넣고 끝남(`0 <= K < N`). 데이터를 쓰지 않고 검사도 하지 않으며, `--report`를 주면 보고서만 씀. 모든 조각이 같은 `--cache-dir`과 같은 빌드 옵션을 써야 하고, 마지막의 평소 `build --cache-dir <폴더>`가 캐시에서 읽어 데이터를 만듦. `--no-cache`, 히스토리 옵션(`--append`, `--commits`, `--last`), C/C++가 아닌 언어와는 함께 쓸 수 없음
+- `build --no-code`: 모든 함수의 `code`를 비우고 선언부(`signature`), 정적 지표(`metrics`), 본문 해시(`hash`)만 남김. 모든 언어에서 되고, 언어 브리지를 합친 뒤에 지움. `validate`, `pack`, `diff`, `mcp`(시그니처와 hotspots 지표 포함)는 그대로 되고, `pack`의 화면과 `tui`는 코드 칸이 비어 보임. 이 데이터를 기준으로 한 `update`는 delta도 본문 없이 만듦. 함수 이름, 선언부, 요약, 파일 경로는 남으므로 접근이 제한된 저장소의 데이터는 파일 권한을 소스와 같은 범위로 두고(예: `chmod 640`), 파싱 캐시 폴더(`--cache-dir`)에는 본문이 그대로 있으니 같은 권한으로 둠. 형식은 `docs/DATA-SCHEMA.md` 18장
+
 ### 3. `atlas.toml` (선택)
 
 저장소 폴더에 두면 `build`가 읽는다(`--config`로 다른 파일). 모두 선택이고 모르는 키는 오류.
@@ -155,6 +175,7 @@ cargo build --release
 - `build --statechart <폴더>`: TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 `trace.json`으로 상태 차트를 넣고, 구현 함수가 없거나 어느 커맨드에서도 닿지 않는 action을 보고함. 데이터만 있으면 `build --data <파일> --statechart <폴더>`. 화면에 `상태 차트` 탭이 생김(같은 두 상태 사이 전이는 서로 다른 쪽으로 휘어 그림). 형식은 `docs/BUILD-GUIDE.md` 4장
 - `build --features <a,b>`, `--all-features`, `--no-default-features`: 이 cargo feature로 색인함(옵션이 없으면 기본 feature). rust-analyzer와 그것이 빌드 스크립트에 돌리는 `cargo check`에 넘기고, 데이터의 `index`와 보고서, 요약에 적음. `atlas.toml`의 `[index]`로도 주고 명령줄이 앞섬. 히스토리와 `--append`도 같은 설정으로 색인하고, `--append`는 기존 데이터와 설정이 다르면 거부함(`docs/BUILD-GUIDE.md` 2.7)
 - `build <폴더> --lang cpp`, `--compile-commands <파일>`: C/C++ 저장소에서 만듦(`--lang`이 없으면 폴더를 보고 고름). `--jobs <N>`은 번역 단위를 나눠 파싱할 프로세스 수(기본 코어 수, 8까지). `atlas.toml`의 `[cpp]`에 `compile_commands`, `cmake_args`, `build_dir`, `exclude`. 히스토리 옵션(`--commits`, `--last`, `--append`)은 Rust와 같고 커밋마다 필요할 때만 configure함. 파싱 결과 캐시(`--cache-dir`, `--no-cache`)로 바뀌지 않은 번역 단위는 다시 파싱하지 않음. `diff`는 C/C++ 데이터에서 ctest 명령을 보임. `--scip`, feature 옵션은 받지 않음. `docs/BUILD-GUIDE.md` 2.8
+- `build --no-code`, `build --shard K/N`, `cdb generate|audit`: 본문 없는 데이터, 캐시를 나눠 채우기, `compile_commands.json` 만들기와 점검. 위 "C/C++ 저장소"
 - `build --jobs <N>`: 히스토리(`--commits`, `--last`, `--append`)에서 커밋 N개를 동시에 색인함(기본 1). 커밋마다 따로 색인하므로 결과는 같고, rust-analyzer가 N개 떠서 메모리도 N배(uv에서 하나에 약 7GB). 히스토리용 임시 worktree는 대상 저장소의 target 폴더를 같이 써서 의존성의 빌드 스크립트와 proc-macro를 커밋마다 다시 빌드하지 않음
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)

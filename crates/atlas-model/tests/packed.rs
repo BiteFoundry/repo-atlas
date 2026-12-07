@@ -146,6 +146,8 @@ fn strip_unpacked(atlas: &Atlas) -> Atlas {
         f.partial = None;
         f.sem_hash = None;
         f.dep_hash = None;
+        f.signature = None;
+        f.metrics = None;
     };
     let clear_edge = |e: &mut atlas_model::schema::Edge| {
         e.sites = None;
@@ -220,6 +222,13 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
     atlas.base.functions[0].partial = Some(true);
     atlas.base.functions[0].sem_hash = Some("0123456789abcdef".into());
     atlas.base.functions[0].dep_hash = Some("fedcba9876543210".into());
+    atlas.base.functions[0].signature = Some("fn f()".into());
+    atlas.base.functions[0].metrics = Some(atlas_model::schema::FunctionMetrics {
+        cyclomatic: 2,
+        max_nesting: 1,
+        params: 0,
+    });
+    atlas.no_code = Some(false);
     atlas.refs = Some(atlas_model::schema::RefIndex {
         symbols: vec![atlas_model::schema::RefSymbol {
             symbol: "c:@S@Foo@FI@x".into(),

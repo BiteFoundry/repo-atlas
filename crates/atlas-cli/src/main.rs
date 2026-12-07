@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod cdb;
 mod chart;
 mod diff;
 mod diff_data;
@@ -167,6 +168,11 @@ enum Command {
     Update(update::UpdateArgs),
     /// atlas-data와 빌드 보고서가 품질 기준을 넘는지 검사한다 (CI용). 기준 미달이면 종료 코드 1, 인자나 파일 문제면 2
     Gate(gate::GateArgs),
+    /// compile_commands.json을 make -n 로그에서 만들거나(generate) 점검한다(audit)
+    Cdb {
+        #[command(subcommand)]
+        cmd: cdb::CdbCommand,
+    },
     /// build가 C/C++ 번역 단위를 나눠 파싱할 때 돌리는 프로세스. 표준 입력의 작업을 파싱해 표준 출력에 씀
     #[command(hide = true)]
     CppWorker,
@@ -232,7 +238,7 @@ struct BuildArgs {
     #[arg(long)]
     statechart: Option<PathBuf>,
     /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
-    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache"])]
+    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard"])]
     data: Option<PathBuf>,
     /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 16까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -252,8 +258,25 @@ struct BuildArgs {
     /// C/C++: 파싱 결과 캐시를 쓰지 않음
     #[arg(long)]
     no_cache: bool,
+    /// 함수 본문 `code`를 제거하고 `signature`·`metrics`·`hash`만 저장한다
+    #[arg(long)]
+    no_code: bool,
+    /// C/C++ 번역 단위 중 `i % N == K` 조각만 `--cache-dir`에 파싱·저장하고 종료한다
+    #[arg(long, value_name = "K/N")]
+    shard: Option<String>,
     #[command(flatten)]
     cpp: CppArgs,
+}
+
+/// `--shard K/N`: `0 <= K < N`.
+fn parse_shard(s: &str) -> anyhow::Result<(usize, usize)> {
+    let parsed = s
+        .split_once('/')
+        .and_then(|(k, n)| Some((k.trim().parse().ok()?, n.trim().parse().ok()?)));
+    match parsed {
+        Some((k, n)) if k < n => Ok((k, n)),
+        _ => anyhow::bail!("--shard {s}: K/N 꼴이어야 하고 0 <= K < N이어야 함 (예: 0/4)"),
+    }
 }
 
 /// `build`'s snapshot and path options of one C/C++ snapshot (`atlas_cpp::Extra`).
@@ -667,6 +690,8 @@ struct CppMore<'a> {
     to: Option<String>,
     cache_dir: Option<PathBuf>,
     no_cache: bool,
+    no_code: bool,
+    shard: Option<(usize, usize)>,
     cpp: CppArgs,
 }
 
@@ -804,20 +829,36 @@ fn build_cpp(
     }
     let (mut built, summary) = match range {
         None => {
-            let b = cpp_snapshot(
-                &options,
-                &atlas_cpp::Extra {
-                    cache: cache.as_ref(),
-                    cmake_build: None,
-                    snapshot_id: more.cpp.snapshot_id,
-                    snapshot_label: more.cpp.snapshot_label,
-                    symlinks_keep: more.cpp.symlinks.map(|s| s == "keep"),
-                    include_roots: more.cpp.include_root,
-                    path_map: more.cpp.path_map,
-                    overlay: more.cpp.overlay,
-                    clang_resource_dir: more.cpp.clang_resource_dir,
-                },
-            )?;
+            let extra = atlas_cpp::Extra {
+                cache: cache.as_ref(),
+                cmake_build: None,
+                snapshot_id: more.cpp.snapshot_id,
+                snapshot_label: more.cpp.snapshot_label,
+                symlinks_keep: more.cpp.symlinks.map(|s| s == "keep"),
+                include_roots: more.cpp.include_root,
+                path_map: more.cpp.path_map,
+                overlay: more.cpp.overlay,
+                clang_resource_dir: more.cpp.clang_resource_dir,
+                shard: more.shard,
+            };
+            if let (Some((k, n)), Some(cache)) = (more.shard, &cache) {
+                // only the cache is filled: no data, no bridges, no validation
+                let report = atlas_cpp::build_with(&options, &extra)?.report;
+                if let Some(path) = more.report {
+                    let r = serde_json::to_string_pretty(&report).context("보고서 직렬화")?;
+                    std::fs::write(path, r + "\n")
+                        .with_context(|| format!("{} 쓰기 실패", path.display()))?;
+                }
+                writeln!(
+                    stdout,
+                    "[cpp] shard {k}/{n}: translationUnits={}, cache={}",
+                    report.translation_units,
+                    cache.dir().display()
+                )
+                .context("출력 실패")?;
+                return Ok(());
+            }
+            let b = cpp_snapshot(&options, &extra)?;
             let t = atlas_cpp::text(&b);
             (b, t)
         }
@@ -857,6 +898,9 @@ fn build_cpp(
     };
     if let Some(dir) = more.statechart {
         chart::attach(&mut built.atlas, dir)?;
+    }
+    if more.no_code {
+        build::strip_code(&mut built.atlas);
     }
     let chart_report = chart::report(&built.atlas)?;
     let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
@@ -921,6 +965,7 @@ fn build_script_lang(
     out: &Path,
     name: Option<String>,
     config_path: Option<&Path>,
+    no_code: bool,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let config = load_config(dir, config_path)?;
@@ -946,7 +991,7 @@ fn build_script_lang(
         version: config.repo.version,
         lang: Some(language.into()),
     };
-    let (atlas, files) = match lang {
+    let (mut atlas, files) = match lang {
         Lang::Tcl => {
             let test_globs = config
                 .tcl
@@ -996,6 +1041,9 @@ fn build_script_lang(
             (built.atlas, built.files)
         }
     };
+    if no_code {
+        build::strip_code(&mut atlas);
+    }
     let data = serde_json::to_value(&atlas).context("데이터 직렬화")?;
     let checked = validate(&data);
     write_json_file(out, &data)?;
@@ -1016,9 +1064,10 @@ fn build_script_lang(
     }
 }
 
-fn run(cli: Cli) -> Result<(), Failure> {
+fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let mut stdout = std::io::stdout().lock();
-    match cli.command {
+    let done: Result<(), Failure> = match cli.command {
+        Command::Cdb { cmd } => return Ok(cdb::run(cmd)?),
         Command::CppWorker => {
             atlas_cpp::worker_lines(std::io::stdin().lock(), &mut stdout)?;
             Ok(())
@@ -1125,7 +1174,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
             encoding,
             template,
         } => run_pack(&file, out, encoding, template.as_deref(), &mut stdout),
-    }
+    };
+    done.map(|()| ExitCode::SUCCESS)
 }
 
 /// Writes the summary JSON an `ingest-*` command returns.
@@ -1158,6 +1208,8 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
         no_default_features,
         cache_dir,
         no_cache,
+        no_code,
+        shard,
         cpp,
     } = args;
     if let Some(data) = data {
@@ -1167,6 +1219,12 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let dir = dir.context("cargo workspace 폴더")?;
     let lang = lang.unwrap_or_else(|| detect_lang(&dir, compile_commands.is_some()));
     let history = commits.is_some() || last.is_some() || append.is_some();
+    let shard = shard.as_deref().map(parse_shard).transpose()?;
+    if shard.is_some() && (lang != Lang::Cpp || history || no_cache) {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--shard는 캐시를 쓰는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀: --no-cache, --append, --commits, --last와 함께 쓸 수 없음"
+        )));
+    }
     if cpp != CppArgs::default() && (lang != Lang::Cpp || history) {
         return Err(Failure::Other(anyhow::anyhow!(
             "--snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀"
@@ -1210,6 +1268,8 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
                 to,
                 cache_dir,
                 no_cache,
+                no_code,
+                shard,
                 cpp,
             },
             stdout,
@@ -1224,7 +1284,7 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     }
     if matches!(lang, Lang::Python | Lang::Ts | Lang::Go | Lang::Tcl) {
         let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
-        return build_script_lang(lang, &dir, &out, name, config.as_deref(), stdout);
+        return build_script_lang(lang, &dir, &out, name, config.as_deref(), no_code, stdout);
     }
     if compile_commands.is_some() {
         return Err(Failure::Other(anyhow::anyhow!(
@@ -1281,6 +1341,9 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     };
     if let Some(dir) = &statechart {
         chart::attach(&mut built.atlas, dir)?;
+    }
+    if no_code {
+        build::strip_code(&mut built.atlas);
     }
     let chart_report = chart::report(&built.atlas)?;
     let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
@@ -1423,7 +1486,7 @@ fn main() -> ExitCode {
         return status;
     }
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(Failure::Data) => ExitCode::from(1),
         Err(Failure::Other(e)) => {
             eprintln!("repo-atlas: {e:#}");

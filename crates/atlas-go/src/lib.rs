@@ -62,6 +62,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             compile_config: None,
             surfaces: None,
             refs: None,
+            no_code: None,
             crates,
             base: Base {
                 test_coverage: None,

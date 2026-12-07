@@ -35,6 +35,8 @@ fn func(id: &str) -> Function {
         partial: None,
         sem_hash: None,
         dep_hash: None,
+        signature: None,
+        metrics: None,
     }
 }
 
@@ -108,6 +110,7 @@ fn base_atlas(
         compile_config: None,
         surfaces: None,
         refs: None,
+        no_code: None,
         crates: vec![Crate {
             id: "app".into(),
             name: "app".into(),

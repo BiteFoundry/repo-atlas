@@ -65,7 +65,7 @@ pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure>
     let cache = atlas_cpp::cache::Cache::open(
         &(a.cache_dir).unwrap_or_else(atlas_cpp::cache::Cache::default_dir),
     )?;
-    let built = crate::cpp_snapshot(
+    let mut built = crate::cpp_snapshot(
         &atlas_cpp::Options {
             dir: a.repo.clone(),
             compile_commands: a.compile_commands,
@@ -94,6 +94,7 @@ pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure>
             path_map: a.path_map,
             overlay: a.overlay,
             clang_resource_dir: a.clang_resource_dir,
+            shard: None,
         },
     )?;
     if let Some(list) = &a.changed_files {
@@ -118,6 +119,10 @@ pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure>
                 );
             }
         }
+    }
+    if base.no_code == Some(true) {
+        // compared as the base was stored, so an unchanged function is not a change
+        crate::build::strip_code(&mut built.atlas);
     }
     let delta = atlas_engine::compute_delta(&base, &built.atlas, a.label);
     write_atomic(&a.out, &serde_json::to_vec(&delta).context("delta 직렬화")?)?;
@@ -151,4 +156,29 @@ fn write_atomic(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
             })
         })
         .with_context(|| format!("{} 쓰기 실패", out.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn update_inherits_no_code_from_base() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/strata/atlas-data.json"
+        );
+        let head = crate::read_checked(std::path::Path::new(path))
+            .ok()
+            .unwrap();
+        let mut base = head.clone();
+        crate::build::strip_code(&mut base);
+        assert!(
+            !atlas_engine::compute_delta(&base, &head, None)
+                .functions
+                .is_empty()
+        );
+        let mut head = head;
+        crate::build::strip_code(&mut head);
+        let delta = atlas_engine::compute_delta(&base, &head, None);
+        assert!(delta.functions.is_empty() && delta.removed.is_empty() && delta.edges.is_empty());
+    }
 }

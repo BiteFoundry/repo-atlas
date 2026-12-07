@@ -1233,6 +1233,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
             compile_config: None,
             surfaces: None,
             refs: None,
+            no_code: None,
             crates: vec![atlas_model::schema::Crate {
                 id: "alpha".into(),
                 name: "alpha".into(),
@@ -1263,6 +1264,8 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
                         partial: None,
                         sem_hash: None,
                         dep_hash: None,
+                        signature: None,
+                        metrics: None,
                     },
                     atlas_model::schema::Function {
                         id: "alpha::f2".into(),
@@ -1286,6 +1289,8 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
                         partial: None,
                         sem_hash: None,
                         dep_hash: None,
+                        signature: None,
+                        metrics: None,
                     },
                 ],
                 edges: vec![],

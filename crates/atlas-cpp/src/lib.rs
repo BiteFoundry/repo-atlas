@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod cdb;
 pub mod cli;
 pub mod compdb;
 mod context;
@@ -70,6 +71,16 @@ pub struct Options<'a> {
     pub repo: Repo,
     pub commit: BaseCommit,
     pub config: &'a Config,
+}
+
+/// One timed build phase in [`BuildReport::timings`] (B4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseTiming {
+    pub phase: String,
+    pub wall_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
 }
 
 /// Numbers about the result, for judging its quality (BUILD-GUIDE 2.8).
@@ -165,6 +176,15 @@ pub struct BuildReport {
     /// Operator expressions whose read/write classification remained unresolved in macros (C1).
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub refs_op_unknown: usize,
+    /// Per-phase wall clock timings (and Linux VmHWM RSS when available) (B4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timings: Vec<PhaseTiming>,
+    /// Main process peak resident memory in bytes (Linux `/proc/self/status` `VmHWM`) (B4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+    /// Max worker process peak resident memory in bytes (Linux `/proc/self/status` `VmHWM`) (B4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_peak_rss_bytes: Option<u64>,
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -313,6 +333,47 @@ impl Laps {
     }
 }
 
+/// The peak resident memory (`VmHWM`, in kB) in the text of Linux's `/proc/self/status`, in
+/// bytes (B4).
+pub fn parse_proc_status_vmhwm(text: &str) -> Option<u64> {
+    let rest = text.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+/// This process's peak resident memory in bytes; none where there is no `/proc/self/status`.
+pub(crate) fn current_peak_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_status_vmhwm(&std::fs::read_to_string("/proc/self/status").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The last line of a worker process that knows its peak memory (Linux), after its results.
+#[derive(Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkerMeta {
+    worker_peak_rss_bytes: u64,
+}
+
+fn worker_meta_line(line: &str) -> Option<u64> {
+    let meta: WorkerMeta = serde_json::from_str(line).ok()?;
+    Some(meta.worker_peak_rss_bytes)
+}
+
+/// One more entry of [`BuildReport::timings`]: a phase that took `wall`, and the peak memory now.
+fn phase(timings: &mut Vec<PhaseTiming>, name: &str, wall: std::time::Duration) {
+    timings.push(PhaseTiming {
+        phase: name.into(),
+        wall_ms: u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
+        peak_rss_bytes: current_peak_rss_bytes(),
+    });
+}
+
 /// Parses `units` in this process and hands each result to `done` in their order.
 fn parse_here(scope: &Scope, units: &[Unit], done: cache::Done) -> anyhow::Result<()> {
     let _guard = lock();
@@ -325,7 +386,8 @@ fn parse_here(scope: &Scope, units: &[Unit], done: cache::Done) -> anyhow::Resul
 
 /// The work of one parsing process, a unit at a time (C3-3): the first line of `input` is the
 /// [`Scope`] as JSON, every next line a [`Unit`]; for each unit one line with its [`Tu`] goes to
-/// `output` as soon as it is parsed. Ends at the end of `input`.
+/// `output` as soon as it is parsed. Ends at the end of `input`, where the peak memory is known
+/// (Linux) with one last line: `{"workerPeakRssBytes": bytes}` (B4).
 pub fn worker_lines(
     input: impl std::io::BufRead,
     mut output: impl std::io::Write,
@@ -353,6 +415,13 @@ pub fn worker_lines(
         output.write_all(&buf)?;
         output.flush().context("결과 쓰기")?;
     }
+    if let Some(worker_peak_rss_bytes) = current_peak_rss_bytes() {
+        let meta = WorkerMeta {
+            worker_peak_rss_bytes,
+        };
+        writeln!(output, "{}", serde_json::to_string(&meta)?).context("결과 쓰기")?;
+        output.flush().context("결과 쓰기")?;
+    }
     Ok(())
 }
 
@@ -362,20 +431,22 @@ pub fn worker_lines(
 /// is read as soon as its unit is parsed and handed to `done` (by the unit's index, in the order
 /// the results come) on this thread while the processes go on. Which process parses a unit does
 /// not change its result. A unit joins the queue when its PCH is built, or at once (pch.rs).
+/// Gives the largest peak memory the worker processes told of (Linux), in bytes.
 fn parse_all(
     scope: &Scope,
     units: &[Unit],
     jobs: usize,
     worker: Option<&WorkerCommand>,
     done: cache::Done,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<u64>> {
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
         let pch = pch::prepare(units, scope);
-        return parse_here(scope, pch.units.as_ref(), &mut |i, mut tu| {
+        parse_here(scope, pch.units.as_ref(), &mut |i, mut tu| {
             pch.includes(i, &mut tu.includes);
             done(i, tu);
-        });
+        })?;
+        return Ok(None);
     };
     let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
     let mut order: Vec<usize> = (0..units.len()).collect();
@@ -441,21 +512,22 @@ fn parse_all(
             done(i, tu);
             got += 1;
         }
-        let results: Vec<anyhow::Result<()>> = handles
+        let results: Vec<anyhow::Result<Option<u64>>> = handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|_| bail!("파싱 스레드가 멈춤")))
             .collect();
         (results, producer.join())
     });
+    let mut peak = None;
     for r in results {
-        r?;
+        peak = peak.max(r?);
     }
     // owns the PCHs' folder: every process has ended
     let _pch = built.unwrap_or_else(|e| std::panic::resume_unwind(e));
     if got < units.len() {
         bail!("파싱 프로세스의 결과가 모자람");
     }
-    Ok(())
+    Ok(peak)
 }
 
 /// A unit's PCH in a worker process: `pch::Pch`, shared by the units it serves.
@@ -479,14 +551,15 @@ impl Drop for ProducerGuard<'_> {
 }
 
 /// One worker process: gives it units from `take` one at a time, each with its PCH if it has one,
-/// and hands each result to `put` before it takes the next.
+/// and hands each result to `put` before it takes the next. Gives the peak memory the process
+/// told of when its input ended, if it did.
 fn run_worker(
     start: &WorkerCommand,
     scope_line: &str,
     units: &[Unit],
     take: &dyn Fn() -> Option<(usize, Option<PchPatch>)>,
     put: &dyn Fn(usize, Tu),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<u64>> {
     use std::io::{BufRead, Read, Write};
     let profile = std::env::var_os("ATLAS_CPP_PROFILE").is_some();
     let mut child = start()
@@ -536,6 +609,10 @@ fn run_worker(
     };
     let worked = work();
     drop(stdin);
+    let mut meta = String::new();
+    if worked.is_ok() {
+        let _ = stdout.read_line(&mut meta);
+    }
     let status = child.wait().context("파싱 프로세스")?;
     let log = log
         .and_then(|h| h.join().ok())
@@ -547,7 +624,7 @@ fn run_worker(
         let why = worked.err().map(|e| format!("{e:#}\n")).unwrap_or_default();
         bail!("파싱 프로세스 실패 ({status})\n{why}{}", tail.join("\n"));
     }
-    Ok(())
+    Ok(worker_meta_line(&meta))
 }
 
 /// The comment text without its markers (`//`, `///`, `//!`, `/* */`, `/** */`, leading `*`).
@@ -903,13 +980,25 @@ pub struct Extra<'a> {
     pub path_map: Vec<String>,
     pub overlay: Option<PathBuf>,
     pub clang_resource_dir: Option<PathBuf>,
+    /// Optional cache-warming shard `(k, n)` where `0 <= k < n`: parses only units with
+    /// `i % n == k` into `cache` and returns an empty atlas without running `assemble` (B4).
+    pub shard: Option<(usize, usize)>,
 }
 
 /// [`build`] with a parse cache: units whose result is in the cache are not parsed. The data is
 /// the same.
 pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let mut times = Vec::new();
+    let mut timings = Vec::new();
     let t = Instant::now();
+    if let Some((k, n)) = extra.shard {
+        if k >= n {
+            bail!("잘못된 --shard {k}/{n}: 0 <= K < N, N >= 1이어야 함");
+        }
+        if extra.cache.is_none() {
+            bail!("--shard는 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)");
+        }
+    }
     libclang_available().map_err(|e| anyhow::anyhow!(e))?;
     let cpp = o.config.cpp.clone().unwrap_or_default();
     let symlinks_keep = extra
@@ -983,6 +1072,75 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
             root.display()
         );
     }
+    phase(&mut timings, "compdb", t.elapsed());
+    if let (Some((k, n)), Some(cache)) = (extra.shard, extra.cache) {
+        // the scope of an unsharded build's cache keys: the public paths, not the targets
+        let project = tests_api::Project::read(api_dir.as_deref(), &scope);
+        let scope = Scope {
+            public: project.public_paths(),
+            ..scope
+        };
+        let plain: Vec<Unit> = units
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| i % n == k)
+            .map(|(_, (_, u))| u)
+            .collect();
+        let jobs = o.jobs.clamp(1, plain.len().max(1));
+        let mut report = BuildReport {
+            translation_units: plain.len(),
+            compile_commands: cc.display().to_string(),
+            skipped_units: skipped,
+            jobs,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let mut session = cache.session(&scope, cmake_build.as_deref());
+        let mut count = |_: usize, tu: Tu| count_failures(&mut report, &tu);
+        let mut worker_rss = None;
+        cache::parse(&mut session, &plain, jobs, &mut count, |misses, done| {
+            worker_rss = parse_all(&scope, misses, jobs, o.worker, done)?;
+            Ok(())
+        })?;
+        phase(&mut timings, "parse", t.elapsed());
+        times.push(("파싱", t.elapsed().as_secs_f64()));
+        report.cache = Some(session.stats);
+        report.timings = timings;
+        report.peak_rss_bytes = current_peak_rss_bytes();
+        report.worker_peak_rss_bytes = worker_rss;
+        return Ok(Built {
+            atlas: Atlas {
+                schema: atlas_model::SCHEMA.into(),
+                repo: o.repo.clone(),
+                index: None,
+                snapshot: None,
+                compile_config: None,
+                surfaces: None,
+                refs: None,
+                no_code: None,
+                crates: Vec::new(),
+                base: Base {
+                    test_coverage: None,
+                    commit: o.commit.clone(),
+                    functions: Vec::new(),
+                    edges: Vec::new(),
+                    commands: Vec::new(),
+                    tests: None,
+                },
+                commits: None,
+                tests: None,
+                couplings: None,
+                policy: None,
+                ui: None,
+                statechart: None,
+            },
+            tcl: Default::default(),
+            py: Default::default(),
+            report,
+            times,
+        });
+    }
+    let t_targets = Instant::now();
     let top = o.repo.name.clone();
     let folders = || {
         Targets::from_folders(
@@ -1039,6 +1197,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         public: project.public_paths(),
         ..scope
     };
+    phase(&mut timings, "targets", t_targets.elapsed());
     let t = Instant::now();
     let jobs = o.jobs.max(1).min(units.len());
     let plain: Vec<Unit> = units.iter().map(|(_, u)| u.clone()).collect();
@@ -1069,19 +1228,28 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         .map(|(f, _)| f.to_string())
         .collect();
     let mut gathered = Gather::new(unit_owners, groups, multi_variant_files);
-    let mut gather = |_: usize, tu: Tu| gathered.add(tu);
+    // the results are gathered on this thread between the parses: "gather" is that time, and
+    // "parse" the rest of this step
+    let mut gather_time = std::time::Duration::ZERO;
+    let mut gather = |_: usize, tu: Tu| {
+        let t = Instant::now();
+        gathered.add(tu);
+        gather_time += t.elapsed();
+    };
+    let mut worker_rss = None;
     let cache_stats = match extra.cache {
         Some(c) => {
             let mut session = c.session(&scope, cmake_build.as_deref());
             cache::parse(&mut session, &plain, jobs, &mut gather, |misses, done| {
-                parse_all(&scope, misses, jobs, o.worker, done)
+                worker_rss = parse_all(&scope, misses, jobs, o.worker, done)?;
+                Ok(())
             })?;
             Some(session.stats)
         }
         None => {
             let mut progress = cache::progress(plain.len());
             let mut order = cache::InOrder::new(&mut gather);
-            parse_all(&scope, &plain, jobs, o.worker, &mut |i, tu| {
+            worker_rss = parse_all(&scope, &plain, jobs, o.worker, &mut |i, tu| {
                 progress(false);
                 order.put(i, tu)
             })?;
@@ -1089,6 +1257,12 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         }
     };
     drop(plain);
+    phase(
+        &mut timings,
+        "parse",
+        t.elapsed().saturating_sub(gather_time),
+    );
+    phase(&mut timings, "gather", gather_time);
     times.push(("파싱", t.elapsed().as_secs_f64()));
 
     let t = Instant::now();
@@ -1121,6 +1295,10 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     report.targets_note = targets_note;
     report.jobs = jobs;
     report.cache = cache_stats;
+    phase(&mut timings, "assemble", t.elapsed());
+    report.timings = timings;
+    report.peak_rss_bytes = current_peak_rss_bytes();
+    report.worker_peak_rss_bytes = worker_rss;
     times.push(("합치기", t.elapsed().as_secs_f64()));
     Ok(Built {
         atlas,
@@ -1345,6 +1523,22 @@ fn unit_owners_of(
 /// kept for the steps that read every unit's facts (tests, CLI, HTTP, indirect edges). The units
 /// are not all held whole at once: a header function read by hundreds of units is kept once as
 /// soon as each unit comes, and the copies are let go with their unit.
+/// The unit's failure and error lines in the report's counts.
+fn count_failures(report: &mut BuildReport, tu: &Tu) {
+    if let Some(f) = &tu.failed {
+        report.failed_units.push(format!("{}: {f}", tu.file));
+    }
+    if tu.error_count > 0 {
+        report.units_with_errors += 1;
+        for e in &tu.errors {
+            if report.errors.len() < ERRORS_KEPT {
+                report.errors.push(format!("{}: {e}", tu.file));
+            }
+        }
+    }
+    report.error_categories.add(&tu.error_categories);
+}
+
 #[derive(Default)]
 struct Gather {
     /// the failed units and the error lines of the report
@@ -1623,19 +1817,7 @@ impl Gather {
     /// The unit's failure, error lines and call sites in the report's counts; its error lines
     /// and unresolved places are taken.
     fn count(&mut self, tu: &mut Tu) {
-        let report = &mut self.report;
-        if let Some(f) = &tu.failed {
-            report.failed_units.push(format!("{}: {f}", tu.file));
-        }
-        if tu.error_count > 0 {
-            report.units_with_errors += 1;
-            for e in &tu.errors {
-                if report.errors.len() < ERRORS_KEPT {
-                    report.errors.push(format!("{}: {e}", tu.file));
-                }
-            }
-        }
-        report.error_categories.add(&tu.error_categories);
+        count_failures(&mut self.report, tu);
         tu.errors = Vec::new();
         let (s, sites) = (&mut tu.sites, &mut self.sites);
         sites.total += s.total;
@@ -3112,6 +3294,8 @@ fn function_records(
             partial,
             sem_hash: None,
             dep_hash: None,
+            signature: None,
+            metrics: None,
         });
     }
     report.files = files.len();
@@ -3664,6 +3848,7 @@ fn assemble(
         compile_config: compile_config_of(units),
         surfaces: None,
         refs,
+        no_code: None,
         crates,
         base: Base {
             test_coverage: None,
@@ -3816,6 +4001,25 @@ pub fn text(b: &Built) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_meta_line_round_trips_and_is_not_a_result() {
+        let meta = WorkerMeta {
+            worker_peak_rss_bytes: 123_456_789,
+        };
+        let line = serde_json::to_string(&meta).unwrap();
+        assert_eq!(line, r#"{"workerPeakRssBytes":123456789}"#);
+        assert_eq!(worker_meta_line(&format!("{line}\n")), Some(123_456_789));
+        assert_eq!(worker_meta_line(""), None);
+        let tu = serde_json::to_string(&Tu::default()).unwrap();
+        assert_eq!(worker_meta_line(&tu), None);
+        let peak = parse_proc_status_vmhwm("VmPeak:\t 9 kB\nVmHWM:\t    2048 kB\n");
+        assert_eq!(peak, Some(2048 * 1024));
+        assert_eq!(
+            current_peak_rss_bytes().is_some(),
+            cfg!(target_os = "linux")
+        );
+    }
 
     #[test]
     fn comments_lose_their_markers() {

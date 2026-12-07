@@ -300,6 +300,8 @@ impl Module {
             partial: None,
             sem_hash: None,
             dep_hash: None,
+            signature: None,
+            metrics: None,
         }
     }
 }

@@ -8,7 +8,7 @@ use atlas_extract::config::{Config, IndexConfig};
 use atlas_extract::git::{first_parent, is_ancestor, rev_parse, run as git};
 use atlas_extract::history::{self, Step};
 use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
-use atlas_model::schema::{Atlas, BaseCommit, FileChange, IndexSettings, Repo};
+use atlas_model::schema::{Atlas, BaseCommit, FileChange, FunctionMetrics, IndexSettings, Repo};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -228,6 +228,38 @@ fn metadata_fallback(log: &str) -> Option<String> {
     let start = log[..at].rfind('\n').map_or(0, |i| i + 1);
     let end = log[at..].find("\n\n").map_or(log.len(), |i| at + i);
     Some(log[start..end].trim().to_string())
+}
+
+/// `--no-code` (B8): every function body goes, and what the tools read from it stays as
+/// `signature`, `metrics` and `endLine`. `hash` is still the body's.
+pub(crate) fn strip_code(atlas: &mut Atlas) {
+    let deltas =
+        (atlas.commits.iter_mut().flatten()).filter_map(|c| c.delta.as_mut()?.functions.as_mut());
+    let changed = deltas.flat_map(|d| d.added.iter_mut().chain(d.modified.iter_mut()).flatten());
+    for f in atlas.base.functions.iter_mut().chain(changed) {
+        if f.code.is_empty() {
+            continue;
+        }
+        let m = atlas_engine::StaticMetrics::of(f);
+        // the declaration ends at the body's `{`; code without one (Python, a plain script) would
+        // go into the signature whole, so only its first line does
+        let head = if f.file.ends_with(".py") || !f.code.contains('{') {
+            f.code.lines().next().unwrap_or_default()
+        } else {
+            &f.code
+        };
+        f.signature
+            .get_or_insert_with(|| atlas_engine::extract_signature(head));
+        f.metrics.get_or_insert(FunctionMetrics {
+            cyclomatic: m.cyclomatic,
+            max_nesting: m.max_nesting,
+            params: m.params,
+        });
+        // the line count was the code's when no end line was recorded
+        f.end_line.get_or_insert(f.line + m.lines.max(1) - 1);
+        f.code.clear();
+    }
+    atlas.no_code = Some(true);
 }
 
 pub enum Outcome {
@@ -1767,6 +1799,7 @@ mod tests {
                 compile_config: None,
                 surfaces: None,
                 refs: None,
+                no_code: None,
                 crates: Vec::new(),
                 base: atlas_model::schema::Base {
                     test_coverage: None,
