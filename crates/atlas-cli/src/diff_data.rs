@@ -1,8 +1,9 @@
-//! `repo-atlas diff-data`: two atlas files compared as call graphs (atlas-engine's `graph_diff`).
+//! `repo-atlas diff-data`: two atlas files, or one and a delta over it, compared as call graphs
+//! (atlas-engine's `graph_diff`).
 
 use crate::{Failure, Format};
-use anyhow::Context;
-use atlas_engine::{GraphDiffOptions, graph_diff};
+use anyhow::{Context, bail};
+use atlas_engine::{AtlasDelta, DeltaApplyOutcome, GraphDiffOptions, apply_delta, graph_diff};
 use atlas_model::Atlas;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -13,6 +14,24 @@ use std::path::Path;
 pub(crate) fn read_atlas(path: &Path) -> anyhow::Result<Atlas> {
     Atlas::from_value(crate::read_json(path)?)
         .with_context(|| format!("{} 데이터 읽기 실패", path.display()))
+}
+
+/// `base` with the delta in `path` applied. A delta made against another base is a usage problem
+/// (exit 2).
+fn apply(base: &Atlas, path: &Path) -> anyhow::Result<Atlas> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
+    let delta: AtlasDelta = serde_json::from_str(&text)
+        .with_context(|| format!("{} delta 형식 오류", path.display()))?;
+    match apply_delta(base, &delta) {
+        DeltaApplyOutcome::Applied { atlas, .. } => Ok(*atlas),
+        DeltaApplyOutcome::Mismatch { reason } => {
+            bail!(
+                "{}: 이 기준에 적용할 수 없는 delta ({reason})",
+                path.display()
+            )
+        }
+    }
 }
 
 /// `--renames`: a JSON object of old → new symbol or id, written out or in a file.
@@ -84,10 +103,12 @@ fn text(d: &Value) -> String {
     out
 }
 
-/// Exit 0, or 1 when `--expect refactor` found a violation.
+/// Exit 0, or 1 when `--expect refactor` found a violation. The head is the `head` file, or
+/// `base` with the `delta` file applied; the command line gives exactly one of the two.
 pub(crate) fn run(
     base: &Path,
-    head: &Path,
+    head: Option<&Path>,
+    delta: Option<&Path>,
     format: Format,
     renames_arg: Option<&str>,
     expect_refactor: bool,
@@ -97,7 +118,12 @@ pub(crate) fn run(
         renames: renames_arg.map(renames).transpose()?.unwrap_or_default(),
         expect_refactor,
     };
-    let d = graph_diff(&read_atlas(base)?, &read_atlas(head)?, &o);
+    let base = read_atlas(base)?;
+    let head = match delta {
+        Some(delta) => apply(&base, delta)?,
+        None => read_atlas(head.context("head 파일이나 --delta가 필요")?)?,
+    };
+    let d = graph_diff(&base, &head, &o);
     let shown = match format {
         Format::Text => text(&d),
         Format::Json => crate::json_value_pretty(&d) + "\n",
@@ -146,12 +172,82 @@ mod tests {
         expect: bool,
     ) -> (u8, String) {
         let mut out = Vec::new();
-        let code = match run(base, head, format, renames, expect, &mut out) {
+        let code = code(run(
+            base,
+            Some(head),
+            None,
+            format,
+            renames,
+            expect,
+            &mut out,
+        ));
+        (code, String::from_utf8(out).expect("UTF-8"))
+    }
+
+    fn code(r: Result<(), Failure>) -> u8 {
+        match r {
             Ok(()) => 0,
             Err(Failure::Data) => 1,
             Err(Failure::Other(_)) => 2,
+        }
+    }
+
+    /// The file of the delta that turns the atlas in `from` into the one in `to`.
+    fn delta_file(name: &str, from: &Path, to: &Path) -> std::path::PathBuf {
+        let (from, to) = (read_atlas(from).expect("from"), read_atlas(to).expect("to"));
+        let delta = atlas_engine::compute_delta(&from, &to, None);
+        let path = std::env::temp_dir().join(format!(
+            "atlas-diff-data-{}-delta-{name}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_string(&delta).expect("delta json")).expect("write");
+        path
+    }
+
+    #[test]
+    fn delta_gives_the_head_file_answer_and_exit_2_on_another_base() {
+        let base = file("d-base", &[], &[("f", "a"), ("f", "b")]);
+        let extracted = file("d-extracted", &["g"], &[("f", "g"), ("g", "a"), ("g", "b")]);
+        let lost = file("d-lost", &[], &[("f", "a")]);
+        let with = |delta: &Path, base: &Path, expect| {
+            let mut out = Vec::new();
+            let r = run(
+                base,
+                None,
+                Some(delta),
+                Format::Json,
+                None,
+                expect,
+                &mut out,
+            );
+            (code(r), String::from_utf8(out).expect("UTF-8"))
         };
-        (code, String::from_utf8(out).expect("UTF-8"))
+        let strip = |out: &str| {
+            let mut d: Value = serde_json::from_str(out).expect("json");
+            d["head"]["commit"] = Value::Null; // the applied head keeps the base's commit
+            d
+        };
+
+        let to_extracted = delta_file("extracted", &base, &extracted);
+        let (code_delta, out) = with(&to_extracted, &base, true);
+        let (code_file, want) = exit(&base, &extracted, Format::Json, None, true);
+        assert_eq!((code_delta, code_file), (0, 0), "{out}");
+        assert_eq!(strip(&out), strip(&want));
+        assert_eq!(strip(&out)["functions"]["added"][0]["id"], "g");
+
+        let to_lost = delta_file("lost", &base, &lost);
+        let (code_delta, out) = with(&to_lost, &base, true);
+        assert_eq!(code_delta, 1, "{out}");
+        assert_eq!(strip(&out)["refactorCheck"]["violations"][0]["to"], "b");
+        assert_eq!(with(&to_lost, &base, false).0, 0);
+
+        // made against `extracted` (4 functions), given the 3-function base; and not a delta
+        let other = delta_file("other", &extracted, &lost);
+        assert_eq!(with(&other, &base, true), (2, String::new()));
+        assert_eq!(with(&base, &base, true).0, 2);
+        for p in [base, extracted, lost, to_extracted, to_lost, other] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

@@ -72,8 +72,11 @@ enum Command {
     DiffData {
         /// 기준 atlas-data JSON 파일
         base: PathBuf,
-        /// 비교할 atlas-data JSON 파일
-        head: PathBuf,
+        /// 비교할 atlas-data JSON 파일. --delta와 함께 쓸 수 없음
+        head: Option<PathBuf>,
+        /// head 파일 대신, 기준에 적용해 비교할 repo-atlas update의 delta JSON 파일. 다른 기준으로 만든 delta면 종료 코드 2
+        #[arg(long, conflicts_with = "head", required_unless_present = "head")]
+        delta: Option<PathBuf>,
         /// 출력 형식
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
@@ -1117,12 +1120,14 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
         Command::DiffData {
             base,
             head,
+            delta,
             format,
             renames,
             expect,
         } => diff_data::run(
             &base,
-            &head,
+            head.as_deref(),
+            delta.as_deref(),
             format,
             renames.as_deref(),
             expect.is_some(),
