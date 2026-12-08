@@ -2,6 +2,27 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.2 (2026-12-08)
+
+`v0.3.1`(`23d19cf`) 이후 Rust·C/C++ 성능 프로파일·루프 병목 신호와 리팩터링·성능 최적화 에이전트 하네스(`atlas-harness`)를 더한 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 선택 필드만 더했고(additive-optional), 없는 이전 데이터는 전과 똑같이 읽힘
+  - `CallSite`: `loopDepth` (루프 밖 호출은 생략)
+  - `FunctionMetrics`(`--no-code` 전용): `loopDepth`
+  - 읽는 데 필요한 가장 낮은 판: 모르는 필드는 받지 않으므로(`deny_unknown_fields`, `validate`의 `field_unknown`) `loopDepth`가 든 데이터는 **`v0.3.2` 이상**의 `repo-atlas`와 뷰어(`viewer/dist/atlas.wasm`)로 읽어야 함
+- **파싱 캐시**: `repo-atlas-cpp-cache/19` → **`repo-atlas-cpp-cache/20`**. C/C++ 호출 지점 `loop_depth` 반영을 위해 올린 직후 첫 C/C++ 빌드는 전부 다시 파싱함. 캐시 폴더를 지울 필요는 없음
+- **묶은 형식(`packed`)**: 판 **4 유지** (`endLine`·`sites`는 기존과 같이 패킹 시 생략되며 `nested_loop`는 raw JSON·MCP·`atlas-harness`에서 동작)
+- **Rust `--append` 주의**: Rust 추출기가 이제 `Function.endLine`과 `Edge.sites`를 채우므로 업그레이드 직후 첫 `--append` 이력 빌드에서는 기존 함수들이 `modified`로 실림
+
+### 주요 변경 사항
+
+- **프로파일 수집 확대 (`ingest-profile`)**: `--format folded`(`perf`·`cargo-flamegraph`·`blondie`·`heaptrack -F` 스택)과 `--format dhat`(`dhat-heap.json`, `alloc` 리프를 거슬러 첫 워크스페이스 함수에 귀속) 파서와 `--format auto` 판별 추가. Rust 심볼 정규화(`::h<16hex>`, `{{closure}}`, `<T as Trait>::f`)와 Rust `Function.endLine` 채움
+- **루프 깊이 및 함수 간 중첩 루프 스멜 (`nested_loop`)**: Rust(`syntax.rs::loops`)와 C/C++(`Walker::calls`의 `for`/`range-for`/`while`/`do` 범위) 모두 `CallSite.loopDepth`를 기록하고, `StaticMetrics.loop_depth` 4규칙 스캐너와 7번째 스멜 `SmellKind::NestedLoop`(1-hop 직접 호출, `combined_depth >= 2`)을 `atlas_smells`·`atlas_hotspots`에 추가. Linux에서 `viewer/dist/atlas.wasm` 재빌드
+- **`diff-data --delta`**: `repo-atlas diff-data <base.json> --delta <delta.json> [--expect refactor]`로 `repo-atlas update` 산출물을 전체 재빌드 없이 메모리에서 바로 비교·검증함(base 불일치 시 종료 코드 2)
+- **리팩터링·성능 최적화 에이전트 하네스 (`crates/atlas-harness`, 바이너리 `atlas-harness`)**: 외부 crates.io 의존성 추가 없이 `atlas-engine`을 인프로세스로 직접 호출하는 폐루프 하네스(`triage`, `run`). `git worktree` 격리, 32KB Context Pack(C/C++ `refs` 포함), 4단계 검증 게이트(Rust `cargo check`/`nextest`/`hyperfine`/`--bench-cmd`/`graph_diff`, C/C++ `cmake`/`ctest --no-tests=error`/`google/benchmark` Mann-Whitney U/`repo-atlas update`→`apply_delta`), `log.jsonl` 기록
+
 ## v0.3.1 (2026-12-08)
 
 `v0.3.0`(`6a3dfc6`)에서 늘어난 C/C++ 인덱싱 시간을 복구한 패치 릴리스.

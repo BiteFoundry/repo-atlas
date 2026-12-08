@@ -154,6 +154,7 @@ cargo build --release
 ./target/release/repo-atlas diff fixtures/strata/atlas-data.json      # 마지막 커밋의 영향 범위와 테스트
 ./target/release/repo-atlas pack fixtures/strata/atlas-data.json      # repo-atlas.html 생성
 ./target/release/repo-atlas tui fixtures/strata/atlas-data.json       # 터미널에서 보기 (? 키로 도움말)
+./target/release/atlas-harness triage myrepo.json --mode perf         # 리팩터링·성능 최적화 후보 큐(triage/run)
 ./scripts/check.sh                                                    # CI와 같은 확인 전부
 ```
 
