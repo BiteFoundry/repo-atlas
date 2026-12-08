@@ -156,7 +156,7 @@ fn hub_counts_the_files_and_crates_of_the_callers() {
         ("star", 15, 15),
         ("few", 9, 9),
     ] {
-        functions.push(func(id, "src/lib.cpp", json!({})));
+        functions.push(func(id, "src/lib.cpp", json!({"endLine": 10})));
         callers(id, n, files, &mut functions, &mut edges);
     }
     let items = only(&plain(functions, edges), SmellKind::Hub);
@@ -175,6 +175,58 @@ fn hub_counts_the_files_and_crates_of_the_callers() {
     assert_eq!(
         items[1].metrics,
         json!({"fanIn": 10, "fanOut": 0, "callerFiles": 5, "callerCrates": 2})
+    );
+}
+
+#[test]
+fn hub_demotes_trivial_leaf_accessors_below_domain_hubs() {
+    let mut functions = vec![
+        // one line, calls nothing
+        func("accessor", "src/lib.cpp", json!({})),
+        // nine lines with nothing active in them, as an empty destructor under `#if`
+        func("dtor", "src/lib.cpp", json!({"endLine": 9, "semLines": 0})),
+        // four lines, but it calls something
+        func("instance", "src/lib.cpp", json!({"endLine": 4})),
+        func("impl", "src/lib.cpp", json!({})),
+        func("domain", "src/lib.cpp", json!({"endLine": 10})),
+        // calls nothing, but its six active lines are more than an accessor's
+        func("leaf", "src/lib.cpp", json!({"endLine": 4, "semLines": 6})),
+    ];
+    let mut edges = vec![call("instance", "impl")];
+    for (id, n, files) in [
+        ("accessor", 15, 15),
+        ("dtor", 15, 15),
+        ("instance", 15, 15),
+        ("domain", 10, 5),
+        ("leaf", 10, 5),
+    ] {
+        callers(id, n, files, &mut functions, &mut edges);
+    }
+    let items = only(&plain(functions, edges), SmellKind::Hub);
+    let got: Vec<_> = (items.iter())
+        .map(|i| (i.target.as_str(), i.severity, i.score))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("instance", HIGH, 45.0),
+            ("domain", MEDIUM, 20.0),
+            ("leaf", MEDIUM, 20.0),
+            ("accessor", LOW, 45.0),
+            ("dtor", LOW, 45.0),
+        ]
+    );
+    for i in &items {
+        let trivial = i.severity == LOW;
+        assert_eq!(
+            i.metrics.get("trivialLeaf"),
+            trivial.then_some(&json!(true))
+        );
+    }
+    assert_eq!(items[3].reason, "fanIn=15, callerFiles=15, callerCrates=2");
+    assert_eq!(
+        items[0].metrics,
+        json!({"fanIn": 15, "fanOut": 1, "callerFiles": 15, "callerCrates": 2})
     );
 }
 
@@ -329,6 +381,45 @@ fn duplicate_groups_by_sem_hash_then_hash_at_distinct_places() {
         ..SmellOptions::default()
     };
     assert_eq!(targets(&run(&a, &scoped).items), ["hash:H"]);
+}
+
+#[test]
+fn duplicate_skips_inactive_ifdef_stubs_by_sem_lines() {
+    let at = |id: &str, extra: Value| func(id, &format!("src/{id}.cpp"), extra);
+    let mut functions: Vec<Value> = (0..4)
+        .map(|i| {
+            let stub = json!({"semHash": "STUB", "endLine": 81, "semLines": 5});
+            at(&format!("stub{i}"), stub)
+        })
+        .collect();
+    for id in ["real1", "real2"] {
+        let real = json!({"semHash": "REAL", "endLine": 30, "semLines": 15});
+        functions.push(at(id, real));
+    }
+    // 14 lines, 10 of them active: counted by its active lines
+    for id in ["short1", "short2"] {
+        let short = json!({"semHash": "SHORT", "endLine": 14, "semLines": 10});
+        functions.push(at(id, short));
+    }
+    let items = only(&plain(functions, vec![]), SmellKind::Duplicate);
+    let got: Vec<_> = (items.iter())
+        .map(|i| (i.target.as_str(), i.severity, i.score))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("semHash:REAL", MEDIUM, 30.0),
+            ("semHash:SHORT", MEDIUM, 20.0)
+        ]
+    );
+    assert_eq!(items[0].reason, "count=2, lines=30, hashKind=semHash");
+    assert_eq!(
+        items[0].metrics,
+        json!({"hashKind": "semHash", "hash": "REAL", "count": 2, "lines": 30,
+            "activeLines": 15,
+            "functions": [{"id": "real1", "file": "src/real1.cpp", "line": 1},
+                {"id": "real2", "file": "src/real2.cpp", "line": 1}]})
+    );
 }
 
 #[test]

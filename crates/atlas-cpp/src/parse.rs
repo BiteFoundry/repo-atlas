@@ -323,6 +323,9 @@ pub struct Def {
     /// post-preprocessing normalized AST hash of this definition body (C5)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sem_hash: Option<String>,
+    /// distinct active source lines in the post-preprocessing function body (C10)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sem_lines: Option<u32>,
 }
 
 /// A virtual method declared in a repository file and what it overrides, for the chain of
@@ -1383,7 +1386,7 @@ impl<'tu> Walker<'_, 'tu> {
             self.file_of(x).filter(|_| !crate::vendored::of(x, &libs))
         });
         self.tu.cli.append(cli);
-        let (refs, sem_hash) = self.refs.function(e, s.line, t.line);
+        let (refs, sem_hash, sem_lines) = self.refs.function(e, s.line, t.line);
         self.tu.defs.push(Def {
             usr: usr.0,
             kind,
@@ -1416,6 +1419,7 @@ impl<'tu> Walker<'_, 'tu> {
             unresolved_at,
             refs,
             sem_hash: Some(sem_hash),
+            sem_lines: Some(sem_lines),
         });
     }
 

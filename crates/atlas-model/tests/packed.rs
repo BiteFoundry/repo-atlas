@@ -145,6 +145,7 @@ fn strip_unpacked(atlas: &Atlas) -> Atlas {
         f.meta = None;
         f.partial = None;
         f.sem_hash = None;
+        f.sem_lines = None;
         f.dep_hash = None;
         f.signature = None;
         f.metrics = None;
@@ -221,6 +222,7 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
     });
     atlas.base.functions[0].partial = Some(true);
     atlas.base.functions[0].sem_hash = Some("0123456789abcdef".into());
+    atlas.base.functions[0].sem_lines = Some(12);
     atlas.base.functions[0].dep_hash = Some("fedcba9876543210".into());
     atlas.base.functions[0].signature = Some("fn f()".into());
     atlas.base.functions[0].metrics = Some(atlas_model::schema::FunctionMetrics {

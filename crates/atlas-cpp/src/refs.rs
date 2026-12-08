@@ -10,7 +10,7 @@ use crate::parse::{RawRefSymbol, RawRefUse, Scope, origin};
 use atlas_model::schema::RefKind;
 use clang::{Entity, EntityKind as K, Type, TypeKind};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 const READ: u8 = 1;
@@ -145,6 +145,25 @@ fn writes_through(t: Type) -> bool {
     matches!(t.get_kind(), TypeKind::LValueReference | TypeKind::Pointer)
         && t.get_pointee_type()
             .is_some_and(|p| !p.is_const_qualified())
+}
+
+/// Whether an object of type `t` cannot be written: a const type, or an array of const elements.
+fn is_const_type(mut t: Type) -> bool {
+    // libclang keeps the const of `const int m[2][3]` on the array, not on its elements
+    t = t.get_canonical_type();
+    while !t.is_const_qualified() {
+        match t.get_element_type() {
+            Some(e) => t = e.get_canonical_type(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether `t` is a pointer to what cannot be written through it: the type of `&k` for a const `k`.
+fn is_const_pointee(t: Type) -> bool {
+    let t = t.get_canonical_type();
+    t.get_kind() == TypeKind::Pointer && t.get_pointee_type().is_some_and(is_const_type)
 }
 
 /// The access each argument of a call gets from the parameter it is passed to.
@@ -286,31 +305,41 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         })
     }
 
-    /// The references and the semantic hash of the function definition `e`, which is written
-    /// from line `first` to line `last` of its file.
+    /// The references, the semantic hash and the active line count of the function definition
+    /// `e`, which is written from line `first` to line `last` of its file. The active lines are
+    /// those a node of the compiled body starts on: none of an inactive `#if` branch.
     pub(crate) fn function(
         &mut self,
         e: Entity<'tu>,
         first: u32,
         last: u32,
-    ) -> (Vec<RawRefUse>, String) {
+    ) -> (Vec<RawRefUse>, String, u32) {
         let mut uses: BTreeMap<(u32, u32), u8> = BTreeMap::new();
         let mut hash = Sha256::new();
         // parameters and locals by the order they are declared in, so a new name changes nothing
         let mut locals: HashMap<Entity<'tu>, u32> = HashMap::new();
         // None closes the node opened before it; the access is what its place in the parent gives
-        let mut stack: Vec<Option<(Entity<'tu>, u8)>> = e
+        // the flag: inside the body's braces
+        let mut stack: Vec<Option<(Entity<'tu>, u8, bool)>> = e
             .get_children()
             .into_iter()
             .rev()
-            .map(|c| Some((c, READ)))
+            .map(|c| Some((c, READ, false)))
             .collect();
+        let mut active_lines: BTreeSet<u32> = BTreeSet::new();
         while let Some(next) = stack.pop() {
-            let Some((n, access)) = next else {
+            let Some((n, access, in_body)) = next else {
                 hash.update(b")\0");
                 continue;
             };
             let k = n.get_kind();
+            // a constructor's member initializers are outside the braces: an empty body has 0 lines
+            if in_body
+                && k != K::CompoundStmt
+                && let Some(loc) = n.get_location()
+            {
+                active_lines.insert(loc.get_expansion_location().line);
+            }
             hash.update(b"(");
             hash.update((k as i32).to_le_bytes());
             hash.update([0]);
@@ -351,7 +380,13 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                         (K::CompoundAssignOperator, _) => READ | WRITE,
                         (K::BinaryOperator, Some("=")) => WRITE,
                         (K::UnaryOperator, Some("++" | "--")) => READ | WRITE,
-                        (K::UnaryOperator, Some("&")) => WRITE,
+                        (K::UnaryOperator, Some("&")) => {
+                            if n.get_type().is_some_and(is_const_pointee) {
+                                READ
+                            } else {
+                                WRITE
+                            }
+                        }
                         (K::BinaryOperator | K::UnaryOperator, None) => {
                             self.op_unknown += 1;
                             READ
@@ -431,6 +466,13 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                     if named && let Some((sym, kind)) = self.symbol(t) {
                         let access = match kind {
                             RefKind::Field | RefKind::Global if k == K::MemberRef => WRITE,
+                            // a const object is not written by its address or a by-value pass
+                            RefKind::Field | RefKind::Global
+                                if access & WRITE != 0
+                                    && origin(t).get_type().is_some_and(is_const_type) =>
+                            {
+                                READ
+                            }
                             RefKind::Field | RefKind::Global => access,
                             _ => 0,
                         };
@@ -443,7 +485,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             }
             for c in kids.into_iter().rev() {
                 let access = given.iter().find(|(g, _)| *g == c).map_or(rest, |g| g.1);
-                stack.push(Some((c, access)));
+                stack.push(Some((c, access, in_body || k == K::CompoundStmt)));
             }
         }
         let file = e
@@ -469,6 +511,6 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             .into_iter()
             .map(|((sym, line), access)| RawRefUse { sym, access, line })
             .collect();
-        (uses, hex16(hash))
+        (uses, hex16(hash), active_lines.len() as u32)
     }
 }

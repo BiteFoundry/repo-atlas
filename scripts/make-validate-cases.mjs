@@ -179,6 +179,7 @@ add('refs ok', d => {
     byFn: { h: [{ sym: 0, access: 3, lines: [12] }] },
   };
   F(d)[0].semHash = '0123456789abcdef';
+  F(d)[0].semLines = 12;
   F(d)[0].depHash = 'fedcba9876543210';
 }, []);
 add('ref_sym_unknown', d => {

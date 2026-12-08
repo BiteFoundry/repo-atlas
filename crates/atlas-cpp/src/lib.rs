@@ -1966,6 +1966,7 @@ impl Gather {
                     }
                     m.all_sem_hashes.insert(h);
                 }
+                m.def.sem_lines = m.def.sem_lines.max(d.sem_lines);
             }
             None => {
                 let i = self.merged.len();
@@ -3293,6 +3294,7 @@ fn function_records(
             meta,
             partial,
             sem_hash: None,
+            sem_lines: d.sem_lines,
             dep_hash: None,
             signature: None,
             metrics: None,
@@ -4110,6 +4112,7 @@ mod tests {
             unresolved_at: Vec::new(),
             refs: Vec::new(),
             sem_hash: None,
+            sem_lines: None,
         };
         // read by the program's unit, the first library's one and two of the second library's
         let merged = [Merged {
@@ -4190,6 +4193,7 @@ mod tests {
             unresolved_at: Vec::new(),
             refs: Vec::new(),
             sem_hash: None,
+            sem_lines: None,
         };
         let merged = [
             // Header listed under `util`, compiled in `cli`'s TU: must stay `util`, not `cli`.
@@ -4370,6 +4374,7 @@ mod tests {
             unresolved_at: vec![],
             refs,
             sem_hash: Some(sem_hash.into()),
+            sem_lines: None,
         };
         let sym_a = parse::RawRefSymbol {
             symbol: "c:@g_a".into(),
@@ -4439,7 +4444,9 @@ mod tests {
     #[test]
     fn refs_sem_hash_and_dep_hash_do_not_depend_on_unit_order() {
         use atlas_model::schema::RefKind;
+        // each unit counts its own active lines: here, as many as it has references
         let def = |name: &str, line: u32, refs: Vec<(u32, u8, u32)>, sem: &str| Def {
+            sem_lines: Some(refs.len() as u32),
             usr: format!("c:@F@{name}#"),
             kind: FnKind::Function,
             template: false,
@@ -4528,12 +4535,17 @@ mod tests {
             let hashes: BTreeMap<String, (Option<String>, String)> = (g.merged.iter().zip(dep))
                 .map(|(m, dep)| (m.def.name.clone(), (sem_hash_of(m), dep)))
                 .collect();
-            (serde_json::to_string(&refs).expect("json"), hashes)
+            let lines: BTreeMap<String, Option<u32>> = (g.merged.iter())
+                .map(|m| (m.def.name.clone(), m.def.sem_lines))
+                .collect();
+            (serde_json::to_string(&refs).expect("json"), hashes, lines)
         };
         let first = built([0, 1, 2]);
         assert_eq!(first, built([2, 1, 0]));
         assert_eq!(first, built([1, 2, 0]));
-        let (refs, hashes) = first;
+        let (refs, hashes, lines) = first;
+        // the most active lines any unit saw
+        assert_eq!((lines["f"], lines["g"]), (Some(3), Some(1)));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&refs).expect("json"),
             serde_json::json!({

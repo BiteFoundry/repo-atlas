@@ -76,6 +76,7 @@
 | `indirectCalls` | 선택 | 이 함수 안의 간접 호출 지점 중 대상이 하나도 없는 것의 수. C/C++ 추출기가 넣음 |
 | `partial` | 선택 | `true`면 이 함수를 정의한 번역 단위가 전부 컴파일 오류나 못 찾은 헤더가 있던 것. 본문의 호출이 빠졌을 수 있음. C/C++ 추출기가 그럴 때만 넣음 |
 | `semHash` | 선택 | 전처리를 거친 뒤의 정규화한 AST 해시. 주석, 공백, 서식만 바뀌면 같음. C/C++ 추출기가 넣음 |
+| `semLines` | 선택 | 전처리를 거친 뒤 함수 본문에서 활성인 AST 노드가 차지하는 서로 다른 줄의 수(매크로는 펼쳐진 줄로 셈). 꺼진 `#if` 분기의 줄은 세지 않음. C/C++ 추출기가 `semHash`와 함께 넣고, 본문 없이 초기화 목록만 있는 생성자는 `0` |
 | `depHash` | 선택 | 이 함수가 부르는 함수(병합된 피호출자)와 참조하는 비호출 심볼(17장)의 시그니처를 묶은 해시. 본문이 그대로여도 의존하는 것이 바뀌면 달라짐. C/C++ 추출기가 넣음 |
 | `meta` | 선택 | 언어 심볼 정보: `{access?, qualifiers?, declSite?, overrides?}`. 아래 |
 | `libTrait` | 선택 | 저장소 밖에 정의된 trait의 구현 메서드이면 그 trait의 경로(`core::fmt::Display`). `#[serde(...)]` 속성이 이름으로 적은 함수이면 `serde::Serialize`나 `serde::Deserialize`. 라이브러리 코드가 부르는 함수라 그래프 엣지가 닿지 않아도 됨 |
@@ -83,7 +84,7 @@
 - `meta.access`: `public`, `protected`, `private`. `meta.qualifiers`: `virtual`, `const`, `static` 같은 한정어 목록. `meta.declSite`: 선언 위치 `{file, line, col?}`(정의와 다른 헤더의 선언). `meta.overrides`: 이 메서드가 재정의하는 기반 메서드 `[{symbol, name}]`(`symbol`은 Clang USR, `name`은 `Base::predict`). 순수 가상 메서드처럼 본문이 없는 기반 메서드는 함수 목록에 없고 이 목록으로만 나타남(MCP `atlas_symbol`의 `declaredOnly`)
 - `unresolvedCalls`와 `indirectCalls`가 둘 다 0이면 그 함수의 나가는 엣지는 색인한 빌드 설정과 범위 안에서 전부(MCP의 `exact_within_scope`), 하나라도 0이 아니면 하한(`lower_bound`), 필드가 없으면 알 수 없음(`unknown`). 들어오는 엣지는 언제나 하한
 - `partial: true`인 함수는 `unresolvedCalls`와 `indirectCalls`가 0이어도 하한(`lower_bound`): 오류가 난 번역 단위에서는 clang이 호출 지점 자체를 못 봤을 수 있어 그 수를 믿을 수 없음. MCP `atlas_trace`의 `target`과 `atlas_symbol`의 `function`에 `partial: true`로 보이고, `false`나 없는 것은 보이지 않음
-- `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `depHash`, `signature`, `metrics`가 없는 데이터는 전과 똑같이 읽히고 검사됨
+- `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `semLines`, `depHash`, `signature`, `metrics`가 없는 데이터는 전과 똑같이 읽히고 검사됨
 - `semHash`와 `depHash`는 `hash`(5장, 본문 글자의 해시)와 따로 있음. MCP `atlas_symbol`의 `function`에 있을 때만 보이고, `atlas_graph_diff`가 두 데이터 모두에 있을 때 비교에 씀(16장)
 - 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
 - `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임. 그래도 한 파일 안에서 겹치면(두 함수 안에 따로 둔 `struct Visitor`의 같은 trait 구현 등) 둘째부터 적힌 차례대로 `#2`, `#3`을 붙임
@@ -254,7 +255,7 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 - 예시 데이터: 함수 58개, 커밋 5개. 원본 62KB, 패킹해 넣은 크기 16KB
 - 1.2M줄 규모 추정은 BUILD-GUIDE 3장. 소스 코드가 대부분을 차지함
 - `pack`은 이 JSON을 그대로 넣지 않고 묶은 형식(`atlas_model::packed`)으로 넣음. 이 문서의 JSON 형식(repo-atlas/1)과 `validate`, `diff`는 그대로
-  - 묶은 형식에 일부러 넣지 않는 것: 최상위 `refs`, 함수의 `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `depHash`, `signature`, `metrics`와 엣지의 `sites`, `candidates`. 화면이 쓰지 않는 리팩터링용 정보라서 빼며, 묶은 것을 다시 풀면 이 필드들은 없음. `snapshot`은 들어감. 이 정보가 필요한 `diff-data`와 MCP는 `atlas-data.json`을 읽음
+  - 묶은 형식에 일부러 넣지 않는 것: 최상위 `refs`, 함수의 `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `semLines`, `depHash`, `signature`, `metrics`와 엣지의 `sites`, `candidates`. 화면이 쓰지 않는 리팩터링용 정보라서 빼며, 묶은 것을 다시 풀면 이 필드들은 없음. `snapshot`은 들어감. 이 정보가 필요한 `diff-data`와 MCP는 `atlas-data.json`을 읽음
   - 머리글의 판 번호: 4(2에서 함수 열에 `doc`을, 3에서 `libTrait`을, 4에서 엣지 열에 `ctx`를 더함). 페이지는 자기 엔진을 함께 담으므로 다른 판을 읽을 일이 없고, `decode`는 판 3도 읽음. 판을 올리는 기준은 20장
   - 구조: 문자열 표 하나와, base와 커밋마다의 함수, 엣지, 커맨드 목록을 문자열 번호의 열 배열로. 나머지(저장소, crate, 커밋 머리, 테스트, 결합, 정책, ui)는 JSON. gzip 후 base64
   - 코드 본문: 함수 256개씩 묶어 묶음마다 gzip 후 base64. 화면은 그 묶음의 함수를 처음 보여 줄 때 풂
@@ -499,9 +500,9 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `kind` | 찾는 것 |
 |---|---|
 | `god_function` | 너무 크고 복잡한 함수 |
-| `hub` | 부르는 곳이나 부르는 대상이 아주 많은 함수 |
+| `hub` | 부르는 곳이나 부르는 대상이 아주 많은 함수. 부르는 대상이 없고(`fanOut == 0`) `semLines`(없으면 `lines`)가 5 이하인 작은 리프 함수는 `severity`를 `low`로 낮추고 `metrics.trivialLeaf: true`를 적음(`score`와 `reason`은 그대로) |
 | `module_cycle` | 서로를 부르는 모듈의 고리 |
-| `duplicate` | 겹치는 함수 묶음 |
+| `duplicate` | 겹치는 함수 묶음. `semHash`와 `semLines`가 있는 C/C++ 함수는 `semLines`가 10 이상일 때만 세고 그 값을 `metrics.activeLines`에 적음: 꺼진 `#ifdef` 분기 탓에 활성 본문이 같아진 스텁이 겹침으로 잡히지 않게 함. `semLines`가 없으면 `lines`가 15 이상인 것 |
 | `unreached` | 어느 커맨드에서도 닿지 않는 함수. 근거로 `metrics`에 `commandCount`(그 함수에 닿는 커맨드 수)와 `reachKind`(어떻게 닿지 않는지)를 적음 |
 | `global_state` | 여러 함수가 함께 쓰는 전역 상태. `Atlas.refs`(17장)가 있으면 그것을 먼저 쓰고, 없으면 `couplings`(7장)와 `surfaces`의 `app_var`(13장)로 대신함 |
 
@@ -598,12 +599,12 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 |---|---|---|
 | atlas-data와 사이드카의 `schema` | `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1` | 이미 있는 필드의 뜻이나 형식을 바꾸거나 필수 필드를 더할 때만. 지금까지 없음 |
 | 묶은 형식(`atlas_model::packed`)의 머리글 | `RATLAS` + 판 4 | 화면(뷰어 엔진)이 읽는 열을 더하거나 바꿀 때만 |
-| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 18, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
+| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 19, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
 | 실행 파일 | SemVer `vX.Y.Z`(workspace `Cargo.toml`의 `version`) | 아래 "릴리스" |
 
 **`repo-atlas/1`: 더하기만 함 (additive-optional)**
 
-- 새 정보는 선택 필드로만 더함. 그 필드가 없는 데이터는 전과 바이트 단위로 같게 읽히고, 검사되고, 패킹되어야 함. Stage 3이 더한 `refs`, `noCode`, `semHash`, `depHash`, `signature`, `metrics`가 그 예이고, Stage 0~2의 fixture(`strata`, `synth-small`, `cpp-synth`)가 그대로 통과하는지를 시험이 봄
+- 새 정보는 선택 필드로만 더함. 그 필드가 없는 데이터는 전과 바이트 단위로 같게 읽히고, 검사되고, 패킹되어야 함. Stage 3이 더한 `refs`, `noCode`, `semHash`, `depHash`, `signature`, `metrics`와 v0.3.0의 `semLines`가 그 예이고, Stage 0~2의 fixture(`strata`, `synth-small`, `cpp-synth`)가 그대로 통과하는지를 시험이 봄
 - 새 필드는 비어 있으면 쓰지 않음(`skip_serializing_if`). 그래야 그 필드를 안 쓰는 추출기의 출력이 달라지지 않음
 - 모르는 필드는 받지 않음: 타입 있는 레코드는 모두 `deny_unknown_fields`이고 `validate`는 `field_unknown`으로 잡음(8장). 그래서 새 필드를 쓰는 데이터는 그 필드를 아는 판 이상의 repo-atlas로만 읽힘. 읽는 쪽(MCP 서버, CI의 `validate`)을 먼저 올리고 만드는 쪽(`build`)을 나중에 올릴 것
 - 필드를 더할 때 함께 고치는 것: `schema.rs`의 레코드, `validate.rs`의 허용 필드와 형식 검사, 이 문서의 표, 그리고 화면이 쓰지 않으면 `packed.rs`에서 뺀다는 것(9장 목록)

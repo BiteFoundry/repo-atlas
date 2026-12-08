@@ -14360,6 +14360,7 @@
        "code": "fn handle() { work(); }",
        "hash": "3d1b6f4680925c47",
        "semHash": "0123456789abcdef",
+       "semLines": 12,
        "depHash": "fedcba9876543210"
       },
       {

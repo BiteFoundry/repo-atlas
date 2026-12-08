@@ -209,6 +209,98 @@ void f(S& s) {
 }
 
 #[test]
+fn const_globals_and_fields_are_read_not_written() {
+    let tu = parse(
+        "const-access",
+        &[(
+            "a.cpp",
+            "struct S { mutable int m; static const int kVal; };
+extern const int k;
+static const int arr[2][3] = {{1, 2, 3}, {4, 5, 6}};
+extern int* const g_cptr;
+extern const int* g_mptr;
+extern const S g_s;
+void take(int* p);
+void sink(const void* p);
+void f() {
+    sink(&k);
+    sink(&(k));
+    sink(&arr);
+    sink(&arr[0][0]);
+    sink(&g_cptr);
+    take(g_cptr);
+    sink(&g_mptr);
+    sink(&g_s.m);
+    sink(&S::kVal);
+}
+struct C {
+    const int c;
+    C() : c(1) {}
+};
+",
+        )],
+    );
+    let got: Vec<_> = uses(&tu, "f")
+        .into_iter()
+        .filter(|(n, ..)| n != "S")
+        .collect();
+    // the pointer g_mptr itself can be overwritten through its address, and a mutable member of
+    // a const object through its own; the object it is a member of is only read
+    let want = [
+        ("S::kVal", 18, 1),
+        ("S::m", 17, 2),
+        ("arr", 12, 1),
+        ("arr", 13, 1),
+        ("g_cptr", 14, 1),
+        ("g_cptr", 15, 1),
+        ("g_mptr", 16, 2),
+        ("g_s", 17, 1),
+        ("k", 10, 1),
+        ("k", 11, 1),
+    ]
+    .map(|(n, line, access)| (n.to_string(), line, access));
+    assert_eq!(got, want);
+    // a constructor's initializer still writes a const member
+    assert_eq!(uses(&tu, "C"), [("C::c".to_string(), 22, 2)]);
+    assert_eq!(tu.refs_op_unknown, 0);
+}
+
+#[test]
+fn sem_lines_count_the_active_lines_of_the_body() {
+    let source = format!(
+        "int g;
+int stubbed(int a) {{
+#ifdef DISABLED_FEATURE
+{}#else
+    int r = a;
+    r += 1;
+    return r;
+#endif
+}}
+int active(int a) {{
+{}    return a;
+}}
+struct W {{
+    int a, b, c;
+    W()
+        : a(1),
+          b(2),
+          c(3) {{}}
+}};
+",
+        "    g += a;\n".repeat(40),
+        "    a += g;\n".repeat(19),
+    );
+    let tu = parse("sem-lines", &[("a.cpp", &source)]);
+    let stubbed = def(&tu, "stubbed");
+    assert!(stubbed.end.line - stubbed.start.line >= 40);
+    assert_eq!(stubbed.sem_lines, Some(3));
+    assert_eq!(def(&tu, "active").sem_lines, Some(20));
+    // the initializers are not in the braces
+    assert_eq!(def(&tu, "W").sem_lines, Some(0));
+}
+
+#[test]
 fn operators_in_macro_bodies() {
     let tu = parse(
         "macro-ops",

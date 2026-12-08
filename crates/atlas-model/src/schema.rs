@@ -368,6 +368,9 @@ record!(Function {
     /// post-preprocessing normalized AST hash (C5)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sem_hash: Option<String>,
+    /// distinct active source lines in the post-preprocessing function body (C10 duplicate filter)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sem_lines: Option<u32>,
     /// hash of merged callees and referenced non-call symbol signatures (C5)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dep_hash: Option<String>,

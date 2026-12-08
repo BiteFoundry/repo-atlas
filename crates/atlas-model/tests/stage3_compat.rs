@@ -24,7 +24,7 @@ fn stage3() -> Value {
             "id": id, "symbol": format!("c:@F@{id}#"), "crate": "app", "name": id,
             "file": "src/a.cc", "line": 3, "endLine": 9, "summary": "요약",
             "code": "", "hash": hash,
-            "semHash": "0123456789abcdef", "depHash": "fedcba9876543210",
+            "semHash": "0123456789abcdef", "semLines": 6, "depHash": "fedcba9876543210",
             "signature": format!("int {id}(int x)"),
             "metrics": {"cyclomatic": 2, "maxNesting": 1, "params": 1},
         })
@@ -59,6 +59,7 @@ fn legacy_stage0_to_stage2_fixtures_stay_valid_and_packable() {
         for f in atlas_model::packed::functions_in_order(&atlas) {
             assert!(
                 f.sem_hash.is_none()
+                    && f.sem_lines.is_none()
                     && f.dep_hash.is_none()
                     && f.signature.is_none()
                     && f.metrics.is_none(),
@@ -86,6 +87,7 @@ fn stage3_full_and_no_code_atlases_validate_load_and_pack() {
     assert_eq!(atlas.refs.as_ref().unwrap().symbols.len(), 1);
     let run = &atlas.base.functions[0];
     assert_eq!(run.sem_hash.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(run.sem_lines, Some(6));
     assert_eq!(run.dep_hash.as_deref(), Some("fedcba9876543210"));
     assert_eq!(run.signature.as_deref(), Some("int run(int x)"));
     assert_eq!(run.metrics.as_ref().unwrap().cyclomatic, 2);

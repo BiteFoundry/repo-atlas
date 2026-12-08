@@ -273,14 +273,23 @@ impl<'a> Cx<'_, 'a> {
             if fan_in < 15 && files < 5 {
                 continue;
             }
+            let mut metrics = json!({"fanIn": fan_in, "fanOut": m.fan_out, "callerFiles": files,
+                "callerCrates": crates});
+            // an accessor or an empty destructor that everything calls is no domain hub
+            let trivial_leaf = m.fan_out == 0 && f.sem_lines.unwrap_or(m.lines) <= 5;
+            let severity = if trivial_leaf {
+                metrics["trivialLeaf"] = json!(true);
+                SmellSeverity::Low
+            } else {
+                severity(fan_in >= 50 || files >= 15)
+            };
             out.push(fn_item(
                 SmellKind::Hub,
-                severity(fan_in >= 50 || files >= 15),
+                severity,
                 f64::from(fan_in) + files as f64 * 2.0,
                 f,
                 format!("fanIn={fan_in}, callerFiles={files}, callerCrates={crates}"),
-                json!({"fanIn": fan_in, "fanOut": m.fan_out, "callerFiles": files,
-                    "callerCrates": crates}),
+                metrics,
             ));
         }
     }
@@ -352,36 +361,44 @@ impl<'a> Cx<'_, 'a> {
         }
     }
 
-    /// Functions of 15 lines or more with the same `semHash` (or `hash` where there is none) at
-    /// two or more places; one place compiled into several targets counts once.
+    /// Functions of 15 lines or more (10 active lines where `semLines` counts them, so a stub
+    /// under a long inactive `#if` is none) with the same `semHash` (or `hash` where there is
+    /// none) at two or more places; one place compiled into several targets counts once.
     fn duplicates(&self, out: &mut Vec<SmellItem>) {
-        let mut groups: BTreeMap<(&str, &str), Vec<(&Function, u32)>> = BTreeMap::new();
+        /// The function, its lines, its active lines.
+        type Member<'f> = (&'f Function, u32, u32);
+        let mut groups: BTreeMap<(&str, &str), Vec<Member>> = BTreeMap::new();
         for &f in self.view.snapshot.functions.values() {
             let lines = self.measure(f).lines;
-            let key = match f.sem_hash.as_deref() {
-                Some(h) => ("semHash", h),
-                None => ("hash", f.hash.as_str()),
+            let (key, active, least) = match (f.sem_hash.as_deref(), f.sem_lines) {
+                (Some(h), Some(active)) => (("semHash", h), active, 10),
+                (Some(h), None) => (("semHash", h), lines, 15),
+                (None, _) => (("hash", f.hash.as_str()), lines, 15),
             };
-            if lines >= 15 && !key.1.is_empty() {
-                groups.entry(key).or_default().push((f, lines));
+            if active >= least && !key.1.is_empty() {
+                groups.entry(key).or_default().push((f, lines, active));
             }
         }
         for ((hash_kind, hash), mut members) in groups {
-            if !members.iter().any(|(f, _)| self.in_scope(f)) {
+            if !members.iter().any(|(f, ..)| self.in_scope(f)) {
                 continue;
             }
-            members.sort_by_key(|(f, _)| (&f.file, f.line, &f.id));
-            members.dedup_by_key(|(f, _)| (&f.file, f.line));
+            members.sort_by_key(|(f, ..)| (&f.file, f.line, &f.id));
+            members.dedup_by_key(|(f, ..)| (&f.file, f.line));
             let (count, first) = (members.len(), members[0].0);
             if count < 2 {
                 continue;
             }
             let max_lines = members.iter().map(|m| m.1).max().unwrap_or_default();
+            let max_active = members.iter().map(|m| m.2).max().unwrap_or_default();
             let listed: Vec<Value> = (members.iter().take(20))
-                .map(|(f, _)| json!({"id": f.id, "file": f.file, "line": f.line}))
+                .map(|(f, ..)| json!({"id": f.id, "file": f.file, "line": f.line}))
                 .collect();
             let mut metrics = json!({"hashKind": hash_kind, "hash": hash, "count": count,
                 "lines": max_lines, "functions": listed});
+            if members.iter().any(|(f, ..)| f.sem_lines.is_some()) {
+                metrics["activeLines"] = json!(max_active);
+            }
             if count > 20 {
                 metrics["totalFunctions"] = json!(count);
             }
@@ -389,8 +406,8 @@ impl<'a> Cx<'_, 'a> {
                 target: format!("{hash_kind}:{hash}"),
                 ..fn_item(
                     SmellKind::Duplicate,
-                    severity(count >= 4 || max_lines >= 50),
-                    count as f64 * f64::from(max_lines),
+                    severity(count >= 4 || max_active >= 50),
+                    count as f64 * f64::from(max_active),
                     first,
                     format!("count={count}, lines={max_lines}, hashKind={hash_kind}"),
                     metrics,

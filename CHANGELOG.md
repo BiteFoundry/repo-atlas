@@ -1,0 +1,33 @@
+# 변경 내역
+
+릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
+
+## v0.3.0 (2026-12-08)
+
+`v0.2.0`(`4bbb332`) 이후의 변경 전체.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 선택 필드만 더했고(additive-optional), 그 필드가 없는 이전 데이터는 전과 똑같이 읽힘
+  - 최상위: `snapshot`, `compileConfig`, `surfaces`, `refs`, `noCode`
+  - 함수: `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `semLines`, `depHash`, `signature`, `metrics`
+  - 엣지: `sites`, `candidates`
+  - 새 사이드카 스키마: `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1`
+  - 읽는 데 필요한 가장 낮은 판: 모르는 필드는 받지 않으므로(`deny_unknown_fields`, `validate`의 `field_unknown`) 이 필드가 든 데이터는 **`v0.3.0` 이상**의 `repo-atlas`로 읽어야 함. 읽는 쪽(MCP 서버, CI의 `validate`)을 먼저 올리고 만드는 쪽(`build`)을 나중에 올릴 것
+- **파싱 캐시**: `repo-atlas-cpp-cache/1` → **`repo-atlas-cpp-cache/19`**. 옛 항목은 맞지 않아 올린 뒤 첫 C/C++ 빌드는 전부 다시 파싱함. 캐시 폴더를 지울 필요는 없음
+- **묶은 형식(`packed`)**: 판 **4 유지**(`v0.2.0`과 같음). 위의 리팩터링용 필드는 `snapshot` 말고는 패킹할 때 빠짐
+- **`update` 주의**: `semLines`가 없는 이전 base 데이터에 `v0.3.0`의 `repo-atlas update`를 돌리면 모든 C/C++ 함수 레코드가 달라져 전부 변경으로 잡히고 delta가 커짐. base를 `v0.3.0`으로 한 번 다시 `build`한 뒤 `update`할 것
+
+### 주요 변경 사항
+
+- **언어 확장**: C/C++와 Rust에 더해 Tcl/Tk, Python, TypeScript/JavaScript, Go 추출기(`build --lang`). C/C++와 Tcl, Python 사이의 호출을 잇는 브리지, TS/JS와 Go의 HTTP 브리지
+- **C/C++ 정밀도**: Cluster A~D(템플릿, 다형성 좁히기, Mono-IR 람다, 다형·임시 객체 소멸자, compdb 다중 변종, C++20 concepts), 가상 호출 엣지 보존, 매크로와 콜백 호출의 `via`(`macro:<name>`, `callback:<name>`), 번역 단위 오류 분류와 `partial`, 함수 id 안정화
+- **Rust 정밀도와 속도**: stable MIR 직접 호출, Mono-IR로 간접 호출 좁히기, 암시적 `Drop`, 수동 trait 구현(`Display`, `From`, `Default`) 연결, 실행 파일별 의존 범위(`Edge.ctx`). MIR·IR 수집을 한 번에 하고 추출을 병렬로 함
+- **MCP 서버**: `repo-atlas mcp`(stdio). 읽기 전용 도구 10개: `atlas_search`, `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, `atlas_smells`. `--report`, 바뀌면 다시 읽는 사이드카 `--delta`, `--coverage`, `--metrics`, 여러 스냅샷 `--data NAME=PATH`
+- **리팩터링 분석과 운영 CLI**: `diff-data`(`--expect refactor`, `--renames`), `update`, `gate`, `cdb generate|audit`, `ingest-coverage`, `ingest-profile`, `ingest-history`. `build`에 `--overlay`, `--symlinks`, `--include-root`, `--path-map`, `--snapshot-id`, `--snapshot-label`, `--shard K/N`, `--no-code`, `--clang-resource-dir`
+- **Stage 3 감사 보정**: `const` 전역과 필드의 쓰기 오탐 제거, `duplicate`가 `semLines`로 꺼진 `#ifdef` 스텁을 거름, `hub`의 작은 리프 함수를 `low`로 낮춤(`docs/DATA-SCHEMA.md` 16장)
+- **문서와 도구**: 에이전트 지침(`docs/skill-draft/repo-atlas/SKILL.md`, `docs/AGENT-PROMPT.md`)을 MCP 리팩터링 흐름에 맞춰 다시 씀, `THIRD-PARTY-NOTICES.md` 갱신, 평가 스크립트 `scripts/eval_cl.py`, `eval_accuracy.py`, `eval_ab.py`, `eval_perf.py`
+
+## v0.2.0 (2026-11-30)
+
+기준 릴리스(`4bbb332`). 스키마 `repo-atlas/1`, 파싱 캐시 `repo-atlas-cpp-cache/1`, 묶은 형식 판 4.

@@ -30,7 +30,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 
 "들어가는 곳"의 글자:
 
-- R: repo-atlas, 123개
+- R: repo-atlas, 203개
 - D: repo-atlas-desktop, 355개
 - W: pack HTML의 WebAssembly 엔진 (viewer/dist/atlas.wasm, engine.js), 33개
 
@@ -38,23 +38,24 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 
 | 라이선스 | crate 수 |
 |---|---|
-| MIT OR Apache-2.0 | 195 |
-| MIT | 94 |
-| Apache-2.0 OR MIT | 28 |
-| Unicode-3.0 | 18 |
+| MIT OR Apache-2.0 | 208 |
+| MIT | 122 |
+| Apache-2.0 OR MIT | 29 |
+| Unicode-3.0 | 22 |
 | Zlib OR Apache-2.0 OR MIT | 17 |
 | MIT/Apache-2.0 | 10 |
+| Apache-2.0 | 7 |
 | Unlicense OR MIT | 7 |
-| Apache-2.0 | 6 |
 | MPL-2.0 | 6 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 5 |
-| Apache-2.0/MIT | 2 |
+| (MIT OR Apache-2.0) AND Unicode-3.0 | 3 |
+| Apache-2.0/MIT | 3 |
 | ISC | 2 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
 | MIT OR Zlib OR Apache-2.0 | 2 |
 | Unlicense/MIT | 2 |
 | Zlib | 2 |
-| (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
+| (MIT OR Apache-2.0) AND Unicode-DFS-2016 | 1 |
 | 0BSD OR MIT OR Apache-2.0 | 1 |
 | Apache-2.0 / MIT | 1 |
 | Apache-2.0 AND MIT | 1 |
@@ -76,6 +77,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | anstyle-wincon | 3.0.11 | MIT OR Apache-2.0 | R | https://github.com/rust-cli/anstyle.git |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 | R D | https://github.com/dtolnay/anyhow |
 | approx | 0.5.1 | Apache-2.0 | R | https://github.com/brendanzab/approx |
+| arrayvec | 0.7.9 | MIT OR Apache-2.0 | R | https://github.com/bluss/arrayvec |
 | atk | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
 | atk-sys | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT | D | https://github.com/smol-rs/atomic-waker |
@@ -91,6 +93,8 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 | R D W | https://github.com/RustCrypto/utils |
 | block2 | 0.6.2 | MIT | D | https://github.com/madsmtm/objc2 |
 | bs58 | 0.5.1 | MIT/Apache-2.0 | D | https://github.com/Nullus157/bs58-rs |
+| bstr | 1.14.0 | MIT OR Apache-2.0 | R | https://github.com/BurntSushi/bstr |
+| bytecount | 0.6.9 | Apache-2.0/MIT | R | https://github.com/llogiq/bytecount |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | D | https://github.com/Lokathor/bytemuck |
 | bytes | 1.12.1 | MIT | D | https://github.com/tokio-rs/bytes |
 | cairo-rs | 0.18.5 | MIT | D | https://github.com/gtk-rs/gtk-rs-core |
@@ -102,6 +106,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | cesu8 | 1.1.0 | Apache-2.0/MIT | D | https://github.com/emk/cesu8-rs |
 | cfb | 0.14.0 | MIT | D | https://github.com/mdsteele/rust-cfb |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/cfg-if |
+| char_str | 0.0.4 | MIT | R | https://github.com/astral-sh/char_str |
 | chrono | 0.4.45 | MIT OR Apache-2.0 | D | https://github.com/chronotope/chrono |
 | clang | 2.1.0 | Apache-2.0 | R | https://github.com/KyleMayes/clang-rs |
 | clang-sys | 1.9.1 | Apache-2.0 | R | https://github.com/KyleMayes/clang-sys |
@@ -111,12 +116,14 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 | R | https://github.com/rust-cli/anstyle.git |
 | combine | 4.6.9 | MIT | D | https://github.com/Marwes/combine |
 | compact_str | 0.9.1 | MIT | R | https://github.com/ParkMyCar/compact_str |
+| compact_str | 0.10.0 | MIT | R | https://github.com/ParkMyCar/compact_str |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT | R D W | https://github.com/RustCrypto/formats |
 | cookie | 0.18.2 | MIT OR Apache-2.0 | D | https://github.com/SergioBenitez/cookie-rs |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 | D | https://github.com/servo/core-foundation-rs |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | D | https://github.com/servo/core-foundation-rs |
 | core-graphics | 0.25.0 | MIT OR Apache-2.0 | D | https://github.com/servo/core-foundation-rs |
 | core-graphics-types | 0.2.0 | MIT OR Apache-2.0 | D | https://github.com/servo/core-foundation-rs |
+| cow-utils | 0.1.3 | MIT | R | https://github.com/RReverser/cow-utils-rs |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | D | https://github.com/RustCrypto/utils |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | R D | https://github.com/RustCrypto/utils |
 | crc32fast | 1.5.5 | MIT OR Apache-2.0 | R D W | https://github.com/srijs/rust-crc32fast |
@@ -138,12 +145,13 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | dirs | 7.0.0 | MIT OR Apache-2.0 | D | https://codeberg.org/dirs/dirs-rs |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 | D | https://github.com/dirs-dev/dirs-sys-rs |
 | dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT | D | https://github.com/madsmtm/objc2 |
-| displaydoc | 0.2.7 | MIT OR Apache-2.0 | D | https://github.com/yaahc/displaydoc |
+| displaydoc | 0.2.7 | MIT OR Apache-2.0 | R D | https://github.com/yaahc/displaydoc |
 | dlopen2 | 0.8.2 | MIT | D | https://github.com/OpenByteDev/dlopen2 |
 | document-features | 0.2.12 | MIT OR Apache-2.0 | R | https://github.com/slint-ui/document-features |
 | dom_query | 0.28.0 | MIT | D | https://github.com/niklak/dom_query |
 | dom_query | 0.29.0 | MIT | D | https://github.com/niklak/dom_query |
 | dpi | 0.1.2 | Apache-2.0 AND MIT | D | https://github.com/rust-windowing/winit |
+| drop_bomb | 0.1.5 | MIT OR Apache-2.0 | R | https://github.com/matklad/drop_bomb |
 | dtoa | 1.0.11 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/dtoa |
 | dtoa-short | 0.3.5 | MPL-2.0 | D | https://github.com/upsuper/dtoa-short |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | D | https://gitlab.com/kornelski/dunce |
@@ -174,6 +182,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | gdk-sys | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
 | gdkwayland-sys | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
 | generic-array | 0.14.7 | MIT | D | https://github.com/fizyk20/generic-array.git |
+| get-size2 | 0.11.1 | MIT OR Apache-2.0 | R | https://github.com/bircni/get-size2 |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 | D | https://github.com/rust-random/getrandom |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | D | https://github.com/rust-random/getrandom |
 | gio | 0.18.4 | MIT | D | https://github.com/gtk-rs/gtk-rs-core |
@@ -188,7 +197,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | hashbrown | 0.12.3 | MIT OR Apache-2.0 | D | https://github.com/rust-lang/hashbrown |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/hashbrown |
 | heck | 0.4.1 | MIT OR Apache-2.0 | D | https://github.com/withoutboats/heck |
-| heck | 0.5.0 | MIT OR Apache-2.0 | D | https://github.com/withoutboats/heck |
+| heck | 0.5.0 | MIT OR Apache-2.0 | R D | https://github.com/withoutboats/heck |
 | hex | 0.4.3 | MIT OR Apache-2.0 | D | https://github.com/KokaKiwi/rust-hex |
 | html5ever | 0.39.0 | MIT OR Apache-2.0 | D | https://github.com/servo/html5ever |
 | html5ever | 0.40.1 | MIT OR Apache-2.0 | D | https://github.com/servo/html5ever |
@@ -201,13 +210,17 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | hyper-util | 0.1.21 | MIT | D | https://github.com/hyperium/hyper-util |
 | iana-time-zone | 0.1.65 | MIT OR Apache-2.0 | D | https://github.com/strawlab/iana-time-zone |
 | iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 | D | https://github.com/strawlab/iana-time-zone |
-| icu_collections | 2.4.0 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| icu_locale_core | 2.4.0 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
+| icu_collections | 2.4.0 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| icu_locale_core | 2.4.0 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| icu_locale_fallback | 2.4.0 | Unicode-3.0 | R | https://github.com/unicode-org/icu4x |
+| icu_locale_fallback_data | 2.4.0 | Unicode-3.0 | R | https://github.com/unicode-org/icu4x |
 | icu_normalizer | 2.4.0 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
 | icu_normalizer_data | 2.4.0 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| icu_properties | 2.4.0 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| icu_properties_data | 2.4.0 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| icu_provider | 2.4.0 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
+| icu_properties | 2.4.0 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| icu_properties_data | 2.4.0 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| icu_provider | 2.4.0 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| icu_segmenter | 2.4.0 | Unicode-3.0 | R | https://github.com/unicode-org/icu4x |
+| icu_segmenter_data | 2.4.0 | Unicode-3.0 | R | https://github.com/unicode-org/icu4x |
 | ident_case | 1.0.1 | MIT/Apache-2.0 | D | https://github.com/TedDriggs/ident_case |
 | idna | 1.1.0 | MIT OR Apache-2.0 | D | https://github.com/servo/rust-url/ |
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT | D | https://github.com/hsivonen/idna_adapter |
@@ -217,7 +230,9 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | infer | 0.22.0 | MIT | D | https://github.com/bojand/infer |
 | ipnet | 2.12.2 | MIT OR Apache-2.0 | D | https://github.com/krisprice/ipnet |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 | R | https://github.com/polyfill-rs/is_terminal_polyfill |
+| is-macro | 0.3.8 | Apache-2.0 | R | https://github.com/dudykr/ddbase.git |
 | itertools | 0.14.0 | MIT OR Apache-2.0 | R | https://github.com/rust-itertools/itertools |
+| itertools | 0.15.0 | MIT OR Apache-2.0 | R | https://github.com/rust-itertools/itertools |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | R D W | https://github.com/dtolnay/itoa |
 | javascriptcore-rs | 1.1.2 | MIT | D | https://github.com/tauri-apps/javascriptcore-rs |
 | javascriptcore-rs-sys | 1.1.1 | MIT | D | https://github.com/tauri-apps/javascriptcore-rs |
@@ -242,7 +257,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | libredox | 0.1.25 | MIT | D | https://gitlab.redox-os.org/redox-os/libredox.git |
 | line-clipping | 0.3.8 | MIT OR Apache-2.0 | R | https://github.com/ratatui/line-clipping |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | R | https://github.com/sunfishcode/linux-raw-sys |
-| litemap | 0.8.3 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
+| litemap | 0.8.3 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
 | litrs | 1.0.1 | MIT OR Apache-2.0 | R | https://github.com/LukasKalbertodt/litrs |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | R D | https://github.com/Amanieu/parking_lot |
 | log | 0.4.35 | MIT OR Apache-2.0 | R D | https://github.com/rust-lang/log |
@@ -260,9 +275,12 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 | D | https://github.com/rust-windowing/android-ndk-rs |
 | ndk-sys | 0.6.0+11769913 | MIT OR Apache-2.0 | D | https://github.com/rust-mobile/ndk |
 | new_debug_unreachable | 1.0.6 | MIT | D | https://github.com/mbrubeck/rust-debug-unreachable |
+| nonmax | 0.5.5 | MIT OR Apache-2.0 | R | https://github.com/LPGhatguy/nonmax |
 | num_enum | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 | D | https://github.com/illicitonion/num_enum |
 | num_threads | 0.1.8 | MIT OR Apache-2.0 | R | https://github.com/jhpratt/num_threads |
+| num-bigint | 0.5.1 | MIT OR Apache-2.0 | R | https://github.com/rust-num/num-bigint |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 | R D | https://github.com/jhpratt/num-conv |
+| num-integer | 0.1.47 | MIT OR Apache-2.0 | R | https://github.com/rust-num/num-integer |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 | R D | https://github.com/rust-num/num-traits |
 | objc2 | 0.6.5 | MIT | D | https://github.com/madsmtm/objc2 |
 | objc2-app-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT | D | https://github.com/madsmtm/objc2 |
@@ -284,23 +302,38 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | R D | https://github.com/matklad/once_cell |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 | R | https://github.com/polyfill-rs/once_cell_polyfill |
 | option-ext | 0.2.0 | MPL-2.0 | D | https://github.com/soc/option-ext.git |
+| ordermap | 1.2.2 | Apache-2.0 OR MIT | R | https://github.com/indexmap-rs/ordermap |
+| oxc_allocator | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_ast | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_data_structures | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_diagnostics | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_ecmascript | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_estree | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_index | 5.0.1 | MIT | R | https://github.com/oxc-project/oxc-index-vec |
+| oxc_parser | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_regular_expression | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_span | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_str | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
+| oxc_syntax | 0.160.0 | MIT | R | https://github.com/oxc-project/oxc |
 | palette | 0.7.7 | MIT OR Apache-2.0 | R | https://github.com/Ogeon/palette |
 | palette_math | 0.7.7 | MIT OR Apache-2.0 | R | https://github.com/Ogeon/palette |
 | pango | 0.18.3 | MIT | D | https://github.com/gtk-rs/gtk-rs-core |
 | pango-sys | 0.18.0 | MIT | D | https://github.com/gtk-rs/gtk-rs-core |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | R D | https://github.com/Amanieu/parking_lot |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | R D | https://github.com/Amanieu/parking_lot |
-| percent-encoding | 2.3.2 | MIT OR Apache-2.0 | D | https://github.com/servo/rust-url/ |
+| percent-encoding | 2.3.2 | MIT OR Apache-2.0 | R D | https://github.com/servo/rust-url/ |
+| phf | 0.11.3 | MIT | R | https://github.com/rust-phf/rust-phf |
 | phf | 0.13.1 | MIT | D | https://github.com/rust-phf/rust-phf |
-| phf | 0.14.0 | MIT | D | https://github.com/rust-phf/rust-phf |
+| phf | 0.14.0 | MIT | R D | https://github.com/rust-phf/rust-phf |
+| phf_shared | 0.11.3 | MIT | R | https://github.com/rust-phf/rust-phf |
 | phf_shared | 0.13.1 | MIT | D | https://github.com/rust-phf/rust-phf |
-| phf_shared | 0.14.0 | MIT | D | https://github.com/rust-phf/rust-phf |
+| phf_shared | 0.14.0 | MIT | R D | https://github.com/rust-phf/rust-phf |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | D | https://github.com/taiki-e/pin-project-lite |
 | plist | 1.10.3 | MIT | D | https://github.com/ebarnard/rust-plist/ |
 | png | 0.18.1 | MIT OR Apache-2.0 | D | https://github.com/image-rs/image-png |
 | portable-atomic | 1.15.0 | Apache-2.0 OR MIT | R D | https://github.com/taiki-e/portable-atomic |
 | portable-atomic-util | 0.2.8 | Apache-2.0 OR MIT | D | https://github.com/taiki-e/portable-atomic-util |
-| potential_utf | 0.1.6 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
+| potential_utf | 0.1.6 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 | R D | https://github.com/jhpratt/powerfmt |
 | precomputed-hash | 0.1.1 | MIT | D | https://github.com/emilio/precomputed-hash |
 | proc-macro-crate | 2.0.2 | MIT OR Apache-2.0 | D | https://github.com/bkchr/proc-macro-crate |
@@ -309,6 +342,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | R D | https://github.com/dtolnay/proc-macro2 |
 | protobuf | 3.7.2 | MIT | R | https://github.com/stepancheg/rust-protobuf/ |
 | protobuf-support | 3.7.2 | MIT | R | https://github.com/stepancheg/rust-protobuf/ |
+| psm | 0.1.32 | MIT OR Apache-2.0 | R | https://github.com/rust-lang/stacker/ |
 | quick-xml | 0.42.0 | MIT | D | https://github.com/tafia/quick-xml |
 | quote | 1.0.47 | MIT OR Apache-2.0 | R D | https://github.com/dtolnay/quote |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | D | https://github.com/r-efi/r-efi |
@@ -325,8 +359,13 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | regex-automata | 0.4.18 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/regex |
 | regex-syntax | 0.8.11 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/regex |
 | reqwest | 0.13.5 | MIT OR Apache-2.0 | D | https://github.com/seanmonstar/reqwest |
-| rustc-hash | 2.1.3 | Apache-2.0 OR MIT | D | https://github.com/rust-lang/rustc-hash |
+| rustc-hash | 2.1.3 | Apache-2.0 OR MIT | R D | https://github.com/rust-lang/rustc-hash |
 | rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | R | https://github.com/bytecodealliance/rustix |
+| rustpython-ruff_python_ast | 0.16.10 | MIT | R | https://github.com/astral-sh/ruff |
+| rustpython-ruff_python_parser | 0.16.10 | MIT | R | https://github.com/astral-sh/ruff |
+| rustpython-ruff_python_trivia | 0.16.10 | MIT | R | https://github.com/astral-sh/ruff |
+| rustpython-ruff_source_file | 0.16.10 | MIT | R | https://github.com/astral-sh/ruff |
+| rustpython-ruff_text_size | 0.16.10 | MIT | R | https://github.com/astral-sh/ruff |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 | R D | https://github.com/dtolnay/rustversion |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | R | https://github.com/dtolnay/ryu |
 | same-file | 1.0.6 | Unlicense/MIT | D | https://github.com/BurntSushi/same-file |
@@ -338,6 +377,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | selectors | 0.38.0 | MPL-2.0 | D | https://github.com/servo/stylo |
 | selectors | 0.41.0 | MPL-2.0 | D | https://github.com/servo/stylo |
 | semver | 1.0.28 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/semver |
+| seq-macro | 0.3.6 | MIT OR Apache-2.0 | R | https://github.com/dtolnay/seq-macro |
 | serde | 1.0.229 | MIT OR Apache-2.0 | R D W | https://github.com/serde-rs/serde |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | R D W | https://github.com/serde-rs/serde |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 | R D W | https://github.com/serde-rs/json |
@@ -356,15 +396,18 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | signal-hook-mio | 0.2.5 | MIT OR Apache-2.0 | R | https://github.com/vorner/signal-hook |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 | R | https://github.com/vorner/signal-hook |
 | simd-adler32 | 0.3.10 | MIT | R D W | https://github.com/mcountryman/simd-adler32 |
-| siphasher | 1.0.4 | MIT OR Apache-2.0 | D | https://github.com/jedisct1/rust-siphash |
+| siphasher | 1.0.4 | MIT OR Apache-2.0 | R D | https://github.com/jedisct1/rust-siphash |
 | slab | 0.4.12 | MIT | D | https://github.com/tokio-rs/slab |
 | smallvec | 1.16.5 | MIT OR Apache-2.0 | R D | https://github.com/servo/rust-smallvec |
+| smawk | 0.3.3 | MIT | R | https://github.com/mgeisler/smawk |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 | D | https://github.com/rust-lang/socket2 |
 | softbuffer | 0.4.8 | MIT OR Apache-2.0 | D | https://github.com/rust-windowing/softbuffer |
 | soup3 | 0.5.0 | MIT | D | https://gitlab.gnome.org/World/Rust/soup3-rs |
 | soup3-sys | 0.5.0 | MIT | D | https://gitlab.gnome.org/World/Rust/soup3-rs |
-| stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | D | https://github.com/storyyeller/stable_deref_trait |
+| stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | R D | https://github.com/storyyeller/stable_deref_trait |
+| stacker | 0.1.25 | MIT OR Apache-2.0 | R | https://github.com/rust-lang/stacker |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 | R | https://github.com/nvzqz/static-assertions-rs |
+| streaming-iterator | 0.1.9 | MIT OR Apache-2.0 | R | https://github.com/sfackler/streaming-iterator |
 | string_cache | 0.9.0 | MIT OR Apache-2.0 | D | https://github.com/servo/string-cache |
 | string_cache | 0.11.0 | MIT OR Apache-2.0 | D | https://github.com/servo/string-cache |
 | strsim | 0.11.1 | MIT | R D | https://github.com/rapidfuzz/strsim-rs |
@@ -372,9 +415,9 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | swift-rs | 1.0.9 | MIT OR Apache-2.0 | D | https://github.com/Brendonovich/swift-rs |
 | syn | 1.0.109 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/syn |
 | syn | 2.0.119 | MIT OR Apache-2.0 | R D | https://github.com/dtolnay/syn |
-| syn | 3.0.10 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/syn |
+| syn | 3.0.10 | MIT OR Apache-2.0 | R D | https://github.com/dtolnay/syn |
 | sync_wrapper | 1.0.2 | Apache-2.0 | D | https://github.com/Actyx/sync_wrapper |
-| synstructure | 0.14.0 | MIT | D | https://github.com/mystor/synstructure |
+| synstructure | 0.14.0 | MIT | R D | https://github.com/mystor/synstructure |
 | tao | 0.37.2 | Apache-2.0 | D | https://github.com/tauri-apps/tao |
 | tao-macros | 0.1.4 | MIT OR Apache-2.0 | D | https://github.com/tauri-apps/tao |
 | tauri | 2.12.5 | Apache-2.0 OR MIT | D | https://github.com/tauri-apps/tauri |
@@ -382,12 +425,14 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | tauri-runtime-wry | 2.12.3 | Apache-2.0 OR MIT | D | https://github.com/tauri-apps/tauri |
 | tauri-utils | 2.10.2 | Apache-2.0 OR MIT | D | https://github.com/tauri-apps/tauri |
 | tendril | 0.5.1 | MIT OR Apache-2.0 | D | https://github.com/servo/html5ever |
+| textwrap | 0.16.4 | MIT | R | https://github.com/mgeisler/textwrap |
+| thin-vec | 0.2.21 | MIT OR Apache-2.0 | R | https://github.com/mozilla/thin-vec |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 | R D | https://github.com/dtolnay/thiserror |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | R D W | https://github.com/dtolnay/thiserror |
 | time | 0.3.55 | MIT OR Apache-2.0 | R D | https://github.com/time-rs/time |
 | time-core | 0.1.9 | MIT OR Apache-2.0 | R D | https://github.com/time-rs/time |
-| tinystr | 0.8.5 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | D | https://github.com/Lokathor/tinyvec |
+| tinystr | 0.8.5 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | R D | https://github.com/Lokathor/tinyvec |
 | tokio | 1.54.1 | MIT | D | https://github.com/tokio-rs/tokio |
 | tokio-util | 0.7.20 | MIT | D | https://github.com/tokio-rs/tokio |
 | toml | 1.2.1+spec-1.1.0 | MIT OR Apache-2.0 | R D | https://github.com/toml-rs/toml |
@@ -403,17 +448,23 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | tracing | 0.1.44 | MIT | D | https://github.com/tokio-rs/tracing |
 | tracing-core | 0.1.36 | MIT | D | https://github.com/tokio-rs/tracing |
 | tray-icon | 0.25.1 | MIT OR Apache-2.0 | D | https://github.com/tauri-apps/tray-icon |
+| tree-sitter | 0.27.2 | MIT | R | https://github.com/tree-sitter/tree-sitter |
+| tree-sitter-go | 0.25.0 | MIT | R | https://github.com/tree-sitter/tree-sitter-go |
+| tree-sitter-language | 0.1.9 | MIT | R | https://github.com/tree-sitter/tree-sitter |
 | try-lock | 0.2.5 | MIT | D | https://github.com/seanmonstar/try-lock |
 | typeid | 1.0.3 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/typeid |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | R D W | https://github.com/paholg/typenum |
+| unicode_names2 | 1.3.0 | (MIT OR Apache-2.0) AND Unicode-DFS-2016 | R | https://github.com/progval/unicode_names2 |
+| unicode-id-start | 1.5.0 | (MIT OR Apache-2.0) AND Unicode-3.0 | R | https://github.com/Boshen/unicode-id-start |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | R D W | https://github.com/dtolnay/unicode-ident |
+| unicode-normalization | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | R | https://github.com/unicode-rs/unicode-normalization |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | R D | https://github.com/unicode-rs/unicode-segmentation |
 | unicode-truncate | 2.0.1 | MIT OR Apache-2.0 | R | https://github.com/Aetf/unicode-truncate |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 | R | https://github.com/unicode-rs/unicode-width |
 | url | 2.5.8 | MIT OR Apache-2.0 | D | https://github.com/servo/rust-url |
 | urlpattern | 0.6.0 | MIT | D | https://github.com/denoland/rust-urlpattern |
-| utf_types | 1.0.0 | Apache-2.0 OR MIT | D | https://github.com/hsivonen/utf_types |
-| utf8_iter | 1.1.0 | Apache-2.0 OR MIT | D | https://github.com/hsivonen/utf8_iter |
+| utf_types | 1.0.0 | Apache-2.0 OR MIT | R D | https://github.com/hsivonen/utf_types |
+| utf8_iter | 1.1.0 | Apache-2.0 OR MIT | R D | https://github.com/hsivonen/utf8_iter |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT | R | https://github.com/alacritty/vte |
 | uuid | 1.29.2 | Apache-2.0 OR MIT | D | https://github.com/uuid-rs/uuid |
 | walkdir | 2.5.0 | Unlicense/MIT | D | https://github.com/BurntSushi/walkdir |
@@ -460,14 +511,15 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | winnow | 0.5.40 | MIT | D | https://github.com/winnow-rs/winnow |
 | winnow | 1.0.5 | MIT | R D | https://github.com/winnow-rs/winnow |
 | wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | D | https://github.com/bytecodealliance/wit-bindgen |
-| writeable | 0.6.4 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
+| writeable | 0.6.4 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
 | wry | 0.57.2 | Apache-2.0 OR MIT | D | https://github.com/tauri-apps/wry |
-| yoke | 0.8.4 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| yoke-derive | 0.8.4 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| zerofrom | 0.1.8 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| zerofrom-derive | 0.1.8 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| zerotrie | 0.2.5 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| zerovec | 0.11.9 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| zerovec-derive | 0.11.7 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
+| yoke | 0.8.4 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| yoke-derive | 0.8.4 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| zerofrom | 0.1.8 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| zerofrom-derive | 0.1.8 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| zerotrie | 0.2.5 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| zerovec | 0.11.9 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
+| zerovec-derive | 0.11.7 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
 | zlib-rs | 0.6.8 | Zlib | R D W | https://github.com/trifectatechfoundation/zlib-rs |
 | zmij | 1.0.23 | MIT | R D W | https://github.com/dtolnay/zmij |
+| zmij_ecma | 1.0.23 | MIT | R | https://github.com/magic-akari/zmij_ecma |

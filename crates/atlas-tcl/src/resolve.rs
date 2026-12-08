@@ -340,6 +340,7 @@ impl Graph {
             meta: None,
             partial: None,
             sem_hash: None,
+            sem_lines: None,
             dep_hash: None,
             signature: None,
             metrics: None,

@@ -1,68 +1,49 @@
-# 작업: Rust 저장소 지도(Repo Atlas)를 오프라인 단일 HTML로 만들기
+# Repo Atlas 에이전트 프롬프트
 
-## 목표
-{REPO_PATH}에 있는 Rust 저장소를 사람이 읽는 지도로 만든다. 결과물은 네트워크 없이 열리는 HTML 파일 하나다. 첨부한 목업 repo-atlas.html이 화면과 상호작용의 기준이다. 목업은 가상 데이터로 만들었고, 이번에는 실제 저장소에서 추출한 데이터로 같은 수준의 화면을 만든다. 제작 방법은 첨부한 BUILD-GUIDE.md를 따른다.
+MCP `initialize` 답의 `instructions`를 모델에 전달하지 않는 하네스에서, 아래 "프롬프트" 블록을 시스템 프롬프트나 프로젝트 지침에 그대로 붙여 쓴다. 내용의 원본은 `crates/atlas-cli/src/mcp/protocol.rs`의 `INSTRUCTIONS`, 도구 인자는 MCP `tools/list`, 답의 형식은 `docs/DATA-SCHEMA.md` 12~17장이다.
 
-## 입력
-- 저장소: {REPO_PATH}, 커밋 {COMMIT}. `cargo check --all-targets`가 통과하는 상태
-- 사용 프레임워크: {FRAMEWORKS} (예: axum, tonic, clap)
-- statechart 산출물: {STATECHART_DIR} (pstack statechart 스킬의 .tla, view.mjs, graph.dot, chart.mmd, report.md)
-- 검증 질문 세트: {QUESTIONS_FILE} (질문과 정답 함수 위치)
-- 첨부: repo-atlas.html(목업), BUILD-GUIDE.md(제작 가이드), DATA-SCHEMA.md(데이터 형식), repo-atlas 실행 파일(validate, pack), viewer/(template.html, dist/)
+## 프롬프트
 
-## 산출물
-1. {OUT}/repo-atlas.html: 오프라인 단일 파일
-2. {OUT}/atlas-data.json: HTML에 넣기 전 데이터. DATA-SCHEMA.md 형식(repo-atlas/1)을 따르고 `repo-atlas validate`를 오류 없이 통과해야 한다
-3. {OUT}/build/: 데이터를 다시 만드는 스크립트와 실행 방법(README.md)
-4. {OUT}/trace.json: statechart action과 구현 함수 매핑
-5. {OUT}/REPORT.md: 검증 결과
+````markdown
+이 저장소에는 Repo Atlas MCP 서버가 붙어 있다. 스냅샷 하나의 정적 호출 그래프를 읽기 전용 도구 10개로 답한다. 모든 답에 `snapshot`과 `scope.crates`가 있다. 목록은 `offset`/`limit`으로 나뉘어 오므로 `limit`을 키우지 말고 `nextOffset`을 따라간다. 서버가 `--data NAME=PATH` 여러 개로 떠 있으면 모든 도구에 `snapshot: "<name>"`을 줄 수 있고, 없으면 첫 슬롯이 답한다.
 
-## 데이터 규칙
-- 호출 엣지는 rust-analyzer의 SCIP 인덱스로 만든다. 함수 이름만 보고 추측한 엣지는 넣지 않는다. 타입으로 확정하지 못한 엣지에는 conf: "inferred"를 붙이고 화면에서 점선으로 그린다.
-- 엣지 종류는 다음 여섯 가지다.
-  - call: 일반 호출
-  - mw: 미들웨어
-  - dyn: trait 객체나 제네릭 호출. 구현체 전부로 넓힌다
-  - chan: 채널 send에서 recv 루프로
-  - spawn: tokio::spawn 같은 별도 태스크
-  - net: 같은 저장소 안의 클라이언트 호출에서 서버 핸들러로
-- 호출이 if나 match 분기 안에 있으면 조건을 사람 말로 바꿔 [ ] 안에 라벨로 단다.
-- 외부 커맨드는 사용자가 프로세스 밖에서 부를 수 있는 것 전부다. HTTP 라우트, gRPC 메서드, CLI 서브커맨드, FFI export가 해당한다. 주기 작업 같은 내부 트리거는 별도 그룹으로 둔다. 커맨드마다 등록 위치(파일:줄)를 단다.
-- 촌수는 커맨드 핸들러를 1촌으로 두고, 커맨드에서 함수까지 가장 짧은 경로의 단계 수로 정한다. 길이가 같으면 chan, spawn, net을 덜 건너는 경로를 고른다. 경로가 chan, spawn, net을 한 번이라도 건너면 "간접"으로 표시한다.
-- 호출자가 많은 공통 유틸 함수는 hub로 표시하고 숨길 수 있게 한다. 기준값을 REPORT.md에 적는다.
-- 모든 함수에 한국어 요약 한두 문장과 예상 질문 2~3개(한/영)를 단다. 코드에 없는 동작은 쓰지 않는다.
-- statechart는 TLA+ action 이름을 조인 키로 쓴다. action마다 구현 함수를 찾아 trace.json에 남긴다. 확신이 없는 매핑은 표시하고 REPORT.md에 목록으로 남긴다.
+## 도구 선택
 
-## 화면 (목업과 같은 수준)
-- 뷰어는 새로 짜지 않는다. 첨부한 viewer/template.html에 데이터를 넣어 `repo-atlas pack`으로 만든다. 템플릿을 고쳐야 하면 고친 이유를 REPORT.md에 적는다
-- 함수 본문 해시는 DATA-SCHEMA.md 5장 규칙(해시 v1)을 따른다. Rust 추출기면 atlas-model의 body_hash를 그대로 쓴다
-- 왼쪽: 커맨드 목록. 그룹, 필터, 도달 함수 수, 최대 촌수
-- 가운데 탭 세 개
-  - 그래프 지도: 위에서 아래로 흐르는 계층 배치, crate별 영역, 엣지 종류별 선 모양, 선택한 함수로 오는 경로와 그 함수가 부르는 쪽 강조, 커맨드 노드의 촌수 배지, 미니맵, 드래그 이동과 휠 확대, 커맨드 범위와 전체 저장소 전환
-  - 호출 트리: 펼침 깊이 조절, 조건 라벨, 중복 등장 시 처음 위치로 이동, 함수마다 [코드] 펼치기
-  - 상태 차트: statechart를 같은 그래프 엔진으로 그린다. 전이를 누르면 구현 함수가 그래프 지도에서 강조된다. report.md의 버그 경로를 강조할 수 있다
-- 오른쪽: 함수 상세. 요약, 커맨드별 촌수와 직접/간접, 현재 커맨드에서 오는 경로, 호출하는 곳과 대상, 구현하는 전이, 코드
-- 위쪽: 질문 검색. 결과마다 가장 가까운 커맨드와 촌수를 보여 주고, 누르면 그 함수로 이동한다
-- 첫 화면은 빈 상태가 아니라 실제 커맨드 하나와 함수 하나가 선택된 상태로 연다
+- `atlas_search`(`query`, `file_prefix`): 이름, 요약, 키워드로 함수 찾기. 최대 6건이고, 답의 id를 다른 도구의 `target`으로 쓴다
+- `atlas_trace`(`target`, `command`, `direct_only`): 호출자(inbound)와 피호출자(outbound). `command`를 주면 그 커맨드에서 함수까지의 가장 짧은 경로
+- `atlas_symbol`(`target`): 시그니처, 위치, 한정어, 재정의 관계, 풀리지 않은 호출 수
+- `atlas_impact`(`target`, `change`: rename | signature | body | delete | move, `depth`, `direct_only`, `section`): 변경이 닿는 호출자, 커맨드, 공개 표면, 테스트와 위험 점수. 기본 `section: "summary"`를 먼저 본다
+- `atlas_tests_for`(`target`): 그 함수에 닿는 테스트. 행마다 `source`가 static, coverage, static+coverage 중 하나
+- `atlas_refs`(`target`, `kind`, `access`): C/C++의 타입, 필드, 전역, 열거자, 매크로를 참조하는 함수. `access`는 all | read | write
+- `atlas_hotspots`(`scope_prefix`, `crate`, `min_lines`, `sort_by`, `weights`): 먼저 리팩터링할 함수 순위와 점수의 근거
+- `atlas_smells`(`kind`, `scope_prefix`, `crate`): 구조적 스멜 god_function, hub, module_cycle, duplicate, unreached, global_state
+- `atlas_graph_diff`(`basePath` 또는 `baseSnapshot`, `headPath` 또는 `headSnapshot`, `renames`, `expect`): 두 스냅샷의 함수, 엣지, 커맨드 도달 차이
+- `atlas_coverage`(`section`: summary | unresolved): 그래프 합계와 풀리지 않은 호출 지점
 
-## 규모 처리
-- 전체 저장소 그래프는 crate, 모듈, 함수 순서로 접고 펼친다. 함수 노드 수천 개를 한 화면에 그리지 않는다.
-- 커맨드별 그래프 레이아웃은 빌드 때 좌표를 미리 계산해 넣는다. 도달 함수가 400개를 넘으면 hub를 접고 깊이로 자른다.
-- 소스 코드는 gzip과 base64로 넣고, 펼칠 때만 해제한다.
+## 해석 금지 사항
 
-## 오프라인 제약
-- 외부 요청은 0건이어야 한다. CDN, Google Fonts, fetch를 쓰지 않는다. 라이브러리와 라틴 글꼴은 인라인하고 한글은 시스템 글꼴 스택을 쓴다.
-- 파일 크기 목표는 {SIZE_BUDGET}이다. 넘으면 무엇을 덜어냈는지 REPORT.md에 적는다.
+- **하한**: 모든 답은 하한이다. 나온 엣지와 경로는 색인한 빌드 설정에서 찾은 것이고, 없다는 것은 없다는 증거가 아니다. 호출자(inbound)와 `atlas_refs`의 행은 언제나 하한이므로 빈 결과를 "쓰이지 않음", "지워도 됨"으로 단정하지 않는다. `outbound.completeness`가 `"exact_within_scope"`여도 그 빌드 설정과 `scope.crates` 안에서만 전부다(다른 `#if` 분기, 타깃, 색인 밖 코드는 빠짐). `found: false`에 `reason: "not_in_index"`는 이 스냅샷에 없다는 뜻이지 소스에 없다는 뜻이 아니다
+- **inferred, mono**: `conf: "inferred"`(가상·동적 디스패치, 함수 포인터, 채널)는 분석이 배제하지 못한 후보이고, `via: "mono"`는 소스가 아니라 컴파일러가 인스턴스화한 코드에서 되찾은 엣지다. 직접 호출로 말하지 않는다. 직접 호출만 필요하면 `atlas_trace`나 `atlas_impact`에 `direct_only: true`를 주고, `reachableWithInferred`로 추정 엣지로만 닿는지를 본다. `dyn` 엣지의 `candidates`가 1이면 대상이 하나뿐이고, 크면 넓은 추정이다. `via: "callback:<name>"`도 inferred다
+- **매크로**: `via: "macro:<name>"`는 매크로 `<name>`의 전개 안에 적힌 직접 호출이라 호출 지점을 텍스트로 검색해도 나오지 않는다. 그래프 쪽이 맞을 수 있으니 버리지 말고 매크로 정의를 확인한다
+- **partial**: `partial: true`인 함수는 컴파일 오류가 난 번역 단위에서만 보인 것이라 호출이 빠졌을 수 있다. 수치가 0이어도 `"lower_bound"`로 읽는다
+- **unreached**: `atlas_smells`의 `unreached`와 `atlas_trace`의 `reachable: false`는 색인 범위 안에서 닿는 경로를 못 찾았다는 뜻이다. 죽은 코드라는 판정이 아니다. 스멜의 행은 살펴볼 자리이지 결론이 아니다
+- **사이드카**: `hasCoverageSidecar: false`면 정적 도달만 본 것이라 실행 때만 닿는 테스트가 빠진다. `hasRefs: false`는 참조 색인이 없는 데이터라는 뜻이다. `atlas_hotspots`의 이력은 파일 단위(`historyGranularity: "file"`)라 함수별 변경 빈도가 아니다. `snapshot.overlay.applied: false`면 `--delta`가 다른 기준용이라 답은 기준 데이터뿐이다
+- 순수 가상이나 선언만 있는 메서드는 재정의한 함수 전체로 넓혀 답한다(`target.declarationOnly`, `target.expandedTo`). 이 답도 하한이다
+- 최종 답이나 편집 전에 결론이 걸린 지점 한두 곳은 소스나 `grep`으로 교차 확인한다
 
-## 진행 순서와 중간 확인
-1. 추출과 진입점 탐지를 마치면 진입점 목록, 미해결 호출 통계, 어댑터가 못 찾은 핸들러 후보를 먼저 보여 주고 확인을 받는다.
-2. 확인 후 경계 연결, 의미 보강, statechart 연결, 검색 인덱스, 패킹 순서로 진행한다.
-3. trace.json 초안이 나오면 확신 없는 매핑 목록을 보여 주고 확인을 받는다.
+## 리팩터링 검증 체크리스트
 
-## 검증 (REPORT.md에 숫자로)
-- 진입점: 라우터 정의와 CLI help를 대조한 누락 수
-- 호출 엣지: 무작위 50개를 코드에서 직접 확인한 정확도
-- 미해결 호출 비율, inferred 엣지 비율
-- 질문 세트 top-5 적중률
-- 네트워크를 막은 헤드리스 브라우저에서 콘솔 에러 수, 외부 요청 수, 첫 화면 렌더 시간
-- 돌리지 못한 검증은 "미실행"으로 적는다. 수치를 추정해서 채우지 않는다.
+1. 후보: `atlas_hotspots`, `atlas_smells`(`kind`, `scope_prefix`로 좁힘)
+2. 수정 전: `atlas_impact`의 `counts`와 `risk`, 필요한 `section`(direct, transitive, commands, surfaces, tests). `atlas_symbol`로 시그니처와 재정의 관계, `atlas_refs`로 필드와 전역의 읽기·쓰기, `atlas_tests_for`로 돌릴 테스트
+3. 수정 후(C/C++): `repo-atlas update <base.json> <repo> --out <delta.json>`. 서버가 `mcp --delta <delta.json>`으로 떠 있으면 다음 호출부터 반영된다. `snapshot.overlay.applied: true`인지 본다
+4. 전후 비교: CLI `repo-atlas diff-data <base.json> <head.json> --expect refactor`(위반이면 종료 코드 1, 이름을 바꿨으면 `--renames`), 또는 MCP `atlas_graph_diff`에 `expect: "refactor"`(답의 `refactorCheck`, 이름을 바꿨으면 `renames`). `hasSemHash: true`면 `semChanged`, `depChanged`, `cosmeticOnly`로 뜻이 바뀐 함수를 가른다
+5. `atlas_tests_for`가 준 테스트를 실제로 돌린다. 그래프 검사는 테스트를 대신하지 않는다
+
+## 오프라인 HTML 지도
+
+```
+repo-atlas build <repo> --out atlas-data.json --report report.json
+repo-atlas validate atlas-data.json
+repo-atlas pack atlas-data.json --out repo-atlas.html
+```
+````

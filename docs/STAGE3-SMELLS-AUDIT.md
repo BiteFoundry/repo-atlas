@@ -78,5 +78,29 @@
 
 1. **에이전트 사용 패턴**: 리팩터링 대상 선정 시 `atlas_smells`를 필터 없이 전체 조회하기보다 `kind: "god_function"`, `kind: "global_state"`, `kind: "module_cycle"`처럼 탐지기별로 조회하고 `scope_prefix`로 대상 모듈을 좁혀 쓰는 것이 가장 높은 정밀도(`god_function` 상위 5건 **100% TP**, `global_state` 상위 5건 **60% TP / 20% Info / 20% FP**)를 냅니다.
 2. **향후 개선 후보(범위 외, 기록만 유지)**:
-   - `C1`에서 `const`-qualified `Global`에 대한 단항 `&`는 `read`로 유지하면 `kNoopCacheItemHelper`류 `global_state` FP를 제거할 수 있음.
-   - `hub` 탐지 시 `fanOut == 0`이고 `lines <= 5`인 사소한 값 타입 접근자/생성자를 가중 감점하면 `SyncPoint`·도메인 허브가 상위로 올라옴.
+   - `C1`에서 `const`-qualified `Global`에 대한 단항 `&`는 `read`로 유지하면 `kNoopCacheItemHelper`류 `global_state` FP를 제거할 수 있음. → **v0.3.0 반영 완료 (아래 5장)**
+   - `hub` 탐지 시 `fanOut == 0`이고 `lines <= 5`인 사소한 값 타입 접근자/생성자를 가중 감점하면 `SyncPoint`·도메인 허브가 상위로 올라옴. → **v0.3.0 반영 완료 (아래 5장)**
+
+---
+
+## 5. `v0.3.0` 보정 전후 RocksDB 재실측 비교
+
+- **측정 바이너리**: `repo-atlas 0.3.0` (Windows x64 릴리스 빌드, `--no-cache --jobs 16`, 404 TU, `unitsWithErrors = 0`, `irComplete = true`, `17,801` 함수 전부 `semLines` 기록 — 100%)
+- **적용 보정**:
+  1. `C1`: `const` 전역/필드 단항 `&` → `read` + 선언 `const` 대상의 `WRITE` 비트 제거 (`cache/19`)
+  2. `C10 duplicate`: `semLines` 기준 활성 본문 `>= 10`줄 필터 (비활성 `#ifdef` 스텁 제외, `metrics.activeLines` 기록)
+  3. `C10 hub`: `fanOut == 0 && semLines.unwrap_or(lines) <= 5` 순수 리프 → `severity: "low"`, `metrics.trivialLeaf: true`
+
+### 5.1 탐지기별·성능 전후 비교
+
+| 지표 | `v0.2.0` (Stage 3) | `v0.3.0` | 변화 및 근거 |
+|---|---:|---:|---|
+| `global_state` | 23 | **18** | `const` 선언 전역 5건 전부 제거 (`kNoopCacheItemHelper`, `kPropertiesBlockName`, `kEmptyNotFoundSQFC`, `kDummyObj`, `SentinelValue` → **0/5 잔존**). 잔여 18건 = 가변 전역 9건(TP) + 비-`const` `*_type_info` 9건(Info) |
+| `duplicate` | 2 | **0** | `Builtin*CompressorV2::CompressBlock` 비활성 `#ifdef` 스텁 FP 2그룹(활성 5~6줄) 전부 제거. 임계값 `10`은 스텁 6줄 위로 설정(RocksDB에는 10줄 이상 실제 중복 표본 없음; 단위 테스트로 `semLines=15` TP 고정) |
+| `hub` (전체 / `high+med` / `low`) | 1,428 / 1,428 / 0 | **1,428 / 1,093 / 335** | `Status::~Status`(전 1위, `semLines=0`), `Status::Status()`(`semLines=0`), `Slice::Slice`/`size`/`data` 등 순수 리프 **335건** `low` 강등 |
+| `SyncPoint::GetInstance` / `Process` 순위 | 전체 14·15위 (hub 13·14위) | **전체 7·8위 (hub 6·7위)** | 순수 리프 8건이 상위 20에서 빠지며 도메인 전역 훅이 상승. 빈자리는 `fanOut >= 1`인 `Status`/`MutexLock`/`IOOptions`/`autovector` 래퍼가 채워 필터 없는 상위 20의 TP/Info 비율(3/20 vs 17/20)은 유지 — **리팩터링 후보 선정은 여전히 `kind` + `scope_prefix` 필터 사용을 권장** |
+| `god_function` / `module_cycle` / `unreached` | 668 / 1 / 2,909 | **668 / 1 / 2,909** | 불변 |
+| `rocksdb.json` 크기 | 54.50 MB | **54.84 MB** (`54,838,926 B`) | **+0.62%** (`semLines` 17,801함수 추가, 목표 `< +1%` 통과) |
+| C++ 파싱 시간 (`--no-cache -j16`) | 72.07 s (178.4 ms/TU) | **73.94 s** (**183.0 ms/TU**) | +2.6% (오차 범위 내) |
+| MCP 기동 / 조회 4종 p95 (`eval_perf.py`) | — | **658.5 ms** / **0.20–0.44 ms** | `search` 0.36 ms, `trace` 0.35 ms, `symbol` 0.20 ms, `refs` 0.44 ms (`<= 10 ms` 통과), `smells` p50 **60.9 ms** (p95 63.4 ms), RSS 196.2 MB |
+

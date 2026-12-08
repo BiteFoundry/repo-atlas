@@ -325,13 +325,14 @@ python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.js
 | `scripts/eval_perf.py` | MCP 서버의 시작 시간, 메모리, 도구별 지연 시간과 데이터 크기 측정 |
 | `.github/workflows/watch.yml` | 실제 저장소 감시 CI(손으로 돌릴 때만) |
 | `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1, 본문은 `vendor/fonts/OFL.txt`) |
+| `CHANGELOG.md` | 릴리스별 변경 내역과 호환성 안내 |
 | `THIRD-PARTY-NOTICES.md` | 라이선스 고지 (아래 "라이선스 고지") |
 | `scripts/third-party-notices.mjs` | `THIRD-PARTY-NOTICES.md` 만들기 |
 | `docs/DATA-SCHEMA.md` | 데이터 형식 |
 | `docs/BUILD-GUIDE.md` | 실제 저장소로 만드는 방법 |
 | `docs/OS-SUPPORT.md` | 지원 OS와 플랫폼별 참고 |
-| `docs/AGENT-PROMPT.md` | 다른 에이전트에게 줄 프롬프트 |
-| `docs/skill-draft/` | 스킬 초안 |
+| `docs/AGENT-PROMPT.md` | MCP `instructions`를 전달하지 않는 하네스의 에이전트에 붙여 넣는 프롬프트: 도구 선택, 답을 읽는 규칙, 리팩터링 검증 순서 |
+| `docs/skill-draft/` | 에이전트 스킬 초안(`repo-atlas/SKILL.md`): MCP 서버 띄우기, 리팩터링 순서, 해석 규칙, HTML 지도 명령 |
 | `docs/archive/` | 과거 개발 단계별 계획·결과·RCA 기록 |
 
 ## 템플릿을 고치면서 보기

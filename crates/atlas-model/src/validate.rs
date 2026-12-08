@@ -215,6 +215,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("meta", Ty::Obj("symbolMeta"), Optional),
             ("partial", Ty::Bool, Optional),
             ("semHash", STR, Optional),
+            ("semLines", U32, Optional),
             ("depHash", STR, Optional),
             ("signature", STR, Optional),
             ("metrics", Ty::Obj("functionMetrics"), Optional),
