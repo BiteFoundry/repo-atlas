@@ -2,9 +2,10 @@
 //! text, which is logged and goes into the agent's next prompt.
 //!
 //! What is specific to a cargo workspace is in [`Gate::check_build`], [`Gate::selected_tests`],
-//! [`Gate::all_tests`], [`Gate::build_bin`] and [`Gate::snapshot`].
+//! [`Gate::all_tests`], [`Gate::build_bin`] and [`Gate::snapshot`]; each has a branch for a C or C++
+//! repository ([`Gate::cpp`]), whose commands are in [`crate::cpp`].
 
-use crate::RunArgs;
+use crate::{RunArgs, cpp};
 use atlas_engine::{GraphDiffOptions, TestMatch, graph_diff};
 use atlas_model::Atlas;
 use atlas_model::schema::Test;
@@ -16,7 +17,7 @@ use std::process::Command;
 /// Characters of a failed command's output that are kept: its end, where cargo names the failure.
 const OUTPUT_TAIL: usize = 4000;
 /// The longest test filter that is passed to cargo.
-const COMMAND_LINE_MAX: usize = 24_000;
+pub const COMMAND_LINE_MAX: usize = 24_000;
 
 /// `cmd` as a shell runs it: `sh -c`, or `cmd /C` on Windows, where agents are `.cmd` wrappers.
 pub fn shell(cmd: &str) -> Command {
@@ -56,6 +57,8 @@ pub struct Gate<'a> {
     /// `--target-dir` as an absolute path
     pub target_dir: Option<PathBuf>,
     pub args: &'a RunArgs,
+    /// the atlas is of a C or C++ repository: cmake and ctest in place of cargo
+    pub cpp: bool,
 }
 
 /// One measurement: the compared number (smaller is better) and the peak resident memory.
@@ -72,6 +75,8 @@ pub enum Before {
     Binary(String, PathBuf),
     /// `--bench-cmd`: the command and its number
     Number(String, f64),
+    /// `--gbench`: the command and the number of each repetition
+    Gbench(String, Vec<f64>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -83,6 +88,9 @@ pub struct Bench {
     pub speedup_pct: f64,
     /// growth of the peak resident memory, when it was measured
     pub rss_pct: Option<f64>,
+    /// `--gbench`: the Mann-Whitney U p-value of the repetitions before against those after
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_value: Option<f64>,
 }
 
 impl Bench {
@@ -94,6 +102,7 @@ impl Bench {
             after: after.value,
             speedup_pct: (before.value - after.value) / before.value * 100.0,
             rss_pct: rss.map(|(b, a)| (a - b) / b * 100.0),
+            p_value: None,
         }
     }
 
@@ -104,11 +113,15 @@ impl Bench {
             after,
             speedup_pct,
             rss_pct,
+            p_value,
         } = self;
         if *speedup_pct < min_speedup_pct {
             return Err(format!(
                 "{metric} went from {before} to {after}: {speedup_pct:.2}% faster, and {min_speedup_pct}% is needed"
             ));
+        }
+        if let Some(noise) = p_value.and_then(cpp::noise) {
+            return Err(noise);
         }
         match (max_rss_pct, rss_pct) {
             (Some(max), Some(rss)) if *rss > max => Err(format!(
@@ -245,10 +258,25 @@ impl Gate<'_> {
     }
 
     fn check_build(&self) -> Result<(), String> {
+        if let (true, Some(cmd)) = (self.cpp, &self.args.build_cmd) {
+            return run(&mut self.at(shell(cmd))).map(drop);
+        }
+        if self.cpp {
+            let [configure, build] = cpp::cmake(&self.args.build_dir);
+            run(&mut self.at(configure))?;
+            return run(&mut self.at(build)).map(drop);
+        }
         run(&mut self.cargo(&["check", "--workspace", "--all-targets"])).map(drop)
     }
 
     fn selected_tests(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<(), String> {
+        if self.cpp {
+            // names ctest does not know (a test binary registered as one test): every test
+            return match run(&mut self.at(cpp::ctest(&self.args.build_dir, tests))) {
+                Err(e) if e.contains(cpp::NO_TESTS) => self.all_tests(),
+                result => result.map(drop),
+            };
+        }
         let version = self.cargo(&["nextest", "--version"]).output();
         let mut c = self.cargo(&[]);
         c.args(test_args(
@@ -260,11 +288,19 @@ impl Gate<'_> {
     }
 
     fn all_tests(&self) -> Result<(), String> {
+        if self.cpp {
+            return run(&mut self.at(cpp::ctest(&self.args.build_dir, &[]))).map(drop);
+        }
         run(&mut self.cargo(&["test", "--workspace"])).map(drop)
     }
 
-    /// The release build of the binary, where cargo leaves it.
+    /// The release build of the binary, where cargo leaves it. C and C++: the build, and `bin` in
+    /// the build folder.
     fn build_bin(&self, bin: &str) -> Result<PathBuf, String> {
+        if self.cpp {
+            self.check_build()?;
+            return Ok(self.wt.join(&self.args.build_dir).join(bin));
+        }
         run(&mut self.cargo(&["build", "--release", "--bin", bin]))?;
         let target = self
             .target_dir
@@ -280,6 +316,20 @@ impl Gate<'_> {
         run(&mut self.at(shell(&cmd)))?;
         let text = std::fs::read_to_string(out).map_err(|e| format!("{}: {e}", out.display()))?;
         Atlas::from_json(&text).map_err(|e| format!("{}: {e}", out.display()))
+    }
+
+    /// The atlas of a C or C++ worktree: `repo-atlas update` against the harness's `base.json` (the
+    /// file of `base`), its delta applied to `base` and written to `out`.
+    fn updated(&self, base: &Atlas, out: &Path) -> Result<Atlas, String> {
+        let delta = self.state.join("delta.json");
+        let cdb = cpp::compile_commands(self.args);
+        let cmd = cpp::update(&self.state.join("base.json"), &cdb, &delta);
+        run(&mut self.at(shell(&cmd)))?;
+        let read = std::fs::read_to_string(&delta).map_err(|e| format!("{}: {e}", delta.display()));
+        let head = cpp::apply(base, &read?)?;
+        let json = serde_json::to_string(&head).map_err(|e| e.to_string())?;
+        std::fs::write(out, json).map_err(|e| format!("{}: {e}", out.display()))?;
+        Ok(head)
     }
 
     /// Stage 0: something changed, nothing under a read-only prefix did (new files included), and
@@ -324,6 +374,10 @@ impl Gate<'_> {
     /// What stage 2 will compare with: the built binary copied where the next build does not
     /// overwrite it, or the bench command's number.
     pub fn before(&self) -> Result<Before, String> {
+        if let Some(cmd) = &self.args.gbench {
+            self.check_build()?;
+            return Ok(Before::Gbench(cmd.clone(), self.gbench(cmd)?));
+        }
         match (&self.args.bench_bin, &self.args.bench_cmd) {
             (Some(bin), _) => {
                 let built = self.build_bin(bin)?;
@@ -341,6 +395,7 @@ impl Gate<'_> {
     /// Stage 2: the changed code measured against `before`.
     pub fn stage2(&self, before: &Before) -> Result<Bench, String> {
         let [b, a] = match before {
+            Before::Gbench(cmd, b) => return Ok(cpp::bench(b, &self.gbench(cmd)?)),
             Before::Binary(bin, kept) => self.hyperfine(kept, &self.build_bin(bin)?)?,
             Before::Number(cmd, n) => [*n, self.bench_number(cmd)?].map(|value| Sample {
                 metric: "bench-cmd".into(),
@@ -349,6 +404,18 @@ impl Gate<'_> {
             }),
         };
         Ok(Bench::new(&b, &a))
+    }
+
+    /// Nine repetitions of the google/benchmark command, one number each.
+    fn gbench(&self, cmd: &str) -> Result<Vec<f64>, String> {
+        let out = self.state.join("gbench.json");
+        let cmd = format!(
+            "{cmd} --benchmark_repetitions=9 --benchmark_out=\"{}\" --benchmark_out_format=json",
+            out.display()
+        );
+        run(&mut self.at(shell(&cmd)))?;
+        let json = std::fs::read_to_string(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        cpp::gbench_samples(&json)
     }
 
     fn bench_number(&self, cmd: &str) -> Result<f64, String> {
@@ -393,13 +460,17 @@ impl Gate<'_> {
         strict: bool,
     ) -> Result<(Atlas, Vec<Value>), String> {
         self.all_tests()?;
-        let head = self.snapshot(out)?;
+        let head = if self.cpp {
+            self.updated(base, out)?
+        } else {
+            self.snapshot(out)?
+        };
         let violations = graph_gate(base, &head, strict)?;
         Ok((head, violations))
     }
 }
 
-pub const NO_BENCH: &str = "--mode perf needs --bench-bin or --bench-cmd";
+pub const NO_BENCH: &str = "--mode perf needs --bench-bin or --bench-cmd (C and C++: or --gbench)";
 
 #[cfg(test)]
 mod tests {
@@ -420,6 +491,7 @@ mod tests {
             state: &dir,
             target_dir: None,
             args: &args,
+            cpp: false,
         };
         gate.git(&["init", "-q"]).unwrap();
         assert_eq!(gate.changed_paths().unwrap_err(), "no file was changed");

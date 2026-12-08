@@ -4,7 +4,7 @@
 use crate::context::{Pack, pack};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
 use crate::triage::{Candidate, triage};
-use crate::{Mode, RunArgs, load_atlas};
+use crate::{Mode, RunArgs, cpp, load_atlas};
 use anyhow::{Context as _, Error};
 use atlas_model::Atlas;
 use serde_json::{Value, json};
@@ -70,7 +70,7 @@ fn verify(
 pub fn run(a: &RunArgs) -> anyhow::Result<()> {
     let perf = a.queue.mode == Mode::Perf;
     anyhow::ensure!(
-        !perf || a.bench_bin.is_some() || a.bench_cmd.is_some(),
+        !perf || a.bench_bin.is_some() || a.bench_cmd.is_some() || a.gbench.is_some(),
         NO_BENCH
     );
     let sidecar = a.queue.sidecar()?;
@@ -90,7 +90,7 @@ pub fn run(a: &RunArgs) -> anyhow::Result<()> {
         .arg(&wt)
         .arg("HEAD");
     gate::run(&mut add).map_err(Error::msg)?;
-    let gate = Gate {
+    let mut gate = Gate {
         wt: &wt,
         state: &state,
         target_dir: a
@@ -99,14 +99,20 @@ pub fn run(a: &RunArgs) -> anyhow::Result<()> {
             .map(std::path::absolute)
             .transpose()?,
         args: a,
+        cpp: false,
     };
-    let git = |args: &[&str]| gate.git(args).map_err(Error::msg);
 
     let base_file = state.join("base.json");
     let mut base = match &a.atlas {
-        Some(path) => load_atlas(path)?,
+        Some(path) => {
+            // base.json is the atlas of the last commit: what repo-atlas update compares with
+            fs::copy(path, &base_file).with_context(|| path.display().to_string())?;
+            load_atlas(path)?
+        }
         None => gate.snapshot(&base_file).map_err(Error::msg)?,
     };
+    gate.cpp = cpp::is_cpp(&base);
+    let git = |args: &[&str]| gate.git(args).map_err(Error::msg);
     let queue = triage(&base, a.queue.mode, sidecar.as_ref(), a.queue.limit)?;
     let log_file = state.join("log.jsonl");
     let mut log = File::options().create(true).append(true).open(&log_file)?;

@@ -25,6 +25,7 @@ repo-atlas mcp --data base=base.json --data head=head.json                      
 3. 코드 수정
 4. 개인 작업 공간 반영(C/C++): `repo-atlas update <base.json> <repo> --out <delta.json>`. 서버를 `mcp --delta <delta.json>`으로 띄워 두었으면 다음 호출부터 답에 반영되고, 답의 `snapshot.overlay.applied`로 확인한다
 5. 전후 불변식 검증: CLI `repo-atlas diff-data <base.json> <head.json> --expect refactor`(위반이면 종료 코드 1), 또는 MCP `atlas_graph_diff`에 `expect: "refactor"`. 여러 슬롯 서버에서는 `baseSnapshot`, `headSnapshot`으로 두 슬롯을 비교한다
+   - C/C++: head 파일 없이 4의 delta로 바로 비교한다: `repo-atlas diff-data <base.json> --delta <delta.json> --expect refactor`(다른 기준으로 만든 delta면 종료 코드 2)
 
 ## 해석 규칙
 

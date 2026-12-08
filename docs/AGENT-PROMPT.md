@@ -37,6 +37,7 @@ MCP `initialize` 답의 `instructions`를 모델에 전달하지 않는 하네�
 2. 수정 전: `atlas_impact`의 `counts`와 `risk`, 필요한 `section`(direct, transitive, commands, surfaces, tests). `atlas_symbol`로 시그니처와 재정의 관계, `atlas_refs`로 필드와 전역의 읽기·쓰기, `atlas_tests_for`로 돌릴 테스트
 3. 수정 후(C/C++): `repo-atlas update <base.json> <repo> --out <delta.json>`. 서버가 `mcp --delta <delta.json>`으로 떠 있으면 다음 호출부터 반영된다. `snapshot.overlay.applied: true`인지 본다
 4. 전후 비교: CLI `repo-atlas diff-data <base.json> <head.json> --expect refactor`(위반이면 종료 코드 1, 이름을 바꿨으면 `--renames`), 또는 MCP `atlas_graph_diff`에 `expect: "refactor"`(답의 `refactorCheck`, 이름을 바꿨으면 `renames`). `hasSemHash: true`면 `semChanged`, `depChanged`, `cosmeticOnly`로 뜻이 바뀐 함수를 가른다
+   - C/C++: head 파일 없이 3의 delta로 바로 비교한다: `repo-atlas diff-data <base.json> --delta <delta.json> --expect refactor`(다른 기준으로 만든 delta면 종료 코드 2)
 5. `atlas_tests_for`가 준 테스트를 실제로 돌린다. 그래프 검사는 테스트를 대신하지 않는다
 
 ## 오프라인 HTML 지도

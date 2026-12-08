@@ -10,6 +10,7 @@
 | 검사 | `repo-atlas validate <파일>` | 오류가 있으면 종료 코드 1 |
 | 비교 | `repo-atlas diff <파일> [--base <sha>] [--head <sha>]` | 판정, 영향받는 커맨드, 다시 돌릴 테스트. `--format json`은 10장 형식 |
 | 스냅샷 비교 | `repo-atlas diff-data <base 파일> <head 파일> [--format text\|json] [--renames <json>] [--expect refactor]` | 두 파일의 호출 그래프 차이: 함수(`added`, `removed`, `bodyChanged`, `semanticOnly`), 엣지, 커맨드 도달. 종료 코드 0, `--expect refactor` 위반이면 1, 못 읽으면 2 |
+| 스냅샷 비교 (delta) | `repo-atlas diff-data <base 파일> --delta <delta.json> [--format text\|json] [--renames <json>] [--expect refactor]` | head 파일 대신 `repo-atlas update`의 delta를 기준에 적용해 같은 비교를 함. 다른 기준으로 만든 delta면 종료 코드 2 |
 | 개인 작업 공간 | `repo-atlas update <기준 파일> <저장소> --out <delta.json>` | 기준 데이터와 지금 작업 트리의 차이만 담은 delta (12장). `repo-atlas mcp <기준 파일> --delta <delta.json>`이 기준 위에 얹어 답함 |
 | MCP 서버 | `repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>]`, 여러 데이터는 `repo-atlas mcp --data <이름>=<파일>…` | 에이전트가 쓰는 stdio MCP 서버. 도구 10개 (16장) |
 | 테스트 커버리지 | `repo-atlas ingest-coverage <파일> [--test <ID=PATH>]… [--input <파일\|폴더>] -o <coverage.json>` | 커버리지 사이드카 (14장). `mcp --coverage`가 읽음 |

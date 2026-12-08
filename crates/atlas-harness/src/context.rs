@@ -1,5 +1,6 @@
 //! One candidate's context pack: what the agent needs to know about the function, as Markdown.
 
+use crate::cpp;
 use crate::triage::Candidate;
 use anyhow::Context as _;
 use atlas_engine::{
@@ -105,7 +106,9 @@ pub fn pack(
             t.krate.as_deref().unwrap_or_default()
         )?;
     }
-    writeln!(out, "\n## Source of callers and callees\n")?;
+    writeln!(out)?;
+    out.push_str(&cpp::refs_section(atlas, id));
+    writeln!(out, "## Source of callers and callees\n")?;
     for g in near {
         let source = slice(root, g)?;
         if out.len() + source.len() <= CONTEXT_MAX_BYTES {
@@ -204,6 +207,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_pack_of_c_and_cpp_data_lists_the_symbols_the_function_references() {
+        let dir = temp("refs");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "void bump() {}\nvoid show() {}\n").unwrap();
+        let functions = [("bump", 1, "void bump() {}"), ("show", 2, "void show() {}")];
+        let mut a = atlas(&functions, &[], &[], &[]);
+        let p = pack(&a, &dir, &candidate("bump"), None).unwrap().unwrap();
+        assert!(!p.text.contains("## Symbols it references"), "{}", p.text);
+
+        a.repo.lang = Some("cpp".into());
+        let refs = serde_json::json!({
+            "symbols": [
+                {"symbol": "c:@S@Counter@FI@n", "name": "Counter::n", "kind": "field",
+                    "file": "include/counter.h", "line": 4},
+                {"symbol": "c:@S@Counter", "name": "Counter", "kind": "type",
+                    "file": "include/counter.h", "line": 2}],
+            "byFn": {
+                "bump": [{"sym": 0, "access": 3, "lines": [1]}, {"sym": 1}],
+                "show": [{"sym": 0, "access": 1}]}});
+        a.refs = Some(serde_json::from_value(refs).unwrap());
+        let p = pack(&a, &dir, &candidate("bump"), None).unwrap().unwrap();
+        let want = "## Symbols it references\n\n\
+            - field `Counter::n` (include/counter.h:4), read and written here; other functions using it: 1 (1 read, 0 write)\n\
+            - type `Counter` (include/counter.h:2); other functions using it: 0 (0 read, 0 write)\n\n\
+            ## Source of callers and callees\n";
+        assert!(p.text.contains(want), "{}", p.text);
+        // a function the index has nothing of gets no list
+        a.refs.as_mut().unwrap().by_fn.remove("bump");
+        let p = pack(&a, &dir, &candidate("bump"), None).unwrap().unwrap();
+        assert!(!p.text.contains("## Symbols it references"), "{}", p.text);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

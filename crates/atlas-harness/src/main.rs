@@ -4,10 +4,12 @@
 //! - [`triage`]: the candidate queue
 //! - [`context`]: one candidate's context pack, the body of the agent's prompt
 //! - [`gate`]: the four gates of a change
+//! - [`cpp`]: what the gates and the pack do for a C or C++ repository (`repo.lang` of the atlas)
 //! - [`ratchet`]: the worktree loop that commits or rolls back
 #![forbid(unsafe_code)]
 
 mod context;
+mod cpp;
 mod gate;
 mod ratchet;
 mod triage;
@@ -82,7 +84,7 @@ impl Queue {
 
 #[derive(Args)]
 pub struct RunArgs {
-    /// 대상 git 저장소 (cargo workspace). HEAD에서 worktree를 만들어 그 안에서만 고친다
+    /// 대상 git 저장소 (cargo workspace, 또는 repo.lang이 cpp인 데이터의 cmake 저장소). HEAD에서 worktree를 만들어 그 안에서만 고친다
     pub repo: PathBuf,
     /// HEAD의 atlas-data JSON 파일. 없으면 --atlas-cmd로 만든다
     #[arg(long)]
@@ -122,6 +124,18 @@ pub struct RunArgs {
     /// atlas-data를 만드는 명령. worktree에서 셸로 실행하고 뒤에 --out <파일>을 붙인다
     #[arg(long, default_value = "repo-atlas build .")]
     pub atlas_cmd: String,
+    /// C/C++: cmake 빌드 폴더 (worktree 기준). 없으면 cmake -S . -B <폴더>로 만든다
+    #[arg(long, default_value = "build")]
+    pub build_dir: PathBuf,
+    /// C/C++: repo-atlas update에 줄 컴파일 명령 파일. 기본은 <build-dir>/compile_commands.json
+    #[arg(long)]
+    pub compile_commands: Option<PathBuf>,
+    /// C/C++: cmake 구성과 빌드 대신 worktree에서 셸로 돌릴 빌드 명령
+    #[arg(long)]
+    pub build_cmd: Option<String>,
+    /// C/C++ --mode perf: google/benchmark 실행 명령. worktree에서 셸로 돌리며 뒤에 --benchmark_repetitions=9 --benchmark_out=<파일> --benchmark_out_format=json을 붙인다. 반복 9회를 고치기 전과 Mann-Whitney U(p < 0.05)로 비교한다
+    #[arg(long, conflicts_with_all = ["bench_bin", "bench_cmd"])]
+    pub gbench: Option<String>,
 }
 
 pub fn read(path: &Path) -> anyhow::Result<String> {

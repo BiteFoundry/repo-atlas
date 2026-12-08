@@ -71,6 +71,8 @@ struct Case {
     repo: PathBuf,
     /// the scripts, what they read and what the agent was sent (`prompt<N>.txt`)
     side: PathBuf,
+    /// what the harness's environment gets besides its own
+    env: Vec<(&'static str, std::ffi::OsString)>,
 }
 
 impl Case {
@@ -99,7 +101,11 @@ impl Case {
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-q", "-m", "start"]);
 
-        let case = Self { repo, side };
+        let case = Self {
+            repo,
+            side,
+            env: Vec::new(),
+        };
         let at = |file: &str| case.side.join(file).display().to_string();
         fs::write(case.side.join("n.txt"), "0\n").unwrap();
         for (n, ops) in steps.iter().enumerate() {
@@ -202,6 +208,7 @@ impl Case {
             &self.command("build"),
         ]);
         c.args(args)
+            .envs(self.env.iter().cloned())
             .env_remove("CARGO_TARGET_DIR")
             .output()
             .unwrap()
@@ -497,4 +504,275 @@ fn triage_prints_the_queue_as_json() {
             "functions a command reaches come first: {c}"
         );
     }
+}
+
+/// A cmake project without a compiler: its one ctest test, Demo.doubles, compares two files.
+const CMAKE: &str = "cmake_minimum_required(VERSION 3.20)\nproject(demo NONE)\nenable_testing()\n\
+    add_test(NAME Demo.doubles COMMAND ${CMAKE_COMMAND} -E compare_files \
+    ${CMAKE_SOURCE_DIR}/got.txt ${CMAKE_SOURCE_DIR}/want.txt)\n";
+
+fn runs(tool: &str) -> bool {
+    let out = Command::new(tool).arg("--version").output();
+    out.is_ok_and(|o| o.status.success())
+}
+
+/// [`Case::new`] made a C++ case: the repository is the cmake project of [`CMAKE`] with `files`, the
+/// atlas says `repo.lang` cpp and has `test` as the one test of demo::double, and `repo-atlas` on the
+/// PATH is a script that keeps its arguments (update-args.txt) and answers `update` with `delta`.
+/// None where cmake (on Windows also ninja, for a build folder of one configuration) is missing.
+fn cpp_case(
+    name: &str,
+    steps: &[Vec<Op>],
+    files: &[(&str, &str)],
+    test: &str,
+    delta: Value,
+) -> Option<Case> {
+    if !runs("cmake") || (cfg!(windows) && !runs("ninja")) {
+        eprintln!("SKIP: cmake(Windows는 ninja도)가 없어 C++ 하네스 사례 {name}을 건너뜀");
+        return None;
+    }
+    let mut case = Case::new(name, steps);
+    let common = [
+        ("CMakeLists.txt", CMAKE),
+        ("want.txt", "ok\n"),
+        ("got.txt", "ok\n"),
+    ];
+    for (file, content) in common.iter().chain(files) {
+        fs::write(case.repo.join(file), content).unwrap();
+    }
+    fs::write(case.repo.join(".gitignore"), "/build\n").unwrap();
+    git(&case.repo, &["add", "-A"]);
+    git(&case.repo, &["commit", "-q", "-m", "cmake"]);
+
+    let mut base: Value = serde_json::from_str(&atlas(0, true)).unwrap();
+    base["repo"]["lang"] = json!("cpp");
+    base["tests"] = json!([{"name": test, "crate": "demo", "entry": ["demo::double"]}]);
+    fs::write(case.side.join("base.json"), base.to_string()).unwrap();
+    fs::write(case.side.join("delta.json"), delta.to_string()).unwrap();
+    let at = |file: &str| case.side.join(file).display().to_string();
+    let (file, script) = if cfg!(windows) {
+        let script = format!(
+            "@echo off\r\n>>\"{}\" echo %*\r\ncopy /y \"{}\" %7 >nul\r\n",
+            at("update-args.txt"),
+            at("delta.json")
+        );
+        ("repo-atlas.cmd", script)
+    } else {
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\ncp \"{}\" \"$7\"\n",
+            at("update-args.txt"),
+            at("delta.json")
+        );
+        ("repo-atlas", script)
+    };
+    fs::write(case.side.join(file), script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(case.side.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut path = vec![case.side.clone()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    case.env.push(("PATH", std::env::join_paths(path).unwrap()));
+    if cfg!(windows) {
+        case.env.push(("CMAKE_GENERATOR", "Ninja".into()));
+    }
+    Some(case)
+}
+
+#[test]
+fn cpp_struct_mode_builds_with_cmake_falls_back_to_every_ctest_test_and_applies_the_update_delta() {
+    let good = format!("// tidy\n// tidy\n{LIB}");
+    // the atlas after the change: both functions two lines further down, the call kept
+    let moved: Value = serde_json::from_str(&atlas(2, true)).unwrap();
+    let delta = json!({"schema": "repo-atlas-delta/1", "base": {"functions": 2, "edges": 1},
+        "functions": moved["base"]["functions"]});
+    let steps = [
+        // candidate 1: a change that breaks the test, then the test's file put right
+        vec![
+            Op::Write("src/lib.rs", good.clone()),
+            Op::Write("got.txt", "bad\n".into()),
+        ],
+        vec![Op::Write("got.txt", "ok\n".into())],
+        // candidate 2
+        vec![Op::Write("notes.txt", "x\n".into())],
+    ];
+    // the atlas names a test ctest does not have, as when a test binary is registered whole
+    let Some(case) = cpp_case("cpp-struct", &steps, &[], "Gone.test", delta) else {
+        return;
+    };
+    let out = case.run(&["--mode", "struct", "--limit", "2", "--max-attempts", "2"]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.starts_with("2 of 2 candidates committed"),
+        "{stdout}"
+    );
+
+    let log = case.log();
+    let seen: Vec<_> = (log.iter())
+        .map(|e| (e["outcome"].as_str(), e["stage"].as_u64()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some("fail"), Some(1)),
+            (Some("commit"), None),
+            (Some("commit"), None)
+        ],
+        "{log:#?}"
+    );
+    assert!(log.iter().all(|e| e["selectedTests"] == 1), "{log:#?}");
+    // -R found no Gone.test, so every test ran, and Demo.doubles is the one that failed
+    let reason = log[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Demo.doubles") && !reason.contains("No tests were found"),
+        "{reason}"
+    );
+    assert_eq!(log[1]["violations"], json!([]));
+
+    // repo-atlas update ran once for each commit, against the harness's base.json
+    let args = fs::read_to_string(case.side.join("update-args.txt")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args.len(), 2, "{args:?}");
+    let cdb = Path::new("build").join("compile_commands.json");
+    for line in &args {
+        let want = [
+            format!("update \"{}\" . ", case.state("base.json").display()),
+            format!("--compile-commands \"{}\" ", cdb.display()),
+            format!("--out \"{}\"", case.state("delta.json").display()),
+        ];
+        assert!(want.iter().all(|w| line.contains(w.as_str())), "{line}");
+    }
+    // the applied delta is the base of the second candidate: its lines are the moved ones
+    let base: Value =
+        serde_json::from_str(&fs::read_to_string(case.state("base.json")).unwrap()).unwrap();
+    assert_eq!(base["repo"]["lang"], "cpp");
+    assert_eq!(base["base"]["functions"], moved["base"]["functions"]);
+    let third = case.prompt(3);
+    let (name, line) = if log[2]["candidate"] == "demo::double" {
+        ("double", 3)
+    } else {
+        ("helper", 7)
+    };
+    let heading = format!("### demo::{name} (src/lib.rs:{line}-{})", line + 2);
+    assert!(
+        third.contains(&heading),
+        "{heading:?} is missing from\n{third}"
+    );
+
+    let wt = case.worktree();
+    assert_eq!(git(&wt, &["rev-list", "--count", "HEAD"]), "4");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    assert_eq!(fs::read_to_string(wt.join("src/lib.rs")).unwrap(), good);
+    assert!(wt.join("build/CMakeCache.txt").exists());
+    assert_eq!(git(&case.repo, &["status", "--porcelain"]), "");
+    fs::remove_dir_all(case.repo.parent().unwrap()).unwrap();
+}
+
+/// A google/benchmark JSON file of these repetitions, with the aggregate rows it adds.
+fn gbench(times: &[f64]) -> String {
+    let mut rows: Vec<Value> = (times.iter().enumerate())
+        .map(|(i, t)| {
+            json!({"name": "BM_Double", "run_type": "iteration", "repetitions": times.len(),
+                "repetition_index": i, "real_time": t, "cpu_time": t, "time_unit": "ns"})
+        })
+        .collect();
+    for aggregate in ["mean", "median", "stddev"] {
+        rows.push(
+            json!({"name": format!("BM_Double_{aggregate}"), "run_type": "aggregate",
+            "aggregate_name": aggregate, "real_time": 1e9, "cpu_time": 1e9}),
+        );
+    }
+    json!({"context": {"num_cpus": 8}, "benchmarks": rows}).to_string()
+}
+
+#[test]
+fn cpp_perf_mode_reads_google_benchmark_and_drops_a_gain_within_the_noise() {
+    let before = gbench(&[80.0, 120.0, 90.0, 130.0, 100.0, 140.0, 85.0, 125.0, 110.0]);
+    let noisy = gbench(&[78.0, 118.0, 88.0, 128.0, 98.0, 95.0, 83.0, 123.0, 104.0]);
+    let fast = gbench(&[50.0, 51.0, 52.0, 53.0, 54.0, 55.0, 56.0, 57.0, 58.0]);
+    let steps = [
+        vec![Op::Write("gbench.json", noisy)],
+        vec![Op::Write("gbench.json", fast)],
+    ];
+    // the optimization dropped the call from double to helper
+    let delta = json!({"schema": "repo-atlas-delta/1", "base": {"functions": 2, "edges": 1},
+        "edges": {"demo::double": []}});
+    let files = [("gbench.json", before.as_str())];
+    let Some(case) = cpp_case("cpp-perf", &steps, &files, "Demo.doubles", delta) else {
+        return;
+    };
+    // stands for a google/benchmark binary: whatever its arguments, it writes the worktree's
+    // gbench.json where the harness asked for the output
+    let out = case.state("gbench.json").display().to_string();
+    let script = if cfg!(windows) {
+        format!("@type gbench.json >\"{out}\"\r\n")
+    } else {
+        format!("cat gbench.json > \"{out}\"\n")
+    };
+    fs::write(case.script("gbench"), script).unwrap();
+    let metrics = case.side.join("metrics.json");
+    let profile =
+        r#"{"schema": "repo-atlas-metrics/1", "profile": {"demo::double": {"selfPct": 70.0}}}"#;
+    fs::write(&metrics, profile).unwrap();
+    let out = case.run(&[
+        "--mode",
+        "perf",
+        "--limit",
+        "1",
+        "--max-attempts",
+        "2",
+        "--metrics",
+        metrics.to_str().unwrap(),
+        "--gbench",
+        &case.command("gbench"),
+    ]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.starts_with("1 of 1 candidates committed"),
+        "{stdout}"
+    );
+
+    let log = case.log();
+    assert_eq!(log.len(), 2, "{log:#?}");
+    assert_eq!(
+        (&log[0]["outcome"], &log[0]["stage"]),
+        (&json!("fail"), &json!(2)),
+        "{log:#?}"
+    );
+    // the medians of the nine iteration rows: the aggregate rows are not read
+    let bench = &log[0]["bench"];
+    assert_eq!(
+        (&bench["metric"], &bench["before"], &bench["after"]),
+        (&json!("gbench real_time"), &json!(110.0), &json!(98.0))
+    );
+    assert_eq!(
+        log[0]["reason"],
+        "the benchmark's change is within its noise: Mann-Whitney U p=0.402, and under 0.05 is needed"
+    );
+    assert_eq!(log[1]["outcome"], "commit", "{log:#?}");
+    assert_eq!(log[1]["bench"]["after"], 54.0);
+    assert!(log[1]["bench"]["pValue"].as_f64().unwrap() < 0.001);
+    // the lost call is listed, and does not fail an optimization
+    assert_eq!(
+        log[1]["violations"][0]["from"], "demo::double",
+        "{}",
+        log[1]
+    );
+    assert!(case.prompt(2).contains("within its noise"));
+    let wt = case.worktree();
+    assert_eq!(
+        git(&wt, &["log", "-1", "--format=%s"]),
+        "atlas-harness(perf): demo::double"
+    );
+    assert_eq!(git(&case.repo, &["status", "--porcelain"]), "");
+    fs::remove_dir_all(case.repo.parent().unwrap()).unwrap();
 }
