@@ -2279,6 +2279,12 @@ struct Placed<'a> {
     targets: &'a Targets,
 }
 
+/// Orders an edge's call sites by position and keeps one per position: the deepest in loops.
+fn merge_call_sites(v: &mut Vec<CallSite>) {
+    v.sort_by_key(|c| (c.line, c.col, std::cmp::Reverse(c.loop_depth)));
+    v.dedup_by_key(|c| (c.line, c.col));
+}
+
 /// One edge out of a function before the edge list: where it goes and how.
 struct Site {
     line: u32,
@@ -2288,6 +2294,7 @@ struct Site {
     inferred: bool,
     via: Option<String>,
     macro_name: Option<String>,
+    loop_depth: u32,
 }
 
 /// The edges each function's calls make, per-edge context transition rules for specialized
@@ -2394,6 +2401,7 @@ fn direct_sites(
                     inferred: c.inferred || dynamic,
                     via: None,
                     macro_name: c.macro_name.clone(),
+                    loop_depth: c.loop_depth,
                 });
                 // hubs count `call` edges, as Rust's do
                 if !dynamic {
@@ -2416,6 +2424,7 @@ fn direct_sites(
                             inferred: true,
                             via: None,
                             macro_name: None,
+                            loop_depth: c.loop_depth,
                         });
                     }
                 }
@@ -2454,6 +2463,7 @@ fn direct_sites(
                         inferred: true,
                         via: Some("implicit dtor".to_string()),
                         macro_name: None,
+                        loop_depth: 0,
                     };
                     if dtor.base_cleanup {
                         base_cleanups.push((from, site));
@@ -2638,6 +2648,7 @@ fn resolve_template_contexts<'b>(
                     inferred: true,
                     via: Some("template receiver".to_string()),
                     macro_name: None,
+                    loop_depth: 0,
                 });
             }
         }
@@ -2653,6 +2664,7 @@ fn resolve_template_contexts<'b>(
                     inferred: true,
                     via: Some("template receiver".to_string()),
                     macro_name: None,
+                    loop_depth: 0,
                 });
             }
         }
@@ -2807,7 +2819,7 @@ fn edge_list(
                 sites_by_to.entry(s.to).or_default().push(CallSite {
                     line: a.line,
                     col: (a.col > 0).then_some(a.col),
-                    loop_depth: None,
+                    loop_depth: (s.loop_depth > 0).then_some(s.loop_depth),
                 });
             }
             if s.kind == EdgeKind::Call
@@ -2826,8 +2838,7 @@ fn edge_list(
             }
         }
         for v in sites_by_to.values_mut() {
-            v.sort_by_key(|c| (c.line, c.col.unwrap_or(0)));
-            v.dedup();
+            merge_call_sites(v);
         }
         for s in list {
             let s = if matches!(s.kind, EdgeKind::Call | EdgeKind::Dyn) {
@@ -3173,6 +3184,7 @@ fn merge_mono_ir<'a>(
             inferred: e.inferred,
             via: e.via.clone(),
             macro_name: None,
+            loop_depth: 0,
         });
     }
     let Some(scan) = scan else {
@@ -3222,6 +3234,7 @@ fn merge_mono_ir<'a>(
                     inferred: !direct,
                     via: (!direct).then(|| "mono".to_string()),
                     macro_name: None,
+                    loop_depth: 0,
                 });
             }
         }
@@ -3765,6 +3778,7 @@ fn assemble(
             inferred: e.inferred,
             via: e.via.clone(),
             macro_name: None,
+            loop_depth: 0,
         });
     }
     report_sites(&mut report, &sites, unresolved_at, &recovered);
@@ -4307,6 +4321,24 @@ mod tests {
             Some(&["COMMON".to_string(), "VER=2".to_string()][..])
         );
         assert_eq!(fwd.define_sets, Some(2));
+    }
+
+    #[test]
+    fn merge_call_sites_keeps_the_deepest_loop_at_a_position() {
+        let site = |line, col, loop_depth| CallSite {
+            line,
+            col: Some(col),
+            loop_depth,
+        };
+        let mut v = vec![
+            site(7, 5, Some(1)),
+            site(3, 9, None),
+            site(7, 5, Some(2)),
+            site(7, 5, None),
+            site(3, 9, None),
+        ];
+        merge_call_sites(&mut v);
+        assert_eq!(v, vec![site(3, 9, None), site(7, 5, Some(2))]);
     }
 
     #[test]

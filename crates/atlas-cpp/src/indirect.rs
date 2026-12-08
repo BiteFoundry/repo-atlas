@@ -3266,6 +3266,7 @@ impl Collect<'_> {
                         recv_slot: None,
                         pending: Vec::new(),
                         macro_name: None,
+                        loop_depth: 0,
                     });
                 }
                 EntityVisitResult::Recurse
