@@ -1,0 +1,218 @@
+//! atlas-harness: picks refactoring or optimization candidates from atlas data, hands each one to
+//! an agent command inside a git worktree, and commits only what passes the gates.
+//!
+//! - [`triage`]: the candidate queue
+//! - [`context`]: one candidate's context pack, the body of the agent's prompt
+//! - [`gate`]: the four gates of a change
+//! - [`ratchet`]: the worktree loop that commits or rolls back
+#![forbid(unsafe_code)]
+
+mod context;
+mod gate;
+mod ratchet;
+mod triage;
+
+use anyhow::Context as _;
+use atlas_engine::MetricsSidecar;
+use atlas_model::Atlas;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(name = "atlas-harness", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+// Made once from the command line, so the size of Run (its many options) costs nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum Cmd {
+    /// atlas-data에서 고칠 후보 함수를 골라 JSON으로 출력한다
+    Triage {
+        /// atlas-data JSON 파일
+        atlas: PathBuf,
+        #[command(flatten)]
+        queue: Queue,
+    },
+    /// 후보마다 git worktree에서 에이전트를 돌리고, 게이트를 통과한 변경만 커밋한다
+    Run(RunArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Mode {
+    /// 구조 리팩터링: god_function, hub, duplicate 스멜과 hotspot 상위
+    Struct,
+    /// 성능 최적화: 프로파일 상위 함수와 nested_loop 스멜
+    Perf,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Struct => "struct",
+            Self::Perf => "perf",
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct Queue {
+    #[arg(long, value_enum)]
+    pub mode: Mode,
+    /// 프로파일 사이드카 (repo-atlas ingest가 만든 repo-atlas-metrics/1 JSON)
+    #[arg(long)]
+    pub metrics: Option<PathBuf>,
+    /// 후보 수
+    #[arg(long, default_value_t = 10)]
+    pub limit: usize,
+}
+
+impl Queue {
+    pub fn sidecar(&self) -> anyhow::Result<Option<MetricsSidecar>> {
+        let Some(path) = &self.metrics else {
+            return Ok(None);
+        };
+        let text = read(path)?;
+        let sidecar = MetricsSidecar::from_json(&text).map_err(anyhow::Error::msg);
+        Ok(Some(sidecar.with_context(|| path.display().to_string())?))
+    }
+}
+
+#[derive(Args)]
+pub struct RunArgs {
+    /// 대상 git 저장소 (cargo workspace). HEAD에서 worktree를 만들어 그 안에서만 고친다
+    pub repo: PathBuf,
+    /// HEAD의 atlas-data JSON 파일. 없으면 --atlas-cmd로 만든다
+    #[arg(long)]
+    pub atlas: Option<PathBuf>,
+    #[command(flatten)]
+    pub queue: Queue,
+    /// 에이전트 명령. 셸(sh -c, Windows는 cmd /C)로 worktree에서 실행하고 프롬프트를 표준 입력으로 준다: "claude -p", "codex exec -"
+    #[arg(long)]
+    pub agent_cmd: String,
+    /// 후보 하나에 에이전트를 돌리는 횟수
+    #[arg(long, default_value_t = 3)]
+    pub max_attempts: u32,
+    /// 이 접두사 아래 파일을 고치거나 새로 만들면 거부한다 (저장소 기준 경로, 여러 번 줄 수 있음)
+    #[arg(long)]
+    pub readonly_prefix: Vec<String>,
+    /// 선택 테스트 뒤에 셸로 돌릴 추가 검사 (clippy, miri 등)
+    #[arg(long)]
+    pub extra_check: Option<String>,
+    /// --mode perf: hyperfine으로 잴 cargo 바이너리 이름. 고치기 전과 후를 --release로 빌드해 비교한다
+    #[arg(long, conflicts_with = "bench_cmd")]
+    pub bench_bin: Option<String>,
+    /// --bench-bin에 넘길 인자
+    #[arg(long, default_value = "", requires = "bench_bin")]
+    pub bench_args: String,
+    /// --mode perf: hyperfine 대신 돌릴 벤치 명령. 고치기 전과 후에 한 번씩 돌려 출력의 마지막 숫자(작을수록 좋음)를 비교한다
+    #[arg(long)]
+    pub bench_cmd: Option<String>,
+    /// --mode perf: 이만큼(%) 빨라지지 않은 변경은 버린다
+    #[arg(long, default_value_t = 5.0)]
+    pub min_speedup_pct: f64,
+    /// --mode perf: 최대 RSS가 이만큼(%) 넘게 늘면 버린다. 안 주면 변화율을 기록만 한다
+    #[arg(long)]
+    pub max_rss_pct: Option<f64>,
+    /// cargo 빌드 폴더. 기본은 worktree 안의 target
+    #[arg(long)]
+    pub target_dir: Option<PathBuf>,
+    /// atlas-data를 만드는 명령. worktree에서 셸로 실행하고 뒤에 --out <파일>을 붙인다
+    #[arg(long, default_value = "repo-atlas build .")]
+    pub atlas_cmd: String,
+}
+
+pub fn read(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| path.display().to_string())
+}
+
+pub fn load_atlas(path: &Path) -> anyhow::Result<Atlas> {
+    Atlas::from_json(&read(path)?).with_context(|| path.display().to_string())
+}
+
+fn main() -> anyhow::Result<()> {
+    match Cli::parse().command {
+        Cmd::Triage { atlas, queue } => {
+            let atlas = load_atlas(&atlas)?;
+            let found = triage::triage(&atlas, queue.mode, queue.sidecar()?.as_ref(), queue.limit)?;
+            println!("{}", serde_json::to_string_pretty(&found)?);
+            Ok(())
+        }
+        Cmd::Run(args) => ratchet::run(&args),
+    }
+}
+
+#[cfg(test)]
+pub mod fixture {
+    use super::{Cli, Cmd, RunArgs};
+    use atlas_model::Atlas;
+    use clap::Parser;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+
+    /// A one-crate atlas whose functions (id, line, code) live in src/lib.rs. An edge is (from, to,
+    /// the loop depth of its call site); each of `tested` gets a test, each of `commands` a command.
+    pub fn atlas(
+        functions: &[(&str, u32, &str)],
+        edges: &[(&str, &str, u32)],
+        tested: &[&str],
+        commands: &[&str],
+    ) -> Atlas {
+        let functions: Vec<Value> = (functions.iter())
+            .map(|(id, line, code)| {
+                json!({"id": id, "crate": "t", "name": id, "file": "src/lib.rs", "line": line,
+                    "code": code, "hash": id, "endLine": line + code.lines().count() as u32 - 1})
+            })
+            .collect();
+        let edges: Vec<Value> = (edges.iter())
+            .map(|(from, to, depth)| {
+                let mut e = json!({"from": from, "to": to, "kind": "call"});
+                if *depth > 0 {
+                    e["sites"] = json!([{"line": 1, "loopDepth": depth}]);
+                }
+                e
+            })
+            .collect();
+        let tests: Vec<Value> = (tested.iter())
+            .map(|f| json!({"name": format!("tests::{f}"), "crate": "t", "entry": [f]}))
+            .collect();
+        let commands: Vec<Value> = (commands.iter())
+            .map(|r| json!({"id": r, "group": "CLI", "verb": "run", "label": r, "root": r}))
+            .collect();
+        Atlas::from_value(json!({
+            "schema": atlas_model::SCHEMA, "repo": {"name": "t"},
+            "crates": [{"id": "t", "name": "t"}],
+            "base": {"commit": {"sha": "0"}, "functions": functions, "edges": edges,
+                "commands": commands},
+            "tests": tests,
+        }))
+        .unwrap()
+    }
+
+    /// `run . --mode struct --agent-cmd true` plus `extra`.
+    pub fn run_args(extra: &[&str]) -> RunArgs {
+        let base = [
+            "atlas-harness",
+            "run",
+            ".",
+            "--mode",
+            "struct",
+            "--agent-cmd",
+            "true",
+        ];
+        match Cli::parse_from(base.iter().chain(extra)).command {
+            Cmd::Run(args) => args,
+            Cmd::Triage { .. } => unreachable!(),
+        }
+    }
+
+    /// A new empty folder under the system's temporary folder.
+    pub fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("atlas-harness-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}

@@ -193,6 +193,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-harness"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "atlas-engine",
+ "atlas-model",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "atlas-layout"
 version = "0.3.1"
 
