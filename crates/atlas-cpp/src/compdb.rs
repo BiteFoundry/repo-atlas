@@ -642,13 +642,48 @@ fn merge_export_pairs(variants: &mut Vec<Unit>, targets: &[Target]) {
 }
 
 /// Whether `s` (a STATIC_LIBRARY's command) and `d` (a SHARED_LIBRARY's, of the same file) compile
-/// the same code: their options are the same, and every macro they disagree on is an export macro
-/// (`*_EXPORTS`, `*_EXPORT`, `*_DLL`, `*_SHARED`, `*_STATIC`) the File API's compile group of that
-/// library defines, as `rocksdb` and `rocksdb-shared` differ in `ROCKSDB_DLL`,
-/// `ROCKSDB_LIBRARY_EXPORTS` and `rocksdb_shared_EXPORTS`. A `-D_DLL` from `/MD` is no group's.
+/// the same code: their options match ignoring `-fPIC`/`-fpic`, and every macro they disagree on is
+/// an export macro (`*_EXPORTS`, `*_EXPORT`, `*_DLL`, `*_SHARED`, `*_STATIC`). When File API
+/// targets are present, each differing macro must be declared by that library's compile group (so
+/// `/MD`'s `-D_DLL` is excluded). When no File API reply is present, `d` must add at least one
+/// `*_EXPORTS` or `*_EXPORT` macro.
 fn export_pair(s: &Unit, d: &Unit, targets: &[Target]) -> bool {
     let ((s_dir, s_options, s_macros), (d_dir, d_options, d_macros)) =
         (configuration(s), configuration(d));
+    let same_options = s_options
+        .iter()
+        .copied()
+        .filter(|&a| !matches!(a, "-fPIC" | "-fpic"))
+        .eq(d_options
+            .iter()
+            .copied()
+            .filter(|&a| !matches!(a, "-fPIC" | "-fpic")));
+    if s_dir != d_dir || !same_options {
+        return false;
+    }
+    let is_export = |k: &str| {
+        ["_EXPORTS", "_EXPORT", "_DLL", "_SHARED", "_STATIC"]
+            .iter()
+            .any(|x| k.ends_with(x))
+    };
+    let mut diffs = s_macros
+        .keys()
+        .chain(d_macros.keys())
+        .copied()
+        .filter(|k| s_macros.get(k) != d_macros.get(k));
+    if targets.is_empty() {
+        let mut has_shared_export = false;
+        let all_export = diffs.all(|k| {
+            if !s_macros.contains_key(k)
+                && d_macros.contains_key(k)
+                && (k.ends_with("_EXPORTS") || k.ends_with("_EXPORT"))
+            {
+                has_shared_export = true;
+            }
+            is_export(k)
+        });
+        return all_export && has_shared_export;
+    }
     let (s_groups, d_groups) = (
         group_defines(s, "STATIC_LIBRARY", targets),
         group_defines(d, "SHARED_LIBRARY", targets),
@@ -659,19 +694,13 @@ fn export_pair(s: &Unit, d: &Unit, targets: &[Target]) -> bool {
                 .any(|d| d.split_once('=').unwrap_or((d, "1")) == (k, v))
         })
     };
-    s_dir == d_dir
-        && s_options == d_options
-        && !s_groups.is_empty()
+    !s_groups.is_empty()
         && !d_groups.is_empty()
-        && (s_macros.keys().chain(d_macros.keys()))
-            .filter(|k| s_macros.get(*k) != d_macros.get(*k))
-            .all(|k| {
-                ["_EXPORTS", "_EXPORT", "_DLL", "_SHARED", "_STATIC"]
-                    .iter()
-                    .any(|x| k.ends_with(x))
-                    && s_macros.get(k).is_none_or(|v| declared(&s_groups, k, v))
-                    && d_macros.get(k).is_none_or(|v| declared(&d_groups, k, v))
-            })
+        && diffs.all(|k| {
+            is_export(k)
+                && s_macros.get(k).is_none_or(|v| declared(&s_groups, k, v))
+                && d_macros.get(k).is_none_or(|v| declared(&d_groups, k, v))
+        })
 }
 
 /// The File API compile definitions of `u`'s file in each target of `kind` whose object folder
@@ -1395,6 +1424,54 @@ mod tests {
         assert!(!pair(
             "app",
             &["cc", "-DFEATURE=1", "-DLIB_DLL", "-c", "a.cpp"]
+        ));
+        // Linux CMake adds -fPIC/-fpic to shared library objects
+        assert!(pair(
+            "lib-shared",
+            &[
+                "cc",
+                "-fPIC",
+                "-DFEATURE=1",
+                "-DLIB_DLL",
+                "-Dlib_shared_EXPORTS",
+                "-c",
+                "a.cpp"
+            ]
+        ));
+        // Without File API targets, fold only when d adds a *_EXPORTS/*_EXPORT macro
+        let shared = at(
+            "lib-shared",
+            &[
+                "cc",
+                "-fPIC",
+                "-DFEATURE=1",
+                "-DLIB_DLL",
+                "-Dlib_shared_EXPORTS",
+                "-c",
+                "a.cpp",
+            ],
+        );
+        assert!(export_pair(&s, &shared, &[]));
+        assert!(!export_pair(&shared, &s, &[]));
+        assert!(!export_pair(
+            &s,
+            &at("app", &["cc", "-DFEATURE=1", "-DLIB_DLL", "-c", "a.cpp"]),
+            &[]
+        ));
+        assert!(!export_pair(
+            &s,
+            &at(
+                "lib-shared",
+                &[
+                    "cc",
+                    "-fPIC",
+                    "-DFEATURE=2",
+                    "-Dlib_shared_EXPORTS",
+                    "-c",
+                    "a.cpp"
+                ]
+            ),
+            &[]
         ));
     }
 

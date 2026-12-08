@@ -490,6 +490,85 @@ int main() { plain(); competing(); exceptional(); param(G{}); }
 }
 
 #[test]
+fn nrvo_return_slot_survives_o2_without_lifetime_markers() {
+    atlas_cpp::libclang_available().expect("libclang must be available for C++ dtor tests");
+    let dir = temp("nrvo-o2");
+    let root = atlas_cpp::paths::simplify(std::fs::canonicalize(&dir).expect("canonical dir"));
+    let src = root.join("nrvo_o2.cpp");
+    std::fs::write(
+        &src,
+        r#"
+extern int compute(int a) noexcept;
+extern void drop() noexcept;
+struct G { int v = 0; G() {} ~G() { drop(); } };
+G with_local(int a) { G result; int n = compute(a); result.v = n; return result; }
+G competing(int a) { G result; G extra; int n = compute(a); result.v = n; return result; }
+int call(int (*cb)()) { return cb(); }
+int main() { with_local(1); competing(2); }
+"#,
+    )
+    .expect("write source");
+    let abs = atlas_cpp::paths::simplify(std::fs::canonicalize(&src).expect("canonical file"));
+    let abs_s = abs.display().to_string();
+    let cc = root.join("compile_commands.json");
+    std::fs::write(
+        &cc,
+        json!([{
+            "directory": root.display().to_string(),
+            "file": abs_s,
+            "arguments": ["clang++", "-std=c++17", "-O2", "-fexceptions", "-c", abs_s],
+        }])
+        .to_string(),
+    )
+    .expect("write compdb");
+    let built = atlas_cpp::build(&atlas_cpp::Options {
+        dir: root,
+        compile_commands: Some(cc),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: "dtor-fixture".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &Config::default(),
+    })
+    .expect("o2 nrvo build");
+    assert_eq!(
+        built.report.units_with_ir, 1,
+        "{:?}",
+        built.report.ir_errors
+    );
+    assert!(
+        find_edge(
+            &built.atlas.base.edges,
+            "dtor-fixture::with_local",
+            "dtor-fixture::G::~G"
+        )
+        .is_none(),
+        "NRVO return with trailing local must suppress dead ~G at -O2"
+    );
+    assert!(
+        find_edge(
+            &built.atlas.base.edges,
+            "dtor-fixture::competing",
+            "dtor-fixture::G::~G"
+        )
+        .is_some(),
+        "competing local must keep ~G at -O2"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn named_register_return_requires_private_flag_and_unique_cleanup_entry() {
     use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units, parse_unit_ir};
     let ir = r#"define i32 @make() !dbg !1 {

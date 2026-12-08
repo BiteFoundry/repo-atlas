@@ -241,7 +241,10 @@ fn an_overlay_shadows_sources_and_headers_for_ast_ir_and_cache() {
     assert_eq!(stats(&before), (0, 3, 3));
     assert!(pchs > 0, "the units share a PCH without an overlay");
     let edges = calls(&before);
-    assert!(edges.contains(&("call_a", "old_fn", None)), "{edges:?}");
+    assert!(
+        edges.contains(&("call_a", "old_fn", Some("macro:CALL_TARGET"))),
+        "{edges:?}"
+    );
     assert!(edges.contains(&("call_c", "old_fn", None)), "{edges:?}");
     assert!(
         edges.contains(&("via_ir", "old_fn", Some("mono"))),
@@ -249,19 +252,25 @@ fn an_overlay_shadows_sources_and_headers_for_ast_ir_and_cache() {
     );
     assert!(edges.iter().all(|e| e.1 != "new_fn"), "{edges:?}");
 
-    // b.cc reads nothing the overlay has: it is not parsed again. The others are, without PCH
+    // b.cc reads nothing the overlay has: it is not parsed again. The others are, sharing a PCH.
     let (after, pchs) = with(Some(&overlay));
     assert_eq!(stats(&after), (1, 2, 2));
-    assert_eq!(pchs, 0);
+    assert!(pchs > 0, "overlaid units still share a PCH");
     assert!(
         after.report.ir_errors.is_empty(),
         "{:?}",
         after.report.ir_errors
     );
     let edges = calls(&after);
-    assert!(edges.contains(&("call_a", "new_fn", None)), "{edges:?}");
+    assert!(
+        edges.contains(&("call_a", "new_fn", Some("macro:CALL_TARGET"))),
+        "{edges:?}"
+    );
     assert!(edges.contains(&("call_c", "fresh", None)), "{edges:?}");
-    assert!(edges.contains(&("fresh", "new_fn", None)), "{edges:?}");
+    assert!(
+        edges.contains(&("fresh", "new_fn", Some("macro:CALL_TARGET"))),
+        "{edges:?}"
+    );
     assert!(
         edges.contains(&("via_ir", "new_fn", Some("mono"))),
         "{edges:?}"

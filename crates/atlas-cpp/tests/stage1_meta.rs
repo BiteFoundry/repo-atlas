@@ -2,7 +2,9 @@
 //! and unresolved-indirect call counts per function (A3), every place of a call on its edge (C2),
 //! access / qualifiers / declaration / overridden methods (C3), summaries of banner comments (A8)
 //! and the `-resource-dir` every clang invocation shares (F3). Each test has its own cache folder.
-use atlas_cpp::parse::{Scope, Unit, clang_args_for_scope, detect_resource_dir};
+use atlas_cpp::parse::{
+    Scope, Unit, clang_args_for_scope, detect_resource_dir, probe_needs_resource_dir,
+};
 use atlas_cpp::{Built, Extra, Options, cache::Cache};
 use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, CallSite, Edge, EdgeKind, Function, Repo};
@@ -365,15 +367,13 @@ fn f3_resource_dir_is_added_once() {
         .len()
             == 1
     );
-    // otherwise the one of the clang beside libclang
+    // none in scope means no implicit injection in clang_args_for_scope; build_with decides once via probe
+    let args = clang_args_for_scope(&unit(&[]), &scope);
+    assert!(given(&args).is_empty(), "{args:?}");
     let detected = detect_resource_dir().expect("clang -print-resource-dir");
     assert!(detected.join("include").is_dir(), "{detected:?}");
-    let args = clang_args_for_scope(&unit(&[]), &scope);
     assert!(
-        args.ends_with(&[
-            "-resource-dir".to_string(),
-            detected.to_string_lossy().into_owned()
-        ]),
-        "{args:?}"
+        probe_needs_resource_dir(&unit(&["-nostdinc"])),
+        "probe must report missing stddef.h/stdarg.h under -nostdinc"
     );
 }

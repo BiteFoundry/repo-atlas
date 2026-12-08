@@ -223,6 +223,9 @@ impl Session<'_> {
         }
         let resource = self.scope.clang_resource_dir.as_deref();
         put(&resource.map(|d| d.to_string_lossy()).unwrap_or_default());
+        if self.scope.no_ir {
+            put("no_ir");
+        }
         if !self.scope.command_registrars.is_empty()
             || self.scope.app_vars.is_some()
             || self.scope.messages.is_some()

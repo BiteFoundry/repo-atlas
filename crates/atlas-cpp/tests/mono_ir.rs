@@ -612,3 +612,65 @@ int use_req() { return req(1) + brace(); }
         assert!(!edge(from, to), "{from} -/-> {to}: {edges:#?}");
     }
 }
+
+#[test]
+fn no_ir_skips_ir_marks_incomplete_and_isolates_cache() {
+    let dir = env::temp_dir().join(format!("atlas-cpp-no-ir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let src = r#"int hit(int x) { return x + 1; }
+template <class G> int call_it(G g) { return g(1); }
+int run() { return call_it([](int v) { return hit(v); }); }
+"#;
+    fs::write(dir.join("main.cpp"), src).unwrap();
+    let db = dir.join("compile_commands.json");
+    fs::write(
+        &db,
+        json!([{"directory": dir, "file": "main.cpp", "arguments": ["clang++", "-std=c++17", "-c", "main.cpp"]}]).to_string(),
+    )
+    .unwrap();
+    let config = Config::default();
+    let opts = options(&dir, db, &config);
+    let cache = Cache::open(&dir.join("cache")).unwrap();
+
+    let fast = atlas_cpp::build_with(
+        &opts,
+        &Extra {
+            cache: Some(&cache),
+            no_ir: true,
+            ..Extra::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fast.report.units_with_ir, 0);
+    assert!(!fast.report.ir_complete);
+    assert_eq!(fast.report.cache.as_ref().unwrap().stored, 1);
+
+    let full = atlas_cpp::build_with(
+        &opts,
+        &Extra {
+            cache: Some(&cache),
+            no_ir: false,
+            ..Extra::default()
+        },
+    )
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        full.report.cache.as_ref().unwrap().hits,
+        0,
+        "{:?}",
+        full.report
+    );
+    assert_eq!(full.report.units_with_ir, 1, "{:?}", full.report);
+    assert!(full.report.ir_complete);
+    assert!(
+        full.atlas
+            .base
+            .edges
+            .iter()
+            .any(|e| e.from.ends_with("::run") && e.to.ends_with("::hit")),
+        "{:?}",
+        full.atlas.base.edges
+    );
+}

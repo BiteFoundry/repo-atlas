@@ -11,7 +11,6 @@ use atlas_model::schema::RefKind;
 use clang::{Entity, EntityKind as K, Type, TypeKind};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
 
 const READ: u8 = 1;
 const WRITE: u8 = 2;
@@ -19,10 +18,10 @@ const WRITE: u8 = 2;
 /// The references of one translation unit: its symbol table and what finds a symbol again.
 pub(crate) struct Refs<'a, 'tu> {
     scope: &'a Scope,
-    /// file path as clang gives it → relative path (None: outside the repository)
-    files: HashMap<PathBuf, Option<String>>,
-    /// file → (line, expansion) of the macros expanded in it, by line
-    macros: HashMap<PathBuf, Vec<(u32, Entity<'tu>)>>,
+    /// clang file unique ID → relative path (None: outside the repository)
+    files: HashMap<(u64, u64, u64), Option<String>>,
+    /// file unique ID → (line, expansion) of the macros expanded in it, by line
+    macros: HashMap<(u64, u64, u64), Vec<(u32, Entity<'tu>)>>,
     /// a referenced entity → its place in `symbols` (None: not a repository symbol)
     targets: HashMap<Entity<'tu>, Option<u32>>,
     /// cached canonical key (USR or name) for `semHash` reference hashing
@@ -186,11 +185,14 @@ fn argument_access<'tu>(call: &Entity<'tu>) -> Vec<(Entity<'tu>, u8)> {
 }
 
 impl<'a, 'tu> Refs<'a, 'tu> {
-    /// `macros`: the expansions written in repository files, with the file and line of each.
-    pub(crate) fn new(scope: &'a Scope, expansions: Vec<(PathBuf, u32, Entity<'tu>)>) -> Self {
-        let mut macros: HashMap<PathBuf, Vec<(u32, Entity<'tu>)>> = HashMap::new();
-        for (path, line, e) in expansions {
-            macros.entry(path).or_default().push((line, e));
+    /// `macros`: the expansions written in repository files, with the file ID and line of each.
+    pub(crate) fn new(
+        scope: &'a Scope,
+        expansions: Vec<((u64, u64, u64), u32, Entity<'tu>)>,
+    ) -> Self {
+        let mut macros: HashMap<(u64, u64, u64), Vec<(u32, Entity<'tu>)>> = HashMap::new();
+        for (file, line, e) in expansions {
+            macros.entry(file).or_default().push((line, e));
         }
         for list in macros.values_mut() {
             list.sort_by_key(|(line, _)| *line);
@@ -210,12 +212,13 @@ impl<'a, 'tu> Refs<'a, 'tu> {
     /// Where `e` is written, when in a repository file: the relative path and the line.
     fn place(&mut self, e: &Entity) -> Option<(String, u32)> {
         let loc = e.get_location()?.get_expansion_location();
-        let file = self
+        let file = loc.file?;
+        let shown = self
             .files
-            .entry(loc.file?.get_path())
-            .or_insert_with_key(|p| self.scope.relative(p))
+            .entry(file.get_id())
+            .or_insert_with(|| self.scope.relative(&file.get_path()))
             .clone()?;
-        Some((file, loc.line))
+        Some((shown, loc.line))
     }
 
     fn intern(&mut self, s: RawRefSymbol) -> u32 {
@@ -491,7 +494,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         let file = e
             .get_location()
             .and_then(|l| l.get_expansion_location().file)
-            .map(|f| f.get_path());
+            .map(|f| f.get_id());
         let expanded: Vec<(u32, Entity<'tu>)> = file
             .and_then(|f| self.macros.get(&f))
             .map(|list| {

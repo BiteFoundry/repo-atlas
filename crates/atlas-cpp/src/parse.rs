@@ -54,9 +54,12 @@ pub struct Scope {
     /// generated Clang `-ivfsoverlay` YAML path for the active overlay
     #[serde(default)]
     pub vfs_overlay: Option<PathBuf>,
-    /// explicit or auto-detected Clang builtin resource directory (`-resource-dir`)
+    /// explicit or probed Clang builtin resource directory (`-resource-dir`)
     #[serde(default)]
     pub clang_resource_dir: Option<PathBuf>,
+    /// skip second-pass Clang LLVM IR (`mono_ir`) compilation for faster AST-only indexing
+    #[serde(default)]
+    pub no_ir: bool,
     /// optional comment labels prioritized for function summaries
     #[serde(default)]
     pub summary_labels: Option<Vec<String>>,
@@ -461,7 +464,10 @@ pub struct Tu {
 impl Tu {
     /// `callback`: the unit hands a repository callable to a standard algorithm's template.
     fn needs_ir(&self, scope: &Scope, callback: bool) -> bool {
-        !self.missing_include && self.error_count == 0 && self.wants_ir(scope, callback)
+        !scope.no_ir
+            && !self.missing_include
+            && self.error_count == 0
+            && self.wants_ir(scope, callback)
     }
 
     /// The unit has evidence only IR resolves, whether or not it compiled cleanly.
@@ -603,15 +609,63 @@ pub fn clang_args_for_scope(unit: &Unit, scope: &Scope) -> Vec<String> {
     if !args
         .iter()
         .any(|a| a == "-resource-dir" || a.starts_with("-resource-dir="))
-        && let Some(dir) = scope
-            .clang_resource_dir
-            .clone()
-            .or_else(detect_resource_dir)
+        && let Some(dir) = &scope.clang_resource_dir
     {
         args.push("-resource-dir".into());
         args.push(dir.to_string_lossy().into_owned());
     }
     args
+}
+
+/// Checks once whether libclang can resolve `<stddef.h>` and `<stdarg.h>` with `sample`'s flags
+/// without injecting `-resource-dir`. Returns `true` when those builtin headers are missing.
+pub fn probe_needs_resource_dir(sample: &Unit) -> bool {
+    let _guard = crate::lock();
+    let Ok(clang) = Clang::new() else {
+        return true;
+    };
+    let raw = clang_args(sample);
+    let mut args = Vec::with_capacity(raw.len());
+    let mut it = raw.into_iter();
+    while let Some(a) = it.next() {
+        if matches!(a.as_str(), "-include" | "-imacros" | "-include-pch") {
+            let _ = it.next();
+        } else if !a.starts_with("-include") && !a.starts_with("-imacros") {
+            args.push(a);
+        }
+    }
+    let ext = sample
+        .file
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("cpp");
+    let probe =
+        std::env::temp_dir().join(format!("atlas-resource-probe-{}.{ext}", std::process::id()));
+    if std::fs::write(&probe, "#include <stddef.h>\n#include <stdarg.h>\n").is_err() {
+        return true;
+    }
+    let index = Index::new(&clang, false, false);
+    let parsed = index
+        .parser(&probe)
+        .arguments(&args)
+        .keep_going(true)
+        .parse();
+    let _ = std::fs::remove_file(&probe);
+    let Ok(parsed) = parsed else {
+        return true;
+    };
+    parsed.get_diagnostics().into_iter().any(|d| {
+        use clang::diagnostic::Severity;
+        if !matches!(d.get_severity(), Severity::Error | Severity::Fatal) {
+            return false;
+        }
+        let text = d.get_text().to_lowercase();
+        (text.contains("stddef.h") || text.contains("stdarg.h"))
+            && ["file not found", "cannot open", "no such file"]
+                .iter()
+                .any(|w| text.contains(w))
+    })
 }
 
 /// What `clang -print-resource-dir` says, for the clang beside libclang; asked once.
@@ -735,10 +789,10 @@ impl Parser {
         // where a macro written in a repository file starts expanding → its name (A5); the
         // outermost of nested expansions comes first and is kept
         let mut macro_expansions = HashMap::new();
-        let mut macro_files: HashMap<PathBuf, bool> = HashMap::new();
+        let mut macro_files: HashMap<(u64, u64, u64), bool> = HashMap::new();
         // every macro expansion written in a repository file, for the references (C1)
         let mut expansions = Vec::new();
-        for child in root.get_children() {
+        root.visit_children(|child, _| {
             match child.get_kind() {
                 EntityKind::InclusionDirective => {
                     if let Some(source) = child
@@ -751,22 +805,24 @@ impl Parser {
                 }
                 EntityKind::MacroExpansion => {
                     if let Some(exp) = child.get_location().map(|l| l.get_expansion_location())
-                        && let Some(path) = exp.file.map(|f| f.get_path())
-                        && let Some(name) = child.get_name()
+                        && let Some(file) = exp.file
+                        && let id = file.get_id()
                         && *macro_files
-                            .entry(path.clone())
-                            .or_insert_with_key(|p| scope.relative(p).is_some())
+                            .entry(id)
+                            .or_insert_with(|| scope.relative(&file.get_path()).is_some())
+                        && let Some(name) = child.get_name()
                     {
-                        expansions.push((path.clone(), exp.line, child));
+                        expansions.push((id, exp.line, child));
                         macro_expansions
-                            .entry((path, exp.line, exp.column))
+                            .entry((id, exp.line, exp.column))
                             .or_insert(name);
                     }
                 }
                 EntityKind::MacroDefinition => {}
                 _ => decls.push(child),
             }
-        }
+            EntityVisitResult::Continue
+        });
         tu.c = is_c(&unit.file, &args);
         tu.vendored = crate::vendored::libraries_in(&decls, scope);
         let mut w = Walker {
@@ -780,6 +836,7 @@ impl Parser {
             unresolved: Vec::new(),
             macro_expansions,
             refs: crate::refs::Refs::new(scope, expansions),
+            user_destructors: HashMap::new(),
         };
         // Base specializations bind typed lambda parameters even without a direct caller.
         let mut functions = Vec::new();
@@ -864,10 +921,15 @@ fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], driver: &Path) -> std::i
             "-S",
             "-emit-llvm",
             "-gline-tables-only",
-            // Keep complete-object constructors/destructors visible to the IR call graph.
+            // Keep complete-object constructors/destructors visible to the IR call graph, and keep
+            // the compile command's -O* macros (for PCH compatibility) without running LLVM passes
+            // or emitting lifetime markers that break NRVO dead-destructor matching.
             "-Xclang",
             "-mno-constructor-aliases",
-            "-O0",
+            "-Xclang",
+            "-disable-llvm-optzns",
+            "-Xclang",
+            "-disable-lifetime-markers",
             "-w",
             "-Wno-error",
             "-o",
@@ -989,10 +1051,13 @@ fn includes(
     (out, missing)
 }
 
+/// Unique clang file identity (`clang_getFileUniqueID`).
+pub(crate) type FileId = (u64, u64, u64);
+
 struct Walker<'a, 'tu> {
     scope: &'a Scope,
-    /// file path as clang gives it → relative path (None: outside or excluded)
-    files: HashMap<PathBuf, Option<String>>,
+    /// clang file unique ID → relative path (None: outside or excluded)
+    files: HashMap<FileId, Option<String>>,
     tu: &'a mut Tu,
     /// cached template receiver/forwarding metadata per primary template USR
     template_infos: HashMap<String, TemplateInfo<'tu>>,
@@ -1002,10 +1067,12 @@ struct Walker<'a, 'tu> {
     external_template_cb: bool,
     /// where the calls of the function being read stay unresolved (`Def::unresolved_at`)
     unresolved: Vec<At>,
-    /// (file, line, column) where a macro written in the repository expands → its name (A5)
-    macro_expansions: HashMap<(PathBuf, u32, u32), String>,
+    /// (file unique ID, line, column) where a macro written in the repository expands → its name (A5)
+    macro_expansions: HashMap<(FileId, u32, u32), String>,
     /// the repository symbols the functions name, and their semantic hashes (C1, C5)
     refs: crate::refs::Refs<'a, 'tu>,
+    /// cached user-declared destructor USR per class entity
+    user_destructors: HashMap<Entity<'tu>, Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1084,15 +1151,15 @@ pub(crate) fn visit_decls<'tu>(
     scope: &Scope,
     mut visit: impl FnMut(Entity<'tu>),
 ) {
-    let mut system_in_repo: HashMap<PathBuf, bool> = HashMap::new();
+    let mut system_in_repo: HashMap<(u64, u64, u64), bool> = HashMap::new();
     let mut enter = |e: Entity<'tu>| {
         if is_container(e.get_kind()) {
             match e.get_location() {
                 Some(l) if l.is_in_system_header() => {
                     let in_repo = l.get_expansion_location().file.is_some_and(|f| {
                         *system_in_repo
-                            .entry(f.get_path())
-                            .or_insert_with_key(|p| scope.shown(p).is_some())
+                            .entry(f.get_id())
+                            .or_insert_with(|| scope.shown(&f.get_path()).is_some())
                     });
                     if in_repo {
                         EntityVisitResult::Recurse
@@ -1141,10 +1208,10 @@ impl<'tu> Walker<'_, 'tu> {
     }
 
     fn file_ref(&mut self, e: &Entity) -> Option<&str> {
-        let path = e.get_location()?.get_expansion_location().file?.get_path();
+        let file = e.get_location()?.get_expansion_location().file?;
         self.files
-            .entry(path)
-            .or_insert_with_key(|path| self.scope.shown(path))
+            .entry(file.get_id())
+            .or_insert_with(|| self.scope.shown(&file.get_path()))
             .as_deref()
     }
 
@@ -1160,12 +1227,13 @@ impl<'tu> Walker<'_, 'tu> {
         }
         let loc = expr.get_location()?;
         let (exp, fl) = (loc.get_expansion_location(), loc.get_file_location());
-        let path = exp.file?.get_path();
-        if (exp.line, exp.column) != (fl.line, fl.column) || fl.file?.get_path() != path {
+        let id = exp.file?.get_id();
+        if (exp.line, exp.column) != (fl.line, fl.column) || fl.file.map(|f| f.get_id()) != Some(id)
+        {
             return None;
         }
         self.macro_expansions
-            .get(&(path, exp.line, exp.column))
+            .get(&(id, exp.line, exp.column))
             .cloned()
     }
 
@@ -2253,10 +2321,10 @@ impl<'tu> Walker<'_, 'tu> {
     /// class each belongs to: a class's own, else (an implicit one) its bases' and members'; and
     /// the smart pointer fields those implicit ones destroy.
     #[allow(clippy::type_complexity)]
-    fn destructors_run<'e>(
+    fn destructors_run(
         &mut self,
-        mut stack: Vec<Entity<'e>>,
-    ) -> (Vec<(Entity<'e>, String)>, Vec<Entity<'e>>) {
+        mut stack: Vec<Entity<'tu>>,
+    ) -> (Vec<(Entity<'tu>, String)>, Vec<Entity<'tu>>) {
         let mut seen = HashSet::new();
         let (mut found, mut handles) = (Vec::new(), Vec::new());
         while let Some(owner) = stack.pop() {
@@ -2275,17 +2343,22 @@ impl<'tu> Walker<'_, 'tu> {
 
     /// Finds the user-declared (non-defaulted, non-deleted) destructor declared directly on
     /// concrete class `class` (or its primary class template), when declared in the repository.
-    fn user_destructor(&mut self, class: Entity) -> Option<String> {
-        let def = class.get_definition().unwrap_or(class);
-        let dtor = find_destructor(def).or_else(|| {
-            let primary = origin(def);
-            (primary != def).then(|| find_destructor(primary)).flatten()
-        })?;
-        let dtor = origin(dtor);
-        if !self.in_repo(&dtor) {
-            return None;
+    fn user_destructor(&mut self, class: Entity<'tu>) -> Option<String> {
+        if let Some(cached) = self.user_destructors.get(&class) {
+            return cached.clone();
         }
-        dtor.get_usr().map(|u| u.0)
+        let def = class.get_definition().unwrap_or(class);
+        let usr = find_destructor(def)
+            .or_else(|| {
+                let primary = origin(def);
+                (primary != def).then(|| find_destructor(primary)).flatten()
+            })
+            .and_then(|dtor| {
+                let dtor = origin(dtor);
+                self.in_repo(&dtor).then(|| dtor.get_usr().map(|u| u.0))?
+            });
+        self.user_destructors.insert(class, usr.clone());
+        usr
     }
 }
 

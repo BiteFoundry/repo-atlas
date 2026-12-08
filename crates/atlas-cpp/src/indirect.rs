@@ -4932,6 +4932,7 @@ mod tests {
         let file = root.join("a.cpp");
         let scope = Scope {
             root: root.clone(),
+            clang_resource_dir: crate::parse::detect_resource_dir(),
             ..Scope::default()
         };
         let unit = crate::parse::Unit {

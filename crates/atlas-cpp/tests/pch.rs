@@ -204,12 +204,13 @@ static int chosen(void) { return 0; }
     assert!(cold.report.ir_complete, "{:?}", cold.report);
     assert_eq!(cold.report.cache.as_ref().unwrap().stored, files.len());
     let (generated, consumers) = compiles(&log);
-    assert_eq!(generated.len(), 2);
+    assert_eq!(generated.len(), 3);
     assert!(generated.iter().all(|pch| !Path::new(pch).exists()));
     for file in &files {
         let expected = match *file {
-            "main.cc" | "one.cc" | "two.cc" => Some(&generated[0]),
-            "minority.cc" | "second.cc" => Some(&generated[1]),
+            "fast1.cc" | "fast2.cc" => Some(&generated[0]),
+            "main.cc" | "one.cc" | "two.cc" => Some(&generated[1]),
+            "minority.cc" | "second.cc" => Some(&generated[2]),
             _ => None,
         };
         assert_eq!(

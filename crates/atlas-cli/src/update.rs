@@ -49,6 +49,9 @@ pub(crate) struct UpdateArgs {
     /// clang에 넘길 -resource-dir
     #[arg(long)]
     clang_resource_dir: Option<PathBuf>,
+    /// Clang LLVM IR 2차 컴파일(mono_ir)을 생략한다 (기준 빌드와 같은 값으로 줄 것)
+    #[arg(long)]
+    no_ir: bool,
 }
 
 pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
@@ -94,6 +97,7 @@ pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure>
             path_map: a.path_map,
             overlay: a.overlay,
             clang_resource_dir: a.clang_resource_dir,
+            no_ir: a.no_ir,
             shard: None,
         },
     )?;

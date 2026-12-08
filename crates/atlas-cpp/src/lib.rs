@@ -308,7 +308,7 @@ pub fn libclang_version() -> Result<String, String> {
 }
 
 /// One libclang per process (the clang crate's rule): parsing in this process takes turns.
-fn lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -980,6 +980,8 @@ pub struct Extra<'a> {
     pub path_map: Vec<String>,
     pub overlay: Option<PathBuf>,
     pub clang_resource_dir: Option<PathBuf>,
+    /// Skip second-pass Clang LLVM IR (`mono_ir`) compilation (`--no-ir`).
+    pub no_ir: bool,
     /// Optional cache-warming shard `(k, n)` where `0 <= k < n`: parses only units with
     /// `i % n == k` into `cache` and returns an empty atlas without running `assemble` (B4).
     pub shard: Option<(usize, usize)>,
@@ -1024,9 +1026,8 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let clang_resource_dir = extra
         .clang_resource_dir
         .clone()
-        .or_else(|| cpp.clang_resource_dir.as_deref().map(PathBuf::from))
-        .or_else(parse::detect_resource_dir);
-    let scope = Scope {
+        .or_else(|| cpp.clang_resource_dir.as_deref().map(PathBuf::from));
+    let mut scope = Scope {
         root: root.clone(),
         exclude,
         generated: cpp
@@ -1039,6 +1040,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         overlay,
         vfs_overlay: overlay_vfs.yaml_path().map(Path::to_path_buf),
         clang_resource_dir,
+        no_ir: extra.no_ir,
         summary_labels: cpp.summary_labels.clone(),
         command_registrars: cpp.command_registrars.clone(),
         app_vars: cpp.app_vars.clone(),
@@ -1071,6 +1073,9 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
             cc.display(),
             root.display()
         );
+    }
+    if scope.clang_resource_dir.is_none() && parse::probe_needs_resource_dir(&units[0].1) {
+        scope.clang_resource_dir = parse::detect_resource_dir();
     }
     phase(&mut timings, "compdb", t.elapsed());
     if let (Some((k, n)), Some(cache)) = (extra.shard, extra.cache) {
@@ -2984,7 +2989,7 @@ fn merge_mono_ir<'a>(
     indirect: &[indirect::Found],
     unresolved_at: &IndexMap<String, usize>,
 ) -> HashSet<(&'a str, u32)> {
-    use atlas_extract::mono_ir::{DebugIndex, Lang, Scan, contract_units};
+    use atlas_extract::mono_ir::{DebugIndex, Lang, Scan, contract_units, contract_units_filtered};
 
     // each unresolved place in the graph functions around it: (function, line)
     let mut by_file = HashMap::<&str, Vec<usize>>::new();
@@ -3036,10 +3041,10 @@ fn merge_mono_ir<'a>(
             Some((u, tu.file.clone(), ir))
         })
         .collect();
-    let run_scan = |irs: &[atlas_extract::mono_ir::UnitIr], keep: &dyn Fn(usize) -> bool| -> Scan {
-        let kept_fns: Vec<usize> = (0..p.merged.len())
-            .filter(|&i| c2.graph(i) && keep(i))
-            .collect();
+    let scan = if unit_irs.is_empty() {
+        None
+    } else {
+        let kept_fns: Vec<usize> = (0..p.merged.len()).filter(|&i| c2.graph(i)).collect();
         let mut index = DebugIndex::new_cpp(kept_fns.iter().map(|&i| {
             let m = &p.merged[i];
             (
@@ -3076,22 +3081,21 @@ fn merge_mono_ir<'a>(
                 .iter()
                 .filter_map(|&(i, line)| Some((*ord_of.get(&i)?, line))),
         );
-        contract_units(irs, &index, Lang::Cpp)
-    };
-    let scan = if unit_irs.is_empty() {
-        None
-    } else if multi_files.is_empty() {
-        let irs: Vec<_> = unit_irs.into_iter().map(|(_, _, ir)| ir).collect();
-        Some(run_scan(&irs, &|_| true))
-    } else {
-        let mut merged_scan: Option<Scan> = None;
-        for (u, tu_file, ir) in unit_irs {
-            let part = run_scan(std::slice::from_ref(&ir), &|i| {
+        if multi_files.is_empty() {
+            let irs: Vec<_> = unit_irs.into_iter().map(|(_, _, ir)| ir).collect();
+            Some(contract_units(&irs, &index, Lang::Cpp))
+        } else {
+            let meta: Vec<(usize, String)> =
+                unit_irs.iter().map(|(u, f, _)| (*u, f.clone())).collect();
+            let irs: Vec<_> = unit_irs.into_iter().map(|(_, _, ir)| ir).collect();
+            let parts = contract_units_filtered(&irs, &index, Lang::Cpp, |idx, fn_ord| {
+                let (u, ref tu_file) = meta[idx];
+                let i = kept_fns[fn_ord];
                 let m = &p.merged[i];
                 if !multi_files.contains(m.def.file.as_str()) {
                     return true;
                 }
-                if m.def.file == tu_file {
+                if m.def.file == *tu_file {
                     m.units.contains(&u)
                 } else {
                     p.unit_owners[u]
@@ -3099,34 +3103,37 @@ fn merge_mono_ir<'a>(
                         .any(|&t| linked.get(t).is_some_and(|l| l.contains(&p.target_of[i])))
                 }
             });
-            let Some(acc) = merged_scan.as_mut() else {
-                merged_scan = Some(part);
-                continue;
-            };
-            acc.pairs.extend(part.pairs);
-            for (id, lines) in part.call_sites {
-                let dest = acc.call_sites.entry(id).or_default();
-                for (line, site) in lines {
-                    let entry = dest.entry(line).or_default();
-                    entry.targets.extend(site.targets);
-                    entry.incomplete |= site.incomplete;
-                }
-            }
-            for id in part.defined_ids {
-                let part_dead = part.dead_nrvo.get(&id);
-                if acc.defined_ids.insert(id.clone()) {
-                    if let Some(dead) = part_dead {
-                        acc.dead_nrvo.insert(id, dead.clone());
-                    }
-                } else if let Some(existing) = acc.dead_nrvo.get_mut(&id) {
-                    match part_dead {
-                        Some(dead) => existing.retain(|t| dead.contains(t)),
-                        None => existing.clear(),
+            let mut merged_scan: Option<Scan> = None;
+            for part in parts {
+                let Some(acc) = merged_scan.as_mut() else {
+                    merged_scan = Some(part);
+                    continue;
+                };
+                acc.pairs.extend(part.pairs);
+                for (id, lines) in part.call_sites {
+                    let dest = acc.call_sites.entry(id).or_default();
+                    for (line, site) in lines {
+                        let entry = dest.entry(line).or_default();
+                        entry.targets.extend(site.targets);
+                        entry.incomplete |= site.incomplete;
                     }
                 }
+                for id in part.defined_ids {
+                    let part_dead = part.dead_nrvo.get(&id);
+                    if acc.defined_ids.insert(id.clone()) {
+                        if let Some(dead) = part_dead {
+                            acc.dead_nrvo.insert(id, dead.clone());
+                        }
+                    } else if let Some(existing) = acc.dead_nrvo.get_mut(&id) {
+                        match part_dead {
+                            Some(dead) => existing.retain(|t| dead.contains(t)),
+                            None => existing.clear(),
+                        }
+                    }
+                }
             }
+            merged_scan
         }
-        merged_scan
     };
     let dead_dtor = |scan: &atlas_extract::mono_ir::Scan, from: usize, to: usize| {
         scan.dead_nrvo
@@ -3662,7 +3669,8 @@ fn assemble(
         }
     }
     report.targets_collected = collected.len();
-    report.ir_complete = report.ir_error_count == 0
+    report.ir_complete = !scope.no_ir
+        && report.ir_error_count == 0
         && report.ir_skipped_for_errors == 0
         && report.failed_units.is_empty()
         && report.units_with_errors == 0;

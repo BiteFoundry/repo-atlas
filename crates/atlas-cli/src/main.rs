@@ -306,6 +306,9 @@ struct CppArgs {
     /// C/C++: clang에 넘길 -resource-dir
     #[arg(long)]
     clang_resource_dir: Option<PathBuf>,
+    /// C/C++: Clang LLVM IR 2차 컴파일(mono_ir)을 생략한다 (빠른 AST 전용 색인)
+    #[arg(long)]
+    no_ir: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -842,6 +845,7 @@ fn build_cpp(
                 path_map: more.cpp.path_map,
                 overlay: more.cpp.overlay,
                 clang_resource_dir: more.cpp.clang_resource_dir,
+                no_ir: more.cpp.no_ir,
                 shard: more.shard,
             };
             if let (Some((k, n)), Some(cache)) = (more.shard, &cache) {
@@ -1258,7 +1262,7 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     }
     if cpp != CppArgs::default() && (lang != Lang::Cpp || history) {
         return Err(Failure::Other(anyhow::anyhow!(
-            "--snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀"
+            "--snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir, --no-ir는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀"
         )));
     }
     if lang == Lang::Cpp {

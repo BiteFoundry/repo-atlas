@@ -459,12 +459,17 @@ fn rust_closure_name(name: &str) -> bool {
         })
 }
 
-/// The one innermost source function whose lines hold `line`: none for a tie, nor for one
-/// starting on `line` inside another (a lambda there may sit beside it, as a local functor's).
-fn enclosing(ranges: &[(u32, u32, usize)], line: u32) -> Option<usize> {
+/// The one innermost source function whose lines hold `line` and satisfy `allow`: none for a tie,
+/// nor for one starting on `line` inside another (a lambda there may sit beside it, as a local
+/// functor's).
+fn enclosing(
+    ranges: &[(u32, u32, usize)],
+    line: u32,
+    allow: &impl Fn(usize) -> bool,
+) -> Option<usize> {
     let around: Vec<_> = ranges
         .iter()
-        .filter(|r| r.0 <= line && line <= r.1)
+        .filter(|r| r.0 <= line && line <= r.1 && allow(r.2))
         .collect();
     let inner = *around.iter().min_by_key(|r| r.1 - r.0)?;
     let mut others = around.iter().filter(|r| r.2 != inner.2).peekable();
@@ -966,6 +971,19 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
 }
 
 fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<'a> {
+    project_unit_with(unit, index, lang, |_| true)
+}
+
+fn project_unit_with<'a>(
+    unit: &'a UnitIr,
+    index: &DebugIndex,
+    lang: Lang,
+    allow: impl Fn(usize) -> bool,
+) -> Module<'a> {
+    enum Matched {
+        One(usize),
+        Many(Vec<usize>),
+    }
     let mut module = Module::default();
     let meta = &unit.metadata;
     let cpp = lang == Lang::Cpp;
@@ -991,7 +1009,7 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
         let frame = if !cpp && drop_glue(name) {
             Frame::Drop
         } else if lambda.is_none()
-            && let Some(ids) = file
+            && let Some(matched) = file
                 .and_then(|file| index.files.get(file))
                 .and_then(|keys| {
                     keys.get(&(*line, name.clone())).or_else(|| {
@@ -1000,14 +1018,29 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
                         keys.get(&(*line, (*symbol).into()))
                     })
                 })
+                .and_then(|ids| {
+                    let mut kept = ids.iter().copied().filter(|&x| allow(x));
+                    let first = kept.next()?;
+                    Some(match kept.next() {
+                        None => Matched::One(first),
+                        Some(second) => {
+                            let mut all = vec![first, second];
+                            all.extend(kept);
+                            Matched::Many(all)
+                        }
+                    })
+                })
         {
-            if let [only] = ids.as_slice() {
-                module.mono.insert(*only);
-                Frame::Workspace(*only)
-            } else {
-                module.ambiguous += 1;
-                module.unresolved.extend(ids);
-                Frame::Boundary
+            match matched {
+                Matched::One(only) => {
+                    module.mono.insert(only);
+                    Frame::Workspace(only)
+                }
+                Matched::Many(ids) => {
+                    module.ambiguous += 1;
+                    module.unresolved.extend(ids);
+                    Frame::Boundary
+                }
             }
         } else if !cpp
             && (rust_closure_name(name) || symbols.get(id).is_some_and(|s| s.starts_with("_RNC")))
@@ -1015,7 +1048,7 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
                 file.and_then(|f| index.ranges.get(f)).and_then(|ranges| {
                     ranges
                         .iter()
-                        .filter(|&&(start, end, _)| start <= *line && *line <= end)
+                        .filter(|&&(start, end, id)| start <= *line && *line <= end && allow(id))
                         .min_by_key(|&&(start, end, _)| end - start)
                 })
         {
@@ -1025,7 +1058,7 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
             && lambda.unwrap_or(!symbols.contains_key(id) && name.starts_with("operator()"))
             && let Some(owner) = file
                 .and_then(|f| index.ranges.get(f))
-                .and_then(|ranges| enclosing(ranges, *line))
+                .and_then(|ranges| enclosing(ranges, *line, &allow))
         {
             Frame::Closure(owner)
         } else {
@@ -1046,7 +1079,9 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
     for (file, names) in unmatched {
         for ((_, name), ids) in &index.files[file] {
             if names.contains(name.as_str()) {
-                module.unresolved.extend(ids);
+                module
+                    .unresolved
+                    .extend(ids.iter().copied().filter(|&x| allow(x)));
             }
         }
     }
@@ -1599,6 +1634,36 @@ pub fn contract_units(units: &[UnitIr], index: &DebugIndex, lang: Lang) -> Scan 
         |i| units[i].definitions.len(),
         |i| project_unit(&units[i], index, lang),
     );
+    finish_scan(units, modules, index, lang, start)
+}
+
+/// Projects and contracts each unit independently in parallel against one shared [`DebugIndex`],
+/// keeping only functions for which `allow(unit_idx, fn_ord)` holds. Returns results in `units` order.
+pub fn contract_units_filtered(
+    units: &[UnitIr],
+    index: &DebugIndex,
+    lang: Lang,
+    allow: impl Fn(usize, usize) -> bool + Sync,
+) -> Vec<Scan> {
+    crate::par::map(
+        units.len(),
+        |i| units[i].definitions.len(),
+        |i| {
+            let start = Instant::now();
+            let unit = std::slice::from_ref(&units[i]);
+            let module = project_unit_with(&units[i], index, lang, |id| allow(i, id));
+            finish_scan(unit, vec![module], index, lang, start)
+        },
+    )
+}
+
+fn finish_scan(
+    units: &[UnitIr],
+    modules: Vec<Module<'_>>,
+    index: &DebugIndex,
+    lang: Lang,
+    start: Instant,
+) -> Scan {
     let mut trait_calls = HashMap::new();
     let mut registrations = BTreeSet::new();
     let (nodes, vtable, mut cpp) = graph(
