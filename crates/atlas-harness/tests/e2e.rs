@@ -375,7 +375,7 @@ fn struct_mode_retries_with_feedback_commits_hands_on_the_atlas_and_rolls_back()
         "{heading:?} is missing from\n{third}"
     );
     assert!(!third.contains("The previous attempt failed"));
-    fs::remove_dir_all(case.repo.parent().unwrap()).unwrap();
+    let _ = fs::remove_dir_all(case.repo.parent().unwrap());
 }
 
 #[test]
@@ -471,7 +471,7 @@ fn perf_mode_drops_a_small_gain_and_commits_a_large_one_listing_the_lost_call() 
         "atlas-harness(perf): demo::double"
     );
     assert_eq!(git(&case.repo, &["status", "--porcelain"]), "");
-    fs::remove_dir_all(case.repo.parent().unwrap()).unwrap();
+    let _ = fs::remove_dir_all(case.repo.parent().unwrap());
 }
 
 #[test]
@@ -670,7 +670,7 @@ fn cpp_struct_mode_builds_with_cmake_falls_back_to_every_ctest_test_and_applies_
     assert_eq!(fs::read_to_string(wt.join("src/lib.rs")).unwrap(), good);
     assert!(wt.join("build/CMakeCache.txt").exists());
     assert_eq!(git(&case.repo, &["status", "--porcelain"]), "");
-    fs::remove_dir_all(case.repo.parent().unwrap()).unwrap();
+    let _ = fs::remove_dir_all(case.repo.parent().unwrap());
 }
 
 /// A google/benchmark JSON file of these repetitions, with the aggregate rows it adds.
@@ -774,5 +774,5 @@ fn cpp_perf_mode_reads_google_benchmark_and_drops_a_gain_within_the_noise() {
         "atlas-harness(perf): demo::double"
     );
     assert_eq!(git(&case.repo, &["status", "--porcelain"]), "");
-    fs::remove_dir_all(case.repo.parent().unwrap()).unwrap();
+    let _ = fs::remove_dir_all(case.repo.parent().unwrap());
 }

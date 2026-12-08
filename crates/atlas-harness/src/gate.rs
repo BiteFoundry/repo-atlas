@@ -506,7 +506,7 @@ mod tests {
             e.starts_with("benches/new.rs was changed or added, and nothing under benches/"),
             "{e}"
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
