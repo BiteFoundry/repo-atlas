@@ -1,0 +1,246 @@
+//! One candidate's context pack: what the agent needs to know about the function, as Markdown.
+
+use crate::triage::Candidate;
+use anyhow::Context as _;
+use atlas_engine::{
+    Engine, ImpactOptions, MetricsSidecar, TestMatch, compute_static_metrics, extract_signature,
+    impact, tests_for,
+};
+use atlas_model::Atlas;
+use atlas_model::schema::Function;
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+/// The largest context pack. The function's own source comes before the lists and the neighbours'
+/// source, so those are what a large pack loses.
+pub const CONTEXT_MAX_BYTES: usize = 32 * 1024;
+
+pub struct Pack {
+    pub text: String,
+    /// the tests that reach the function: what the selected-test gate runs
+    pub tests: Vec<TestMatch>,
+}
+
+/// The pack of `cand`, its source read from the files under `root` at the atlas's lines. None
+/// when the atlas no longer has the function.
+pub fn pack(
+    atlas: &Atlas,
+    root: &Path,
+    cand: &Candidate,
+    sidecar: Option<&MetricsSidecar>,
+) -> anyhow::Result<Option<Pack>> {
+    let engine = Engine::new(atlas)?;
+    let view = engine.view(0);
+    let functions = &view.snapshot.functions;
+    let id = cand.id.as_str();
+    let Some(&f) = functions.get(id) else {
+        return Ok(None);
+    };
+    let m = compute_static_metrics(atlas, &view).by_id[id];
+    let imp = impact(atlas, &view, &[id], &ImpactOptions::default(), None);
+    let tests = tests_for(atlas, &view, &[id], None).tests;
+    // one hop away: the callers, then the callees, each function once per list
+    let callers: Vec<&str> = view
+        .callers(id)
+        .into_iter()
+        .map(|(from, ..)| from)
+        .collect();
+    let callees = (view.snapshot.edges.get(id).into_iter().flatten()).map(|e| e.to.as_str());
+    let mut near: Vec<&Function> = Vec::new();
+    let mut lists = [String::new(), String::new()];
+    for (list, ids) in lists.iter_mut().zip([callers, callees.collect()]) {
+        let mut seen = HashSet::from([id]);
+        for other in ids {
+            if let Some(&g) = functions.get(other)
+                && seen.insert(other)
+            {
+                writeln!(list, "- {} ({}:{})", g.id, g.file, g.line)?;
+                if !near.iter().any(|n| n.id == g.id) {
+                    near.push(g);
+                }
+            }
+        }
+    }
+    let [caller_list, callee_list] = lists;
+
+    let mut out = String::new();
+    writeln!(out, "# {id}\n")?;
+    writeln!(out, "- found as: {} ({})", cand.kind, cand.reason)?;
+    writeln!(out, "- signature: {}", extract_signature(&f.code))?;
+    writeln!(
+        out,
+        "- metrics: lines={}, cyclomatic={}, loopDepth={}, fanIn={}, fanOut={}",
+        m.lines, m.cyclomatic, m.loop_depth, m.fan_in, m.fan_out
+    )?;
+    let profile =
+        sidecar.and_then(|s| (s.profile.get(id)).or_else(|| s.profile.get(f.symbol.as_deref()?)));
+    if let Some(p) = profile {
+        let total = p
+            .total_pct
+            .map_or(String::new(), |t| format!(", total {t}%"));
+        writeln!(out, "- profile: self {}%{total}", p.self_pct)?;
+    }
+    let commands: Vec<&str> = imp.commands.iter().map(|c| c.id.as_str()).collect();
+    writeln!(
+        out,
+        "- impact: {} direct callers, {} more behind them, risk {} ({}), commands: {}\n",
+        imp.direct.len(),
+        imp.transitive.len(),
+        imp.risk.level,
+        imp.risk.score,
+        commands.join(", ")
+    )?;
+    writeln!(out, "## Source\n\n{}", slice(root, f)?)?;
+    writeln!(
+        out,
+        "## Callers\n\n{caller_list}\n## Callees\n\n{callee_list}"
+    )?;
+    writeln!(out, "## Tests that reach it\n")?;
+    for t in &tests {
+        writeln!(
+            out,
+            "- {} ({})",
+            t.name,
+            t.krate.as_deref().unwrap_or_default()
+        )?;
+    }
+    writeln!(out, "\n## Source of callers and callees\n")?;
+    for g in near {
+        let source = slice(root, g)?;
+        if out.len() + source.len() <= CONTEXT_MAX_BYTES {
+            writeln!(out, "{source}")?;
+        }
+    }
+    let mut end = out.len().min(CONTEXT_MAX_BYTES);
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    Ok(Some(Pack { text: out, tests }))
+}
+
+/// The function's lines (`line..=endLine`) as they are in the file now, under a heading that says where.
+fn slice(root: &Path, f: &Function) -> anyhow::Result<String> {
+    let path = root.join(&f.file);
+    let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    let count = match f.end_line {
+        Some(end) => (end + 1).saturating_sub(f.line),
+        None => f.code.lines().count() as u32,
+    };
+    let first = f.line.saturating_sub(1) as usize;
+    let body: Vec<&str> = text.lines().skip(first).take(count as usize).collect();
+    let (file, line, end) = (&f.file, f.line, f.line + count.saturating_sub(1));
+    let body = body.join("\n");
+    Ok(format!(
+        "### {} ({file}:{line}-{end})\n\n```\n{body}\n```\n",
+        f.id
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{atlas, temp};
+    use crate::{Mode, load_atlas, triage::triage};
+
+    fn candidate(id: &str) -> Candidate {
+        Candidate {
+            id: id.into(),
+            kind: "god_function".into(),
+            file: String::new(),
+            line: 0,
+            score: 1.0,
+            reason: "lines=200".into(),
+            commands: 0,
+            tests: 0,
+        }
+    }
+
+    #[test]
+    fn the_pack_has_the_signature_impact_neighbours_tests_and_source() {
+        let root = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/extract-mini"
+        ));
+        let a = load_atlas(&root.join("atlas-data.json")).unwrap();
+        let cand = triage(&a, Mode::Struct, None, 100).unwrap();
+        let cand = cand.iter().find(|c| c.id == "shop_core::validate").unwrap();
+        let sidecar = MetricsSidecar::from_json(
+            r#"{"schema": "repo-atlas-metrics/1",
+                "profile": {"shop_core::validate": {"selfPct": 12.5, "totalPct": 30.0}}}"#,
+        )
+        .unwrap();
+        let p = pack(&a, root, cand, Some(&sidecar)).unwrap().unwrap();
+        let f = (a.base.functions.iter().find(|f| f.id == cand.id)).unwrap();
+        let (line, end) = (f.line, f.end_line.unwrap());
+        for want in [
+            "# shop_core::validate\n",
+            "- found as: hotspot (",
+            &format!("- signature: {}", extract_signature(&f.code)),
+            "- metrics: lines=",
+            "- profile: self 12.5%, total 30%",
+            " direct callers, ",
+            "## Callers\n\n- shop_api::",
+            "## Tests that reach it\n\n- tests::validate_rejects_empty_name (shop-core)",
+            &format!("### shop_core::validate (crates/shop-core/src/lib.rs:{line}-{end})"),
+            // the file's own lines, and a caller's
+            &f.code,
+            "### shop_api::",
+        ] {
+            assert!(
+                p.text.contains(want),
+                "{want:?} is missing from\n{}",
+                p.text
+            );
+        }
+        assert!(
+            p.tests
+                .iter()
+                .any(|t| t.name == "tests::validate_rejects_empty_name")
+        );
+        assert!(
+            pack(&a, root, &candidate("no::such"), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_large_pack_stops_at_the_limit_and_keeps_the_function_first() {
+        let dir = temp("context");
+        let big = format!(
+            "fn big() {{\n{}}}",
+            "    let é = caller_of_none();\n".repeat(2000)
+        );
+        let small = "fn small() {\n    big()\n}";
+        let line = big.lines().count() as u32 + 1;
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), format!("{big}\n{small}\n")).unwrap();
+        let a = atlas(
+            &[("big", 1, &big), ("small", line, small)],
+            &[("small", "big", 0)],
+            &[],
+            &[],
+        );
+        let p = pack(&a, &dir, &candidate("big"), None).unwrap().unwrap();
+        assert!(big.len() > CONTEXT_MAX_BYTES);
+        assert!(p.text.len() <= CONTEXT_MAX_BYTES && p.text.len() > CONTEXT_MAX_BYTES - 4);
+        assert!(
+            p.text
+                .contains("### big (src/lib.rs:1-2002)\n\n```\nfn big() {")
+        );
+        // a small one has everything, the caller's lines read at the caller's place in the file
+        let p = pack(&a, &dir, &candidate("small"), None).unwrap().unwrap();
+        assert!(p.text.contains(&format!(
+            "### small (src/lib.rs:{line}-{})\n\n```\n{small}\n```",
+            line + 2
+        )));
+        assert!(p.text.contains("## Callees\n\n- big (src/lib.rs:1)"));
+        assert!(
+            !p.text.contains("### big ("),
+            "the callee's source does not fit"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
