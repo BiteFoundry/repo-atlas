@@ -2807,6 +2807,7 @@ fn edge_list(
                 sites_by_to.entry(s.to).or_default().push(CallSite {
                     line: a.line,
                     col: (a.col > 0).then_some(a.col),
+                    loop_depth: None,
                 });
             }
             if s.kind == EdgeKind::Call
@@ -4324,6 +4325,7 @@ mod tests {
         let site = |line, col| CallSite {
             line,
             col: Some(col),
+            loop_depth: None,
         };
         let mut edges = vec![
             // site (10, 5) has 2 dyn targets (A, B); site (20, 5) has 3 dyn targets (A, B, C)

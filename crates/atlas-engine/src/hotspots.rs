@@ -18,6 +18,9 @@ pub struct StaticMetrics {
     pub cyclomatic: u32,
     pub max_nesting: u32,
     pub params: u32,
+    /// Deepest nesting of `for`, `while`, `loop` and `do` statements with a braced or
+    /// single-statement body.
+    pub loop_depth: u32,
     pub fan_in: u32,
     pub fan_out: u32,
 }
@@ -255,17 +258,19 @@ fn function_metrics(f: &Function) -> StaticMetrics {
             cyclomatic: m.cyclomatic,
             max_nesting: m.max_nesting,
             params: m.params,
+            loop_depth: m.loop_depth.unwrap_or(0),
             ..StaticMetrics::default()
         };
     }
     let code = strip(f.code.as_bytes());
-    let (cyclomatic, max_nesting) = branches_and_nesting(&code);
+    let (cyclomatic, max_nesting, loop_depth) = branches_and_nesting(&code);
     let params = params(&code, &f.name);
     StaticMetrics {
         lines,
         cyclomatic,
         max_nesting,
         params,
+        loop_depth,
         ..StaticMetrics::default()
     }
 }
@@ -351,9 +356,19 @@ fn char_end(s: &[u8], q: usize) -> Option<usize> {
 }
 
 /// McCabe's number (1, plus one per `if`, `for`, `while`, `case`, `catch`, `&&`, `||` and `?`,
-/// with `??` once) and the deepest `{` nesting inside the body's own braces.
-fn branches_and_nesting(s: &[u8]) -> (u32, u32) {
+/// with `??` once), the deepest `{` nesting inside the body's own braces, and the deepest
+/// nesting of loops.
+///
+/// A loop is `for` (not Rust's `for<'a>`), `while` (not the one closing a `do` block), `do`, or
+/// `loop` right before `{`. Its body is the first `{` block at the keyword's own parenthesis
+/// depth, so a closure in its header is not, or else the statement up to the first `;` there.
+/// A `:` there first (Python, whose bodies have no braces) means it is not counted.
+fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32) {
     let (mut branches, mut depth, mut deepest) = (1, 0u32, 0);
+    // open parentheses and brackets; loops waiting for their body as (parens, braces, is `do`);
+    // loop blocks as (brace depth inside, is `do`); whether a `do` block has just closed
+    let (mut parens, mut waiting, mut looping) = (0u32, Vec::new(), Vec::new());
+    let (mut loops, mut after_do) = (0, false);
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
@@ -362,11 +377,26 @@ fn branches_and_nesting(s: &[u8]) -> (u32, u32) {
             while i < s.len() && is_ident(s[i]) {
                 i += 1;
             }
-            if matches!(&s[start..i], b"if" | b"for" | b"while" | b"case" | b"catch") {
+            let word = &s[start..i];
+            if matches!(word, b"if" | b"for" | b"while" | b"case" | b"catch") {
                 branches += 1;
             }
+            let next = s[i..].iter().find(|c| !c.is_ascii_whitespace());
+            let is_loop = match word {
+                b"for" => next != Some(&b'<'),
+                b"while" => !after_do,
+                b"loop" => next == Some(&b'{'),
+                b"do" => true,
+                _ => false,
+            };
+            if is_loop {
+                waiting.push((parens, depth, word == b"do"));
+            }
+            after_do = false;
             continue;
         }
+        after_do &= c.is_ascii_whitespace();
+        let here = |w: &(u32, u32, bool)| (w.0, w.1) == (parens, depth);
         match (c, s.get(i + 1).copied()) {
             (b'&', Some(b'&')) | (b'|', Some(b'|')) | (b'?', Some(b'?')) => {
                 branches += 1;
@@ -374,15 +404,37 @@ fn branches_and_nesting(s: &[u8]) -> (u32, u32) {
             }
             (b'?', _) => branches += 1,
             (b'{', _) => {
+                while let Some(w) = waiting.pop_if(|w| here(w)) {
+                    looping.push((depth + 1, w.2));
+                }
+                loops = loops.max(looping.len());
                 depth += 1;
                 deepest = deepest.max(depth);
             }
-            (b'}', _) => depth = depth.saturating_sub(1),
+            (b'}', _) => {
+                while let Some((_, was_do)) = looping.pop_if(|l| l.0 == depth) {
+                    after_do = was_do;
+                }
+                depth = depth.saturating_sub(1);
+                waiting.retain(|w| w.1 <= depth);
+            }
+            (b'(' | b'[', _) => parens += 1,
+            (b')' | b']', _) => {
+                parens = parens.saturating_sub(1);
+                waiting.retain(|w| w.0 <= parens);
+            }
+            (b';', _) => {
+                let body = waiting.iter().filter(|w| here(w)).count();
+                loops = loops.max(looping.len() + body);
+                waiting.retain(|w| !here(w));
+            }
+            (b':', Some(b':')) => i += 1,
+            (b':', _) => waiting.retain(|w| !here(w)),
             _ => {}
         }
         i += 1;
     }
-    (branches, deepest.saturating_sub(1))
+    (branches, deepest.saturating_sub(1), loops as u32)
 }
 
 /// How many parameters the function's own list holds (see [`list_start`]): `()` and `(void)` hold
@@ -570,6 +622,7 @@ mod tests {
             cyclomatic: full.cyclomatic,
             max_nesting: full.max_nesting,
             params: full.params,
+            loop_depth: Some(full.loop_depth),
         });
         f.code.clear();
         assert_eq!(StaticMetrics::of(&f), full);

@@ -128,10 +128,10 @@ enum Command {
     IngestProfile {
         /// atlas-data JSON 파일
         atlas: PathBuf,
-        /// 프로파일 입력 파일 (JSON, perf report --stdio)
+        /// 프로파일 입력 파일 (JSON, perf report --stdio, folded stacks, dhat-heap.json)
         #[arg(long)]
         input: PathBuf,
-        /// 입력 형식: auto, json, perf
+        /// 입력 형식: auto, json, perf, folded, dhat
         #[arg(long, default_value = "auto")]
         format: String,
         /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)

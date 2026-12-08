@@ -16,7 +16,7 @@ MCP `initialize` 답의 `instructions`를 모델에 전달하지 않는 하네�
 - `atlas_tests_for`(`target`): 그 함수에 닿는 테스트. 행마다 `source`가 static, coverage, static+coverage 중 하나
 - `atlas_refs`(`target`, `kind`, `access`): C/C++의 타입, 필드, 전역, 열거자, 매크로를 참조하는 함수. `access`는 all | read | write
 - `atlas_hotspots`(`scope_prefix`, `crate`, `min_lines`, `sort_by`, `weights`): 먼저 리팩터링할 함수 순위와 점수의 근거
-- `atlas_smells`(`kind`, `scope_prefix`, `crate`): 구조적 스멜 god_function, hub, module_cycle, duplicate, unreached, global_state
+- `atlas_smells`(`kind`, `scope_prefix`, `crate`): 구조적 스멜 god_function, hub, module_cycle, duplicate, unreached, global_state, nested_loop
 - `atlas_graph_diff`(`basePath` 또는 `baseSnapshot`, `headPath` 또는 `headSnapshot`, `renames`, `expect`): 두 스냅샷의 함수, 엣지, 커맨드 도달 차이
 - `atlas_coverage`(`section`: summary | unresolved): 그래프 합계와 풀리지 않은 호출 지점
 

@@ -254,6 +254,7 @@ pub(crate) fn strip_code(atlas: &mut Atlas) {
             cyclomatic: m.cyclomatic,
             max_nesting: m.max_nesting,
             params: m.params,
+            loop_depth: (m.loop_depth > 0).then_some(m.loop_depth),
         });
         // the line count was the code's when no end line was recorded
         f.end_line.get_or_insert(f.line + m.lines.max(1) - 1);

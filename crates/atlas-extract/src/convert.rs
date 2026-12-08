@@ -212,6 +212,7 @@ pub(crate) fn mir_edges(
                         cond: call_condition(ctx, from, block),
                         via,
                         inferred: true,
+                        site: None,
                     },
                 ));
             }

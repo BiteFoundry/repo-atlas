@@ -694,14 +694,78 @@ fn mixed() -> Atlas {
 }
 
 #[test]
-fn counts_name_all_six_kinds_and_items_come_most_severe_first() {
+fn nested_loop_takes_direct_calls_in_a_loop_to_functions_that_loop() {
+    let looping = |id: &str| json!({"code": format!("void {id}() {{ for (;;) {{ step(); }} }}")});
+    let functions = vec![
+        func("outer", "src/a.cpp", json!({})),
+        func("inner", "src/b.cpp", looping("inner")),
+        // `--no-code` data: the depth was stored when the body was dropped
+        func(
+            "stripped",
+            "src/b.cpp",
+            json!({"code": "", "metrics": {"cyclomatic": 3, "maxNesting": 2, "params": 0,
+                "loopDepth": 2}}),
+        ),
+        func("again", "src/b.cpp", json!({})),
+        func("flat", "src/b.cpp", json!({})),
+        func("virt", "src/b.cpp", looping("virt")),
+        func("once", "src/c.cpp", json!({})),
+    ];
+    let at = |from: &str, to: &str, sites: Value| json!({"from": from, "to": to, "kind": "call", "sites": sites});
+    let mut dynamic = at("outer", "virt", json!([{"line": 8, "loopDepth": 1}]));
+    dynamic["kind"] = json!("dyn");
+    dynamic["conf"] = json!("inferred");
+    let edges = vec![
+        at(
+            "outer",
+            "inner",
+            json!([{"line": 3}, {"line": 5, "loopDepth": 1}]),
+        ),
+        at(
+            "outer",
+            "stripped",
+            json!([{"line": 6, "loopDepth": 1}, {"line": 7, "loopDepth": 1}]),
+        ),
+        at("outer", "again", json!([{"line": 9, "loopDepth": 2}])),
+        call("again", "again"),
+        // the callee has no loop; the edge is a guess; the call is outside any loop
+        at("outer", "flat", json!([{"line": 4, "loopDepth": 1}])),
+        dynamic,
+        at("once", "inner", json!([{"line": 2}])),
+    ];
+    let a = plain(functions, edges);
+    let items = only(&a, SmellKind::NestedLoop);
+    let got: Vec<_> = (items.iter())
+        .map(|i| (i.target.as_str(), i.severity, i.score, i.line, &i.metrics))
+        .collect();
+    let metrics = |outer: u32, inner: u32, callee: &str, line: u32| {
+        json!({"callerLoopDepth": outer, "calleeLoopDepth": inner, "callee": callee,
+            "callLine": line})
+    };
+    assert_eq!(
+        got,
+        [
+            ("outer", HIGH, 3.0, Some(6), &metrics(1, 2, "stripped", 6)),
+            ("outer", HIGH, 3.0, Some(9), &metrics(2, 1, "again", 9)),
+            ("outer", MEDIUM, 2.0, Some(5), &metrics(1, 1, "inner", 5)),
+        ]
+    );
+    assert_eq!(
+        items[2].reason,
+        "outer at loop depth 1 calls inner, loop depth 1"
+    );
+    assert_eq!(items[2].file.as_deref(), Some("src/a.cpp"));
+}
+
+#[test]
+fn counts_name_all_seven_kinds_and_items_come_most_severe_first() {
     let a = mixed();
     let all = run(&a, &SmellOptions::default());
     assert_eq!(all, run(&a, &SmellOptions::default()));
     assert_eq!(
         serde_json::to_value(&all.counts).expect("json"),
         json!({"duplicate": 1, "global_state": 0, "god_function": 2, "hub": 1,
-            "module_cycle": 1, "unreached": 21})
+            "module_cycle": 1, "nested_loop": 0, "unreached": 21})
     );
     assert_eq!(all.total, all.items.len());
     assert_eq!(all.total, 26);
@@ -741,7 +805,7 @@ fn kind_scope_and_crate_narrow_the_answer() {
         };
         let r = run(&a, &opts);
         assert!(r.items.iter().all(|i| i.kind == kind), "{kind:?}");
-        assert_eq!(r.counts.len(), 6);
+        assert_eq!(r.counts.len(), 7);
         assert_eq!(r.counts[kind.as_str()], r.total);
     }
     let gods = |scope_prefix: Option<&str>, krate: Option<&str>| {

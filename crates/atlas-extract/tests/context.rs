@@ -112,7 +112,14 @@ fn dyn_and_generic_receiver_contexts_default_overrides_and_recursion() {
     let reloaded = Atlas::from_json(&json).expect("reload");
     let (blob, code) = packed::encode(&reloaded);
     let decoded = packed::decode_with_code(&blob, &code).expect("decode");
-    assert_eq!(decoded.base.edges, reloaded.base.edges);
+    // a packed bundle keeps no call places
+    let kept = reloaded
+        .base
+        .edges
+        .iter()
+        .cloned()
+        .map(|e| atlas_model::schema::Edge { sites: None, ..e });
+    assert_eq!(decoded.base.edges, kept.collect::<Vec<_>>());
 
     let engine = Engine::new(&decoded).expect("engine");
     let view = engine.view(0);

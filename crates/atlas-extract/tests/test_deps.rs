@@ -20,6 +20,23 @@ use pretty_assertions::assert_eq;
 
 use std::collections::HashMap;
 
+/// The atlas as a packed bundle keeps it: without the end lines and the call places, which the
+/// page does not use.
+fn as_packed(atlas: &Atlas) -> Atlas {
+    fn strip(v: &mut serde_json::Value) {
+        if let Some(record) = v.as_object_mut() {
+            record.remove("endLine");
+            record.remove("sites");
+            record.values_mut().for_each(strip);
+        } else if let Some(list) = v.as_array_mut() {
+            list.iter_mut().for_each(strip);
+        }
+    }
+    let mut v = serde_json::to_value(atlas).unwrap();
+    strip(&mut v);
+    Atlas::from_value(v).unwrap()
+}
+
 fn sym(pkg: &str, desc: &str) -> Sym {
     format!("rust-analyzer cargo {pkg} 0.1.0 {desc}").into()
 }
@@ -1114,7 +1131,7 @@ mod tests {
     // Packed round-trip preserves exact diffs.
     let (structure, code) = encode(&appended);
     let unpacked = decode_with_code(&structure, &code).unwrap();
-    assert_eq!(unpacked, appended);
+    assert_eq!(unpacked, as_packed(&appended));
 
     // A..B after append must match A..B before append identically.
     let eng_after = Engine::new(&appended).unwrap();
@@ -1756,7 +1773,10 @@ fn independent() {
     let appended = extend(partial, tip, vec![relevant()]);
     assert_eq!(full, appended);
     let (structure, code) = encode(&full);
-    assert_eq!(decode_with_code(&structure, &code).unwrap(), full);
+    assert_eq!(
+        decode_with_code(&structure, &code).unwrap(),
+        as_packed(&full)
+    );
 
     let eng = Engine::new(&full).unwrap();
     assert!(eng.diff(0, 1).tests.is_empty());

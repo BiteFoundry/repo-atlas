@@ -68,10 +68,10 @@
 | `code` | 필수 | 함수 본문 원문. 최상위 `noCode: true`인 데이터에서는 `""` (18장) |
 | `hash` | 필수 | `code`의 본문 해시 (5장). `noCode` 데이터에서는 지우기 전 본문의 해시 |
 | `signature` | 선택 | 선언부 한 줄(본문의 `{` 앞까지, 공백은 하나로). `build --no-code`가 넣음 (18장) |
-| `metrics` | 선택 | 본문에서 잰 정적 지표 `{cyclomatic, maxNesting, params}`(모두 0 이상 정수). `build --no-code`가 넣음 (18장) |
+| `metrics` | 선택 | 본문에서 잰 정적 지표 `{cyclomatic, maxNesting, params, loopDepth?}`(모두 0 이상 정수, `loopDepth`는 루프가 없으면 없음). `build --no-code`가 넣음 (18장) |
 | `hub` | 선택 | 공통 유틸이면 `{callers: 호출 지점 수}` |
 | `note` | 선택 | 함수 상세에 보일 메모 |
-| `endLine` | 선택 | 정의가 끝나는 줄(1부터, 그 줄 포함). C/C++ 추출기가 넣음 |
+| `endLine` | 선택 | 정의가 끝나는 줄(1부터, 그 줄 포함). C/C++와 Rust 추출기가 넣음 |
 | `unresolvedCalls` | 선택 | 이 함수 안에서 IR 복원 뒤에도 대상을 정하지 못한 호출 지점 수. C/C++ 추출기가 넣음 |
 | `indirectCalls` | 선택 | 이 함수 안의 간접 호출 지점 중 대상이 하나도 없는 것의 수. C/C++ 추출기가 넣음 |
 | `partial` | 선택 | `true`면 이 함수를 정의한 번역 단위가 전부 컴파일 오류나 못 찾은 헤더가 있던 것. 본문의 호출이 빠졌을 수 있음. C/C++ 추출기가 그럴 때만 넣음 |
@@ -106,7 +106,7 @@
 - `conf`: 타입으로 확정하지 못한 엣지면 `"inferred"`
 - `ctx`는 공용 함수가 전달받은 채널이나 trait 구현에 따라 다음 호출이 달라질 때 사용한다. 예를 들어 호출자의 엣지에 `[{"to":"c0"}]`가 있으면 도착 함수에 `c0`로 들어간다. 그 함수에서 `[{"from":"c0"}]`인 엣지는 따라갈 수 있고 `[{"from":"c1"}]`인 엣지는 제외된다. 이름은 각 함수 안에서만 의미가 있다.
 - 문맥을 모르는 진입점에서는 가능한 경로를 보수적으로 유지한다. `ctx`가 없는 기존 엣지는 그대로 따라가며 도착 함수는 기본 상태에서 시작한다. 같은 함수를 서로 다른 문맥으로 방문할 수 있으므로 순회를 구현할 때는 함수 ID와 문맥을 함께 기록한다.
-- `sites`: 이 엣지의 호출 지점 `[{line, col?}]`. `from` 함수의 파일 안 위치이고 줄, 칸 순으로 정렬해 겹친 것을 뺌. 위치를 모르면 필드가 없음. C/C++ 추출기가 넣고, `diff-data`의 `edges.added`/`removed`와 MCP `atlas_trace`가 그대로 보여 줌. 엣지의 같고 다름은 `(from, to, kind)`로만 보므로 `sites`, `via`, `conf`, `ctx`만 바뀐 엣지는 `diff-data`의 `edgeMetadataChanged`에만 세어짐
+- `sites`: 이 엣지의 호출 지점 `[{line, col?, loopDepth?}]`. `from` 함수의 파일 안 위치이고 줄, 칸 순으로 정렬해 겹친 것을 뺌. 위치를 모르면 필드가 없음. `loopDepth`는 그 지점을 감싼 `from` 함수의 루프 수이고 루프 밖이면 없음(Rust 추출기가 넣음). C/C++ 추출기와 Rust 추출기(소스에 적힌 참조에서 나온 `call`, `spawn`, `dyn` 엣지)가 넣고, `diff-data`의 `edges.added`/`removed`와 MCP `atlas_trace`가 그대로 보여 줌. 엣지의 같고 다름은 `(from, to, kind)`로만 보므로 `sites`, `via`, `conf`, `ctx`만 바뀐 엣지는 `diff-data`의 `edgeMetadataChanged`에만 세어짐
 - `candidates`: `dyn` 엣지의 호출 지점 하나가 가리키는 동적 디스패치 후보의 수(자신 포함). 1이면 그 지점의 대상이 이것 하나뿐이고, 크면 넓게 추정한 것. 엣지에 지점이 여럿이면 그중 가장 작은 수. C/C++ 추출기가 `sites`가 있는 `dyn` 엣지에만 넣고, 엣지의 같고 다름에는 들지 않음
 - 촌수의 간접 판정은 `chan`, `spawn`, `net`을 건널 때
 
@@ -418,7 +418,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `profileSource` | 선택 | 프로파일이 어디서 왔는지(`perf`, `json` 등) |
 | `historySource` | 선택 | 이력이 어디서 왔는지(`git`, `p4`, `json` 등) |
 | `historyGranularity` | 선택 | `history`의 단위. 지금은 `"file"`뿐: `git log --numstat`과 `p4 filelog`는 파일 단위로만 알려 줌 |
-| `profile` | 선택 | `{함수 id: {selfPct, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `samples`는 샘플 수. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
+| `profile` | 선택 | `{함수 id: {selfPct, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `samples`는 샘플 수. `dhat` 입력에서는 `selfPct`와 `totalPct`가 할당한 바이트의 비율이고 `samples`는 할당 블록 수. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
 | `history` | 선택 | `{저장소 기준 파일 경로: {commits, linesAdded?, linesDeleted?, authors?, lastChanged?, owners?}}`. 그 파일을 바꾼 커밋 수(필수), 더하고 뺀 줄 수, 작성자 수(없으면 0), 마지막으로 바뀐 때, 그 파일에 적용되는 OWNERS 목록 |
 | `profileStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, unmappedSample?}`. 14장의 `stats`와 같음 |
 
@@ -447,7 +447,10 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **만드는 법**
 
-- `repo-atlas ingest-profile <atlas 파일> --input <파일> [--format auto|json|perf] [--strip-prefix <앞부분>]… [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`, `profileSource`, `profileStats`를 씀. `perf`는 `perf report --stdio` 출력
+- `repo-atlas ingest-profile <atlas 파일> --input <파일> [--format auto|json|perf|folded|dhat] [--strip-prefix <앞부분>]… [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`, `profileSource`, `profileStats`를 씀. `perf`는 `perf report --stdio` 출력, `folded`는 한 줄이 `바깥;안쪽;리프 샘플수`인 folded stacks(`inferno-collapse-*`, `cargo flamegraph`의 중간 출력 등), `dhat`은 `dhat-rs`의 `dhat-heap.json`
+  - Rust 심볼은 끝의 해시(`::h…`)와 클로저(`::{{closure}}`)를 떼어 바깥 함수에 맞추고, `<T as Trait>::f`는 `T::f`로 맞춤
+  - `folded`: 리프 프레임에 `selfPct`와 `samples`를 주고, `totalPct`는 스택에 그 함수가 몇 번 나오든(재귀, 클로저) 스택마다 한 번만 더함. `profileStats`의 레코드는 서로 다른 프레임 하나씩
+  - `dhat`: 할당 지점의 리프는 표준 라이브러리이므로, 리프에서 거슬러 올라가 처음 나오는 atlas 함수에 `selfPct`(바이트 비율)와 `samples`(블록 수)를 줌
 - `repo-atlas ingest-history <atlas 파일> --input <파일> [--format auto|json|git|p4] [--strip-prefix <앞부분>]… [--owners-root <폴더>] [--merge <metrics.json>] -o <metrics.json>`: 파일별 변경 이력을 `history`, `historySource`, `historyGranularity`, `historyStats`로 씀. `git`은 `git log --numstat` 출력, `p4`는 `p4 filelog` 출력. `--owners-root`를 주면 그 저장소 루트에서 폴더마다 `OWNERS` 파일을 찾아 `owners`를 채움
 - `--merge <metrics.json>`: 이미 있는 지표 사이드카에 합쳐 씀. `ingest-profile`은 그 파일의 이력을, `ingest-history`는 프로파일을 그대로 둠
 - `--format`과 `--strip-prefix`는 14장의 `ingest-coverage`와 같음. stdout에 요약 JSON을 씀
@@ -472,13 +475,13 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `atlas_tests_for` | 한 함수에 닿는 테스트: 정적 도달과 커버리지 사이드카(14장) |
 | `atlas_hotspots` | 먼저 리팩터링할 함수 순위: 정적 복잡도, fan-in, fan-out과 지표 사이드카(15장)의 프로파일, 변경 이력을 가중 합한 점수 |
 | `atlas_refs` | 호출이 아닌 C/C++ 저장소 심볼 하나(타입, 필드, 전역 변수, 열거자, 매크로)를 참조하는 함수 (17장) |
-| `atlas_smells` | 구조에서 드러나는 코드 스멜 여섯 가지: 너무 큰 함수, 허브, 모듈 순환, 중복 본문, 닿지 않는 함수, 전역 상태 |
+| `atlas_smells` | 구조에서 드러나는 코드 스멜 일곱 가지: 너무 큰 함수, 허브, 모듈 순환, 중복 본문, 닿지 않는 함수, 전역 상태, 함수를 건너 겹친 루프 |
 
 **`atlas_hotspots`**
 
 - 인자(모두 선택): `scope_prefix`(이 경로 아래 파일의 함수만), `crate`(한 crate만), `min_lines`(이 줄 수 이상인 함수만), `sort_by`(`score`(기본), `complexity`, `fan_in`, `fan_out`, `churn`, `profile`, `lines`), `weights`(`complexity`, `fan_in`, `fan_out`, `churn`, `profile` 중 바꿀 것만 0 이상의 수로. 기본은 0.30, 0.25, 0.15, 0.15, 0.15), `offset`, `limit`(기본 20). 모르는 `sort_by`나 가중치 이름, 음수, 타입이 틀린 값은 JSON-RPC 오류 `-32602`
 - 답: `sortBy`, `totalCandidates`(엔진이 본 후보 함수 수), `hasProfile`, `hasHistory`, `historyGranularity`(사이드카에 있을 때만), `total`(순위에 든 행 수), `offset`, `limit`, `hasMore`, `nextOffset`, `hotspots`
-- `hotspots`의 행: `{id, name, file, line, crate, score, metrics, profile?, history?, owners?, factors}`. `metrics`는 `{lines, cyclomatic, maxNesting, params, fanIn, fanOut}`, `profile`과 `history`는 15장의 레코드, `factors`는 점수를 이루는 요소마다 `{name, normalized, weight, contribution}`
+- `hotspots`의 행: `{id, name, file, line, crate, score, metrics, profile?, history?, owners?, factors}`. `metrics`는 `{lines, cyclomatic, maxNesting, params, loopDepth, fanIn, fanOut}`(`loopDepth`는 본문에서 가장 깊게 겹친 루프의 수), `profile`과 `history`는 15장의 레코드, `factors`는 점수를 이루는 요소마다 `{name, normalized, weight, contribution}`
 - 정적 지표는 atlas-data에 저장하지 않음. 스냅샷을 읽은 뒤 첫 `atlas_hotspots`가 한 번 계산하고, 스냅샷을 다시 읽으면 다시 계산함
 - 이력은 파일 단위(15장): 같은 파일의 함수는 `churn`, `history`, `owners`가 같음. 어느 함수가 아니라 어느 파일이 자주 바뀌었는지를 말함
 
@@ -493,7 +496,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **`atlas_smells`**
 
-- 인자(모두 선택): `kind`(아래 여섯 중 하나만), `scope_prefix`(이 경로 아래 파일의 것만), `crate`(한 crate만), `offset`, `limit`
+- 인자(모두 선택): `kind`(아래 일곱 중 하나만), `scope_prefix`(이 경로 아래 파일의 것만), `crate`(한 crate만), `offset`, `limit`
 - 답: `counts`(종류마다 찾은 수), `total`(행 수), `smells`(`offset`, `limit`으로 나눈 행)
 - `smells`의 행: `{kind, severity, score, target, file?, line?, crate?, reason, metrics}`. `severity`는 `high`, `medium`, `low`, `target`은 그 스멜이 가리키는 것(함수 id 등), `reason`은 사람용 문장이라 바뀔 수 있고, `metrics`는 그 판정의 근거가 된 수치
 
@@ -505,6 +508,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `duplicate` | 겹치는 함수 묶음. `semHash`와 `semLines`가 있는 C/C++ 함수는 `semLines`가 10 이상일 때만 세고 그 값을 `metrics.activeLines`에 적음: 꺼진 `#ifdef` 분기 탓에 활성 본문이 같아진 스텁이 겹침으로 잡히지 않게 함. `semLines`가 없으면 `lines`가 15 이상인 것 |
 | `unreached` | 어느 커맨드에서도 닿지 않는 함수. 근거로 `metrics`에 `commandCount`(그 함수에 닿는 커맨드 수)와 `reachKind`(어떻게 닿지 않는지)를 적음 |
 | `global_state` | 여러 함수가 함께 쓰는 전역 상태. `Atlas.refs`(17장)가 있으면 그것을 먼저 쓰고, 없으면 `couplings`(7장)와 `surfaces`의 `app_var`(13장)로 대신함 |
+| `nested_loop` | 루프 안에서 직접 부르는(`call`, `conf` 없음) 함수가 자기도 루프를 돌거나 자기를 다시 부르는 곳. 한 단계만 봄. `target`은 부르는 함수, `line`은 그 호출 줄, `metrics`는 `callerLoopDepth`(호출 지점의 `sites[].loopDepth` 중 가장 큰 값), `calleeLoopDepth`(부른 함수의 `loopDepth`, 재귀면 1 이상), `callee`, `callLine`. 두 깊이의 합이 `score`이고 3 이상이면 `high`, 2면 `medium`. 루프는 `for`/`while`/`loop`/`do` 문만 세므로 이터레이터 체인(`.iter().map(…)`)과 중괄호 본문이 없는 Python 루프는 들지 않고, `sites[].loopDepth`가 있는 데이터(Rust)에서만 나옴 |
 
 - 판정은 스냅샷의 그래프, 정적 지표(`atlas_hotspots`와 같은 것), `refs`만 보므로 같은 데이터면 같은 답. 사이드카(`--coverage`, `--metrics`)는 읽지 않음
 - `unreached`와 `global_state`는 색인한 범위 안에서 본 것: 색인 밖에서 부르거나 참조하는 것은 보이지 않음
@@ -568,7 +572,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `code` | `""`. `base.functions`와 커밋 delta의 `added`, `modified` 함수 모두 |
 | `hash` | 그대로(지우기 전 본문의 해시). 커밋 사이의 "수정" 판정과 `diff`가 전과 같음 |
 | `signature` | 본문의 `{` 앞까지를 한 줄로 이은 선언부. Python 파일(`.py`)과 `{`가 없는 본문은 첫 줄만. 추출기가 이미 넣었으면 그 값 |
-| `metrics` | `{cyclomatic, maxNesting, params}`: 지우기 전 본문에서 `atlas_hotspots`와 같은 방법으로 잰 값. 추출기가 이미 넣었으면 그 값 |
+| `metrics` | `{cyclomatic, maxNesting, params, loopDepth?}`: 지우기 전 본문에서 `atlas_hotspots`와 같은 방법으로 잰 값. 추출기가 이미 넣었으면 그 값 |
 | `endLine` | 없던 함수는 `line` + 본문 줄 수 - 1. 줄 수 지표가 지우기 전과 같게 남음 |
 
 - `validate`: `noCode: true`이고 `code`가 `""`이면 `hash`의 형식만 봄(5장의 `fn_hash_mismatch`). 그 밖의 검사는 같음

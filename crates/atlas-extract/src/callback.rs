@@ -450,6 +450,7 @@ pub(crate) fn edges(
                                 cond: cond.clone(),
                                 via: None,
                                 inferred: true,
+                                site: None,
                             },
                         ));
                     }
@@ -868,6 +869,7 @@ pub(crate) fn logger_edges(
                             cond: cond.clone(),
                             via: Some(via.clone()),
                             inferred: true,
+                            site: None,
                         },
                     ));
                 }

@@ -65,6 +65,47 @@ fn atlas(dir: &Path) -> PathBuf {
     put(dir, "atlas-data.json", &data.to_string())
 }
 
+/// A Rust atlas in `dir`: `run`, the recursive `walk` and two `MemStore` methods of crate `svc`.
+fn rust_atlas(dir: &Path) -> PathBuf {
+    let f = |id: &str, name: &str, file: &str, line: u32, end: u32| {
+        json!({"id": id, "crate": "svc", "name": name, "file": file, "line": line, "endLine": end,
+               "code": "", "hash": atlas_model::hash::body_hash("")})
+    };
+    let functions = json!([
+        f("svc::run", "run", "crates/svc/src/lib.rs", 10, 20),
+        f("svc::walk", "walk", "crates/svc/src/lib.rs", 22, 30),
+        f(
+            "svc::store::MemStore::get",
+            "MemStore::get",
+            "crates/svc/src/store.rs",
+            5,
+            9
+        ),
+        f(
+            "svc::store::MemStore::put",
+            "MemStore::put",
+            "crates/svc/src/store.rs",
+            11,
+            16
+        ),
+        f(
+            "svc::store::DiskStore::get",
+            "DiskStore::get",
+            "crates/svc/src/store.rs",
+            40,
+            44
+        ),
+    ]);
+    let data = json!({
+        "schema": atlas_model::SCHEMA,
+        "repo": {"name": "t"},
+        "crates": [{"id": "svc", "name": "svc"}],
+        "base": {"commit": {"sha": "abc"}, "functions": functions, "edges": [],
+                 "commands": [{"id": "svc", "group": "bin", "verb": "RUN", "label": "svc", "root": "svc::run"}]},
+    });
+    put(dir, "atlas-data.json", &data.to_string())
+}
+
 fn done(result: Result<String, Failure>) -> Value {
     match result {
         Ok(summary) => serde_json::from_str(&summary).expect("summary JSON"),
@@ -413,6 +454,75 @@ fn profile_from_perf_report_sums_rows_and_marks_overloads_ambiguous() {
 }
 
 #[test]
+fn profile_from_folded_stacks_counts_a_function_once_per_stack() {
+    let dir = scratch("folded");
+    rust_atlas(&dir);
+    // recursion and a closure of `walk`, a trait method, a leaf outside the atlas
+    let folded = "\
+svc::main;svc::run;svc::walk;svc::walk;svc::walk::{{closure}}::h0123456789abcdef 30
+svc::main;svc::run;<svc::store::MemStore as svc::store::Store>::get::hfedcba9876543210 50
+svc::main;svc::run;core::fmt::write 20
+";
+    let out = dir.join("metrics.json");
+    let (summary, sidecar) = profile(&dir, &put(&dir, "perf.folded", folded), None, &out);
+    let want = BTreeMap::from([
+        ("svc::run".to_string(), pm(0.0, Some(100.0), None, false)),
+        (
+            "svc::store::MemStore::get".to_string(),
+            pm(50.0, Some(50.0), Some(50), false),
+        ),
+        (
+            "svc::walk".to_string(),
+            pm(30.0, Some(30.0), Some(30), false),
+        ),
+    ]);
+    assert_eq!(sidecar.profile, want);
+    assert_eq!(sidecar.profile_source.as_deref(), Some("folded"));
+    // one record per different frame
+    let unmapped = strings(&["core::fmt::write", "svc::main"]);
+    assert_eq!(counts(sidecar.profile_stats), (6, 4, 2, unmapped));
+    assert_eq!(summary["functions"], 3);
+}
+
+#[test]
+fn profile_from_dhat_gives_the_bytes_to_the_first_atlas_function_above_the_allocator() {
+    let dir = scratch("dhat");
+    rust_atlas(&dir);
+    let dhat = json!({
+        "dhatFileVersion": 2, "mode": "rust-heap", "verb": "Allocated", "bklt": true,
+        "pps": [
+            {"tb": 300, "tbk": 3, "tl": 0, "mb": 300, "mbk": 3, "fs": [1, 2, 3, 4]},
+            {"tb": 100, "tbk": 1, "tl": 0, "mb": 100, "mbk": 1, "fs": [1, 4]},
+        ],
+        "ftbl": [
+            "[root]",
+            "0x7ff600001000: alloc::alloc::alloc (/rustc/abc/library/alloc/src/alloc.rs:95:9)",
+            "0x7ff600002000: alloc::raw_vec::RawVec<T,A>::try_allocate_in (/rustc/abc/library/alloc/src/raw_vec.rs:14:5)",
+            // found by its line, inside the body, and by its name
+            "0x7ff600003000: svc::store::{impl#0}::put (/build/ws/crates/svc/src/store.rs:14:9)",
+            "0x7ff600004000: svc::run::h0123456789abcdef (C:\\elsewhere\\lib.rs:12:5)",
+        ],
+    });
+    let out = dir.join("metrics.json");
+    let input = put(&dir, "dhat-heap.json", &dhat.to_string());
+    let (_, sidecar) = profile(&dir, &input, None, &out);
+    let want = BTreeMap::from([
+        (
+            "svc::run".to_string(),
+            pm(25.0, Some(100.0), Some(1), false),
+        ),
+        (
+            "svc::store::MemStore::put".to_string(),
+            pm(75.0, Some(75.0), Some(3), false),
+        ),
+    ]);
+    assert_eq!(sidecar.profile, want);
+    assert_eq!(sidecar.profile_source.as_deref(), Some("dhat"));
+    let (total, mapped, ..) = counts(sidecar.profile_stats);
+    assert_eq!((total, mapped), (4, 2));
+}
+
+#[test]
 fn profile_from_generic_json_replaces_the_profile_and_keeps_the_merged_history() {
     let dir = scratch("profile-json");
     atlas(&dir);
@@ -658,6 +768,26 @@ fn skeleton_keeps_the_qualified_name_of_a_demangled_signature() {
             "kv::Store::get",
         ),
         ("main", "main"),
+        // Rust: the hash, closures and `<T as Trait>`
+        ("svc::run::h0123456789abcdef", "svc::run"),
+        (
+            "svc::walk::{{closure}}::{{closure}}::h0123456789abcdef",
+            "svc::walk",
+        ),
+        ("svc::walk::{closure#0}", "svc::walk"),
+        (
+            "<svc::store::MemStore as svc::store::Store>::get::hfedcba9876543210",
+            "svc::store::MemStore::get",
+        ),
+        (
+            "<alloc::vec::Vec<T> as core::iter::FromIterator<T>>::from_iter",
+            "alloc::vec::Vec::from_iter",
+        ),
+        (
+            "<<svc::A as svc::Has>::Item as svc::Run>::run",
+            "svc::A::Item::run",
+        ),
+        ("svc::hash_of", "svc::hash_of"),
     ] {
         assert_eq!(skeleton(signature), want, "{signature}");
     }

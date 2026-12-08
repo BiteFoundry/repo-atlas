@@ -238,6 +238,7 @@ pub(crate) fn edges(
                                 cond: cond.clone(),
                                 via: Some(via.clone()),
                                 inferred: true,
+                                site: None,
                             },
                         ));
                     }

@@ -1518,6 +1518,7 @@ fn site(to: usize, cond: Option<crate::SiteCond>, via: String) -> Site {
         cond,
         via: Some(via),
         inferred: true,
+        site: None,
     }
 }
 

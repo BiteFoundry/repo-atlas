@@ -229,6 +229,7 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
         cyclomatic: 2,
         max_nesting: 1,
         params: 0,
+        loop_depth: Some(2),
     });
     atlas.no_code = Some(false);
     atlas.refs = Some(atlas_model::schema::RefIndex {
@@ -253,6 +254,7 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
     atlas.base.edges[0].sites = Some(vec![CallSite {
         line: 10,
         col: Some(5),
+        loop_depth: Some(1),
     }]);
     atlas.base.edges[0].candidates = Some(3);
     let (structure, code) = encode(&atlas);

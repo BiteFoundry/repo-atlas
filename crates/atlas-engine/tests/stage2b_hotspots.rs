@@ -228,6 +228,67 @@ fn nesting_and_parameter_lists() {
 }
 
 #[test]
+fn loop_depth_counts_nested_loop_statements() {
+    // (what, code, loop_depth)
+    let cases = [
+        (
+            "rust for, while let and loop, then a second for",
+            "fn f(xs: &[u32]) {\n    for x in xs {\n        while let Some(y) = it.next() {\n            \
+             loop {\n                break;\n            }\n        }\n    }\n    for z in zs {}\n}",
+            3,
+        ),
+        (
+            "the while that closes a do block is no loop of the if after it",
+            "void f() {\n  do {\n    step();\n  } while (more());\n  if (x) {\n    y();\n  }\n}",
+            1,
+        ),
+        (
+            "a for without braces ends at its statement",
+            "void f() {\n  for (int i = 0; i < n; i++) a(i);\n  if (x) {\n    b();\n  }\n}",
+            1,
+        ),
+        (
+            "two fors without braces",
+            "void f() {\n  for (int i = 0; i < n; i++)\n    for (int j = 0; j < n; j++) a(i, j);\n}",
+            2,
+        ),
+        (
+            "a C variable named loop",
+            "void f(uv_loop_t* loop) {\n  uv_run(loop);\n  if (loop) {\n    stop(loop);\n  }\n}",
+            0,
+        ),
+        (
+            "for<'a> in a where clause",
+            "fn f<F>(g: F)\nwhere\n    F: for<'a> Fn(&'a str),\n{\n    if on {\n        g(\"x\");\n    }\n}",
+            0,
+        ),
+        (
+            "a closure block in the loop header",
+            "fn f() {\n    for x in xs.iter().filter(|x| { x.ok() }) {\n        g(x);\n    }\n}",
+            1,
+        ),
+        (
+            "a range for with a lambda in its header, around a while",
+            "void f() {\n  for (auto& x : pick([] { return 1; })) {\n    while (x.next()) {\n      \
+             g(x);\n    }\n  }\n}",
+            2,
+        ),
+        (
+            "python has no braced body: its dict is no loop",
+            "def f(xs):\n    for x in xs:\n        d = {\"a\": x}\n    return d",
+            0,
+        ),
+    ];
+    let functions = (cases.iter().enumerate())
+        .map(|(i, (_, code, _))| func(&format!("f{i}"), code, json!({"name": "f"})))
+        .collect();
+    let m = static_metrics(&atlas(functions, vec![]));
+    for (i, &(what, _, loop_depth)) in cases.iter().enumerate() {
+        assert_eq!(m.by_id[&format!("f{i}")].loop_depth, loop_depth, "{what}");
+    }
+}
+
+#[test]
 fn lines_come_from_end_line_or_the_code() {
     let a = atlas(
         vec![
@@ -274,6 +335,7 @@ fn static_only_scores_spread_the_weights_over_static_signals() {
         cyclomatic: 4,
         max_nesting: 3,
         params: 0,
+        loop_depth: 0,
         fan_in: 0,
         fan_out: 2,
     };
@@ -494,6 +556,7 @@ fn functions_missing_from_the_index_are_measured_on_the_fly() {
         cyclomatic: 4,
         max_nesting: 3,
         params: 0,
+        loop_depth: 0,
         fan_in: 0,
         fan_out: 0,
     };

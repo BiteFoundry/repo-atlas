@@ -282,6 +282,7 @@ pub(super) fn mir_edges(ctx: &Ctx<'_>, index: &DropIndex<'_>, units: &[ParsedUni
                                 cond: None,
                                 via: Some(format!("{VIA}{}", m.trait_.path())),
                                 inferred: true,
+                                site: None,
                             },
                         ));
                     }

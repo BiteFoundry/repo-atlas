@@ -4500,6 +4500,7 @@ pub(crate) fn analyze_edges(
                 cond: None,
                 via: Some("implicit Drop".to_string()),
                 inferred: true,
+                site: None,
             },
         ));
     }
@@ -5664,6 +5665,7 @@ fn solo() {
             }]),
             via: Some("spawn evidence".into()),
             inferred: true,
+            site: None,
         };
         let mir = |to, inferred| Site {
             to,
@@ -5671,6 +5673,7 @@ fn solo() {
             cond: None,
             via: Some("MIR call".into()),
             inferred,
+            site: None,
         };
         let mut outgoing = vec![vec![existing.clone()], vec![], vec![]];
         crate::add_mir_sites(&mut outgoing, vec![(0, mir(1, true)), (0, mir(2, false))]);

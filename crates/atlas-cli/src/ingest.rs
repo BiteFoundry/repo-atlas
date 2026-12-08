@@ -31,7 +31,7 @@ pub(crate) struct IngestCoverageArgs {
 pub(crate) struct IngestProfileArgs {
     pub atlas: PathBuf,
     pub input: PathBuf,
-    /// Optional format override: `"auto"`, `"json"`, or `"perf"`.
+    /// Optional format override: `"auto"`, `"json"`, `"perf"`, `"folded"`, or `"dhat"`.
     pub format: String,
     pub strip_prefix: Vec<String>,
     /// Optional existing `repo-atlas-metrics/1` file to merge into (preserving history section).
@@ -139,25 +139,38 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
     finish(&args.out, &sidecar, summary)
 }
 
-/// CPU share per atlas function, from `perf report --stdio` or the generic JSON, into the metrics
-/// sidecar; a `--merge` file keeps its history part.
+/// Share per atlas function, from `perf report --stdio`, folded stacks (`a;b;c count`), a
+/// `dhat-heap.json` (share of the bytes allocated) or the generic JSON, into the metrics sidecar;
+/// a `--merge` file keeps its history part.
 pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
     let atlas = crate::read_checked(&args.atlas)?;
     let mut sidecar = load_metrics(args.merge.as_deref())?;
     let text = read_text(&args.input)?;
+    let head = text.trim_start();
+    let stacked = |l: &str| folded_row(l).is_some_and(|(frames, _, _)| frames.len() > 1);
     let format = match args.format.as_str() {
-        "" | "auto" if text.trim_start().starts_with(['{', '[']) => "json",
+        "" | "auto" if head.starts_with('{') && text.contains("\"dhatFileVersion\"") => "dhat",
+        "" | "auto" if head.starts_with(['{', '[']) => "json",
+        "" | "auto" if text.lines().any(stacked) => "folded",
         "" | "auto" => "perf",
-        f @ ("json" | "perf") => f,
-        f => return Err(anyhow!("--format {f}: auto, json, perf 중 하나").into()),
+        f @ ("json" | "perf" | "folded" | "dhat") => f,
+        f => return Err(anyhow!("--format {f}: auto, json, perf, folded, dhat 중 하나").into()),
     };
     let ix = AtlasIndex::build(&atlas);
-    let rows: Vec<(Vec<&Function>, String, ProfileMetric)> = if format == "perf" {
-        let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
-        text.lines().filter_map(perf_row).map(row).collect()
-    } else {
-        let row = |e: ProfileEntry| (ix.find(&e.at, &args.strip_prefix), e.at.label(), e.metric);
-        json_list(&text, "entries")?.into_iter().map(row).collect()
+    let strip = &args.strip_prefix;
+    let (rows, totals): (Vec<Row>, _) = match format {
+        "perf" => {
+            let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
+            let rows = text.lines().filter_map(perf_row);
+            (rows.map(row).collect(), HashMap::new())
+        }
+        "folded" => stack_rows(&ix, strip, text.lines().filter_map(folded_row), false),
+        "dhat" => stack_rows(&ix, strip, dhat_stacks(&text)?.into_iter(), true),
+        _ => {
+            let row = |e: ProfileEntry| (ix.find(&e.at, strip), e.at.label(), e.metric);
+            let rows = json_list(&text, "entries")?.into_iter();
+            (rows.map(row).collect(), HashMap::new())
+        }
     };
     let mut stats = MetricsIngestStats::default();
     sidecar.profile.clear();
@@ -177,6 +190,9 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
                 .or(sum.samples);
             sum.ambiguous |= fns.len() > 1;
         }
+    }
+    for (id, pct) in totals {
+        sidecar.profile.entry(id.into()).or_default().total_pct = Some(pct);
     }
     sidecar.profile_source = Some(format.into());
     sidecar.profile_stats = Some(stats);
@@ -344,6 +360,90 @@ fn perf_row(line: &str) -> Option<(&str, ProfileMetric)> {
     (m.self_pct, m.total_pct) = own.map_or((first, None), |own| (own, Some(first)));
     m.samples = cols.next().and_then(|w| w.parse().ok());
     Some((line[at + 3..].trim(), m))
+}
+
+/// A profile record: the functions it names, what it named, its share.
+type Row<'a> = (Vec<&'a Function>, String, ProfileMetric);
+
+/// A sampled stack: its frames from the outermost to the innermost, its weight, its samples.
+type Stack = (Vec<Locator>, f64, u64);
+
+/// A folded-stacks line, `outer;inner;leaf count`.
+fn folded_row(line: &str) -> Option<Stack> {
+    let (frames, count) = line.trim().rsplit_once(char::is_whitespace)?;
+    let count: u64 = count.parse().ok()?;
+    let frame = |name: &str| Locator {
+        function: Some(name.trim().into()),
+        ..Locator::default()
+    };
+    Some((frames.split(';').map(frame).collect(), count as f64, count))
+}
+
+/// The allocation points of a `dhat-heap.json`: `pps` with the bytes (`tb`), the blocks (`tbk`)
+/// and the frames (`fs`, innermost first, into `ftbl`), each frame `0x…: name (file:line:col)`.
+fn dhat_stacks(text: &str) -> anyhow::Result<Vec<Stack>> {
+    #[derive(Deserialize)]
+    struct Dhat {
+        pps: Vec<Point>,
+        ftbl: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    struct Point {
+        tb: f64,
+        tbk: u64,
+        fs: Vec<usize>,
+    }
+    let doc: Dhat = serde_json::from_str(text).context("dhat JSON 형식 오류")?;
+    let frame = |&k: &usize| {
+        let raw = doc.ftbl.get(k).map_or("", String::as_str);
+        let named = raw.split_once(": ").map_or(raw, |(_, named)| named);
+        let (name, place) = named.rsplit_once(" (").unwrap_or((named, ""));
+        let mut place = place.trim_end_matches(')').rsplitn(3, ':');
+        let line = place.nth(1).and_then(|l| l.parse().ok());
+        Locator {
+            function: Some(name.into()),
+            file: place.next().map(String::from),
+            line,
+            ..Locator::default()
+        }
+    };
+    let stack = |p: Point| (p.fs.iter().rev().map(frame).collect(), p.tb, p.tbk);
+    Ok(doc.pps.into_iter().map(stack).collect())
+}
+
+/// One row per different frame of the stacks, and each function's share of the stacks it is on
+/// anywhere (once per stack, however many of its frames and closures are there). A stack's own
+/// share and samples go to its innermost frame; with `climb`, to the innermost frame that is an
+/// atlas function, as the frames under an allocation are the standard library's.
+fn stack_rows<'a>(
+    ix: &AtlasIndex<'a>,
+    strip: &[String],
+    stacks: impl Iterator<Item = Stack>,
+    climb: bool,
+) -> (Vec<Row<'a>>, HashMap<&'a str, f64>) {
+    let stacks: Vec<Stack> = stacks.collect();
+    let whole: f64 = stacks.iter().map(|s| s.1).sum();
+    let mut frames: BTreeMap<String, (Vec<&Function>, ProfileMetric)> = BTreeMap::new();
+    let mut totals: HashMap<&str, f64> = HashMap::new();
+    for (stack, weight, samples) in &stacks {
+        let pct = weight / whole * 100.0;
+        let (mut own, mut on) = (true, BTreeSet::new());
+        for at in stack.iter().rev() {
+            let found = || (ix.find(at, strip), ProfileMetric::default());
+            let (fns, m) = frames.entry(at.label()).or_insert_with(found);
+            if own && !(climb && fns.is_empty()) {
+                m.self_pct += pct;
+                m.samples = Some(m.samples.unwrap_or(0) + samples);
+                own = false;
+            }
+            on.extend(fns.iter().map(|f| f.id.as_str()));
+        }
+        for id in on {
+            *totals.entry(id).or_default() += pct;
+        }
+    }
+    let rows = frames.into_iter().map(|(what, (fns, m))| (fns, what, m));
+    (rows.collect(), totals)
 }
 
 /// `git log --numstat`, headed by `Author:`/`Date:` lines or by `COMMIT|author|date` lines
@@ -569,7 +669,8 @@ impl<'a> AtlasIndex<'a> {
 /// arguments, parameters or qualifiers (`void ns::A<int>::f(int) const` -> `ns::A::f`); operator
 /// names stay whole (`ns::A::operator()`, `operator<`).
 fn skeleton(sig: &str) -> String {
-    let sig = sig.split(" [clone ").next().unwrap_or(sig).trim();
+    let sig = rust_path(sig.split(" [clone ").next().unwrap_or(sig).trim());
+    let sig = sig.as_str();
     let (mut out, mut depth, mut rest) = (String::new(), 0usize, sig);
     while let Some(c) = rest.chars().next() {
         let mut step = c.len_utf8();
@@ -602,6 +703,53 @@ fn skeleton(sig: &str) -> String {
         None => 0,
     };
     s[start..].trim_start_matches(['*', '&', ':']).into()
+}
+
+/// A demangled Rust symbol as the path of its function: without the hash at its end
+/// (`::h0123456789abcdef`) or the closures inside the function (`::{{closure}}`, `::{closure#0}`),
+/// and with a trait method on its type (`<T as Trait>::f` -> `T::f`). Only a `<` that starts a
+/// path segment and holds an ` as ` is one, so C++ template arguments stay.
+fn rust_path(sig: &str) -> String {
+    let hashed = sig.rsplit_once("::h").filter(|(_, hash)| {
+        hash.len() == 16
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    });
+    let mut s = hashed.map_or(sig, |(path, _)| path);
+    while let Some((path, last)) = s.rsplit_once("::")
+        && (last == "{{closure}}" || last.starts_with("{closure#"))
+    {
+        s = path;
+    }
+    let mut s = s.to_string();
+    let mut from = 0;
+    while let Some(open) = s[from..].find('<').map(|k| from + k) {
+        from = open + 1;
+        if !(open == 0 || s[..open].ends_with("::")) {
+            continue;
+        }
+        // the `>` that closes it, and the ` as ` right inside it
+        let (mut depth, mut cast, mut close) = (0, None, None);
+        for (k, c) in s[open..].char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' if depth == 1 => {
+                    close = Some(open + k);
+                    break;
+                }
+                '>' => depth -= 1,
+                ' ' if depth == 1 && s[open + k..].starts_with(" as ") => cast = Some(open + k),
+                _ => {}
+            }
+        }
+        if let (Some(cast), Some(close)) = (cast, close) {
+            s.replace_range(cast..=close, "");
+            s.remove(open);
+            from = open;
+        }
+    }
+    s
 }
 
 /// A path as the atlas writes it: `/` separators, without the first `strip` prefix it starts with

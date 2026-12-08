@@ -224,6 +224,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("cyclomatic", U32, Required),
             ("maxNesting", U32, Required),
             ("params", U32, Required),
+            ("loopDepth", U32, Optional),
         ],
         "symbolMeta" => &[
             ("access", STR, Optional),
@@ -250,7 +251,11 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("candidates", U32, Optional),
         ],
         "edgeCtx" => &[("from", STR, Optional), ("to", STR, Optional)],
-        "callSite" => &[("line", U32, Required), ("col", U32, Optional)],
+        "callSite" => &[
+            ("line", U32, Required),
+            ("col", U32, Optional),
+            ("loopDepth", U32, Optional),
+        ],
         "command" => &[
             ("id", STR, Checked),
             ("group", STR, Checked),

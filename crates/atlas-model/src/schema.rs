@@ -389,6 +389,9 @@ record!(
         pub cyclomatic: u32,
         pub max_nesting: u32,
         pub params: u32,
+        /// Deepest nesting of loop statements; absent when the body has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub loop_depth: Option<u32>,
     }
 );
 
@@ -467,6 +470,9 @@ record!(CallSite {
     pub line: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub col: Option<u32>,
+    /// How many loops of the calling function enclose the call; absent outside any loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_depth: Option<u32>,
 });
 
 record!(Edge {

@@ -185,7 +185,8 @@ fn tools_list_has_ten_tools_with_smells_and_snapshot_param() {
                 "module_cycle",
                 "duplicate",
                 "unreached",
-                "global_state"
+                "global_state",
+                "nested_loop"
             ])
         );
         for k in ["offset", "limit"] {

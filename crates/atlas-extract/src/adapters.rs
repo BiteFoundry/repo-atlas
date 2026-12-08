@@ -2460,6 +2460,7 @@ fn http_commands(ctx: &Ctx, s: &mut Scan) -> Vec<(String, String, usize)> {
                     cond: None,
                     via: None,
                     inferred: false,
+                    site: None,
                 },
             ));
         }
@@ -2602,6 +2603,7 @@ fn rpc_edges(ctx: &Ctx, s: &mut Scan, rpcs: &[Rpc]) {
                     cond,
                     via: Some(format!("gRPC {label} ⇢")),
                     inferred: true,
+                    site: None,
                 },
             ));
         }
@@ -3162,6 +3164,7 @@ fn clap_parser_sites(ctx: &Ctx, f: &mut Found) {
                         cond: ctx.cond_at(doc, call.at, from),
                         via: Some("clap value_parser".into()),
                         inferred: true,
+                        site: None,
                     };
                     f.extra.push((from, site));
                 }
@@ -3447,6 +3450,7 @@ fn channel_edges(ctx: &Ctx, scan: &mut Scan, chan_origins: &crate::context::Chan
                         cond,
                         via: Some(format!("{} 채널 ⇢", s.name)),
                         inferred: true,
+                        site: None,
                     },
                 ));
             }
@@ -3503,6 +3507,7 @@ fn client_edges(ctx: &Ctx, scan: &mut Scan, route_list: &[(String, String, usize
                     cond,
                     via: Some(format!("{v} {label} ⇢")),
                     inferred: true,
+                    site: None,
                 },
             ));
         }

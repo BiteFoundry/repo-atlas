@@ -1237,6 +1237,7 @@ pub(super) fn direct_calls<'mir>(
                                             cond: cond.clone(),
                                             via: Some(trace.via.clone()),
                                             inferred: true,
+                                            site: None,
                                         },
                                     )
                                 },
@@ -1284,6 +1285,7 @@ pub(super) fn direct_calls<'mir>(
                         cond: call_condition(index.ctx, from, block),
                         via: Some(via),
                         inferred,
+                        site: None,
                     },
                 ));
             }
@@ -1368,6 +1370,7 @@ fn append_generic_bounds(
                     cond: None,
                     via: Some(format!("std bound({}) {actual}", crate::trait_name(trait_))),
                     inferred: true,
+                    site: None,
                 },
             ));
         }

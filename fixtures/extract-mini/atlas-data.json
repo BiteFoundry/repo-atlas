@@ -54,7 +54,8 @@
     "file": "crates/shop-api/src/main.rs",
     "line": 23,
     "code": "#[tokio::main]\nasync fn main() {\n    let (tx, rx) = mpsc::channel::<AuditEvent>(64);\n    tokio::spawn(audit_loop(rx));\n    let store: Box<dyn Store> = match std::env::var(\"SHOP_FILE\") {\n        Ok(path) => Box::new(FileStore { path: path.into() }),\n        Err(_) => Box::new(MemStore::default()),\n    };\n    let app = App { store: Arc::new(Mutex::new(store)), audit: tx };\n    let listener = tokio::net::TcpListener::bind(\"127.0.0.1:3000\").await.expect(\"bind\");\n    axum::serve(listener, router(app)).await.expect(\"serve\");\n}",
-    "hash": "8690278d9de9f033"
+    "hash": "8690278d9de9f033",
+    "endLine": 34
    },
    {
     "id": "shop_api::router",
@@ -64,7 +65,8 @@
     "file": "crates/shop-api/src/main.rs",
     "line": 36,
     "code": "fn router(app: App) -> Router {\n    Router::new()\n        .route(\"/health\", get(health))\n        .nest(\"/v1\", items_router())\n        .with_state(app)\n}",
-    "hash": "0750ef3327f6d1ff"
+    "hash": "0750ef3327f6d1ff",
+    "endLine": 41
    },
    {
     "id": "shop_api::items_router",
@@ -74,7 +76,8 @@
     "file": "crates/shop-api/src/main.rs",
     "line": 43,
     "code": "fn items_router() -> Router<App> {\n    Router::new()\n        .route(\"/items\", get(list_items).post(add_item))\n        .route(\"/items/{id}\", get(get_item))\n        .route_layer(middleware::from_fn(require_key))\n}",
-    "hash": "9d662838a4068117"
+    "hash": "9d662838a4068117",
+    "endLine": 48
    },
    {
     "id": "shop_api::require_key",
@@ -85,7 +88,8 @@
     "line": 51,
     "summary": "Rejects requests without the x-key header.",
     "code": "async fn require_key(headers: HeaderMap, req: axum::extract::Request, next: Next) -> Result<Response, StatusCode> {\n    if headers.get(\"x-key\").is_none() {\n        return Err(StatusCode::UNAUTHORIZED);\n    }\n    Ok(next.run(req).await)\n}",
-    "hash": "7d92df5162030657"
+    "hash": "7d92df5162030657",
+    "endLine": 56
    },
    {
     "id": "shop_api::health",
@@ -96,7 +100,8 @@
     "line": 59,
     "summary": "Liveness check.",
     "code": "async fn health() -> &'static str {\n    \"ok\"\n}",
-    "hash": "2f9f1e325e2dbe58"
+    "hash": "2f9f1e325e2dbe58",
+    "endLine": 61
    },
    {
     "id": "shop_api::list_items",
@@ -107,7 +112,8 @@
     "line": 64,
     "summary": "Every item.",
     "code": "async fn list_items(State(app): State<App>) -> Json<Vec<Item>> {\n    Json(app.store.lock().expect(\"store\").list())\n}",
-    "hash": "4ad92dca03cbaa1c"
+    "hash": "4ad92dca03cbaa1c",
+    "endLine": 66
    },
    {
     "id": "shop_api::get_item",
@@ -118,7 +124,8 @@
     "line": 69,
     "summary": "One item, or 404.",
     "code": "async fn get_item(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Item>, StatusCode> {\n    let found = app.store.lock().expect(\"store\").get(id);\n    found.map(Json).ok_or(StatusCode::NOT_FOUND)\n}",
-    "hash": "b5be09ba51876586"
+    "hash": "b5be09ba51876586",
+    "endLine": 72
    },
    {
     "id": "shop_api::add_item",
@@ -129,7 +136,8 @@
     "line": 75,
     "summary": "Stores a new item after checking it, and records it in the audit log.",
     "code": "async fn add_item(State(app): State<App>, Json(item): Json<Item>) -> Result<StatusCode, (StatusCode, String)> {\n    shop_core::validate(&item).map_err(|e| (StatusCode::BAD_REQUEST, e))?;\n    if item.cents > 1_000_000 {\n        notify_big_item(&app, &item).await;\n    }\n    app.store.lock().expect(\"store\").put(item);\n    Ok(StatusCode::CREATED)\n}",
-    "hash": "0c582ffaa7c16c57"
+    "hash": "0c582ffaa7c16c57",
+    "endLine": 82
    },
    {
     "id": "shop_api::notify_big_item",
@@ -139,7 +147,8 @@
     "file": "crates/shop-api/src/main.rs",
     "line": 84,
     "code": "async fn notify_big_item(app: &App, item: &Item) {\n    let _ = app.audit.send(AuditEvent { what: format!(\"big item {}\", item.id) }).await;\n}",
-    "hash": "845fb47886b39584"
+    "hash": "845fb47886b39584",
+    "endLine": 86
    },
    {
     "id": "shop_api::audit_loop",
@@ -150,7 +159,8 @@
     "line": 89,
     "summary": "Writes audit events as they arrive.",
     "code": "async fn audit_loop(mut rx: mpsc::Receiver<AuditEvent>) {\n    while let Some(ev) = rx.recv().await {\n        write_audit(&ev);\n    }\n}",
-    "hash": "fa80e80e1725b4fa"
+    "hash": "fa80e80e1725b4fa",
+    "endLine": 93
    },
    {
     "id": "shop_api::write_audit",
@@ -160,7 +170,8 @@
     "file": "crates/shop-api/src/main.rs",
     "line": 95,
     "code": "fn write_audit(ev: &AuditEvent) {\n    shop_core::log::event(&ev.what);\n}",
-    "hash": "659b961b40195b46"
+    "hash": "659b961b40195b46",
+    "endLine": 97
    },
    {
     "id": "shop_cli::main",
@@ -170,7 +181,8 @@
     "file": "crates/shop-cli/src/main.rs",
     "line": 24,
     "code": "fn main() {\n    let cli = Cli::parse();\n    match cli.command {\n        Command::List => list(&cli.server),\n        Command::Add { id, name, cents } => add(&cli.server, Item { id, name, cents }),\n        Command::Price { id, rate } => price(&cli.server, id, rate),\n    }\n}",
-    "hash": "6866f381f456335a"
+    "hash": "6866f381f456335a",
+    "endLine": 31
    },
    {
     "id": "shop_cli::list",
@@ -180,7 +192,8 @@
     "file": "crates/shop-cli/src/main.rs",
     "line": 33,
     "code": "fn list(server: &str) {\n    for item in fetch_items(server) {\n        println!(\"{}\\t{}\\t{}\", item.id, item.name, item.cents);\n    }\n}",
-    "hash": "87fd3ba7adfad40b"
+    "hash": "87fd3ba7adfad40b",
+    "endLine": 37
    },
    {
     "id": "shop_cli::fetch_items",
@@ -190,7 +203,8 @@
     "file": "crates/shop-cli/src/main.rs",
     "line": 39,
     "code": "fn fetch_items(server: &str) -> Vec<Item> {\n    let url = format!(\"{server}/v1/items\");\n    reqwest::blocking::get(url).and_then(|r| r.json()).expect(\"list items\")\n}",
-    "hash": "11a3d731ab254a49"
+    "hash": "11a3d731ab254a49",
+    "endLine": 42
    },
    {
     "id": "shop_cli::add",
@@ -200,7 +214,8 @@
     "file": "crates/shop-cli/src/main.rs",
     "line": 44,
     "code": "fn add(server: &str, item: Item) {\n    shop_core::validate(&item).expect(\"valid item\");\n    let url = format!(\"{server}/v1/items\");\n    reqwest::blocking::Client::new().post(url).json(&item).send().expect(\"add item\");\n}",
-    "hash": "dfefbfc647b7ad63"
+    "hash": "dfefbfc647b7ad63",
+    "endLine": 48
    },
    {
     "id": "shop_cli::price",
@@ -210,7 +225,8 @@
     "file": "crates/shop-cli/src/main.rs",
     "line": 50,
     "code": "fn price(server: &str, id: u64, rate: u64) {\n    let url = format!(\"{server}/v1/items/{id}\");\n    let item: Item = reqwest::blocking::get(url).and_then(|r| r.json()).expect(\"get item\");\n    println!(\"{}\", shop_core::price_with_tax(&item, rate));\n}",
-    "hash": "88057fd40a1f6c78"
+    "hash": "88057fd40a1f6c78",
+    "endLine": 54
    },
    {
     "id": "shop_core::<MemStore as Store>::get",
@@ -221,7 +237,8 @@
     "line": 30,
     "summary": "The item with this id, if any.",
     "code": "fn get(&self, id: u64) -> Option<Item> {\n    log::event(\"mem.get\");\n    self.items.iter().find(|i| i.id == id).cloned()\n}",
-    "hash": "1140f2f4a1fedac6"
+    "hash": "1140f2f4a1fedac6",
+    "endLine": 33
    },
    {
     "id": "shop_core::<MemStore as Store>::put",
@@ -232,7 +249,8 @@
     "line": 35,
     "summary": "Adds or replaces an item.",
     "code": "fn put(&mut self, item: Item) {\n    log::event(\"mem.put\");\n    self.items.retain(|i| i.id != item.id);\n    self.items.push(item);\n}",
-    "hash": "d7812eef5be727fc"
+    "hash": "d7812eef5be727fc",
+    "endLine": 39
    },
    {
     "id": "shop_core::<MemStore as Store>::list",
@@ -243,7 +261,8 @@
     "line": 41,
     "summary": "Every item, by id.",
     "code": "fn list(&self) -> Vec<Item> {\n    let mut v = self.items.clone();\n    v.sort_by_key(|i| i.id);\n    v\n}",
-    "hash": "c70d8accee27599d"
+    "hash": "c70d8accee27599d",
+    "endLine": 45
    },
    {
     "id": "shop_core::FileStore::read_all",
@@ -253,7 +272,8 @@
     "file": "crates/shop-core/src/lib.rs",
     "line": 54,
     "code": "fn read_all(&self) -> Vec<Item> {\n    let text = std::fs::read_to_string(&self.path).unwrap_or_default();\n    text.lines().filter_map(parse_line).collect()\n}",
-    "hash": "f49fe2345485df37"
+    "hash": "f49fe2345485df37",
+    "endLine": 57
    },
    {
     "id": "shop_core::<FileStore as Store>::get",
@@ -264,7 +284,8 @@
     "line": 61,
     "summary": "The item with this id, if any.",
     "code": "fn get(&self, id: u64) -> Option<Item> {\n    log::event(\"file.get\");\n    self.read_all().into_iter().find(|i| i.id == id)\n}",
-    "hash": "8be8d0c414676ae7"
+    "hash": "8be8d0c414676ae7",
+    "endLine": 64
    },
    {
     "id": "shop_core::<FileStore as Store>::put",
@@ -275,7 +296,8 @@
     "line": 66,
     "summary": "Adds or replaces an item.",
     "code": "fn put(&mut self, item: Item) {\n    log::event(\"file.put\");\n    let mut all = self.read_all();\n    all.retain(|i| i.id != item.id);\n    all.push(item);\n    let text: String = all.iter().map(|i| format!(\"{}\\t{}\\t{}\\n\", i.id, i.name, i.cents)).collect();\n    std::fs::write(&self.path, text).expect(\"write store file\");\n}",
-    "hash": "4b528767843b57eb"
+    "hash": "4b528767843b57eb",
+    "endLine": 73
    },
    {
     "id": "shop_core::<FileStore as Store>::list",
@@ -286,7 +308,8 @@
     "line": 75,
     "summary": "Every item, by id.",
     "code": "fn list(&self) -> Vec<Item> {\n    self.read_all()\n}",
-    "hash": "6afbda5c76deb8ad"
+    "hash": "6afbda5c76deb8ad",
+    "endLine": 77
    },
    {
     "id": "shop_core::parse_line",
@@ -296,7 +319,8 @@
     "file": "crates/shop-core/src/lib.rs",
     "line": 80,
     "code": "fn parse_line(line: &str) -> Option<Item> {\n    let mut p = line.split('\\t');\n    Some(Item { id: p.next()?.parse().ok()?, name: p.next()?.to_string(), cents: p.next()?.parse().ok()? })\n}",
-    "hash": "f1adc17e155a196f"
+    "hash": "f1adc17e155a196f",
+    "endLine": 83
    },
    {
     "id": "shop_core::validate",
@@ -308,7 +332,8 @@
     "summary": "Checks an item before it is stored.",
     "doc": "Checks an item before it is stored. Names must not be empty.",
     "code": "pub fn validate(item: &Item) -> Result<(), String> {\n    if item.name.trim().is_empty() {\n        log::event(\"validate.empty\");\n        return Err(\"empty name\".into());\n    }\n    Ok(())\n}",
-    "hash": "b9bbbcc29f827960"
+    "hash": "b9bbbcc29f827960",
+    "endLine": 92
    },
    {
     "id": "shop_core::price_with_tax",
@@ -319,7 +344,8 @@
     "line": 95,
     "summary": "Price with tax, rounded down to a cent.",
     "code": "pub fn price_with_tax(item: &Item, rate_percent: u64) -> u64 {\n    item.cents + item.cents * rate_percent / 100\n}",
-    "hash": "f06ef45d12c1ead7"
+    "hash": "f06ef45d12c1ead7",
+    "endLine": 97
    },
    {
     "id": "shop_core::log::event",
@@ -333,36 +359,67 @@
     "hash": "33737fdad3084dda",
     "hub": {
      "callers": 6
-    }
+    },
+    "endLine": 6
    }
   ],
   "edges": [
    {
     "from": "shop_api::main",
     "to": "shop_api::audit_loop",
-    "kind": "spawn"
+    "kind": "spawn",
+    "sites": [
+     {
+      "line": 26,
+      "col": 18
+     }
+    ]
    },
    {
     "from": "shop_api::main",
     "to": "shop_api::router",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 33,
+      "col": 27
+     }
+    ]
    },
    {
     "from": "shop_api::router",
     "to": "shop_api::items_router",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 39,
+      "col": 22
+     }
+    ]
    },
    {
     "from": "shop_api::list_items",
     "to": "shop_core::<MemStore as Store>::list",
     "kind": "dyn",
-    "conf": "inferred"
+    "conf": "inferred",
+    "sites": [
+     {
+      "line": 65,
+      "col": 43
+     }
+    ]
    },
    {
     "from": "shop_api::list_items",
     "to": "shop_core::<FileStore as Store>::list",
     "kind": "dyn",
-    "conf": "inferred"
+    "conf": "inferred",
+    "sites": [
+     {
+      "line": 65,
+      "col": 43
+     }
+    ]
    },
    {
     "from": "shop_api::list_items",
@@ -373,13 +430,25 @@
     "from": "shop_api::get_item",
     "to": "shop_core::<MemStore as Store>::get",
     "kind": "dyn",
-    "conf": "inferred"
+    "conf": "inferred",
+    "sites": [
+     {
+      "line": 70,
+      "col": 50
+     }
+    ]
    },
    {
     "from": "shop_api::get_item",
     "to": "shop_core::<FileStore as Store>::get",
     "kind": "dyn",
-    "conf": "inferred"
+    "conf": "inferred",
+    "sites": [
+     {
+      "line": 70,
+      "col": 50
+     }
+    ]
    },
    {
     "from": "shop_api::get_item",
@@ -389,25 +458,49 @@
    {
     "from": "shop_api::add_item",
     "to": "shop_core::validate",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 76,
+      "col": 16
+     }
+    ]
    },
    {
     "from": "shop_api::add_item",
     "to": "shop_api::notify_big_item",
     "kind": "call",
-    "cond": "[item.cents > 1_000_000]"
+    "cond": "[item.cents > 1_000_000]",
+    "sites": [
+     {
+      "line": 78,
+      "col": 9
+     }
+    ]
    },
    {
     "from": "shop_api::add_item",
     "to": "shop_core::<MemStore as Store>::put",
     "kind": "dyn",
-    "conf": "inferred"
+    "conf": "inferred",
+    "sites": [
+     {
+      "line": 80,
+      "col": 38
+     }
+    ]
    },
    {
     "from": "shop_api::add_item",
     "to": "shop_core::<FileStore as Store>::put",
     "kind": "dyn",
-    "conf": "inferred"
+    "conf": "inferred",
+    "sites": [
+     {
+      "line": 80,
+      "col": 38
+     }
+    ]
    },
    {
     "from": "shop_api::add_item",
@@ -424,35 +517,73 @@
    {
     "from": "shop_api::audit_loop",
     "to": "shop_api::write_audit",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 91,
+      "col": 9,
+      "loopDepth": 1
+     }
+    ]
    },
    {
     "from": "shop_api::write_audit",
     "to": "shop_core::log::event",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 96,
+      "col": 21
+     }
+    ]
    },
    {
     "from": "shop_cli::main",
     "to": "shop_cli::list",
     "kind": "call",
-    "cond": "[cli.command = Command::List]"
+    "cond": "[cli.command = Command::List]",
+    "sites": [
+     {
+      "line": 27,
+      "col": 26
+     }
+    ]
    },
    {
     "from": "shop_cli::main",
     "to": "shop_cli::add",
     "kind": "call",
-    "cond": "[cli.command = Command::Add { id, name, cents }]"
+    "cond": "[cli.command = Command::Add { id, name, cents }]",
+    "sites": [
+     {
+      "line": 28,
+      "col": 45
+     }
+    ]
    },
    {
     "from": "shop_cli::main",
     "to": "shop_cli::price",
     "kind": "call",
-    "cond": "[cli.command = Command::Price { id, rate }]"
+    "cond": "[cli.command = Command::Price { id, rate }]",
+    "sites": [
+     {
+      "line": 29,
+      "col": 40
+     }
+    ]
    },
    {
     "from": "shop_cli::list",
     "to": "shop_cli::fetch_items",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 34,
+      "col": 17,
+      "loopDepth": 1
+     }
+    ]
    },
    {
     "from": "shop_cli::fetch_items",
@@ -464,7 +595,13 @@
    {
     "from": "shop_cli::add",
     "to": "shop_core::validate",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 45,
+      "col": 16
+     }
+    ]
    },
    {
     "from": "shop_cli::add",
@@ -476,7 +613,13 @@
    {
     "from": "shop_cli::price",
     "to": "shop_core::price_with_tax",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 53,
+      "col": 31
+     }
+    ]
    },
    {
     "from": "shop_cli::price",
@@ -488,48 +631,102 @@
    {
     "from": "shop_core::<MemStore as Store>::get",
     "to": "shop_core::log::event",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 31,
+      "col": 14
+     }
+    ]
    },
    {
     "from": "shop_core::<MemStore as Store>::put",
     "to": "shop_core::log::event",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 36,
+      "col": 14
+     }
+    ]
    },
    {
     "from": "shop_core::FileStore::read_all",
     "to": "shop_core::parse_line",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 56,
+      "col": 33
+     }
+    ]
    },
    {
     "from": "shop_core::<FileStore as Store>::get",
     "to": "shop_core::log::event",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 62,
+      "col": 14
+     }
+    ]
    },
    {
     "from": "shop_core::<FileStore as Store>::get",
     "to": "shop_core::FileStore::read_all",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 63,
+      "col": 14
+     }
+    ]
    },
    {
     "from": "shop_core::<FileStore as Store>::put",
     "to": "shop_core::log::event",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 67,
+      "col": 14
+     }
+    ]
    },
    {
     "from": "shop_core::<FileStore as Store>::put",
     "to": "shop_core::FileStore::read_all",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 68,
+      "col": 28
+     }
+    ]
    },
    {
     "from": "shop_core::<FileStore as Store>::list",
     "to": "shop_core::FileStore::read_all",
-    "kind": "call"
+    "kind": "call",
+    "sites": [
+     {
+      "line": 76,
+      "col": 14
+     }
+    ]
    },
    {
     "from": "shop_core::validate",
     "to": "shop_core::log::event",
     "kind": "call",
-    "cond": "[item.name.trim().is_empty()]"
+    "cond": "[item.name.trim().is_empty()]",
+    "sites": [
+     {
+      "line": 88,
+      "col": 14
+     }
+    ]
    }
   ],
   "commands": [

@@ -1,9 +1,9 @@
 //! Deterministic structural code smell detectors (`god_function`, `hub`, `module_cycle`,
-//! `duplicate`, `unreached`, `global_state`) (C10).
+//! `duplicate`, `unreached`, `global_state`, `nested_loop`) (C10).
 //! Implemented in Wave 3C Track 3C-1.
 
 use crate::{NowhereReach, RefsIndex, StaticMetrics, StaticMetricsIndex, View, build_refs_index};
-use atlas_model::schema::{Atlas, Function, RefKind};
+use atlas_model::schema::{Atlas, EdgeKind, Function, RefKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,16 +17,18 @@ pub enum SmellKind {
     Duplicate,
     Unreached,
     GlobalState,
+    NestedLoop,
 }
 
 impl SmellKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::GodFunction,
         Self::Hub,
         Self::ModuleCycle,
         Self::Duplicate,
         Self::Unreached,
         Self::GlobalState,
+        Self::NestedLoop,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -37,6 +39,7 @@ impl SmellKind {
             Self::Duplicate => "duplicate",
             Self::Unreached => "unreached",
             Self::GlobalState => "global_state",
+            Self::NestedLoop => "nested_loop",
         }
     }
 
@@ -48,6 +51,7 @@ impl SmellKind {
             "duplicate" => Some(Self::Duplicate),
             "unreached" => Some(Self::Unreached),
             "global_state" => Some(Self::GlobalState),
+            "nested_loop" => Some(Self::NestedLoop),
             _ => None,
         }
     }
@@ -94,7 +98,7 @@ pub struct SmellsResult {
 }
 
 /// Detects structural smells across the active snapshot: every kind, or only `opts.kind`.
-/// Items come most severe first, then by score; `counts` always has all six kinds.
+/// Items come most severe first, then by score; `counts` always has all seven kinds.
 pub fn smells(
     atlas: &Atlas,
     view: &View<'_>,
@@ -121,6 +125,7 @@ pub fn smells(
             SmellKind::Duplicate => cx.duplicates(&mut items),
             SmellKind::Unreached => cx.unreached(&mut items),
             SmellKind::GlobalState => cx.global_state(refs_index, &mut items),
+            SmellKind::NestedLoop => cx.nested_loops(&mut items),
         }
     }
     items.sort_by(|a, b| {
@@ -254,6 +259,49 @@ impl<'a> Cx<'_, 'a> {
                 json!({"lines": lines, "cyclomatic": cyc, "maxNesting": nest, "params": m.params,
                     "fanIn": m.fan_in, "fanOut": fan_out}),
             ));
+        }
+    }
+
+    /// A direct call written inside a loop, to a function that loops itself or calls itself: the
+    /// loops multiply, and neither body shows it alone. The item is the caller, at the call.
+    fn nested_loops(&self, out: &mut Vec<SmellItem>) {
+        let edges = || self.view.snapshot.edges.values().flatten();
+        let recursive: BTreeSet<&str> = (edges().filter(|e| e.from == e.to))
+            .map(|e| e.to.as_str())
+            .collect();
+        let mut found = Vec::new();
+        for e in edges().filter(|e| e.kind == EdgeKind::Call && e.conf.is_none()) {
+            let sites = e.sites.iter().flatten();
+            let deepest = sites.filter_map(|s| Some((s.loop_depth?, std::cmp::Reverse(s.line))));
+            let (Some((outer, line)), Some(caller), Some(callee)) =
+                (deepest.max(), self.function(&e.from), self.function(&e.to))
+            else {
+                continue;
+            };
+            let recursion = u32::from(recursive.contains(callee.id.as_str()));
+            let inner = self.measure(callee).loop_depth.max(recursion);
+            if inner > 0 && self.in_scope(caller) {
+                found.push((caller, callee, outer, inner, line.0));
+            }
+        }
+        found.sort_by_key(|&(caller, callee, ..)| (&caller.id, &callee.id));
+        for (caller, callee, outer, inner, line) in found {
+            let item = fn_item(
+                SmellKind::NestedLoop,
+                severity(outer + inner >= 3),
+                f64::from(outer + inner),
+                caller,
+                format!(
+                    "{} at loop depth {outer} calls {}, loop depth {inner}",
+                    caller.name, callee.name
+                ),
+                json!({"callerLoopDepth": outer, "calleeLoopDepth": inner, "callee": callee.id,
+                    "callLine": line}),
+            );
+            out.push(SmellItem {
+                line: Some(line),
+                ..item
+            });
         }
     }
 

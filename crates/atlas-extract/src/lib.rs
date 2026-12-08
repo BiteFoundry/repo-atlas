@@ -50,8 +50,8 @@ pub mod workspace;
 pub use reach::{ExcludedCrate, ExcludedCrateReason, NowhereBreakdown, ReachScope};
 
 use atlas_model::schema::{
-    Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub, Policy,
-    Repo, Test, TestEntryCtx,
+    Atlas, Base, BaseCommit, CallSite, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub,
+    Policy, Repo, Test, TestEntryCtx,
 };
 use index::{Index, Kind, Pos, Range, Sym};
 use indexmap::IndexMap;
@@ -1573,6 +1573,19 @@ fn reference_sites(
                     continue;
                 }
                 let cond = std::cell::LazyCell::new(|| ctx.cond_at(di, r.at, from));
+                // where the reference is, and how many loops of its function are around it
+                let call_site = || {
+                    let body = defs[from].range;
+                    let loops = ctx.syntax[di].iter().flat_map(|s| &s.loops);
+                    let depth = loops
+                        .filter(|l| body.contains(l.start) && l.contains(r.at))
+                        .count() as u32;
+                    Some(CallSite {
+                        line: r.at.line + 1,
+                        col: Some(r.at.col + 1),
+                        loop_depth: (depth > 0).then_some(depth),
+                    })
+                };
                 if let Some(to) = direct.filter(|_| {
                     implementations.is_none_or(|s| s.overrides.is_empty() || s.default_body)
                 }) {
@@ -1596,6 +1609,7 @@ fn reference_sites(
                                 cond: (*cond).clone(),
                                 via: inferred_via.map(str::to_string),
                                 inferred,
+                                site: call_site(),
                             },
                         ));
                         if !inferred
@@ -1648,6 +1662,7 @@ fn reference_sites(
                                     cond: (*cond).clone(),
                                     via: None,
                                     inferred: true,
+                                    site: call_site(),
                                 },
                             ));
                         }
@@ -1922,6 +1937,7 @@ fn add_mono_sites(
                 cond: None,
                 via: Some("mono".into()),
                 inferred: true,
+                site: None,
             });
         }
     }
@@ -1936,6 +1952,7 @@ fn add_mono_sites(
             cond: None,
             via: Some(format!("vtable as {trait_path}")),
             inferred: true,
+            site: None,
         };
         Some((from, site))
     });
@@ -2039,7 +2056,7 @@ fn build_functions(
                     .into()
                 })
             }),
-            end_line: None,
+            end_line: Some(d.range.end.line + 1),
             unresolved_calls: None,
             indirect_calls: None,
             meta: None,
@@ -2066,22 +2083,35 @@ fn build_edges(
     let mut edges = Vec::new();
     let mut incoming = vec![0usize; defs.len()];
     for &i in graph {
-        let mut groups: IndexMap<(usize, EdgeKind), (&Site, SiteCond)> = IndexMap::new();
+        // per edge: its evidence, the guards its sites share, and the loop depth at each place
+        let mut groups: IndexMap<(usize, EdgeKind), (&Site, SiteCond, Places)> = IndexMap::new();
         for site in &out[i] {
             if defs[site.to].role != Role::Graph {
                 continue;
             }
-            groups
+            let (_, _, places) = groups
                 .entry((site.to, site.kind))
-                .and_modify(|(evidence, common)| {
+                .and_modify(|(evidence, common, _)| {
                     common.retain(|guard| site.cond.iter().flatten().any(|g| guard == g));
                     if evidence.inferred && !site.inferred {
                         *evidence = site;
                     }
                 })
-                .or_insert_with(|| (site, site.cond.clone().unwrap_or_default()));
+                .or_insert_with(|| (site, site.cond.clone().unwrap_or_default(), Places::new()));
+            if let Some(at) = &site.site {
+                let depth = places.entry((at.line, at.col)).or_default();
+                *depth = (*depth).max(at.loop_depth);
+            }
         }
-        for ((to, _), (s, common)) in groups {
+        for ((to, _), (s, common, places)) in groups {
+            let sites = places
+                .into_iter()
+                .map(|((line, col), loop_depth)| CallSite {
+                    line,
+                    col,
+                    loop_depth,
+                });
+            let sites: Vec<CallSite> = sites.collect();
             let conf = s.inferred.then_some(Confidence::Inferred);
             report.inferred_edges += usize::from(s.inferred);
             *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
@@ -2102,7 +2132,7 @@ fn build_edges(
                 via: s.via.clone(),
                 conf,
                 ctx: None,
-                sites: None,
+                sites: (!sites.is_empty()).then_some(sites),
                 candidates: None,
             });
         }
@@ -2921,6 +2951,9 @@ impl Guard {
     }
 }
 
+/// The places one edge is written, (line, column) -> the deepest loop nesting seen there.
+type Places = BTreeMap<(u32, Option<u32>), Option<u32>>;
+
 /// One place a function reaches another.
 #[derive(Debug, Clone)]
 pub(crate) struct Site {
@@ -2929,6 +2962,8 @@ pub(crate) struct Site {
     pub cond: Option<SiteCond>,
     pub via: Option<String>,
     pub inferred: bool,
+    /// where the call is written, when the site is a reference in the source
+    pub site: Option<CallSite>,
 }
 
 /// What the adapters look things up in.
@@ -3669,6 +3704,7 @@ mod tests {
             cond: c,
             via: via.map(String::from),
             inferred: inf,
+            site: None,
         };
 
         let names = [

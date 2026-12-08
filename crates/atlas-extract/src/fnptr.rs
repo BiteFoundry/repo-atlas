@@ -453,6 +453,7 @@ pub(crate) fn mir_edges(ctx: &Ctx<'_>, units: &[ParsedUnit]) -> Vec<(usize, Site
                     cond: None,
                     via: Some(VIA.into()),
                     inferred: false,
+                    site: None,
                 },
             )
         })

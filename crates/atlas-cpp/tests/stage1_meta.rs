@@ -206,6 +206,7 @@ fn c2_edges_keep_every_call_place() {
     let at = |line, col| CallSite {
         line,
         col: Some(col),
+        loop_depth: None,
     };
     // two calls of one function: both places, in order
     let twice = edge(&built, "twice", "callee");
