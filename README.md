@@ -70,6 +70,7 @@ repo-atlas build . --no-code --out mycpp.json
 - `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함
 - `build --shard K/N --cache-dir <폴더>`: 번역 단위 중 `i % N == K`인 조각만 파싱해 캐시에 넣고 끝남(`0 <= K < N`). 데이터를 쓰지 않고 검사도 하지 않으며, `--report`를 주면 보고서만 씀. 모든 조각이 같은 `--cache-dir`과 같은 빌드 옵션을 써야 하고, 마지막의 평소 `build --cache-dir <폴더>`가 캐시에서 읽어 데이터를 만듦. `--no-cache`, 히스토리 옵션(`--append`, `--commits`, `--last`), C/C++가 아닌 언어와는 함께 쓸 수 없음
 - `build --no-code`: 모든 함수의 `code`를 비우고 선언부(`signature`), 정적 지표(`metrics`), 본문 해시(`hash`)만 남김. 모든 언어에서 되고, 언어 브리지를 합친 뒤에 지움. `validate`, `pack`, `diff`, `mcp`(시그니처와 hotspots 지표 포함)는 그대로 되고, `pack`의 화면과 `tui`는 코드 칸이 비어 보임. 이 데이터를 기준으로 한 `update`는 delta도 본문 없이 만듦. 함수 이름, 선언부, 요약, 파일 경로는 남으므로 접근이 제한된 저장소의 데이터는 파일 권한을 소스와 같은 범위로 두고(예: `chmod 640`), 파싱 캐시 폴더(`--cache-dir`)에는 본문이 그대로 있으니 같은 권한으로 둠. 형식은 `docs/DATA-SCHEMA.md` 18장
+- `build --no-ir` / `update --no-ir`: C/C++에서 LLVM Mono-IR 방출과 스캔을 건너뛰어 람다·템플릿 간접 호출 좁히기 대신 빠른 AST 인덱싱을 선택함. 보고서에 `irComplete: false`가 기록되고 캐시 키가 기본 빌드와 분리되므로 `update`는 기준 빌드와 같은 값으로 줌
 
 ### 3. `atlas.toml` (선택)
 

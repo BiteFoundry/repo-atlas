@@ -2,6 +2,24 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.1 (2026-12-08)
+
+`v0.3.0`(`6a3dfc6`)에서 늘어난 C/C++ 인덱싱 시간을 복구한 패치 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음(`v0.3.0`과 완전 호환)
+- **파싱 캐시**: `repo-atlas-cpp-cache/19` 유지. Windows 등 `libclang`이 단독으로 표준 내장 헤더를 찾는 환경에서는 자동 `-resource-dir` 주입이 빠져 올린 직후 첫 C/C++ 빌드에서 1회 캐시 미스가 발생함. `--no-ir` 빌드는 캐시 키에 `no_ir`를 붙여 기본 빌드 캐시와 분리됨
+- **묶은 형식(`packed`)**: 판 **4 유지**
+
+### 주요 변경 사항
+
+- **C/C++ `compdb` 변종 병합 확대 및 `merge_mono_ir` 병렬화**: `-fPIC`/`-fpic` 차이를 무시하고, CMake File API가 없는 외부 `compile_commands.json`에서도 한쪽에만 `*_EXPORTS`/`*_EXPORT`가 붙은 static+shared 쌍을 병합함. 다중 변종(`multi_files`)이 남을 때도 `DebugIndex`를 1회만 만들고 단위별 Mono-IR 투영을 병렬 처리함
+- **Release(`-O1`/`-O2`/`-O3`/`-Os`/`-Og`) 및 `--overlay` 공유 PCH 활성화**: 최적화 플래그가 붙은 빌드와 `--overlay` 빌드에서도 공유 PCH를 생성·재사용함. IR 방출(`emit_ir`)은 `-O0` 대신 `-Xclang -disable-llvm-optzns -Xclang -disable-lifetime-markers`를 써서 `-O2` PCH 호환성과 NRVO 소멸자 인접성 판정을 함께 유지함
+- **C/C++ 파서 핫패스 경량화**: 번역 단위 루트 순회를 `visit_children`으로 바꾸고, 파일별 캐시 키를 `PathBuf` 대신 `clang::File::get_id()`로 통일하며, `MacroExpansion` 이름 조회를 저장소 파일로 지연하고 `user_destructor` 조회를 메모이제이션함
+- **`-resource-dir` 조건부 자동 주입**: 매 번역 단위에 무조건 붙이던 `-resource-dir` 대신 빌드 시작 시 표본 1건만 `<stddef.h>`/`<stdarg.h>` 누락 여부를 프로브해 필요한 환경(비표준 경로 Linux 설치 등)에서만 자동 주입함
+- **`--no-ir` 옵션 추가**: `repo-atlas build`와 `repo-atlas update`에서 C/C++ LLVM Mono-IR 방출·스캔을 건너뛸 수 있음. 이 모드에서는 보고서에 `irComplete: false`가 기록됨
+
 ## v0.3.0 (2026-12-08)
 
 `v0.2.0`(`4bbb332`) 이후의 변경 전체.
