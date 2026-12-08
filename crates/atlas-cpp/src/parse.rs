@@ -179,6 +179,9 @@ pub struct Call {
     /// Name of the top-level macro whose expansion produced this call (A5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macro_name: Option<String>,
+    /// How many `for` / range-`for` / `while` / `do` statements of the body enclose the call.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub loop_depth: u32,
 }
 
 /// An automatic-storage object's scope-exit destructor candidate.
@@ -236,6 +239,10 @@ pub struct TemplateBinding {
 }
 
 fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
@@ -1501,7 +1508,23 @@ impl<'tu> Walker<'_, 'tu> {
         let mut found = Vec::new();
         // `delete` / `delete[]` of a class without a user-provided destructor: its members' and bases'
         let mut implicit = Vec::new();
+        // source ranges of the loop statements, to count the ones around each call
+        let mut loops = Vec::new();
         e.visit_children(|c, _| {
+            if matches!(
+                c.get_kind(),
+                EntityKind::ForStmt
+                    | EntityKind::ForRangeStmt
+                    | EntityKind::WhileStmt
+                    | EntityKind::DoStmt
+            ) && let Some(r) = c.get_range()
+            {
+                let (start, end) = (
+                    r.get_start().get_expansion_location(),
+                    r.get_end().get_expansion_location(),
+                );
+                loops.push(((start.line, start.column), (end.line, end.column)));
+            }
             if !self.tu.c {
                 crate::member_ptr::row(c, &mut self.tu.member_ptr);
                 self.collect_tpl_inst(c);
@@ -1523,6 +1546,10 @@ impl<'tu> Walker<'_, 'tu> {
             }
             EntityVisitResult::Recurse
         });
+        let loop_depth = |at: At| {
+            let at = (at.line, at.col);
+            loops.iter().filter(|(s, e)| *s <= at && at <= *e).count() as u32
+        };
         for (c, class) in implicit {
             for (_, usr) in self.destructors_run(vec![class]).0 {
                 out.push(Call {
@@ -1533,6 +1560,7 @@ impl<'tu> Walker<'_, 'tu> {
                     recv_slot: None,
                     pending: Vec::new(),
                     macro_name: None,
+                    loop_depth: loop_depth(at_of(&c)),
                 });
             }
         }
@@ -1649,6 +1677,7 @@ impl<'tu> Walker<'_, 'tu> {
                             }),
                             pending: crate::tpl_inst::constraints(e, c, d),
                             macro_name: None,
+                            loop_depth: loop_depth(at),
                         });
                     }
                 }
@@ -1738,6 +1767,7 @@ impl<'tu> Walker<'_, 'tu> {
                         recv_slot: self.poly.receiver(c, r, e),
                         pending: Vec::new(),
                         macro_name: self.macro_name_at(&c),
+                        loop_depth: loop_depth(at),
                     });
                 }
                 continue;
@@ -1755,6 +1785,7 @@ impl<'tu> Walker<'_, 'tu> {
                 recv_slot: dynamic.then(|| self.poly.receiver(c, r, e)).flatten(),
                 pending: Vec::new(),
                 macro_name: self.macro_name_at(&c),
+                loop_depth: loop_depth(at),
             });
         }
     }
