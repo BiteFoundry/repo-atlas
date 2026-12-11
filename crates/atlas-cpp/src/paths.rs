@@ -39,6 +39,10 @@ pub fn normalize_path(p: &Path, keep_symlinks: bool) -> PathBuf {
 }
 
 fn absolute_lexical(p: &Path) -> PathBuf {
+    #[cfg(not(windows))]
+    if let Some(s) = p.to_str().filter(|s| is_windows(s)) {
+        return PathBuf::from(normalize(s));
+    }
     let p = simplify(p.to_path_buf());
     let abs = std::path::absolute(&p).unwrap_or(p);
     let abs = lexical(&abs);
@@ -235,6 +239,33 @@ mod tests {
             assert!(!p.to_string_lossy().starts_with(r"\\?\"), "{p:?}");
         }
         std::fs::remove_dir_all(&dir).expect("remove");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn foreign_windows_paths_have_stable_lexical_keys() {
+        let source = "C:/Users/Me/My Repo/src/net/conn.cpp";
+        for (spelling, expected) in [
+            (r"C:\a\..\b", "C:/b"),
+            ("c:/b", "C:/b"),
+            (r"\\?\C:\a\..\b", "C:/b"),
+            (r"C:\Users\Me\My Repo\src\..\src\.\net\conn.cpp", source),
+            (
+                "c:/users/me/my repo/src/net/conn.cpp",
+                "C:/users/me/my repo/src/net/conn.cpp",
+            ),
+            (r"\\?\C:\Users\Me\My Repo\src\net\conn.cpp", source),
+            ("//srv/share/a", "//srv/share/a"),
+            (r"\\?\UNC\srv\share\a", "//srv/share/a"),
+        ] {
+            let p = Path::new(spelling);
+            assert_eq!(
+                normalize_path(p, true).to_str(),
+                Some(expected),
+                "{spelling}"
+            );
+            assert_eq!(canonical(p).to_str(), Some(expected), "{spelling}");
+        }
     }
 
     #[cfg(windows)]
