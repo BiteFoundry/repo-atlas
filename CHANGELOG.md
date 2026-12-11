@@ -2,6 +2,29 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.3 (2026-12-11)
+
+`v0.3.2`(`5c0e454`) 이후 `atlas-harness` 실전 도그푸딩 결함 수정과 C/C++ Linux(`libstdc++`·`glibc`)·LLVM 18 호환성 패리티를 묶은 패치 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음(`v0.3.2`와 완전 호환)
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지(바이너리 해시·`libclang` 버전 salt로 이전 바이너리 캐시와 자연 분리)
+- **묶은 형식(`packed`)**: 판 **4 유지**
+
+### 주요 변경 사항
+
+- **`atlas-harness` 실전 도그푸딩 안정화**:
+  - 바이너리 전용 저장소에서 Stage 0 검증이 `--lib` 없이 2단계 `cargo check`로 통과하도록 보완, `--bench-args`의 하이픈 인자 허용(`allow_hyphen_values`), `--test-cmd` 지원 및 Stage 1/3 테스트 중복 실행 제거
+  - `triage`/`run`에 `--exclude-prefix`·`--target` 필터와 `self_pct > 0` 프로파일 후보 선정, Perf 프롬프트 벤치마크 안내 보강
+  - C/C++ 기본 CMake 서브모듈 초기화, Stage 0 더티 서브모듈 가드 및 롤백 처리, CTest 실행 수 검증 보강
+- **Rust 프로파일·IR Linux 호환 (`atlas-cli`, `atlas-extract`)**: `ingest-profile`의 `<Type>::fn::<T>` 단형화 심볼 정규화 및 Linux/크로스 파일시스템 환경에서 해시된 바이너리 `.ll` 파일 탐색 복구
+- **C/C++ Linux (`libstdc++`) 및 LLVM 18 패리티 (`atlas-cpp`)**:
+  - `libstdc++`의 상속된 `std::__shared_ptr::reset` 암시적 수신자 래퍼 해제(`poly.rs`), `std::unique_ptr<T>`/`std::shared_ptr<T>` 템플릿 수신자(`parse.rs::smart_param`)를 `indirect::std_class`로 판별
+  - 배열 원소 순회 멤버 함수 포인터 호출(`kTransitions[]`)의 `"{t} 표"` 라벨 보존(`member_ptr.rs`), Linux 공유 PCH/일반 파싱 간 컴파일러 시스템 헤더 경로 별칭 정규화(사용자 `--include-root`/`-I`/`-isystem` 심볼릭 링크 제외, `cache.rs`), range-for 암시적 지역 변수(`__range1`/`__begin1`/`__end1`)의 `semHash` 지역 서수 부여(`refs.rs`), 비-Windows 호스트의 외부 Windows 경로 키 정규화(`paths.rs`)
+  - LLVM 18(`libclang 18.1.3`) 호환: SFINAE `typename ` 접두어 처리(`sfinae.rs`), 종속 `MemberRefExpr` 필드 비교 및 `BinaryOperator` 스칼라 판정(`parse.rs`), 매크로 본문 확장 연산자 복원 및 타 파일 경계 검사(`indirect.rs`), `-ivfsoverlay` 활성 시 기본 C++ stdlib `--gcc-toolchain` 복구(`parse.rs`, `lib.rs`)
+- **크로스OS 테스트 및 픽스처 정렬**: `stage1_e2e`(`python3` 탐색), `hof_and_api`(`pthread.h` 분기), `implicit_dtor`(Itanium/MSVC ABI), `unresolved_audit`(glibc/MSVC 변환 수), `stage3_refs_semhash`·`tables`(`detect_resource_dir`), `precise`(Windows `-G Ninja`), `cpp-history`·`cpp-cli`·`cpp-http`·`cpp-indirect` 정답 픽스처 갱신
+
 ## v0.3.2 (2026-12-08)
 
 `v0.3.1`(`23d19cf`) 이후 Rust·C/C++ 성능 프로파일·루프 병목 신호와 리팩터링·성능 최적화 에이전트 하네스(`atlas-harness`)를 더한 릴리스.
