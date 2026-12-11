@@ -1,5 +1,6 @@
 //! Program and incoming-receiver restrictions composed with the template call contexts.
 use super::*;
+use atlas_model::schema::{Test, TestEntryCtx};
 use std::collections::VecDeque;
 
 type Nodes = BTreeSet<usize>;
@@ -30,6 +31,7 @@ pub(super) fn apply(
     test_units: &[bool],
     bases: &HashMap<String, Vec<String>>,
     commands: &[Command],
+    tests: &mut [Test],
     edges: &mut Vec<Edge>,
     sites: &[Vec<Site>],
     report: &mut BuildReport,
@@ -45,6 +47,7 @@ pub(super) fn apply(
     let prod = |unit: usize| !test_units.get(unit).copied().unwrap_or(false);
     let unit_owners: Vec<&[usize]> = p.unit_owners.iter().map(Vec::as_slice).collect();
     let mut owners = Vec::new();
+    let mut all_owners = Vec::new();
     let mut makers = Vec::new();
     let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, def) in p.merged.iter().enumerate() {
@@ -57,6 +60,9 @@ pub(super) fn apply(
                 .copied()
                 .collect::<Nodes>(),
         );
+        // A test target also links what its own units compile: a helper it shares with a program.
+        let all = def.units.iter().flat_map(|&unit| unit_owners[unit]);
+        all_owners.push(all.copied().collect::<Nodes>());
         let mut made = BTreeSet::new();
         for &unit in def.units.iter().filter(|&&unit| prod(unit)) {
             made.extend(tus[unit].poly.made_in(&def.def.usr));
@@ -141,7 +147,8 @@ pub(super) fn apply(
     }
     // A `bin:` main enters its program alone. A handler only executables compile runs after
     // their mains; without a main for each, only their links narrow it. A root another kind of
-    // entry (an FFI export) also starts stays open to every consumer.
+    // entry (an FFI export) also starts stays open to every consumer; one only libraries compile
+    // loses what executables alone define, for a search that starts there.
     let after_main = |c: &Command| {
         matches!(
             c.group.as_str(),
@@ -154,6 +161,7 @@ pub(super) fn apply(
         .map(|c| ids[&c.root])
         .collect();
     let mut entered = HashSet::new();
+    let mut lib_roots = HashSet::new();
     let mut jobs = Vec::new();
     for c in commands {
         let root = ids[&c.root];
@@ -172,6 +180,9 @@ pub(super) fn apply(
                 .collect();
             seeds.push(root);
             jobs.push((root, seeds, exes.iter().all(|t| mains_of.contains_key(t))));
+        } else if open.contains(&root) && !exes.is_empty() && exes.iter().all(|t| !executable(t)) {
+            jobs.push((root, vec![root], false));
+            lib_roots.insert(root);
         }
     }
     // A program's linked targets, the edges it cuts and the live callers of those, each read
@@ -188,7 +199,16 @@ pub(super) fn apply(
         } else {
             linked.extend(0..p.targets.list.len());
         }
-        let foreign = |v: usize| !owners[v].is_empty() && owners[v].is_disjoint(&linked);
+        let lib = lib_roots.contains(&root);
+        let foreign = |v: usize| {
+            let of = &owners[v];
+            !of.is_empty()
+                && if lib {
+                    of.iter().all(executable)
+                } else {
+                    of.is_disjoint(&linked)
+                }
+        };
         let mut made = BTreeSet::new();
         let mut queue: Vec<Entry> = Vec::new();
         // Without a main for each executable, what its handler's objects are is unknown.
@@ -276,9 +296,46 @@ pub(super) fn apply(
     let mut mains = HashMap::new();
     for (root, linked, denied, live) in solved {
         let (lid, _) = closures.insert_full(linked);
-        if !denied.is_empty() {
+        // a library root that reaches no executable's code needs no state
+        if !denied.is_empty() && (!lib_roots.contains(&root) || live.contains(&root)) {
             let (pid, _) = programs.insert_full((lid, denied, live));
             mains.insert(root, pid);
+        }
+    }
+    // A caller that arrives at a library root without a program enters the open one, which cuts
+    // nothing: only a search starting at the root itself is narrowed.
+    lib_roots.retain(|r| mains.contains_key(r));
+    let open_pid = (!lib_roots.is_empty()).then(|| {
+        programs
+            .insert_full((usize::MAX, Nodes::new(), Nodes::new()))
+            .0
+    });
+    // A CMake test target's program cuts, by its links alone, what it does not link; targets
+    // that cut the same edges share one.
+    let mut test_pids = HashMap::new();
+    if p.targets.from_cmake {
+        for (ti, target) in p.targets.list.iter().enumerate() {
+            let name = Some(target.name.as_str());
+            if !tests.iter().any(|t| t.krate.as_deref() == name) {
+                continue;
+            }
+            let mut linked = Nodes::new();
+            expand(&mut linked, [ti], |u, q| {
+                q.extend(p.targets.list[u].links.iter().map(|id| by_id[id]))
+            });
+            let foreign =
+                |v: usize| !all_owners[v].is_empty() && all_owners[v].is_disjoint(&linked);
+            let cuts = |&(_, &(u, v)): &(usize, &(usize, usize))| !foreign(u) && foreign(v);
+            let denied: Nodes = pairs.iter().enumerate().filter(cuts).map(|c| c.0).collect();
+            if denied.is_empty() {
+                continue;
+            }
+            let mut live = Nodes::new();
+            expand(&mut live, denied.iter().map(|&i| pairs[i].0), |v, q| {
+                q.extend(incoming[v].iter().copied().filter(|&u| !foreign(u)))
+            });
+            let (pid, _) = programs.insert_full((usize::MAX - 1, denied, live));
+            test_pids.insert(target.name.as_str(), pid);
         }
     }
     if programs.is_empty() && receivers.is_empty() {
@@ -292,6 +349,33 @@ pub(super) fn apply(
         .map(|u| ((u, None, None), None, None::<String>))
         .collect();
     let mut states = IndexSet::new();
+    // A test enters its target's program where that cuts something below the entry, and the open
+    // one at a library root otherwise. An entry that is a `bin:` main keeps that main's program.
+    for t in tests.iter_mut() {
+        let test_pid = t.krate.as_deref().and_then(|k| test_pids.get(k)).copied();
+        let mut entry_ctx = Vec::new();
+        for id in t.entry.iter().flatten() {
+            let node = ids[id];
+            if mains.contains_key(&node) && !lib_roots.contains(&node) {
+                continue;
+            }
+            let pid = test_pid
+                .filter(|&p| programs[p].2.contains(&node))
+                .or(open_pid.filter(|_| lib_roots.contains(&node)));
+            if pid.is_some() {
+                let (state, new) = states.insert_full(((node, None, None), pid));
+                let label = format!("cpp:{state}");
+                if new {
+                    queue.push_back(((node, None, None), pid, Some(label.clone())));
+                }
+                entry_ctx.push(TestEntryCtx {
+                    entry: id.clone(),
+                    ctx: vec![label],
+                });
+            }
+        }
+        t.entry_ctx = (!entry_ctx.is_empty()).then_some(entry_ctx);
+    }
     let mut rules = vec![Vec::new(); edges.len()];
     let mut guarded = vec![false; edges.len()];
     let mut cut = Nodes::new();
@@ -310,7 +394,9 @@ pub(super) fn apply(
             let mut dest = entries(i, recv, tpl).peekable();
             guarded[i] |= dest.peek().is_none();
             for entry @ (v, recv, tpl) in dest {
-                let program = pid.filter(|&p| programs[p].2.contains(&v) || mains.contains_key(&v));
+                let program = pid
+                    .filter(|&p| programs[p].2.contains(&v) || mains.contains_key(&v))
+                    .or_else(|| open_pid.filter(|_| lib_roots.contains(&v)));
                 let to = (program.is_some() || recv.is_some() || tpl.is_some()).then(|| {
                     let (id, new) = states.insert_full((entry, program));
                     let label = format!("cpp:{id}");
@@ -533,6 +619,7 @@ mod tests {
             &[],
             &HashMap::new(),
             &commands,
+            &mut [],
             &mut edges,
             &sites,
             &mut report,
@@ -600,6 +687,31 @@ mod tests {
         edges: &[(&str, &str, EdgeKind)],
         commands: &[(&str, &str, &str)],
     ) -> Vec<Edge> {
+        let units: Vec<_> = functions.iter().map(|f| [f.1]).collect();
+        let functions: Vec<_> = functions
+            .iter()
+            .zip(&units)
+            .map(|(f, u)| (f.0, &u[..]))
+            .collect();
+        let on = (targets, files, &functions[..], tus, test_units);
+        solve_tests(on, edges, commands, &mut [])
+    }
+
+    /// `solve` with the tests whose entries `apply` gives their contexts, and functions that
+    /// several units define.
+    #[allow(clippy::type_complexity)]
+    fn solve_tests(
+        (targets, files, functions, tus, test_units): (
+            &[(&str, bool, &[&str])],
+            &[(&str, &[usize])],
+            &[(&str, &[usize])],
+            &[Tu],
+            &[bool],
+        ),
+        edges: &[(&str, &str, EdgeKind)],
+        commands: &[(&str, &str, &str)],
+        tests: &mut [Test],
+    ) -> Vec<Edge> {
         let list = targets
             .iter()
             .map(|&(name, executable, links)| compdb::Target {
@@ -622,7 +734,7 @@ mod tests {
         let at = parse::At { line: 1, col: 1 };
         let merged: Vec<_> = functions
             .iter()
-            .map(|&(name, unit)| Merged {
+            .map(|&(name, units)| Merged {
                 def: Def {
                     usr: usr(name),
                     kind: FnKind::Function,
@@ -631,7 +743,7 @@ mod tests {
                     namespaces: 0,
                     name: name.into(),
                     params: "()".into(),
-                    file: files[unit].0.into(),
+                    file: files[units[0]].0.into(),
                     start: at,
                     end: at,
                     body_line: None,
@@ -651,7 +763,7 @@ mod tests {
                     sem_hash: None,
                     sem_lines: None,
                 },
-                units: vec![unit],
+                units: units.to_vec(),
                 calls: Vec::new(),
                 implicit_dtors: Vec::new(),
                 template_bindings: Vec::new(),
@@ -708,6 +820,7 @@ mod tests {
             test_units,
             &bases,
             &commands,
+            tests,
             edges_mut,
             &sites,
             &mut report,
@@ -717,8 +830,18 @@ mod tests {
 
     /// The functions `root` reaches from its base state, through each edge's contexts.
     fn reach<'e>(edges: &'e [Edge], root: &'e str, among: &[&'e str]) -> Vec<&'e str> {
+        reach_in(edges, root, None, among)
+    }
+
+    /// The functions `root` reaches from the state `ctx`.
+    fn reach_in<'e>(
+        edges: &'e [Edge],
+        root: &'e str,
+        ctx: Option<&'e str>,
+        among: &[&'e str],
+    ) -> Vec<&'e str> {
         let mut seen = HashSet::new();
-        let mut queue = vec![(root, None)];
+        let mut queue = vec![(root, ctx)];
         while let Some((u, ctx)) = queue.pop() {
             if seen.insert((u, ctx)) {
                 for e in edges.iter().filter(|e| e.from == u) {
@@ -879,6 +1002,201 @@ mod tests {
         for root in ["shared_entry", "exported", "dispatch"] {
             assert_eq!(reach(&solved, root, &runs), runs, "{root}");
         }
+    }
+
+    /// A library's FFI root loses an executable's override only for a search that starts at the
+    /// root, two hops or more above it: the executable's own main (calling the root directly,
+    /// through the library, or through a helper that drops its program) and a library handler
+    /// still reach it, and no edge is deleted.
+    #[test]
+    fn a_library_ffi_root_narrows_only_the_search_that_starts_there() {
+        use EdgeKind::{Call, Dyn};
+        let run = ["AppHandler::run"];
+        let app = ("bin:app", "실행 파일", "main_app");
+        let ffi = ("C++ dispatch", "FFI", "dispatch");
+        let targets: &[(&str, bool, &[&str])] = &[
+            ("app", true, &["core"]),
+            ("core", false, &[]),
+            ("tool", true, &["core"]),
+        ];
+        let files: &[(&str, &[usize])] =
+            &[("app.cpp", &[0]), ("core.cpp", &[1]), ("tool.cpp", &[2])];
+        let tus = vec![Tu::default(); files.len()];
+        let one = |functions: &[(&str, usize)],
+                   edges: &[(&str, &str, EdgeKind)],
+                   commands: &[(&str, &str, &str)]| {
+            let solved = solve(
+                &targets[..2],
+                &files[..2],
+                functions,
+                &tus[..2],
+                &[],
+                edges,
+                commands,
+            );
+            assert_eq!(solved.len(), edges.len());
+            assert_eq!(reach(&solved, "main_app", &run), run);
+            solved
+        };
+        // T1: the root calls the override itself, an edge base always takes
+        one(
+            &[("main_app", 0), ("dispatch", 1), (run[0], 0)],
+            &[("main_app", "dispatch", Call), ("dispatch", run[0], Dyn)],
+            &[app, ffi],
+        );
+        // T2: the root reaches it one function below
+        let t2 = one(
+            &[("main_app", 0), ("dispatch", 1), ("inner", 1), (run[0], 0)],
+            &[
+                ("main_app", "dispatch", Call),
+                ("dispatch", "inner", Call),
+                ("inner", run[0], Dyn),
+            ],
+            &[app, ffi],
+        );
+        assert_eq!(reach(&t2, "dispatch", &run), [""; 0]);
+        // T4: a handler the library defines runs inside the executable that links it
+        let t4 = one(
+            &[("main_app", 0), ("on_get", 1), ("inner", 1), (run[0], 0)],
+            &[
+                ("main_app", "on_get", Call),
+                ("on_get", "inner", Call),
+                ("inner", run[0], Dyn),
+            ],
+            &[app, ("GET /x", "HTTP API", "on_get")],
+        );
+        assert_eq!(reach(&t4, "on_get", &run), run);
+        // T3: a second executable gives `bin:app` a program, which its helper drops
+        let edges = [
+            ("main_app", "helper", Call),
+            ("helper", "dispatch", Call),
+            ("dispatch", "inner", Call),
+            ("inner", run[0], Dyn),
+            ("main_tool", "other", Call),
+            ("other", "Tool::run", Dyn),
+        ];
+        let t3 = solve(
+            targets,
+            files,
+            &[
+                ("main_app", 0),
+                ("helper", 0),
+                ("dispatch", 1),
+                ("inner", 1),
+                (run[0], 0),
+                ("main_tool", 2),
+                ("other", 1),
+                ("Tool::run", 2),
+            ],
+            &tus,
+            &[],
+            &edges,
+            &[app, ("bin:tool", "실행 파일", "main_tool"), ffi],
+        );
+        assert_eq!(t3.len(), edges.len());
+        assert_eq!(reach(&t3, "main_app", &run), run);
+        assert_eq!(reach(&t3, "main_tool", &run), [""; 0]);
+        assert_eq!(reach(&t3, "dispatch", &run), [""; 0]);
+    }
+
+    /// A test target's tests enter its program: they keep the library's own override, a helper
+    /// file the target compiles as well as `bench` does and their own fixture, and lose what only
+    /// `bench` defines. An entry at a library FFI root the test program has no cut below enters
+    /// the open program, so it keeps the shared helper the root's own search loses; a root that
+    /// reaches no executable's code has no state to enter. A ctest whose entry is `bin:bench`'s
+    /// main keeps that main's program.
+    #[test]
+    fn a_test_target_enters_its_own_program_and_keeps_shared_helpers() {
+        use EdgeKind::{Call, Dyn};
+        let runs = [
+            "LibImpl::run",
+            "Helper::run",
+            "TestImpl::run",
+            "BenchSub::run",
+        ];
+        let files: &[(&str, &[usize])] = &[
+            ("lib.cpp", &[0]),
+            ("bench.cpp", &[1]),
+            ("shared_helper.cpp", &[1]),
+            ("fixture.cpp", &[2]),
+            ("shared_helper.cpp", &[2]),
+        ];
+        let tus = vec![Tu::default(); files.len()];
+        let test = |name: &str, krate: &str, entry: &[&str]| Test {
+            id: None,
+            name: name.into(),
+            krate: Some(krate.into()),
+            kind: None,
+            framework: None,
+            entry: Some(entry.iter().map(|e| e.to_string()).collect()),
+            deps: None,
+            entry_ctx: None,
+            unresolved: None,
+            input_files: None,
+            since: None,
+        };
+        let mut tests = [
+            test("Unit.Runs", "unit_tests", &["core_fn", "api2", "leaf"]),
+            test("bench_smoke", "bench", &["main_bench"]),
+        ];
+        let edges = [
+            ("main_bench", "api", Call),
+            ("api", "inner", Call),
+            ("core_fn", "inner", Call),
+            ("inner", runs[0], Dyn),
+            ("inner", runs[1], Dyn),
+            ("inner", runs[2], Dyn),
+            ("inner", runs[3], Dyn),
+            ("api2", "mid", Call),
+            ("mid", runs[1], Dyn),
+        ];
+        let solved = solve_tests(
+            (
+                &[
+                    ("lib", false, &[]),
+                    ("bench", true, &["lib"]),
+                    ("unit_tests", true, &["lib"]),
+                ],
+                files,
+                &[
+                    ("main_bench", &[1]),
+                    ("api", &[0]),
+                    ("api2", &[0]),
+                    ("mid", &[0]),
+                    ("inner", &[0]),
+                    ("core_fn", &[0]),
+                    ("leaf", &[0]),
+                    (runs[0], &[0]),
+                    (runs[1], &[2, 4]),
+                    (runs[2], &[3]),
+                    (runs[3], &[1]),
+                ],
+                &tus,
+                &[false, false, false, true, true],
+            ),
+            &edges,
+            &[
+                ("bin:bench", "실행 파일", "main_bench"),
+                ("C api", "FFI", "api"),
+                ("C api2", "FFI", "api2"),
+                ("C leaf", "FFI", "leaf"),
+            ],
+            &mut tests,
+        );
+        assert_eq!(solved.len(), edges.len());
+        assert_eq!(
+            reach(&solved, "main_bench", &runs),
+            [runs[0], runs[1], runs[3]]
+        );
+        let [unit, smoke] = &tests;
+        let ctxs = unit.entry_ctx.as_deref().unwrap();
+        let entered: Vec<_> = ctxs.iter().map(|c| c.entry.as_str()).collect();
+        assert_eq!(entered, ["core_fn", "api2"]);
+        let ctx = |i: usize| Some(ctxs[i].ctx[0].as_str());
+        assert_eq!(reach_in(&solved, "core_fn", ctx(0), &runs), runs[..3]);
+        assert_eq!(reach_in(&solved, "api2", ctx(1), &runs), [runs[1]]);
+        assert_eq!(reach(&solved, "api2", &runs), [""; 0]);
+        assert_eq!(smoke.entry_ctx, None);
     }
 
     /// A test unit's objects and initializers make nothing for a program, even one that compiles
