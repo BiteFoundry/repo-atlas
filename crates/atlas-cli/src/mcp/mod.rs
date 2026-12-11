@@ -257,17 +257,20 @@ struct Reload {
 }
 
 /// None while neither file changed since `loaded`. An error leaves `loaded` as it is.
+/// When `force` is true (after a prior reload error), re-reads even if `(mtime, len)` matches
+/// the pre-error stamp so a same-size replacement within the same coarse mtime tick is not missed.
 fn reload(
     path: &Path,
     delta_path: Option<&Path>,
     loaded: &LoadedAtlas,
+    force: bool,
 ) -> anyhow::Result<Option<Reload>> {
-    let base = if file_stamp(path)? == loaded.stamp {
+    let base = if !force && file_stamp(path)? == loaded.stamp {
         None
     } else {
         Some(load_reload(path).context(path.display().to_string())?)
     };
-    if base.is_none() && existing_stamp(delta_path)? == loaded.delta.stamp {
+    if !force && base.is_none() && existing_stamp(delta_path)? == loaded.delta.stamp {
         return Ok(None);
     }
     let delta = load_delta(base.as_ref().map_or(&loaded.base, |b| &b.0), delta_path)?;
@@ -313,7 +316,8 @@ fn serve_epoch(
             let mut next = Vec::new();
             for (i, (slot, active)) in loaded.iter().zip(slots).enumerate() {
                 let delta_path = ctx.delta_path.filter(|_| i == 0);
-                let err = match reload(&slot.path, delta_path, &slot.loaded) {
+                let force = active.reload_err.borrow().is_some();
+                let err = match reload(&slot.path, delta_path, &slot.loaded, force) {
                     Ok(None) => None,
                     Ok(Some(r)) => {
                         next.push((i, r));
