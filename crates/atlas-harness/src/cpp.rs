@@ -38,17 +38,18 @@ pub fn cmake(build_dir: &Path) -> [Command; 2] {
 
 /// ctest for the selected tests, in the form of `Diff::ctest`: one `-R` of their names. No
 /// selection, or one too long for a command line, is every test.
-pub fn ctest(build_dir: &Path, tests: &[TestMatch]) -> Command {
+pub fn ctest(build_dir: &Path, tests: &[TestMatch]) -> (Command, bool) {
     let mut c = Command::new("ctest");
     c.arg("--test-dir")
         .arg(build_dir)
         .arg("--output-on-failure");
     let names: Vec<String> = tests.iter().map(|t| regex_escape(&t.name)).collect();
     let regex = format!("^({})$", names.join("|"));
-    if !tests.is_empty() && regex.len() <= COMMAND_LINE_MAX {
+    let all = tests.is_empty() || regex.len() > COMMAND_LINE_MAX;
+    if !all {
         c.args(["--no-tests=error", "-R", &regex]);
     }
-    c
+    (c, all)
 }
 
 /// A test name as ctest's regular expression reads it literally.
@@ -255,7 +256,8 @@ mod tests {
             entry: None,
         };
         let dir = Path::new("build");
-        let c = ctest(dir, &[test("Store.Get"), test("Math/Add.Sum(1+2)")]);
+        let (c, full) = ctest(dir, &[test("Store.Get"), test("Math/Add.Sum(1+2)")]);
+        assert!(!full);
         assert_eq!(c.get_program(), "ctest");
         assert_eq!(
             args(&c),
@@ -269,12 +271,14 @@ mod tests {
             ]
         );
         let all = ["--test-dir", "build", "--output-on-failure"];
-        assert_eq!(args(&ctest(dir, &[])), all);
+        assert_eq!(args(&ctest(dir, &[]).0), all);
         // more names than a command line holds: every test
         let many: Vec<TestMatch> = (0..2000)
             .map(|i| test(&format!("Suite.number_{i}")))
             .collect();
-        assert_eq!(args(&ctest(dir, &many)), all);
+        let (command, full) = ctest(dir, &many);
+        assert!(full);
+        assert_eq!(args(&command), all);
     }
 
     const GBENCH: &str = r#"{"context": {"date": "2026-12-08", "num_cpus": 8}, "benchmarks": [

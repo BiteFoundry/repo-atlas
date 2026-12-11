@@ -3,13 +3,14 @@
 
 use crate::context::{Pack, pack};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
-use crate::triage::{Candidate, triage};
+use crate::triage::{Candidate, candidates};
 use crate::{Mode, RunArgs, cpp, load_atlas};
 use anyhow::{Context as _, Error};
 use atlas_model::Atlas;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::Write as _;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,8 @@ fn now() -> u64 {
 }
 
 /// What the agent is asked to do, above the context pack.
-fn task(a: &RunArgs, cand: &Candidate) -> String {
+fn task(gate: &Gate, cand: &Candidate, before: Option<&Before>) -> String {
+    let a = gate.args;
     let Candidate {
         id,
         kind,
@@ -40,7 +42,21 @@ fn task(a: &RunArgs, cand: &Candidate) -> String {
             a.min_speedup_pct
         ),
     };
-    format!("{goal} Edit the files in the current folder and do not commit.\n\n")
+    let benchmark = match before {
+        Some(Before::Binary(bin, _)) if gate.cpp => format!(
+            "\nBenchmark: {} {}",
+            a.build_dir.join(bin).display(),
+            a.bench_args
+        ),
+        Some(Before::Binary(bin, _)) => format!(
+            "\nBenchmark: cargo build --release --bin {bin}, then {bin} {}",
+            a.bench_args
+        ),
+        Some(Before::Number(cmd, _)) => format!("\nBenchmark: {cmd}"),
+        Some(Before::Gbench(cmd, _)) => format!("\nBenchmark: {cmd} --benchmark_repetitions=9"),
+        None => String::new(),
+    };
+    format!("{goal} Edit the files in the current folder and do not commit.{benchmark}\n\n")
 }
 
 /// Stages 0 to 3 of what the agent left in the worktree. The new atlas, or the stage that failed
@@ -54,7 +70,7 @@ fn verify(
 ) -> Result<Atlas, (u8, String)> {
     let a = gate.args;
     gate.stage0().map_err(|e| (0, e))?;
-    gate.stage1(base, &pack.tests).map_err(|e| (1, e))?;
+    let ran_all_tests = gate.stage1(base, &pack.tests).map_err(|e| (1, e))?;
     if let Some(before) = before {
         let bench = gate.stage2(before).map_err(|e| (2, e))?;
         entry["bench"] = json!(bench);
@@ -62,12 +78,41 @@ fn verify(
     }
     let strict = a.queue.mode == Mode::Struct;
     let head_file = gate.state.join("head.json");
-    let (head, violations) = gate.stage3(base, &head_file, strict).map_err(|e| (3, e))?;
+    let (head, violations) = gate
+        .stage3(base, &head_file, strict, ran_all_tests)
+        .map_err(|e| (3, e))?;
     entry["violations"] = json!(violations);
     Ok(head)
 }
 
-pub fn run(a: &RunArgs) -> anyhow::Result<()> {
+fn submodule_paths(wt: &Path) -> anyhow::Result<Vec<String>> {
+    if !wt.join(".gitmodules").is_file() {
+        return Ok(Vec::new());
+    }
+    let out = Command::new("git")
+        .current_dir(wt)
+        .args([
+            "config",
+            "-z",
+            "--file",
+            ".gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ])
+        .output()?;
+    // git config returns 1 when the file contains no matching keys.
+    anyhow::ensure!(
+        out.status.success() || out.status.code() == Some(1) && out.stderr.is_empty(),
+        "git config .gitmodules: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?
+        .split_terminator('\0')
+        .filter_map(|pair| pair.split_once('\n').map(|(_, path)| path.to_owned()))
+        .collect())
+}
+
+pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
     let perf = a.queue.mode == Mode::Perf;
     anyhow::ensure!(
         !perf || a.bench_bin.is_some() || a.bench_cmd.is_some() || a.gbench.is_some(),
@@ -90,7 +135,10 @@ pub fn run(a: &RunArgs) -> anyhow::Result<()> {
         .arg(&wt)
         .arg("HEAD");
     gate::run(&mut add).map_err(Error::msg)?;
+    let submodules = submodule_paths(&wt)?;
+    a.queue.exclude_prefix.extend_from_slice(&submodules);
     let mut gate = Gate {
+        submodules: &submodules,
         wt: &wt,
         state: &state,
         target_dir: a
@@ -98,7 +146,7 @@ pub fn run(a: &RunArgs) -> anyhow::Result<()> {
             .as_deref()
             .map(std::path::absolute)
             .transpose()?,
-        args: a,
+        args: &a,
         cpp: false,
     };
 
@@ -113,7 +161,13 @@ pub fn run(a: &RunArgs) -> anyhow::Result<()> {
     };
     gate.cpp = cpp::is_cpp(&base);
     let git = |args: &[&str]| gate.git(args).map_err(Error::msg);
-    let queue = triage(&base, a.queue.mode, sidecar.as_ref(), a.queue.limit)?;
+    let queue = candidates(
+        &base,
+        &a.queue,
+        sidecar.as_ref(),
+        &a.readonly_prefix,
+        a.target.as_deref(),
+    )?;
     let log_file = state.join("log.jsonl");
     let mut log = File::options().create(true).append(true).open(&log_file)?;
     let prompt_file = state.join("prompt.md");
@@ -133,7 +187,11 @@ pub fn run(a: &RunArgs) -> anyhow::Result<()> {
             let started = Instant::now();
             fs::write(
                 &prompt_file,
-                format!("{}{}{feedback}", task(a, cand), pack.text),
+                format!(
+                    "{}{}{feedback}",
+                    task(&gate, cand, before.as_ref()),
+                    pack.text
+                ),
             )?;
             let mut agent = shell(&a.agent_cmd);
             agent.current_dir(&wt).stdin(File::open(&prompt_file)?);
@@ -177,6 +235,14 @@ pub fn run(a: &RunArgs) -> anyhow::Result<()> {
         // what was not committed goes, files git does not track included
         git(&["reset", "-q", "--hard"])?;
         git(&["clean", "-q", "-fd"])?;
+        if wt.join(".gitmodules").is_file() {
+            git(&[
+                "submodule",
+                "foreach",
+                "--recursive",
+                r#"git reset -q --hard "$sha1" && git clean -q -fd"#,
+            ])?;
+        }
     }
     println!(
         "{committed} of {} candidates committed on branch {branch} ({}); log: {}",

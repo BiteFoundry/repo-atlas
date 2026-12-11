@@ -1,6 +1,6 @@
 //! The candidate queue: which functions to hand to the agent, in what order.
 
-use crate::Mode;
+use crate::{Mode, Queue};
 use atlas_engine::{
     Engine, HotspotOptions, HotspotSort, MetricsSidecar, SmellKind, SmellOptions,
     compute_static_metrics, hotspots, smells, tests_for,
@@ -25,18 +25,39 @@ pub struct Candidate {
     pub tests: usize,
 }
 
+fn matches_exclude_prefix(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.replace('\\', "/");
+    path.replace('\\', "/")
+        .strip_prefix(prefix.trim_end_matches('/'))
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+}
+
+pub fn matches_readonly_prefix(path: &str, prefix: &str) -> bool {
+    path.replace('\\', "/")
+        .starts_with(&prefix.replace('\\', "/"))
+}
+
 /// At most `limit` functions, each once. `struct`: god_function, then hub, then duplicate smells, then
 /// the top hotspots; functions a command reaches come first, then those a test reaches. `perf`: the
 /// sidecar's profiled functions by self time, then nested_loop smells; functions a command reaches
 /// come first. Within that the engine's order stays.
-pub fn triage(
+pub fn candidates(
     atlas: &Atlas,
-    mode: Mode,
+    queue: &Queue,
     sidecar: Option<&MetricsSidecar>,
-    limit: usize,
+    readonly: &[String],
+    target: Option<&str>,
 ) -> anyhow::Result<Vec<Candidate>> {
     let engine = Engine::new(atlas)?;
     let view = engine.view(0);
+    let (mode, limit) = (queue.mode, queue.limit);
+    let excluded = |file: &str| {
+        queue
+            .exclude_prefix
+            .iter()
+            .any(|p| matches_exclude_prefix(file, p))
+            || readonly.iter().any(|p| matches_readonly_prefix(file, p))
+    };
     let index = compute_static_metrics(atlas, &view);
     let (kinds, sort_by): (&[SmellKind], _) = match mode {
         Mode::Struct => (
@@ -56,19 +77,26 @@ pub fn triage(
         let id = id.unwrap_or(&i.target).to_string();
         (id, i.kind.as_str().to_string(), i.score, i.reason)
     });
+    let smelly = smelly.filter(|(id, ..)| {
+        view.snapshot
+            .functions
+            .get(id.as_str())
+            .is_some_and(|f| !excluded(&f.file))
+    });
     let options = HotspotOptions {
         sort_by,
         ..HotspotOptions::default()
     };
     let hot = hotspots(atlas, &view, &index, sidecar, &options).rows;
-    let rows = hot.into_iter().filter_map(|r| {
+    let hot = hot.into_iter().filter(|r| !excluded(&r.file));
+    let rows = hot.filter_map(|r| {
         let m = r.metrics;
         match (mode, &r.profile) {
-            (Mode::Perf, None) => None,
-            (Mode::Perf, Some(p)) => {
+            (Mode::Perf, Some(p)) if p.self_pct > 0.0 => {
                 let reason = format!("selfPct={}, loopDepth={}", p.self_pct, m.loop_depth);
                 Some((r.id, "profile".to_string(), p.self_pct, reason))
             }
+            (Mode::Perf, _) => None,
             (Mode::Struct, _) => {
                 let (lines, cyc, fan_in, fan_out) = (m.lines, m.cyclomatic, m.fan_in, m.fan_out);
                 let reason =
@@ -105,7 +133,45 @@ pub fn triage(
     }
     out.sort_by_key(|c| (c.commands == 0, mode == Mode::Struct && c.tests == 0));
     out.truncate(limit);
+    if let Some(id) = target {
+        out.retain(|c| c.id == id);
+        if out.is_empty() {
+            let f = view
+                .snapshot
+                .functions
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("target not found in atlas: {id}"))?;
+            anyhow::ensure!(
+                !excluded(&f.file),
+                "target {id} is in excluded/read-only path {}",
+                f.file
+            );
+            out.push(Candidate {
+                id: id.into(),
+                file: f.file.clone(),
+                line: f.line,
+                kind: "target".into(),
+                score: 0.0,
+                reason: "explicit target".into(),
+                commands: view.kinship(id).len(),
+                tests: tests_for(atlas, &view, &[id], None).tests.len(),
+            });
+        }
+    }
     Ok(out)
+}
+
+#[cfg(test)]
+pub fn triage(
+    atlas: &Atlas,
+    mode: Mode,
+    sidecar: Option<&MetricsSidecar>,
+    limit: usize,
+) -> anyhow::Result<Vec<Candidate>> {
+    let mut queue = crate::fixture::run_args(&[]).queue;
+    queue.mode = mode;
+    queue.limit = limit;
+    candidates(atlas, &queue, sidecar, &[], None)
 }
 
 #[cfg(test)]
@@ -177,6 +243,40 @@ mod tests {
     }
 
     #[test]
+    fn excluded_smells_and_hotspots_leave_room_for_product_code() {
+        let god = format!("fn big() {{\n{}}}", "    work();\n".repeat(150));
+        let mut a = atlas(
+            &[
+                ("vendor", 1, &god),
+                ("locked", 1, &god),
+                ("product", 1, "fn f() {}"),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        for (f, file) in a.base.functions.iter_mut().zip([
+            r"third_party\big.rs",
+            "src/locked_gen.rs",
+            "third_party2/f.rs",
+        ]) {
+            f.file = file.into();
+        }
+        for directory in ["third_party", "third_party/", r"third_party\"] {
+            let args = crate::fixture::run_args(&[
+                "--limit",
+                "1",
+                "--exclude-prefix",
+                directory,
+                "--readonly-prefix",
+                r"src\lock",
+            ]);
+            let found = candidates(&a, &args.queue, None, &args.readonly_prefix, None).unwrap();
+            assert_eq!(ids(&found), [("product", "hotspot")]);
+        }
+    }
+
+    #[test]
     fn perf_takes_the_profile_and_nested_loops_reached_ones_first() {
         let looping = "fn f() {\n    for x in xs {\n        g(x)\n    }\n}";
         let a = atlas(
@@ -197,7 +297,7 @@ mod tests {
         );
         let sidecar = MetricsSidecar::from_json(
             r#"{"schema": "repo-atlas-metrics/1", "profile": {
-                "hot_but_unreached": {"selfPct": 60.0}, "warm": {"selfPct": 10.0}}}"#,
+                "hot_but_unreached": {"selfPct": 60.0}, "main": {"selfPct": 0.0, "totalPct": 100.0}, "warm": {"selfPct": 10.0}}}"#,
         )
         .unwrap();
         let found = triage(&a, Mode::Perf, Some(&sidecar), 10).unwrap();
