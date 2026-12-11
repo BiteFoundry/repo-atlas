@@ -180,7 +180,7 @@ pub(super) fn apply(
                 .collect();
             seeds.push(root);
             jobs.push((root, seeds, exes.iter().all(|t| mains_of.contains_key(t))));
-        } else if open.contains(&root) && !exes.is_empty() && exes.iter().all(|t| !executable(t)) {
+        } else if open.contains(&root) && exes.iter().any(|t| !executable(t)) {
             jobs.push((root, vec![root], false));
             lib_roots.insert(root);
         }
