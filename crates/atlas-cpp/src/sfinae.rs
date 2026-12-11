@@ -63,7 +63,8 @@ impl TypeFacts {
         let name = ty.get_display_name();
         let plain = name
             .trim_start_matches("const ")
-            .trim_start_matches("volatile ");
+            .trim_start_matches("volatile ")
+            .trim_start_matches("typename ");
         let class = match ty.get_kind() {
             K::Bool => Bool,
             _ if ty.is_integer() || plain == "char8_t" => Integral,

@@ -54,6 +54,9 @@ pub struct Scope {
     /// generated Clang `-ivfsoverlay` YAML path for the active overlay
     #[serde(default)]
     pub vfs_overlay: Option<PathBuf>,
+    /// Probed arguments restoring the default C++ search path under the VFS.
+    #[serde(default)]
+    pub vfs_cxx_tail: Vec<String>,
     /// explicit or probed Clang builtin resource directory (`-resource-dir`)
     #[serde(default)]
     pub clang_resource_dir: Option<PathBuf>,
@@ -695,8 +698,67 @@ pub fn clang_args_with_tail(unit: &Unit, scope: &Scope) -> Vec<String> {
     if let Some(vfs) = &scope.vfs_overlay {
         args.push("-ivfsoverlay".into());
         args.push(vfs.to_string_lossy().into_owned());
+        if !is_c(&unit.file, &args) && uses_default_cxx_stdlib(&args) {
+            args.extend_from_slice(&scope.vfs_cxx_tail);
+        }
     }
     args
+}
+
+pub(crate) fn uses_default_cxx_stdlib(args: &[String]) -> bool {
+    const OVERRIDES: &[&str] = &["-nostdinc", "-nostdinc++", "-nobuiltininc", "--gcc-toolchain",
+        "--sysroot", "-stdlib", "-target", "--target"];
+    !args.iter().any(|arg| {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        OVERRIDES.contains(&flag) || arg.starts_with("-isysroot")
+    })
+}
+
+pub(crate) fn probe_vfs_cxx_tail(sample: &Unit, scope: &Scope) -> Vec<String> {
+    let _guard = crate::lock();
+    let Ok(clang) = Clang::new() else {
+        return Vec::new();
+    };
+    let index = Index::new(&clang, false, false);
+    let file = sample.dir.join("atlas-vfs-probe.cpp");
+    let probe = |args: &[String]| {
+        let unsaved = clang::Unsaved::new(&file, "#include <cstddef>\n");
+        let tu = index.parser(&file).arguments(args).unsaved(&[unsaved]).parse().ok()?;
+        Some(tu.get_diagnostics().into_iter()
+            .filter(|d| d.get_severity() >= clang::diagnostic::Severity::Error)
+            .map(|d| d.get_text()).collect::<Vec<_>>())
+    };
+    if probe(&clang_args_for_scope(sample, scope)).as_deref() != Some(&[]) {
+        return Vec::new();
+    }
+    let args = clang_args_with_tail(sample, scope);
+    let missing = |errors: Vec<String>| errors.iter().any(|e| e.contains("'cstddef' file not found"));
+    if !probe(&args).is_some_and(missing) {
+        return Vec::new();
+    }
+    let works = |tail: &[String]| probe(&[args.as_slice(), tail].concat()).as_deref() == Some(&[]);
+    let search = driver("clang++").and_then(|driver| {
+        Command::new(driver).args(["-v", "-x", "c++", "-", "-fsyntax-only"])
+            .stdin(Stdio::null()).output().ok()
+    })
+        .map(|out| String::from_utf8_lossy(&out.stderr).into_owned()).unwrap_or_default();
+    let installation = search.lines().find_map(|l| l.strip_prefix("Selected GCC installation: "))
+        .and_then(|p| std::fs::canonicalize(p.trim()).ok());
+    let gcc = installation.as_deref().and_then(|p| p.ancestors().find(|p| p.ends_with("lib/gcc")));
+    let prefix = gcc.and_then(|p| p.parent()?.parent())
+        .or_else(|| Path::new("/usr/lib/gcc").is_dir().then_some(Path::new("/usr")));
+    if let Some(prefix) = prefix {
+        let tail = vec![format!("--gcc-toolchain={}", prefix.display())];
+        if works(&tail) {
+            return tail;
+        }
+    }
+    let mut lines = search.lines();
+    lines.find(|l| l.contains("#include <...> search starts here:"));
+    let dirs = lines.take_while(|l| l.starts_with(' ') && !l.contains("lib/clang/"));
+    let tail: Vec<_> = dirs.map(str::trim).filter(|p| p.contains("c++"))
+        .flat_map(|p| ["-isystem".into(), p.into()]).collect();
+    if works(&tail) { tail } else { Vec::new() }
 }
 
 fn absolute(dir: &Path, p: &str) -> String {
@@ -1605,7 +1667,7 @@ impl<'tu> Walker<'_, 'tu> {
                     .and_then(|n| n.strip_prefix("operator").map(str::to_string))
                     .is_some_and(|op| op.chars().all(|ch| "+-*/%^&|~!=<>".contains(ch)))
                     && c.get_arguments()
-                        .is_some_and(|args| args.iter().all(scalar_operand))
+                        .is_some_and(|args| args.iter().all(|arg| scalar_operand(arg, Some(&e))))
                 {
                     sites.conversions += 1;
                     continue;
@@ -2856,11 +2918,10 @@ fn call_nargs(c: &Entity, callee: Option<&Entity>) -> usize {
 fn smart_param<'tu>(t: clang::Type<'tu>, mref: &Entity) -> Option<clang::Type<'tu>> {
     let tokens = sfinae::tokens(mref);
     let arrow = tokens.len() >= 2 && tokens[tokens.len() - 2] == "->";
-    let name = t.get_canonical_type().get_display_name();
-    let name = name.trim_start_matches("const ");
-    let smart = ["std::unique_ptr<", "std::shared_ptr<"]
-        .iter()
-        .any(|p| name.starts_with(p));
+    let smart = matches!(
+        crate::indirect::std_class(t).as_deref(),
+        Some("unique_ptr" | "shared_ptr")
+    );
     let arg = t.get_template_argument_types()?.into_iter().next()??;
     (arrow && smart && is_type_param(arg)).then_some(arg)
 }
@@ -3133,7 +3194,13 @@ impl<'tu> Walker<'_, 'tu> {
             if !operands.is_empty()
                 && operands
                     .iter()
-                    .all(|k| k.get_type().is_some_and(is_builtin_operand))
+                    .all(|k| k.get_type().is_some_and(|t| {
+                        if t.get_kind() == clang::TypeKind::Dependent {
+                            dependent_field_type(**k, Some(around)).is_some_and(is_builtin_operand)
+                        } else {
+                            is_builtin_operand(t)
+                        }
+                    }))
             {
                 return Dependent::Conversion;
             }
@@ -3333,25 +3400,30 @@ fn alias_conversion(kids: &[Entity], t: clang::Type) -> bool {
 /// The class of the field a dependent expression names: `RelaxedAtomic<T>::v_` or `Base::v_` in
 /// the class written, `this->v_` in the object's class, either or their bases declaring it.
 fn dependent_field<'tu>(base: Entity<'tu>, around: &Entity<'tu>) -> Option<(Entity<'tu>, bool)> {
-    let (class, name) = match base.get_kind() {
+    let t = match base.get_kind() {
         _ if base.get_reference().is_some() => return None,
-        EntityKind::DeclRefExpr => (
-            written_class(&base)?,
-            base.get_range()?.tokenize().last()?.get_spelling(),
-        ),
-        EntityKind::MemberRefExpr => (
-            match member_base(&base) {
-                Some(object) => class_of(object.get_type()?)?,
-                None => around
-                    .get_semantic_parent()
-                    .filter(|p| is_class(p.get_kind()))?,
-            },
-            member_name(&base)?,
-        ),
+        EntityKind::DeclRefExpr => {
+            let name = base.get_range()?.tokenize().last()?.get_spelling();
+            field(written_class(&base)?, &name, 0)?.get_type()?
+        }
+        EntityKind::MemberRefExpr => dependent_field_type(base, Some(around))?,
         _ => return None,
     };
-    let t = field(class, &name, 0)?.get_type()?;
     Some((class_of(t)?, is_const_object(t)))
+}
+
+fn dependent_field_type<'tu>(e: Entity<'tu>, around: Option<&Entity<'tu>>) -> Option<clang::Type<'tu>> {
+    if e.get_kind() != EntityKind::MemberRefExpr {
+        return None;
+    }
+    if let Some(r) = e.get_reference() {
+        return (r.get_kind() == EntityKind::FieldDecl).then(|| r.get_type())?;
+    }
+    let class = match member_base(&e) {
+        Some(object) => class_of(object.get_type()?)?,
+        None => around?.get_semantic_parent().filter(|p| is_class(p.get_kind()))?,
+    };
+    field(class, &member_name(&e)?, 0)?.get_type()
 }
 
 /// The data member named `name` of `class`, else of its bases.
@@ -3996,7 +4068,7 @@ fn operator_callee<'tu>(kids: &[Entity<'tu>], call: &Entity<'tu>) -> Option<Enti
 
 // Clang can leave a logical expression dependent even when both operands are
 // pointers. This also occurs inside the double negation of an assert expansion.
-fn scalar_operand(e: &Entity) -> bool {
+fn scalar_operand<'tu>(e: &Entity<'tu>, around: Option<&Entity<'tu>>) -> bool {
     let scalar = |t: clang::Type| {
         is_builtin_operand(t) && t.get_canonical_type().get_kind() != clang::TypeKind::Enum
     };
@@ -4012,18 +4084,20 @@ fn scalar_operand(e: &Entity) -> bool {
         )
     };
     match e.get_kind() {
+        EntityKind::MemberRefExpr => dependent_field_type(*e, around).is_some_and(scalar),
         EntityKind::ParenExpr | EntityKind::UnexposedExpr => {
-            kids.first().is_some_and(scalar_operand)
+            kids.first().is_some_and(|k| scalar_operand(k, around))
         }
         EntityKind::BinaryOperator => {
-            e.get_name().is_some_and(|op| boolean_op(&op)) && kids.iter().all(scalar_operand)
+            e.get_name().or_else(|| crate::indirect::binop(e)).is_some_and(|op| boolean_op(&op))
+                && kids.iter().all(|k| scalar_operand(k, around))
         }
         EntityKind::CallExpr => {
             if let Some(op) = operator_callee(&kids, e).and_then(|k| k.get_reference()?.get_name())
             {
                 return op.strip_prefix("operator").is_some_and(boolean_op)
                     && e.get_arguments()
-                        .is_some_and(|args| args.iter().all(scalar_operand));
+                        .is_some_and(|args| args.iter().all(|k| scalar_operand(k, around)));
             }
             member_result(*e).is_some_and(|(ty, _)| scalar(ty))
         }
@@ -4048,7 +4122,7 @@ fn argument_can_bind(
     let operand = actual.ty.get_canonical_type();
     let expected_kind = expected.get_canonical_type().get_kind();
     if expected_kind == K::Enum
-        && (scalar_operand(&actual.expr)
+        && (scalar_operand(&actual.expr, None)
             || (is_builtin_operand(operand)
                 && operand.get_declaration() != expected.get_canonical_type().get_declaration()))
     {
@@ -4782,6 +4856,28 @@ int use() {
             dir: PathBuf::from("."),
             args: args.iter().map(|s| (*s).to_string()).collect(),
             outputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn overlay_cxx_headers_follow_unit_language_and_flags() {
+        let scope = Scope {
+            vfs_overlay: Some("overlay.yaml".into()),
+            vfs_cxx_tail: vec!["--gcc-toolchain=/host".into()],
+            ..Scope::default()
+        };
+        for flag in ["-nostdinc++", "--sysroot", "-stdlib=libc++", "--gcc-toolchain=/sdk"] {
+            assert!(!uses_default_cxx_stdlib(&[flag.to_owned()]), "{flag}");
+        }
+        for (u, expected) in [
+            (unit("main.cpp", &["clang++"]), true),
+            (unit("main.cpp", &["clang++", "-nostdinc++"]), false),
+            (unit("main.c", &["clang"]), false),
+        ] {
+            assert_eq!(
+                clang_args_with_tail(&u, &scope).contains(&scope.vfs_cxx_tail[0]),
+                expected
+            );
         }
     }
 

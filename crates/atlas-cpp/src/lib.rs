@@ -1039,6 +1039,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         include_roots,
         overlay,
         vfs_overlay: overlay_vfs.yaml_path().map(Path::to_path_buf),
+        vfs_cxx_tail: Vec::new(),
         clang_resource_dir,
         no_ir: extra.no_ir,
         summary_labels: cpp.summary_labels.clone(),
@@ -1076,6 +1077,14 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     }
     if scope.clang_resource_dir.is_none() && parse::probe_needs_resource_dir(&units[0].1) {
         scope.clang_resource_dir = parse::detect_resource_dir();
+    }
+    if scope.vfs_overlay.is_some()
+        && let Some((_, sample)) = units.iter().find(|(_, u)| {
+            let args = parse::clang_args(u);
+            !parse::is_c(&u.file, &args) && parse::uses_default_cxx_stdlib(&args)
+        })
+    {
+        scope.vfs_cxx_tail = parse::probe_vfs_cxx_tail(sample, &scope);
     }
     phase(&mut timings, "compdb", t.elapsed());
     if let (Some((k, n)), Some(cache)) = (extra.shard, extra.cache) {
