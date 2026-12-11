@@ -450,7 +450,15 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                     | K::UnexposedExpr
             );
             if ref_bearing && let Some(t) = n.get_reference() {
-                if let Some(&ordinal) = locals.get(&t) {
+                let local = locals.get(&t).copied().or_else(|| {
+                    (matches!(t.get_kind(), K::VarDecl | K::ParmDecl) && kind_of(&t).is_none())
+                        .then(|| {
+                            let ordinal = locals.len() as u32;
+                            locals.insert(t, ordinal);
+                            ordinal
+                        })
+                });
+                if let Some(ordinal) = local {
                     hash.update(b"L");
                     hash.update(ordinal.to_le_bytes());
                     hash.update([0]);

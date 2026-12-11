@@ -415,9 +415,13 @@ Name named = static_cast<Name>("x");
         let _guard = crate::lock();
         let clang = clang::Clang::new().unwrap();
         let index = clang::Index::new(&clang, false, false);
+        let mut args = vec!["-std=c++17".to_string()];
+        if let Some(dir) = crate::parse::detect_resource_dir() {
+            args.push(format!("-resource-dir={}", dir.display()));
+        }
         let tu = index
             .parser("t.cpp")
-            .arguments(&["-std=c++17"])
+            .arguments(&args)
             .unsaved(&[clang::Unsaved::new("t.cpp", SRC)])
             .parse()
             .unwrap();
