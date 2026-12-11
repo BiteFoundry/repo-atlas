@@ -34,6 +34,7 @@ fn parse(name: &str, files: &[(&str, &str)]) -> Tu {
     };
     let scope = Scope {
         root,
+        clang_resource_dir: atlas_cpp::parse::detect_resource_dir(),
         ..Scope::default()
     };
     let tu = {

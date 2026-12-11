@@ -1223,11 +1223,7 @@ void unknown_cb(Cb cb) { run2([cb] { puts("x"); cb(); }); }
 
 #[test]
 fn thread_starts_pass_their_arguments_to_the_workers_parameters() {
-    let b = fixture(
-        "spawn-args",
-        &[(
-            "spawn.cpp",
-            r#"
+    let spawn_src = r#"
 #include <functional>
 #include <future>
 #include <stop_token>
@@ -1235,18 +1231,26 @@ fn thread_starts_pass_their_arguments_to_the_workers_parameters() {
 #ifdef _WIN32
 #include <process.h>
 #include <windows.h>
+extern "C" int pthread_create(void*, const void*, void *(*)(void *), void *);
 #else
+#include <pthread.h>
 #define WINAPI
 #define __stdcall
 using DWORD = unsigned long;
 extern "C" unsigned long _beginthreadex(void*, unsigned, unsigned (*)(void*), void*, unsigned, unsigned*);
 extern "C" void* CreateThread(void*, unsigned long, DWORD (*)(void*), void*, unsigned long, DWORD*);
 #endif
-extern "C" int pthread_create(void*, const void*, void *(*)(void *), void *);
 using Cb = void (*)();
 void job1() {} void job2() {} void job3() {} void job4() {} void job5() {} void job6() {} void job7() {} void job8() {}
 void *p_entry(void *arg) { reinterpret_cast<Cb>(arg)(); return nullptr; }
-void p_start() { long t; pthread_create(&t, nullptr, p_entry, reinterpret_cast<void *>(job1)); }
+void p_start() {
+#ifdef _WIN32
+    long t;
+#else
+    pthread_t t;
+#endif
+    pthread_create(&t, nullptr, p_entry, reinterpret_cast<void *>(job1));
+}
 DWORD WINAPI w_entry(void *arg) { reinterpret_cast<Cb>(arg)(); return 0; }
 void w_start() { CreateThread(0, 0, &w_entry, reinterpret_cast<void *>(job2), 0, 0); }
 unsigned __stdcall b_entry(void *arg) { reinterpret_cast<Cb>(arg)(); return 0; }
@@ -1261,10 +1265,8 @@ void a_start() { auto f = std::async(std::launch::async, a_entry, job7); }
 void h_entry(Cb cb) { cb(); }
 struct Holder { template <class F, class... A> Holder(F f, A... a) {} };
 void h_start() { Holder h(h_entry, job8); }
-"#,
-        )],
-        false,
-    );
+"#;
+    let b = fixture("spawn-args", &[("spawn.cpp", spawn_src)], false);
     for (start, entries) in [
         ("p_start", &["p_entry"][..]),
         ("w_start", &["w_entry"]),
@@ -1289,7 +1291,15 @@ void h_start() { Holder h(h_entry, job8); }
     // a constructor that starts no thread hands nothing to the function it is given
     assert!(targets(&b, "h_start", "spawn").is_empty());
     assert!(targets(&b, "h_entry", "dyn").is_empty());
-    assert_eq!(b.report.indirect.unresolved_at, ["spawn.cpp:32 cb"]);
+    let h_line = spawn_src
+        .lines()
+        .position(|l| l.contains("void h_entry("))
+        .unwrap()
+        + 1;
+    assert_eq!(
+        b.report.indirect.unresolved_at,
+        [format!("spawn.cpp:{h_line} cb")]
+    );
 }
 
 #[test]

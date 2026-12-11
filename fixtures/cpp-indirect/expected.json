@@ -1448,6 +1448,18 @@
     },
     {
       "from": "ind::cb::EventBus::publish(int)",
+      "to": "ind::cb::note(int) @src/callbacks.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/callbacks.cpp:36"
+      ],
+      "stage": "C2",
+      "isite": "c1",
+      "via": "EventBus::listeners_ 콜백",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::cb::EventBus::publish(int)",
       "to": "ind::cb::add_total(int) @src/callbacks.cpp",
       "kind": "dyn",
       "at": [
@@ -1880,12 +1892,6 @@
       "to": "ind::tab::sub(int, int) @src/tables.cpp",
       "kind": "dyn",
       "why": "sub는 kNamed에 없음"
-    },
-    {
-      "from": "ind::cb::EventBus::publish(int)",
-      "to": "ind::cb::note(int) @src/callbacks.cpp",
-      "kind": "dyn",
-      "why": "람다는 함수가 아님. 람다 본문의 호출은 run_callbacks의 엣지"
     },
     {
       "from": "ind::cb::EventBus::publish(int)",

@@ -199,7 +199,16 @@ fn compile_commands_made_outside_get_cmake_target_names() {
     // a build folder configured without a File API query, as a user's would be
     let dir = temp("precise-outside");
     let build_dir = dir.join("build");
-    let out = std::process::Command::new("cmake")
+    let mut cmake = std::process::Command::new("cmake");
+    if cfg!(windows)
+        && std::process::Command::new("ninja")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        cmake.args(["-G", "Ninja"]);
+    }
+    let out = cmake
         .arg("-S")
         .arg(fixture())
         .arg("-B")

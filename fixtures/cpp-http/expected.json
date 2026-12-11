@@ -2112,6 +2112,28 @@
   },
   {
    "from": "front_beast2::route_get(const Request &)",
+   "to": "front_beast2::stock_page(const Request &)",
+   "kind": "dyn",
+   "at": [
+    "src/beast2_main.cpp:67"
+   ],
+   "stage": "C2",
+   "via": "it 콜백",
+   "conf": "inferred"
+  },
+  {
+   "from": "front_beast2::route_get(const Request &)",
+   "to": "front_beast2::orders_page(const Request &)",
+   "kind": "dyn",
+   "at": [
+    "src/beast2_main.cpp:67"
+   ],
+   "stage": "C2",
+   "via": "it 콜백",
+   "conf": "inferred"
+  },
+  {
+   "from": "front_beast2::route_get(const Request &)",
    "to": "front_beast2::bad_method(const Request &)",
    "kind": "call",
    "at": [
