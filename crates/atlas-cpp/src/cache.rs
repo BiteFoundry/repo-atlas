@@ -285,10 +285,37 @@ impl Session<'_> {
             return;
         }
         let mut deps: Vec<(String, String)> = Vec::with_capacity(tu.includes.len());
+        let mut dirs = Vec::new();
+        for (i, arg) in unit.args.iter().enumerate().skip(1) {
+            for flag in ["-I", "-iquote", "-isystem", "-idirafter"] {
+                let dir = match arg.strip_prefix(flag) {
+                    Some("") => unit.args.get(i + 1).map(String::as_str),
+                    suffix => suffix,
+                };
+                if let Some(dir) = dir {
+                    dirs.push(self.scope.normalize(&unit.dir.join(dir)));
+                }
+            }
+        }
         for p in &tu.includes {
             if *p == unit.file {
                 continue;
             }
+            let canonical;
+            let p = if p.starts_with(&self.scope.root)
+                || self
+                    .scope
+                    .include_roots
+                    .iter()
+                    .any(|(_, d)| p.starts_with(d))
+                || self.build.iter().chain(&dirs).any(|d| p.starts_with(d))
+                || self.scope.resolve_disk_path(p) != *p
+            {
+                p
+            } else {
+                canonical = crate::paths::canonical(p);
+                &canonical
+            };
             let Some(h) = self.hash(p) else {
                 self.stats.not_stored += 1;
                 return;
@@ -515,6 +542,69 @@ mod tests {
             root: PathBuf::from(root),
             ..Scope::default()
         }
+    }
+
+    #[test]
+    fn kept_sdk_link_revalidates_its_current_target() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("atlas-cache-sdk-{}", std::process::id()));
+        let root = dir.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let link = dir.join("sdk").join("current");
+        let scope = Scope {
+            root: root.clone(),
+            symlinks_keep: true,
+            include_roots: vec![(Some("ext".into()), link.clone())],
+            ..Scope::default()
+        };
+        let unit = Unit {
+            file: root.join("main.cpp"),
+            dir: root,
+            args: vec!["clang++".into(), "-I".into(), link.display().to_string()],
+            outputs: Vec::new(),
+        };
+        fs::write(&unit.file, "#include <api.h>\n").unwrap();
+        for (version, name) in [("v1", "old_fn"), ("v2", "new_fn")] {
+            let target = dir.join("sdk").join(version);
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("api.h"), format!("inline void {name}() {{}}\n")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            #[cfg(windows)]
+            assert!(
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .args([&link, &target])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+
+            let cache = Cache::open(&dir.join("cache")).unwrap();
+            let mut session = cache.session(&scope, None);
+            let key = session.key(&unit).unwrap();
+            assert!(session.get(&key).is_none(), "{version} should miss");
+            let mut tu = {
+                let _guard = crate::lock();
+                crate::parse::Parser::new().unwrap().parse(&unit, &scope)
+            };
+            session.put(&key, &unit, &mut tu);
+            let stored = session.get(&key).unwrap();
+            assert_eq!(
+                stored
+                    .defs
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>(),
+                [name]
+            );
+            #[cfg(unix)]
+            fs::remove_file(&link).unwrap();
+            #[cfg(windows)]
+            fs::remove_dir(&link).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

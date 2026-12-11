@@ -377,7 +377,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                     let op = if k == K::UnaryOperator {
                         unop_kids(&n, &kids)
                     } else {
-                        binop_kids(&kids)
+                        binop_kids(&n, &kids)
                     };
                     let target = match (k, op.as_deref()) {
                         (K::CompoundAssignOperator, _) => READ | WRITE,
