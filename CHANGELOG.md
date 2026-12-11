@@ -2,6 +2,28 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.4 (2026-12-12)
+
+`v0.3.3`(`a753093`) 이후 C/C++ 멀티 타깃(CMake) 크로스-바이너리 컨텍스트 정밀도와 `atlas_tests_for`·`atlas_impact`·`eval_ab.py`의 컨텍스트 정합성을 고친 패치 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음(`Test.entryCtx`와 `Edge.ctx` 기존 필드만 활용, `v0.3.3`과 완전 호환)
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지(기존 파싱 캐시 그대로 재사용)
+- **묶은 형식(`packed`)**: 판 **4 유지**
+
+### 주요 변경 사항
+
+- **C/C++ 테스트 타깃 `Test.entry_ctx` 및 라이브러리 FFI 실행파일 경계 (`atlas-cpp`)**:
+  - CMake 테스트 실행파일(`leveldb_tests` 등)마다 링크 타깃 경계(`all_owners`, `makes = false`)를 계산해 `Test.entryCtx`를 기록함으로써, 테스트가 링크하지 않은 형제 실행파일(`db_bench` 등)의 가상 메서드 오버라이드에 잘못 도달하는 오탐을 제거 (`(denied, live)` 기준 dedup으로 다수 테스트 실행파일 환경의 상태 폭증 방지, `bin:` main 래핑 CTest는 기존 program 유지)
+  - 라이브러리(인라인 공개 헤더 포함)에 정의된 FFI 진입점에서 직접 시작하는 탐색만 실행파일 전용 코드를 제외하고, 다른 실행파일·라이브러리 핸들러·테스트가 그 진입점을 통과할 때는 `open_pid`로 통과시켜 정상 호출 엣지가 잘리지 않도록 보완 (`context.rs` T1~T4 프로브 및 `binary_context` 통합 테스트 추가)
+- **엔진 컨텍스트 인식 `tests_for`·`impact.commands` (`atlas-engine`)**:
+  - `atlas_tests_for`가 `view.graph.nearest_states` + `query_nearest`로 `Edge.ctx`와 `Test.entry_ctx`를 따르도록 수정 (`google/leveldb` 실측 기준 `CountComparator::Name` 오탐 테스트 `100 → 0`, 코어 함수 `PackSequenceAndType` `117`·공유 헬퍼 `IsOK` `102` 회귀 0건)
+  - `atlas_impact`의 `commands`가 `Graph::toward`(`direct_only: true` 포함)로 컨텍스트를 따르도록 수정 (`CountComparator::Name` 영향 커맨드 `21 → 1` `["bin:db_bench"]`)
+- **A/B 벤치마크 스크립트 정합성 및 공정성 개선 (`scripts/eval_ab.py`, `scripts/eval_ab.test.py`)**:
+  - `step_ctx` 단일 경로 기반 컨텍스트 인식 `Graph.tests_for`/`tested_functions`로 `atlas_tests_for`와 100% 패리티 확보
+  - `callers`·`direct_callers`·`impact`·`hotspots` 프롬프트에 비테스트 타깃 범위 명시 및 ` (<target>)` 중복 표시명 접미사 매칭 보완, 단위 테스트 15건 추가
+
 ## v0.3.3 (2026-12-11)
 
 `v0.3.2`(`5c0e454`) 이후 `atlas-harness` 실전 도그푸딩 결함 수정과 C/C++ Linux(`libstdc++`·`glibc`)·LLVM 18 호환성 패리티를 묶은 패치 릴리스.
