@@ -1,8 +1,8 @@
 //! Change impact analysis (C6): direct/transitive callers, affected commands, public surfaces,
 //! covering tests, and transparent risk scoring for one or more target function IDs.
 
-use crate::View;
 use crate::sidecar::CoverageSidecar;
+use crate::{Graph, View};
 use atlas_model::Snapshot;
 use atlas_model::fx::FxHashMap;
 use atlas_model::schema::{Atlas, Confidence, Edge};
@@ -277,15 +277,29 @@ pub fn impact(
         });
     }
 
+    // a command starts at its root unconstrained, so edge contexts decide what it reaches
+    let direct_graph = opts
+        .direct_only
+        .then(|| Graph::with_hidden(snap, |e| e.conf.is_some()));
+    let graph = direct_graph.as_ref().unwrap_or(&view.graph);
+    let target_nodes: Vec<_> = targets
+        .iter()
+        .filter_map(|t| graph.node(t).filter(|&n| graph.is_function(n)))
+        .collect();
+    let toward = graph.toward(&target_nodes);
     for cmd in &snap.commands {
-        if let Some(r) = reach.get(cmd.root.as_str()) {
+        let Some(root) = graph.node(&cmd.root) else {
+            continue;
+        };
+        let hops = toward.hops[root as usize];
+        if hops != u32::MAX {
             out.commands.push(ImpactCommand {
                 id: cmd.id.clone(),
                 label: cmd.label.clone(),
                 group: cmd.group.clone(),
                 verb: cmd.verb.clone(),
-                distance: r.dist,
-                indirect: r.indirect,
+                distance: hops as usize,
+                indirect: toward.ind[root as usize] > 0,
             });
         }
     }

@@ -845,3 +845,192 @@ fn test_entry_ctx_separates_shared_entry_handles_unmaterialized_cli_guard_and_ro
         vec!["test_cli_help", "test_cli_unknown_args", "test_cli_version"]
     );
 }
+
+#[test]
+fn tests_for_follows_entry_contexts_and_ignores_non_function_targets() {
+    let functions = vec![
+        func("app::driver_step"),
+        func("app::dispatch"),
+        func("app::ImplA::run"),
+        func("app::ImplB::run"),
+        func("app::cli_main"),
+        func("app::parse_flags"),
+        func("app::run_app"),
+    ];
+    let edges = vec![
+        edge(
+            "app::driver_step",
+            "app::dispatch",
+            EdgeKind::Call,
+            Some(vec![
+                rule(Some("c0"), Some("c0")),
+                rule(Some("c1"), Some("c1")),
+            ]),
+        ),
+        edge(
+            "app::dispatch",
+            "app::ImplA::run",
+            EdgeKind::Dyn,
+            Some(vec![rule(Some("c0"), None)]),
+        ),
+        edge(
+            "app::dispatch",
+            "app::ImplB::run",
+            EdgeKind::Dyn,
+            Some(vec![rule(Some("c1"), None)]),
+        ),
+        // an edge target that is not a function of the atlas
+        edge("app::dispatch", "ext::log", EdgeKind::Call, None),
+        edge("app::cli_main", "app::parse_flags", EdgeKind::Call, None),
+        edge(
+            "app::cli_main",
+            "app::run_app",
+            EdgeKind::Call,
+            Some(vec![rule(Some("c_run"), None)]),
+        ),
+    ];
+    let tests = vec![
+        test_entry_with_ctx(
+            "test_impl_a",
+            &["app::driver_step"],
+            &[("app::driver_step", &["c0"])],
+        ),
+        test_entry_with_ctx(
+            "test_impl_b",
+            &["app::driver_step"],
+            &[("app::driver_step", &["c1"])],
+        ),
+        test_entry("test_plain_driver", &["app::driver_step"]),
+        // `c_ver` is on no edge rule, so `(cli_main, c_ver)` is not a materialized state
+        test_entry_with_ctx(
+            "test_cli_version",
+            &["app::cli_main"],
+            &[("app::cli_main", &["c_ver"])],
+        ),
+        test_entry("test_cli_plain", &["app::cli_main"]),
+    ];
+    let atlas = base_atlas(functions, edges, Vec::new(), tests, Vec::new());
+    let engine = Engine::new(&atlas).expect("engine");
+    let view = engine.view(0);
+    let found = |target: &str| -> Vec<(String, Option<usize>)> {
+        atlas_engine::tests_for(&atlas, &view, &[target], None)
+            .tests
+            .into_iter()
+            .map(|t| (t.name, t.distance))
+            .collect()
+    };
+    let names = |list: &[(&str, usize)]| -> Vec<(String, Option<usize>)> {
+        list.iter()
+            .map(|&(n, d)| (n.to_string(), Some(d)))
+            .collect()
+    };
+
+    // two tests share `driver_step`; each reaches only the impl of its own context
+    assert_eq!(
+        found("app::ImplA::run"),
+        names(&[("test_impl_a", 2), ("test_plain_driver", 2)])
+    );
+    assert_eq!(
+        found("app::ImplB::run"),
+        names(&[("test_impl_b", 2), ("test_plain_driver", 2)])
+    );
+    assert_eq!(
+        found("app::dispatch"),
+        names(&[
+            ("test_impl_a", 1),
+            ("test_impl_b", 1),
+            ("test_plain_driver", 1)
+        ])
+    );
+    // the unmaterialized `c_ver` passes the unguarded edge and is blocked on the guarded one
+    assert_eq!(
+        found("app::parse_flags"),
+        names(&[("test_cli_plain", 1), ("test_cli_version", 1)])
+    );
+    assert_eq!(found("app::run_app"), names(&[("test_cli_plain", 1)]));
+    assert_eq!(
+        found("app::cli_main"),
+        names(&[("test_cli_plain", 0), ("test_cli_version", 0)])
+    );
+    assert_eq!(found("ext::log"), Vec::new());
+}
+
+#[test]
+fn impact_commands_follow_edge_contexts_with_and_without_inferred_edges() {
+    let functions = vec![
+        func("app::a_main"),
+        func("app::b_main"),
+        func("app::c_main"),
+        func("app::d_main"),
+        func("app::shared"),
+        func("app::a_only"),
+    ];
+    let enter = |ctx: &'static str| Some(vec![rule(None, Some(ctx))]);
+    let edges = vec![
+        edge("app::a_main", "app::shared", EdgeKind::Call, enter("ca")),
+        // the sibling executable enters `shared` in its own context
+        edge("app::b_main", "app::shared", EdgeKind::Call, enter("cb")),
+        edge("app::c_main", "app::shared", EdgeKind::Spawn, enter("ca")),
+        // inferred: hidden by `direct_only`
+        edge("app::d_main", "app::shared", EdgeKind::Dyn, enter("ca")),
+        edge(
+            "app::shared",
+            "app::a_only",
+            EdgeKind::Call,
+            Some(vec![rule(Some("ca"), None)]),
+        ),
+    ];
+    let commands = vec![
+        cmd("bin:a", "app::a_main"),
+        cmd("bin:b", "app::b_main"),
+        cmd("bin:c", "app::c_main"),
+        cmd("bin:d", "app::d_main"),
+    ];
+    let atlas = base_atlas(functions, edges, commands, Vec::new(), Vec::new());
+    let engine = Engine::new(&atlas).expect("engine");
+    let view = engine.view(0);
+    let run = |direct_only: bool| {
+        let opts = atlas_engine::ImpactOptions {
+            direct_only,
+            ..Default::default()
+        };
+        atlas_engine::impact(&atlas, &view, &["app::a_only"], &opts, None)
+    };
+    let commands = |r: &atlas_engine::ImpactResult| -> Vec<(String, usize, bool)> {
+        r.commands
+            .iter()
+            .map(|c| (c.id.clone(), c.distance, c.indirect))
+            .collect()
+    };
+    let callers = |r: &atlas_engine::ImpactResult| -> Vec<String> {
+        r.transitive.iter().map(|c| c.id.clone()).collect()
+    };
+
+    let all = run(false);
+    assert_eq!(
+        commands(&all),
+        vec![
+            ("bin:a".to_string(), 2, false),
+            ("bin:c".to_string(), 2, true),
+            ("bin:d".to_string(), 2, false),
+        ]
+    );
+    // function callers stay context-blind: `b_main` is still a transitive caller
+    assert_eq!(
+        callers(&all),
+        vec!["app::a_main", "app::b_main", "app::c_main", "app::d_main"]
+    );
+
+    let direct = run(true);
+    assert_eq!(
+        commands(&direct),
+        vec![
+            ("bin:a".to_string(), 2, false),
+            ("bin:c".to_string(), 2, true),
+        ]
+    );
+    assert_eq!(
+        callers(&direct),
+        vec!["app::a_main", "app::b_main", "app::c_main"]
+    );
+}
