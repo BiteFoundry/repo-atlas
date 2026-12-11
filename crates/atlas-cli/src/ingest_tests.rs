@@ -794,6 +794,52 @@ fn skeleton_keeps_the_qualified_name_of_a_demangled_signature() {
 }
 
 #[test]
+fn monomorphized_frames_resolve_to_the_qualified_atlas_id() {
+    let cases = [
+        (
+            "<grep_searcher::line_buffer::LineBuffer>::fill::<&mut encoding_rs_io::DecodeReaderBytes<std::fs::File, Vec<u8>>>",
+            "grep_searcher::line_buffer::LineBuffer::fill",
+        ),
+        (
+            "<pulldown_cmark::strings::CowStr>::from_replace_nuls::<&str>",
+            "pulldown_cmark::strings::CowStr::from_replace_nuls",
+        ),
+        (
+            "pulldown_cmark_escape::escape_html_scalar::<&mut pulldown_cmark_escape::IoWriter<Vec<u8>>>",
+            "pulldown_cmark_escape::escape_html_scalar",
+        ),
+        ("<crate::Type<A, B>>::method::<C>", "crate::Type::method"),
+        ("crate::Type::<T>::other", "crate::Type::other"),
+        ("<alloc::vec::Vec<T> as Trait>::f", "alloc::vec::Vec::f"),
+        ("kv::Stream::operator<<(int)", "kv::Stream::operator<<"),
+        ("ns::A<int>::f", "ns::A::f"),
+    ];
+    let fixture = rust_atlas(&scratch("frame-ids"));
+    let mut atlas = Atlas::from_json(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+    let template = atlas.base.functions[0].clone();
+    for (i, (_, id)) in cases.iter().enumerate() {
+        let name = id.rsplit("::").next().unwrap();
+        // A second function with the same name makes lost qualifiers observable.
+        for id in [id.to_string(), format!("other{i}::{name}")] {
+            atlas.base.functions.push(Function {
+                id,
+                name: name.into(),
+                ..template.clone()
+            });
+        }
+    }
+    let index = AtlasIndex::build(&atlas);
+    for (frame, id) in cases {
+        let ids: Vec<_> = index
+            .resolve(frame)
+            .into_iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(ids, [id], "{frame}");
+    }
+}
+
+#[test]
 fn norm_path_strips_whole_folder_prefixes_and_leading_dots() {
     let strip = strings(&["/build/ws/", "C:\\src\\repo"]);
     for (raw, want) in [
