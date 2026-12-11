@@ -746,19 +746,79 @@ impl CargoArtifact {
             .as_ref()
             .or_else(|| self.filenames.first())?;
         let name = self.target.name.replace('-', "_");
-        let default = linked.parent()?.join("deps").join(format!("{name}.ll"));
-        if default.is_file() {
-            return Some(default);
-        }
-        if let Some((target_dir, build_dir)) = build_dirs
-            && let Ok(rel) = linked.parent()?.strip_prefix(target_dir)
-        {
-            let candidate = build_dir.join(rel).join("deps").join(format!("{name}.ll"));
-            if candidate.is_file() {
-                return Some(candidate);
+        let profile = linked.parent()?;
+        let build_profile = build_dirs.and_then(|(target, build)| {
+            profile.strip_prefix(target).ok().map(|rel| build.join(rel))
+        });
+        let build_profile = build_profile.as_deref().filter(|&p| p != profile);
+        let prefix = format!("{name}-");
+        let linked_meta = linked.metadata().ok()?;
+        let mut legacy = None;
+        let mut saw_hashed = false;
+        for dir in build_profile.into_iter().chain([profile]) {
+            let deps = dir.join("deps");
+            let entries = match fs::read_dir(&deps) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let mut same_size = Vec::new();
+            for entry in entries {
+                let entry = entry.ok()?;
+                let filename = entry.file_name();
+                let Some(hash) = filename
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(&prefix))
+                    .and_then(|s| s.strip_suffix(std::env::consts::EXE_SUFFIX))
+                else {
+                    continue;
+                };
+                if hash.is_empty()
+                    || !hash
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                {
+                    continue;
+                }
+                let meta = entry.metadata().ok()?;
+                if !meta.is_file() {
+                    continue;
+                }
+                saw_hashed = true;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (meta.dev(), meta.ino()) == (linked_meta.dev(), linked_meta.ino()) {
+                        let ir = entry.path().with_extension("ll");
+                        return ir.is_file().then_some(ir);
+                    }
+                }
+                if meta.len() == linked_meta.len() {
+                    same_size.push(entry.path());
+                }
+            }
+            if !same_size.is_empty() {
+                let bytes = fs::read(linked).ok()?;
+                let mut matched = None;
+                for path in same_size {
+                    if fs::read(&path).ok()? == bytes {
+                        if matched.is_some() {
+                            return None;
+                        }
+                        matched = Some(path);
+                    }
+                }
+                if let Some(path) = matched {
+                    let ir = path.with_extension("ll");
+                    return ir.is_file().then_some(ir);
+                }
+            }
+            let ir = deps.join(format!("{name}.ll"));
+            if legacy.is_none() && ir.is_file() {
+                legacy = Some(ir);
             }
         }
-        Some(default)
+        legacy.filter(|_| !saw_hashed)
     }
 }
 
@@ -1257,6 +1317,61 @@ mod tests {
             src_path: src.into(),
             optional_feature: !req.is_empty(),
             required_features: req.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn bin_ir_follows_the_promoted_binary_across_build_dirs() {
+        let temp = TempDirGuard::new("atlas-bin-ir").unwrap();
+        let dirs = (temp.path().join("target"), temp.path().join("build"));
+        let target = dirs.0.join("triple/debug");
+        let deps = dirs.1.join("triple/debug/deps");
+        fs::create_dir_all(target.join("deps")).unwrap();
+        fs::create_dir_all(&deps).unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let linked = target.join(format!("dash-probe{suffix}"));
+        fs::write(&linked, b"current").unwrap();
+        let record = CargoArtifact {
+            package_id: "dash-probe".into(),
+            profile: serde_json::Value::Null,
+            features: vec![],
+            target: ArtifactTarget {
+                name: "dash-probe".into(),
+                kind: vec!["bin".into()],
+                src_path: "src/main.rs".into(),
+            },
+            filenames: vec![linked.clone()],
+            executable: Some(linked.clone()),
+        };
+        let resolve = || record.llvm_ir(Some(&dirs));
+        let legacy = deps.join("dash_probe.ll");
+        fs::write(&legacy, b"legacy").unwrap();
+        fs::write(target.join("deps/dash_probe.ll"), b"stale").unwrap();
+        for hash in ["", "g", "ABC"] {
+            fs::copy(&linked, deps.join(format!("dash_probe-{hash}{suffix}"))).unwrap();
+        }
+        assert_eq!(resolve(), Some(legacy));
+
+        let old = deps.join(format!("dash_probe-bad{suffix}"));
+        fs::write(&old, b"earlier").unwrap();
+        fs::write(old.with_extension("ll"), b"old IR").unwrap();
+        assert_eq!(resolve(), None);
+        let current = deps.join(format!("dash_probe-abc1{suffix}"));
+        fs::copy(&linked, &current).unwrap();
+        assert_eq!(resolve(), None, "missing IR beside the matching copy");
+        let ir = current.with_extension("ll");
+        fs::write(&ir, b"current IR").unwrap();
+        assert_eq!(resolve().as_ref(), Some(&ir));
+        fs::copy(&linked, &old).unwrap();
+        assert_eq!(resolve(), None, "two identical copies");
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&current).unwrap();
+            fs::hard_link(&linked, &current).unwrap();
+            assert_eq!(resolve().as_ref(), Some(&ir));
+            fs::remove_file(ir).unwrap();
+            assert_eq!(resolve(), None, "missing IR beside the hard link");
         }
     }
 

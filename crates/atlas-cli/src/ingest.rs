@@ -702,13 +702,15 @@ fn skeleton(sig: &str) -> String {
         Some(i) => i + 1,
         None => 0,
     };
-    s[start..].trim_start_matches(['*', '&', ':']).into()
+    s[start..]
+        .trim_start_matches(['*', '&', ':'])
+        .trim_end_matches(':')
+        .replace("::::", "::")
 }
 
 /// A demangled Rust symbol as the path of its function: without the hash at its end
 /// (`::h0123456789abcdef`) or the closures inside the function (`::{{closure}}`, `::{closure#0}`),
-/// and with a trait method on its type (`<T as Trait>::f` -> `T::f`). Only a `<` that starts a
-/// path segment and holds an ` as ` is one, so C++ template arguments stay.
+/// and with a qualified method on its type (`<T as Trait>::f` or `<T>::f` -> `T::f`).
 fn rust_path(sig: &str) -> String {
     let hashed = sig.rsplit_once("::h").filter(|(_, hash)| {
         hash.len() == 16
@@ -743,8 +745,10 @@ fn rust_path(sig: &str) -> String {
                 _ => {}
             }
         }
-        if let (Some(cast), Some(close)) = (cast, close) {
-            s.replace_range(cast..=close, "");
+        if let Some(close) = close
+            && (cast.is_some() || open == 0 && s[close + 1..].starts_with("::"))
+        {
+            s.replace_range(cast.unwrap_or(close)..=close, "");
             s.remove(open);
             from = open;
         }
