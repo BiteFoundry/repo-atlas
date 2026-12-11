@@ -18,6 +18,10 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn build(dir: &Path, sources: &[(&str, &str)]) -> Atlas {
+    build_config(dir, sources, &Config::default())
+}
+
+fn build_config(dir: &Path, sources: &[(&str, &str)], config: &Config) -> Atlas {
     let mut entries = Vec::new();
     for &(name, code) in sources {
         let file = dir.join(name);
@@ -48,7 +52,7 @@ fn build(dir: &Path, sources: &[(&str, &str)]) -> Atlas {
             pr: None,
             merged_at: None,
         },
-        config: &Config::default(),
+        config,
     })
     .unwrap();
     assert_eq!(
@@ -311,6 +315,111 @@ Alien alien; int OrderOnly::run() { return 42; }"#,
             ),
         ],
     );
+}
+
+/// A test of a CMake test target enters that target's program: it keeps the library's own
+/// override and loses the one only `bench` defines, which `bin:bench` still reaches.
+#[test]
+fn a_test_enters_its_targets_program_and_loses_another_executables_override() {
+    let dir = fixture("tests");
+    let reply = dir.join(".cmake/api/v1/reply");
+    fs::create_dir_all(&reply).unwrap();
+    let write = |file: &str, v: Value| fs::write(reply.join(file), v.to_string()).unwrap();
+    let mut files = Vec::new();
+    for (name, kind, src, deps) in [
+        ("core", "STATIC_LIBRARY", "lib.cpp", vec![]),
+        ("bench", "EXECUTABLE", "bench.cpp", vec!["core"]),
+        ("unit_tests", "EXECUTABLE", "unit_test.cpp", vec!["core"]),
+    ] {
+        let file = format!("{name}.json");
+        let id = format!("{name}::v1");
+        write(
+            &file,
+            json!({"name":name,"id":id,"type":kind,
+                "artifacts":[{"path":format!("lib{name}.a")}],
+                "sources":[{"path":src}],
+                "dependencies":deps.iter().map(|d| json!({"id":format!("{d}::v1"),"backtrace":0})).collect::<Vec<_>>(),
+                "backtraceGraph":{"commands":["target_link_libraries"],"nodes":[{"command":0}]},
+                "link":{"commandFragments":[]}
+            }),
+        );
+        files.push(json!({"id":id,"jsonFile":file}));
+    }
+    write(
+        "model.json",
+        json!({"paths":{"source":dir},"configurations":[{"targets":files}]}),
+    );
+    write(
+        "index-fixture.json",
+        json!({"reply":{"codemodel-v2":{"jsonFile":"model.json"}}}),
+    );
+    let config = Config::from_toml("[cpp]\ntest_macros = [\"MY_TEST\"]").unwrap();
+    let atlas = build_config(
+        &dir,
+        &[
+            (
+                "include/api.h",
+                r#"#pragma once
+struct Base { virtual int run() = 0; };
+struct LibImpl : Base { int run() override; };
+int inner(Base*);
+int core_fn();
+"#,
+            ),
+            (
+                "lib.cpp",
+                r#"#include "include/api.h"
+int LibImpl::run() { return 1; }
+int inner(Base* b) { return b->run(); }
+int core_fn() { LibImpl l; return inner(&l); }
+"#,
+            ),
+            (
+                "bench.cpp",
+                r#"#include "include/api.h"
+struct BenchSub : Base { int run() override; };
+int BenchSub::run() { return 2; }
+int main() { BenchSub s; return inner(&s); }"#,
+            ),
+            (
+                "unit_test.cpp",
+                r#"#include "include/api.h"
+struct Registrar { Registrar(const char*, void (*)()) {} };
+#define MY_TEST(name) \
+  static void name(); \
+  static const Registrar name##_reg(#name, &name); \
+  static void name()
+MY_TEST(runs_core) { core_fn(); }"#,
+            ),
+        ],
+        &config,
+    );
+    check(&atlas, &[("bin:bench", &["BenchSub::run"], &[])]);
+    let id = |name: &str| {
+        let f = atlas.base.functions.iter().find(|f| f.name == name);
+        f.unwrap_or_else(|| panic!("missing function {name}"))
+            .id
+            .as_str()
+    };
+    let tests = atlas.tests.as_deref().unwrap();
+    let [test] = tests else { panic!("{tests:?}") };
+    assert_eq!(test.krate.as_deref(), Some("unit_tests"));
+    let [entered] = test.entry_ctx.as_deref().expect("entry_ctx") else {
+        panic!("{test:?}")
+    };
+    assert_eq!(entered.entry, id("core_fn"));
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = vec![(entered.entry.as_str(), Some(entered.ctx[0].as_str()))];
+    while let Some((u, ctx)) = queue.pop() {
+        if seen.insert((u, ctx)) {
+            for e in atlas.base.edges.iter().filter(|e| e.from == u) {
+                queue.extend(e.step_ctx(ctx).into_iter().map(|to| (e.to.as_str(), to)));
+            }
+        }
+    }
+    let reached = |name: &str| seen.iter().any(|&(u, _)| u == id(name));
+    assert!(reached("LibImpl::run"));
+    assert!(!reached("BenchSub::run"));
 }
 
 #[test]

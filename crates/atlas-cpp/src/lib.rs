@@ -3803,7 +3803,7 @@ fn assemble(
         .iter()
         .map(|l| l.iter().map(|s| s.to).collect())
         .collect();
-    let tests = c2.tests(&adj, &ids, targets);
+    let mut tests = c2.tests(&adj, &ids, targets);
     laps.lap("edge_list_tests");
     // 5. hubs and names
     report.hub_threshold = hub_threshold(&call_sites);
@@ -3846,6 +3846,7 @@ fn assemble(
         c2.test_units(),
         &prod_bases,
         &commands,
+        &mut tests,
         &mut edges,
         &out,
         &mut report,
