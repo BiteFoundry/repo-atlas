@@ -461,6 +461,7 @@ fn perf_mode_drops_a_small_gain_and_commits_a_large_one_listing_the_lost_call() 
         case.prompt(1)
             .starts_with("Make the function `demo::double` in src/lib.rs faster.")
     );
+    assert!(case.prompt(1).contains(&format!("Benchmark: {bench}\n")));
     assert!(case.prompt(1).contains("- profile: self 70%"));
     assert!(case.prompt(2).contains("1.00% faster, and 5% is needed"));
 
@@ -472,6 +473,138 @@ fn perf_mode_drops_a_small_gain_and_commits_a_large_one_listing_the_lost_call() 
     );
     assert_eq!(git(&case.repo, &["status", "--porcelain"]), "");
     let _ = fs::remove_dir_all(case.repo.parent().unwrap());
+}
+
+#[test]
+fn bin_only_target_runs_custom_tests_then_extra_check_on_each_attempt() {
+    let case = Case::new(
+        "bin",
+        &[
+            vec![Op::Write("bench.txt", "99".into())],
+            vec![Op::Write("ready.txt", "ready".into())],
+        ],
+    );
+    fs::remove_file(case.repo.join("src/lib.rs")).unwrap();
+    fs::write(
+        case.repo.join("src/main.rs"),
+        format!("{LIB}\nfn main() {{}}\n#[test] fn uses_custom_suite() {{ panic!() }}"),
+    )
+    .unwrap();
+    fs::create_dir(case.repo.join("benches")).unwrap();
+    fs::write(
+        case.repo.join("benches/nightly.rs"),
+        "compile_error!(\"bench-only\");",
+    )
+    .unwrap();
+    git(&case.repo, &["add", "-A"]);
+    git(&case.repo, &["commit", "-qm", "bin only"]);
+    let mut base: Value = serde_json::from_str(&atlas(0, true)).unwrap();
+    base["tests"] = json!([]);
+    for f in base["base"]["functions"].as_array_mut().unwrap() {
+        f["file"] = json!("src/main.rs");
+    }
+    for file in ["base.json", "head.json"] {
+        fs::write(case.side.join(file), base.to_string()).unwrap();
+    }
+    let checks = case.side.join("checks.txt");
+    let target_dir = case.side.join("target");
+    let (custom, extra) = if cfg!(windows) {
+        (
+            format!(
+                "@>>\"{}\" echo %CD%\r\n@>>\"{}\" echo %CARGO_TARGET_DIR%\r\n",
+                checks.display(),
+                checks.display()
+            ),
+            format!(
+                "@>>\"{}\" echo extra\r\n@if not exist ready.txt exit /b 1\r\n",
+                checks.display()
+            ),
+        )
+    } else {
+        (
+            format!(
+                "printf '%s\\n' \"$PWD\" \"$CARGO_TARGET_DIR\" >> \"{}\"\n",
+                checks.display()
+            ),
+            format!(
+                "echo extra >> \"{}\"\ntest -f ready.txt\n",
+                checks.display()
+            ),
+        )
+    };
+    fs::write(case.script("custom"), custom).unwrap();
+    fs::write(case.script("extra"), extra).unwrap();
+    let out = case.run(&[
+        "--mode",
+        "struct",
+        "--target",
+        "demo::helper",
+        "--limit",
+        "0",
+        "--target-dir",
+        target_dir.to_str().unwrap(),
+        "--test-cmd",
+        &case.command("custom"),
+        "--extra-check",
+        &case.command("extra"),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = case.log();
+    assert_eq!(log.len(), 2, "{log:#?}");
+    assert_eq!(log[0]["stage"], 1, "{log:#?}");
+    assert_eq!(log[1]["outcome"], "commit", "{log:#?}");
+    assert!(log.iter().all(|e| e["candidate"] == "demo::helper"
+        && e["kind"] == "target"
+        && e["selectedTests"] == 0));
+    let wt = case.worktree();
+    let checks = fs::read_to_string(checks).unwrap();
+    assert_eq!(
+        checks.lines().collect::<Vec<_>>(),
+        [wt.to_str().unwrap(), target_dir.to_str().unwrap(), "extra"].repeat(2)
+    );
+    let _ = fs::remove_dir_all(case.repo.parent().unwrap());
+}
+
+#[test]
+fn missing_or_excluded_target_fails_before_the_agent_runs() {
+    for (name, id, flags, error) in [
+        (
+            "missing",
+            "demo::typo",
+            None,
+            "target not found in atlas: demo::typo",
+        ),
+        (
+            "excluded",
+            "demo::double",
+            Some(("--exclude-prefix", r"src\")),
+            "target demo::double is in excluded/read-only path src/lib.rs",
+        ),
+        (
+            "readonly",
+            "demo::double",
+            Some(("--readonly-prefix", r"src\li")),
+            "target demo::double is in excluded/read-only path src/lib.rs",
+        ),
+    ] {
+        let case = Case::new(name, &[]);
+        let mut args = vec!["--mode", "struct", "--target", id];
+        if let Some((flag, prefix)) = flags {
+            args.extend([flag, prefix]);
+        }
+        let out = case.run(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(error), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(case.side.join("n.txt")).unwrap().trim(),
+            "0"
+        );
+        let _ = fs::remove_dir_all(case.repo.parent().unwrap());
+    }
 }
 
 #[test]
@@ -552,14 +685,15 @@ fn cpp_case(
     let at = |file: &str| case.side.join(file).display().to_string();
     let (file, script) = if cfg!(windows) {
         let script = format!(
-            "@echo off\r\n>>\"{}\" echo %*\r\ncopy /y \"{}\" %7 >nul\r\n",
+            "@echo off\r\nset \"dest=%~7\"\r\n:args\r\nif \"%~1\"==\"\" goto done\r\n\
+             >>\"{}\" echo(%~1\r\nshift\r\ngoto args\r\n:done\r\ncopy /y \"{}\" \"%dest%\" >nul\r\n",
             at("update-args.txt"),
             at("delta.json")
         );
         ("repo-atlas.cmd", script)
     } else {
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> \"{}\"\ncp \"{}\" \"$7\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{}\"\ncp \"{}\" \"$7\"\n",
             at("update-args.txt"),
             at("delta.json")
         );
@@ -598,7 +732,24 @@ fn cpp_struct_mode_builds_with_cmake_falls_back_to_every_ctest_test_and_applies_
         vec![Op::Write("notes.txt", "x\n".into())],
     ];
     // the atlas names a test ctest does not have, as when a test binary is registered whole
-    let Some(case) = cpp_case("cpp-struct", &steps, &[], "Gone.test", delta) else {
+    // CTest reads the include on every invocation. Only a full run executes FullMarker.
+    let cmake = format!(
+        "{CMAKE}set_property(DIRECTORY PROPERTY TEST_INCLUDE_FILES \
+        \"${{CMAKE_SOURCE_DIR}}/invoked.cmake\")\n\
+        add_test(NAME FullMarker COMMAND ${{CMAKE_COMMAND}} -P ${{CMAKE_SOURCE_DIR}}/full.cmake)\n"
+    );
+    let files = [
+        ("CMakeLists.txt", cmake.as_str()),
+        (
+            "invoked.cmake",
+            r#"file(APPEND "${CMAKE_CURRENT_LIST_DIR}/build/ctest.log" "ctest\n")"#,
+        ),
+        (
+            "full.cmake",
+            r#"file(APPEND "${CMAKE_CURRENT_LIST_DIR}/build/ctest.log" "full\n")"#,
+        ),
+    ];
+    let Some(case) = cpp_case("cpp struct", &steps, &files, "Gone.test", delta) else {
         return;
     };
     let out = case.run(&["--mode", "struct", "--limit", "2", "--max-attempts", "2"]);
@@ -637,16 +788,24 @@ fn cpp_struct_mode_builds_with_cmake_falls_back_to_every_ctest_test_and_applies_
     // repo-atlas update ran once for each commit, against the harness's base.json
     let args = fs::read_to_string(case.side.join("update-args.txt")).unwrap();
     let args: Vec<&str> = args.lines().collect();
-    assert_eq!(args.len(), 2, "{args:?}");
+    let base_path = case.state("base.json");
+    let delta_path = case.state("delta.json");
     let cdb = Path::new("build").join("compile_commands.json");
-    for line in &args {
-        let want = [
-            format!("update \"{}\" . ", case.state("base.json").display()),
-            format!("--compile-commands \"{}\" ", cdb.display()),
-            format!("--out \"{}\"", case.state("delta.json").display()),
-        ];
-        assert!(want.iter().all(|w| line.contains(w.as_str())), "{line}");
-    }
+    let want = [
+        "update",
+        base_path.to_str().unwrap(),
+        ".",
+        "--compile-commands",
+        cdb.to_str().unwrap(),
+        "--out",
+        delta_path.to_str().unwrap(),
+    ];
+    assert_eq!(args, want.repeat(2));
+    let calls = fs::read_to_string(case.worktree().join("build/ctest.log")).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        ["ctest", "ctest", "full"].repeat(3)
+    );
     // the applied delta is the base of the second candidate: its lines are the moved ones
     let base: Value =
         serde_json::from_str(&fs::read_to_string(case.state("base.json")).unwrap()).unwrap();
@@ -671,6 +830,101 @@ fn cpp_struct_mode_builds_with_cmake_falls_back_to_every_ctest_test_and_applies_
     assert!(wt.join("build/CMakeCache.txt").exists());
     assert_eq!(git(&case.repo, &["status", "--porcelain"]), "");
     let _ = fs::remove_dir_all(case.repo.parent().unwrap());
+}
+
+#[test]
+fn cpp_excludes_submodule_candidates_and_restores_dirty_files_after_rejection() {
+    let steps = [
+        vec![Op::Write("note.txt", "build the first candidate".into())],
+        vec![
+            Op::Write("vendor lib/src/lib.rs", "changed".into()),
+            Op::Write("vendor lib/stray.txt", "new".into()),
+            Op::Write("product.txt", "uses changed dependency".into()),
+        ],
+    ];
+    let delta = json!({"schema": "repo-atlas-delta/1", "base": {"functions": 3, "edges": 1}});
+    let Some(mut case) = cpp_case("cpp-submodule", &steps, &[], "Demo.doubles", delta) else {
+        return;
+    };
+    let dependency = Case::new("dependency", &[]);
+    git(
+        &dependency.repo,
+        &["commit", "--allow-empty", "-qm", "pinned revision"],
+    );
+    // The final retry also moves the submodule HEAD. Rollback must restore the parent's gitlink.
+    let moved_head = case.side.join("moved-head.txt");
+    fs::write(
+        case.script("step3"),
+        format!("git -C \"vendor lib\" checkout -q HEAD~1\ngit -C \"vendor lib\" rev-parse HEAD > \"{}\"\n", moved_head.display()),
+    )
+    .unwrap();
+    git(
+        &case.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            dependency.repo.to_str().unwrap(),
+            "vendor lib",
+        ],
+    );
+    let cmake = format!(
+        "{CMAKE}if(NOT EXISTS \"${{CMAKE_SOURCE_DIR}}/vendor lib/src/lib.rs\")\n\
+        message(FATAL_ERROR \"missing submodule\")\nendif()\n"
+    );
+    fs::write(case.repo.join("CMakeLists.txt"), cmake).unwrap();
+    git(&case.repo, &["add", "-A"]);
+    git(&case.repo, &["commit", "-qm", "add dependency"]);
+    case.env.push(("GIT_ALLOW_PROTOCOL", "file".into()));
+    let path = case.side.join("base.json");
+    let mut base: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let mut vendor = base["base"]["functions"][0].clone();
+    vendor["id"] = json!("vendor::big");
+    vendor["file"] = json!("vendor lib/src/lib.rs");
+    vendor["endLine"] = json!(500);
+    base["base"]["functions"]
+        .as_array_mut()
+        .unwrap()
+        .push(vendor);
+    fs::write(path, base.to_string()).unwrap();
+
+    let out = case.run(&["--mode", "struct", "--max-attempts", "2"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = case.log();
+    assert_eq!(log.len(), 3, "{log:#?}");
+    assert!(log.iter().all(|e| e["candidate"] != "vendor::big"));
+    assert_eq!(log[0]["outcome"], "commit", "{log:#?}");
+    for entry in &log[1..] {
+        assert_eq!(entry["stage"], 0, "{entry}");
+        assert!(
+            entry["reason"]
+                .as_str()
+                .unwrap()
+                .contains("submodule vendor lib has uncommitted changes")
+        );
+    }
+    let wt = case.worktree();
+    assert_eq!(
+        git(&wt, &["status", "--porcelain", "--ignore-submodules=none"]),
+        ""
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("vendor lib/src/lib.rs")).unwrap(),
+        fs::read_to_string(case.repo.join("vendor lib/src/lib.rs")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(moved_head).unwrap().trim(),
+        git(&dependency.repo, &["rev-parse", "HEAD~1"])
+    );
+    assert!(!wt.join("vendor lib/stray.txt").exists());
+    assert!(!wt.join("product.txt").exists());
+    let _ = fs::remove_dir_all(case.repo.parent().unwrap());
+    let _ = fs::remove_dir_all(dependency.repo.parent().unwrap());
 }
 
 /// A google/benchmark JSON file of these repetitions, with the aggregate rows it adds.
@@ -767,6 +1021,10 @@ fn cpp_perf_mode_reads_google_benchmark_and_drops_a_gain_within_the_noise() {
         "{}",
         log[1]
     );
+    assert!(case.prompt(2).contains(&format!(
+        "Benchmark: {} --benchmark_repetitions=9",
+        case.command("gbench")
+    )));
     assert!(case.prompt(2).contains("within its noise"));
     let wt = case.worktree();
     assert_eq!(

@@ -57,6 +57,7 @@ pub struct Gate<'a> {
     /// `--target-dir` as an absolute path
     pub target_dir: Option<PathBuf>,
     pub args: &'a RunArgs,
+    pub submodules: &'a [String],
     /// the atlas is of a C or C++ repository: cmake and ctest in place of cargo
     pub cpp: bool,
 }
@@ -262,19 +263,29 @@ impl Gate<'_> {
             return run(&mut self.at(shell(cmd))).map(drop);
         }
         if self.cpp {
+            if self.wt.join(".gitmodules").is_file()
+                && self
+                    .git(&["submodule", "status"])?
+                    .lines()
+                    .any(|s| s.starts_with('-'))
+            {
+                self.git(&["submodule", "update", "--init"])?;
+            }
             let [configure, build] = cpp::cmake(&self.args.build_dir);
             run(&mut self.at(configure))?;
             return run(&mut self.at(build)).map(drop);
         }
-        run(&mut self.cargo(&["check", "--workspace", "--all-targets"])).map(drop)
+        run(&mut self.cargo(&["check", "--workspace"]))?;
+        run(&mut self.cargo(&["check", "--workspace", "--tests"])).map(drop)
     }
 
-    fn selected_tests(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<(), String> {
+    fn selected_tests(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<bool, String> {
         if self.cpp {
             // names ctest does not know (a test binary registered as one test): every test
-            return match run(&mut self.at(cpp::ctest(&self.args.build_dir, tests))) {
-                Err(e) if e.contains(cpp::NO_TESTS) => self.all_tests(),
-                result => result.map(drop),
+            let (command, all) = cpp::ctest(&self.args.build_dir, tests);
+            return match run(&mut self.at(command)) {
+                Err(e) if !all && e.contains(cpp::NO_TESTS) => self.all_tests().map(|()| true),
+                result => result.map(|_| all),
             };
         }
         let version = self.cargo(&["nextest", "--version"]).output();
@@ -284,12 +295,12 @@ impl Gate<'_> {
             tests,
             version.is_ok_and(|o| o.status.success()),
         ));
-        run(&mut c).map(drop)
+        run(&mut c).map(|_| false)
     }
 
     fn all_tests(&self) -> Result<(), String> {
         if self.cpp {
-            return run(&mut self.at(cpp::ctest(&self.args.build_dir, &[]))).map(drop);
+            return run(&mut self.at(cpp::ctest(&self.args.build_dir, &[]).0)).map(drop);
         }
         run(&mut self.cargo(&["test", "--workspace"])).map(drop)
     }
@@ -340,17 +351,36 @@ impl Gate<'_> {
     }
 
     fn changed_paths(&self) -> Result<(), String> {
+        if !self.submodules.is_empty() {
+            let status = self.git(&[
+                "status",
+                "--porcelain",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=none",
+            ])?;
+            for path in status
+                .split_terminator('\0')
+                .filter_map(|entry| entry.get(3..))
+            {
+                if self.submodules.iter().any(|sub| sub == path) {
+                    return Err(format!(
+                        "submodule {path} has uncommitted changes; restore it before retrying"
+                    ));
+                }
+            }
+        }
         self.git(&["add", "-A"])?;
-        let changed = self.git(&["diff", "--cached", "--name-only"])?;
+        let changed = self.git(&["diff", "--cached", "--name-only", "--no-renames", "-z"])?;
         if changed.trim().is_empty() {
             return Err("no file was changed".into());
         }
-        for path in changed.lines() {
+        for path in changed.split_terminator('\0') {
             if let Some(prefix) = self
                 .args
                 .readonly_prefix
                 .iter()
-                .find(|p| path.starts_with(p.as_str()))
+                .find(|p| crate::triage::matches_readonly_prefix(path, p))
             {
                 return Err(format!(
                     "{path} was changed or added, and nothing under {prefix} may be: put the change elsewhere"
@@ -361,14 +391,17 @@ impl Gate<'_> {
     }
 
     /// Stage 1: the tests that reach the function, then `--extra-check`.
-    pub fn stage1(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<(), String> {
-        if !tests.is_empty() {
-            self.selected_tests(atlas, tests)?;
+    pub fn stage1(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<bool, String> {
+        let ran_all_tests = if let Some(cmd) = &self.args.test_cmd {
+            run(&mut self.at(shell(cmd)))?;
+            true
+        } else {
+            !tests.is_empty() && self.selected_tests(atlas, tests)?
+        };
+        if let Some(cmd) = &self.args.extra_check {
+            run(&mut self.at(shell(cmd)))?;
         }
-        match &self.args.extra_check {
-            Some(cmd) => run(&mut self.at(shell(cmd))).map(drop),
-            None => Ok(()),
-        }
+        Ok(ran_all_tests)
     }
 
     /// What stage 2 will compare with: the built binary copied where the next build does not
@@ -458,8 +491,11 @@ impl Gate<'_> {
         base: &Atlas,
         out: &Path,
         strict: bool,
+        skip_all_tests: bool,
     ) -> Result<(Atlas, Vec<Value>), String> {
-        self.all_tests()?;
+        if !skip_all_tests {
+            self.all_tests()?;
+        }
         let head = if self.cpp {
             self.updated(base, out)?
         } else {
@@ -491,6 +527,7 @@ mod tests {
             state: &dir,
             target_dir: None,
             args: &args,
+            submodules: &[],
             cpp: false,
         };
         gate.git(&["init", "-q"]).unwrap();

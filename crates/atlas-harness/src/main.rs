@@ -69,6 +69,9 @@ pub struct Queue {
     /// 후보 수
     #[arg(long, default_value_t = 10)]
     pub limit: usize,
+    /// 이 디렉터리 아래 함수는 후보에서 제외한다 (저장소 기준 경로, 여러 번 줄 수 있음)
+    #[arg(long)]
+    pub exclude_prefix: Vec<String>,
 }
 
 impl Queue {
@@ -100,6 +103,12 @@ pub struct RunArgs {
     /// 이 접두사 아래 파일을 고치거나 새로 만들면 거부한다 (저장소 기준 경로, 여러 번 줄 수 있음)
     #[arg(long)]
     pub readonly_prefix: Vec<String>,
+    /// 후보 수와 관계없이 지정한 atlas 함수 ID 하나만 실행한다
+    #[arg(long)]
+    pub target: Option<String>,
+    /// 선택 테스트와 전체 테스트를 대신해 worktree에서 실행할 셸 명령
+    #[arg(long)]
+    pub test_cmd: Option<String>,
     /// 선택 테스트 뒤에 셸로 돌릴 추가 검사 (clippy, miri 등)
     #[arg(long)]
     pub extra_check: Option<String>,
@@ -107,7 +116,12 @@ pub struct RunArgs {
     #[arg(long, conflicts_with = "bench_cmd")]
     pub bench_bin: Option<String>,
     /// --bench-bin에 넘길 인자
-    #[arg(long, default_value = "", requires = "bench_bin")]
+    #[arg(
+        long,
+        default_value = "",
+        requires = "bench_bin",
+        allow_hyphen_values = true
+    )]
     pub bench_args: String,
     /// --mode perf: hyperfine 대신 돌릴 벤치 명령. 고치기 전과 후에 한 번씩 돌려 출력의 마지막 숫자(작을수록 좋음)를 비교한다
     #[arg(long)]
@@ -150,11 +164,11 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Cmd::Triage { atlas, queue } => {
             let atlas = load_atlas(&atlas)?;
-            let found = triage::triage(&atlas, queue.mode, queue.sidecar()?.as_ref(), queue.limit)?;
+            let found = triage::candidates(&atlas, &queue, queue.sidecar()?.as_ref(), &[], None)?;
             println!("{}", serde_json::to_string_pretty(&found)?);
             Ok(())
         }
-        Cmd::Run(args) => ratchet::run(&args),
+        Cmd::Run(args) => ratchet::run(args),
     }
 }
 
@@ -220,6 +234,15 @@ pub mod fixture {
             Cmd::Run(args) => args,
             Cmd::Triage { .. } => unreachable!(),
         }
+    }
+
+    #[test]
+    fn bench_args_accept_hyphenated_values() {
+        let value = "--benchmarks=a --x=b";
+        assert_eq!(
+            run_args(&["--bench-bin", "demo", "--bench-args", value]).bench_args,
+            value
+        );
     }
 
     /// A new empty folder under the system's temporary folder.
