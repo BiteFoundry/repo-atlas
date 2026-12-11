@@ -1,11 +1,11 @@
 //! Aggregate registration rows and calls through their pointer-to-member fields.
-use crate::indirect::{SiteKind, Val, binop, tokens};
+use crate::indirect::{Flow, SiteKind, Val, binop, tokens};
 use crate::parse::Tu;
 use crate::parse::{At, member_base, origin};
 use crate::tables::strip;
 use clang::{Entity, EntityKind as K, EntityVisitResult, EvaluationResult, Type, TypeKind};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// The values of a row field a dispatch needs: one of them, or none of them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +367,7 @@ pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
 
     // Keep ordinary stores and aliases in their original unit. Array initializer flows have a
     // table name. A standalone aggregate emits its object-specific and pooled flows together.
+    let mut origins = [HashMap::new(), HashMap::new()];
     for (u, tu) in tus.iter_mut().enumerate() {
         let rows = &rows[test(u)];
         let mut writes = Vec::new();
@@ -387,6 +388,12 @@ pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
                 && let [Val::Fn { usr, .. }] = flow.from.as_slice()
                 && entries.iter().any(|(method, ..)| method == usr)
             {
+                for origins in &mut origins[test(u)..] {
+                    origins
+                        .entry((flow.to.clone(), usr.clone()))
+                        .or_insert_with(BTreeSet::new)
+                        .insert(flow.table.clone());
+                }
                 continue;
             }
             let mut write = flow.clone();
@@ -411,7 +418,7 @@ pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
                 Fact::Row { .. } => None,
             })
             .collect();
-        for site in &mut tu.indirect.sites {
+        for (site_idx, site) in tu.indirect.sites.iter_mut().enumerate() {
             if site.kind != SiteKind::Dyn {
                 continue;
             }
@@ -424,14 +431,33 @@ pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
             };
             site.name = Some((*via).clone());
             site.from = vec![Val::Slot(format!("writes:{field}"))];
+            let mut single_table = site.elem.is_some();
             for (method, dynamic, flags) in entries {
                 if guard.as_ref().is_none_or(|g| g.admits(flags)) {
+                    single_table = single_table
+                        && origins[test(u)]
+                            .get(&(field.clone(), method.clone()))
+                            .is_some_and(|tables| tables.len() == 1 && tables.contains(&site.elem));
                     site.from.push(Val::Fn {
                         usr: method.clone(),
                         def: None,
                         dynamic: *dynamic,
                     });
                 }
+            }
+            if single_table && site.from.len() > 1 {
+                let slot = format!("mptr:{field}#{u}:{site_idx}");
+                for handler in site.from.drain(1..) {
+                    tu.indirect.flows.push(Flow {
+                        to: slot.clone(),
+                        from: vec![handler],
+                        table: site.elem.clone(),
+                        virt: None,
+                        local: false,
+                        field_default: false,
+                    });
+                }
+                site.from.push(Val::Slot(slot));
             }
         }
     }
@@ -441,6 +467,27 @@ pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
 mod tests {
     use super::*;
     use crate::parse::{Parser, Scope, Unit};
+
+    #[test]
+    fn array_element_dispatch_names_its_table() {
+        let (tu, resolved) = crate::indirect::tests::resolved_graph(
+            "member-table",
+            r#"
+struct M { void fire(); void on() {} };
+struct Transition { void (M::*handler)(); };
+const Transition kTransitions[] = {{&M::on}};
+void M::fire() {
+    for (const Transition &t : kTransitions) (this->*t.handler)();
+}
+"#,
+        );
+        let edge = resolved
+            .edges
+            .iter()
+            .find(|e| tu.defs[e.from].name == "fire" && tu.defs[e.to].name == "on")
+            .unwrap();
+        assert_eq!(edge.via.as_deref(), Some("kTransitions 표"));
+    }
 
     #[test]
     fn only_selected_virtual_handlers_are_called_dynamically() {

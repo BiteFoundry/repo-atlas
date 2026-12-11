@@ -49,7 +49,7 @@ pub struct Flow {
     pub local: bool,
     /// A local assigned `field ? field : fallback`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    field_default: bool,
+    pub(super) field_default: bool,
     pub to: String,
     pub from: Vec<Val>,
     /// the array variable whose initializer this is: its functions are a table
@@ -865,30 +865,9 @@ fn operator(gap: &[u8]) -> Option<String> {
     (len > 0).then(|| String::from_utf8(gap[..len].to_vec()).unwrap())
 }
 
-/// Read only the gap between operands. A macro can put the operands in reverse source order.
+/// The binary operator joining the operands, including inside a macro definition.
 pub(crate) fn binop(e: &Entity) -> Option<String> {
-    let kids = e.get_children();
-    let lhs = kids.first()?;
-    let a = lhs.get_range()?.get_end().get_file_location();
-    let b = kids.get(1)?.get_range()?.get_start().get_file_location();
-    if a.file == b.file && a.offset <= b.offset {
-        let path = a.file?.get_path();
-        return FILE_BYTES.with_borrow_mut(|files| {
-            let bytes = files
-                .entry(path)
-                .or_insert_with_key(|p| std::fs::read(p).ok());
-            operator(bytes.as_ref()?.get(a.offset as usize..b.offset as usize)?)
-        });
-    }
-    // A macro folds both to one span: then `e` has no token past `lhs`.
-    if let (Some(x), Some(y)) = (lhs.get_range(), e.get_range())
-        && x.get_start().get_file_location() == y.get_start().get_file_location()
-        && x.get_end().get_file_location() == y.get_end().get_file_location()
-    {
-        return None;
-    }
-    let n = tokens(lhs).len();
-    tokens(e).into_iter().nth(n)
+    binop_kids(e, &e.get_children())
 }
 
 /// The operator that starts the bytes from `a` to `b` of one file.
@@ -901,10 +880,10 @@ fn operator_between(a: Location, b: Location) -> Option<String> {
     })
 }
 
-/// Operator of a binary expression using already-fetched `kids`, without `clang_tokenize`.
+/// Operator of a binary expression using already-fetched `kids`.
 /// Tries file-location gap, then spelling-location gap; handles `lhs <op> MACRO` where only
 /// `rhs` is spelled in another file by checking the operator immediately after `lhs`.
-pub(crate) fn binop_kids(kids: &[Entity]) -> Option<String> {
+pub(crate) fn binop_kids(e: &Entity, kids: &[Entity]) -> Option<String> {
     let lhs = kids.first()?;
     let rhs = kids.get(1)?;
     let (lr, rr) = (lhs.get_range()?, rhs.get_range()?);
@@ -915,8 +894,9 @@ pub(crate) fn binop_kids(kids: &[Entity]) -> Option<String> {
     }
     let sa = lr.get_start().get_spelling_location();
     let sb = rr.get_start().get_spelling_location();
-    if sa.file == sb.file && sa.offset < sb.offset {
-        return with_file(sa.file?.get_path(), |bytes| {
+    if sa.file == sb.file
+        && sa.offset < sb.offset
+        && let Some(op) = with_file(sa.file?.get_path(), |bytes| {
             let text = bytes
                 .get(sa.offset as usize..sb.offset as usize)?
                 .trim_ascii_end();
@@ -928,7 +908,49 @@ pub(crate) fn binop_kids(kids: &[Entity]) -> Option<String> {
                     .filter(|c| b"=+-*/%&|^<>,".contains(c))
                     .map(|&c| char::from(c).to_string()),
             }
-        });
+        })
+    {
+        return Some(op);
+    }
+    if sa.file == sb.file {
+        if lr.get_start().get_file_location() != b {
+            if a.offset > b.offset {
+                return tokens(e).into_iter().nth(tokens(lhs).len());
+            }
+            return None;
+        }
+        // File tokens spell the invocation. The original cursor range starts in the definition.
+        use clang::token::TokenKind::{Identifier, Keyword, Literal};
+        let mut at = e.get_range()?.get_start();
+        let mut body = std::iter::from_fn(|| {
+            let t = token_at(at)?;
+            at = t.get_range().get_end();
+            Some(t)
+        })
+        .peekable();
+        body.next_if(|t| t.get_spelling() == "::");
+        let first = body.next()?;
+        if first.get_spelling() == "(" {
+            let mut depth = 1;
+            while depth > 0 {
+                match body.next()?.get_spelling().as_str() {
+                    "(" => depth += 1,
+                    ")" => depth -= 1,
+                    "#" | ";" | "{" | "}" => return None,
+                    _ => {}
+                }
+            }
+        } else if matches!(first.get_kind(), Identifier | Keyword | Literal) {
+            while body.next_if(|t| t.get_spelling() == "::").is_some() {
+                body.next().filter(|t| t.get_kind() == Identifier)?;
+            }
+        } else {
+            return None;
+        }
+        let op = body.next()?.get_spelling();
+        return (OPS[..OPS.len() - 2].contains(&op.as_str())
+            || (op.len() == 1 && "=+-*/%&|^<>,".contains(&op)))
+        .then_some(op);
     }
     // `lhs` and `rhs` live in different files (e.g. `p == NULL` inside a macro): read the
     // operator token immediately after `lhs` if it is a binary operator (not `,` or `)`).
@@ -940,7 +962,7 @@ pub(crate) fn binop_kids(kids: &[Entity]) -> Option<String> {
     })
 }
 
-/// Operator of a `UnaryOperator` using already-fetched `kids`, without `clang_tokenize`.
+/// Operator of a `UnaryOperator` using already-fetched `kids`.
 pub(crate) fn unop_kids(e: &Entity, kids: &[Entity]) -> Option<String> {
     let (r, o) = (e.get_range()?, kids.first()?.get_range()?);
     let at = SourceLocation::get_file_location;
@@ -949,8 +971,19 @@ pub(crate) fn unop_kids(e: &Entity, kids: &[Entity]) -> Option<String> {
         .or_else(|| {
             let sp = SourceLocation::get_spelling_location;
             operator_between(sp(&r.get_start()), sp(&o.get_start()))
+                .or_else(|| {
+                    if at(&r.get_start()) != at(&o.get_start()) {
+                        return None;
+                    }
+                    token_at(r.get_start()).map(|t| t.get_spelling())
+                })
                 .filter(|op| ["++", "--", "&", "*", "!", "~", "+", "-"].contains(&op.as_str()))
         })
+}
+
+/// Lex one definition token without extending the range to the macro call.
+fn token_at(at: SourceLocation) -> Option<clang::token::Token> {
+    clang::source::SourceRange::new(at, at).tokenize().pop()
 }
 
 /// The byte spans of the template arguments written after a template's name (`<int, B, &B::f>`),
@@ -4838,7 +4871,7 @@ pub fn commands(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4921,9 +4954,8 @@ mod tests {
         );
     }
 
-    /// Parses `source` as the only file of a repository with real libclang and resolves it: the
-    /// unit, and the edges of its calls through a value as `caller -> callee`.
-    fn resolved(name: &str, source: &str) -> (crate::parse::Tu, Vec<String>) {
+    /// Parses and resolves a one-file repository with real libclang.
+    pub(crate) fn resolved_graph(name: &str, source: &str) -> (crate::parse::Tu, Resolved) {
         crate::libclang_available().expect("libclang");
         let dir = std::env::temp_dir().join(format!("atlas-cpp-ind-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4970,6 +5002,12 @@ mod tests {
                 test_units: &[],
             },
         );
+        (tus.pop().unwrap(), r)
+    }
+
+    fn resolved(name: &str, source: &str) -> (crate::parse::Tu, Vec<String>) {
+        let (tu, r) = resolved_graph(name, source);
+        let defs = &tu.defs;
         let name = |i: usize| {
             [&defs[i].scope[..], std::slice::from_ref(&defs[i].name)]
                 .concat()
@@ -4983,8 +5021,51 @@ mod tests {
             .collect();
         edges.sort();
         edges.dedup();
-        let tu = tus.pop().unwrap();
         (tu, edges)
+    }
+
+    #[test]
+    fn macro_body_access_inside_arithmetic() {
+        let (tu, _) = resolved(
+            "macro-arithmetic",
+            r#"
+int g1, g4;
+#define SET(v) (g1 = (v))
+#define ADD(a,b) ((a) + (b))
+int f() { return SET(3) + ADD(g4,1) * 2; }
+"#,
+        );
+        let f = tu.defs.iter().find(|d| d.name == "f").unwrap();
+        let globals: Vec<_> = f
+            .refs
+            .iter()
+            .filter_map(|r| {
+                let n = tu.ref_symbols[r.sym as usize].name.as_str();
+                n.starts_with('g').then_some((n, r.access))
+            })
+            .collect();
+        assert_eq!(globals, [("g1", 2), ("g4", 1)]);
+    }
+
+    #[test]
+    fn logical_and_in_a_macro_body() {
+        let _guard = crate::lock();
+        let clang = clang::Clang::new().unwrap();
+        let index = clang::Index::new(&clang, false, false);
+        let src = "#define BOTH(x,y) ((x) && (y))\nint f(int p, int q) { return BOTH(p,q); }\n";
+        let tu = index
+            .parser("both.c")
+            .unsaved(&[clang::Unsaved::new("both.c", src)])
+            .parse()
+            .unwrap();
+        let mut ops = Vec::new();
+        tu.get_entity().visit_children(|e, _| {
+            if e.get_kind() == EntityKind::BinaryOperator {
+                ops.push(binop(&e));
+            }
+            EntityVisitResult::Recurse
+        });
+        assert_eq!(ops, [Some("&&".into())]);
     }
 
     #[test]

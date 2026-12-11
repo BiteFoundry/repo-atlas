@@ -137,6 +137,15 @@ fn children(e: Entity) -> impl Iterator<Item = Entity> {
     e.get_children().into_iter().filter(|e| e.is_expression())
 }
 
+fn unwrap_implicit(mut obj: Entity) -> Entity {
+    while obj.get_kind() == E::UnexposedExpr
+        && let Some(inner) = children(obj).next()
+    {
+        obj = inner;
+    }
+    obj
+}
+
 // Whether `f` names the parameter `p`.
 fn named(f: Entity, p: Entity) -> bool {
     let mut found = false;
@@ -857,13 +866,7 @@ impl<'tu> Collect<'_, 'tu> {
         } else {
             call_parts(&c).0
         };
-        let (origin, recv_class) = if let Some(mut obj) = obj {
-            while obj.get_kind() == E::UnexposedExpr {
-                let Some(inner) = children(obj).next() else {
-                    break;
-                };
-                obj = inner;
-            }
+        let (origin, recv_class) = if let Some(obj) = obj.map(unwrap_implicit) {
             (
                 self.expr(obj, owner),
                 obj.get_type().and_then(|t| self.typed(t)).map(|(_, c)| c),
@@ -1049,7 +1052,7 @@ impl<'tu> Collect<'_, 'tu> {
                 | (None, "allocate_shared", [_, args @ ..]) => self.construct(c, args, owner),
                 _ => {}
             }
-            if let Some(obj) = obj
+            if let Some(obj) = obj.map(unwrap_implicit)
                 && let Some((shape, _)) = obj.get_type().and_then(|t| self.typed(t))
                 && let Some(to) = self.write_slot(obj, owner)
             {
