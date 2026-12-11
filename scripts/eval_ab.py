@@ -57,11 +57,25 @@ CATEGORIES = ["callers", "direct_callers", "impact", "tests", "hotspots"]
 MODES = ["grep", "mcp"]
 DEPTH = 3
 TOP = 5
+SCOPE = (" Exclude functions defined in files compiled exclusively by test targets (e.g. *_test.cc); "
+         "include non-test target functions only.")
 CALL = re.compile(r"(?<![\w~])(~?[A-Za-z_]\w*)\s*\(")  # a call-like use of a name: `name(`
 
 
 def load(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def step_ctx(rules, incoming):
+    """The call contexts an edge with these ctx rules enters on its callee when its caller is in
+    context incoming (None: the unconstrained base state), as atlas-model's visit_edge_contexts
+    does it. An empty list: the edge is closed in that context."""
+    if rules is None:
+        return [None]
+    has_specific = any(r.get("from") is not None for r in rules)
+    matched = [r.get("to") for r in rules
+               if r.get("from") == incoming or (incoming is not None and not has_specific)]
+    return matched or ([None] if incoming is None else [])
 
 
 def reach(starts, step, depth=None):
@@ -87,12 +101,13 @@ class Graph:
         self.functions, edges = last_snapshot(atlas)
         self.tests = atlas.get("tests") or []
         self.callers = {}  # id -> {caller id: whether one of its edges into id is direct}
-        self.callees = {}  # id -> {callee id}
+        self.out = {}  # id -> [(callee id, the edge's ctx rules)]
+        self.entered = {}  # (entry id, ctx) -> the functions a test entering there reaches
         for e in edges:
+            self.out.setdefault(e["from"], []).append((e["to"], e.get("ctx")))
             if e["from"] != e["to"]:
                 by = self.callers.setdefault(e["to"], {})
                 by[e["from"]] = by.get(e["from"], False) or e.get("conf") is None
-                self.callees.setdefault(e["from"], set()).add(e["to"])
 
     def callers_of(self, fid):
         return list(self.callers.get(fid, {}))
@@ -101,8 +116,29 @@ class Graph:
         names = (t["name"] for t in self.tests if any(e in reach for e in t.get("entry") or []))
         return list(dict.fromkeys(names))
 
-    def callees_of(self, fid):
-        return self.callees.get(fid, ())
+    def reached_by(self, t):
+        """The functions test t reaches through calls, from each entry in each of its entryCtx
+        contexts (the base state without one), over (function, context) states."""
+        ctxs = {c["entry"]: c["ctx"] for c in t.get("entryCtx") or []}
+        for start in [(e, c) for e in t.get("entry") or [] for c in ctxs.get(e) or [None]]:
+            if start not in self.entered:
+                seen, todo = {start}, [start]
+                while todo:
+                    f, ctx = todo.pop()
+                    for to, rules in self.out.get(f, ()):
+                        for state in ((to, c) for c in step_ctx(rules, ctx)):
+                            if state not in seen:
+                                seen.add(state)
+                                todo.append(state)
+                self.entered[start] = {f for f, _ in seen}
+            yield self.entered[start]
+
+    def tests_for(self, fid):
+        names = (t["name"] for t in self.tests if any(fid in r for r in self.reached_by(t)))
+        return list(dict.fromkeys(names))
+
+    def tested_functions(self):
+        return set().union(*(r for t in self.tests for r in self.reached_by(t)))
 
     def under(self, prefix):
         return [i for i, f in self.functions.items() if f["file"].startswith(prefix)]
@@ -146,7 +182,7 @@ def generate(args):
     for fid in pick([i for i in called if n_callers[i] >= 2], called, want["callers"]):
         add("callers", target(fid),
             f"Which functions call {where(fid)}? List every caller, including calls through virtual or "
-            "dynamic dispatch, function pointers and callbacks.",
+            "dynamic dispatch, function pointers and callbacks." + SCOPE,
             functions(sorted(g.callers[fid])))
 
     n_direct = {i: sum(g.callers[i].values()) for i in called}
@@ -155,7 +191,7 @@ def generate(args):
     for fid in pick(mixed, with_direct, want["direct_callers"]):
         add("direct_callers", target(fid),
             f"Which functions call {where(fid)} directly, by a call written in their own code, not through "
-            "virtual or dynamic dispatch, function pointers or callbacks?",
+            "virtual or dynamic dispatch, function pointers or callbacks?" + SCOPE,
             functions(sorted(c for c, d in g.callers[fid].items() if d)))
 
     def deeper(i):
@@ -166,16 +202,16 @@ def generate(args):
     for fid in pick([i for i in called if deeper(i)], called, want["impact"]):
         add("impact", target(fid),
             f"If the body of {where(fid)} changes, which functions can be affected through the call graph: "
-            f"its callers, their callers and so on, up to {DEPTH} calls away?",
+            f"its callers, their callers and so on, up to {DEPTH} calls away?" + SCOPE,
             functions(sorted(reach([fid], g.callers_of, DEPTH) - {fid})))
 
     entries = [e for t in g.tests for e in t.get("entry") or [] if e in g.functions]
-    tested = reach(entries, g.callees_of)
+    tested = g.tested_functions()
     reached = [i for i in ids if i in tested]
     for fid in pick([i for i in reached if i not in set(entries)], reached, want["tests"]):
         add("tests", target(fid),
             f"Which tests exercise {where(fid)}, that is, whose test functions reach it through calls?",
-            [{"name": t} for t in g.tests_reaching(reach([fid], g.callers_of))])
+            [{"name": t} for t in g.tests_for(fid)])
 
     # every folder's functions, ranked by distinct callers; a folder makes a question when some
     # n <= TOP leaves out fewer-called functions only, so that the n most called are clear
@@ -197,7 +233,8 @@ def generate(args):
         place = f"in files under `{scope}`" if scope else "in the repository"
         add("hotspots", {"scope": scope, "top": n},
             f"{what} {place} {'is' if n == 1 else 'are'} called by the most distinct functions, counting "
-            "calls through virtual or dynamic dispatch, function pointers and callbacks?",
+            "calls through virtual or dynamic dispatch, function pointers and callbacks? Count only callers "
+            "outside files compiled exclusively by test targets (e.g. *_test.cc).",
             functions(best))
 
     counts = {c: sum(q["category"] == c for q in questions) for c in CATEGORIES}
@@ -212,7 +249,8 @@ def score(answer, truth):
     left, hits = list(truth), 0
     for a in answer:
         for i, t in enumerate(left):
-            if a in (t.get("id"), t.get("name")):
+            name = t.get("name") or ""
+            if a in (t.get("id"), name) or (name and name.startswith(a + " (")):
                 del left[i]
                 hits += 1
                 break
