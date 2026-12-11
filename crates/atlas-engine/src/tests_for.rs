@@ -1,7 +1,6 @@
 //! Static + coverage-sidecar test lookup for one or more target function IDs (C7).
 
 use crate::View;
-use crate::impact::reverse_reach;
 use crate::sidecar::{CoverageSidecar, CoverageTestEntry};
 use atlas_model::schema::Atlas;
 use serde::Serialize;
@@ -41,14 +40,37 @@ pub fn tests_for(
     coverage: Option<&CoverageSidecar>,
 ) -> TestsForResult {
     let snap = &view.snapshot;
-    let reach = reverse_reach(snap, targets, |_| true);
+    let graph = &view.graph;
+    let target_nodes: Vec<_> = targets
+        .iter()
+        .filter_map(|t| graph.node(t).filter(|&n| graph.is_function(n)))
+        .collect();
+    let near = graph.nearest_states(&target_nodes);
     let mut tests: Vec<TestMatch> = Vec::new();
     for t in atlas.tests.as_deref().unwrap_or_default() {
+        // an entry is searched from each context the test enters it in, or unconstrained
         let nearest = t
             .entry
             .iter()
             .flatten()
-            .filter_map(|e| Some((reach.get(e.as_str())?.dist, e)))
+            .filter_map(|e| {
+                let node = graph.node(e)?;
+                let ctxs = t
+                    .entry_ctx
+                    .as_deref()
+                    .and_then(|list| list.iter().find(|ec| ec.entry == *e))
+                    .map(|ec| ec.ctx.as_slice())
+                    .filter(|c| !c.is_empty());
+                let hops = match ctxs {
+                    Some(list) => list
+                        .iter()
+                        .filter_map(|c| graph.query_nearest(&near, node, Some(c)))
+                        .map(|(h, _)| h)
+                        .min()?,
+                    None => graph.query_nearest(&near, node, None)?.0,
+                };
+                Some((hops as usize, e))
+            })
             .min();
         if let Some((d, entry)) = nearest {
             tests.push(TestMatch {
