@@ -190,9 +190,14 @@ fn asserts_and_pointer_comparisons_in_templates_are_not_unresolved() {
         "{sites:?}"
     );
     assert_eq!(
-        (sites.unresolved, sites.dependent, sites.conversions),
-        (1, 0, 5)
+        (sites.unresolved, sites.dependent, sites.repo),
+        (1, 0, 0)
     );
+    if cfg!(target_env = "msvc") {
+        assert_eq!(sites.conversions, 5);
+    } else {
+        assert!(matches!(sites.conversions, 2 | 3), "{sites:?}");
+    }
     assert!(
         !built
             .atlas

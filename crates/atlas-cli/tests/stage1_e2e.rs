@@ -241,7 +241,16 @@ fn test4_stage1_cli_overlay_eval_cl_and_mcp_five_tools() {
         .parent()
         .unwrap()
         .join("scripts/eval_cl.py");
-    let eval_out = Command::new("python")
+    let python = if Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        "python3"
+    } else {
+        "python"
+    };
+    let eval_out = Command::new(python)
         .arg(&eval_script)
         .args([
             "--base-dir",

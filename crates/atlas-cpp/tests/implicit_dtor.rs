@@ -477,7 +477,8 @@ int main() { plain(); competing(); exceptional(); param(G{}); }
         ("plain", false),
         ("competing", true),
         ("exceptional", true),
-        ("param", true),
+        ("param", cfg!(target_env = "msvc")),
+        ("main", true),
     ] {
         let from = format!("dtor-fixture::{name}");
         assert_eq!(

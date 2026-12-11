@@ -9,7 +9,7 @@
    "commands": "configured",
    "parsed": 4,
    "hits": 0,
-   "functions": ["calc_core::calc::add", "calc_core::calc::mul", "calc_core::calc::eval", "calc_core::calc::parse", "calc::main", "calc::calc::util::trim"],
+   "functions": ["calc_core::calc::add", "calc_core::calc::mul", "calc_core::calc::eval", "calc_core::calc::parse", "calc::main", "include::calc::util::trim"],
    "commandIds": ["bin:calc"],
    "tests": ["Calc.Add", "Calc.Mul", "Parse.Simple"]
   },
@@ -41,11 +41,11 @@
    "why": "include/calc/util.hpp를 읽는 src/main.cpp와 src/parse.cpp만 다시 파싱",
    "diff": {
     "added": [],
-    "modified": ["calc::calc::util::trim"],
+    "modified": ["include::calc::util::trim"],
     "removed": [],
     "edgesAdded": [],
     "edgesRemoved": [],
-    "impact": [{"command": "bin:calc", "kind": "dir", "d": 2, "via": "calc::calc::util::trim"}],
+    "impact": [{"command": "bin:calc", "kind": "dir", "d": 2, "via": "include::calc::util::trim"}],
     "tests": [{"name": "Parse.Simple", "reason": "call 2"}],
     "verdict": "select",
     "ctest": "ctest --output-on-failure \\\n  -R '^(Parse\\.Simple)$'"

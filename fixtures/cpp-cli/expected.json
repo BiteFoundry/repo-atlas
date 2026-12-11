@@ -1598,6 +1598,28 @@
     },
     {
       "from": "mapcli::config(const Args &)",
+      "to": "mapcli::config_get(const Args &)",
+      "kind": "dyn",
+      "at": [
+        "src/mapcli/cmds.cpp:42"
+      ],
+      "stage": "C2",
+      "via": "it 콜백",
+      "conf": "inferred"
+    },
+    {
+      "from": "mapcli::config(const Args &)",
+      "to": "mapcli::config_set(const Args &)",
+      "kind": "dyn",
+      "at": [
+        "src/mapcli/cmds.cpp:42"
+      ],
+      "stage": "C2",
+      "via": "it 콜백",
+      "conf": "inferred"
+    },
+    {
+      "from": "mapcli::config(const Args &)",
       "to": "mapcli::usage()",
       "kind": "call",
       "at": [
@@ -1626,6 +1648,50 @@
       ],
       "stage": "C1",
       "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/mapcli/main.cpp",
+      "to": "mapcli::push(const Args &)",
+      "kind": "dyn",
+      "at": [
+        "src/mapcli/main.cpp:35"
+      ],
+      "stage": "C2",
+      "via": "it 콜백",
+      "conf": "inferred"
+    },
+    {
+      "from": "main(int, char **) @src/mapcli/main.cpp",
+      "to": "mapcli::pop(const Args &)",
+      "kind": "dyn",
+      "at": [
+        "src/mapcli/main.cpp:35"
+      ],
+      "stage": "C2",
+      "via": "it 콜백",
+      "conf": "inferred"
+    },
+    {
+      "from": "main(int, char **) @src/mapcli/main.cpp",
+      "to": "mapcli::config(const Args &)",
+      "kind": "dyn",
+      "at": [
+        "src/mapcli/main.cpp:35"
+      ],
+      "stage": "C2",
+      "via": "it 콜백",
+      "conf": "inferred"
+    },
+    {
+      "from": "main(int, char **) @src/mapcli/main.cpp",
+      "to": "mapcli::set_level(const Args &)",
+      "kind": "dyn",
+      "at": [
+        "src/mapcli/main.cpp:35"
+      ],
+      "stage": "C2",
+      "via": "it 콜백",
+      "conf": "inferred"
     },
     {
       "from": "main(int, char **) @src/mapcli/main.cpp",
@@ -2913,11 +2979,6 @@
     {
       "what": "c11tool, cxtool의 --help와 cxtool -h",
       "why": "라이브러리가 더하거나 플래그로 보는 도움말. Rust에서 clap이 더하는 help를 세지 않는 것과 같음"
-    },
-    {
-      "what": "mapcli의 it->second(rest)(main.cpp:35)와 it->second(args)(cmds.cpp:42)에서 표 원소로 가는 엣지",
-      "why": "std::map, std::unordered_map 원소를 거치는 호출. C2-1(간접 엣지)이 map 원소를 아직 따라가지 않아 엣지가 없음. 맞는 엣지는 main에서 push, pop, config, set_level로, config에서 config_get, config_set으로 가는 dyn(via kCommands 표, kSub 표). 이 묶음(C3-5)은 커맨드만 만듦",
-      "by": "C3-5"
     }
   ],
   "api": [
