@@ -83,9 +83,7 @@ fn compare(source: &str, check: impl FnOnce(&WorkspaceParamSummary<'_>)) {
     let found = adapters::find(&ctx, &crate::context::ChanOrigins::analyze(&ctx, &[false]));
     let impls = HashMap::new();
     let actual = analyze_workspace_params(&ctx, &[false], &impls, &found, &facts, &mut 0);
-    let expected =
-        analyze_workspace_params_full_scan(&ctx, &[false], &impls, &found, &facts, &mut 0);
-    assert_eq!(actual, expected);
+    tests::assert_full_scan(&actual, &ctx, &[false], &impls, &found, &facts);
     check(&actual);
 }
 

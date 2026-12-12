@@ -146,26 +146,7 @@ fn statement<'a>(state: &mut State<'a>, stmt: &'a str) {
         return;
     };
     if let Some(arr) = rhs.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-        let parts = arr.rsplit_once(';');
-        let vals = match parts {
-            Some((_, count)) if is_empty_count(count) => Items::new(),
-            Some((elem, count)) if count.trim().bytes().all(|b| b.is_ascii_digit()) => {
-                transform(items(state, operand(state, elem)), stored)
-            }
-            _ => transform(aggregate(state, arr), stored),
-        };
-        let value = Value {
-            items: vals,
-            ..Value::default()
-        };
-        if let Some(id) = local(lhs) {
-            assign(state, id, value);
-        } else if let Some((id, _)) = place(lhs) {
-            // vec![..] lowers to an array write through the pointer into its new box.
-            for box_id in borrow(state, id).borrowed {
-                assign(state, box_id, value.clone());
-            }
-        }
+        assign_array(state, lhs, arr);
         return;
     }
     let Some(id) = local(lhs) else { return };
@@ -204,6 +185,29 @@ fn statement<'a>(state: &mut State<'a>, stmt: &'a str) {
     assign(state, id, value);
 }
 
+fn assign_array<'a>(state: &mut State<'a>, lhs: &str, arr: &'a str) {
+    let parts = arr.rsplit_once(';');
+    let vals = match parts {
+        Some((_, count)) if is_empty_count(count) => Items::new(),
+        Some((elem, count)) if count.trim().bytes().all(|b| b.is_ascii_digit()) => {
+            transform(items(state, operand(state, elem)), stored)
+        }
+        _ => transform(aggregate(state, arr), stored),
+    };
+    let value = Value {
+        items: vals,
+        ..Value::default()
+    };
+    if let Some(id) = local(lhs) {
+        assign(state, id, value);
+    } else if let Some((id, _)) = place(lhs) {
+        // vec![..] lowers to an array write through the pointer into its new box.
+        for box_id in borrow(state, id).borrowed {
+            assign(state, box_id, value.clone());
+        }
+    }
+}
+
 fn std_name(ty: &str) -> &str {
     let path = ty.split('<').next().unwrap_or(ty).trim_end_matches("::");
     match path.split_once("::") {
@@ -239,18 +243,32 @@ fn forward<'a>(call: &MirCall, input: Items<'a>) -> Items<'a> {
         .and_then(|s| s.rsplit_once(" as "))
         .unwrap_or((owner, ""));
     let tr = std_name(tr);
-    let slice = ty.starts_with('[') || owner.contains("slice::<impl [");
+    let collect_ty = args.as_ref().and_then(|a| a.first());
+    if tr == "Iterator" && method == "collect" {
+        return match collect_ty {
+            Some(t) if map_type(t) => map_entries(input),
+            Some(t) if std_name(t) == "Vec" => input,
+            _ => Items::new(),
+        };
+    }
+    forward_collection(owner, ty, tr, method, input)
+}
+
+fn map_entries(input: Items<'_>) -> Items<'_> {
+    transform(input, |s| (s == Shape::Entries).then_some(Shape::Elements))
+}
+
+fn forward_collection<'a>(
+    owner: &str,
+    ty: &str,
+    tr: &str,
+    method: &str,
+    input: Items<'a>,
+) -> Items<'a> {
     let map = map_type(ty);
     let vec = std_name(ty) == "Vec";
-    let collect_ty = args.as_ref().and_then(|a| a.first());
     match (tr, method) {
-        ("Iterator", "collect") if collect_ty.is_some_and(|t| map_type(t)) => {
-            transform(input, |s| (s == Shape::Entries).then_some(Shape::Elements))
-        }
-        ("From", "from") if map => {
-            transform(input, |s| (s == Shape::Entries).then_some(Shape::Elements))
-        }
-        ("Iterator", "collect") if collect_ty.is_some_and(|t| std_name(t) == "Vec") => input,
+        ("From", "from") if map => map_entries(input),
         ("From", "from") if vec => input,
         ("IntoIterator", "into_iter") if map => {
             transform(input, |s| (s == Shape::Elements).then_some(Shape::Entries))
@@ -260,12 +278,19 @@ fn forward<'a>(call: &MirCall, input: Items<'a>) -> Items<'a> {
         ("Iterator", "next") | ("Index" | "IndexMut", "index" | "index_mut") => {
             transform(input, loaded)
         }
-        (_, "get" | "get_mut" | "remove" | "pop") if slice || map || vec => {
-            transform(input, loaded)
-        }
-        (_, "iter" | "iter_mut" | "as_slice" | "as_mut_slice") if slice || vec => input,
-        (_, "values" | "values_mut") if map => input,
-        (_, "unwrap" | "expect" | "copied" | "cloned") if std_name(ty) == "Option" => input,
+        _ => forward_method(owner, ty, method, input),
+    }
+}
+
+fn forward_method<'a>(owner: &str, ty: &str, method: &str, input: Items<'a>) -> Items<'a> {
+    let slice = ty.starts_with('[') || owner.contains("slice::<impl [");
+    let vec = std_name(ty) == "Vec";
+    let map = map_type(ty);
+    match method {
+        "get" | "get_mut" | "remove" | "pop" if slice || map || vec => transform(input, loaded),
+        "iter" | "iter_mut" | "as_slice" | "as_mut_slice" if slice || vec => input,
+        "values" | "values_mut" if map => input,
+        "unwrap" | "expect" | "copied" | "cloned" if std_name(ty) == "Option" => input,
         _ => Items::new(),
     }
 }
