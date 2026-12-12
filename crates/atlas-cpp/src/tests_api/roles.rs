@@ -1,0 +1,137 @@
+use super::{Case, Input, ProjectTarget, Report, Role};
+use crate::parse::FnKind;
+use std::collections::HashSet;
+
+/// The CMake File API's target with the name of target `t`.
+fn project_target<'a>(i: &Input<'a>, t: usize) -> Option<&'a ProjectTarget> {
+    i.project
+        .targets
+        .iter()
+        .find(|p| p.name == i.targets.list[t].name)
+}
+
+fn test_owners(i: &Input, cases: &[Case]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    let ntargets = i.targets.list.len();
+    let mut has_cases = vec![false; ntargets];
+    for c in cases {
+        has_cases[i.target_of[c.starts[0]]] = true;
+    }
+    let run_by_ctest = |t: usize| {
+        project_target(i, t).is_some_and(|p| {
+            i.project
+                .ctests
+                .iter()
+                .any(|c| p.artifacts.contains(&c.program))
+        })
+    };
+    let installed = |t: usize| project_target(i, t).is_some_and(|p| p.installed);
+    let test_target: Vec<bool> = (0..ntargets)
+        .map(|t| {
+            i.project.file_api
+                && i.targets.list[t].executable
+                && !installed(t)
+                && (has_cases[t] || run_by_ctest(t))
+        })
+        .collect();
+    // A library only tests link (C-1): not installed, in a test program's link closure and in no
+    // installed target's or other program's. With neither of those, the library is what the
+    // repository makes, unless its own files hold tests.
+    let linked = i.targets.linked();
+    let links = |from: usize, t: usize| linked.get(from).is_some_and(|l| l.contains(&t));
+    let product = |t: usize| installed(t) || (i.targets.list[t].executable && !test_target[t]);
+    let has_product = (0..ntargets).any(product);
+    let test_owner: Vec<bool> = (0..ntargets)
+        .map(|t| {
+            test_target[t]
+                || (i.project.file_api
+                    && !i.targets.list[t].executable
+                    && !installed(t)
+                    && (has_cases[t] || has_product)
+                    && (0..ntargets).any(|e| test_target[e] && links(e, t))
+                    && !(0..ntargets).any(|p| product(p) && links(p, t)))
+        })
+        .collect();
+    (has_cases, test_target, test_owner)
+}
+
+/// Test programs (executables not installed that have tests or that ctest runs; without the
+/// File API, the units whose file holds a test body) and the role of each merged function.
+/// Returns the roles, for each target whether it has framework tests, and for each unit whether
+/// only test programs and the libraries only they link compile its file.
+pub(super) fn find_roles(
+    i: &Input,
+    cases: &[Case],
+    bodies: &HashSet<usize>,
+    report: &mut Report,
+) -> (Vec<Role>, Vec<bool>, Vec<bool>) {
+    let m = i.merged;
+    let ntargets = i.targets.list.len();
+    let (has_cases, test_target, test_owner) = test_owners(i, cases);
+    let body_units: HashSet<usize> = bodies
+        .iter()
+        .flat_map(|&b| m[b].units.iter().copied())
+        .collect();
+    let test_unit: Vec<bool> = i
+        .unit_owners
+        .iter()
+        .enumerate()
+        .map(|(u, owners)| {
+            if i.project.file_api {
+                // a compile variant owned by both a test and the product is the product's
+                !owners.is_empty() && owners.iter().all(|&o| test_owner[o])
+            } else {
+                body_units.contains(&u)
+            }
+        })
+        .collect();
+    let roles: Vec<Role> = m
+        .iter()
+        .enumerate()
+        .map(|(k, x)| {
+            if bodies.contains(&k) {
+                Role::Test
+            } else if !x.units.is_empty() && x.units.iter().all(|&u| test_unit[u]) {
+                Role::TestOnly
+            } else {
+                Role::Graph
+            }
+        })
+        .collect();
+    report.test_targets = (0..ntargets)
+        .filter(|&t| test_target[t])
+        .map(|t| i.targets.list[t].name.clone())
+        .collect();
+    (roles, has_cases, test_unit)
+}
+
+/// ctest: a test program without framework tests is one test, from its main; a program that
+/// is not a test (installed) run by ctest is one test whose entry is its main.
+pub(super) fn ctest_cases(i: &Input, has_cases: &[bool], roles: &[Role], cases: &mut Vec<Case>) {
+    let m = i.merged;
+    let ntargets = i.targets.list.len();
+    let main_of = |t: usize| {
+        m.iter().enumerate().position(|(k, x)| {
+            x.def.name == "main"
+                && x.def.scope.is_empty()
+                && x.def.kind == FnKind::Function
+                && i.target_of[k] == t
+        })
+    };
+    for c in &i.project.ctests {
+        let Some(t) = (0..ntargets)
+            .find(|&t| project_target(i, t).is_some_and(|p| p.artifacts.contains(&c.program)))
+        else {
+            continue;
+        };
+        if has_cases[t] {
+            continue;
+        }
+        let Some(main) = main_of(t) else { continue };
+        cases.push(Case {
+            name: c.name.clone(),
+            framework: "ctest".into(),
+            starts: vec![main],
+            direct: (roles[main] == Role::Graph).then_some(main),
+        });
+    }
+}
