@@ -179,25 +179,17 @@ fn local_origins<'a>(
             if tags.is_empty() {
                 continue;
             }
+            let mut bind = |p| {
+                if let Some(k) = local_key_at(ctx, di, p) {
+                    let entry = origin_locals.entry(k).or_default();
+                    for t in &tags {
+                        ochanged |= entry.insert(t.clone());
+                    }
+                }
+            };
             match &b.pat {
-                BindPat::Single(p) => {
-                    if let Some(k) = local_key_at(ctx, di, *p) {
-                        let entry = origin_locals.entry(k).or_default();
-                        for t in tags {
-                            ochanged |= entry.insert(t);
-                        }
-                    }
-                }
-                BindPat::Tuple(elems) => {
-                    for p in elems.iter().flatten() {
-                        if let Some(k) = local_key_at(ctx, di, *p) {
-                            let entry = origin_locals.entry(k).or_default();
-                            for t in &tags {
-                                ochanged |= entry.insert(t.clone());
-                            }
-                        }
-                    }
-                }
+                BindPat::Single(p) => bind(*p),
+                BindPat::Tuple(elems) => elems.iter().flatten().copied().for_each(bind),
                 BindPat::Destructure(_) => {}
             }
         }

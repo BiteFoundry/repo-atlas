@@ -499,19 +499,20 @@ pub(crate) fn edges(
                     continue;
                 }
                 for &to in list {
-                    if seen.insert((from, to)) {
-                        out.push((
-                            from,
-                            Site {
-                                to,
-                                kind: EdgeKind::Dyn,
-                                cond: cond.clone(),
-                                via: None,
-                                inferred: true,
-                                site: None,
-                            },
-                        ));
+                    if !seen.insert((from, to)) {
+                        continue;
                     }
+                    out.push((
+                        from,
+                        Site {
+                            to,
+                            kind: EdgeKind::Dyn,
+                            cond: cond.clone(),
+                            via: None,
+                            inferred: true,
+                            site: None,
+                        },
+                    ));
                 }
             }
         }

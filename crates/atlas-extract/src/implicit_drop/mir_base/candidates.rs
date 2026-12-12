@@ -79,6 +79,39 @@ fn self_path(ctx: &Ctx, d: &Def, ty: &TyRaw, spelling: &str) -> Option<String> {
     }
 }
 
+fn candidate_types<'a>(
+    ctx: &Ctx<'a>,
+    index: &DropIndex,
+    d: &'a Def,
+    impl_of: Option<(&str, Option<&str>)>,
+) -> (Option<String>, Option<String>, Option<&'a str>, bool) {
+    let info = impl_of.and_then(|_| innermost_impl(ctx, d.doc, d.at).map(|(_, info)| info));
+    let self_ty = impl_of.and_then(|(ty, _)| {
+        info.and_then(|im| self_path(ctx, d, &im.self_ty, ty))
+            .or_else(|| receiver_path(ty))
+    });
+    let trait_symbol = info
+        .and_then(|info| info.trait_.as_ref())
+        .and_then(|(_, at)| ctx.symbol_at(d.doc, *at))
+        .or_else(|| {
+            ctx.ix
+                .is_trait_method(&d.symbol)
+                .then(|| &d.symbol[..=d.symbol.rfind('#').unwrap()])
+        });
+    let trait_def = trait_symbol.and_then(Symbol::parse);
+    let workspace_trait = trait_symbol.filter(|_| {
+        trait_def
+            .as_ref()
+            .is_some_and(|sym| index.members.contains(sym.package.as_str()))
+    });
+    let trait_ty = trait_def
+        .map(|sym| sym.path())
+        .or_else(|| impl_of.and_then(|(_, tr)| tr.and_then(path_base)));
+    let workspace_from_arg = trait_ty.as_deref() == Some("core::convert::From")
+        && info.is_some_and(|im| workspace_argument(index, d, im));
+    (self_ty, trait_ty, workspace_trait, workspace_from_arg)
+}
+
 pub(super) fn candidates<'a>(
     ctx: &Ctx<'a>,
     index: &DropIndex,
@@ -90,30 +123,8 @@ pub(super) fn candidates<'a>(
         let d = &ctx.defs[i];
         let Some(name) = d.sym.method() else { continue };
         let impl_of = d.sym.impl_of();
-        let info = impl_of.and_then(|_| innermost_impl(ctx, d.doc, d.at).map(|(_, info)| info));
-        let self_ty = impl_of.and_then(|(ty, _)| {
-            info.and_then(|im| self_path(ctx, d, &im.self_ty, ty))
-                .or_else(|| receiver_path(ty))
-        });
-        let trait_symbol = info
-            .and_then(|info| info.trait_.as_ref())
-            .and_then(|(_, at)| ctx.symbol_at(d.doc, *at))
-            .or_else(|| {
-                ctx.ix
-                    .is_trait_method(&d.symbol)
-                    .then(|| &d.symbol[..=d.symbol.rfind('#').unwrap()])
-            });
-        let trait_def = trait_symbol.and_then(Symbol::parse);
-        let workspace_trait = trait_symbol.filter(|_| {
-            trait_def
-                .as_ref()
-                .is_some_and(|sym| index.members.contains(sym.package.as_str()))
-        });
-        let trait_ty = trait_def
-            .map(|sym| sym.path())
-            .or_else(|| impl_of.and_then(|(_, tr)| tr.and_then(path_base)));
-        let workspace_from_arg = trait_ty.as_deref() == Some("core::convert::From")
-            && info.is_some_and(|im| workspace_argument(index, d, im));
+        let (self_ty, trait_ty, workspace_trait, workspace_from_arg) =
+            candidate_types(ctx, index, d, impl_of);
         let path = d.sym.crate_path();
         let module_len = path.len() - d.sym.item_path().len();
         let lexical_path = (impl_of.is_none() && d.sym.owner_type().is_none())
@@ -137,12 +148,9 @@ pub(super) fn candidates<'a>(
             let facades = reexports
                 .iter()
                 .filter(|&&(_, origin)| origin == owner && defines_self && trait_ty.is_some())
-                .map(|&(facade, _)| {
-                    let name = &ctx.ws.packages[facade.0].targets[facade.1].name;
-                    (
-                        facade,
-                        format!("{}::{crate_name}::", name.replace('-', "_")),
-                    )
+                .map(|&(facade @ (pkg, target), _)| {
+                    let name = ctx.ws.packages[pkg].targets[target].name.replace('-', "_");
+                    (facade, format!("{name}::{crate_name}::"))
                 })
                 .collect();
             result.entry(name.to_string()).or_default().push(Candidate {

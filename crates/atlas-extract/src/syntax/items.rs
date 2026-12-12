@@ -174,7 +174,6 @@ impl Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.wasm_exports(i);
-        let range = self.range(i.span());
         self.out.impl_blocks.push(range);
         self.generic_owner(i.span(), &i.generics);
         let trait_segment = i
@@ -203,9 +202,7 @@ impl Walker<'_> {
                 .unwrap_or_default(),
             _ => String::new(),
         };
-        if let Some((_, path, _)) = &i.trait_
-            && let Some(last) = path.segments.last()
-        {
+        if let Some(last) = trait_segment {
             let methods = i
                 .items
                 .iter()

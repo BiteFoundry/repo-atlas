@@ -65,15 +65,13 @@ pub(super) fn unmade_impls<'a>(
                 if is_process_boundary(e) || !pkg_in_program(main, defs[v].sym.package.as_str()) {
                     continue;
                 }
-                match impl_ty.get(&v) {
-                    Some(&name) if e.kind == EdgeKind::Dyn && !made.contains(name) => {
-                        waiting.entry(name).or_default().push(v);
-                    }
-                    _ => {
-                        if seen.insert(v) {
-                            stack.push(v);
-                        }
-                    }
+                if let Some(&name) = impl_ty.get(&v)
+                    && e.kind == EdgeKind::Dyn
+                    && !made.contains(name)
+                {
+                    waiting.entry(name).or_default().push(v);
+                } else if seen.insert(v) {
+                    stack.push(v);
                 }
             }
         }
@@ -168,10 +166,8 @@ fn reverse_containment<'a>(ctx: &'a Ctx<'a>) -> Contains<'a> {
                     continue;
                 }
                 for outer in named_types(&def.symbol) {
-                    for inner in named_types(&r.symbol) {
-                        if inner != outer {
-                            rev_contains.entry(inner).or_default().push(outer);
-                        }
+                    for inner in named_types(&r.symbol).filter(|&inner| inner != outer) {
+                        rev_contains.entry(inner).or_default().push(outer);
                     }
                 }
             }

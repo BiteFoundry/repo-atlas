@@ -1,6 +1,13 @@
 use super::shape::ShapeEval;
 use super::*;
 
+fn constructor_wrapper(sym: &str) -> Option<&'static str> {
+    sym.strip_suffix("]new().")?;
+    ["Box", "Arc", "Rc", "Mutex", "RwLock", "RefCell"]
+        .into_iter()
+        .find(|w| sym.contains(&format!("impl#[`{w}<T")))
+}
+
 impl ShapeEval<'_, '_, '_> {
     pub(super) fn call_path(&self, p: Pos, arg: Option<&Shape>) -> Option<ShapeType> {
         let Self {
@@ -16,16 +23,12 @@ impl ShapeEval<'_, '_, '_> {
                 }
             }
         }
-        if sym.ends_with("]new().") {
-            for w in ["Box", "Arc", "Rc", "Mutex", "RwLock", "RefCell"] {
-                if sym.contains(&format!("impl#[`{w}<T")) {
-                    let inner = match arg {
-                        Some(a) => self.eval(a)?,
-                        None => self.leaf(Ty::Top)?,
-                    };
-                    return Some(inner.map(|t| Ty::Named(w.to_string(), vec![t])));
-                }
-            }
+        if let Some(wrapper) = constructor_wrapper(sym) {
+            let inner = match arg {
+                Some(a) => self.eval(a),
+                None => self.leaf(Ty::Top),
+            }?;
+            return Some(inner.map(|t| Ty::Named(wrapper.into(), vec![t])));
         }
         if sym.ends_with("]clone().")
             && let Some(a) = arg

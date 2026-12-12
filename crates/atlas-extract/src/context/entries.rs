@@ -77,31 +77,27 @@ fn test_entries(
     while let Some((f, fc_opt)) = stack.pop() {
         *entry_states += 1;
         for &to in &test_targets[f] {
-            match defs[to].role {
-                Role::Test => {}
-                Role::TestOnly => {
-                    for next_fc in test_call_targets(eval, f, to, fc_opt.as_ref()) {
-                        let bounded = next_fc.filter(|_| !helper_collapsed.contains(&to));
-                        if visited.insert((to, bounded.clone())) {
-                            stack.push((to, bounded));
-                        }
-                    }
+            let is_helper = match defs[to].role {
+                Role::Test => continue,
+                Role::Graph if !useful_by_fn.contains_key(&to) => continue,
+                Role::Graph if process_res.exec_sites.contains(&(f, to)) => {
+                    add_entry(to, None);
+                    continue;
                 }
-                Role::Graph => {
-                    if !useful_by_fn.contains_key(&to) {
-                        continue;
+                Role::Graph => false,
+                Role::TestOnly => true,
+            };
+            for target_fc in test_call_targets(eval, f, to, fc_opt.as_ref()) {
+                if is_helper {
+                    let bounded = target_fc.filter(|_| !helper_collapsed.contains(&to));
+                    if visited.insert((to, bounded.clone())) {
+                        stack.push((to, bounded));
                     }
-
-                    if process_res.exec_sites.contains(&(f, to)) {
-                        add_entry(to, None);
-                    } else {
-                        for target_fc in test_call_targets(eval, f, to, fc_opt.as_ref()) {
-                            let lbl = discovered
-                                .lookup_ctx_idx(to, target_fc)
-                                .and_then(|cidx| label_of.get(&(to, cidx)).cloned());
-                            add_entry(to, lbl);
-                        }
-                    }
+                } else {
+                    let lbl = discovered
+                        .lookup_ctx_idx(to, target_fc)
+                        .and_then(|cidx| label_of.get(&(to, cidx)).cloned());
+                    add_entry(to, lbl);
                 }
             }
         }
