@@ -1,6 +1,7 @@
 //! Forward calls through compiler-generated impls and their local helper bodies.
 use super::mir_base::{CalleePath, matches_path, path_base, qualified};
 use super::*;
+
 use std::collections::BTreeSet;
 
 type Target = (usize, usize);
@@ -260,29 +261,37 @@ impl<'a> Bodies<'a> {
                 }
             }
         }
-        // Direct trait calls to manual impls belong to the ordinary MIR resolver.
-        if !generated && (call.via.is_empty() || reached.is_empty()) {
-            return None;
-        }
-        let path = path_base(receiver(call.ty));
-        let ty = path
-            .as_deref()
-            .and_then(|path| path.rsplit("::").next())
-            .unwrap_or(call.ty);
-        let via = if !call.via.is_empty() {
-            format!("{}({}) {ty}", call.via, call.trait_)
-        } else if matches!(call.trait_, "Serialize" | "Deserialize") {
-            format!("serde({}) {ty}", call.trait_)
-        } else {
-            format!("derive({}) {ty}", call.trait_)
-        };
-        Some(Trace {
-            reached,
-            via,
-            derive: (call.via.is_empty() && !matches!(call.trait_, "Serialize" | "Deserialize"))
-                .then_some(call.method),
-        })
+        finish_trace(call, generated, reached)
     }
+}
+
+fn finish_trace<'a>(
+    call: Dispatch<'a>,
+    generated: bool,
+    reached: BTreeSet<usize>,
+) -> Option<Trace<'a>> {
+    // Direct trait calls to manual impls belong to the ordinary MIR resolver.
+    if !generated && (call.via.is_empty() || reached.is_empty()) {
+        return None;
+    }
+    let path = path_base(receiver(call.ty));
+    let ty = path
+        .as_deref()
+        .and_then(|path| path.rsplit("::").next())
+        .unwrap_or(call.ty);
+    let via = if !call.via.is_empty() {
+        format!("{}({}) {ty}", call.via, call.trait_)
+    } else if matches!(call.trait_, "Serialize" | "Deserialize") {
+        format!("serde({}) {ty}", call.trait_)
+    } else {
+        format!("derive({}) {ty}", call.trait_)
+    };
+    Some(Trace {
+        reached,
+        via,
+        derive: (call.via.is_empty() && !matches!(call.trait_, "Serialize" | "Deserialize"))
+            .then_some(call.method),
+    })
 }
 
 pub(super) struct Trace<'a> {
@@ -328,89 +337,13 @@ fn dispatch<'a>(operand: &MirCall<'a>) -> Option<Dispatch<'a>> {
         .flatten()
         .copied()
         .filter(|a| !a.starts_with('\''));
-    let default = |ty, via| Dispatch {
-        ty,
-        trait_: "Default",
-        method: "default",
-        arity: 0,
-        via,
-    };
-    let serde = |ty, serialize, via| Dispatch {
-        ty,
-        trait_: if serialize {
-            "Serialize"
-        } else {
-            "Deserialize"
-        },
-        method: if serialize {
-            "serialize"
-        } else {
-            "deserialize"
-        },
-        arity: if serialize { 2 } else { 1 },
-        via,
-    };
     if let Some((ty, path)) = qualified(owner) {
-        let name = crate::trait_name(path);
-        if crate::STD_DERIVE_TRAITS.contains(&name) && std_path(path)
-            || matches!(name, "Serialize" | "Deserialize") && serde_path(path)
-        {
-            return Some(Dispatch {
-                ty,
-                trait_: name,
-                method,
-                arity,
-                via: "",
-            });
-        }
-        if serde_path(path)
-            || matches!(
-                name,
-                "SerializeStruct"
-                    | "SerializeTuple"
-                    | "SerializeStructVariant"
-                    | "SerializeTupleVariant"
-            ) && path.contains("::_serde::")
-        {
-            let serialize = match (name, method) {
-                ("SeqAccess", "next_element")
-                | ("MapAccess", "next_value" | "next_key")
-                | ("VariantAccess", "newtype_variant") => false,
-                ("SerializeStruct" | "SerializeStructVariant", "serialize_field")
-                | (
-                    "SerializeTuple" | "SerializeTupleVariant",
-                    "serialize_element" | "serialize_field",
-                )
-                | (
-                    "Serializer",
-                    "serialize_some" | "serialize_newtype_struct" | "serialize_newtype_variant",
-                ) => true,
-                _ => return None,
-            };
-            return Some(serde(args.next()?, serialize, "serde"));
-        }
-        return None;
+        return qualified_dispatch(ty, path, method, arity, args.next());
     }
     // Workspace MIR names these external calls and their instantiated type arguments.
     // Their library bodies are outside the workspace dump.
     if std_path(owner) {
-        if owner.ends_with("::mem") && method == "take" {
-            return Some(default(args.next()?, method));
-        }
-        let (owner, args) = strip_mir_turbofish(owner);
-        let mut args = args?.into_iter().filter(|a| !a.starts_with('\''));
-        return match (owner.split_once("::")?.1, method) {
-            ("option::Option" | "result::Result", "unwrap_or_default") => {
-                Some(default(args.next()?, method))
-            }
-            (
-                "collections::hash_map::Entry"
-                | "collections::btree_map::Entry"
-                | "collections::btree::map::entry::Entry",
-                "or_default",
-            ) => Some(default(args.nth(1)?, method)),
-            _ => None,
-        };
+        return default_dispatch(owner, method, args.next());
     }
     if !matches!(
         owner.split("::").next()?,
@@ -432,15 +365,112 @@ fn dispatch<'a>(operand: &MirCall<'a>) -> Option<Dispatch<'a>> {
     }
     match method {
         "from_str" | "from_slice" | "from_value" | "from_bytes" => {
-            Some(serde(args.next()?, false, "serde"))
+            Some(serde_dispatch(args.next()?, false, "serde"))
         }
-        "from_reader" => Some(serde(args.next_back()?, false, "serde")),
+        "from_reader" => Some(serde_dispatch(args.next_back()?, false, "serde")),
         "to_string" | "to_string_pretty" | "to_value" | "to_vec" | "to_vec_pretty" => {
-            Some(serde(args.next()?, true, "serde"))
+            Some(serde_dispatch(args.next()?, true, "serde"))
         }
-        "to_writer" | "to_writer_pretty" => Some(serde(args.nth(1)?, true, "serde")),
+        "to_writer" | "to_writer_pretty" => Some(serde_dispatch(args.nth(1)?, true, "serde")),
         _ => None,
     }
+}
+
+fn default_dispatch<'a>(
+    owner: &'a str,
+    method: &'a str,
+    first: Option<&'a str>,
+) -> Option<Dispatch<'a>> {
+    let default = |ty, via| Dispatch {
+        ty,
+        trait_: "Default",
+        method: "default",
+        arity: 0,
+        via,
+    };
+    if owner.ends_with("::mem") && method == "take" {
+        return Some(default(first?, method));
+    }
+    let (owner, args) = strip_mir_turbofish(owner);
+    let mut args = args?.into_iter().filter(|a| !a.starts_with('\''));
+    match (owner.split_once("::")?.1, method) {
+        ("option::Option" | "result::Result", "unwrap_or_default") => {
+            Some(default(args.next()?, method))
+        }
+        (
+            "collections::hash_map::Entry"
+            | "collections::btree_map::Entry"
+            | "collections::btree::map::entry::Entry",
+            "or_default",
+        ) => Some(default(args.nth(1)?, method)),
+        _ => None,
+    }
+}
+
+fn serde_dispatch<'a>(ty: &'a str, serialize: bool, via: &'a str) -> Dispatch<'a> {
+    Dispatch {
+        ty,
+        trait_: if serialize {
+            "Serialize"
+        } else {
+            "Deserialize"
+        },
+        method: if serialize {
+            "serialize"
+        } else {
+            "deserialize"
+        },
+        arity: if serialize { 2 } else { 1 },
+        via,
+    }
+}
+
+fn qualified_dispatch<'a>(
+    ty: &'a str,
+    path: &'a str,
+    method: &'a str,
+    arity: usize,
+    first: Option<&'a str>,
+) -> Option<Dispatch<'a>> {
+    let name = crate::trait_name(path);
+    if crate::STD_DERIVE_TRAITS.contains(&name) && std_path(path)
+        || matches!(name, "Serialize" | "Deserialize") && serde_path(path)
+    {
+        return Some(Dispatch {
+            ty,
+            trait_: name,
+            method,
+            arity,
+            via: "",
+        });
+    }
+    if serde_path(path)
+        || matches!(
+            name,
+            "SerializeStruct"
+                | "SerializeTuple"
+                | "SerializeStructVariant"
+                | "SerializeTupleVariant"
+        ) && path.contains("::_serde::")
+    {
+        let serialize = match (name, method) {
+            ("SeqAccess", "next_element")
+            | ("MapAccess", "next_value" | "next_key")
+            | ("VariantAccess", "newtype_variant") => false,
+            ("SerializeStruct" | "SerializeStructVariant", "serialize_field")
+            | (
+                "SerializeTuple" | "SerializeTupleVariant",
+                "serialize_element" | "serialize_field",
+            )
+            | (
+                "Serializer",
+                "serialize_some" | "serialize_newtype_struct" | "serialize_newtype_variant",
+            ) => true,
+            _ => return None,
+        };
+        return Some(serde_dispatch(first?, serialize, "serde"));
+    }
+    None
 }
 
 fn std_path(path: &str) -> bool {

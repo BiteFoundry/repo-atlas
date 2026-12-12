@@ -23,22 +23,7 @@ fn unsized_types<'a>(f: &'a ParsedMirFn, stmt: &'a str) -> Option<(&'a str, Stri
     let (expr, _) = stmt.split_once(" (PointerCoercion(Unsize,")?;
     let (_, cast) = expr.split_once(" = ")?;
     let (operand, mut dest) = cast.rsplit_once(" as ")?;
-    let mut source = if let Some(local) = parse_copy_or_move_local(operand) {
-        f.locals
-            .get(&local)
-            .or_else(|| {
-                f.params
-                    .iter()
-                    .find(|(id, _)| *id == local)
-                    .map(|(_, ty)| ty)
-            })?
-            .as_str()
-    } else {
-        let place = operand
-            .strip_prefix("move (")
-            .or_else(|| operand.strip_prefix("copy ("))?;
-        place.strip_suffix(')')?.rsplit_once(": ")?.1
-    };
+    let mut source = operand_type(f, operand)?;
 
     // Follow corresponding pointer layers. Only the concrete type erased by the
     // object counts, so e.g. &Option<T> -> &dyn Debug does not identify T.
@@ -71,6 +56,25 @@ fn unsized_types<'a>(f: &'a ParsedMirFn, stmt: &'a str) -> Option<(&'a str, Stri
         .collect::<Vec<_>>()
         .join("::");
     Some((source, trait_path))
+}
+
+fn operand_type<'a>(f: &'a ParsedMirFn, operand: &'a str) -> Option<&'a str> {
+    Some(if let Some(local) = parse_copy_or_move_local(operand) {
+        f.locals
+            .get(&local)
+            .or_else(|| {
+                f.params
+                    .iter()
+                    .find(|(id, _)| *id == local)
+                    .map(|(_, ty)| ty)
+            })?
+            .as_str()
+    } else {
+        let place = operand
+            .strip_prefix("move (")
+            .or_else(|| operand.strip_prefix("copy ("))?;
+        place.strip_suffix(')')?.rsplit_once(": ")?.1
+    })
 }
 
 struct Method<'a> {
@@ -285,40 +289,60 @@ pub(super) fn mir_edges(ctx: &Ctx<'_>, index: &DropIndex<'_>, units: &[ParsedUni
                 let Some(ty) = source_type(index, target, from, raw, &mut stats) else {
                     continue;
                 };
-                let mut matching = methods.iter().filter(|m| {
-                    m.ty == ty.as_ref()
-                        && index.impl_visible(target, m.owner)
-                        && matches_trait(&trait_path, &m.trait_, |root| {
-                            aliases.contains(&(m.trait_.package.clone(), root.into()))
-                        })
-                });
-                let Some(first) = matching.next() else {
-                    continue;
-                };
-                if matching.clone().any(|other| other.block != first.block) {
-                    continue;
-                }
-                for m in std::iter::once(first).chain(matching) {
-                    if from != m.to {
-                        out.push((
-                            from,
-                            Site {
-                                to: m.to,
-                                kind: EdgeKind::Dyn,
-                                cond: None,
-                                via: Some(format!("{VIA}{}", m.trait_.path())),
-                                inferred: true,
-                                site: None,
-                            },
-                        ));
-                    }
-                }
+                append_methods(
+                    index,
+                    target,
+                    from,
+                    &methods,
+                    |package, root| aliases.contains(&(package, root)),
+                    (&ty, &trait_path),
+                    &mut out,
+                );
             }
         }
     }
     out.sort_unstable_by_key(|(from, site)| (*from, site.to));
     out.dedup_by_key(|(from, site)| (*from, site.to));
     out
+}
+
+fn append_methods(
+    index: &DropIndex,
+    target: (usize, usize),
+    from: usize,
+    methods: &[Method],
+    is_alias: impl Fn(String, String) -> bool,
+    (ty, trait_path): (&Sym, &str),
+    out: &mut Sites,
+) {
+    let mut matching = methods.iter().filter(|m| {
+        m.ty == ty.as_ref()
+            && index.impl_visible(target, m.owner)
+            && matches_trait(trait_path, &m.trait_, |root| {
+                is_alias(m.trait_.package.clone(), root.into())
+            })
+    });
+    let Some(first) = matching.next() else {
+        return;
+    };
+    if matching.clone().any(|other| other.block != first.block) {
+        return;
+    }
+    for m in std::iter::once(first).chain(matching) {
+        if from != m.to {
+            out.push((
+                from,
+                Site {
+                    to: m.to,
+                    kind: EdgeKind::Dyn,
+                    cond: None,
+                    via: Some(format!("{VIA}{}", m.trait_.path())),
+                    inferred: true,
+                    site: None,
+                },
+            ));
+        }
+    }
 }
 
 pub(crate) fn separate(sites: Sites) -> (Sites, Sites) {
