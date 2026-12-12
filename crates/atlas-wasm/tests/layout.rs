@@ -48,17 +48,16 @@ fn input(s: &Scene<'_>) -> (Vec<Node>, Vec<(u32, u32)>) {
 }
 
 fn check(what: &str, nodes: &[Node], edges: &[(u32, u32)], regions: usize, l: &Layout) {
+    check_nodes(what, nodes, l);
+    check_paths(what, edges, l);
+    check_regions(what, nodes, regions, l);
+}
+
+fn check_nodes(what: &str, nodes: &[Node], l: &Layout) {
     let opt = Options::default();
     assert_eq!(l.nodes.len(), nodes.len(), "{what}");
-    assert_eq!(l.edges.len(), edges.len(), "{what}");
     for p in &l.nodes {
         assert!(p.x.is_finite() && p.y.is_finite(), "{what}");
-    }
-    for pts in &l.edges {
-        assert!(
-            pts.len() >= 2 && pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()),
-            "{what}"
-        );
     }
     for i in 0..nodes.len() {
         for j in i + 1..nodes.len() {
@@ -73,6 +72,19 @@ fn check(what: &str, nodes: &[Node], edges: &[(u32, u32)], regions: usize, l: &L
             );
         }
     }
+}
+
+fn check_paths(what: &str, edges: &[(u32, u32)], l: &Layout) {
+    assert_eq!(l.edges.len(), edges.len(), "{what}");
+    for pts in &l.edges {
+        assert!(
+            pts.len() >= 2 && pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()),
+            "{what}"
+        );
+    }
+}
+
+fn check_regions(what: &str, nodes: &[Node], regions: usize, l: &Layout) {
     assert_eq!(l.clusters.len(), regions, "{what}");
     for a in 0..regions {
         for b in a + 1..regions {

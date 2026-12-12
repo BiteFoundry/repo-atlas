@@ -2,7 +2,7 @@
 
 use crate::{Mode, Queue};
 use atlas_engine::{
-    Engine, HotspotOptions, HotspotSort, MetricsSidecar, SmellKind, SmellOptions,
+    Engine, HotspotOptions, HotspotSort, MetricsSidecar, SmellKind, SmellOptions, View,
     compute_static_metrics, hotspots, smells, tests_for,
 };
 use atlas_model::Atlas;
@@ -50,7 +50,6 @@ pub fn candidates(
 ) -> anyhow::Result<Vec<Candidate>> {
     let engine = Engine::new(atlas)?;
     let view = engine.view(0);
-    let (mode, limit) = (queue.mode, queue.limit);
     let excluded = |file: &str| {
         queue
             .exclude_prefix
@@ -58,7 +57,44 @@ pub fn candidates(
             .any(|p| matches_exclude_prefix(file, p))
             || readonly.iter().any(|p| matches_readonly_prefix(file, p))
     };
-    let index = compute_static_metrics(atlas, &view);
+    let mut out = ranked_candidates(atlas, &view, queue, sidecar, excluded);
+    if let Some(id) = target {
+        out.retain(|c| c.id == id);
+        if out.is_empty() {
+            let f = view
+                .snapshot
+                .functions
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("target not found in atlas: {id}"))?;
+            anyhow::ensure!(
+                !excluded(&f.file),
+                "target {id} is in excluded/read-only path {}",
+                f.file
+            );
+            out.push(Candidate {
+                id: id.into(),
+                file: f.file.clone(),
+                line: f.line,
+                kind: "target".into(),
+                score: 0.0,
+                reason: "explicit target".into(),
+                commands: view.kinship(id).len(),
+                tests: tests_for(atlas, &view, &[id], None).tests.len(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn ranked_candidates(
+    atlas: &Atlas,
+    view: &View<'_>,
+    queue: &Queue,
+    sidecar: Option<&MetricsSidecar>,
+    excluded: impl Fn(&str) -> bool,
+) -> Vec<Candidate> {
+    let (mode, limit) = (queue.mode, queue.limit);
+    let index = compute_static_metrics(atlas, view);
     let (kinds, sort_by): (&[SmellKind], _) = match mode {
         Mode::Struct => (
             &[SmellKind::GodFunction, SmellKind::Hub, SmellKind::Duplicate],
@@ -70,7 +106,7 @@ pub fn candidates(
         ),
     };
     // the kinds in the order above (their scores do not compare), each in the engine's order
-    let mut smelly = smells(atlas, &view, &index, None, &SmellOptions::default()).items;
+    let mut smelly = smells(atlas, view, &index, None, &SmellOptions::default()).items;
     smelly.retain(|i| kinds.contains(&i.kind));
     smelly.sort_by_key(|i| kinds.iter().position(|k| *k == i.kind));
     let smelly = smelly.into_iter();
@@ -90,7 +126,7 @@ pub fn candidates(
         sort_by,
         ..HotspotOptions::default()
     };
-    let hot = hotspots(atlas, &view, &index, sidecar, &options).rows;
+    let hot = hotspots(atlas, view, &index, sidecar, &options).rows;
     let hot = hot.into_iter().filter(|r| !excluded(&r.file));
     let rows = hot.filter_map(|r| {
         let m = r.metrics;
@@ -125,7 +161,7 @@ pub fn candidates(
         }
         out.push(Candidate {
             commands: view.kinship(&id).len(),
-            tests: tests_for(atlas, &view, &[id.as_str()], None).tests.len(),
+            tests: tests_for(atlas, view, &[id.as_str()], None).tests.len(),
             file: f.file.clone(),
             line: f.line,
             id,
@@ -136,32 +172,7 @@ pub fn candidates(
     }
     out.sort_by_key(|c| (c.commands == 0, mode == Mode::Struct && c.tests == 0));
     out.truncate(limit);
-    if let Some(id) = target {
-        out.retain(|c| c.id == id);
-        if out.is_empty() {
-            let f = view
-                .snapshot
-                .functions
-                .get(id)
-                .ok_or_else(|| anyhow::anyhow!("target not found in atlas: {id}"))?;
-            anyhow::ensure!(
-                !excluded(&f.file),
-                "target {id} is in excluded/read-only path {}",
-                f.file
-            );
-            out.push(Candidate {
-                id: id.into(),
-                file: f.file.clone(),
-                line: f.line,
-                kind: "target".into(),
-                score: 0.0,
-                reason: "explicit target".into(),
-                commands: view.kinship(id).len(),
-                tests: tests_for(atlas, &view, &[id], None).tests.len(),
-            });
-        }
-    }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

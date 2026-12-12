@@ -4,8 +4,8 @@ use crate::cpp;
 use crate::triage::Candidate;
 use anyhow::Context as _;
 use atlas_engine::{
-    Engine, ImpactOptions, MetricsSidecar, TestMatch, compute_static_metrics, extract_signature,
-    impact, tests_for,
+    Engine, ImpactOptions, ImpactResult, MetricsSidecar, StaticMetrics, TestMatch, View,
+    compute_static_metrics, extract_signature, impact, tests_for,
 };
 use atlas_model::Atlas;
 use atlas_model::schema::Function;
@@ -41,6 +41,41 @@ pub fn pack(
     let m = compute_static_metrics(atlas, &view).by_id[id];
     let imp = impact(atlas, &view, &[id], &ImpactOptions::default(), None);
     let tests = tests_for(atlas, &view, &[id], None).tests;
+    let ([caller_list, callee_list], near) = neighbours(&view, id)?;
+    let mut out = header(cand, f, m, &imp, sidecar)?;
+    writeln!(out, "## Source\n\n{}", slice(root, f)?)?;
+    writeln!(
+        out,
+        "## Callers\n\n{caller_list}\n## Callees\n\n{callee_list}"
+    )?;
+    writeln!(out, "## Tests that reach it\n")?;
+    for t in &tests {
+        writeln!(
+            out,
+            "- {} ({})",
+            t.name,
+            t.krate.as_deref().unwrap_or_default()
+        )?;
+    }
+    writeln!(out)?;
+    out.push_str(&cpp::refs_section(atlas, id));
+    writeln!(out, "## Source of callers and callees\n")?;
+    for g in near {
+        let source = slice(root, g)?;
+        if out.len() + source.len() <= CONTEXT_MAX_BYTES {
+            writeln!(out, "{source}")?;
+        }
+    }
+    let mut end = out.len().min(CONTEXT_MAX_BYTES);
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    Ok(Some(Pack { text: out, tests }))
+}
+
+fn neighbours<'a>(view: &View<'a>, id: &str) -> anyhow::Result<([String; 2], Vec<&'a Function>)> {
+    let functions = &view.snapshot.functions;
     // one hop away: the callers, then the callees, each function once per list
     let callers: Vec<&str> = view
         .callers(id)
@@ -63,8 +98,17 @@ pub fn pack(
             }
         }
     }
-    let [caller_list, callee_list] = lists;
+    Ok((lists, near))
+}
 
+fn header(
+    cand: &Candidate,
+    f: &Function,
+    m: StaticMetrics,
+    imp: &ImpactResult,
+    sidecar: Option<&MetricsSidecar>,
+) -> anyhow::Result<String> {
+    let id = cand.id.as_str();
     let mut out = String::new();
     writeln!(out, "# {id}\n")?;
     writeln!(out, "- found as: {} ({})", cand.kind, cand.reason)?;
@@ -98,35 +142,7 @@ pub fn pack(
         imp.risk.score,
         commands.join(", ")
     )?;
-    writeln!(out, "## Source\n\n{}", slice(root, f)?)?;
-    writeln!(
-        out,
-        "## Callers\n\n{caller_list}\n## Callees\n\n{callee_list}"
-    )?;
-    writeln!(out, "## Tests that reach it\n")?;
-    for t in &tests {
-        writeln!(
-            out,
-            "- {} ({})",
-            t.name,
-            t.krate.as_deref().unwrap_or_default()
-        )?;
-    }
-    writeln!(out)?;
-    out.push_str(&cpp::refs_section(atlas, id));
-    writeln!(out, "## Source of callers and callees\n")?;
-    for g in near {
-        let source = slice(root, g)?;
-        if out.len() + source.len() <= CONTEXT_MAX_BYTES {
-            writeln!(out, "{source}")?;
-        }
-    }
-    let mut end = out.len().min(CONTEXT_MAX_BYTES);
-    while !out.is_char_boundary(end) {
-        end -= 1;
-    }
-    out.truncate(end);
-    Ok(Some(Pack { text: out, tests }))
+    Ok(out)
 }
 
 /// The function's lines (`line..=endLine`) as they are in the file now, under a heading that says where.

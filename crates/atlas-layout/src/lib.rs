@@ -11,6 +11,8 @@
 //! fewest crossings), then x (each layer row pulled toward its neighbours by weighted isotonic
 //! regression), then y by layer. Same input, same output.
 
+mod order;
+
 /// A node to place: its size, its layer and its region.
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -315,7 +317,7 @@ fn place(
     opt: &Options,
 ) -> Placed {
     let (vx, nv) = (&lay.vx, lay.vx.len());
-    let (rows, crossings) = order(vx, up, down, lay.layers, clusters, opt.sweeps);
+    let (rows, crossings) = order::order(vx, up, down, lay.layers, clusters, opt.sweeps);
     // a layer wider than wrap_width goes on several lines
     let lines = wrap(vx, &rows, opt);
     let mut line_of = vec![0usize; nv];
@@ -575,168 +577,6 @@ fn edge_points(
             }
         })
         .collect()
-}
-
-/// The order of each layer, grouped by region: \`(rows, region order, crossings)\`.
-fn order(
-    vx: &[Vertex],
-    up: &[Vec<(usize, f64)>],
-    down: &[Vec<(usize, f64)>],
-    layers: usize,
-    clusters: usize,
-    sweeps: usize,
-) -> (Vec<Vec<usize>>, usize) {
-    let nv = vx.len();
-    // first order: depth first from the top, the way the nodes were given
-    let mut key = vec![usize::MAX; nv];
-    let mut next = 0;
-    let mut starts: Vec<usize> = (0..nv).collect();
-    starts.sort_by_key(|&v| (vx[v].rank, v));
-    for s in starts {
-        if key[s] != usize::MAX {
-            continue;
-        }
-        let mut stack = vec![s];
-        while let Some(u) = stack.pop() {
-            if key[u] != usize::MAX {
-                continue;
-            }
-            key[u] = next;
-            next += 1;
-            for &(l, _) in down[u].iter().rev() {
-                if key[l] == usize::MAX {
-                    stack.push(l);
-                }
-            }
-        }
-    }
-    let mut first = vec![usize::MAX; clusters];
-    for v in 0..nv {
-        first[vx[v].cluster] = first[vx[v].cluster].min(key[v]);
-    }
-    let mut corder = rank_by(&(0..clusters).map(|c| first[c] as f64).collect::<Vec<_>>());
-    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); layers];
-    for v in 0..nv {
-        rows[vx[v].rank].push(v);
-    }
-    for row in &mut rows {
-        row.sort_by_key(|&v| (corder[vx[v].cluster], key[v]));
-    }
-    let mut pos = vec![0usize; nv];
-    let set_pos = |rows: &Vec<Vec<usize>>, pos: &mut Vec<usize>| {
-        for row in rows {
-            for (i, &v) in row.iter().enumerate() {
-                pos[v] = i;
-            }
-        }
-    };
-    set_pos(&rows, &mut pos);
-    let mut best = (crossings(&rows, &pos, down), rows.clone());
-
-    for sweep in 0..sweeps {
-        let going_down = sweep % 2 == 0;
-        let ranks: Vec<usize> = if going_down {
-            (1..layers).collect()
-        } else {
-            (0..layers.saturating_sub(1)).rev().collect()
-        };
-        let mut bary = vec![0.0f64; nv];
-        for &r in &ranks {
-            for &v in &rows[r] {
-                let adj = if going_down { &up[v] } else { &down[v] };
-                bary[v] = if adj.is_empty() {
-                    pos[v] as f64
-                } else {
-                    let (s, w) = adj.iter().fold((0.0, 0.0), |(s, w), &(u, ew)| {
-                        (s + pos[u] as f64 * ew, w + ew)
-                    });
-                    s / w
-                };
-            }
-            let row = &mut rows[r];
-            row.sort_by(|&a, &b| {
-                corder[vx[a].cluster]
-                    .cmp(&corder[vx[b].cluster])
-                    .then(bary[a].total_cmp(&bary[b]))
-                    .then(pos[a].cmp(&pos[b]))
-            });
-            for (i, &v) in row.iter().enumerate() {
-                pos[v] = i;
-            }
-        }
-        // regions in the order of where their points now sit on average
-        let mut sum = vec![0.0f64; clusters];
-        let mut cnt = vec![0.0f64; clusters];
-        for row in &rows {
-            let len = row.len().max(2) as f64 - 1.0;
-            for (i, &v) in row.iter().enumerate() {
-                sum[vx[v].cluster] += i as f64 / len;
-                cnt[vx[v].cluster] += 1.0;
-            }
-        }
-        let avg: Vec<f64> = (0..clusters)
-            .map(|c| {
-                if cnt[c] > 0.0 {
-                    sum[c] / cnt[c]
-                } else {
-                    f64::MAX
-                }
-            })
-            .collect();
-        corder = rank_by(&avg);
-        for row in &mut rows {
-            row.sort_by_key(|&v| (corder[vx[v].cluster], pos[v]));
-        }
-        set_pos(&rows, &mut pos);
-        let c = crossings(&rows, &pos, down);
-        if c < best.0 {
-            best = (c, rows.clone());
-        }
-    }
-    (best.1, best.0)
-}
-
-/// For each item, its place when the items are sorted by \`v\` (ties by index).
-fn rank_by(v: &[f64]) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..v.len()).collect();
-    idx.sort_by(|&a, &b| v[a].total_cmp(&v[b]).then(a.cmp(&b)));
-    let mut out = vec![0; v.len()];
-    for (i, &c) in idx.iter().enumerate() {
-        out[c] = i;
-    }
-    out
-}
-
-/// Segment crossings between adjacent layers (counted with a Fenwick tree).
-fn crossings(rows: &[Vec<usize>], pos: &[usize], down: &[Vec<(usize, f64)>]) -> usize {
-    let mut total = 0;
-    for r in 0..rows.len().saturating_sub(1) {
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        for &u in &rows[r] {
-            for &(l, _) in &down[u] {
-                pairs.push((pos[u], pos[l]));
-            }
-        }
-        pairs.sort_unstable();
-        let m = rows[r + 1].len();
-        let mut tree = vec![0usize; m + 1];
-        for (seen, &(_, b)) in pairs.iter().enumerate() {
-            // segments already counted that end right of b cross this one
-            let mut i = b + 1;
-            let mut le = 0;
-            while i > 0 {
-                le += tree[i];
-                i &= i - 1;
-            }
-            total += seen - le;
-            let mut i = b + 1;
-            while i <= m {
-                tree[i] += 1;
-                i += i.isolate_lowest_one();
-            }
-        }
-    }
-    total
 }
 
 /// Space between the centers of two neighbours in a row.
