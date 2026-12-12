@@ -130,12 +130,10 @@ fn is_standard_into(ctx: &Ctx, from: usize) -> bool {
     })
 }
 
-/// Match the compiler's resolved conversion types to active manual implementations.
-pub(crate) fn mir_edges(
-    ctx: &Ctx,
-    index: &DropIndex<'_>,
-    units: &[ParsedUnit],
-) -> Vec<(usize, Site)> {
+type Target = (usize, usize);
+type CompiledImpl<'a> = (Target, Conversion<'a>, usize);
+
+fn conversion_impls<'a>(ctx: &Ctx, units: &'a [ParsedUnit]) -> Vec<CompiledImpl<'a>> {
     let mut impls = Vec::new();
     for (target, _, fns) in units {
         let Some((pkg, target_idx)) = *target else {
@@ -153,6 +151,46 @@ pub(crate) fn mir_edges(
             }
         }
     }
+    impls
+}
+
+fn concrete_target(
+    ctx: &Ctx,
+    index: &DropIndex<'_>,
+    impls: &[CompiledImpl<'_>],
+    target: Target,
+    from: usize,
+    key: Conversion<'_>,
+) -> Option<usize> {
+    if !is_concrete(ctx, from, key) {
+        return None;
+    }
+    let mut candidates = impls
+        .iter()
+        .filter(|&&(owner, k, _)| {
+            k == key
+                && index.impl_visible(target, owner)
+                && (owner == target
+                    || match key {
+                        Conversion::From(src, dst) => {
+                            !index.mir_type_ambiguous(target, src)
+                                && !index.mir_type_ambiguous(target, dst)
+                        }
+                    })
+        })
+        .map(|&(_, _, to)| to);
+
+    let to = candidates.next()?;
+    (from != to && !candidates.any(|other| other != to)).then_some(to)
+}
+
+/// Match the compiler's resolved conversion types to active manual implementations.
+pub(crate) fn mir_edges(
+    ctx: &Ctx,
+    index: &DropIndex<'_>,
+    units: &[ParsedUnit],
+) -> Vec<(usize, Site)> {
+    let impls = conversion_impls(ctx, units);
     let mut out = Vec::new();
     for (target, _, fns) in units {
         let Some((pkg, target_idx)) = *target else {
@@ -178,30 +216,10 @@ pub(crate) fn mir_edges(
             }
             calls.sort_unstable_by_key(|(block, _)| block.id);
             for (block, (key, via_into)) in calls {
-                if !is_concrete(ctx, from, key) {
-                    continue;
-                }
-                let mut candidates = impls
-                    .iter()
-                    .filter(|&&(owner, k, _)| {
-                        let target = (pkg, target_idx);
-                        k == key
-                            && index.impl_visible(target, owner)
-                            && (owner == target
-                                || match key {
-                                    Conversion::From(src, dst) => {
-                                        !index.mir_type_ambiguous(target, src)
-                                            && !index.mir_type_ambiguous(target, dst)
-                                    }
-                                })
-                    })
-                    .map(|&(_, _, to)| to);
-                let Some(to) = candidates.next() else {
+                let Some(to) = concrete_target(ctx, index, &impls, (pkg, target_idx), from, key)
+                else {
                     continue;
                 };
-                if from == to || candidates.any(|other| other != to) {
-                    continue;
-                }
                 let Conversion::From(_, dst) = key;
                 let via = via_into.then(|| format!("into(From) {dst}"));
                 out.push((
