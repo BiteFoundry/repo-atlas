@@ -32,6 +32,8 @@ pub struct Options {
     pub jobs: usize,
     /// the cargo feature options given on the command line; they replace atlas.toml's `[index]`
     pub features: Option<Features>,
+    /// MIR alone, without the LLVM IR compile (`--no-ir`)
+    pub no_ir: bool,
 }
 
 /// The cargo feature options the workspace is indexed with (`--features`, `--all-features`,
@@ -889,7 +891,7 @@ fn snapshot(
     };
     let (bytes, build_env, collected) = if let Some(bytes) = scip {
         let env = probe_build_env(dir, o, config, None);
-        let collected = compiler.collect(&env, None, false);
+        let collected = compiler.collect(&env, None, false, o.no_ir);
         (bytes, env, collected)
     } else {
         let members: Vec<_> = workspace.packages.iter().map(|p| p.name.as_str()).collect();
@@ -924,7 +926,7 @@ fn snapshot(
                             cache_hit: false,
                         }),
                     );
-                    let output = compiler.collect(&probe, Some(ra), default_flags);
+                    let output = compiler.collect(&probe, Some(ra), default_flags, o.no_ir);
                     (probe, output)
                 })
             });
@@ -942,7 +944,7 @@ fn snapshot(
             let collected = finish_compiler(speculative, &env, || {
                 let flags =
                     default_flags && resolved.as_ref().is_some_and(|(ra, _)| ra == &indexed.ra);
-                compiler.collect(&env, Some(&indexed.ra), flags)
+                compiler.collect(&env, Some(&indexed.ra), flags, o.no_ir)
             });
             Ok((indexed.bytes, env, collected))
         })?
@@ -1280,6 +1282,34 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
         commits_total: None,
         times: summed(times),
     })))
+}
+
+/// The working tree at `dir` as one snapshot for `repo-atlas update`, indexed with the cargo
+/// feature options `base` was built with.
+pub(crate) fn rust_snapshot_for_update(
+    dir: &Path,
+    base: &Atlas,
+    config: Option<&Path>,
+    no_ir: bool,
+) -> anyhow::Result<Atlas> {
+    let outcome = run(&Options {
+        dir: dir.into(),
+        scip: None,
+        name: Some(base.repo.name.clone()),
+        rust_analyzer: None,
+        config: config.map(Into::into),
+        commits: None,
+        last: None,
+        append: None,
+        to: None,
+        jobs: 1,
+        features: Some(Features::from_settings(base.index.as_ref())),
+        no_ir,
+    })?;
+    match outcome {
+        Outcome::Built(b) => Ok(b.atlas),
+        Outcome::UpToDate { .. } => unreachable!("only --append is up to date"),
+    }
 }
 
 /// `--append`: the existing data plus the first-parent commits after its last commit, up to
@@ -1742,6 +1772,7 @@ mod tests {
             to: None,
             jobs: 1,
             features: None,
+            no_ir: false,
         };
         let indexed = IndexedScip {
             bytes: Vec::new(),

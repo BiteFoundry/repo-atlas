@@ -170,7 +170,7 @@ enum Command {
         #[arg(short, long)]
         out: PathBuf,
     },
-    /// 기준 atlas-data와 지금의 C/C++ 작업 트리를 비교해 delta(repo-atlas-delta/1)를 쓴다. mcp --delta가 읽음
+    /// 기준 atlas-data와 지금의 Rust나 C/C++ 작업 트리를 비교해 delta(repo-atlas-delta/1)를 쓴다. mcp --delta가 읽음
     Update(update::UpdateArgs),
     /// atlas-data와 빌드 보고서가 품질 기준을 넘는지 검사한다 (CI용). 기준 미달이면 종료 코드 1, 인자나 파일 문제면 2
     Gate(gate::GateArgs),
@@ -309,7 +309,7 @@ struct CppArgs {
     /// C/C++: clang에 넘길 -resource-dir
     #[arg(long)]
     clang_resource_dir: Option<PathBuf>,
-    /// C/C++: Clang LLVM IR 2차 컴파일(mono_ir)을 생략한다 (빠른 AST 전용 색인)
+    /// Rust, C/C++: LLVM IR 2차 컴파일(mono_ir)을 생략한다 (빠른 색인. 히스토리 빌드에는 못 씀)
     #[arg(long)]
     no_ir: bool,
 }
@@ -1265,9 +1265,18 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
             "--shard는 캐시를 쓰는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀: --no-cache, --append, --commits, --last와 함께 쓸 수 없음"
         )));
     }
-    if cpp != CppArgs::default() && (lang != Lang::Cpp || history) {
+    // --no-ir is Rust's too; the rest are one C/C++ snapshot's
+    let no_ir = cpp.no_ir;
+    let cpp_only = cpp
+        != CppArgs {
+            no_ir,
+            ..CppArgs::default()
+        };
+    if (history && (cpp_only || no_ir))
+        || (lang != Lang::Cpp && (cpp_only || (no_ir && lang != Lang::Rust)))
+    {
         return Err(Failure::Other(anyhow::anyhow!(
-            "--snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir, --no-ir는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀"
+            "--snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir는 히스토리 없는 C/C++ 빌드(--lang cpp)에만, --no-ir는 히스토리 없는 Rust나 C/C++ 빌드에만 씀"
         )));
     }
     if lang == Lang::Cpp {
@@ -1352,6 +1361,7 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
         jobs: usize::from(jobs.unwrap_or(1)),
         features: (!features.is_empty() || all_features || no_default_features)
             .then(|| build::Features::new(&features, all_features, no_default_features)),
+        no_ir,
     })?;
     let mut built = match outcome {
         build::Outcome::Built(b) => b,
