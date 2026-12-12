@@ -342,11 +342,15 @@ pub(crate) fn dispatch(owner: Entity, call: Entity, callee: Entity, at: At) -> O
     })
 }
 
+type Handlers = indexmap::IndexSet<(String, bool, Vec<(String, i128)>)>;
+type Rows = HashMap<String, Handlers>;
+type Origins = HashMap<(String, String), BTreeSet<Option<String>>>;
+
 // Bind at the original indirect site, so the unfiltered array slot cannot add a rejected row.
 // C-1: a production unit's site takes the rows production units register, a test unit's every row.
 pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
     let test = |u: usize| usize::from(test_units.get(u).copied().unwrap_or(false));
-    let mut rows = [HashMap::new(), HashMap::new()];
+    let mut rows = [Rows::new(), Rows::new()];
     for (u, tu) in tus.iter().enumerate() {
         for fact in &tu.member_ptr {
             let Fact::Row { handlers, flags } = fact else {
@@ -354,9 +358,11 @@ pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
             };
             for (field, method, dynamic) in handlers {
                 for rows in &mut rows[test(u)..] {
-                    rows.entry(format!("v:{field}"))
-                        .or_insert_with(indexmap::IndexSet::new)
-                        .insert((method.clone(), *dynamic, flags.clone()));
+                    rows.entry(format!("v:{field}")).or_default().insert((
+                        method.clone(),
+                        *dynamic,
+                        flags.clone(),
+                    ));
                 }
             }
         }
@@ -367,98 +373,105 @@ pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
 
     // Keep ordinary stores and aliases in their original unit. Array initializer flows have a
     // table name. A standalone aggregate emits its object-specific and pooled flows together.
-    let mut origins = [HashMap::new(), HashMap::new()];
+    let mut origins = [Origins::new(), Origins::new()];
     for (u, tu) in tus.iter_mut().enumerate() {
-        let rows = &rows[test(u)];
-        let mut writes = Vec::new();
-        let mut last = None;
-        for flow in &tu.indirect.flows {
-            let previous = last.replace(flow);
-            let Some(entries) = rows.get(&flow.to) else {
-                continue;
-            };
-            let initialized = flow.table.is_some()
-                || previous.is_some_and(|prev| {
-                    prev.to
-                        .rsplit_once('|')
-                        .is_some_and(|(_, field)| field == flow.to)
-                        && prev.from == flow.from
-                });
-            if initialized
-                && let [Val::Fn { usr, .. }] = flow.from.as_slice()
-                && entries.iter().any(|(method, ..)| method == usr)
-            {
-                for origins in &mut origins[test(u)..] {
-                    origins
-                        .entry((flow.to.clone(), usr.clone()))
-                        .or_insert_with(BTreeSet::new)
-                        .insert(flow.table.clone());
-                }
-                continue;
-            }
-            let mut write = flow.clone();
-            write.to = format!("writes:{}", flow.to);
-            writes.push(write);
-        }
-        tu.indirect.flows.extend(writes);
+        let scope = test(u);
+        record_writes(tu, &rows[scope], &mut origins[scope..]);
     }
     for (u, tu) in tus.iter_mut().enumerate() {
-        let rows = &rows[test(u)];
-        let dispatches: HashMap<_, _> = tu
-            .member_ptr
-            .iter()
-            .filter_map(|fact| match fact {
-                Fact::Dispatch {
-                    caller,
-                    at,
-                    field,
-                    via,
-                    guard,
-                } => Some(((caller.as_str(), *at), (format!("v:{field}"), via, guard))),
-                Fact::Row { .. } => None,
-            })
-            .collect();
-        for (site_idx, site) in tu.indirect.sites.iter_mut().enumerate() {
-            if site.kind != SiteKind::Dyn {
-                continue;
+        let scope = test(u);
+        bind_dispatches(tu, u, &rows[scope], &origins[scope]);
+    }
+}
+
+fn record_writes(tu: &mut Tu, rows: &Rows, origins: &mut [Origins]) {
+    let mut writes = Vec::new();
+    let mut last = None;
+    for flow in &tu.indirect.flows {
+        let previous = last.replace(flow);
+        let Some(entries) = rows.get(&flow.to) else {
+            continue;
+        };
+        let initialized = flow.table.is_some()
+            || previous.is_some_and(|prev| {
+                prev.to
+                    .rsplit_once('|')
+                    .is_some_and(|(_, field)| field == flow.to)
+                    && prev.from == flow.from
+            });
+        if initialized
+            && let [Val::Fn { usr, .. }] = flow.from.as_slice()
+            && entries.iter().any(|(method, ..)| method == usr)
+        {
+            for origins in origins.iter_mut() {
+                origins
+                    .entry((flow.to.clone(), usr.clone()))
+                    .or_default()
+                    .insert(flow.table.clone());
             }
-            let Some((field, via, guard)) = dispatches.get(&(site.owner.usr.as_str(), site.at))
-            else {
-                continue;
-            };
-            let Some(entries) = rows.get(field) else {
-                continue;
-            };
-            site.name = Some((*via).clone());
-            site.from = vec![Val::Slot(format!("writes:{field}"))];
-            let mut single_table = site.elem.is_some();
-            for (method, dynamic, flags) in entries {
-                if guard.as_ref().is_none_or(|g| g.admits(flags)) {
-                    single_table = single_table
-                        && origins[test(u)]
-                            .get(&(field.clone(), method.clone()))
-                            .is_some_and(|tables| tables.len() == 1 && tables.contains(&site.elem));
-                    site.from.push(Val::Fn {
-                        usr: method.clone(),
-                        def: None,
-                        dynamic: *dynamic,
-                    });
-                }
+            continue;
+        }
+        let mut write = flow.clone();
+        write.to = format!("writes:{}", flow.to);
+        writes.push(write);
+    }
+    tu.indirect.flows.extend(writes);
+}
+
+fn bind_dispatches(tu: &mut Tu, u: usize, rows: &Rows, origins: &Origins) {
+    let dispatches: HashMap<_, _> = tu
+        .member_ptr
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::Dispatch {
+                caller,
+                at,
+                field,
+                via,
+                guard,
+            } => Some(((caller.as_str(), *at), (format!("v:{field}"), via, guard))),
+            Fact::Row { .. } => None,
+        })
+        .collect();
+    for (site_idx, site) in tu.indirect.sites.iter_mut().enumerate() {
+        if site.kind != SiteKind::Dyn {
+            continue;
+        }
+        let Some((field, via, guard)) = dispatches.get(&(site.owner.usr.as_str(), site.at)) else {
+            continue;
+        };
+        let Some(entries) = rows.get(field) else {
+            continue;
+        };
+        site.name = Some((*via).clone());
+        site.from = vec![Val::Slot(format!("writes:{field}"))];
+        let mut single_table = site.elem.is_some();
+        for (method, dynamic, flags) in entries {
+            if guard.as_ref().is_none_or(|g| g.admits(flags)) {
+                single_table = single_table
+                    && origins
+                        .get(&(field.clone(), method.clone()))
+                        .is_some_and(|tables| tables.len() == 1 && tables.contains(&site.elem));
+                site.from.push(Val::Fn {
+                    usr: method.clone(),
+                    def: None,
+                    dynamic: *dynamic,
+                });
             }
-            if single_table && site.from.len() > 1 {
-                let slot = format!("mptr:{field}#{u}:{site_idx}");
-                for handler in site.from.drain(1..) {
-                    tu.indirect.flows.push(Flow {
-                        to: slot.clone(),
-                        from: vec![handler],
-                        table: site.elem.clone(),
-                        virt: None,
-                        local: false,
-                        field_default: false,
-                    });
-                }
-                site.from.push(Val::Slot(slot));
+        }
+        if single_table && site.from.len() > 1 {
+            let slot = format!("mptr:{field}#{u}:{site_idx}");
+            for handler in site.from.drain(1..) {
+                tu.indirect.flows.push(Flow {
+                    to: slot.clone(),
+                    from: vec![handler],
+                    table: site.elem.clone(),
+                    virt: None,
+                    local: false,
+                    field_default: false,
+                });
             }
+            site.from.push(Val::Slot(slot));
         }
     }
 }
