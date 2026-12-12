@@ -92,6 +92,50 @@ pub(crate) fn edges(
     skip_doc: &[bool],
     skip: &HashSet<(usize, Pos)>,
 ) -> Vec<(usize, Site)> {
+    let (consts, by_symbol) = collect_constants(ctx, defs, members, skip_doc);
+    if consts.is_empty() {
+        return Vec::new();
+    }
+
+    let Some(refs) = initializer_references(ctx, defs, &consts, &by_symbol) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (di, d) in ctx.ix.documents.iter().enumerate() {
+        if skip_doc[di] {
+            continue;
+        }
+        for r in &d.refs {
+            let Some(from) = ctx.enclosing(di, r.at) else {
+                continue;
+            };
+            if ctx.in_local_const_init(di, r.at, from) || skip.contains(&(di, r.at)) {
+                continue;
+            }
+            let Some(start_const) =
+                resolve_const(ctx, &consts, &by_symbol, &r.symbol, di, r.at, None)
+            else {
+                continue;
+            };
+
+            refs.emit(
+                start_const,
+                from,
+                ctx.cond_at(di, r.at, from),
+                &consts,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+fn collect_constants<'a>(
+    ctx: &Ctx<'a>,
+    defs: &[Def],
+    members: &HashSet<&str>,
+    skip_doc: &[bool],
+) -> (Vec<ConstDef<'a>>, HashMap<&'a str, Vec<usize>>) {
     let ix = ctx.ix;
     let mut consts: Vec<ConstDef> = Vec::new();
     let mut by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -119,28 +163,12 @@ pub(crate) fn edges(
             if !members.contains(sym.package.as_str()) {
                 continue;
             }
-            let (init, is_static, scope) =
-                if let Some(ci) = syn.and_then(|s| s.consts.iter().find(|c| c.at == def.at)) {
-                    (ci.init, ci.is_static, ci.scope)
-                } else {
-                    let sig = ix.symbols.get(&def.symbol).and_then(|i| i.sig.as_deref());
-                    let line = lines
-                        .as_ref()
-                        .and_then(|ls| ls.get(def.at.line as usize).copied());
-                    let looks_const_or_static = kind.is_const_or_static()
-                        || (def.symbol.ends_with('.')
-                            && !def.symbol.ends_with(").")
-                            && (sig.is_some_and(is_const_or_static_sig)
-                                || line.is_some_and(is_const_or_static_sig)));
-                    if !looks_const_or_static || def.range.start >= def.range.end {
-                        continue;
-                    }
-                    let is_static = kind == Kind::Static
-                        || sig.is_some_and(is_static_sig)
-                        || line.is_some_and(is_static_sig);
-                    let scope = ctx.enclosing(di, def.at).map(|f| defs[f].range);
-                    (def.range, is_static, scope)
-                };
+
+            let Some((init, is_static, scope)) =
+                initializer(ctx, defs, di, def, lines.as_deref(), syn, kind)
+            else {
+                continue;
+            };
             let name = sym.crate_path();
             if name.is_empty() {
                 continue;
@@ -163,10 +191,50 @@ pub(crate) fn edges(
         }
     }
 
-    if consts.is_empty() {
-        return Vec::new();
-    }
+    (consts, by_symbol)
+}
 
+fn initializer(
+    ctx: &Ctx<'_>,
+    defs: &[Def],
+    di: usize,
+    def: &crate::index::Def,
+    lines: Option<&[&str]>,
+    syn: Option<&crate::syntax::Syntax>,
+    kind: Kind,
+) -> Option<(Range, bool, Option<Range>)> {
+    let ix = ctx.ix;
+    if let Some(ci) = syn.and_then(|s| s.consts.iter().find(|c| c.at == def.at)) {
+        return Some((ci.init, ci.is_static, ci.scope));
+    }
+    let sig = ix.symbols.get(&def.symbol).and_then(|i| i.sig.as_deref());
+    let line = lines.and_then(|ls| ls.get(def.at.line as usize).copied());
+    let looks_const_or_static = kind.is_const_or_static()
+        || (def.symbol.ends_with('.')
+            && !def.symbol.ends_with(").")
+            && (sig.is_some_and(is_const_or_static_sig)
+                || line.is_some_and(is_const_or_static_sig)));
+    if !looks_const_or_static || def.range.start >= def.range.end {
+        return None;
+    }
+    let is_static =
+        kind == Kind::Static || sig.is_some_and(is_static_sig) || line.is_some_and(is_static_sig);
+    let scope = ctx.enclosing(di, def.at).map(|f| defs[f].range);
+    Some((def.range, is_static, scope))
+}
+
+struct References {
+    fn_refs: Vec<Vec<usize>>,
+    const_refs: Vec<Vec<usize>>,
+}
+
+fn initializer_references(
+    ctx: &Ctx,
+    defs: &[Def],
+    consts: &[ConstDef],
+    by_symbol: &HashMap<&str, Vec<usize>>,
+) -> Option<References> {
+    let ix = ctx.ix;
     let mut fn_refs: Vec<Vec<usize>> = vec![Vec::new(); consts.len()];
     let mut const_refs: Vec<Vec<usize>> = vec![Vec::new(); consts.len()];
     let mut any_fn_ref = false;
@@ -192,7 +260,7 @@ pub(crate) fn edges(
                     any_fn_ref = true;
                 }
             } else if let Some(other) =
-                resolve_const(ctx, &consts, &by_symbol, &r.symbol, c.doc, r.at, Some(ci))
+                resolve_const(ctx, consts, by_symbol, &r.symbol, c.doc, r.at, Some(ci))
                 && !const_refs[ci].contains(&other)
             {
                 const_refs[ci].push(other);
@@ -200,56 +268,51 @@ pub(crate) fn edges(
         }
     }
 
-    if !any_fn_ref {
-        return Vec::new();
-    }
+    any_fn_ref.then_some(References {
+        fn_refs,
+        const_refs,
+    })
+}
 
-    let mut out = Vec::new();
-    for (di, d) in ix.documents.iter().enumerate() {
-        if skip_doc[di] {
-            continue;
-        }
-        for r in &d.refs {
-            let Some(from) = ctx.enclosing(di, r.at) else {
-                continue;
-            };
-            if ctx.in_local_const_init(di, r.at, from) || skip.contains(&(di, r.at)) {
-                continue;
-            }
-            let Some(start_const) =
-                resolve_const(ctx, &consts, &by_symbol, &r.symbol, di, r.at, None)
-            else {
-                continue;
-            };
-            let cond = ctx.cond_at(di, r.at, from);
-            let mut visited: HashSet<usize> = HashSet::from([start_const]);
-            let mut emitted: HashSet<usize> = HashSet::new();
-            let mut queue: VecDeque<(usize, String)> =
-                VecDeque::from([(start_const, consts[start_const].label.clone())]);
+impl References {
+    fn emit(
+        &self,
+        start_const: usize,
+        from: usize,
+        cond: Option<crate::SiteCond>,
+        consts: &[ConstDef],
+        out: &mut Vec<(usize, Site)>,
+    ) {
+        let Self {
+            fn_refs,
+            const_refs,
+        } = self;
+        let mut visited: HashSet<usize> = HashSet::from([start_const]);
+        let mut emitted: HashSet<usize> = HashSet::new();
+        let mut queue: VecDeque<(usize, String)> =
+            VecDeque::from([(start_const, consts[start_const].label.clone())]);
 
-            while let Some((cid, via)) = queue.pop_front() {
-                for &to in &fn_refs[cid] {
-                    if to != from && emitted.insert(to) {
-                        out.push((
-                            from,
-                            Site {
-                                to,
-                                kind: EdgeKind::Call,
-                                cond: cond.clone(),
-                                via: Some(via.clone()),
-                                inferred: true,
-                                site: None,
-                            },
-                        ));
-                    }
+        while let Some((cid, via)) = queue.pop_front() {
+            for &to in &fn_refs[cid] {
+                if to != from && emitted.insert(to) {
+                    out.push((
+                        from,
+                        Site {
+                            to,
+                            kind: EdgeKind::Call,
+                            cond: cond.clone(),
+                            via: Some(via.clone()),
+                            inferred: true,
+                            site: None,
+                        },
+                    ));
                 }
-                for &next in &const_refs[cid] {
-                    if visited.insert(next) {
-                        queue.push_back((next, format!("{via} → {}", consts[next].label)));
-                    }
+            }
+            for &next in &const_refs[cid] {
+                if visited.insert(next) {
+                    queue.push_back((next, format!("{via} → {}", consts[next].label)));
                 }
             }
         }
     }
-    out
 }
