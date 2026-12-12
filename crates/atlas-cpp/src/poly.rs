@@ -10,6 +10,7 @@ mod solve;
 mod tests;
 
 pub(crate) use collect::Collect;
+pub(crate) use facts::Method;
 pub use facts::{Facts, Origin, Slot};
 pub(crate) use origins::Origins;
 pub(crate) use receivers::{ReceiverPlan, RecvStateId, concrete};
