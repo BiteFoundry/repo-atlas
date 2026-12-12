@@ -15,52 +15,82 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+#[derive(clap::Args)]
 pub(crate) struct IngestCoverageArgs {
+    /// atlas-data JSON 파일
     pub atlas: PathBuf,
-    /// `test_id=path` pairs (repeatable) or a generic JSON / llvm-cov JSON file via `--input`.
+    /// 테스트 하나의 커버리지 파일 (여러 번 쓸 수 있음)
+    #[arg(long = "test", value_name = "ID=PATH")]
     pub tests: Vec<String>,
-    /// Optional single input file (generic JSON or directory of per-test coverage JSONs).
+    /// 커버리지 입력: 일반 JSON이나 llvm-cov JSON 파일, 또는 테스트별 JSON 폴더
+    #[arg(long)]
     pub input: Option<PathBuf>,
-    /// Optional format override: `"auto"`, `"json"`, or `"llvm-cov"`.
+    /// 입력 형식: auto, json, llvm-cov
+    #[arg(long, default_value = "auto")]
     pub format: String,
-    /// Optional path prefixes to strip when normalizing coverage paths to repo-relative paths.
+    /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
+    #[arg(long, value_name = "PREFIX")]
     pub strip_prefix: Vec<String>,
+    /// 쓸 사이드카 파일
+    #[arg(short, long)]
     pub out: PathBuf,
 }
 
+#[derive(clap::Args)]
 pub(crate) struct IngestProfileArgs {
+    /// atlas-data JSON 파일
     pub atlas: PathBuf,
+    /// 프로파일 입력 파일 (JSON, perf report --stdio, folded stacks, dhat-heap.json)
+    #[arg(long)]
     pub input: PathBuf,
-    /// Optional format override: `"auto"`, `"json"`, `"perf"`, `"folded"`, or `"dhat"`.
+    /// 입력 형식: auto, json, perf, folded, dhat
+    #[arg(long, default_value = "auto")]
     pub format: String,
+    /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
+    #[arg(long, value_name = "PREFIX")]
     pub strip_prefix: Vec<String>,
-    /// Optional existing `repo-atlas-metrics/1` file to merge into (preserving history section).
+    /// 이 지표 사이드카에 합쳐 쓴다 (history는 그대로 둠)
+    #[arg(long)]
     pub merge: Option<PathBuf>,
+    /// 쓸 사이드카 파일
+    #[arg(short, long)]
     pub out: PathBuf,
 }
 
+#[derive(clap::Args)]
 pub(crate) struct IngestHistoryArgs {
+    /// atlas-data JSON 파일
     pub atlas: PathBuf,
+    /// 이력 입력 파일 (JSON, git log --numstat, p4 filelog)
+    #[arg(long)]
     pub input: PathBuf,
-    /// Optional format override: `"auto"`, `"json"`, `"git"`, or `"p4"`.
+    /// 입력 형식: auto, json, git, p4
+    #[arg(long, default_value = "auto")]
     pub format: String,
+    /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
+    #[arg(long, value_name = "PREFIX")]
     pub strip_prefix: Vec<String>,
-    /// Optional repository root used to discover `OWNERS` files per directory.
+    /// 폴더마다 OWNERS 파일을 찾을 저장소 루트
+    #[arg(long)]
     pub owners_root: Option<PathBuf>,
-    /// Optional existing `repo-atlas-metrics/1` file to merge into (preserving profile section).
+    /// 이 지표 사이드카에 합쳐 쓴다 (profile은 그대로 둠)
+    #[arg(long)]
     pub merge: Option<PathBuf>,
+    /// 쓸 사이드카 파일
+    #[arg(short, long)]
     pub out: PathBuf,
 }
 
-/// Which atlas functions each test ran, from `llvm-cov export` JSON or the generic JSON: the
-/// `--test id=file` files, and `--input`, a file or a folder of `*.json` files named by test.
-pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Failure> {
-    let atlas = crate::read_checked(&args.atlas)?;
-    let forced = match args.format.as_str() {
-        "" | "auto" => None,
-        f @ ("json" | "llvm-cov") => Some(f == "llvm-cov"),
-        f => return Err(anyhow!("--format {f}: auto, json, llvm-cov 중 하나").into()),
-    };
+pub(super) fn run(command: crate::IngestCommand) -> Result<String, Failure> {
+    use crate::IngestCommand;
+    match command {
+        IngestCommand::Coverage(args) => run_ingest_coverage(args),
+        IngestCommand::Profile(args) => run_ingest_profile(args),
+        IngestCommand::History(args) => run_ingest_history(args),
+    }
+}
+
+fn coverage_inputs(args: &IngestCoverageArgs) -> Result<Vec<(Option<&str>, PathBuf)>, Failure> {
     // (test id from the command line, file)
     let mut inputs: Vec<(Option<&str>, PathBuf)> = Vec::new();
     let both = |(id, file): &(&str, &str)| !id.is_empty() && !file.is_empty();
@@ -81,21 +111,42 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
     if inputs.is_empty() {
         return Err(anyhow!("커버리지 입력 없음: --test 아이디=파일 또는 --input을 주세요").into());
     }
+    Ok(inputs)
+}
+
+fn coverage_records(
+    path: &Path,
+    forced: Option<bool>,
+) -> Result<(&'static str, Vec<CovDoc>), Failure> {
+    let shown = path.display();
+    let mut doc: CovDoc = serde_json::from_str(&read_text(path)?)
+        .with_context(|| format!("{shown}: 커버리지 JSON 형식 오류"))?;
+    let llvm = forced.unwrap_or(doc.data.is_some());
+    let list = match (if llvm { &mut doc.data } else { &mut doc.tests }).take() {
+        Some(list) => list,
+        None if !llvm && doc.functions.is_some() => vec![doc],
+        None if llvm => return Err(anyhow!("{shown}: llvm-cov export(data)가 아님").into()),
+        None => return Err(anyhow!("{shown}: tests나 functions가 없음").into()),
+    };
+    Ok((if llvm { "llvm-cov" } else { "json" }, list))
+}
+
+/// Which atlas functions each test ran, from `llvm-cov export` JSON or the generic JSON: the
+/// `--test id=file` files, and `--input`, a file or a folder of `*.json` files named by test.
+pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Failure> {
+    let atlas = crate::read_checked(&args.atlas)?;
+    let forced = match args.format.as_str() {
+        "" | "auto" => None,
+        f @ ("json" | "llvm-cov") => Some(f == "llvm-cov"),
+        f => return Err(anyhow!("--format {f}: auto, json, llvm-cov 중 하나").into()),
+    };
+    let inputs = coverage_inputs(&args)?;
     let ix = AtlasIndex::build(&atlas);
     let (mut stats, mut sources) = (MetricsIngestStats::default(), BTreeSet::new());
     let mut tests: BTreeMap<String, (CoverageTestEntry, BTreeSet<&str>)> = BTreeMap::new();
     for (cli_id, path) in inputs {
-        let shown = path.display();
-        let mut doc: CovDoc = serde_json::from_str(&read_text(&path)?)
-            .with_context(|| format!("{shown}: 커버리지 JSON 형식 오류"))?;
-        let llvm = forced.unwrap_or(doc.data.is_some());
-        let list = match (if llvm { &mut doc.data } else { &mut doc.tests }).take() {
-            Some(list) => list,
-            None if !llvm && doc.functions.is_some() => vec![doc],
-            None if llvm => return Err(anyhow!("{shown}: llvm-cov export(data)가 아님").into()),
-            None => return Err(anyhow!("{shown}: tests나 functions가 없음").into()),
-        };
-        sources.insert(if llvm { "llvm-cov" } else { "json" });
+        let (source, list) = coverage_records(&path, forced)?;
+        sources.insert(source);
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
         for t in list {
             let id =
@@ -139,16 +190,10 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
     finish(&args.out, &sidecar, summary)
 }
 
-/// Share per atlas function, from `perf report --stdio`, folded stacks (`a;b;c count`), a
-/// `dhat-heap.json` (share of the bytes allocated) or the generic JSON, into the metrics sidecar;
-/// a `--merge` file keeps its history part.
-pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
-    let atlas = crate::read_checked(&args.atlas)?;
-    let mut sidecar = load_metrics(args.merge.as_deref())?;
-    let text = read_text(&args.input)?;
+fn profile_format<'a>(format: &'a str, text: &str) -> Result<&'a str, Failure> {
     let head = text.trim_start();
     let stacked = |l: &str| folded_row(l).is_some_and(|(frames, _, _)| frames.len() > 1);
-    let format = match args.format.as_str() {
+    let format = match format {
         "" | "auto" if head.starts_with('{') && text.contains("\"dhatFileVersion\"") => "dhat",
         "" | "auto" if head.starts_with(['{', '[']) => "json",
         "" | "auto" if text.lines().any(stacked) => "folded",
@@ -156,22 +201,10 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
         f @ ("json" | "perf" | "folded" | "dhat") => f,
         f => return Err(anyhow!("--format {f}: auto, json, perf, folded, dhat 중 하나").into()),
     };
-    let ix = AtlasIndex::build(&atlas);
-    let strip = &args.strip_prefix;
-    let (rows, totals): (Vec<Row>, _) = match format {
-        "perf" => {
-            let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
-            let rows = text.lines().filter_map(perf_row);
-            (rows.map(row).collect(), HashMap::new())
-        }
-        "folded" => stack_rows(&ix, strip, text.lines().filter_map(folded_row), false),
-        "dhat" => stack_rows(&ix, strip, dhat_stacks(&text)?.into_iter(), true),
-        _ => {
-            let row = |e: ProfileEntry| (ix.find(&e.at, strip), e.at.label(), e.metric);
-            let rows = json_list(&text, "entries")?.into_iter();
-            (rows.map(row).collect(), HashMap::new())
-        }
-    };
+    Ok(format)
+}
+
+fn merge_profile(sidecar: &mut MetricsSidecar, rows: Vec<Row<'_>>) -> MetricsIngestStats {
     let mut stats = MetricsIngestStats::default();
     sidecar.profile.clear();
     for (fns, what, m) in rows {
@@ -191,6 +224,34 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
             sum.ambiguous |= fns.len() > 1;
         }
     }
+    stats
+}
+
+/// Share per atlas function, from `perf report --stdio`, folded stacks (`a;b;c count`), a
+/// `dhat-heap.json` (share of the bytes allocated) or the generic JSON, into the metrics sidecar;
+/// a `--merge` file keeps its history part.
+pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
+    let atlas = crate::read_checked(&args.atlas)?;
+    let mut sidecar = load_metrics(args.merge.as_deref())?;
+    let text = read_text(&args.input)?;
+    let format = profile_format(&args.format, &text)?;
+    let ix = AtlasIndex::build(&atlas);
+    let strip = &args.strip_prefix;
+    let (rows, totals): (Vec<Row>, _) = match format {
+        "perf" => {
+            let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
+            let rows = text.lines().filter_map(perf_row);
+            (rows.map(row).collect(), HashMap::new())
+        }
+        "folded" => stack_rows(&ix, strip, text.lines().filter_map(folded_row), false),
+        "dhat" => stack_rows(&ix, strip, dhat_stacks(&text)?.into_iter(), true),
+        _ => {
+            let row = |e: ProfileEntry| (ix.find(&e.at, strip), e.at.label(), e.metric);
+            let rows = json_list(&text, "entries")?.into_iter();
+            (rows.map(row).collect(), HashMap::new())
+        }
+    };
+    let stats = merge_profile(&mut sidecar, rows);
     for (id, pct) in totals {
         sidecar.profile.entry(id.into()).or_default().total_pct = Some(pct);
     }
@@ -708,10 +769,7 @@ fn skeleton(sig: &str) -> String {
         .replace("::::", "::")
 }
 
-/// A demangled Rust symbol as the path of its function: without the hash at its end
-/// (`::h0123456789abcdef`) or the closures inside the function (`::{{closure}}`, `::{closure#0}`),
-/// and with a qualified method on its type (`<T as Trait>::f` or `<T>::f` -> `T::f`).
-fn rust_path(sig: &str) -> String {
+fn rust_function_name(sig: &str) -> &str {
     let hashed = sig.rsplit_once("::h").filter(|(_, hash)| {
         hash.len() == 16
             && hash
@@ -724,7 +782,14 @@ fn rust_path(sig: &str) -> String {
     {
         s = path;
     }
-    let mut s = s.to_string();
+    s
+}
+
+/// A demangled Rust symbol as the path of its function: without the hash at its end
+/// (`::h0123456789abcdef`) or the closures inside the function (`::{{closure}}`, `::{closure#0}`),
+/// and with a qualified method on its type (`<T as Trait>::f` or `<T>::f` -> `T::f`).
+fn rust_path(sig: &str) -> String {
+    let mut s = rust_function_name(sig).to_string();
     let mut from = 0;
     while let Some(open) = s[from..].find('<').map(|k| from + k) {
         from = open + 1;

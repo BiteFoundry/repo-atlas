@@ -73,27 +73,7 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
         )));
     };
     if let Some(list) = &a.changed_files {
-        let text = if list.as_os_str() == "-" {
-            let mut s = String::new();
-            std::io::stdin()
-                .read_to_string(&mut s)
-                .context("표준 입력 읽기 실패")?;
-            s
-        } else {
-            std::fs::read_to_string(list)
-                .with_context(|| format!("{} 읽기 실패", list.display()))?
-        };
-        let functions = &head.base.functions;
-        let indexed: HashSet<&str> = functions.iter().map(|f| f.file.as_str()).collect();
-        for line in text.lines().map(str::trim) {
-            let file = line.replace('\\', "/");
-            let file = file.strip_prefix("./").unwrap_or(&file);
-            if !line.is_empty() && !line.starts_with('#') && !indexed.contains(file) {
-                eprintln!(
-                    "WARN  {file}: 색인된 함수가 없는 파일. 이 파일의 변경은 delta에 들어가지 않음"
-                );
-            }
-        }
+        check_changed_files(list, &head)?;
     }
     if base.no_code == Some(true) {
         // compared as the base was stored, so an unchanged function is not a change
@@ -114,6 +94,30 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
         start.elapsed().as_secs_f64()
     ));
     stdout.write_all(s.as_bytes()).context("출력 실패")?;
+    Ok(())
+}
+
+fn check_changed_files(list: &Path, head: &atlas_model::Atlas) -> anyhow::Result<()> {
+    let text = if list.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .context("표준 입력 읽기 실패")?;
+        s
+    } else {
+        std::fs::read_to_string(list).with_context(|| format!("{} 읽기 실패", list.display()))?
+    };
+    let functions = &head.base.functions;
+    let indexed: HashSet<&str> = functions.iter().map(|f| f.file.as_str()).collect();
+    for line in text.lines().map(str::trim) {
+        let file = line.replace('\\', "/");
+        let file = file.strip_prefix("./").unwrap_or(&file);
+        if !line.is_empty() && !line.starts_with('#') && !indexed.contains(file) {
+            eprintln!(
+                "WARN  {file}: 색인된 함수가 없는 파일. 이 파일의 변경은 delta에 들어가지 않음"
+            );
+        }
+    }
     Ok(())
 }
 

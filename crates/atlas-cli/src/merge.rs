@@ -110,9 +110,22 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
     }
     let existing_fns = function_ids(&cpp.atlas.base.functions);
     let mut bridges = BridgeEdges::new(&tcl.atlas);
-    let mut commands = Vec::new();
-    let mut existing_cmds = HashSet::new();
+    let (tests, commands) = resolve_tcl_bridges(cpp, tcl, &existing_fns, &mut bridges);
+    if !tests.is_empty() {
+        let dest = cpp.atlas.tests.get_or_insert_with(Vec::new);
+        extend_unique(dest, tests, |t| t.identity_key().into_owned());
+    }
+    merge_connected(&mut cpp.atlas, &tcl.atlas, bridges.edges, commands);
+}
 
+type TclTarget = (String, &'static str, bool);
+
+fn resolve_tcl_bridges(
+    cpp: &atlas_cpp::Built,
+    tcl: &atlas_tcl::Built,
+    existing_fns: &HashSet<&str>,
+    bridges: &mut BridgeEdges<'_>,
+) -> (Vec<Test>, Vec<Command>) {
     // Index C/C++ Tcl command registrations and subcommands.
     let mut cmds_by_name: HashMap<&str, Vec<&atlas_cpp::tcl_bridge::TclCommand>> = HashMap::new();
     for cmd in &cpp.tcl.commands {
@@ -129,28 +142,27 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
             .extend(sc.target_ids.iter().map(String::as_str));
     }
 
-    let resolve_c_targets =
-        |name: &str, first_arg: Option<&str>| -> Vec<(String, &'static str, bool)> {
-            if let Some(sub) = first_arg
-                && let Some(targets) = subcmds.get(&(name, sub))
-                && !targets.is_empty()
-            {
-                return targets
-                    .iter()
-                    .map(|t| ((*t).to_string(), "tcl subcommand", true))
-                    .collect();
-            }
-            let Some(regs) = cmds_by_name.get(name) else {
-                return Vec::new();
-            };
-            let ambiguous = regs.len() > 1;
-            regs.iter()
-                .map(|r| match &r.swig_target_id {
-                    Some(target) => (target.clone(), "swig tcl", true),
-                    None => (r.handler_id.clone(), "tcl command", ambiguous),
-                })
-                .collect()
+    let resolve_c_targets = |name: &str, first_arg: Option<&str>| -> Vec<TclTarget> {
+        if let Some(sub) = first_arg
+            && let Some(targets) = subcmds.get(&(name, sub))
+            && !targets.is_empty()
+        {
+            return targets
+                .iter()
+                .map(|t| ((*t).to_string(), "tcl subcommand", true))
+                .collect();
+        }
+        let Some(regs) = cmds_by_name.get(name) else {
+            return Vec::new();
         };
+        let ambiguous = regs.len() > 1;
+        regs.iter()
+            .map(|r| match &r.swig_target_id {
+                Some(target) => (target.clone(), "swig tcl", true),
+                None => (r.handler_id.clone(), "tcl command", ambiguous),
+            })
+            .collect()
+    };
 
     // 0. Static Tcl test scripts -> the C/C++ handlers of the commands they invoke (C7).
     let mut tests = Vec::new();
@@ -199,6 +211,19 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
         }
     }
 
+    let commands = tk_commands(tcl, existing_fns, resolve_c_targets);
+    native_to_tcl(cpp, tcl, existing_fns, bridges, resolve_c_targets);
+    (tests, commands)
+}
+
+fn tk_commands(
+    tcl: &atlas_tcl::Built,
+    existing_fns: &HashSet<&str>,
+    resolve_c_targets: impl Fn(&str, Option<&str>) -> Vec<TclTarget>,
+) -> Vec<Command> {
+    let mut commands = Vec::new();
+    let mut existing_cmds = HashSet::new();
+
     // 2. Tk UI -> C/C++ command entry points.
     for ui in &tcl.export.unresolved_ui_commands {
         let targets = resolve_c_targets(&ui.cmd_name, ui.first_arg.as_deref());
@@ -225,6 +250,16 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
         }
     }
 
+    commands
+}
+
+fn native_to_tcl(
+    cpp: &atlas_cpp::Built,
+    tcl: &atlas_tcl::Built,
+    existing_fns: &HashSet<&str>,
+    bridges: &mut BridgeEdges<'_>,
+    resolve_c_targets: impl Fn(&str, Option<&str>) -> Vec<TclTarget>,
+) {
     // 3. C/C++ Tcl_Eval* / Tcl_EvalFile -> Tcl procs & scripts.
     for eval in &cpp.tcl.evals {
         if !existing_fns.contains(eval.caller_id.as_str()) {
@@ -276,11 +311,6 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
             }
         }
     }
-    if !tests.is_empty() {
-        let dest = cpp.atlas.tests.get_or_insert_with(Vec::new);
-        extend_unique(dest, tests, |t| t.identity_key().into_owned());
-    }
-    merge_connected(&mut cpp.atlas, &tcl.atlas, bridges.edges, commands);
 }
 
 fn match_script<'a>(raw: &str, scripts: &'a HashMap<String, String>) -> Option<&'a str> {
@@ -622,9 +652,17 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
 
     let existing_fns = function_ids(&cpp.atlas.base.functions);
     let mut bridges = BridgeEdges::new(&py.atlas);
-    let mut commands = Vec::new();
-    let mut existing_cmds = HashSet::new();
+    let commands = python_to_native(cpp, &py, &existing_fns, &mut bridges);
+    native_to_python(cpp, &py, &existing_fns, &mut bridges);
+    merge_connected(&mut cpp.atlas, &py.atlas, bridges.edges, commands);
+}
 
+fn python_to_native(
+    cpp: &atlas_cpp::Built,
+    py: &atlas_py::Built,
+    existing_fns: &HashSet<&str>,
+    bridges: &mut BridgeEdges<'_>,
+) -> Vec<Command> {
     // Index CPython / pybind11 bindings by (module, class_name, py_name).
     let mut bindings: HashMap<(&str, Option<&str>, &str), Vec<&atlas_cpp::py_bridge::PyBinding>> =
         HashMap::new();
@@ -638,14 +676,6 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
             .or_default()
             .push(b);
     }
-    let mut exports_by_sym: HashMap<&str, Vec<&str>> = HashMap::new();
-    for ex in &cpp.py.c_exports {
-        exports_by_sym
-            .entry(ex.symbol.as_str())
-            .or_default()
-            .push(ex.target_id.as_str());
-    }
-
     let resolve_binding =
         |module: &str, class_name: Option<&str>, attr: &str| -> Vec<(String, String, bool)> {
             let mut found = Vec::new();
@@ -693,29 +723,9 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
         }
     }
 
-    // 2. Python -> C/C++ ctypes calls.
-    for call in &py.export.ctypes_calls {
-        if let Some(targets) = exports_by_sym.get(call.symbol.as_str()) {
-            for &to in targets {
-                if existing_fns.contains(to) {
-                    bridges.push(
-                        &call.from_id,
-                        Edge {
-                            from: call.from_id.clone(),
-                            to: to.to_string(),
-                            kind: EdgeKind::Call,
-                            cond: None,
-                            via: Some("ctypes".into()),
-                            conf: Some(Confidence::Inferred),
-                            ctx: None,
-                            sites: None,
-                            candidates: None,
-                        },
-                    );
-                }
-            }
-        }
-    }
+    ctypes_calls(cpp, py, existing_fns, bridges);
+    let mut commands = Vec::new();
+    let mut existing_cmds = HashSet::new();
 
     // 3. Python UI -> C/C++ bindings.
     for ui in &py.export.unresolved_ui_commands {
@@ -745,6 +755,54 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
         }
     }
 
+    commands
+}
+
+fn ctypes_calls(
+    cpp: &atlas_cpp::Built,
+    py: &atlas_py::Built,
+    existing_fns: &HashSet<&str>,
+    bridges: &mut BridgeEdges<'_>,
+) {
+    let mut exports_by_sym: HashMap<&str, Vec<&str>> = HashMap::new();
+    for ex in &cpp.py.c_exports {
+        exports_by_sym
+            .entry(ex.symbol.as_str())
+            .or_default()
+            .push(ex.target_id.as_str());
+    }
+
+    // 2. Python -> C/C++ ctypes calls.
+    for call in &py.export.ctypes_calls {
+        if let Some(targets) = exports_by_sym.get(call.symbol.as_str()) {
+            for &to in targets {
+                if existing_fns.contains(to) {
+                    bridges.push(
+                        &call.from_id,
+                        Edge {
+                            from: call.from_id.clone(),
+                            to: to.to_string(),
+                            kind: EdgeKind::Call,
+                            cond: None,
+                            via: Some("ctypes".into()),
+                            conf: Some(Confidence::Inferred),
+                            ctx: None,
+                            sites: None,
+                            candidates: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn native_to_python(
+    cpp: &atlas_cpp::Built,
+    py: &atlas_py::Built,
+    existing_fns: &HashSet<&str>,
+    bridges: &mut BridgeEdges<'_>,
+) {
     // 4. C/C++ embedded Python calls -> Python functions.
     for embed in &cpp.py.embeds {
         if !existing_fns.contains(embed.caller_id.as_str()) {
@@ -774,5 +832,4 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
             );
         }
     }
-    merge_connected(&mut cpp.atlas, &py.atlas, bridges.edges, commands);
 }
