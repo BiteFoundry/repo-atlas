@@ -183,39 +183,41 @@ pub(super) fn seed_body_param_locals<'a, F: Fn(usize) -> Option<usize>>(
             *facts_visited += 1;
             match &b.pat {
                 BindPat::Single(p) => {
-                    if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
-                        let mut tuples = Vec::new();
-                        collect_tuple_branches(&b.init, &mut tuples);
-                        if tuples.is_empty() {
-                            let vals = eval_param_expr(
-                                d,
-                                &b.init,
-                                None,
-                                &ParamEvalEnv {
-                                    local_vals: &local_vals,
-                                    local_tuple_vals: &local_tuple_vals,
-                                    closure_idx_by_at: &body.closure_by_at,
-                                    passthrough_params,
-                                },
-                                0,
-                            );
-                            if !vals.is_empty() {
-                                let entry = local_vals.entry(lsym).or_default();
-                                for v in vals {
-                                    lchanged |= entry.insert(v);
-                                }
-                            }
-                        } else {
-                            lchanged |= seed_tuple_slots(
-                                d,
-                                lsym,
-                                tuples,
-                                &local_vals,
-                                &mut local_tuple_vals,
-                                &body.closure_by_at,
-                                passthrough_params,
-                            );
-                        }
+                    let Some(lsym) = local_key_at(ctx, body.doc, *p) else {
+                        continue;
+                    };
+                    let mut tuples = Vec::new();
+                    collect_tuple_branches(&b.init, &mut tuples);
+                    if !tuples.is_empty() {
+                        lchanged |= seed_tuple_slots(
+                            d,
+                            lsym,
+                            tuples,
+                            &local_vals,
+                            &mut local_tuple_vals,
+                            &body.closure_by_at,
+                            passthrough_params,
+                        );
+                        continue;
+                    }
+                    let vals = eval_param_expr(
+                        d,
+                        &b.init,
+                        None,
+                        &ParamEvalEnv {
+                            local_vals: &local_vals,
+                            local_tuple_vals: &local_tuple_vals,
+                            closure_idx_by_at: &body.closure_by_at,
+                            passthrough_params,
+                        },
+                        0,
+                    );
+                    if vals.is_empty() {
+                        continue;
+                    }
+                    let entry = local_vals.entry(lsym).or_default();
+                    for v in vals {
+                        lchanged |= entry.insert(v);
                     }
                 }
                 BindPat::Tuple(elems) => {

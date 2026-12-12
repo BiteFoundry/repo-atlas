@@ -194,9 +194,35 @@ fn enclosing_commands<'s>(
     (outer, head)
 }
 
+// Every path from a `Parser` down to the enum, or the binary and the names the arms give.
+fn command_paths(
+    env: &ArmEnv<'_, '_>,
+    first: Option<&crate::syntax::Variant>,
+    tail: Vec<String>,
+) -> Vec<Vec<String>> {
+    let tops = first
+        .and_then(|v| env.tree.tops(v))
+        .filter(|p| !p.is_empty());
+    let Some(tops) = tops else {
+        let mut words = vec![env.bin.clone()];
+        words.extend(tail);
+        return vec![words];
+    };
+    let mut lists = Vec::new();
+    for (top, path) in tops {
+        let mut words = vec![top.clone().unwrap_or_else(|| env.bin.clone())];
+        words.extend(path.iter().cloned());
+        words.extend(tail.iter().cloned());
+        if !lists.contains(&words) {
+            lists.push(words);
+        }
+    }
+    lists
+}
+
 /// Stage 7c: the commands the arms pick, one per path from the top of the command line.
 fn derive_picks<'s>(env: &ArmEnv<'s, '_>, named: &[NamedArm<'s>], picks: &mut Vec<Pick<'s>>) {
-    let (tree, doc, bin) = (env.tree, env.doc, &env.bin);
+    let (tree, doc) = (env.tree, env.doc);
     for (a, alts) in named {
         // the arm that holds further subcommands is not a command of its own
         if named
@@ -226,32 +252,8 @@ fn derive_picks<'s>(env: &ArmEnv<'s, '_>, named: &[NamedArm<'s>], picks: &mut Ve
             }
             let mut tail = outer.clone();
             tail.extend(names.iter().cloned());
-            // every path from a `Parser` down to the enum (one per parent when an enum is
-            // used under several); without one, the binary and the names the arms give
-            let tops = head
-                .unwrap_or_else(|| picked.first().copied())
-                .and_then(|v| tree.tops(v))
-                .filter(|p| !p.is_empty());
-            let lists: Vec<Vec<String>> = match tops {
-                Some(tops) => {
-                    let mut lists: Vec<Vec<String>> = Vec::new();
-                    for (top, path) in tops {
-                        let mut words = vec![top.clone().unwrap_or_else(|| bin.clone())];
-                        words.extend(path.iter().cloned());
-                        words.extend(tail.iter().cloned());
-                        if !lists.contains(&words) {
-                            lists.push(words);
-                        }
-                    }
-                    lists
-                }
-                None => {
-                    let mut words = vec![bin.clone()];
-                    words.extend(tail);
-                    vec![words]
-                }
-            };
-            for words in lists {
+            let first = head.unwrap_or_else(|| picked.first().copied());
+            for words in command_paths(env, first, tail) {
                 picks.push(Pick {
                     doc,
                     arm: a,

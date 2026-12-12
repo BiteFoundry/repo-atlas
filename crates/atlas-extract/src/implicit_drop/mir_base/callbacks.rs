@@ -108,6 +108,17 @@ pub(super) fn solve_callbacks<'a>(groups: &[Vec<CallbackRule<'a>>]) -> HashMap<C
     }
 }
 
+fn callback_payload(operand: &str) -> Option<&str> {
+    if let Some((cast, _)) = operand.split_once(" (PointerCoercion(Unsize,") {
+        return Some(cast.split_once(" as ")?.0);
+    }
+    if operand.starts_with("std::option::Option::") {
+        let (_, callee, args) = split_mir_call(operand)?;
+        return args.first().copied().filter(|_| callee.ends_with("::Some"));
+    }
+    Some(operand)
+}
+
 // Trace single-definition temporaries through the ownership operations rustc
 // uses to pass a callback. Closure aggregates and capture projections agree on
 // field positions. Rustc can print aggregate field names in a different order.
@@ -120,19 +131,12 @@ fn callback_origin<'a>(
     mut operand: &'a str,
 ) -> Option<Callback<'a>> {
     for _ in 0..=defs.len() {
-        if let Some((cast, _)) = operand.split_once(" (PointerCoercion(Unsize,") {
-            operand = cast.split_once(" as ")?.0;
-        } else if operand.starts_with("std::option::Option::") {
-            let (_, callee, args) = split_mir_call(operand)?;
-            operand = *args.first().filter(|_| callee.ends_with("::Some"))?;
-        }
+        operand = callback_payload(operand)?;
         if operand.starts_with("{closure@") || operand.starts_with("const ZeroSized: {closure@") {
             return Some(Callback::Closure(target, closure_type(operand)?));
         }
         let operand_place = operand_place(operand);
-        if let Some(field) = capture_field(operand_place)
-            && let Some(body) = body
-        {
+        if let (Some(field), Some(body)) = (capture_field(operand_place), body) {
             return Some(Callback::Capture(target, body, field));
         }
         let id = callback_local(operand_place)?;

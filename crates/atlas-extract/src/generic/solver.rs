@@ -284,6 +284,52 @@ impl<'c, 'a> An<'c, 'a> {
         changed
     }
 
+    fn prepare_calls(
+        &mut self,
+        sites: &mut [DynSite],
+    ) -> (Vec<Contrib>, Vec<usize>, Vec<Option<DynPre>>) {
+        let ctx = self.ctx;
+        let ix = ctx.ix;
+        // call sites of functions with type parameters
+        // each document's calls on their own, on several threads; put together in document order
+        let per_doc = atlas_common::par::map(
+            ix.documents.len(),
+            |di| ix.documents[di].refs.len(),
+            |di| self.doc_contribs(di),
+        );
+        let mut contribs: Vec<Contrib> = Vec::new();
+        let mut tops: Vec<usize> = Vec::new();
+        for (c, t) in per_doc {
+            contribs.extend(c);
+            tops.extend(t);
+        }
+        for f in 0..ctx.defs.len() {
+            if self.fns[f].as_ref().is_some_and(|fi| fi.foreign_trait) {
+                tops.push(f);
+            }
+        }
+
+        // trait calls
+        for site in sites.iter_mut() {
+            self.narrow_trait_args(site);
+            if let Some(&(doc, at)) = ctx
+                .symbol_at(site.doc, site.at)
+                .and_then(|sym| self.def_loc.get(sym))
+                && let Some(sig) = ctx.syntax[doc].as_ref().and_then(|syn| syn.fn_sig_at(at))
+                && sig.inputs.first().is_some_and(|i| i.is_self)
+                && let Some(raw) = &sig.output
+            {
+                let ty = self.resolve(raw, doc, at, None, &HashMap::new(), 0);
+                if ty.contains_dyn() {
+                    self.dyn_return_sites
+                        .insert((site.doc, site.at), (site.clone(), ty));
+                }
+            }
+        }
+        let pres: Vec<Option<DynPre>> = sites.iter().map(|s| self.dyn_pre(s)).collect();
+        (contribs, tops, pres)
+    }
+
     fn converge(
         &mut self,
         contribs: &[Contrib],
@@ -331,50 +377,13 @@ impl<'c, 'a> Solver<'c, 'a> {
         sites: &mut [DynSite],
     ) -> (Self, Vec<Option<HashSet<usize>>>) {
         let SiteInputs { ctx, members, .. } = *input;
-        let ix = ctx.ix;
         let mut an = An::new(ctx, members);
         let holders = an.collect_holder_fields();
         let mut holder_writes = Vec::new();
         let mut flow = an.collect_dyn_flow(input, &mut holder_writes);
         an.collect_instance_flow(input, &holders, &holder_writes, &mut flow);
 
-        // call sites of functions with type parameters
-        // each document's calls on their own, on several threads; put together in document order
-        let per_doc = atlas_common::par::map(
-            ix.documents.len(),
-            |di| ix.documents[di].refs.len(),
-            |di| an.doc_contribs(di),
-        );
-        let mut contribs: Vec<Contrib> = Vec::new();
-        let mut tops: Vec<usize> = Vec::new();
-        for (c, t) in per_doc {
-            contribs.extend(c);
-            tops.extend(t);
-        }
-        for f in 0..ctx.defs.len() {
-            if an.fns[f].as_ref().is_some_and(|fi| fi.foreign_trait) {
-                tops.push(f);
-            }
-        }
-
-        // trait calls
-        for site in sites.iter_mut() {
-            an.narrow_trait_args(site);
-            if let Some(&(doc, at)) = ctx
-                .symbol_at(site.doc, site.at)
-                .and_then(|sym| an.def_loc.get(sym))
-                && let Some(sig) = ctx.syntax[doc].as_ref().and_then(|syn| syn.fn_sig_at(at))
-                && sig.inputs.first().is_some_and(|i| i.is_self)
-                && let Some(raw) = &sig.output
-            {
-                let ty = an.resolve(raw, doc, at, None, &HashMap::new(), 0);
-                if ty.contains_dyn() {
-                    an.dyn_return_sites
-                        .insert((site.doc, site.at), (site.clone(), ty));
-                }
-            }
-        }
-        let pres: Vec<Option<DynPre>> = sites.iter().map(|s| an.dyn_pre(s)).collect();
+        let (contribs, tops, pres) = an.prepare_calls(sites);
 
         let converged = an.converge(&contribs, &tops, sites, &pres, &flow);
         // Keep direct parameter dispatch on the existing call-context path. Whole-graph input

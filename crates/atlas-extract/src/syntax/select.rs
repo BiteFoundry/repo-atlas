@@ -65,28 +65,27 @@ fn parse_select_body(input: syn::parse::ParseStream) -> syn::Result<syn::Expr> {
 }
 
 fn parse_branch_expr(input: syn::parse::ParseStream) -> syn::Result<syn::Expr> {
-    let expr = if input.peek(syn::token::Brace) {
-        syn::Expr::Block(input.parse()?)
+    if input.peek(syn::token::Brace) {
+        input.parse().map(syn::Expr::Block)
     } else if input.peek(syn::Token![if]) {
-        syn::Expr::If(input.parse()?)
+        input.parse().map(syn::Expr::If)
     } else if input.peek(syn::Token![match]) {
-        syn::Expr::Match(input.parse()?)
+        input.parse().map(syn::Expr::Match)
     } else if input.peek(syn::Token![loop]) {
-        syn::Expr::Loop(input.parse()?)
+        input.parse().map(syn::Expr::Loop)
     } else if input.peek(syn::Token![while]) {
-        syn::Expr::While(input.parse()?)
+        input.parse().map(syn::Expr::While)
     } else if input.peek(syn::Token![for]) {
-        syn::Expr::ForLoop(input.parse()?)
+        input.parse().map(syn::Expr::ForLoop)
     } else if input.peek(syn::Token![unsafe]) && input.peek2(syn::token::Brace) {
-        syn::Expr::Unsafe(input.parse()?)
+        input.parse().map(syn::Expr::Unsafe)
     } else if input.peek(syn::Token![async])
         && (input.peek2(syn::token::Brace) || input.peek2(syn::Token![move]))
     {
-        syn::Expr::Async(input.parse()?)
+        input.parse().map(syn::Expr::Async)
     } else {
-        input.parse()?
-    };
-    Ok(expr)
+        input.parse()
+    }
 }
 
 fn fallback(input: syn::parse::ParseStream) -> syn::Result<Option<SelectArm>> {
