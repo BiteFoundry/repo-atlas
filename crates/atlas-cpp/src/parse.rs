@@ -692,10 +692,39 @@ pub fn detect_resource_dir() -> Option<PathBuf> {
     .clone()
 }
 
+/// Rewrites repo-internal include flags to the canonical spelling used by `OverlayVfs::prepare`
+/// so Clang's string-matched `-ivfsoverlay` still matches Windows 8.3 short paths (`RUNNER~1`).
+fn normalize_overlay_include_args(args: &mut [String], scope: &Scope) {
+    const OPTS: &[&str] = &["-I", "-isystem", "-iquote", "-idirafter", "-include"];
+    let rewrite = |raw: &str| -> Option<String> {
+        let norm = scope.normalize(Path::new(raw));
+        crate::paths::relative_to(&scope.root, &norm)?;
+        Some(norm.to_string_lossy().replace('\\', "/"))
+    };
+    let mut i = 0;
+    while i < args.len() {
+        if OPTS.contains(&args[i].as_str()) && i + 1 < args.len() {
+            if let Some(norm) = rewrite(&args[i + 1]) {
+                args[i + 1] = norm;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = args[i].strip_prefix("-I")
+            && !rest.is_empty()
+            && let Some(norm) = rewrite(rest)
+        {
+            args[i] = format!("-I{norm}");
+        }
+        i += 1;
+    }
+}
+
 /// Clang arguments including transient tail flags (such as `-ivfsoverlay`) for actual invocation.
 pub fn clang_args_with_tail(unit: &Unit, scope: &Scope) -> Vec<String> {
     let mut args = clang_args_for_scope(unit, scope);
     if let Some(vfs) = &scope.vfs_overlay {
+        normalize_overlay_include_args(&mut args, scope);
         args.push("-ivfsoverlay".into());
         args.push(vfs.to_string_lossy().into_owned());
         if !is_c(&unit.file, &args) && uses_default_cxx_stdlib(&args) {

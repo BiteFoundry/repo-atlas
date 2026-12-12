@@ -176,22 +176,48 @@ fn source_type(
     Some(sym)
 }
 
+fn rustc_host() -> Option<&'static str> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let out = std::process::Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        std::str::from_utf8(&out.stdout)
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .map(|h| h.trim().to_string())
+    })
+    .as_deref()
+}
+
 /// MIR spells the defining library target even when Cargo gives the dependency another alias.
 fn dependency_roots(
     (root, req): (&std::path::Path, &crate::workspace::FeatureRequest),
 ) -> Option<std::collections::HashSet<(String, String)>> {
-    let mut cmd = std::process::Command::new("cargo");
-    cmd.current_dir(root)
-        .args(["metadata", "--format-version=1", "--offline", "--locked"])
-        .args(req.all_features.then_some("--all-features"))
-        .args(req.no_default_features.then_some("--no-default-features"));
-    if !req.features.is_empty() {
-        cmd.arg("--features").arg(req.features.join(","));
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let locked = root.join("Cargo.lock").is_file();
+    let host = rustc_host();
+    let run = |offline: bool| {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.current_dir(root)
+            .args(["metadata", "--format-version=1"])
+            .args(offline.then_some("--offline"))
+            .args(locked.then_some("--locked"))
+            .args(req.all_features.then_some("--all-features"))
+            .args(req.no_default_features.then_some("--no-default-features"));
+        if let Some(host) = host {
+            cmd.args(["--filter-platform", host]);
+        }
+        if !req.features.is_empty() {
+            cmd.arg("--features").arg(req.features.join(","));
+        }
+        cmd.output().ok().filter(|o| o.status.success())
+    };
+    let out = run(true).or_else(|| run(false))?;
     let metadata = crate::Workspace::from_metadata(std::str::from_utf8(&out.stdout).ok()?).ok()?;
     let mut roots = std::collections::HashSet::new();
     for pkg in metadata.packages {
