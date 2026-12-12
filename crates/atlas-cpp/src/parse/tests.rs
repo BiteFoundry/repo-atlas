@@ -1,0 +1,493 @@
+use super::*;
+
+/// Parses `source` as the only file of a repository, with real libclang.
+fn parse_source(name: &str, source: &str) -> Tu {
+    crate::libclang_available().expect("libclang");
+    let dir = std::env::temp_dir().join(format!("atlas-cpp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("a.cpp");
+    std::fs::write(&file, source).expect("write source");
+    let root = std::fs::canonicalize(&dir).expect("canonical");
+    let scope = Scope {
+        root: root.clone(),
+        ..Scope::default()
+    };
+    let file = std::fs::canonicalize(&file).expect("canonical source");
+    let u = Unit {
+        args: vec![
+            "clang++".into(),
+            "-std=c++17".into(),
+            "-c".into(),
+            file.display().to_string(),
+        ],
+        file,
+        dir: root,
+        outputs: Vec::new(),
+    };
+    let tu = {
+        let _guard = crate::lock();
+        Parser::new().expect("libclang").parse(&u, &scope)
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+    tu
+}
+
+fn def<'a>(tu: &'a Tu, name: &str) -> &'a Def {
+    tu.defs
+        .iter()
+        .find(|d| {
+            [&d.scope[..], std::slice::from_ref(&d.name)]
+                .concat()
+                .join("::")
+                == name
+        })
+        .unwrap_or_else(|| panic!("no {name}"))
+}
+
+const VIRTUAL_TEMPLATES: &str = r#"
+template <typename T> struct Base { virtual void run() {} };
+template <typename T> struct Der : Base<T> { void run() override {} };
+template <typename T> struct Mid : Base<T> { void run() override; };
+template <typename T> struct Leaf : Mid<T> { void run() override {} };
+namespace ns { Base<int>* p; }
+void global() { ns::p->run(); }
+template <typename T> struct User {
+  void ptr(Base<T>* b) { b->run(); }
+  void ref(Base<T>& r) { r.run(); }
+  void rref(Base<T>&& r) { r.run(); }
+  void val(Base<T> v) { v.run(); }
+  void der(Der<T>* d) { d->run(); }
+  void qual(Base<T>* b) { b->Base<T>::run(); }
+  void qual_der(Der<T>* d) { d->Base<T>::run(); }
+  static Base<T>* shared_;
+  void stat() { User::shared_->run(); }
+};
+template <typename T> struct Self : Base<T> { void go() { this->run(); } };
+template <typename T> struct Solo { virtual void f() {} };
+template <typename T> struct Solo<T*> { virtual void g() {} };
+"#;
+
+#[test]
+fn dependent_virtual_member_calls_dispatch_through_pointers_and_references() {
+    let tu = parse_source("dependent-virtual", VIRTUAL_TEMPLATES);
+    let (base, der, slf) = ("c:@ST>1#T@Base", "c:@ST>1#T@Der", "c:@ST>1#T@Self");
+    let base_run = def(&tu, "Base::run").usr.as_str();
+    let der_run = def(&tu, "Der::run").usr.as_str();
+    let receiver = |class: &str| {
+        Some(Receiver {
+            origin: crate::poly::Origin::Top,
+            recv_class: Some(class.to_string()),
+        })
+    };
+    for (caller, usr, dynamic, recv) in [
+        ("global", base_run, true, None),
+        ("User::ptr", base_run, true, receiver(base)),
+        ("User::ref", base_run, true, receiver(base)),
+        ("User::rref", base_run, true, receiver(base)),
+        ("User::val", base_run, false, None),
+        ("User::der", der_run, true, receiver(der)),
+        ("User::qual", base_run, false, None),
+        ("User::qual_der", base_run, false, None),
+        ("User::stat", base_run, true, receiver(base)),
+        ("Self::go", base_run, true, receiver(slf)),
+    ] {
+        let calls = &def(&tu, caller).calls;
+        assert_eq!(calls.len(), 1, "{caller}: {calls:?}");
+        let call = &calls[0];
+        assert_eq!(
+            (call.usr.as_str(), call.dynamic),
+            (usr, dynamic),
+            "{caller}"
+        );
+        if caller != "global" {
+            assert_eq!(call.recv_slot, recv, "{caller}");
+        }
+    }
+    assert!(tu.sites.unresolved_at.is_empty(), "{:?}", tu.sites);
+}
+
+#[test]
+fn declared_template_override_joins_the_override_chain() {
+    let tu = parse_source("declared-override", VIRTUAL_TEMPLATES);
+    let mid_run = "c:@ST>1#T@Mid@F@run#";
+    assert!(
+        tu.virtuals.contains(&Virtual {
+            usr: mid_run.to_string(),
+            overrides: vec![def(&tu, "Base::run").usr.clone()],
+        }),
+        "{:?}",
+        tu.virtuals
+    );
+    assert_eq!(def(&tu, "Leaf::run").overrides, [mid_run]);
+}
+
+#[test]
+fn class_template_definitions_record_their_virtual_methods() {
+    let tu = parse_source("template-record", VIRTUAL_TEMPLATES);
+    for (method, class) in [
+        ("Solo::f", "c:@ST>1#T@Solo"),
+        ("Solo::g", "c:@SP>1#T@Solo>#*t0.0"),
+        ("Der::run", "c:@ST>1#T@Der"),
+        ("Leaf::run", "c:@ST>1#T@Leaf"),
+    ] {
+        let usr = &def(&tu, method).usr;
+        assert_eq!(
+            tu.poly.methods.get(usr).map(|m| m.class.as_str()),
+            Some(class),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn unary_address_of_a_function_is_builtin_and_of_an_object_stays_open() {
+    let tu = parse_source(
+        "unary-address",
+        r#"
+template <typename T> struct W { T v; };
+template <typename T> bool operator&(const W<T>&, int) { return true; }
+template <typename T> struct Fns { static void Delete(void*) {} };
+template <typename T> struct Helper : Fns<T> {
+  static void* get() { return (void*)&Helper::Delete; }
+};
+template <typename T> void fwd(T) {}
+template <typename T> struct Box {
+  static W<T> value;
+  static void* fn() { return (void*)&fwd<T>; }
+  static void* data() { return (void*)&Box::value; }
+};
+template <typename T> struct Friendly {
+  friend Friendly* operator&(const Friendly&) { return nullptr; }
+};
+template <typename T> const void* addr(const T& x) { return &x; }
+const void* uses() { Friendly<int> f; return addr(f); }
+"#,
+    );
+    assert_eq!(tu.sites.conversions, 2, "{:?}", tu.sites);
+    assert_eq!(
+        tu.sites.unresolved_at,
+        ["a.cpp:12 &Box::value", "a.cpp:17 &x"],
+        "{:?}",
+        tu.sites
+    );
+}
+
+#[test]
+fn dependent_virtual_call_keeps_overrides_of_a_specialization() {
+    use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
+    crate::libclang_available().expect("libclang");
+    let dir = std::env::temp_dir().join(format!("atlas-cpp-spec-override-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("a.cpp");
+    std::fs::write(
+        &file,
+        r#"
+template <typename T> struct Base { virtual int run() { return 0; } };
+template <typename T> struct Der : Base<T> { int run() override { return 1; } };
+struct Impl : Base<int> { int run() override { return 2; } };
+template <typename T> int call(Base<T>* b) { return b->run(); }
+template <typename T> int value(Base<T> v) { return v.run(); }
+template <typename T> int qual(Base<T>* b) { return b->Base<T>::run(); }
+int use() {
+  Impl i;
+  Der<int> d;
+  return call<int>(&i) + call<int>(&d) + value<int>(Base<int>()) + qual<int>(&i);
+}
+"#,
+    )
+    .expect("write source");
+    let entries = serde_json::json!([{
+        "directory": dir,
+        "file": file,
+        "arguments": ["clang++", "-std=c++17", "-c", file],
+    }]);
+    let cc = dir.join("compile_commands.json");
+    std::fs::write(&cc, serde_json::to_vec(&entries).expect("json")).expect("write cc");
+    let built = crate::build(&crate::Options {
+        dir: dir.clone(),
+        compile_commands: Some(cc),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: "spec".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &atlas_common::config::Config::default(),
+    })
+    .expect("build");
+    let _ = std::fs::remove_dir_all(&dir);
+    let edges = &built.atlas.base.edges;
+    for (caller, kind, want) in [
+        (
+            "call",
+            EdgeKind::Dyn,
+            &["Base::run", "Der::run", "Impl::run"][..],
+        ),
+        ("value", EdgeKind::Call, &["Base::run"][..]),
+        ("qual", EdgeKind::Call, &["Base::run"][..]),
+    ] {
+        let mut got: Vec<_> = edges
+            .iter()
+            .filter(|e| e.from.ends_with(&format!("::{caller}")))
+            .map(|e| (e.kind, e.to.split_once("::").map_or("", |(_, n)| n)))
+            .collect();
+        got.sort_by_key(|(_, n)| *n);
+        let want: Vec<_> = want.iter().map(|n| (kind, *n)).collect();
+        assert_eq!(got, want, "{caller}");
+    }
+}
+
+fn unit(file: &str, args: &[&str]) -> Unit {
+    Unit {
+        file: PathBuf::from(file),
+        dir: PathBuf::from("."),
+        args: args.iter().map(|s| (*s).to_string()).collect(),
+        outputs: Vec::new(),
+    }
+}
+
+#[test]
+fn overlay_cxx_headers_follow_unit_language_and_flags() {
+    let scope = Scope {
+        vfs_overlay: Some("overlay.yaml".into()),
+        vfs_cxx_tail: vec!["--gcc-toolchain=/host".into()],
+        ..Scope::default()
+    };
+    for flag in [
+        "-nostdinc++",
+        "--sysroot",
+        "-stdlib=libc++",
+        "--gcc-toolchain=/sdk",
+    ] {
+        assert!(!uses_default_cxx_stdlib(&[flag.to_owned()]), "{flag}");
+    }
+    for (u, expected) in [
+        (unit("main.cpp", &["clang++"]), true),
+        (unit("main.cpp", &["clang++", "-nostdinc++"]), false),
+        (unit("main.c", &["clang"]), false),
+    ] {
+        assert_eq!(
+            clang_args_with_tail(&u, &scope).contains(&scope.vfs_cxx_tail[0]),
+            expected
+        );
+    }
+}
+
+#[test]
+fn ir_is_only_needed_for_clean_units_with_evidence_to_resolve() {
+    let scope = Scope {
+        root: PathBuf::from("/repo"),
+        exclude: vec!["vendor/".into()],
+        ..Scope::default()
+    };
+    let mut tu = Tu {
+        includes: vec!["/repo/main.cpp".into(), "/external/vendor/x.h".into()],
+        ..Tu::default()
+    };
+    assert!(!tu.needs_ir(&scope, false));
+    assert!(tu.needs_ir(&scope, true));
+    for sites in [
+        Sites {
+            unresolved: 1,
+            ..Sites::default()
+        },
+        Sites {
+            dependent: 1,
+            ..Sites::default()
+        },
+        Sites {
+            indirect: 1,
+            ..Sites::default()
+        },
+    ] {
+        tu.sites = sites;
+        assert!(tu.needs_ir(&scope, false));
+    }
+    tu.sites = Sites::default();
+    tu.includes.push("/repo/vendor/adapter.hpp".into());
+    assert!(tu.needs_ir(&scope, false));
+    tu.missing_include = true;
+    assert!(!tu.needs_ir(&scope, false));
+    tu.missing_include = false;
+    tu.error_count = 1;
+    assert!(!tu.needs_ir(&scope, false));
+    assert!(!tu.needs_ir(&scope, true));
+}
+
+#[test]
+fn clang_args_disables_delayed_template_parsing_for_cpp_only() {
+    let cpp = clang_args(&unit(
+        "src/a.cpp",
+        &["clang++", "-std=c++17", "-c", "src/a.cpp"],
+    ));
+    assert!(cpp.iter().any(|a| a == "-fno-delayed-template-parsing"));
+
+    let c = clang_args(&unit("src/a.c", &["clang", "-std=c11", "-c", "src/a.c"]));
+    assert!(!c.iter().any(|a| a == "-fno-delayed-template-parsing"));
+
+    let forced_cpp = clang_args(&unit("src/a.c", &["clang++", "-x", "c++", "-c", "src/a.c"]));
+    assert!(
+        forced_cpp
+            .iter()
+            .any(|a| a == "-fno-delayed-template-parsing")
+    );
+
+    let explicit = clang_args(&unit(
+        "src/a.cpp",
+        &[
+            "clang++",
+            "-std=c++17",
+            "-fdelayed-template-parsing",
+            "-c",
+            "src/a.cpp",
+        ],
+    ));
+    assert!(explicit.iter().any(|a| a == "-fdelayed-template-parsing"));
+    assert!(
+        !explicit
+            .iter()
+            .any(|a| a == "-fno-delayed-template-parsing")
+    );
+}
+
+#[test]
+fn uninstantiated_template_method_definition_is_parsed() {
+    if crate::libclang_available().is_err() {
+        return;
+    }
+    let dir =
+        std::env::temp_dir().join(format!("atlas-cpp-delayed-tpl-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let header = dir.join("box.hpp");
+    let source = dir.join("use.cpp");
+    std::fs::write(
+        &header,
+        "namespace demo {\n\
+             template <typename T>\n\
+             class Box {\n\
+              public:\n\
+               T used() const { return v_; }\n\
+               T unused(T fallback) const { return ok_ ? v_ : fallback; }\n\
+               T& unused_ref() { return v_; }\n\
+              private:\n\
+               T v_;\n\
+               bool ok_;\n\
+             };\n\
+             }\n",
+    )
+    .expect("write header");
+    std::fs::write(
+        &source,
+        "#include \"box.hpp\"\n\
+             int run() { demo::Box<int> b{}; return b.used(); }\n",
+    )
+    .expect("write source");
+
+    let root = std::fs::canonicalize(&dir).expect("canonical");
+    let scope = Scope {
+        root: root.clone(),
+        ..Scope::default()
+    };
+    let u = Unit {
+        file: std::fs::canonicalize(&source).expect("canonical source"),
+        dir: root.clone(),
+        args: vec![
+            "clang++".into(),
+            "-std=c++17".into(),
+            format!("-I{}", root.display()),
+            "-c".into(),
+            source.display().to_string(),
+        ],
+        outputs: Vec::new(),
+    };
+    let _guard = crate::lock();
+    let parser = Parser::new().expect("libclang");
+    let tu = parser.parse(&u, &scope);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+    let names: Vec<String> = tu
+        .defs
+        .iter()
+        .map(|d| format!("{}::{}{}", d.scope.join("::"), d.name, d.params))
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "demo::Box::unused(T) const"),
+        "missing uninstantiated Box::unused: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "demo::Box::unused_ref()"),
+        "missing uninstantiated Box::unused_ref: {names:?}"
+    );
+}
+
+#[test]
+fn cpp20_rewritten_comparison_temporary_terminates() {
+    let dir = std::env::temp_dir().join(format!("atlas-cpp-rewritten-cmp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let source = dir.join("cmp.cpp");
+    std::fs::write(
+        &source,
+        "#include <compare>\n\
+             struct Key {\n\
+               int a;\n\
+               int b;\n\
+               ~Key() {}\n\
+               auto operator<=>(const Key&) const = default;\n\
+             };\n\
+             Key make_key(int a, int b) { return Key{a, b}; }\n\
+             bool less_keys(int a, int b) { return make_key(a, b) < make_key(b, a); }\n",
+    )
+    .expect("write source");
+    let root = std::fs::canonicalize(&dir).expect("canonical");
+    let scope = Scope {
+        root: root.clone(),
+        ..Scope::default()
+    };
+    let u = Unit {
+        file: std::fs::canonicalize(&source).expect("canonical source"),
+        dir: root,
+        args: vec![
+            "clang++".into(),
+            "-std=c++20".into(),
+            "-c".into(),
+            source.display().to_string(),
+        ],
+        outputs: Vec::new(),
+    };
+    let _guard = crate::lock();
+    let parser = Parser::new().expect("libclang");
+    let tu = parser.parse(&u, &scope);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+    let dtor = tu
+        .defs
+        .iter()
+        .find(|d| d.name == "~Key")
+        .expect("~Key definition");
+    let less = tu
+        .defs
+        .iter()
+        .find(|d| d.name == "less_keys")
+        .expect("less_keys definition");
+    assert!(
+        less.implicit_dtors.iter().any(|d| d.usr == dtor.usr),
+        "expected ~Key temporary dtor in less_keys: {:?}",
+        less.implicit_dtors
+    );
+}

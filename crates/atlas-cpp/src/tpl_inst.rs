@@ -449,6 +449,24 @@ fn top_level(s: &str, needle: &str) -> Option<usize> {
     None
 }
 
+fn trait_arguments<'a>(name: &'a str, args: &'a str) -> (&'a str, Option<&'a str>) {
+    // the standard concepts that are the traits below: std::integral<T> is
+    // std::is_integral_v<T>, std::same_as<T, U> is std::is_same_v<T, U>
+    let concept = match name {
+        "integral" => Some("is_integral"),
+        "floating_point" => Some("is_floating_point"),
+        "same_as" => Some("is_same"),
+        _ => None,
+    };
+    if let Some(name) = name.strip_suffix("_v") {
+        (name, args.strip_suffix('>'))
+    } else if let Some(name) = concept {
+        (name, args.strip_suffix('>'))
+    } else {
+        (name, args.strip_suffix(">::value"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Pred {
     Constant(bool),
@@ -480,6 +498,10 @@ impl Pred {
         if let Some(inner) = s.strip_prefix('!') {
             return Self::Not(Box::new(Self::parse(inner, param, types)));
         }
+        Self::atom(s, param, types)
+    }
+
+    fn atom(s: &str, param: &str, types: &HashMap<String, String>) -> Self {
         match s {
             "true" => return Self::Constant(true),
             "false" => return Self::Constant(false),
@@ -488,22 +510,8 @@ impl Pred {
         let Some((name, args)) = s.strip_prefix("std::").and_then(|s| s.split_once('<')) else {
             return Self::Unknown;
         };
-        // the standard concepts that are the traits below: std::integral<T> is
-        // std::is_integral_v<T>, std::same_as<T, U> is std::is_same_v<T, U>
-        let concept = match name {
-            "integral" => Some("is_integral"),
-            "floating_point" => Some("is_floating_point"),
-            "same_as" => Some("is_same"),
-            _ => None,
-        };
-        let args = if let Some(name) = name.strip_suffix("_v") {
-            (name, args.strip_suffix('>'))
-        } else if let Some(name) = concept {
-            (name, args.strip_suffix('>'))
-        } else {
-            (name, args.strip_suffix(">::value"))
-        };
-        if let ("is_same", Some(args)) = args
+        let (name, args) = trait_arguments(name, args);
+        if let ("is_same", Some(args)) = (name, args)
             && let Some(i) = top_level(args, ",")
         {
             let (a, b) = (&args[..i], &args[i + 1..]);
@@ -514,10 +522,14 @@ impl Pred {
                 _ => Self::Unknown,
             };
         }
-        if args.1 != Some(param) {
+        if args != Some(param) {
             return Self::Unknown;
         }
-        match args.0 {
+        Self::trait_kind(name)
+    }
+
+    fn trait_kind(name: &str) -> Self {
+        match name {
             "is_integral" => Self::Kind(ArgClass::Integral),
             "is_floating_point" => Self::Kind(ArgClass::Floating),
             "is_arithmetic" => Self::Arithmetic,

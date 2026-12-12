@@ -51,6 +51,18 @@ impl std::ops::Not for Tribool {
     }
 }
 
+fn underlying_type(plain: &str, expr: Entity) -> bool {
+    plain.ends_with(">::type")
+        && (plain.starts_with("std::underlying_type<")
+            || plain.starts_with("underlying_type<")
+                && expr
+                    .get_reference()
+                    .unwrap_or(expr)
+                    .get_children()
+                    .iter()
+                    .any(|c| std_template(c, &["underlying_type"])))
+}
+
 pub(super) struct TypeFacts {
     class: TypeClass,
     exact: Option<String>,
@@ -72,16 +84,7 @@ impl TypeFacts {
             K::Enum => Enum,
             K::Pointer => Pointer,
             K::Record => Class(plain.to_owned()),
-            _ if plain.ends_with(">::type")
-                && (plain.starts_with("std::underlying_type<")
-                    || plain.starts_with("underlying_type<")
-                        && expr
-                            .get_reference()
-                            .unwrap_or(expr)
-                            .get_children()
-                            .iter()
-                            .any(|c| std_template(c, &["underlying_type"]))) =>
-            {
+            _ if underlying_type(plain, expr) => {
                 return Self {
                     class: Integral,
                     exact: None,

@@ -348,157 +348,36 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             hash.update([0]);
             stack.push(None);
             let kids = n.get_children();
-            let mut given: Vec<(Entity<'tu>, u8)> = Vec::new();
-            // the access of the children no entry of `given` names
-            let mut rest = READ;
-            match k {
-                K::VarDecl | K::ParmDecl => {
-                    let ordinal = locals.len() as u32;
-                    locals.insert(n, ordinal);
-                    if let Some(t) = n.get_type() {
-                        let s = type_text(t);
-                        hash.update(s.as_bytes());
-                        hash.update([0]);
-                    }
-                }
-                K::ParenExpr | K::UnexposedExpr => rest = access,
-                K::ArraySubscriptExpr => given.extend(kids.first().map(|b| (*b, access))),
-                K::MemberRefExpr if access != READ => {
-                    // Writing `s.field = x` also mutates value struct `s`; `p->field = x` only reads `p`.
-                    if let Some(&base) = kids.first()
-                        && !base
-                            .get_type()
-                            .is_some_and(|t| t.get_canonical_type().get_kind() == TypeKind::Pointer)
-                    {
-                        given.push((base, access));
-                    }
-                }
-                K::BinaryOperator | K::CompoundAssignOperator | K::UnaryOperator => {
-                    let op = if k == K::UnaryOperator {
-                        unop_kids(&n, &kids)
-                    } else {
-                        binop_kids(&n, &kids)
-                    };
-                    let target = match (k, op.as_deref()) {
-                        (K::CompoundAssignOperator, _) => READ | WRITE,
-                        (K::BinaryOperator, Some("=")) => WRITE,
-                        (K::UnaryOperator, Some("++" | "--")) => READ | WRITE,
-                        (K::UnaryOperator, Some("&")) => {
-                            if n.get_type().is_some_and(is_const_pointee) {
-                                READ
-                            } else {
-                                WRITE
-                            }
-                        }
-                        (K::BinaryOperator | K::UnaryOperator, None) => {
-                            self.op_unknown += 1;
-                            READ
-                        }
-                        _ => READ,
-                    };
-                    given.extend(kids.first().map(|lhs| (*lhs, target)));
-                    hash.update(op.as_deref().unwrap_or("?").as_bytes());
-                    hash.update([0]);
-                }
-                K::CallExpr => given = argument_access(&n),
-                K::IntegerLiteral
-                | K::FloatingLiteral
-                | K::CharacterLiteral
-                | K::BoolLiteralExpr
-                | K::UnaryExpr => {
-                    if let Some(v) = n.evaluate()
-                        && v != clang::EvaluationResult::Unexposed
-                    {
-                        let s = format!("{v:?}");
-                        hash.update(s.as_bytes());
-                        hash.update([0]);
-                    } else if let Some(t) = n.get_type() {
-                        let s = type_text(t);
-                        hash.update(s.as_bytes());
-                        hash.update([0]);
-                    }
-                }
-                K::StringLiteral => {
-                    if let Some(s) = n.get_display_name() {
-                        hash.update(s.as_bytes());
-                        hash.update([0]);
-                    }
-                }
-                K::CStyleCastExpr
-                | K::StaticCastExpr
-                | K::DynamicCastExpr
-                | K::ReinterpretCastExpr
-                | K::ConstCastExpr
-                | K::FunctionalCastExpr => {
-                    if let Some(t) = n.get_type() {
-                        let s = type_text(t);
-                        hash.update(s.as_bytes());
-                        hash.update([0]);
-                    }
-                }
-                _ => {}
-            }
-            let ref_bearing = matches!(
-                k,
-                K::TypeRef
-                    | K::TemplateRef
-                    | K::MemberRef
-                    | K::MemberRefExpr
-                    | K::DeclRefExpr
-                    | K::CallExpr
-                    | K::OverloadedDeclRef
-                    | K::UnexposedExpr
-            );
-            if ref_bearing && let Some(t) = n.get_reference() {
-                let local = locals.get(&t).copied().or_else(|| {
-                    (matches!(t.get_kind(), K::VarDecl | K::ParmDecl) && kind_of(&t).is_none())
-                        .then(|| {
-                            let ordinal = locals.len() as u32;
-                            locals.insert(t, ordinal);
-                            ordinal
-                        })
-                });
-                if let Some(ordinal) = local {
-                    hash.update(b"L");
-                    hash.update(ordinal.to_le_bytes());
-                    hash.update([0]);
-                } else {
-                    let key = self.ref_key(t);
-                    hash.update(key.as_bytes());
-                    hash.update([0]);
-                    let named = matches!(
-                        k,
-                        K::TypeRef
-                            | K::TemplateRef
-                            | K::MemberRef
-                            | K::MemberRefExpr
-                            | K::DeclRefExpr
-                    );
-                    if named && let Some((sym, kind)) = self.symbol(t) {
-                        let access = match kind {
-                            RefKind::Field | RefKind::Global if k == K::MemberRef => WRITE,
-                            // a const object is not written by its address or a by-value pass
-                            RefKind::Field | RefKind::Global
-                                if access & WRITE != 0
-                                    && origin(t).get_type().is_some_and(is_const_type) =>
-                            {
-                                READ
-                            }
-                            RefKind::Field | RefKind::Global => access,
-                            _ => 0,
-                        };
-                        let line = n
-                            .get_location()
-                            .map_or(first, |l| l.get_expansion_location().line);
-                        *uses.entry((sym, line)).or_default() |= access;
-                    }
-                }
+            let (given, rest) = self.child_access(n, k, access, &kids, &mut hash, &mut locals);
+            if let Some(t) = reference_target(n, k)
+                && let Some((sym, access)) =
+                    self.record_reference(t, k, access, &mut locals, &mut hash)
+            {
+                let line = n
+                    .get_location()
+                    .map_or(first, |l| l.get_expansion_location().line);
+                *uses.entry((sym, line)).or_default() |= access;
             }
             for c in kids.into_iter().rev() {
                 let access = given.iter().find(|(g, _)| *g == c).map_or(rest, |g| g.1);
                 stack.push(Some((c, access, in_body || k == K::CompoundStmt)));
             }
         }
+        self.macro_uses(e, first, last, &mut uses);
+        let uses = uses
+            .into_iter()
+            .map(|((sym, line), access)| RawRefUse { sym, access, line })
+            .collect();
+        (uses, hex16(hash), active_lines.len() as u32)
+    }
+
+    fn macro_uses(
+        &mut self,
+        e: Entity<'tu>,
+        first: u32,
+        last: u32,
+        uses: &mut BTreeMap<(u32, u32), u8>,
+    ) {
         let file = e
             .get_location()
             .and_then(|l| l.get_expansion_location().file)
@@ -518,10 +397,188 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 uses.entry((sym, line)).or_default();
             }
         }
-        let uses = uses
-            .into_iter()
-            .map(|((sym, line), access)| RawRefUse { sym, access, line })
-            .collect();
-        (uses, hex16(hash), active_lines.len() as u32)
+    }
+
+    fn child_access(
+        &mut self,
+        n: Entity<'tu>,
+        k: K,
+        access: u8,
+        kids: &[Entity<'tu>],
+        hash: &mut Sha256,
+        locals: &mut HashMap<Entity<'tu>, u32>,
+    ) -> (Vec<(Entity<'tu>, u8)>, u8) {
+        let mut given: Vec<(Entity<'tu>, u8)> = Vec::new();
+        // the access of the children no entry of `given` names
+        let mut rest = READ;
+        match k {
+            K::VarDecl | K::ParmDecl => {
+                let ordinal = locals.len() as u32;
+                locals.insert(n, ordinal);
+                if let Some(t) = n.get_type() {
+                    let s = type_text(t);
+                    hash.update(s.as_bytes());
+                    hash.update([0]);
+                }
+            }
+            K::ParenExpr | K::UnexposedExpr => rest = access,
+            K::ArraySubscriptExpr => given.extend(kids.first().map(|b| (*b, access))),
+            K::MemberRefExpr if access != READ => {
+                // Writing `s.field = x` also mutates value struct `s`; `p->field = x` only reads `p`.
+                if let Some(&base) = kids.first()
+                    && !base
+                        .get_type()
+                        .is_some_and(|t| t.get_canonical_type().get_kind() == TypeKind::Pointer)
+                {
+                    given.push((base, access));
+                }
+            }
+            K::BinaryOperator | K::CompoundAssignOperator | K::UnaryOperator => {
+                let target = self.operator_access(n, k, kids, hash);
+                given.extend(kids.first().map(|lhs| (*lhs, target)));
+            }
+            K::CallExpr => given = argument_access(&n),
+            _ => hash_value(n, k, hash),
+        }
+        (given, rest)
+    }
+
+    fn operator_access(
+        &mut self,
+        n: Entity<'tu>,
+        k: K,
+        kids: &[Entity<'tu>],
+        hash: &mut Sha256,
+    ) -> u8 {
+        let op = if k == K::UnaryOperator {
+            unop_kids(&n, kids)
+        } else {
+            binop_kids(&n, kids)
+        };
+        let target = match (k, op.as_deref()) {
+            (K::CompoundAssignOperator, _) => READ | WRITE,
+            (K::BinaryOperator, Some("=")) => WRITE,
+            (K::UnaryOperator, Some("++" | "--")) => READ | WRITE,
+            (K::UnaryOperator, Some("&")) => {
+                if n.get_type().is_some_and(is_const_pointee) {
+                    READ
+                } else {
+                    WRITE
+                }
+            }
+            (K::BinaryOperator | K::UnaryOperator, None) => {
+                self.op_unknown += 1;
+                READ
+            }
+            _ => READ,
+        };
+        hash.update(op.as_deref().unwrap_or("?").as_bytes());
+        hash.update([0]);
+        target
+    }
+
+    fn record_reference(
+        &mut self,
+        t: Entity<'tu>,
+        k: K,
+        access: u8,
+        locals: &mut HashMap<Entity<'tu>, u32>,
+        hash: &mut Sha256,
+    ) -> Option<(u32, u8)> {
+        let local = locals.get(&t).copied().or_else(|| {
+            (matches!(t.get_kind(), K::VarDecl | K::ParmDecl) && kind_of(&t).is_none()).then(|| {
+                let ordinal = locals.len() as u32;
+                locals.insert(t, ordinal);
+                ordinal
+            })
+        });
+        if let Some(ordinal) = local {
+            hash.update(b"L");
+            hash.update(ordinal.to_le_bytes());
+            hash.update([0]);
+            return None;
+        }
+        let key = self.ref_key(t);
+        hash.update(key.as_bytes());
+        hash.update([0]);
+        let named = matches!(
+            k,
+            K::TypeRef | K::TemplateRef | K::MemberRef | K::MemberRefExpr | K::DeclRefExpr
+        );
+        if !named {
+            return None;
+        }
+        let (sym, kind) = self.symbol(t)?;
+        Some((sym, symbol_access(kind, k, t, access)))
+    }
+}
+
+fn hash_value(n: Entity, k: K, hash: &mut Sha256) {
+    match k {
+        K::IntegerLiteral
+        | K::FloatingLiteral
+        | K::CharacterLiteral
+        | K::BoolLiteralExpr
+        | K::UnaryExpr => {
+            if let Some(v) = n.evaluate()
+                && v != clang::EvaluationResult::Unexposed
+            {
+                let s = format!("{v:?}");
+                hash.update(s.as_bytes());
+                hash.update([0]);
+            } else if let Some(t) = n.get_type() {
+                let s = type_text(t);
+                hash.update(s.as_bytes());
+                hash.update([0]);
+            }
+        }
+        K::StringLiteral => {
+            if let Some(s) = n.get_display_name() {
+                hash.update(s.as_bytes());
+                hash.update([0]);
+            }
+        }
+        K::CStyleCastExpr
+        | K::StaticCastExpr
+        | K::DynamicCastExpr
+        | K::ReinterpretCastExpr
+        | K::ConstCastExpr
+        | K::FunctionalCastExpr => {
+            if let Some(t) = n.get_type() {
+                let s = type_text(t);
+                hash.update(s.as_bytes());
+                hash.update([0]);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reference_target(n: Entity, k: K) -> Option<Entity> {
+    let ref_bearing = matches!(
+        k,
+        K::TypeRef
+            | K::TemplateRef
+            | K::MemberRef
+            | K::MemberRefExpr
+            | K::DeclRefExpr
+            | K::CallExpr
+            | K::OverloadedDeclRef
+            | K::UnexposedExpr
+    );
+    ref_bearing.then(|| n.get_reference()).flatten()
+}
+
+fn symbol_access(kind: RefKind, k: K, t: Entity, access: u8) -> u8 {
+    match kind {
+        RefKind::Field | RefKind::Global if k == K::MemberRef => WRITE,
+        // a const object is not written by its address or a by-value pass
+        RefKind::Field | RefKind::Global
+            if access & WRITE != 0 && origin(t).get_type().is_some_and(is_const_type) =>
+        {
+            READ
+        }
+        RefKind::Field | RefKind::Global => access,
+        _ => 0,
     }
 }
