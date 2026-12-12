@@ -12,7 +12,9 @@ use atlas_extract::index::{
     Def, Document, Index, Info, Kind, LocalInfo, LocalKind, Pos, Range, Ref, Sym,
 };
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_model::schema::{BaseCommit, Commit, Confidence, Delta, EdgeKind, FunctionDelta, Repo};
+use atlas_model::schema::{
+    Atlas, BaseCommit, Commit, Confidence, Delta, EdgeKind, FunctionDelta, Repo,
+};
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
 
@@ -285,6 +287,13 @@ fn type_def(needle: &str, occ: usize, skip: u32, symbol_desc: &str) -> Def {
         },
     }
 }
+
+type LogCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
 
 #[test]
 fn format_macro_implicit_debug_edges_controls_and_diff() {
@@ -768,6 +777,30 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
     };
     let (atlas, _report) = atlas_extract::extract_with_mir(&input, &BuildEnv::default(), &[mir]);
 
+    assert_render_edges(&atlas);
+    assert_log_edges(&atlas, &log_cases);
+
+    let entry_of = |name: &str| -> Vec<String> {
+        let mut e = atlas
+            .tests
+            .as_ref()
+            .expect("tests")
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("missing test {name}"))
+            .entry
+            .clone()
+            .unwrap_or_default();
+        e.sort();
+        e
+    };
+
+    assert_positive_entries(entry_of);
+    assert_negative_entries(entry_of);
+    assert_debug_diff(&atlas);
+}
+
+fn assert_render_edges(atlas: &Atlas) {
     // Graph function `render_debug` links to `Command::fmt` (inferred call), while generic
     // `render_generic<T>` stays conservative with zero edges.
     let render_edge = atlas
@@ -787,10 +820,12 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
             .all(|e| e.from != "demo::render_generic"),
         "generic formatter must not link to concrete Debug impls"
     );
+}
 
+fn assert_log_edges(atlas: &Atlas, log_cases: &[LogCase]) {
     let mut actual_log_edges = Vec::new();
     let mut expected_log_edges = Vec::new();
-    for (name, _, _, expected) in log_cases {
+    for &(name, _, _, expected) in log_cases {
         let from = format!("demo::{name}");
         for e in atlas.base.edges.iter().filter(|e| e.from == from) {
             assert_eq!(e.kind, EdgeKind::Call, "{name}");
@@ -806,22 +841,9 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         }
     }
     assert_eq!(actual_log_edges, expected_log_edges);
+}
 
-    let entry_of = |name: &str| -> Vec<String> {
-        let mut e = atlas
-            .tests
-            .as_ref()
-            .expect("tests")
-            .iter()
-            .find(|t| t.name == name)
-            .unwrap_or_else(|| panic!("missing test {name}"))
-            .entry
-            .clone()
-            .unwrap_or_default();
-        e.sort();
-        e
-    };
-
+fn assert_positive_entries(entry_of: impl Fn(&str) -> Vec<String>) {
     assert_eq!(
         entry_of("tests::pos_positional_debug"),
         vec!["demo::<Command as Debug>::fmt"]
@@ -849,6 +871,9 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         entry_of("tests::pos_scoped_shadowing_uses_visible_binding"),
         vec!["demo::<Command as Debug>::fmt"]
     );
+}
+
+fn assert_negative_entries(entry_of: impl Fn(&str) -> Vec<String>) {
     // Distinct type control: ONLY `Unrelated::fmt`, never `Command::fmt`.
     assert_eq!(
         entry_of("tests::neg_distinct_type_debug_only_links_unrelated"),
@@ -861,7 +886,9 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
     );
     // Range slice and non-std user macro stay empty.
     assert!(entry_of("tests::neg_range_slice_and_user_macro_do_not_link").is_empty());
+}
 
+fn assert_debug_diff(atlas: &Atlas) {
     // End-to-end Engine::diff when only `<Command as Debug>::fmt` changes.
     let mut modified_atlas = atlas.clone();
     let mut f = modified_atlas

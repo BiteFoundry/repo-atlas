@@ -1,0 +1,621 @@
+use atlas_common::config::Config;
+use atlas_extract::Input;
+use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
+use atlas_extract::workspace::{Package, Target, Workspace};
+use atlas_model::schema::{BaseCommit, Repo};
+use std::collections::HashMap;
+
+const UI_COMMON: &str = r#"fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn decode_wide_null(wide: &[u16]) -> String {
+    String::from_utf16_lossy(wide)
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let _ = to_wide_null(text);
+    true
+}
+
+pub fn read_text_from_clipboard() -> Option<String> {
+    Some(decode_wide_null(&[]))
+}
+
+pub fn unused_copy(_text: &str) -> bool {
+    unused_helper();
+    false
+}
+
+pub fn unused_read() -> Option<String> {
+    None
+}
+
+fn unused_helper() {
+}
+"#;
+
+const RUNNER: &str = r#"use ui_common::{copy_text_to_clipboard, read_text_from_clipboard, unused_copy, unused_read};
+
+struct ClipboardFns {
+    copy: fn(&str) -> bool,
+    read: fn() -> Option<String>,
+}
+
+const SYSTEM_CLIPBOARD: ClipboardFns = ClipboardFns {
+    copy: copy_text_to_clipboard,
+    read: read_text_from_clipboard,
+};
+
+const UNUSED_CLIPBOARD: ClipboardFns = ClipboardFns {
+    copy: unused_copy,
+    read: unused_read,
+};
+
+const INNER_CB: fn() = chained_leaf;
+const OUTER_CB: fn() = INNER_CB;
+
+const CYC_A: fn() = {
+    let _ = CYC_B;
+    cyc_leaf
+};
+const CYC_B: fn() = CYC_A;
+
+struct Hooks {
+    on_event: fn(),
+}
+
+static STATIC_HOOKS: Hooks = Hooks {
+    on_event: static_handler,
+};
+
+static UNUSED_STATIC: Hooks = Hooks {
+    on_event: unused_static_handler,
+};
+
+mod alpha {
+    pub const TABLE: fn() = cb_alpha;
+
+    pub fn cb_alpha() {
+    }
+}
+
+mod beta {
+    pub const TABLE: fn() = cb_beta;
+
+    pub fn cb_beta() {
+    }
+}
+
+fn chained_leaf() {
+}
+
+fn cyc_leaf() {
+}
+
+fn static_handler() {
+}
+
+fn unused_static_handler() {
+}
+
+fn inline_value_cb() {
+}
+
+fn test_only_target() {
+}
+
+fn use_fn(f: fn()) {
+    f();
+}
+
+fn apply_action() {
+    let _ = SYSTEM_CLIPBOARD;
+}
+
+fn run_inline() {
+    use_fn(inline_value_cb);
+}
+
+fn main() {
+    apply_action();
+    let _ = OUTER_CB;
+    let _ = CYC_A;
+    let _ = STATIC_HOOKS.on_event;
+    let _ = alpha::TABLE;
+    run_inline();
+}
+
+#[cfg(test)]
+mod tests {
+    const TEST_TABLE: fn() = crate::test_only_target;
+
+    #[test]
+    fn uses_test_const() {
+        let _ = TEST_TABLE;
+    }
+}
+"#;
+
+pub(super) fn at(src: &str, needle: &str, n: usize, skip: u32) -> Pos {
+    let i = src.match_indices(needle).nth(n).expect(needle).0;
+    let line = src[..i].matches('\n').count() as u32;
+    let col = (i - src[..i].rfind('\n').map_or(0, |j| j + 1)) as u32 + skip;
+    Pos { line, col }
+}
+
+pub(super) fn sym(pkg: &str, desc: &str) -> Sym {
+    format!("rust-analyzer cargo {pkg} 0.1.0 {desc}").into()
+}
+
+pub(super) fn fn_def(
+    src: &str,
+    pkg: &str,
+    prefix: &str,
+    name: &str,
+    with_attr: Option<&str>,
+) -> Def {
+    let needle = format!("fn {name}(");
+    let fn_pos = at(src, &needle, 0, 0);
+    let from = src.match_indices(&needle).next().expect(name).0;
+    let close = from + src[from..].find("}\n").expect("end");
+    let end_line = src[..close].matches('\n').count() as u32;
+    let end_col = (close - src[..close].rfind('\n').map_or(0, |j| j + 1)) as u32 + 1;
+    let start_line = match with_attr {
+        Some(attr) => {
+            let before = &src[..from];
+            let a = before.rfind(attr).expect(attr);
+            src[..a].matches('\n').count() as u32
+        }
+        None => fn_pos.line,
+    };
+    Def {
+        symbol: sym(pkg, &format!("{prefix}{name}().")),
+        at: Pos {
+            line: fn_pos.line,
+            col: fn_pos.col + 3,
+        },
+        range: Range {
+            start: Pos {
+                line: start_line,
+                col: 0,
+            },
+            end: Pos {
+                line: end_line,
+                col: end_col,
+            },
+        },
+    }
+}
+
+pub(super) fn item_def(
+    src: &str,
+    pkg: &str,
+    prefix: &str,
+    name: &str,
+    needle: &str,
+    skip: u32,
+    end_needle: &str,
+) -> Def {
+    let p = at(src, needle, 0, skip);
+    let from = src.find(needle).expect(needle);
+    let end_i = from + src[from..].find(end_needle).expect(end_needle) + end_needle.len();
+    let end_line = src[..end_i].matches('\n').count() as u32;
+    let end_col = (end_i - src[..end_i].rfind('\n').map_or(0, |j| j + 1)) as u32;
+    Def {
+        symbol: sym(pkg, &format!("{prefix}{name}.")),
+        at: p,
+        range: Range {
+            start: Pos {
+                line: p.line,
+                col: 0,
+            },
+            end: Pos {
+                line: end_line,
+                col: end_col,
+            },
+        },
+    }
+}
+
+fn mod_def(src: &str, pkg: &str, name: &str) -> Def {
+    let start = at(src, "#[cfg(test)]", 0, 0);
+    let mod_pos = at(src, &format!("mod {name}"), 0, 4);
+    let end_line = (src.lines().count() - 1) as u32;
+    Def {
+        symbol: sym(pkg, &format!("{name}/")),
+        at: mod_pos,
+        range: Range {
+            start: Pos {
+                line: start.line,
+                col: 0,
+            },
+            end: Pos {
+                line: end_line,
+                col: 1,
+            },
+        },
+    }
+}
+
+pub(super) fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
+    let mut symbols = HashMap::new();
+    let mut add_sym = |s: Sym, kind: Kind, sig: Option<&str>| {
+        symbols.insert(
+            s,
+            Info {
+                kind,
+                doc: None,
+                sig: sig.map(String::from),
+            },
+        );
+    };
+
+    for f in [
+        "to_wide_null",
+        "decode_wide_null",
+        "copy_text_to_clipboard",
+        "read_text_from_clipboard",
+        "unused_copy",
+        "unused_read",
+        "unused_helper",
+    ] {
+        add_sym(sym("ui-common", &format!("{f}().")), Kind::Function, None);
+    }
+
+    for f in [
+        "alpha/cb_alpha",
+        "beta/cb_beta",
+        "chained_leaf",
+        "cyc_leaf",
+        "static_handler",
+        "unused_static_handler",
+        "inline_value_cb",
+        "test_only_target",
+        "use_fn",
+        "apply_action",
+        "run_inline",
+        "main",
+        "tests/uses_test_const",
+    ] {
+        add_sym(sym("runner", &format!("{f}().")), Kind::Function, None);
+    }
+    add_sym(sym("runner", "tests/"), Kind::Module, None);
+
+    for (name, kind, sig) in [
+        (
+            "SYSTEM_CLIPBOARD.",
+            Kind::Constant,
+            "const SYSTEM_CLIPBOARD: ClipboardFns",
+        ),
+        (
+            "UNUSED_CLIPBOARD.",
+            Kind::Constant,
+            "const UNUSED_CLIPBOARD: ClipboardFns",
+        ),
+        ("INNER_CB.", Kind::Constant, "const INNER_CB: fn()"),
+        ("OUTER_CB.", Kind::Constant, "const OUTER_CB: fn()"),
+        ("CYC_A.", Kind::Constant, "const CYC_A: fn()"),
+        ("CYC_B.", Kind::Constant, "const CYC_B: fn()"),
+        ("STATIC_HOOKS.", Kind::Static, "static STATIC_HOOKS: Hooks"),
+        (
+            "UNUSED_STATIC.",
+            Kind::Static,
+            "static UNUSED_STATIC: Hooks",
+        ),
+        ("alpha/TABLE.", Kind::Constant, "pub const TABLE: fn()"),
+        ("beta/TABLE.", Kind::Constant, "pub const TABLE: fn()"),
+        (
+            "tests/TEST_TABLE.",
+            Kind::Constant,
+            "const TEST_TABLE: fn()",
+        ),
+    ] {
+        add_sym(sym("runner", name), kind, Some(sig));
+    }
+
+    let mut ui_defs = vec![
+        fn_def(UI_COMMON, "ui-common", "", "to_wide_null", None),
+        fn_def(UI_COMMON, "ui-common", "", "decode_wide_null", None),
+        fn_def(UI_COMMON, "ui-common", "", "copy_text_to_clipboard", None),
+        fn_def(UI_COMMON, "ui-common", "", "read_text_from_clipboard", None),
+        fn_def(UI_COMMON, "ui-common", "", "unused_copy", None),
+        fn_def(UI_COMMON, "ui-common", "", "unused_read", None),
+        fn_def(UI_COMMON, "ui-common", "", "unused_helper", None),
+    ];
+    ui_defs.sort_by_key(|d| (d.range.start, d.at));
+    let mut ui_refs = vec![
+        Ref {
+            symbol: sym("ui-common", "to_wide_null()."),
+            at: at(UI_COMMON, "to_wide_null(text)", 0, 0),
+        },
+        Ref {
+            symbol: sym("ui-common", "decode_wide_null()."),
+            at: at(UI_COMMON, "decode_wide_null(&[])", 0, 0),
+        },
+        Ref {
+            symbol: sym("ui-common", "unused_helper()."),
+            at: at(UI_COMMON, "unused_helper();", 0, 0),
+        },
+    ];
+    ui_refs.sort_by_key(|r| r.at);
+
+    let mut runner_defs = vec![
+        item_def(
+            RUNNER,
+            "runner",
+            "",
+            "SYSTEM_CLIPBOARD",
+            "const SYSTEM_CLIPBOARD",
+            6,
+            "};",
+        ),
+        item_def(
+            RUNNER,
+            "runner",
+            "",
+            "UNUSED_CLIPBOARD",
+            "const UNUSED_CLIPBOARD",
+            6,
+            "};",
+        ),
+        item_def(RUNNER, "runner", "", "INNER_CB", "const INNER_CB", 6, ";"),
+        item_def(RUNNER, "runner", "", "OUTER_CB", "const OUTER_CB", 6, ";"),
+        item_def(RUNNER, "runner", "", "CYC_A", "const CYC_A", 6, "};"),
+        item_def(RUNNER, "runner", "", "CYC_B", "const CYC_B", 6, ";"),
+        item_def(
+            RUNNER,
+            "runner",
+            "",
+            "STATIC_HOOKS",
+            "static STATIC_HOOKS",
+            7,
+            "};",
+        ),
+        item_def(
+            RUNNER,
+            "runner",
+            "",
+            "UNUSED_STATIC",
+            "static UNUSED_STATIC",
+            7,
+            "};",
+        ),
+        item_def(
+            RUNNER,
+            "runner",
+            "alpha/",
+            "TABLE",
+            "pub const TABLE: fn() = cb_alpha;",
+            10,
+            ";",
+        ),
+        fn_def(RUNNER, "runner", "alpha/", "cb_alpha", None),
+        item_def(
+            RUNNER,
+            "runner",
+            "beta/",
+            "TABLE",
+            "pub const TABLE: fn() = cb_beta;",
+            10,
+            ";",
+        ),
+        fn_def(RUNNER, "runner", "beta/", "cb_beta", None),
+        fn_def(RUNNER, "runner", "", "chained_leaf", None),
+        fn_def(RUNNER, "runner", "", "cyc_leaf", None),
+        fn_def(RUNNER, "runner", "", "static_handler", None),
+        fn_def(RUNNER, "runner", "", "unused_static_handler", None),
+        fn_def(RUNNER, "runner", "", "inline_value_cb", None),
+        fn_def(RUNNER, "runner", "", "test_only_target", None),
+        fn_def(RUNNER, "runner", "", "use_fn", None),
+        fn_def(RUNNER, "runner", "", "apply_action", None),
+        fn_def(RUNNER, "runner", "", "run_inline", None),
+        fn_def(RUNNER, "runner", "", "main", None),
+        mod_def(RUNNER, "runner", "tests"),
+        item_def(
+            RUNNER,
+            "runner",
+            "tests/",
+            "TEST_TABLE",
+            "const TEST_TABLE",
+            6,
+            ";",
+        ),
+        fn_def(
+            RUNNER,
+            "runner",
+            "tests/",
+            "uses_test_const",
+            Some("#[test]"),
+        ),
+    ];
+    runner_defs.sort_by_key(|d| (d.range.start, d.at));
+
+    let mut runner_refs = vec![
+        // Inside SYSTEM_CLIPBOARD
+        Ref {
+            symbol: sym("ui-common", "copy_text_to_clipboard()."),
+            at: at(RUNNER, "copy: copy_text_to_clipboard,", 0, 6),
+        },
+        Ref {
+            symbol: sym("ui-common", "read_text_from_clipboard()."),
+            at: at(RUNNER, "read: read_text_from_clipboard,", 0, 6),
+        },
+        // Inside UNUSED_CLIPBOARD
+        Ref {
+            symbol: sym("ui-common", "unused_copy()."),
+            at: at(RUNNER, "copy: unused_copy,", 0, 6),
+        },
+        Ref {
+            symbol: sym("ui-common", "unused_read()."),
+            at: at(RUNNER, "read: unused_read,", 0, 6),
+        },
+        // Chained consts
+        Ref {
+            symbol: sym("runner", "chained_leaf()."),
+            at: at(RUNNER, "= chained_leaf;", 0, 2),
+        },
+        Ref {
+            symbol: sym("runner", "INNER_CB."),
+            at: at(RUNNER, "= INNER_CB;", 0, 2),
+        },
+        // Cyclic consts
+        Ref {
+            symbol: sym("runner", "CYC_B."),
+            at: at(RUNNER, "let _ = CYC_B;", 0, 8),
+        },
+        Ref {
+            symbol: sym("runner", "cyc_leaf()."),
+            at: at(RUNNER, "    cyc_leaf\n};", 0, 4),
+        },
+        Ref {
+            symbol: sym("runner", "CYC_A."),
+            at: at(RUNNER, "= CYC_A;", 0, 2),
+        },
+        // Statics
+        Ref {
+            symbol: sym("runner", "static_handler()."),
+            at: at(RUNNER, "on_event: static_handler,", 0, 10),
+        },
+        Ref {
+            symbol: sym("runner", "unused_static_handler()."),
+            at: at(RUNNER, "on_event: unused_static_handler,", 0, 10),
+        },
+        // Same-named module consts
+        Ref {
+            symbol: sym("runner", "alpha/cb_alpha()."),
+            at: at(RUNNER, "= cb_alpha;", 0, 2),
+        },
+        Ref {
+            symbol: sym("runner", "beta/cb_beta()."),
+            at: at(RUNNER, "= cb_beta;", 0, 2),
+        },
+        // Functions
+        Ref {
+            symbol: sym("runner", "SYSTEM_CLIPBOARD."),
+            at: at(RUNNER, "let _ = SYSTEM_CLIPBOARD;", 0, 8),
+        },
+        Ref {
+            symbol: sym("runner", "use_fn()."),
+            at: at(RUNNER, "use_fn(inline_value_cb);", 0, 0),
+        },
+        Ref {
+            symbol: sym("runner", "inline_value_cb()."),
+            at: at(RUNNER, "use_fn(inline_value_cb);", 0, 7),
+        },
+        Ref {
+            symbol: sym("runner", "apply_action()."),
+            at: at(RUNNER, "apply_action();", 0, 0),
+        },
+        Ref {
+            symbol: sym("runner", "OUTER_CB."),
+            at: at(RUNNER, "let _ = OUTER_CB;", 0, 8),
+        },
+        Ref {
+            symbol: sym("runner", "CYC_A."),
+            at: at(RUNNER, "let _ = CYC_A;", 0, 8),
+        },
+        Ref {
+            symbol: sym("runner", "STATIC_HOOKS."),
+            at: at(RUNNER, "let _ = STATIC_HOOKS.on_event;", 0, 8),
+        },
+        Ref {
+            symbol: sym("runner", "alpha/TABLE."),
+            at: at(RUNNER, "let _ = alpha::TABLE;", 0, 15),
+        },
+        Ref {
+            symbol: sym("runner", "run_inline()."),
+            at: at(RUNNER, "run_inline();", 0, 0),
+        },
+        // Test const
+        Ref {
+            symbol: sym("runner", "test_only_target()."),
+            at: at(RUNNER, "crate::test_only_target;", 0, 7),
+        },
+        Ref {
+            symbol: sym("runner", "tests/TEST_TABLE."),
+            at: at(RUNNER, "let _ = TEST_TABLE;", 0, 8),
+        },
+    ];
+    runner_refs.sort_by_key(|r| r.at);
+
+    let doc = |path: &str, defs: Vec<Def>, refs: Vec<Ref>| Document {
+        path: path.into(),
+        defs,
+        refs,
+        locals: Vec::new(),
+        local_occ: Vec::new(),
+        local_info: HashMap::new(),
+    };
+    let mut documents = vec![
+        doc("crates/runner/src/main.rs", runner_defs, runner_refs),
+        doc("crates/ui-common/src/lib.rs", ui_defs, ui_refs),
+    ];
+    documents.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let ws = Workspace {
+        packages: vec![
+            Package {
+                name: "runner".into(),
+                dir: "crates/runner".into(),
+                description: None,
+                targets: vec![Target {
+                    name: "runner".into(),
+                    kind: vec!["bin".into()],
+                    src_path: "crates/runner/src/main.rs".into(),
+                    optional_feature: false,
+                    ..Default::default()
+                }],
+                deps: Some(vec!["ui-common".into()]),
+                dev_deps: Some(Vec::new()),
+                ..Default::default()
+            },
+            Package {
+                name: "ui-common".into(),
+                dir: "crates/ui-common".into(),
+                description: None,
+                targets: vec![Target {
+                    name: "ui_common".into(),
+                    kind: vec!["lib".into()],
+                    src_path: "crates/ui-common/src/lib.rs".into(),
+                    optional_feature: false,
+                    ..Default::default()
+                }],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+                ..Default::default()
+            },
+        ],
+    };
+
+    let read = |p: &str| {
+        Some(
+            match p {
+                "crates/runner/src/main.rs" => RUNNER,
+                "crates/ui-common/src/lib.rs" => UI_COMMON,
+                _ => return None,
+            }
+            .to_string(),
+        )
+    };
+
+    atlas_extract::extract(&Input {
+        index: &Index { documents, symbols },
+        workspace: &ws,
+        read: &read,
+        repo: Repo {
+            name: "const-demo".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &Config::default(),
+    })
+}
