@@ -86,6 +86,131 @@ fn plain_after(s: &[u8], i: usize) -> bool {
     }
 }
 
+fn block_comment_end(s: &[u8], mut i: usize) -> usize {
+    let n = s.len();
+    let at = |i: usize| s.get(i).copied();
+    let mut depth = 1;
+    i += 2;
+    while i < n && depth > 0 {
+        if s[i] == b'/' && at(i + 1) == Some(b'*') {
+            depth += 1;
+            i += 2;
+        } else if s[i] == b'*' && at(i + 1) == Some(b'/') {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn gap_end(s: &[u8], mut i: usize, c: char) -> Option<usize> {
+    let n = s.len();
+    if is_js_space(c) {
+        i += c.len_utf8();
+        while i < n && matches!(s[i], b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ') {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if c != '/' {
+        return None;
+    }
+    match s.get(i + 1) {
+        Some(b'/') => {
+            while i < n && s[i] != b'\n' {
+                i += 1;
+            }
+            Some(i)
+        }
+        Some(b'*') => Some(block_comment_end(s, i)),
+        _ => None,
+    }
+}
+
+fn raw_string_end(code: &str, i: usize, prefix_len: usize) -> Option<usize> {
+    if is_word(code[..i].chars().next_back()) {
+        return None;
+    }
+    let s = code.as_bytes();
+    let n = s.len();
+    let at = |i: usize| s.get(i).copied();
+    let mut j = i + prefix_len;
+    let mut hashes = 0;
+    while at(j) == Some(b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if at(j) != Some(b'"') {
+        return None;
+    }
+    let mut k = j + 1;
+    while k < n {
+        if s[k] != b'"' {
+            k += 1;
+            continue;
+        }
+        let mut h = 0;
+        while h < hashes && at(k + 1 + h) == Some(b'#') {
+            h += 1;
+        }
+        if h == hashes {
+            k += 1 + hashes;
+            break;
+        }
+        k += 1;
+    }
+    Some(k.min(n))
+}
+
+fn string_end(s: &[u8], i: usize) -> usize {
+    let n = s.len();
+    let mut k = i + 1;
+    while k < n && s[k] != b'"' {
+        if s[k] == b'\\' {
+            k += 1;
+        }
+        k += 1;
+    }
+    (k + 1).min(n)
+}
+
+fn char_end(code: &str, i: usize) -> Option<usize> {
+    let s = code.as_bytes();
+    let n = s.len();
+    if s.get(i + 1) == Some(&b'\\') {
+        let mut k = i + 3;
+        while k < n && s[k] != b'\'' {
+            k += 1;
+        }
+        return Some((k + 1).min(n));
+    }
+    let x = code[i + 1..].chars().next()?;
+    let close = i + 1 + x.len_utf8();
+    (s.get(close) == Some(&b'\'')).then_some(close + 1)
+}
+
+fn piece_end(code: &str, i: usize, c: char) -> usize {
+    let s = code.as_bytes();
+    let literal = match c {
+        'r' => raw_string_end(code, i, 1),
+        'b' | 'c' if s.get(i + 1) == Some(&b'r') => raw_string_end(code, i, 2),
+        '"' => Some(string_end(s, i)),
+        '\'' => char_end(code, i),
+        _ => None,
+    };
+    if let Some(end) = literal {
+        return end;
+    }
+    // this character and the plain ones after it, in one piece
+    let mut end = i + c.len_utf8();
+    while end < s.len() && (PLAIN[usize::from(s[end])] || plain_after(s, end)) {
+        end += 1;
+    }
+    end
+}
+
 /// Drops comments and the whitespace between tokens, keeping one space between two word characters
 /// and every literal exactly as written.
 ///
@@ -96,7 +221,6 @@ fn plain_after(s: &[u8], i: usize) -> bool {
 pub fn normalize(code: &str) -> String {
     let s = code.as_bytes();
     let n = s.len();
-    let at = |i: usize| s.get(i).copied();
     let mut out = Out {
         text: String::with_capacity(code.len()),
         last: None,
@@ -110,110 +234,12 @@ pub fn normalize(code: &str) -> String {
         } else {
             code[i..].chars().next().expect("i < n")
         };
-        let len = c.len_utf8();
-        let d = at(i + len);
-        if is_js_space(c) {
+        if let Some(end) = gap_end(s, i, c) {
             out.gap = true;
-            i += len;
-            while i < n && matches!(s[i], b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ') {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '/' && d == Some(b'/') {
-            while i < n && s[i] != b'\n' {
-                i += 1;
-            }
-            out.gap = true;
-            continue;
-        }
-        if c == '/' && d == Some(b'*') {
-            let mut depth = 1;
-            i += 2;
-            while i < n && depth > 0 {
-                if s[i] == b'/' && at(i + 1) == Some(b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if s[i] == b'*' && at(i + 1) == Some(b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.gap = true;
-            continue;
-        }
-        if (c == 'r' || ((c == 'b' || c == 'c') && d == Some(b'r')))
-            && !is_word(code[..i].chars().next_back())
-        {
-            let mut j = i + if c == 'r' { 1 } else { 2 };
-            let mut hashes = 0;
-            while at(j) == Some(b'#') {
-                hashes += 1;
-                j += 1;
-            }
-            if at(j) == Some(b'"') {
-                let mut k = j + 1;
-                while k < n {
-                    if s[k] != b'"' {
-                        k += 1;
-                        continue;
-                    }
-                    let mut h = 0;
-                    while h < hashes && at(k + 1 + h) == Some(b'#') {
-                        h += 1;
-                    }
-                    if h == hashes {
-                        k += 1 + hashes;
-                        break;
-                    }
-                    k += 1;
-                }
-                let end = k.min(n);
-                out.emit(&code[i..end]);
-                i = end;
-                continue;
-            }
-        }
-        if c == '"' {
-            let mut k = i + 1;
-            while k < n && s[k] != b'"' {
-                if s[k] == b'\\' {
-                    k += 1;
-                }
-                k += 1;
-            }
-            let end = (k + 1).min(n);
-            out.emit(&code[i..end]);
             i = end;
             continue;
         }
-        if c == '\'' {
-            if d == Some(b'\\') {
-                let mut k = i + 3;
-                while k < n && s[k] != b'\'' {
-                    k += 1;
-                }
-                let end = (k + 1).min(n);
-                out.emit(&code[i..end]);
-                i = end;
-                continue;
-            }
-            if let Some(x) = code[i + 1..].chars().next() {
-                let close = i + 1 + x.len_utf8();
-                if at(close) == Some(b'\'') {
-                    out.emit(&code[i..close + 1]);
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-        // this character and the plain ones after it, in one piece
-        let mut end = i + len;
-        while end < n && (PLAIN[usize::from(s[end])] || plain_after(s, end)) {
-            end += 1;
-        }
+        let end = piece_end(code, i, c);
         out.emit(&code[i..end]);
         i = end;
     }
