@@ -189,10 +189,7 @@ fn asserts_and_pointer_comparisons_in_templates_are_not_unresolved() {
         ["main.cpp:23 t.Missing"],
         "{sites:?}"
     );
-    assert_eq!(
-        (sites.unresolved, sites.dependent, sites.repo),
-        (1, 0, 0)
-    );
+    assert_eq!((sites.unresolved, sites.dependent, sites.repo), (1, 0, 0));
     if cfg!(target_env = "msvc") {
         assert_eq!(sites.conversions, 5);
     } else {

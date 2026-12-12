@@ -196,7 +196,7 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
         }),
         json!({
             "name": "atlas_smells",
-            "description": "Structural smells found deterministically in the snapshot: god_function (long, complex and widely connected), hub (very high fan-in or fan-out), module_cycle (files or modules that call each other in a cycle), duplicate (functions with the same body), unreached (no command or test reaches it), global_state (many functions write one global) and nested_loop (a direct call inside a loop to a function that loops or calls itself). Each row has its kind, severity, score, target, the reason and the metrics behind it. kind keeps one kind, scope_prefix targets in files under that path, crate one crate. counts has every kind's total; smells is paged by offset/limit, 20 by default.",
+            "description": "Structural and performance smells found deterministically in the snapshot: god_function (long, complex and widely connected), hub (very high fan-in or fan-out), module_cycle (files or modules that call each other in a cycle), duplicate (functions with the same body), unreached (no command or test reaches it), global_state (many functions write one global), nested_loop (a direct call inside a loop to a function that loops or calls itself) and loop_hot_op (heap allocations, clones, locks or blocking file I/O inside a function's loop body). Each row has its kind, severity, score, target, the reason and the metrics behind it. kind keeps one kind, scope_prefix targets in files under that path, crate one crate. counts has every kind's total; smells is paged by offset/limit, 20 by default.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
