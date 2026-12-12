@@ -200,6 +200,7 @@ fn validate(b: &atlas_cpp::Built) -> Value {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "fixture uses POSIX sigaction/siginfo_t")]
 fn cpp_tests_fixture() {
     if skip() {
         return;
@@ -319,6 +320,7 @@ fn cpp_mini_test_macros() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "fixture uses POSIX <pthread.h>")]
 fn cpp_indirect_api_is_the_extern_c_function_only() {
     if skip() {
         return;

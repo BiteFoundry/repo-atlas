@@ -71,6 +71,7 @@ fn s(v: &Value, k: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "fixture uses Itanium <cxxabi.h>")]
 fn routes_grpc_methods_and_requests_as_the_answer_has_them() {
     if skip() {
         return;

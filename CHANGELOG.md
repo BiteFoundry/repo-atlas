@@ -26,7 +26,7 @@
   - C++ 테스트 패스(`indirect.rs`)에서 스레드 생성 사이트(`SiteKind::Spawn`)에도 콜백 전달자 귀속(`attribute_spawns`)을 적용하고, CMake 테스트 타깃의 `-isystem <repo-root>` 경유 저장소 내부 헤더를 `indirect.rs`가 수집하도록 수정 (`google/leveldb` `DBTest.MultiThreaded` → `DBImpl::Put`/`DBImpl::Write`/`LookupKey::LookupKey` 누락 해소, 프로덕션 그래프·`db_bench` 격리 유지)
   - `repo-atlas update`의 Rust 워크스페이스 지원 및 `repo-atlas build --no-ir` Rust 지원 추가 (`AtlasDelta.tests` 포함, 변경된 크레이트 기준 재추출)
 - **GitHub Actions CI/릴리스 자동화 및 문서·스킬 정비 (`.github/workflows/`, `docs/`)**:
-  - `.github/workflows/ci.yml`(Linux `scripts/check.sh` + notices + `eval_ab.test.py`, Windows 워크스페이스 테스트, macOS 릴리스 빌드, `desktop-linux`) 및 `.github/workflows/release.yml`(Linux `ubuntu-22.04` / Windows / macOS `macos-14` `repo-atlas`+`atlas-harness` 아카이브, `workflow_dispatch` dry-run 및 태그 자동 발행) 도입
+  - `.github/workflows/ci.yml`(Linux `scripts/check.sh` + notices + `eval_ab.test.py`, Windows 워크스페이스 테스트, macOS 릴리스 빌드, `desktop-linux`) 및 `.github/workflows/release.yml`(Linux `ubuntu-22.04` / Windows / macOS `macos-15` `repo-atlas`+`atlas-harness` 아카이브, `workflow_dispatch` dry-run 및 태그 자동 발행) 도입
   - `README.md`·`docs/OS-SUPPORT.md`·`docs/BUILD-GUIDE.md`(깨진 링크 9건 수정)·`docs/AGENT-PROMPT.md`·`docs/DATA-SCHEMA.md` 최신화 및 `docs/skill-draft/repo-atlas/SKILL.md` → `docs/skills/repo-atlas/SKILL.md` 정식 승격
 
 ## v0.3.4 (2026-12-12)

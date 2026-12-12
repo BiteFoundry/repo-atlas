@@ -261,7 +261,7 @@ cargo build --release --manifest-path desktop/Cargo.toml
 - `node scripts/golden.mjs --check`: 뷰어의 엔진(`viewer/dist/`)이 낸 결과가 정답 파일과 같은지
 - oracle: 방금 빌드한 `repo-atlas`로 이 저장소 자신의 데이터를 만들고(추출이 60초를 넘으면 실패) `node scripts/oracle.mjs`가 rustc MIR의 workspace 직접 호출이 그 데이터의 엣지에 모두 있는지 대조함
 
-CI는 `.github/workflows/ci.yml`(PR과 `main` 푸시): Linux에서 `check.sh`, 라이선스 고지 확인, `scripts/eval_ab.test.py`. Windows에서 `cargo test --workspace`. macOS(`macos-14`)에서 `repo-atlas`와 `atlas-harness`의 릴리스 빌드. Linux에서 `check-desktop.sh`.
+CI는 `.github/workflows/ci.yml`(PR과 `main` 푸시): Linux에서 `check.sh`, 라이선스 고지 확인, `scripts/eval_ab.test.py`. Windows에서 `cargo test --workspace`. macOS(`macos-15`)에서 `repo-atlas`와 `atlas-harness`의 릴리스 빌드. Linux에서 `check-desktop.sh`.
 
 릴리스는 `.github/workflows/release.yml`: `vX.Y.Z` 태그를 푸시하면 `repo-atlas`와 `atlas-harness`를 담은 아카이브 셋(`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`)을 GitHub Release에 올림. Linux 실행 파일은 `ubuntu-22.04`에서 빌드하므로 glibc 2.35 이상에서 돎. 손으로 돌리면(`workflow_dispatch`) 게시 없이 아카이브만 만듦.
 

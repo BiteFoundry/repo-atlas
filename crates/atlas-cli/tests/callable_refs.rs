@@ -61,7 +61,6 @@ fn find_rust_analyzer() -> Option<String> {
 fn run_atlas<S: AsRef<OsStr>>(args: &[S], target_dir: &PathBuf) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
     cmd.args(args);
-    cmd.env("CARGO_NET_OFFLINE", "true");
     cmd.env("CARGO_TARGET_DIR", target_dir);
     cmd.env_remove("REPO_ATLAS_SCIP_CACHE");
     cmd.env_remove("RUSTC_BOOTSTRAP");

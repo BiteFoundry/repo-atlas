@@ -38,7 +38,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             ext: tar.gz
     runs-on: ${{ matrix.os }}
@@ -48,7 +48,7 @@ jobs:
     env:
       TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
       TARGET: ${{ matrix.target }}
-      EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+      EXE: ${{ matrix.ext == 'zip' && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install --no-self-update

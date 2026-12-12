@@ -55,7 +55,6 @@ fn build(tag: &str, files: &[(&str, &str)]) -> Atlas {
     let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
         .args(["build", ws.to_str().unwrap(), "--rust-analyzer", &ra])
         .args(["--out", out_json.to_str().unwrap()])
-        .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TARGET_DIR", tmp.0.join("target"))
         .env_remove("REPO_ATLAS_SCIP_CACHE")
         .env_remove("RUSTC_BOOTSTRAP")

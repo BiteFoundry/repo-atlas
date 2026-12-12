@@ -147,10 +147,7 @@ fn main() {
         &work,
         "sugar",
         &["--rust-analyzer", &ra],
-        &[
-            ("CARGO_NET_OFFLINE", "true"),
-            ("CARGO_TARGET_DIR", target_dir.to_str().unwrap()),
-        ],
+        &[("CARGO_TARGET_DIR", target_dir.to_str().unwrap())],
     );
     assert_mir_report(&report, "complete", 2, 2);
     let edges = atlas["base"]["edges"].as_array().unwrap();

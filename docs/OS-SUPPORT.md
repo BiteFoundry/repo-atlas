@@ -6,7 +6,7 @@ repo-atlas는 Linux(Ubuntu 24.04)와 Windows(x64, MSVC)에서 빌드하고 시�
 
 | 항목 | Linux | Windows | macOS |
 |---|---|---|---|
-| 실행 파일(`repo-atlas`, `atlas-harness`) | 빌드하고 돌림. 릴리스는 `x86_64-unknown-linux-gnu`(glibc 2.35 이상) | MSVC 툴체인(`x86_64-pc-windows-msvc`)으로 Windows에서 빌드하고 돌림. 릴리스도 이 타깃. Linux에서 `x86_64-pc-windows-gnu`로 교차 빌드도 됨 | CI(`macos-14`)와 릴리스가 `aarch64-apple-darwin`으로 빌드함. 시험은 돌리지 않음 |
+| 실행 파일(`repo-atlas`, `atlas-harness`) | 빌드하고 돌림. 릴리스는 `x86_64-unknown-linux-gnu`(glibc 2.35 이상) | MSVC 툴체인(`x86_64-pc-windows-msvc`)으로 Windows에서 빌드하고 돌림. 릴리스도 이 타깃. Linux에서 `x86_64-pc-windows-gnu`로 교차 빌드도 됨 | CI(`macos-15`)와 릴리스가 `aarch64-apple-darwin`으로 빌드함. 시험은 돌리지 않음 |
 | Rust 저장소 `build` | 시험함(고정 사례, uv, qdrant, mdBook) | 시험함(`cargo test --workspace`의 고정 사례) | 시험하지 않음 |
 | `pack`, `tui`, `diff`, `mcp`, `atlas-harness` | 시험함 | 시험함(`cargo test --workspace`) | 시험하지 않음. OS에 기대는 코드가 없음 |
 | libclang 찾기 | 시험함(`/usr/lib/llvm-18/lib`, `LIBCLANG_PATH`) | 시험함(`C:\Program Files\LLVM\bin\libclang.dll`, `LIBCLANG_PATH`) | 찾는 폴더 목록과 안내 글을 단위 시험으로 확인. 실제 불러오기는 시험하지 않음 |
@@ -139,7 +139,7 @@ MSVC 명령(`cl.exe`, `clang-cl`, `--driver-mode=cl`)은 repo-atlas가 libclang�
 
 ### 3.1 필요한 것
 
-- `repo-atlas`, `atlas-harness`: GitHub Release의 `repo-atlas-<태그>-aarch64-apple-darwin.tar.gz`(Apple silicon), 또는 macOS에서 Rust 1.99.1로 `cargo build --release -p atlas-cli -p atlas-harness`. `ci.yml`과 `release.yml`이 `macos-14`에서 이 두 실행 파일을 빌드한다. macOS에서 시험(`cargo test`)과 C/C++ 분석은 돌려 보지 않았다
+- `repo-atlas`, `atlas-harness`: GitHub Release의 `repo-atlas-<태그>-aarch64-apple-darwin.tar.gz`(Apple silicon), 또는 macOS에서 Rust 1.99.1로 `cargo build --release -p atlas-cli -p atlas-harness`. `ci.yml`과 `release.yml`이 `macos-15`에서 이 두 실행 파일을 빌드한다. macOS에서 시험(`cargo test`)과 C/C++ 분석은 돌려 보지 않았다
 - libclang: `xcode-select --install`(Command Line Tools의 `/Library/Developer/CommandLineTools/usr/lib/libclang.dylib`)이나 `brew install llvm`(Apple silicon은 `/opt/homebrew/opt/llvm/lib/libclang.dylib`)
 - CMake, Ninja: `brew install cmake ninja`. Makefile 저장소는 `brew install bear` 뒤 `bear -- make`
 - C/C++ 분석에 Homebrew LLVM을 쓸 때는 그 `clang`/`clang++`이 Apple Clang보다 먼저 잡히게 하고 SDK 경로를 준다. Mono-IR이 PATH의 `clang++`로 LLVM IR을 만드는데, libclang과 판이 다른 Apple Clang이 잡히면 안 된다

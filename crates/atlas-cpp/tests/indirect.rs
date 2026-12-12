@@ -43,6 +43,7 @@ fn s(v: &Value, k: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "fixture uses POSIX <pthread.h>")]
 fn indirect_edges_match_the_answer() {
     if skip() {
         return;

@@ -95,6 +95,7 @@ fn keys(exp: &Value, b: &atlas_cpp::Built) -> HashMap<String, String> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "fixture uses POSIX <getopt.h>/<unistd.h>")]
 fn cli_commands_match_the_answer() {
     if skip() {
         return;

@@ -59,6 +59,9 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      # libclang AST parsing recurses deeply; Windows test threads default to 2 MiB stacks
+      RUST_MIN_STACK: 16777216
     defaults:
       run:
         shell: pwsh
@@ -69,8 +72,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: LLVM and Ninja
         run: |
-          $llvm = 'C:\Program Files\LLVM\bin'
-          if (-not (Test-Path "$llvm\libclang.dll")) { choco install llvm -y --no-progress }
+          $vsLlvm = if ($env:llvmX64) { $env:llvmX64 } elseif ($env:VCINSTALLDIR) { Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin' } else { '' }
+          if ($vsLlvm -and (Test-Path "$vsLlvm\libclang.dll")) {
+            $llvm = $vsLlvm
+          } else {
+            $llvm = 'C:\Program Files\LLVM\bin'
+            if (-not (Test-Path "$llvm\libclang.dll")) { choco install llvm -y --no-progress }
+          }
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
           Add-Content $env:GITHUB_PATH $llvm
           Add-Content $env:GITHUB_ENV "LIBCLANG_PATH=$llvm"
@@ -90,7 +98,7 @@ jobs:
 
   # the first native macOS check: the two shipped binaries build
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install --no-self-update
