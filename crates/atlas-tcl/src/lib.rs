@@ -147,13 +147,17 @@ fn read_scripts(
                 eprintln!("WARN: {rel} 건너뜀: {err:#}");
             }
         } else if kind.is_file() && (rel.ends_with(".tcl") || rel.ends_with(".tk")) {
-            match fs::read(entry.path()) {
-                Ok(bytes) => {
-                    files.insert(rel, String::from_utf8_lossy(&bytes).into_owned());
-                }
-                Err(err) => eprintln!("WARN: {rel} 읽기 건너뜀: {err}"),
-            }
+            read_script(&entry.path(), rel, files);
         }
     }
     Ok(())
+}
+
+fn read_script(path: &Path, rel: String, files: &mut Scripts) {
+    match fs::read(path) {
+        Ok(bytes) => {
+            files.insert(rel, String::from_utf8_lossy(&bytes).into_owned());
+        }
+        Err(err) => eprintln!("WARN: {rel} 읽기 건너뜀: {err}"),
+    }
 }

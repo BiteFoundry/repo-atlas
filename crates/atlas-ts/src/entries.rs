@@ -12,6 +12,15 @@ pub(crate) struct Entries {
     pub export: TsExport,
 }
 
+struct CallSite<'a> {
+    offset: usize,
+    ident: &'a str,
+    attr: &'a str,
+    receiver: &'a str,
+    method: &'static str,
+    literal: &'a str,
+}
+
 impl Entries {
     pub fn command(
         &mut self,
@@ -35,23 +44,43 @@ impl Entries {
     pub fn call(&mut self, m: &Module, from: &str, call: &Node, target: &Value, args: &[Value]) {
         let callee = &call["callee"];
         let attr = member(callee);
-        let receiver = name(&callee["object"]);
-        let ident = name(callee);
-        let offset = start(callee.get("property").unwrap_or(callee));
-        let first = &call["arguments"][0];
-        let literal = first["value"].as_str().unwrap_or("");
+
+        let site = CallSite {
+            offset: start(callee.get("property").unwrap_or(callee)),
+            ident: name(callee),
+            attr,
+            receiver: name(&callee["object"]),
+            method: http_method(attr),
+            literal: call["arguments"][0]["value"].as_str().unwrap_or(""),
+        };
+        self.register_command(m, from, &site, args);
+        self.http_call(m, from, call, &site, target);
+        if matches!(target.bare(), Value::External(package, id) if id == "invoke" && (package == "@tauri-apps/api" || package.starts_with("@tauri-apps/api/")))
+            && !site.literal.is_empty()
+        {
+            self.export.tauri_invokes.push(TauriInvoke {
+                from_id: from.into(),
+                command: site.literal.into(),
+                file: m.file.clone(),
+                line: m.line(site.offset),
+            });
+        }
+    }
+
+    fn register_command(&mut self, m: &Module, from: &str, site: &CallSite<'_>, args: &[Value]) {
+        let CallSite {
+            offset,
+            ident,
+            attr,
+            receiver,
+            method,
+            literal,
+        } = *site;
         let handler = |i: usize| match args.get(i).map(Value::bare) {
             Some(Value::Known(id)) => Some(id.as_str()),
             _ => None,
         };
-        let method = match attr {
-            "get" => "GET",
-            "post" => "POST",
-            "put" => "PUT",
-            "delete" => "DELETE",
-            "patch" => "PATCH",
-            _ => "",
-        };
+
         let operation = if attr.is_empty() { ident } else { attr };
         let registration = match operation {
             "render" | "createRoot" => {
@@ -91,45 +120,58 @@ impl Entries {
                 since: None,
             });
         }
-        let external = |package: &str, symbol: &str| matches!(target.bare(), Value::External(m, id) if m == package && id == symbol);
-        if ident == "fetch"
-            || (!method.is_empty() && (receiver == "axios" || external("axios", attr)))
+    }
+
+    fn http_call(
+        &mut self,
+        m: &Module,
+        from: &str,
+        call: &Node,
+        site: &CallSite<'_>,
+        target: &Value,
+    ) {
+        if site.ident == "fetch"
+            || (!site.method.is_empty()
+                && (site.receiver == "axios"
+                    || matches!(target.bare(), Value::External(package, id) if package == "axios" && id == site.attr)))
         {
+            let first = &call["arguments"][0];
             let path = if kind(first) == "TemplateLiteral" {
                 items(&first["quasis"])
                     .filter_map(|q| q["value"]["cooked"].as_str())
                     .collect::<Vec<_>>()
                     .join("*")
             } else {
-                literal.into()
+                site.literal.into()
             };
             if !path.is_empty() {
-                let method = if ident == "fetch" {
+                let method = if site.ident == "fetch" {
                     items(&call["arguments"][1]["properties"])
                         .find(|p| name(&p["key"]) == "method")
                         .and_then(|p| p["value"]["value"].as_str())
                         .unwrap_or("GET")
                 } else {
-                    method
+                    site.method
                 };
                 self.export.http_calls.push(HttpClientCall {
                     from_id: from.into(),
                     method: method.to_ascii_uppercase(),
                     path,
                     file: m.file.clone(),
-                    line: m.line(offset),
+                    line: m.line(site.offset),
                 });
             }
         }
-        if matches!(target.bare(), Value::External(package, id) if id == "invoke" && (package == "@tauri-apps/api" || package.starts_with("@tauri-apps/api/")))
-            && !literal.is_empty()
-        {
-            self.export.tauri_invokes.push(TauriInvoke {
-                from_id: from.into(),
-                command: literal.into(),
-                file: m.file.clone(),
-                line: m.line(offset),
-            });
-        }
+    }
+}
+
+fn http_method(attr: &str) -> &'static str {
+    match attr {
+        "get" => "GET",
+        "post" => "POST",
+        "put" => "PUT",
+        "delete" => "DELETE",
+        "patch" => "PATCH",
+        _ => "",
     }
 }

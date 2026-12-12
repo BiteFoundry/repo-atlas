@@ -174,41 +174,66 @@ impl<'a> Text<'a> {
             bracket: false,
             quoted: delimiter == Some('"'),
         };
+
+        word.value = if braced {
+            Some(self.braced_value())
+        } else {
+            self.word_value(&mut word, end, list)
+        };
+        word.text = self.since(start);
+        delimiter.map(|_| self.bump());
+        word
+    }
+
+    fn braced_value(&mut self) -> String {
         let mut value = String::new();
-        let mut dynamic = false;
         let mut depth = 1;
         while let Some(ch) = self.peek() {
-            if Some(ch) == delimiter.filter(|_| !braced)
-                || (delimiter.is_none() && self.boundary(end, list))
-            {
-                break;
-            }
-            let first = self.raw.len() == start.raw.len();
-            word.var = None;
-            word.bracket = false;
             match ch {
-                '{' if braced => {
+                '{' => {
                     depth += 1;
                     value.extend(self.bump());
                 }
-                '}' if braced => {
+                '}' => {
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
                     value.extend(self.bump());
                 }
-                '\\' if braced && !self.continuation() => {
+                '\\' if !self.continuation() => {
                     value.extend(self.bump());
                     value.extend(self.bump());
                 }
                 '\\' => value.push(self.escape()),
-                '[' if !list && !braced => {
+                _ => {
+                    self.bump();
+                    value.push(ch);
+                }
+            }
+        }
+
+        value
+    }
+
+    fn word_value(&mut self, word: &mut Word<'a>, end: Option<char>, list: bool) -> Option<String> {
+        let mut value = String::new();
+        let mut dynamic = false;
+        while let Some(ch) = self.peek() {
+            if (word.quoted && ch == '"') || (!word.quoted && self.boundary(end, list)) {
+                break;
+            }
+            let first = self.raw.len() == word.text.raw.len();
+            word.var = None;
+            word.bracket = false;
+            match ch {
+                '\\' => value.push(self.escape()),
+                '[' if !list => {
                     self.substitution(&mut word.subs);
                     dynamic = true;
                     word.bracket = first;
                 }
-                '$' if !list && !braced => {
+                '$' if !list => {
                     let var = self.variable(&mut word.subs);
                     dynamic |= var.is_some();
                     word.var = var.filter(|_| first);
@@ -222,10 +247,8 @@ impl<'a> Text<'a> {
                 }
             }
         }
-        word.text = self.since(start);
-        word.value = (!dynamic).then_some(value);
-        delimiter.map(|_| self.bump());
-        word
+
+        (!dynamic).then_some(value)
     }
 
     fn substitution(&mut self, subs: &mut Vec<Call<'a>>) {
