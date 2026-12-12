@@ -379,6 +379,81 @@ fn struct_mode_retries_with_feedback_commits_hands_on_the_atlas_and_rolls_back()
 }
 
 #[test]
+fn resume_continues_the_last_run_past_its_commit_and_report_prints_the_table() {
+    let once = format!("// tidy\n// tidy\n{LIB}");
+    let twice = format!("// tidy\n// tidy\n{once}");
+    let steps = [
+        vec![Op::Write("src/lib.rs", once)],
+        vec![Op::Write("src/lib.rs", twice.clone())],
+    ];
+    let case = Case::new("resume", &steps);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let out = case.run(&["--mode", "struct", "--resume"]);
+    let stderr = text(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("재개할 이전 실행이 없습니다"),
+        "{stderr}"
+    );
+
+    // the run stops after its first candidate, and an attempt at the second left a file behind
+    fs::write(case.side.join("head.json"), atlas(2, true)).unwrap();
+    let out = case.run(&["--mode", "struct", "--limit", "1"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let wt = case.worktree();
+    fs::write(wt.join("junk.txt"), "x").unwrap();
+
+    fs::write(case.side.join("head.json"), atlas(4, true)).unwrap();
+    let out = case.run(&["--mode", "struct", "--limit", "2", "--resume"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", text(&out.stderr));
+    let log = case.log();
+    let run = log[0]["run"].as_str().unwrap();
+    assert!(
+        stdout.starts_with(&format!("1 of 1 candidates committed on branch {run} ")),
+        "{stdout}"
+    );
+    assert_eq!(log.len(), 2, "{log:#?}");
+    assert!(
+        (log.iter()).all(|e| e["run"] == run && e["outcome"] == "commit" && e["attempt"] == 1),
+        "{log:#?}"
+    );
+    assert_ne!(log[0]["candidate"], log[1]["candidate"]);
+    // the same worktree, with both commits and without the file
+    let worktrees = fs::read_dir(case.state("")).unwrap().filter(|e| {
+        let name = e.as_ref().unwrap().file_name();
+        name.to_string_lossy().starts_with("wt-")
+    });
+    assert_eq!(worktrees.count(), 1);
+    assert_eq!(git(&wt, &["rev-list", "--count", "HEAD"]), "3");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    assert_eq!(fs::read_to_string(wt.join("src/lib.rs")).unwrap(), twice);
+    assert_eq!(
+        fs::read_to_string(case.state("base.json")).unwrap(),
+        atlas(4, true)
+    );
+
+    let mut report = Command::new(env!("CARGO_BIN_EXE_atlas-harness"));
+    let out = report.arg("report").arg(&case.repo).output().unwrap();
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let head = format!(
+        "# atlas-harness run {run}\n\n- mode: struct\n- candidates: 2 (2 committed, 0 failed)\n\
+         - failed at stage 0: 0, stage 1: 0, stage 2: 0, stage 3: 0\n"
+    );
+    assert!(stdout.starts_with(&head), "{stdout}");
+    for e in &log {
+        let row = format!(
+            "\n| {} | {} | 1 | commit | {} | - | - | 0 | ",
+            e["candidate"].as_str().unwrap(),
+            e["kind"].as_str().unwrap(),
+            &e["commit"].as_str().unwrap()[..7]
+        );
+        assert!(stdout.contains(&row), "{row:?} is missing from\n{stdout}");
+    }
+    let _ = fs::remove_dir_all(case.repo.parent().unwrap());
+}
+
+#[test]
 fn perf_mode_drops_a_small_gain_and_commits_a_large_one_listing_the_lost_call() {
     let case = Case::new(
         "perf",

@@ -1,4 +1,4 @@
-//! What a C or C++ repository (`repo.lang` is "cpp") needs in place of cargo: the cmake build, ctest, google/benchmark
+//! What a C or C++ repository (`repo.lang` is "c" or "cpp") needs in place of cargo: the cmake build, ctest, google/benchmark
 //! read with a Mann-Whitney U test, the symbols a function references, and the atlas made from a
 //! `repo-atlas update` delta.
 
@@ -18,7 +18,7 @@ pub const NO_TESTS: &str = "No tests were found";
 const P_MAX: f64 = 0.05;
 
 pub fn is_cpp(atlas: &Atlas) -> bool {
-    atlas.repo.lang.as_deref() == Some("cpp")
+    atlas.repo.lang().is_c_family()
 }
 
 /// `--compile-commands`, or the file cmake writes into the build folder.
@@ -213,8 +213,10 @@ mod tests {
     fn the_language_is_the_atlas_s_and_the_build_is_cmake_in_the_build_folder() {
         let mut a = atlas(&[("f", 1, "void f() {}")], &[], &[], &[]);
         assert!(!is_cpp(&a), "data without repo.lang is Rust data");
-        a.repo.lang = Some("cpp".into());
-        assert!(is_cpp(&a));
+        for (lang, c_family) in [("cpp", true), ("c", true), ("python", false)] {
+            a.repo.lang = Some(lang.into());
+            assert_eq!(is_cpp(&a), c_family, "{lang}");
+        }
 
         let run = run_args(&[]);
         let [configure, build] = cmake(&run.build_dir);

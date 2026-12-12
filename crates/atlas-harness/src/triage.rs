@@ -39,7 +39,7 @@ pub fn matches_readonly_prefix(path: &str, prefix: &str) -> bool {
 
 /// At most `limit` functions, each once. `struct`: god_function, then hub, then duplicate smells, then
 /// the top hotspots; functions a command reaches come first, then those a test reaches. `perf`: the
-/// sidecar's profiled functions by self time, then nested_loop smells; functions a command reaches
+/// sidecar's profiled functions by self time, then nested_loop and loop_hot_op smells; functions a command reaches
 /// come first. Within that the engine's order stays.
 pub fn candidates(
     atlas: &Atlas,
@@ -64,7 +64,10 @@ pub fn candidates(
             &[SmellKind::GodFunction, SmellKind::Hub, SmellKind::Duplicate],
             HotspotSort::Score,
         ),
-        Mode::Perf => (&[SmellKind::NestedLoop], HotspotSort::Profile),
+        Mode::Perf => (
+            &[SmellKind::NestedLoop, SmellKind::LoopHotOp],
+            HotspotSort::Profile,
+        ),
     };
     // the kinds in the order above (their scores do not compare), each in the engine's order
     let mut smelly = smells(atlas, &view, &index, None, &SmellOptions::default()).items;
@@ -314,6 +317,35 @@ mod tests {
         assert_eq!(
             ids(&triage(&a, Mode::Perf, None, 10).unwrap()),
             [("outer", "nested_loop")]
+        );
+    }
+
+    #[test]
+    fn perf_takes_allocations_locks_and_io_in_a_loop_after_nested_loops() {
+        let looping = "fn f() {\n    for x in xs {\n        g(x)\n    }\n}";
+        let cloning =
+            "fn f(v: &[String]) {\n    for x in v {\n        let a = x.clone();\n    }\n}";
+        let a = atlas(
+            &[
+                ("cloning", 1, cloning),
+                ("outer", 30, looping),
+                ("inner", 40, looping),
+            ],
+            &[("outer", "inner", 1)],
+            &[],
+            &[],
+        );
+        let found = triage(&a, Mode::Perf, None, 10).unwrap();
+        assert_eq!(
+            ids(&found),
+            [("outer", "nested_loop"), ("cloning", "loop_hot_op")]
+        );
+        assert!(found[1].reason.contains(".clone"), "{}", found[1].reason);
+        assert!(
+            triage(&a, Mode::Struct, None, 10)
+                .unwrap()
+                .iter()
+                .all(|c| c.kind == "hotspot")
         );
     }
 }

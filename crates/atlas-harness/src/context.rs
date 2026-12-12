@@ -68,6 +68,12 @@ pub fn pack(
     let mut out = String::new();
     writeln!(out, "# {id}\n")?;
     writeln!(out, "- found as: {} ({})", cand.kind, cand.reason)?;
+    if cand.kind == "loop_hot_op" {
+        out.push_str(
+            "- hint: the loop body allocates, clones, locks or does blocking file I/O on every pass (the ops are named above).\n  \
+             Reuse a buffer, or hoist the allocation, lock or I/O out of the loop, and keep the behaviour identical.\n",
+        );
+    }
     writeln!(out, "- signature: {}", extract_signature(&f.code))?;
     writeln!(
         out,
@@ -218,6 +224,19 @@ mod tests {
         let mut a = atlas(&functions, &[], &[], &[]);
         let p = pack(&a, &dir, &candidate("bump"), None).unwrap().unwrap();
         assert!(!p.text.contains("## Symbols it references"), "{}", p.text);
+        // only a loop_hot_op candidate is told how such a loop is usually fixed
+        assert!(!p.text.contains("- hint: "), "{}", p.text);
+        let mut hot = candidate("bump");
+        hot.kind = "loop_hot_op".into();
+        let p = pack(&a, &dir, &hot, None).unwrap().unwrap();
+        let want = "- found as: loop_hot_op (lines=200)\n- hint: the loop body allocates";
+        assert!(
+            p.text.contains(want)
+                && p.text
+                    .contains("out of the loop, and keep the behaviour identical.\n- signature:"),
+            "{}",
+            p.text
+        );
 
         a.repo.lang = Some("cpp".into());
         let refs = serde_json::json!({
