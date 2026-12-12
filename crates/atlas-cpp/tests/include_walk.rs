@@ -62,7 +62,9 @@ extern "C" void setup(httplib::Server& s, void (*cb)()) { s.Get("/test", cb); cb
     let setup = system.defs.iter().find(|d| d.name == "setup").unwrap();
     assert!(system.tests_api.decls.iter().any(|d| d.usr == setup.usr));
     assert!(system.http.routes.is_empty());
-    assert!(system.indirect.sites.is_empty());
+    // Repository headers reached via `-isystem` (as CMake gives test targets the repo root) are
+    // collected by `indirect` just like `parse` and `tests_api`, so calls through them resolve.
+    assert!(!system.indirect.sites.is_empty());
 
     let ordinary = parse("-I", "forced.h", "macros.h", false);
     assert_eq!(ordinary.http.routes.len(), 1);

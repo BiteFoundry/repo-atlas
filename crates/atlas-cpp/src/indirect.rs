@@ -367,7 +367,7 @@ struct Fs {
 
 struct Collect<'a> {
     scope: &'a Scope,
-    files: HashMap<PathBuf, Option<String>>,
+    files: HashMap<(u64, u64, u64), Option<String>>,
     out: Facts,
     fs: Option<Fs>,
 }
@@ -1205,15 +1205,14 @@ impl Collect<'_> {
         self.file_ref(e).map(str::to_owned)
     }
 
+    /// The repository-relative file an entity is written in (its expansion location). A repository
+    /// file counts even when an `-isystem` path reaches it (CMake gives test targets the repository
+    /// root that way).
     fn file_ref(&mut self, e: &Entity) -> Option<&str> {
-        let loc = e.get_location()?;
-        if loc.is_in_system_header() {
-            return None;
-        }
-        let file = loc.get_expansion_location().file?;
+        let file = e.get_location()?.get_expansion_location().file?;
         self.files
-            .entry(file.get_path())
-            .or_insert_with_key(|path| self.scope.relative(path))
+            .entry(file.get_id())
+            .or_insert_with(|| self.scope.relative(&file.get_path()))
             .as_deref()
     }
 
@@ -1225,7 +1224,7 @@ impl Collect<'_> {
         for &e in children {
             let k = e.get_kind();
             match e.get_location() {
-                Some(l) if l.is_in_system_header() => continue,
+                Some(l) if l.is_in_system_header() && !self.in_repo(&e) => continue,
                 None => continue,
                 _ => {}
             }

@@ -21,6 +21,17 @@ fn cmake(
     ctests: &[&str],
     toml: &str,
 ) -> Built {
+    cmake_with(name, files, targets, ctests, toml, false)
+}
+
+fn cmake_with(
+    name: &str,
+    files: &[(&str, &str)],
+    targets: &[Target],
+    ctests: &[&str],
+    toml: &str,
+    isystem_root: bool,
+) -> Built {
     let tmp = std::env::temp_dir().join(format!("atlas-c1-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
@@ -35,7 +46,17 @@ fn cmake(
         let file = dir.join(path);
         write(&file, contents);
         if path.ends_with(".cpp") {
-            let args = json!(["clang++", "-std=c++20", include, "-c", file]);
+            let mut args = vec![
+                "clang++".to_string(),
+                "-std=c++20".to_string(),
+                include.clone(),
+            ];
+            if isystem_root {
+                args.push("-isystem".to_string());
+                args.push(dir.display().to_string());
+            }
+            args.push("-c".to_string());
+            args.push(file.display().to_string());
             commands.push(json!({"directory": dir, "file": file, "arguments": args}));
         }
     }
@@ -861,4 +882,78 @@ fn a_test_callback_on_a_test_wrapper_thread_is_still_reached() {
     let get = tests_for(&b, "db_get");
     assert!(get.contains("DBTest.Wrapped"), "{get:?}");
     assert!(!get.contains("DBTest.MultiThreaded"), "{get:?}");
+}
+
+#[test]
+fn a_test_callback_through_isystem_wrapper_is_reached_from_the_test() {
+    // Mirrors CMake test targets that pass `-isystem <repo-root>` (e.g., leveldb): a repo
+    // header included transitively from `-isystem` (db/db_impl.hpp -> env.hpp) is marked as a
+    // system header by libclang, yet EnvWrapper::StartThread is still repository code.
+    let files = [
+        (
+            "include/env.hpp",
+            r#"#pragma once
+struct Env {
+  virtual ~Env() = default;
+  virtual void StartThread(void (*f)(void*), void* arg) = 0;
+};
+struct EnvWrapper : Env {
+  explicit EnvWrapper(Env* t) : target_(t) {}
+  void StartThread(void (*f)(void*), void* arg) override { target_->StartThread(f, arg); }
+  Env* target_;
+};
+Env* default_env();
+int db_put(int k);
+"#,
+        ),
+        ("db/db_impl.hpp", "#pragma once\n#include \"env.hpp\"\n"),
+        (
+            "src/env_posix.cpp",
+            r#"#include "env.hpp"
+#include <thread>
+namespace {
+struct PosixEnv : Env {
+  void StartThread(void (*f)(void*), void* arg) override { std::thread t(f, arg); t.detach(); }
+};
+}
+Env* default_env() { static PosixEnv e; return &e; }
+int db_put(int k) { return k; }
+"#,
+        ),
+        ("include/gtest/gtest.h", GTEST_H),
+        (
+            "tests/db_test.cpp",
+            r#"#include <gtest/gtest.h>
+#include "db/db_impl.hpp"
+#include "env.hpp"
+struct SpecialEnv : EnvWrapper { using EnvWrapper::EnvWrapper; };
+class DBTest : public testing::Test {
+ protected:
+  SpecialEnv env_{default_env()};
+};
+static void MTThreadBody(void* arg) { db_put(*static_cast<int*>(arg)); }
+TEST_F(DBTest, MultiThreaded) { int k = 1; env_.StartThread(MTThreadBody, &k); }
+int main() { return RUN_ALL_TESTS(); }
+"#,
+        ),
+    ];
+    let targets: [Target; 2] = [
+        (
+            "prod_lib",
+            "STATIC_LIBRARY",
+            &["src/env_posix.cpp"],
+            &[],
+            true,
+        ),
+        (
+            "db_test",
+            "EXECUTABLE",
+            &["tests/db_test.cpp"],
+            &["prod_lib"],
+            false,
+        ),
+    ];
+    let b = cmake_with("thread-isystem", &files, &targets, &["db_test"], "", true);
+    let put = tests_for(&b, "db_put");
+    assert!(put.contains("DBTest.MultiThreaded"), "{put:?}");
 }
