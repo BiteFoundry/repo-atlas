@@ -1105,31 +1105,67 @@
   var nearestCmd = (id) => ENG.nearestCmd(snap(), id);
   var impactOf = (cid) => diff()?.impact.find((x) => x.c.id === cid) ?? null;
 
+  // src/app/i18n.ts
+  function initialLang() {
+    try {
+      const v = localStorage.getItem("repo-atlas-lang");
+      if (v === "ko" || v === "en") return v;
+    } catch {
+    }
+    return document.documentElement.lang === "en" ? "en" : "ko";
+  }
+  var [lang, setLangSignal] = createSignal(initialLang());
+  var isEn = () => lang() === "en";
+  var tr = (ko, en) => lang() === "en" ? en : ko;
+  function toggleLang() {
+    const next = lang() === "en" ? "ko" : "en";
+    setLangSignal(next);
+    document.documentElement.lang = next;
+    try {
+      localStorage.setItem("repo-atlas-lang", next);
+    } catch {
+    }
+  }
+
   // src/app/text.ts
-  var DLABEL = { add: "추가", mod: "수정", del: "삭제" };
-  var dlabel = (d) => DLABEL[d];
-  var RULE_LABEL = { deps: "의존성 또는 빌드 파일 변경", coupling: "데이터로 결합된 코드 변경", hub: "공통 유틸 변경", coverage: "테스트 의존성 분석 공백", dyn: "dyn 구현체를 거치는 경로" };
-  var VERDICT = {
-    select: ["선택 실행", "영향받는 테스트만 돌려도 됩니다"],
-    widen: ["선택 범위 넓힘", "선택한 테스트에 규칙이 요구하는 범위를 더해 돌립니다"],
-    full: ["전체 실행 필요", "그래프로 영향 범위를 확정할 수 없어서 PR 단계에서 전체 테스트를 돌립니다"]
+  var DLABEL_KO = { add: "추가", mod: "수정", del: "삭제" };
+  var DLABEL_EN = { add: "Add", mod: "Mod", del: "Del" };
+  var dlabel = (d) => (isEn() ? DLABEL_EN : DLABEL_KO)[d];
+  var verdictInfo = (v) => {
+    if (v === "select") return [tr("선택 실행", "Targeted"), tr("영향받는 테스트만 돌려도 됩니다", "Run only affected tests")];
+    if (v === "widen") return [tr("선택 범위 넓힘", "Widened"), tr("선택한 테스트에 규칙이 요구하는 범위를 더해 돌립니다", "Run targeted tests plus rule-widened scope")];
+    return [tr("전체 실행 필요", "Full Run"), tr("그래프로 영향 범위를 확정할 수 없어서 PR 단계에서 전체 테스트를 돌립니다", "Graph cannot bound impact; run full PR test suite")];
   };
-  var KIND_LABEL = { dir: "직접", ind: "간접", data: "데이터 결합", new: "새 커맨드" };
-  var EK = { mw: ["ek-mw", "미들웨어"], dyn: ["ek-dyn", "dyn 구현체"], chan: ["ek-chan", "채널 ⇢"], spawn: ["ek-chan", "별도 태스크 ⇢"], net: ["ek-net", "네트워크 ⇢"] };
+  var kindLabel = (k) => {
+    if (k === "dir") return tr("직접", "Direct");
+    if (k === "ind") return tr("간접", "Indirect");
+    if (k === "data") return tr("데이터 결합", "Data-coupled");
+    return tr("새 커맨드", "New cmd");
+  };
+  var hopLabel = (d) => isEn() ? [String(d), d === 1 ? " hop" : " hops"] : [String(d), "촌"];
   var cFamily = () => {
     const l = ctx().DATA.repo.lang;
     return l === "c" || l === "cpp";
   };
-  var unit = () => cFamily() ? "타깃" : "crate";
+  var unit = () => cFamily() ? tr("타깃", "target") : "crate";
   var langWord = () => {
     const l = ctx().DATA.repo.lang;
     return l === "c" ? "C" : l === "cpp" ? "C++" : "Rust";
   };
-  var ruleLabel = (id) => id === "dyn" && cFamily() ? "가상 함수 구현체를 거치는 경로" : RULE_LABEL[id];
+  var ruleLabel = (id) => {
+    if (id === "deps") return tr("의존성 또는 빌드 파일 변경", "Dependency or build file changed");
+    if (id === "coupling") return tr("데이터로 결합된 코드 변경", "Data-coupled code changed");
+    if (id === "hub") return tr("공통 유틸 변경", "Shared utility changed");
+    if (id === "coverage") return tr("테스트 의존성 분석 공백", "Test coverage analysis gap");
+    return cFamily() ? tr("가상 함수 구현체를 거치는 경로", "Path traverses virtual dispatch") : tr("dyn 구현체를 거치는 경로", "Path traverses dyn dispatch");
+  };
   function ekOf(e) {
-    if (e.k === "call" && e.conf === "inferred" && e.via) return ["", e.via + " (추론)"];
-    const tag = e.k === "dyn" && cFamily() ? ["ek-dyn", "가상 호출"] : EK[e.k];
-    if (tag) return [tag[0], e.via || tag[1]];
+    if (e.k === "call" && e.conf === "inferred" && e.via) return ["", e.via + tr(" (추론)", " (inferred)")];
+    if (e.k === "mw") return ["ek-mw", e.via || tr("미들웨어", "Middleware")];
+    if (e.k === "dyn") return ["ek-dyn", e.via || (cFamily() ? tr("가상 호출", "Virtual") : tr("dyn 구현체", "dyn impl"))];
+    if (e.k === "chan") return ["ek-chan", e.via || tr("채널 ⇢", "Channel ⇢")];
+    if (e.k === "spawn") return ["ek-chan", e.via || tr("별도 태스크 ⇢", "Task ⇢")];
+    if (e.k === "net") return ["ek-net", e.via || tr("네트워크 ⇢", "Network ⇢")];
   }
   var groupOf = (id) => {
     const g = ctx().COUPLINGS.find((x) => x.id === id);
@@ -1139,19 +1175,19 @@
   function ruleDetail(r) {
     const ev = r.evidence, { COUPLINGS, POLICY } = ctx(), F = snap().F;
     if (r.id === "coverage") return [...ev.gaps || [], ...ev.paths || [], ...ev.packages || []].join(", ");
-    if (r.id === "deps") return r.hit ? (ev.paths || []).join(", ") + " 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다." : (POLICY.fullRunLabel || "전체 실행 대상 파일") + " 변경 없음";
-    if (r.id === "coupling") return r.hit ? (ev.groups || []).map((id) => groupOf(id).label + ": " + groupOf(id).note).join(" ") + " 결합된 쪽에 닿는 테스트를 함께 고른다." : COUPLINGS.length ? "등록된 데이터 결합(" + COUPLINGS.map((g) => g.label).join(", ") + ")에 닿는 변경 없음" : "등록된 데이터 결합 없음";
-    if (r.id === "hub") return r.hit ? (ev.fns || []).map((id) => F[id].name).join(", ") + " 변경. 호출 지점이 많아 " + (ev.crates || []).join(", ") + "에 의존하는 " + unit() + " 전체 테스트로 넓힌다." : "공통 유틸로 표시된 함수 변경 없음";
-    return r.hit ? "구현체 전부를 영향 범위에 넣었다." : cFamily() ? "영향 경로에 가상 함수 호출 없음" : "영향 경로에 dyn 호출 없음";
+    if (r.id === "deps") return r.hit ? (ev.paths || []).join(", ") + tr(" 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.", " changed. Behavior outside function diffs may be affected.") : (POLICY.fullRunLabel || tr("전체 실행 대상 파일", "Full-run trigger files")) + tr(" 변경 없음", " unchanged");
+    if (r.id === "coupling") return r.hit ? (ev.groups || []).map((id) => groupOf(id).label + ": " + groupOf(id).note).join(" ") + tr(" 결합된 쪽에 닿는 테스트를 함께 고른다.", " Selecting tests reaching coupled code.") : COUPLINGS.length ? tr("등록된 데이터 결합(", "No changes hitting registered data couplings (") + COUPLINGS.map((g) => g.label).join(", ") + tr(")에 닿는 변경 없음", ")") : tr("등록된 데이터 결합 없음", "No registered data couplings");
+    if (r.id === "hub") return r.hit ? (ev.fns || []).map((id) => F[id].name).join(", ") + tr(" 변경. 호출 지점이 많아 ", " changed. High fan-in; widening tests to dependent ") + (ev.crates || []).join(", ") + tr("에 의존하는 " + unit() + " 전체 테스트로 넓힌다.", " " + unit() + "s.") : tr("공통 유틸로 표시된 함수 변경 없음", "No shared utility functions changed");
+    return r.hit ? tr("구현체 전부를 영향 범위에 넣었다.", "Included all dispatch implementations in impact.") : cFamily() ? tr("영향 경로에 가상 함수 호출 없음", "No virtual calls on affected paths") : tr("영향 경로에 dyn 호출 없음", "No dyn calls on affected paths");
   }
   function reasonText(r) {
     const F = snap().F;
-    if (r.kind === "coverage") return "분석 공백으로 확대된 실행 범위";
-    if (r.kind === "new") return "이 비교에서 추가된 테스트";
-    if (r.kind === "dep") return { const: "상수 변경", type: "타입 스키마 변경", helper: "테스트 헬퍼 변경" }[r.depKind] + " · " + r.id;
-    if (r.kind === "inputFile") return "입력 파일 변경: " + r.path;
-    if (r.kind === "call") return "→ " + F[r.fn].name + (r.d === 1 ? " (직접 호출)" : " (" + r.d + "단계)");
-    return "데이터 결합: " + groupOf(r.group).label + " (" + F[r.fn].name + ")";
+    if (r.kind === "coverage") return tr("분석 공백으로 확대된 실행 범위", "Widened due to analysis gap");
+    if (r.kind === "new") return tr("이 비교에서 추가된 테스트", "Test added in this diff");
+    if (r.kind === "dep") return { const: tr("상수 변경", "Const changed"), type: tr("타입 스키마 변경", "Type schema changed"), helper: tr("테스트 헬퍼 변경", "Test helper changed") }[r.depKind] + " · " + r.id;
+    if (r.kind === "inputFile") return tr("입력 파일 변경: ", "Input file changed: ") + r.path;
+    if (r.kind === "call") return "→ " + F[r.fn].name + (r.d === 1 ? tr(" (직접 호출)", " (direct)") : tr(" (" + r.d + "단계)", " (" + r.d + " hops)"));
+    return tr("데이터 결합: ", "Data coupling: ") + groupOf(r.group).label + " (" + F[r.fn].name + ")";
   }
   var esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   var RX = /(\/\/[^\n]*)|("(?:\\.|[^"\\])*")|(b?'(?:\\.|[^'\\])')|(#\[[^\]]*\])|\b(fn|pub|async|await|let|mut|if|else|match|for|while|loop|in|return|impl|trait|struct|enum|use|mod|self|Self|Some|None|Ok|Err|move|ref|where|as|const|static|crate|super|continue|break|dyn|true|false)\b|\b([A-Z][A-Za-z0-9_]*)\b|\b([a-z_][a-z0-9_]*)!|\b(\d[\d_]*)\b|('[a-z_]+)/g;
@@ -1222,11 +1258,11 @@
   var nameHTML = (name) => cFamily() ? esc(name).replace(/(::|,|\(|&lt;)/g, "$1<wbr>") : esc(name);
   function fileBadge(path) {
     if (!cFamily()) return "";
-    const ext = path.slice(path.lastIndexOf(".") + 1), lang = ctx().DATA.repo.lang;
+    const ext = path.slice(path.lastIndexOf(".") + 1), lang2 = ctx().DATA.repo.lang;
     if (ext === "c") return "C";
     if (["cc", "cpp", "cxx", "c++", "C"].includes(ext)) return "C++";
-    if (ext === "h") return lang === "c" ? "C 헤더" : "헤더";
-    if (["hpp", "hh", "hxx", "h++", "H", "ipp", "tpp"].includes(ext)) return "C++ 헤더";
+    if (ext === "h") return lang2 === "c" ? tr("C 헤더", "C Header") : tr("헤더", "Header");
+    if (["hpp", "hh", "hxx", "h++", "H", "ipp", "tpp"].includes(ext)) return tr("C++ 헤더", "C++ Header");
     return "";
   }
   var badgeHTML = (path) => {
@@ -1393,7 +1429,7 @@
     node._anc = anc.concat(state);
     node._ctx = ctx2;
     const canOpen = kids.length > 0 && !cyc;
-    node.innerHTML = '<div class="row' + (e && e.d === "del" ? " edel" : "") + '"><button class="caret' + (canOpen ? "" : " none") + '" aria-expanded="false" aria-label="하위 호출 펼치기"' + (canOpen ? "" : ' tabindex="-1"') + '>▸</button><span class="step" title="커맨드에서 이 갈래로 몇 번째 호출인지">' + depth + "</span>" + ekTagHTML(e) + '<button class="fname">' + nameHTML(f.name) + "</button>" + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + "</span>" : "") + crateChipHTML(f.cr) + (e && e.cond ? '<span class="cond">' + esc(e.cond) + "</span>" : "") + (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === "add" ? "호출 추가" : "호출 삭제") + "</span>" : "") + (f.hub ? '<span class="tag">공통 유틸 · ' + esc(f.hub) + "</span>" : "") + (cyc ? '<span class="tag">순환</span>' : "") + (dup && !cyc ? '<button class="jump">위에도 나옴 · 이동</button>' : "") + '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">코드</button></div><div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
+    node.innerHTML = '<div class="row' + (e && e.d === "del" ? " edel" : "") + '"><button type="button" class="caret' + (canOpen ? "" : " none") + '" aria-expanded="false" aria-label="' + tr("하위 호출 펼치기", "Toggle callees") + '"' + (canOpen ? "" : ' tabindex="-1"') + '><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5L7 5L3 8.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button><span class="step" title="' + tr("커맨드에서 이 갈래로 몇 번째 호출인지", "Call depth along this branch from command handler") + '">' + depth + "</span>" + ekTagHTML(e) + '<button class="fname">' + nameHTML(f.name) + "</button>" + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + "</span>" : "") + crateChipHTML(f.cr) + (e && e.cond ? '<span class="cond">' + esc(e.cond) + "</span>" : "") + (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === "add" ? tr("호출 추가", "Call added") : tr("호출 삭제", "Call removed")) + "</span>" : "") + (f.hub ? '<span class="tag">' + tr("공통 유틸 · ", "Shared util · ") + esc(f.hub) + "</span>" : "") + (cyc ? '<span class="tag">' + tr("순환", "Cycle") + "</span>" : "") + (dup && !cyc ? '<button class="jump">' + tr("위에도 나옴 · 이동", "Shown above · Jump") + "</button>" : "") + '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">' + tr("코드", "Code") + '</button></div><div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
     if (!dup) firstInContext.set(state, node);
     if (!firstSeen.has(id)) firstSeen.set(id, node);
     node._auto = canOpen && !dup && depth < expandDepth;
@@ -1717,7 +1753,7 @@
         const k = this.clusterInk(cl.cls), a = k.area;
         for (const [x, y, w, h] of cl.rects) {
           c.beginPath();
-          rrect(c, x, y, w, h, h > 20 ? 10 : 0);
+          rrect(c, x, y, w, h, 0);
           if (!none(a.fill)) {
             c.globalAlpha = a.fo * a.op;
             c.fillStyle = a.fill;
@@ -1737,14 +1773,14 @@
             c.globalAlpha = 1;
             c.fillStyle = bar;
             c.beginPath();
-            rrect(c, x + 12, y + 12, 8, 8, 2);
+            rrect(c, x + 12, y + 13, 6, 6, 0);
             c.fill();
           }
           c.globalAlpha = t.fo * t.op;
           c.fillStyle = t.fill;
           c.font = t.font;
           this.spacing(t.ls);
-          c.fillText(cl.title, x + (cl.bar ? 26 : 12), y + 20);
+          c.fillText(cl.title, x + (cl.bar ? 24 : 12), y + 20);
         }
         this.spacing("0px");
       }
@@ -1820,7 +1856,7 @@
           c.beginPath();
           for (const i of bi) {
             const n = m.nodes[i];
-            rrect(c, n.x + 5, n.y + 7, 3, n.h - 14, 1.5);
+            rrect(c, n.x + 5, n.y + 7, 2, n.h - 14, 0);
           }
           c.fill();
         }
@@ -1866,7 +1902,7 @@
         c.beginPath();
         for (const i of marked2) {
           const n = m.nodes[i];
-          rrect(c, n.x + n.w - 22, n.y - 8, 30, 15, 4);
+          rrect(c, n.x + n.w - 22, n.y - 8, 30, 15, 0);
         }
         c.fill();
         c.globalAlpha = op * k.dmText.fo;
@@ -1898,7 +1934,7 @@
       c.globalAlpha = k.dm.fo;
       c.fillStyle = k.dm.fill;
       c.beginPath();
-      rrect(c, 0, 0, 30, 15, 4);
+      rrect(c, 0, 0, 30, 15, 0);
       c.fill();
       c.globalAlpha = k.dmText.fo;
       c.fillStyle = k.dmText.fill;
@@ -1915,29 +1951,29 @@
         const cls = L.node(i, false), op = this.nodeInk(cls, n.dm).g.op, k = this.badgeInk(cls, b.ind);
         if (op < 1) {
           c.globalAlpha = op;
-          c.drawImage(this.sprite("b" + b.label + b.w + k.rect.fill + k.text.fill, b.w, 20, (s) => {
+          c.drawImage(this.sprite("b" + b.label + b.w + k.rect.fill + k.text.fill, b.w, 18, (s) => {
             s.globalAlpha = k.rect.fo;
             s.fillStyle = k.rect.fill;
             s.beginPath();
-            rrect(s, 0, 0, b.w, 20, 10);
+            rrect(s, 0, 0, b.w, 18, 0);
             s.fill();
             s.globalAlpha = k.text.fo;
             s.fillStyle = k.text.fill;
             s.font = k.text.font;
             s.textAlign = "center";
-            s.fillText(b.label, b.w / 2, 14);
-          }), n.x + b.x, n.y - 12, b.w, 20);
+            s.fillText(b.label, b.w / 2, 13);
+          }), n.x + b.x, n.y - 12, b.w, 18);
           return;
         }
         c.globalAlpha = op * k.rect.fo;
         c.fillStyle = k.rect.fill;
         c.beginPath();
-        rrect(c, n.x + b.x, n.y - 12, b.w, 20, 10);
+        rrect(c, n.x + b.x, n.y - 12, b.w, 18, 0);
         c.fill();
         c.globalAlpha = op * k.text.fo;
         c.fillStyle = k.text.fill;
         c.font = k.text.font;
-        c.fillText(b.label, n.x + b.x + b.w / 2, n.y + 2);
+        c.fillText(b.label, n.x + b.x + b.w / 2, n.y + 1);
       });
       c.textAlign = "start";
     }
@@ -2000,15 +2036,15 @@
           return { ...base, id: n.ref, label, w: tw(label) + (showD ? 50 : 30), h: 30 };
         }
         case "more": {
-          const label = "+" + n.count.toLocaleString() + "개 더";
+          const label = "+" + n.count.toLocaleString() + tr("개 더", " more");
           return { ...base, id: "more:" + n.ref, label, w: tw(label) + 30, h: 30 };
         }
         case "crate": {
-          const label = (CR[n.ref] || n.ref) + " · 함수 " + n.count.toLocaleString() + "개";
+          const label = (CR[n.ref] || n.ref) + " · " + (isEn() ? n.count.toLocaleString() + " fns" : "함수 " + n.count.toLocaleString() + "개");
           return { ...base, id: "cr:" + n.ref, label, w: tw(label) + 30, h: 30 };
         }
         default: {
-          const label = n.ref + " · 커맨드 " + n.count.toLocaleString() + "개";
+          const label = n.ref + " · " + (isEn() ? n.count.toLocaleString() + " cmds" : "커맨드 " + n.count.toLocaleString() + "개");
           return { ...base, id: "grp:" + n.ref, label, w: tw(label) + 30, h: 34 };
         }
       }
@@ -2026,7 +2062,7 @@
     sc.regions.forEach((r, i) => {
       const { rects, titles } = placed.regions[i];
       if (!rects.length) return;
-      const title = r.kind === "cmd" ? "외부 커맨드" : r.kind === "crates" ? unit() + " (함수가 많아 " + unit() + " 단위로 접음)" : CR[r.cr];
+      const title = r.kind === "cmd" ? tr("외부 커맨드", "External Commands") : r.kind === "crates" ? isEn() ? unit() + "s (folded by " + unit() + ")" : unit() + " (함수가 많아 " + unit() + " 단위로 접음)" : CR[r.cr];
       L.clusters.push({ id: r.kind === "cmd" ? "cl:cmd" : r.kind === "crates" ? "cl:crates" : "cl:" + r.cr, title, cr: r.cr || void 0, rects, titles });
     });
     sc.edges.forEach((e, i) => {
@@ -2059,7 +2095,7 @@
   function dmark(d, w) {
     if (!diff() || !d) return "";
     const pw = 30;
-    return '<g class="dm d-' + d + '" transform="translate(' + fx(w - pw + 8) + ',-8)"><rect width="' + pw + '" height="15" rx="4"/><text x="' + pw / 2 + '" y="11" text-anchor="middle">' + dlabel(d) + "</text></g>";
+    return '<g class="dm d-' + d + '" transform="translate(' + fx(w - pw + 8) + ',-8)"><rect width="' + pw + '" height="15" rx="0"/><text x="' + pw / 2 + '" y="11" text-anchor="middle">' + dlabel(d) + "</text></g>";
   }
   var FADE_LIMIT = 150;
   var CANVAS_NODES = 250;
@@ -2117,7 +2153,7 @@
   var N_CUR = 16;
   var NFLAGS = [[N_SEL, "sel"], [N_UP, "up"], [N_DOWN, "down"], [N_DIM, "dim"], [N_CUR, "cur"]];
   function cvNode(n, x, y, ty, CRI, sp) {
-    const S = snap(), base = { x, y, w: +fx(n.w), h: n.h, rx: 7, bar: null, texts: [], dm: null, dmLabel: "" };
+    const S = snap(), base = { x, y, w: +fx(n.w), h: n.h, rx: 2, bar: null, texts: [], dm: null, dmLabel: "" };
     const mark = (d) => {
       if (diff() && d) {
         base.dm = d;
@@ -2126,7 +2162,7 @@
     };
     if (n.kind === "cmd" && n.c) {
       const c = n.c;
-      base.rx = 17;
+      base.rx = 2;
       base.texts.push([c.verb, 14, ty, VERB], [c.label, +fx(24 + tw(c.verb, MONO_S)), ty, TEXT]);
       mark(c.d);
     } else if (n.kind !== "fn") {
@@ -2209,7 +2245,7 @@
     let s = (onCv ? '<title id="getip"></title>' : "") + '<g id="vp">';
     if (cvm) for (const c of L.clusters) cvm.clusters.push({ cls: "gcl" + (c.id === "cl:cmd" ? " gcl-cmd" : ""), rects: c.rects, titles: c.titles, title: c.title, bar: c.cr ? "--cr" + CRI[c.cr] : null });
     else for (const c of L.clusters) {
-      s += '<g class="gcl' + (c.id === "cl:cmd" ? " gcl-cmd" : "") + '">' + c.rects.map(([rx, ry, rw, rh]) => '<rect class="area" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '" rx="' + (rh > 20 ? 10 : 0) + '"/>').join("") + c.titles.map(([x, y]) => (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 12) + '" width="8" height="8" rx="2" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : "") + '<text x="' + fx(x + (c.cr ? 26 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + "</text>").join("") + "</g>";
+      s += '<g class="gcl' + (c.id === "cl:cmd" ? " gcl-cmd" : "") + '">' + c.rects.map(([rx, ry, rw, rh]) => '<rect class="area" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '" rx="0"/>').join("") + c.titles.map(([x, y]) => (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 13) + '" width="6" height="6" rx="0" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : "") + '<text x="' + fx(x + (c.cr ? 24 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + "</text>").join("") + "</g>";
     }
     for (const e of L.edges) {
       const h = headOf(e.pts, e.k, e.dd);
@@ -2226,13 +2262,13 @@
       if (cvm) cvm.nodes.push(cvNode(n, x, y, ty, CRI, sp));
       if (n.kind === "cmd" && n.c) {
         const c = n.c;
-        s += '<g class="gn cmdn' + (c.d ? " d-" + c.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(c.verb + " " + c.label + " · " + c.desc) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="17"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text><g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + "</g>";
+        s += '<g class="gn cmdn' + (c.d ? " d-" + c.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(c.verb + " " + c.label + " · " + c.desc) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text><g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + "</g>";
       } else if (n.kind !== "fn") {
-        const cls = n.kind === "more" ? " moren" : n.kind === "crate" ? " craten" : " grpn", tip = n.kind === "more" ? "이 " + unit() + "에서 지도에 다 그리지 않은 함수 " + n.count.toLocaleString() + "개. 누르면 400개 더 그립니다" : n.label;
-        s += '<g class="gn' + cls + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(tip) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/>' + (n.kind === "crate" ? '<rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : "") + '<text x="16" y="' + ty + '">' + esc(n.label) + "</text></g>";
+        const cls = n.kind === "more" ? " moren" : n.kind === "crate" ? " craten" : " grpn", tip = n.kind === "more" ? isEn() ? n.count.toLocaleString() + " more functions in this " + unit() + ". Click to expand +400" : "이 " + unit() + "에서 지도에 다 그리지 않은 함수 " + n.count.toLocaleString() + "개. 누르면 400개 더 그립니다" : n.label;
+        s += '<g class="gn' + cls + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(tip) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/>' + (n.kind === "crate" ? '<rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : "") + '<text x="16" y="' + ty + '">' + esc(n.label) + "</text></g>";
       } else {
         const f = F[n.id], st = sp && sp.get(n.id);
-        s += '<g class="gn' + (n.lib ? " lib" : "") + (f.d ? " d-" + f.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(f.name + " · " + (f.lt ? "라이브러리가 부르는 구현: " + f.lt + " · " : "") + f.sum) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/><rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[f.cr] + ')"/>' + (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : "–") + "</text>" : "") + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(n.label) + "</text>" + dmark(f.d, n.w) + "</g>";
+        s += '<g class="gn' + (n.lib ? " lib" : "") + (f.d ? " d-" + f.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(f.name + " · " + (f.lt ? tr("라이브러리가 부르는 구현: ", "Library-called impl: ") + f.lt + " · " : "") + f.sum) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[f.cr] + ')"/>' + (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : "–") + "</text>" : "") + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(n.label) + "</text>" + dmark(f.d, n.w) + "</g>";
       }
     }
     svg.innerHTML = s + "</g>";
@@ -2286,7 +2322,7 @@
     t.textContent = edgeText(e);
     p.appendChild(t);
   }
-  var edgeText = (e) => nodeName(e.v) + " → " + nodeName(e.w) + (e.cond ? " " + e.cond : "") + (e.n > 1 ? " · 호출 " + e.n.toLocaleString() + "개" : "");
+  var edgeText = (e) => nodeName(e.v) + " → " + nodeName(e.w) + (e.cond ? " " + e.cond : "") + (e.n > 1 ? " · " + (isEn() ? e.n.toLocaleString() + " calls" : "호출 " + e.n.toLocaleString() + "개") : "");
   var TIP = null;
   var CELL = 48;
   function tipGrid(L) {
@@ -2398,7 +2434,7 @@
         if (b.style.display !== "none") b.style.display = "none";
         continue;
       }
-      const label = k.d + "촌" + (k.ind ? " · 간접" : "");
+      const label = isEn() ? k.d + (k.d === 1 ? " hop" : " hops") + (k.ind ? " · ind" : "") : k.d + "촌" + (k.ind ? " · 간접" : "");
       b.classList.toggle("ind", !!k.ind);
       if (b.style.display) b.style.display = "";
       const t = b.querySelector("text");
@@ -2407,16 +2443,16 @@
         if (was) was.ind = !!k.ind;
         continue;
       }
-      const w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
-      const bx = +g.querySelector(".box").getAttribute("width") - w + 8, r = b.querySelector("rect");
+      const w = tw(label, '600 10.5px "JetBrains Mono", ui-monospace, monospace') + 14;
+      const bx = +g.querySelector(".box").getAttribute("width") - w + 6, r = b.querySelector("rect");
       R.bl[i] = { label, ind: !!k.ind, x: +fx(bx), w: +fx(w) };
       set(r, "x", fx(bx));
       set(r, "y", "-12");
       set(r, "width", fx(w));
-      set(r, "height", "20");
-      set(r, "rx", "10");
+      set(r, "height", "18");
+      set(r, "rx", "0");
       set(t, "x", fx(bx + w / 2));
-      set(t, "y", "2");
+      set(t, "y", "1");
       t.textContent = label;
     }
     let changed = false;
@@ -2473,7 +2509,7 @@
     m.setAttribute("preserveAspectRatio", "xMidYMid meet");
     let s = "";
     for (const c of GL.clusters) for (const [rx, ry, rw, rh] of c.rects) s += '<rect class="mini-cl" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '"/>';
-    for (const n of GL.nodes) s += '<rect class="mini-n" data-id="' + n.id + '" x="' + fx(n.x - n.w / 2) + '" y="' + fx(n.y - n.h / 2) + '" width="' + fx(n.w) + '" height="' + n.h + '" rx="6"/>';
+    for (const n of GL.nodes) s += '<rect class="mini-n" data-id="' + n.id + '" x="' + fx(n.x - n.w / 2) + '" y="' + fx(n.y - n.h / 2) + '" width="' + fx(n.w) + '" height="' + n.h + '" rx="0"/>';
     m.innerHTML = s + '<rect class="mini-vp" id="minivp"/>';
   }
   var BOX = null;
@@ -2842,9 +2878,9 @@
     };
     try {
       navigator.clipboard.writeText(txt).then(() => {
-        btn.textContent = "복사됨";
+        btn.textContent = tr("복사됨", "Copied");
         setTimeout(() => {
-          btn.textContent = "복사";
+          btn.textContent = tr("복사", "Copy");
         }, 1400);
       }, sel2);
     } catch {
@@ -2853,40 +2889,30 @@
   }
 
   // src/app/chart.tsx
-  var _tmpl$7 = /* @__PURE__ */ template(`<span class="sc-fn missing"title="이 스냅샷에 없는 함수">`);
-  var _tmpl$22 = /* @__PURE__ */ template(`<button>`);
-  var _tmpl$32 = /* @__PURE__ */ template(`<small>경로 밖`);
-  var _tmpl$42 = /* @__PURE__ */ template(`<small>라이브러리가 부름`);
-  var _tmpl$52 = /* @__PURE__ */ template(`<section><span class=label>action과 구현 함수 </span><div class=sc-table>`);
-  var _tmpl$62 = /* @__PURE__ */ template(`<section class=sc-sel><span class=label>선택한 전이</span><h3><span class=sc-act></span> <!> → `);
-  var _tmpl$72 = /* @__PURE__ */ template(`<div class=sc-fns>`);
-  var _tmpl$8 = /* @__PURE__ */ template(`<p class=explain>함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.`);
-  var _tmpl$9 = /* @__PURE__ */ template(`<p class=explain>`);
-  var _tmpl$0 = /* @__PURE__ */ template(`<p class=empty>trace.json에 이 action을 구현하는 함수가 없습니다.`);
-  var _tmpl$1 = /* @__PURE__ */ template(`<section class=sc-sel><span class=label>선택한 상태</span><h3></h3><div class=sc-list>`);
-  var _tmpl$10 = /* @__PURE__ */ template(`<button><span class=sc-act>`);
-  var _tmpl$11 = /* @__PURE__ */ template(`<p class="explain sc-hint">전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.`);
-  var _tmpl$12 = /* @__PURE__ */ template(`<div class=sc-row><span class=sc-act></span><span class=sc-n>전이 </span><div class=sc-fns>`);
-  var _tmpl$13 = /* @__PURE__ */ template(`<span class=empty>구현 함수 없음`);
-  var _tmpl$14 = /* @__PURE__ */ template(`<p class=sc-warn>구현 함수가 없는 action <!>: `);
-  var _tmpl$15 = /* @__PURE__ */ template(`<p class=sc-warn>어느 커맨드에서도 닿지 않는 함수가 있는 action <!>: `);
-  var _tmpl$16 = /* @__PURE__ */ template(`<p class=sc-lib>어느 커맨드에서도 닿지 않고 라이브러리 코드가 부르는 함수가 있는 action <!>: `);
-  var _tmpl$17 = /* @__PURE__ */ template(`<p class=sc-warn>전이가 없는 action <!>: `);
-  var _tmpl$18 = /* @__PURE__ */ template(`<section><span class=label>버그 경로</span><ol class=sc-bugs></ol><button class=sc-go id=sc-bugmap>버그 경로의 함수를 그래프 지도에서 보기`);
-  var _tmpl$19 = /* @__PURE__ */ template(`<p class=sc-warn>report.md: <b class=mono></b> 위반까지 <!>단계`);
-  var _tmpl$20 = /* @__PURE__ */ template(`<li><button><span class=sc-act></span> → `);
-  var _tmpl$21 = /* @__PURE__ */ template(`<section><span class=label>규칙(INVARIANT) </span><div class=sc-table>`);
-  var _tmpl$222 = /* @__PURE__ */ template(`<div class=sc-row><span class=sc-act></span><span class=sc-n></span><div class=sc-fns>`);
-  var _tmpl$23 = /* @__PURE__ */ template(`<span class=sc-test>`);
-  var _tmpl$24 = /* @__PURE__ */ template(`<span class=empty>검사 함수나 테스트 없음`);
-  var _tmpl$25 = /* @__PURE__ */ template(`<section><span class=label>상태 변수</span><div class=sc-table>`);
-  var _tmpl$26 = /* @__PURE__ */ template(`<span class=empty>trace.json에 없음`);
-  var _tmpl$27 = /* @__PURE__ */ template(`<section class=sc-insp><span class=label>이 함수가 구현하는 전이</span><p class=explain>상태 차트 <!>의 trace.json 매핑입니다.`);
-  var _tmpl$28 = /* @__PURE__ */ template(`<div class=sc-list>`);
-  var _tmpl$29 = /* @__PURE__ */ template(`<button><span class=sc-act></span> → `);
-  var _tmpl$30 = /* @__PURE__ */ template(`<small class=sc-bugtag>버그 경로`);
-  var _tmpl$31 = /* @__PURE__ */ template(`<p class=empty>없음`);
-  var _tmpl$322 = /* @__PURE__ */ template(`<p class=explain>이 함수가 지키는 규칙: `);
+  var _tmpl$7 = /* @__PURE__ */ template(`<span class="sc-fn missing">`);
+  var _tmpl$22 = /* @__PURE__ */ template(`<button type=button>`);
+  var _tmpl$32 = /* @__PURE__ */ template(`<small>`);
+  var _tmpl$42 = /* @__PURE__ */ template(`<section><h3 class=sh><span></span><span></span></h3><div class=sc-table>`);
+  var _tmpl$52 = /* @__PURE__ */ template(`<section class=sc-sel><h3><span class=sc-act></span> <!> → `);
+  var _tmpl$62 = /* @__PURE__ */ template(`<div class=sc-fns>`);
+  var _tmpl$72 = /* @__PURE__ */ template(`<p class=explain>`);
+  var _tmpl$8 = /* @__PURE__ */ template(`<p class=empty>`);
+  var _tmpl$9 = /* @__PURE__ */ template(`<section class=sc-sel><h3></h3><div class=sc-list>`);
+  var _tmpl$0 = /* @__PURE__ */ template(`<button type=button><span class=sc-act>`);
+  var _tmpl$1 = /* @__PURE__ */ template(`<p class="explain sc-hint">`);
+  var _tmpl$10 = /* @__PURE__ */ template(`<div class=sc-row><span class=sc-act></span><span class=sc-n></span><div class=sc-fns>`);
+  var _tmpl$11 = /* @__PURE__ */ template(`<span class=empty>`);
+  var _tmpl$12 = /* @__PURE__ */ template(`<p class=sc-warn>: `);
+  var _tmpl$13 = /* @__PURE__ */ template(`<p class=sc-lib>: `);
+  var _tmpl$14 = /* @__PURE__ */ template(`<section><h3 class=sh><span></span></h3><ol class=sc-bugs></ol><button type=button class=sc-go id=sc-bugmap>`);
+  var _tmpl$15 = /* @__PURE__ */ template(`<p class=sc-warn>report.md: <b class=mono></b> `);
+  var _tmpl$16 = /* @__PURE__ */ template(`<li><button type=button><span class=sc-act></span> → `);
+  var _tmpl$17 = /* @__PURE__ */ template(`<span class=sc-test>`);
+  var _tmpl$18 = /* @__PURE__ */ template(`<section><h3 class=sh><span></span></h3><div class=sc-table>`);
+  var _tmpl$19 = /* @__PURE__ */ template(`<section class=sc-insp><h3 class=sh><span></span><span></span></h3><p class=explain>`);
+  var _tmpl$20 = /* @__PURE__ */ template(`<div class=sc-list>`);
+  var _tmpl$21 = /* @__PURE__ */ template(`<button type=button><span class=sc-act></span> → `);
+  var _tmpl$222 = /* @__PURE__ */ template(`<small class=sc-bugtag>`);
   var chart = () => ctx().DATA.statechart;
   var [sel, setSel] = createSignal(null);
   var [selState, setSelState] = createSignal(null);
@@ -3095,13 +3121,13 @@
       if (!p || p.length < 2) return;
       const m = mid(p), w = tw2(t.action) + 16, title = "<title>" + esc(t.action + ": " + short(sc, t.from) + " → " + short(sc, t.to)) + "</title>";
       s += '<g class="st" data-t="' + i + '">' + title + '<path class="st-hit" d="' + pathD2(p) + '"/><path class="st-line" d="' + pathD2(p) + '" marker-end="url(#sc-ar)"/></g>';
-      labels += '<g class="st stl" data-t="' + i + '" data-w="' + fx2(w) + '" tabindex="0" role="button" transform="translate(' + fx2(m.x) + "," + fx2(m.y) + ')">' + title + '<rect class="st-lb" x="' + fx2(-w / 2) + '" y="-10" width="' + fx2(w) + '" height="20" rx="10"/><text y="4" text-anchor="middle">' + esc(t.action) + "</text></g>";
+      labels += '<g class="st stl" data-t="' + i + '" data-w="' + fx2(w) + '" tabindex="0" role="button" transform="translate(' + fx2(m.x) + "," + fx2(m.y) + ')">' + title + '<rect class="st-lb" x="' + fx2(-w / 2) + '" y="-10" width="' + fx2(w) + '" height="20" rx="0"/><text y="4" text-anchor="middle">' + esc(t.action) + "</text></g>";
     });
     for (const st of sc.states) {
       const n = L.nodes.get(st.id);
       if (!n) continue;
       const x = n.x - n.w / 2, y = n.y - n.h / 2;
-      s += '<g class="ss' + (st.init ? " init" : "") + '" data-s="' + esc(st.id) + '" tabindex="0" role="button" transform="translate(' + fx2(x) + "," + fx2(y) + ')"><title>' + esc((st.init ? "시작 상태 · " : "") + short(sc, st.id)) + "</title>" + (st.init ? '<circle class="ss-start" cx="' + fx2(n.w / 2) + '" cy="-24" r="6"/><path class="ss-startline" d="M' + fx2(n.w / 2) + ",-18 L" + fx2(n.w / 2) + ',-3" marker-end="url(#sc-ar)"/>' : "") + '<rect class="box" width="' + fx2(n.w) + '" height="' + fx2(n.h) + '" rx="10"/>' + st.label.split("\n").map((l, j) => '<text x="14" y="' + (22 + j * 17) + '">' + esc(l) + "</text>").join("") + "</g>";
+      s += '<g class="ss' + (st.init ? " init" : "") + '" data-s="' + esc(st.id) + '" tabindex="0" role="button" transform="translate(' + fx2(x) + "," + fx2(y) + ')"><title>' + esc((st.init ? tr("시작 상태 · ", "Initial state · ") : "") + short(sc, st.id)) + "</title>" + (st.init ? '<circle class="ss-start" cx="' + fx2(n.w / 2) + '" cy="-24" r="6"/><path class="ss-startline" d="M' + fx2(n.w / 2) + ",-18 L" + fx2(n.w / 2) + ',-3" marker-end="url(#sc-ar)"/>' : "") + '<rect class="box" width="' + fx2(n.w) + '" height="' + fx2(n.h) + '" rx="2"/>' + st.label.split("\n").map((l, j) => '<text x="14" y="' + (22 + j * 17) + '">' + esc(l) + "</text>").join("") + "</g>";
     }
     svg.setAttribute("viewBox", "0 0 " + fx2(L.w) + " " + fx2(L.h));
     svg.setAttribute("width", fx2(L.w));
@@ -3177,6 +3203,7 @@
     if (!f) return (() => {
       var _el$ = _tmpl$7();
       insert(_el$, () => p.id);
+      createRenderEffect(() => setAttribute(_el$, "title", tr("이 스냅샷에 없는 함수", "Function not in this snapshot")));
       return _el$;
     })();
     return (() => {
@@ -3185,7 +3212,15 @@
       insert(_el$2, () => f.name, null);
       insert(_el$2, (() => {
         var _c$ = memo(() => !!p.off);
-        return () => _c$() ? _tmpl$32() : memo(() => !!p.lib)() ? _tmpl$42() : null;
+        return () => _c$() ? (() => {
+          var _el$3 = _tmpl$32();
+          insert(_el$3, () => tr("경로 밖", "Off path"));
+          return _el$3;
+        })() : memo(() => !!p.lib)() ? (() => {
+          var _el$4 = _tmpl$32();
+          insert(_el$4, () => tr("라이브러리가 부름", "Library-called"));
+          return _el$4;
+        })() : null;
       })(), null);
       createRenderEffect((_p$) => {
         var _v$ = "sc-fn" + (p.off ? " off" : p.lib ? " lib" : ""), _v$2 = p.id, _v$3 = f.sum;
@@ -3215,18 +3250,18 @@
       const offPath = sc.actions.filter((a) => a.functions.some(off)), libPath = sc.actions.filter((a) => a.functions.some(lib));
       const steps = bugSteps(sc);
       return [t ? (() => {
-        var _el$9 = _tmpl$62(), _el$0 = _el$9.firstChild, _el$1 = _el$0.nextSibling, _el$10 = _el$1.firstChild, _el$11 = _el$10.nextSibling, _el$13 = _el$11.nextSibling, _el$12 = _el$13.nextSibling;
+        var _el$0 = _tmpl$52(), _el$1 = _el$0.firstChild, _el$10 = _el$1.firstChild, _el$11 = _el$10.nextSibling, _el$13 = _el$11.nextSibling, _el$12 = _el$13.nextSibling;
         insert(_el$10, () => t.action);
         insert(_el$1, () => short(sc, t.from), _el$13);
         insert(_el$1, () => short(sc, t.to), null);
-        insert(_el$9, () => {
+        insert(_el$0, () => {
           const a = actionOf(sc, t.action);
           return a && a.functions.length ? [memo(() => memo(() => !!a.note)() ? (() => {
-            var _el$16 = _tmpl$9();
+            var _el$16 = _tmpl$72();
             insert(_el$16, () => a.note);
             return _el$16;
           })() : null), (() => {
-            var _el$14 = _tmpl$72();
+            var _el$14 = _tmpl$62();
             insert(_el$14, () => a.functions.map((id) => createComponent(FnButton, {
               id,
               get off() {
@@ -3237,38 +3272,54 @@
               }
             })));
             return _el$14;
-          })(), _tmpl$8()] : _tmpl$0();
+          })(), (() => {
+            var _el$15 = _tmpl$72();
+            insert(_el$15, () => tr("함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.", "Click a function to jump to it on the graph map. Selecting a transition highlights all its implementing functions."));
+            return _el$15;
+          })()] : (() => {
+            var _el$17 = _tmpl$8();
+            insert(_el$17, () => tr("trace.json에 이 action을 구현하는 함수가 없습니다.", "No implementing functions mapped for this action in trace.json."));
+            return _el$17;
+          })();
         }, null);
-        return _el$9;
+        return _el$0;
       })() : st ? (() => {
-        var _el$18 = _tmpl$1(), _el$19 = _el$18.firstChild, _el$20 = _el$19.nextSibling, _el$21 = _el$20.nextSibling;
-        insert(_el$20, () => short(sc, st));
-        insert(_el$21, () => sc.transitions.map((x, k) => x.from === st || x.to === st ? (() => {
-          var _el$22 = _tmpl$10(), _el$23 = _el$22.firstChild;
-          _el$22.$$click = () => pickTransition(k, false);
-          setAttribute(_el$22, "data-sct", k);
-          insert(_el$23, () => x.action);
-          insert(_el$22, (() => {
+        var _el$18 = _tmpl$9(), _el$19 = _el$18.firstChild, _el$20 = _el$19.nextSibling;
+        insert(_el$19, () => short(sc, st));
+        insert(_el$20, () => sc.transitions.map((x, k) => x.from === st || x.to === st ? (() => {
+          var _el$21 = _tmpl$0(), _el$22 = _el$21.firstChild;
+          _el$21.$$click = () => pickTransition(k, false);
+          setAttribute(_el$21, "data-sct", k);
+          insert(_el$22, () => x.action);
+          insert(_el$21, (() => {
             var _c$6 = memo(() => x.from === st);
             return () => _c$6() ? "→ " + short(sc, x.to) : "← " + short(sc, x.from);
           })(), null);
-          return _el$22;
+          return _el$21;
         })() : null));
         return _el$18;
-      })() : _tmpl$11(), (() => {
-        var _el$5 = _tmpl$52(), _el$6 = _el$5.firstChild, _el$7 = _el$6.firstChild, _el$8 = _el$6.nextSibling;
-        insert(_el$6, () => sc.actions.length, null);
-        insert(_el$8, createComponent(For, {
+      })() : (() => {
+        var _el$23 = _tmpl$1();
+        insert(_el$23, () => tr("전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.", "Click a transition label to mark its implementing functions on the graph map. Click a state to list incoming/outgoing transitions."));
+        return _el$23;
+      })(), (() => {
+        var _el$5 = _tmpl$42(), _el$6 = _el$5.firstChild, _el$7 = _el$6.firstChild, _el$8 = _el$7.nextSibling, _el$9 = _el$6.nextSibling;
+        insert(_el$7, () => tr("action과 구현 함수", "Actions & Implementations"));
+        insert(_el$8, () => sc.actions.length);
+        insert(_el$9, createComponent(For, {
           get each() {
             return sc.actions;
           },
           children: (a) => (() => {
-            var _el$25 = _tmpl$12(), _el$26 = _el$25.firstChild, _el$27 = _el$26.nextSibling, _el$28 = _el$27.firstChild, _el$29 = _el$27.nextSibling;
-            insert(_el$26, () => a.name);
-            insert(_el$27, () => sc.transitions.filter((x) => x.action === a.name).length, null);
-            insert(_el$29, (() => {
-              var _c$7 = memo(() => !!a.functions.length);
-              return () => _c$7() ? a.functions.map((id) => createComponent(FnButton, {
+            var _el$24 = _tmpl$10(), _el$25 = _el$24.firstChild, _el$26 = _el$25.nextSibling, _el$27 = _el$26.nextSibling;
+            insert(_el$25, () => a.name);
+            insert(_el$26, (() => {
+              var _c$7 = memo(() => !!isEn());
+              return () => _c$7() ? sc.transitions.filter((x) => x.action === a.name).length + " trans" : "전이 " + sc.transitions.filter((x) => x.action === a.name).length;
+            })());
+            insert(_el$27, (() => {
+              var _c$8 = memo(() => !!a.functions.length);
+              return () => _c$8() ? a.functions.map((id) => createComponent(FnButton, {
                 id,
                 get off() {
                   return off(id);
@@ -3276,115 +3327,134 @@
                 get lib() {
                   return lib(id);
                 }
-              })) : _tmpl$13();
+              })) : (() => {
+                var _el$28 = _tmpl$11();
+                insert(_el$28, () => tr("구현 함수 없음", "Unmapped"));
+                return _el$28;
+              })();
             })());
-            return _el$25;
+            return _el$24;
           })()
         }));
         insert(_el$5, (() => {
           var _c$2 = memo(() => !!unmapped.length);
           return () => _c$2() ? (() => {
-            var _el$31 = _tmpl$14(), _el$32 = _el$31.firstChild, _el$34 = _el$32.nextSibling, _el$33 = _el$34.nextSibling;
-            insert(_el$31, () => unmapped.length, _el$34);
-            insert(_el$31, () => unmapped.map((a) => a.name).join(", "), null);
-            return _el$31;
+            var _el$29 = _tmpl$12(), _el$30 = _el$29.firstChild;
+            insert(_el$29, () => tr("구현 함수가 없는 action ", "Unmapped actions ") + unmapped.length, _el$30);
+            insert(_el$29, () => unmapped.map((a) => a.name).join(", "), null);
+            return _el$29;
           })() : null;
         })(), null);
         insert(_el$5, (() => {
           var _c$3 = memo(() => !!offPath.length);
           return () => _c$3() ? (() => {
-            var _el$35 = _tmpl$15(), _el$36 = _el$35.firstChild, _el$38 = _el$36.nextSibling, _el$37 = _el$38.nextSibling;
-            insert(_el$35, () => offPath.length, _el$38);
-            insert(_el$35, () => offPath.map((a) => a.name + " (" + a.functions.filter(off).map((id) => S.F[id].name).join(", ") + ")").join(", "), null);
-            return _el$35;
+            var _el$31 = _tmpl$12(), _el$32 = _el$31.firstChild;
+            insert(_el$31, () => tr("어느 커맨드에서도 닿지 않는 함수가 있는 action ", "Actions with unreachable functions ") + offPath.length, _el$32);
+            insert(_el$31, () => offPath.map((a) => a.name + " (" + a.functions.filter(off).map((id) => S.F[id].name).join(", ") + ")").join(", "), null);
+            return _el$31;
           })() : null;
         })(), null);
         insert(_el$5, (() => {
           var _c$4 = memo(() => !!libPath.length);
           return () => _c$4() ? (() => {
-            var _el$39 = _tmpl$16(), _el$40 = _el$39.firstChild, _el$42 = _el$40.nextSibling, _el$41 = _el$42.nextSibling;
-            insert(_el$39, () => libPath.length, _el$42);
-            insert(_el$39, () => libPath.map((a) => a.name + " (" + a.functions.filter(lib).map((id) => S.F[id].name).join(", ") + ")").join(", "), null);
-            return _el$39;
+            var _el$33 = _tmpl$13(), _el$34 = _el$33.firstChild;
+            insert(_el$33, () => tr("어느 커맨드에서도 닿지 않고 라이브러리 코드가 부르는 함수가 있는 action ", "Actions with library-called functions ") + libPath.length, _el$34);
+            insert(_el$33, () => libPath.map((a) => a.name + " (" + a.functions.filter(lib).map((id) => S.F[id].name).join(", ") + ")").join(", "), null);
+            return _el$33;
           })() : null;
         })(), null);
         insert(_el$5, (() => {
           var _c$5 = memo(() => !!unused.length);
           return () => _c$5() ? (() => {
-            var _el$43 = _tmpl$17(), _el$44 = _el$43.firstChild, _el$46 = _el$44.nextSibling, _el$45 = _el$46.nextSibling;
-            insert(_el$43, () => unused.length, _el$46);
-            insert(_el$43, () => unused.map((a) => a.name).join(", "), null);
-            return _el$43;
+            var _el$35 = _tmpl$12(), _el$36 = _el$35.firstChild;
+            insert(_el$35, () => tr("전이가 없는 action ", "Actions without transitions ") + unused.length, _el$36);
+            insert(_el$35, () => unused.map((a) => a.name).join(", "), null);
+            return _el$35;
           })() : null;
         })(), null);
         return _el$5;
       })(), memo(() => memo(() => !!sc.bug)() ? (() => {
-        var _el$47 = _tmpl$18(), _el$48 = _el$47.firstChild, _el$49 = _el$48.nextSibling, _el$50 = _el$49.nextSibling;
-        insert(_el$47, (() => {
-          var _c$8 = memo(() => !!sc.bug.invariant);
-          return () => _c$8() ? (() => {
-            var _el$51 = _tmpl$19(), _el$52 = _el$51.firstChild, _el$53 = _el$52.nextSibling, _el$54 = _el$53.nextSibling, _el$56 = _el$54.nextSibling, _el$55 = _el$56.nextSibling;
-            insert(_el$53, () => sc.bug.invariant);
-            insert(_el$51, () => sc.bug.actions.length, _el$56);
-            return _el$51;
+        var _el$37 = _tmpl$14(), _el$38 = _el$37.firstChild, _el$39 = _el$38.firstChild, _el$40 = _el$38.nextSibling, _el$41 = _el$40.nextSibling;
+        insert(_el$39, () => tr("버그 경로", "Bug Trace"));
+        insert(_el$37, (() => {
+          var _c$9 = memo(() => !!sc.bug.invariant);
+          return () => _c$9() ? (() => {
+            var _el$42 = _tmpl$15(), _el$43 = _el$42.firstChild, _el$44 = _el$43.nextSibling, _el$45 = _el$44.nextSibling;
+            insert(_el$44, () => sc.bug.invariant);
+            insert(_el$42, (() => {
+              var _c$0 = memo(() => !!isEn());
+              return () => _c$0() ? "violated in " + sc.bug.actions.length + " steps" : "위반까지 " + sc.bug.actions.length + "단계";
+            })(), null);
+            return _el$42;
           })() : null;
-        })(), _el$49);
-        insert(_el$49, () => sc.bug.actions.map((a, k) => (() => {
-          var _el$57 = _tmpl$20(), _el$58 = _el$57.firstChild, _el$59 = _el$58.firstChild, _el$60 = _el$59.nextSibling;
-          _el$58.$$click = () => {
+        })(), _el$40);
+        insert(_el$40, () => sc.bug.actions.map((a, k) => (() => {
+          var _el$46 = _tmpl$16(), _el$47 = _el$46.firstChild, _el$48 = _el$47.firstChild, _el$49 = _el$48.nextSibling;
+          _el$47.$$click = () => {
             setBugOn(true);
             if (steps[k] >= 0) pickTransition(steps[k], false);
             else drawMarks();
           };
-          setAttribute(_el$58, "data-scbug", k);
-          insert(_el$59, a);
-          insert(_el$58, () => short(sc, sc.bug.states[k]), _el$60);
-          insert(_el$58, () => short(sc, sc.bug.states[k + 1]), null);
-          return _el$57;
+          setAttribute(_el$47, "data-scbug", k);
+          insert(_el$48, a);
+          insert(_el$47, () => short(sc, sc.bug.states[k]), _el$49);
+          insert(_el$47, () => short(sc, sc.bug.states[k + 1]), null);
+          return _el$46;
         })()));
-        _el$50.$$click = () => {
+        _el$41.$$click = () => {
           setBugOn(true);
           drawMarks();
           showOnMap(fnsOfActions(sc, sc.bug.actions));
         };
-        return _el$47;
+        insert(_el$41, () => tr("버그 경로의 함수를 그래프 지도에서 보기", "Show bug trace functions on graph map"));
+        return _el$37;
       })() : null), memo(() => memo(() => !!(sc.invariants && sc.invariants.length))() ? (() => {
-        var _el$61 = _tmpl$21(), _el$62 = _el$61.firstChild, _el$63 = _el$62.firstChild, _el$64 = _el$62.nextSibling;
-        insert(_el$62, () => sc.invariants.length, null);
-        insert(_el$64, () => sc.invariants.map((v) => (() => {
-          var _el$65 = _tmpl$222(), _el$66 = _el$65.firstChild, _el$67 = _el$66.nextSibling, _el$68 = _el$67.nextSibling;
-          insert(_el$66, () => v.name);
-          insert(_el$68, () => (v.functions || []).map((id) => createComponent(FnButton, {
+        var _el$50 = _tmpl$42(), _el$51 = _el$50.firstChild, _el$52 = _el$51.firstChild, _el$53 = _el$52.nextSibling, _el$54 = _el$51.nextSibling;
+        insert(_el$52, () => tr("규칙(INVARIANT)", "Invariants"));
+        insert(_el$53, () => sc.invariants.length);
+        insert(_el$54, () => sc.invariants.map((v) => (() => {
+          var _el$55 = _tmpl$10(), _el$56 = _el$55.firstChild, _el$57 = _el$56.nextSibling, _el$58 = _el$57.nextSibling;
+          insert(_el$56, () => v.name);
+          insert(_el$58, () => (v.functions || []).map((id) => createComponent(FnButton, {
             id
           })), null);
-          insert(_el$68, () => (v.tests || []).map((n) => (() => {
-            var _el$69 = _tmpl$23();
-            insert(_el$69, n);
-            return _el$69;
+          insert(_el$58, () => (v.tests || []).map((n) => (() => {
+            var _el$59 = _tmpl$17();
+            insert(_el$59, n);
+            return _el$59;
           })()), null);
-          insert(_el$68, (() => {
-            var _c$9 = memo(() => !!(!(v.functions || []).length && !(v.tests || []).length));
-            return () => _c$9() ? _tmpl$24() : null;
+          insert(_el$58, (() => {
+            var _c$1 = memo(() => !!(!(v.functions || []).length && !(v.tests || []).length));
+            return () => _c$1() ? (() => {
+              var _el$60 = _tmpl$11();
+              insert(_el$60, () => tr("검사 함수나 테스트 없음", "No check function or test"));
+              return _el$60;
+            })() : null;
           })(), null);
+          return _el$55;
+        })()));
+        return _el$50;
+      })() : null), memo(() => memo(() => !!(sc.variables && sc.variables.length))() ? (() => {
+        var _el$61 = _tmpl$18(), _el$62 = _el$61.firstChild, _el$63 = _el$62.firstChild, _el$64 = _el$62.nextSibling;
+        insert(_el$63, () => tr("상태 변수", "State Variables"));
+        insert(_el$64, () => sc.variables.map((v) => (() => {
+          var _el$65 = _tmpl$10(), _el$66 = _el$65.firstChild, _el$67 = _el$66.nextSibling, _el$68 = _el$67.nextSibling;
+          insert(_el$66, () => v.name);
+          insert(_el$68, (() => {
+            var _c$10 = memo(() => !!(v.maps || []).length);
+            return () => _c$10() ? (v.maps || []).map((m) => (() => {
+              var _el$69 = _tmpl$17();
+              insert(_el$69, m);
+              return _el$69;
+            })()) : (() => {
+              var _el$70 = _tmpl$11();
+              insert(_el$70, () => tr("trace.json에 없음", "Not in trace.json"));
+              return _el$70;
+            })();
+          })());
           return _el$65;
         })()));
         return _el$61;
-      })() : null), memo(() => memo(() => !!(sc.variables && sc.variables.length))() ? (() => {
-        var _el$71 = _tmpl$25(), _el$72 = _el$71.firstChild, _el$73 = _el$72.nextSibling;
-        insert(_el$73, () => sc.variables.map((v) => (() => {
-          var _el$74 = _tmpl$222(), _el$75 = _el$74.firstChild, _el$76 = _el$75.nextSibling, _el$77 = _el$76.nextSibling;
-          insert(_el$75, () => v.name);
-          insert(_el$77, (() => {
-            var _c$0 = memo(() => !!(v.maps || []).length);
-            return () => _c$0() ? (v.maps || []).map((m) => (() => {
-              var _el$78 = _tmpl$23();
-              insert(_el$78, m);
-              return _el$78;
-            })()) : _tmpl$26();
-          })());
-          return _el$74;
-        })()));
-        return _el$71;
       })() : null)];
     });
   }
@@ -3396,54 +3466,70 @@
     if (!acts.size && !rules.length) return null;
     const steps = new Set(bugSteps(sc));
     return (() => {
-      var _el$80 = _tmpl$27(), _el$81 = _el$80.firstChild, _el$82 = _el$81.firstChild, _el$83 = _el$81.nextSibling, _el$84 = _el$83.firstChild, _el$86 = _el$84.nextSibling, _el$85 = _el$86.nextSibling;
-      insert(_el$81, (() => {
-        var _c$1 = memo(() => !!acts.size);
-        return () => _c$1() ? " " + sc.transitions.filter((t) => acts.has(t.action)).length : "";
-      })(), null);
-      insert(_el$80, (() => {
-        var _c$10 = memo(() => !!acts.size);
-        return () => _c$10() ? (() => {
-          var _el$87 = _tmpl$28();
-          insert(_el$87, () => sc.transitions.map((t, k) => acts.has(t.action) ? (() => {
-            var _el$88 = _tmpl$29(), _el$89 = _el$88.firstChild, _el$90 = _el$89.nextSibling;
-            _el$88.$$click = () => openTransition(k);
-            setAttribute(_el$88, "data-sctrans", k);
-            insert(_el$89, () => t.action);
-            insert(_el$88, () => short(sc, t.from), _el$90);
-            insert(_el$88, () => short(sc, t.to), null);
-            insert(_el$88, (() => {
-              var _c$12 = memo(() => !!steps.has(k));
-              return () => _c$12() ? _tmpl$30() : null;
+      var _el$71 = _tmpl$19(), _el$72 = _el$71.firstChild, _el$73 = _el$72.firstChild, _el$74 = _el$73.nextSibling, _el$75 = _el$72.nextSibling;
+      insert(_el$73, () => tr("이 함수가 구현하는 전이", "Transitions Implemented"));
+      insert(_el$74, (() => {
+        var _c$11 = memo(() => !!acts.size);
+        return () => _c$11() ? sc.transitions.filter((t) => acts.has(t.action)).length : 0;
+      })());
+      insert(_el$71, (() => {
+        var _c$12 = memo(() => !!acts.size);
+        return () => _c$12() ? (() => {
+          var _el$76 = _tmpl$20();
+          insert(_el$76, () => sc.transitions.map((t, k) => acts.has(t.action) ? (() => {
+            var _el$77 = _tmpl$21(), _el$78 = _el$77.firstChild, _el$79 = _el$78.nextSibling;
+            _el$77.$$click = () => openTransition(k);
+            setAttribute(_el$77, "data-sctrans", k);
+            insert(_el$78, () => t.action);
+            insert(_el$77, () => short(sc, t.from), _el$79);
+            insert(_el$77, () => short(sc, t.to), null);
+            insert(_el$77, (() => {
+              var _c$15 = memo(() => !!steps.has(k));
+              return () => _c$15() ? (() => {
+                var _el$80 = _tmpl$222();
+                insert(_el$80, () => tr("버그 경로", "Bug trace"));
+                return _el$80;
+              })() : null;
             })(), null);
-            return _el$88;
+            return _el$77;
           })() : null));
-          return _el$87;
-        })() : _tmpl$31();
-      })(), _el$83);
-      insert(_el$80, (() => {
-        var _c$11 = memo(() => !!rules.length);
-        return () => _c$11() ? (() => {
-          var _el$93 = _tmpl$322(), _el$94 = _el$93.firstChild;
-          insert(_el$93, () => rules.map((v) => v.name).join(", "), null);
-          return _el$93;
+          return _el$76;
+        })() : (() => {
+          var _el$81 = _tmpl$8();
+          insert(_el$81, () => tr("없음", "None"));
+          return _el$81;
+        })();
+      })(), _el$75);
+      insert(_el$71, (() => {
+        var _c$13 = memo(() => !!rules.length);
+        return () => _c$13() ? (() => {
+          var _el$82 = _tmpl$72();
+          insert(_el$82, () => tr("이 함수가 지키는 규칙: ", "Invariants checked: "), null);
+          insert(_el$82, () => rules.map((v) => v.name).join(", "), null);
+          return _el$82;
         })() : null;
-      })(), _el$83);
-      insert(_el$83, () => sc.name, _el$86);
-      return _el$80;
+      })(), _el$75);
+      insert(_el$75, (() => {
+        var _c$14 = memo(() => !!isEn());
+        return () => _c$14() ? "Mapped from trace.json for state chart " + sc.name + "." : "상태 차트 " + sc.name + "의 trace.json 매핑입니다.";
+      })());
+      return _el$71;
     })();
   }
   var CSS = String.raw`
-#chartview { display: flex; flex-direction: column; flex: none; }
-.scwrap { flex: none; position: relative; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); max-height: clamp(360px, calc(100vh - 380px), 900px); }
+#chartview { display: flex; flex-direction: column; padding: 0 14px 32px; }
+.scwrap { flex: none; position: relative; overflow: auto; border: 1px solid var(--line-strong); background: var(--bg);
+  background-image: radial-gradient(circle, var(--grid) 1px, transparent 1px); background-size: 24px 24px;
+  max-height: clamp(360px, calc(100vh - 340px), 900px); }
 #scsvg { display: block; margin: 0 auto; }
 .ss { cursor: pointer; }
 .ss .box { fill: var(--panel); stroke: var(--line-strong); stroke-width: 1.2; }
 .ss.init .box { stroke: var(--fg); stroke-width: 2; }
 .ss text { fill: var(--fg); font: 500 12px var(--f-mono); }
-.ss:hover .box, .ss:focus-visible .box { stroke: var(--accent); }
+.ss:hover .box, .ss:focus-visible .box { stroke: var(--fg); stroke-width: 1.8; }
 .ss:focus { outline: none; }
-.ss.on .box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2.2; }
+.ss.on .box { fill: var(--inv-bg); stroke: var(--inv-bg); stroke-width: 2; }
+.ss.on text { fill: var(--inv-fg); }
 .ss.bug .box { stroke: var(--d-del); stroke-width: 2.2; }
 .ss.bad .box { fill: var(--d-del-soft); }
 .ss-start { fill: var(--fg); }
@@ -3454,8 +3540,8 @@
 .st-line { fill: none; stroke: var(--edge); stroke-width: 1.5; }
 .st-lb { fill: var(--panel); stroke: var(--line-strong); }
 .st text { fill: var(--fg); font: 500 11.5px var(--f-mono); }
-.st:hover .st-line, .st:focus-visible .st-line { stroke: var(--accent); }
-.st:hover .st-lb, .st:focus-visible .st-lb { stroke: var(--accent); }
+.st:hover .st-line, .st:focus-visible .st-line { stroke: var(--fg); }
+.st:hover .st-lb, .st:focus-visible .st-lb { stroke: var(--fg); }
 .st.bug .st-line { stroke: var(--d-del); stroke-width: 2.4; }
 .st.bug .st-lb { stroke: var(--d-del); fill: var(--d-del-soft); }
 .st.on .st-line { stroke: var(--k-dyn); stroke-width: 2.6; }
@@ -3463,37 +3549,56 @@
 .sc-mk { fill: var(--edge); } .sc-mk-on { fill: var(--fg); }
 #scinfo section { display: flex; flex-direction: column; gap: 8px; padding-block: 12px; border-bottom: 1px solid var(--line); }
 #scinfo section:last-child { border-bottom: 0; }
-#scinfo h3 { margin: 0; font-size: 14px; font-weight: 500; font-family: var(--f-mono); overflow-wrap: anywhere; }
+#scinfo h3 { margin: 0; font-size: 13.5px; font-weight: 600; font-family: var(--f-mono); overflow-wrap: anywhere; }
+#scinfo h3.sh { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); letter-spacing: .05em; }
 .sc-hint { padding-top: 10px; }
 .sc-act { font: 600 12px var(--f-mono); color: var(--k-dyn); margin-right: 8px; }
 .sc-table { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); gap: 6px 12px; align-items: baseline; }
 .sc-row { display: contents; }
-.sc-n { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.sc-n { font-family: var(--f-mono); font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .sc-fns { display: flex; flex-wrap: wrap; gap: 4px 6px; }
-.sc-fn { font: 500 12px var(--f-mono); padding: 1px 7px; border-radius: 4px; background: var(--sunk); overflow-wrap: anywhere; text-align: left; }
-.sc-fn:hover { color: var(--accent); }
-.sc-fn.off { background: var(--d-mod-soft); }
-.sc-fn.lib { outline: 1px dotted var(--muted); outline-offset: -1px; }
+.sc-fn { font: 500 11.5px var(--f-mono); padding: 1px 7px; border: 1px solid var(--line); background: var(--panel); overflow-wrap: anywhere; text-align: left; }
+.sc-fn:hover { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
+.sc-fn.off { border-color: var(--d-mod); background: var(--d-mod-soft); }
+.sc-fn.lib { border-style: dashed; }
 .sc-fn.lib small { color: var(--muted); }
-.sc-lib { margin: 0; font-size: 12.5px; color: var(--muted); }
-.sc-fn small, .sc-bugtag { flex: none; margin-left: 6px; font: 600 10.5px var(--f-ui); color: var(--d-mod); }
+.sc-lib { margin: 0; font-size: 12px; color: var(--muted); }
+.sc-fn small, .sc-bugtag { flex: none; margin-left: 6px; font: 600 10px var(--f-mono); color: var(--d-mod); }
 .sc-bugtag { color: var(--d-del); }
 .sc-fn.missing { color: var(--faint); text-decoration: line-through; }
-.sc-test { font: 500 12px var(--f-mono); padding: 1px 7px; border-radius: 4px; border: 1px solid var(--line); overflow-wrap: anywhere; }
-.sc-warn { margin: 0; font-size: 12.5px; color: var(--d-mod); }
+.sc-test { font: 500 11.5px var(--f-mono); padding: 1px 7px; border: 1px solid var(--line); overflow-wrap: anywhere; }
+.sc-warn { margin: 0; font-size: 12px; color: var(--d-mod); }
 .sc-list { display: grid; gap: 2px; }
 .sc-list button .sc-act, .sc-bugs button .sc-act { flex: none; }
-.sc-list button, .sc-bugs button { display: flex; align-items: baseline; gap: 2px; text-align: left; padding: 3px 4px; border-radius: 4px; font: 500 12px var(--f-mono); overflow-wrap: anywhere; }
+.sc-list button, .sc-bugs button { display: flex; align-items: baseline; gap: 2px; text-align: left; padding: 3px 4px; font: 500 12px var(--f-mono); overflow-wrap: anywhere; }
 .sc-list button:hover, .sc-bugs button:hover { background: var(--sunk); }
 .sc-bugs { margin: 0; padding-left: 22px; display: grid; gap: 2px; font-size: 12px; color: var(--muted); }
-.sc-go { align-self: flex-start; font-size: 12.5px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
-.sc-go:hover { border-color: var(--accent); color: var(--accent); }
+.sc-go { align-self: flex-start; font-family: var(--f-mono); font-size: 11.5px; padding: 4px 10px; border: 1px solid var(--line-strong); background: var(--panel); }
+.sc-go:hover { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
 .gn.sc-impl .box { stroke: var(--k-dyn); stroke-width: 3; }
 .gn.sc-bug .box { fill: var(--d-del-soft); }
 .gn.sc-bug:not(.sc-impl) .box { stroke: var(--d-del); stroke-width: 2.4; }
 .gn.sc-impl.dim, .gn.sc-bug.dim { opacity: .85; }
-#sc-lg button { font-size: 11.5px; color: var(--muted); text-decoration: underline; text-underline-offset: 2px; margin-left: 4px; }
+#sc-lg button { font-family: var(--f-mono); font-size: 11px; color: var(--fg); text-decoration: underline; margin-left: 4px; }
 `;
+  function refreshChartI18n() {
+    const sc = chart();
+    if (!sc) return;
+    const tab = document.getElementById("vt-chart");
+    if (tab) tab.textContent = tr("상태 차트", "State Chart");
+    const bugLb = document.getElementById("sc-bug-lb");
+    if (bugLb) bugLb.textContent = tr("버그 경로 강조", "Highlight bug trace");
+    const lgSel = document.getElementById("sc-lg-sel");
+    if (lgSel) lgSel.textContent = tr("선택한 전이", "Selected transition");
+    const lgBug = document.getElementById("sc-lg-bug");
+    if (lgBug && sc.bug) lgBug.textContent = isEn() ? "Bug trace" + (sc.bug.invariant ? " (" + sc.bug.invariant + " violated)" : "") : "버그 경로" + (sc.bug.invariant ? " (" + sc.bug.invariant + " 위반)" : "");
+    const meta = document.getElementById("sc-meta");
+    if (meta) meta.textContent = isEn() ? sc.name + " · " + sc.states.length + " states · " + sc.transitions.length + " transitions" : sc.name + " · 상태 " + sc.states.length + " · 전이 " + sc.transitions.length;
+    const lgTxt = document.getElementById("sc-lg-txt"), lgClr = document.getElementById("sc-lg-clr");
+    if (lgTxt) lgTxt.textContent = tr("상태 차트 전이의 구현 함수", "State chart transition impl");
+    if (lgClr) lgClr.textContent = tr("지우기", "Clear");
+    if (!document.getElementById("chartview")?.hidden) drawChart();
+  }
   function startChart(v0) {
     const sc = chart();
     if (!sc) return;
@@ -3502,24 +3607,25 @@
     style2.textContent = CSS;
     document.head.appendChild(style2);
     const tab = document.createElement("button");
+    tab.type = "button";
     tab.setAttribute("role", "tab");
     tab.id = "vt-chart";
     tab.setAttribute("aria-selected", "false");
-    tab.textContent = "상태 차트";
+    tab.textContent = tr("상태 차트", "State Chart");
     document.querySelector(".viewtabs").appendChild(tab);
     tab.addEventListener("click", () => setView("chart"));
     const panel = document.createElement("div");
     panel.id = "chartview";
     panel.hidden = true;
-    panel.innerHTML = '<div class="toolbar"><label><input type="checkbox" id="sc-bug"' + (sc.bug ? "" : " disabled") + '> 버그 경로 강조</label><span class="legend"><span class="lg"><i style="background:var(--k-dyn)"></i>선택한 전이</span>' + (sc.bug ? '<span class="lg"><i style="background:var(--d-del)"></i>버그 경로' + (sc.bug.invariant ? " (" + esc(sc.bug.invariant) + " 위반)" : "") + "</span>" : "") + '</span><span class="hnote">' + esc(sc.name) + " · 상태 " + sc.states.length + " · 전이 " + sc.transitions.length + '</span></div><div class="scwrap"><svg id="scsvg" role="img" aria-label="상태 차트"></svg></div><div id="scinfo"></div>';
+    panel.innerHTML = '<div class="toolbar"><label><input type="checkbox" id="sc-bug"' + (sc.bug ? "" : " disabled") + '> <span id="sc-bug-lb"></span></label><span class="legend"><span class="lg"><i style="background:var(--k-dyn)"></i><span id="sc-lg-sel"></span></span>' + (sc.bug ? '<span class="lg"><i style="background:var(--d-del)"></i><span id="sc-lg-bug"></span></span>' : "") + '</span><span class="hnote" id="sc-meta"></span></div><div class="scwrap"><svg id="scsvg" role="img" aria-label="State Chart"></svg></div><div id="scinfo"></div>';
     document.getElementById("graphview").after(panel);
-    const lg = document.querySelector("#graphview .toolbar .legend");
+    const lg = document.querySelector("#gleg-pop .legend");
     if (lg) {
       const item = document.createElement("span");
       item.className = "lg";
       item.id = "sc-lg";
       item.hidden = true;
-      item.innerHTML = '<i style="background:var(--k-dyn)"></i>상태 차트 전이의 구현 함수<button type="button">지우기</button>';
+      item.innerHTML = '<i style="background:var(--k-dyn)"></i><span id="sc-lg-txt"></span><button type="button" id="sc-lg-clr"></button>';
       item.querySelector("button").addEventListener("click", () => {
         setSel(null);
         setBugOn(false);
@@ -3528,6 +3634,7 @@
       });
       lg.appendChild(item);
     }
+    refreshChartI18n();
     render(ChartPanel, document.getElementById("scinfo"));
     const box = document.getElementById("sc-bug");
     box.addEventListener("change", () => {
@@ -3573,83 +3680,82 @@
   delegateEvents(["click"]);
 
   // src/app/panels.tsx
-  var _tmpl$33 = /* @__PURE__ */ template(`<span>`);
-  var _tmpl$210 = /* @__PURE__ */ template(`<p class=empty>맞는 커맨드가 없습니다.`);
-  var _tmpl$34 = /* @__PURE__ */ template(`<div class=grp><div class=label><span></span><span>`);
-  var _tmpl$43 = /* @__PURE__ */ template(`<button class=cmd><span></span><span class=p></span><span class=m> · 함수 <!>개 · 최대 <!>촌`);
-  var _tmpl$53 = /* @__PURE__ */ template(`<span class=tg> · `);
-  var _tmpl$63 = /* @__PURE__ */ template(`<div class=ctitle><span></span><h1>`);
-  var _tmpl$73 = /* @__PURE__ */ template(`<div class=cdesc>`);
-  var _tmpl$82 = /* @__PURE__ */ template(`<div class=cmeta><span>등록 위치 <span class=mono></span></span><span>핸들러 <span class=mono>`);
-  var _tmpl$92 = /* @__PURE__ */ template(`<div class=cmeta><span>도달하는 함수 <b></b>개</span><span>거치는 <!> <b></b>개</span><span>비동기·네트워크 경계 <b></b>곳`);
-  var _tmpl$02 = /* @__PURE__ */ template(`<div class=crates>`);
-  var _tmpl$110 = /* @__PURE__ */ template(`<span class=ctg>`);
-  var _tmpl$102 = /* @__PURE__ */ template(`<div class=cimpact>이번 비교의 영향: <b>`);
-  var _tmpl$112 = /* @__PURE__ */ template(`<section><span class=label>이번 비교에서 바뀐 코드 <span></span></span><div class=codecap><span>:</span><span></span></div><pre class="code codediff">`);
-  var _tmpl$122 = /* @__PURE__ */ template(`<p class=explain>`);
-  var _tmpl$132 = /* @__PURE__ */ template(`<span class=label>이 함수에 닿는 테스트 `);
-  var _tmpl$142 = /* @__PURE__ */ template(`<div class=tlist>`);
-  var _tmpl$152 = /* @__PURE__ */ template(`<button><span>`);
-  var _tmpl$162 = /* @__PURE__ */ template(`<section><span class=label>선택한 함수</span><h2></h2><span class=loc>:</span><div></div><p>`);
-  var _tmpl$172 = /* @__PURE__ */ template(`<section><span class=label>커맨드와의 촌수</span><p class=explain>촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.`);
-  var _tmpl$182 = /* @__PURE__ */ template(`<section><span class=label> 에서 오는 경로`);
-  var _tmpl$192 = /* @__PURE__ */ template(`<section><span class=label>호출하는 곳 </span><div class=links></div><span class=label>호출하는 대상 </span><div class=links>`);
-  var _tmpl$202 = /* @__PURE__ */ template(`<section><span class=label>코드`);
-  var _tmpl$212 = /* @__PURE__ */ template(`<p class=libt>라이브러리가 부르는 구현: <span class=mono>`);
-  var _tmpl$223 = /* @__PURE__ */ template(`<p class=note>`);
-  var _tmpl$232 = /* @__PURE__ */ template(`<div class=kin>`);
-  var _tmpl$242 = /* @__PURE__ */ template(`<button><span class=c><span></span><span></span></span><span class=chon><small>촌`);
-  var _tmpl$252 = /* @__PURE__ */ template(`<small class=tg> · `);
-  var _tmpl$262 = /* @__PURE__ */ template(`<span class="dir i">간접 · `);
-  var _tmpl$272 = /* @__PURE__ */ template(`<span class="dir d">직접`);
-  var _tmpl$282 = /* @__PURE__ */ template(`<details class=unreach><summary>호출 경로가 없는 커맨드 <!>개</summary><p>`);
-  var _tmpl$292 = /* @__PURE__ */ template(`<div class=trail>`);
-  var _tmpl$302 = /* @__PURE__ */ template(`<button>`);
-  var _tmpl$312 = /* @__PURE__ */ template(`<p class=empty>현재 커맨드에서는 이 함수에 닿지 않습니다.`);
-  var _tmpl$323 = /* @__PURE__ */ template(`<span class=empty>`);
-  var _tmpl$332 = /* @__PURE__ */ template(`<span class=empty>없음`);
-  var _tmpl$342 = /* @__PURE__ */ template(`<p class="empty libn">어느 외부 커맨드에서도 호출 경로가 없습니다. 저장소 밖 trait의 구현이라 라이브러리 코드가 부릅니다.`);
-  var _tmpl$35 = /* @__PURE__ */ template(`<p class=empty>어느 외부 커맨드에서도 호출 경로가 없습니다. 테스트나 예제에서만 쓸 수 있습니다.`);
-  var _tmpl$36 = /* @__PURE__ */ template(`<p class="empty libn">어느 외부 커맨드에서도 호출 경로가 없습니다. 라이브러리가 부르는 구현에서 닿습니다: `);
-  var _tmpl$37 = /* @__PURE__ */ template(`<button class=linkish>`);
-  var _tmpl$38 = /* @__PURE__ */ template(`<header><span>"<!>" 결과 <!>개</span><button id=rclose>닫기`);
-  var _tmpl$39 = /* @__PURE__ */ template(`<p class=explain style="padding:8px 6px 2px">함수 이름, 모듈과 파일 경로(snake_case와 CamelCase 경계로 나눔), 요약, 문서 주석, 키워드를 BM25로 점수 매깁니다. 한국어는 조사를 하나 떼고 두 글자씩 끊어 맞춥니다. 어느 커맨드에서도 닿지 않는 함수는 낮추고, 상위 후보끼리 호출로 가까우면 올립니다.`);
-  var _tmpl$40 = /* @__PURE__ */ template(`<button class=res><span class=n></span><span class=bar title=관련도><i></i></span><span class=s></span><span class=w>`);
-  var _tmpl$41 = /* @__PURE__ */ template(`<p class=empty>맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.`);
-  var _tmpl$422 = /* @__PURE__ */ template(`<li><button><span class=dot></span><span class=tb><span class=l1><span class=sha></span></span><span class=t>`);
-  var _tmpl$432 = /* @__PURE__ */ template(`<span class="vchip v-base">릴리스`);
-  var _tmpl$44 = /* @__PURE__ */ template(`<span class=role>`);
-  var _tmpl$45 = /* @__PURE__ */ template(`<p class=iempty>비교가 꺼져 있습니다. 위쪽 히스토리에서 커밋을 누르거나 비교를 켜면 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트가 여기에 나옵니다.`);
-  var _tmpl$46 = /* @__PURE__ */ template(`<div class=ihead><span class=label></span><h2></h2><span class=range>`);
-  var _tmpl$47 = /* @__PURE__ */ template(`<div><span class=label>PR 단계 테스트 판정</span><h3></h3><p></p><div class=vstats><span>바뀐 함수 <b></b>개 (추가 <!>, 수정 <!>, 삭제 <!>)</span><span>호출 관계 <b>+<!> −</b></span><span>영향받는 커맨드 <b></b> / </span><span>실행할 테스트 <b></b> / `);
-  var _tmpl$48 = /* @__PURE__ */ template(`<section class=isec><span class=label>영향받는 외부 커맨드 `);
-  var _tmpl$49 = /* @__PURE__ */ template(`<p class=iempty>바뀐 <!> 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.`);
-  var _tmpl$50 = /* @__PURE__ */ template(`<div class=irow><span class=c><span></span><span></span></span><span class=chon><small>촌</small></span><div class=why><span></span><div class=ipath></div><span class=ifoot>`);
-  var _tmpl$51 = /* @__PURE__ */ template(`<section class=isec><span class=label>다시 돌릴 테스트 </span><div class=cmdline><pre id=ncmd></pre><button id=ncopy>복사`);
-  var _tmpl$522 = /* @__PURE__ */ template(`<section class=isec><span class=label>판정 규칙</span><ul class=rules>`);
-  var _tmpl$532 = /* @__PURE__ */ template(`<section class=isec><span class=label>바뀐 파일과 함수</span><div class=flist>`);
-  var _tmpl$54 = /* @__PURE__ */ template(`<p class=ifoot>머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.`);
-  var _tmpl$55 = /* @__PURE__ */ template(`<div class=twrap><table class=ttable><thead><tr><th>테스트</th><th>종류</th><th>고른 이유</th></tr></thead><tbody>`);
-  var _tmpl$56 = /* @__PURE__ */ template(`<tr><td class=n></td><td class=k></td><td>`);
-  var _tmpl$57 = /* @__PURE__ */ template(`<p class=iempty>바뀐 함수에 닿는 테스트가 없습니다.`);
-  var _tmpl$58 = /* @__PURE__ */ template(`<p class=ifoot>PR 단계에서는 테스트 <!>개를 모두 돌립니다.`);
-  var _tmpl$59 = /* @__PURE__ */ template(`<details class=unreach><summary>이번에 건너뛰는 테스트 <!>개</summary><p class=mono>`);
-  var _tmpl$60 = /* @__PURE__ */ template(`<li><span class=st></span><b></b><span class=dt>`);
-  var _tmpl$61 = /* @__PURE__ */ template(`<span class=f><span class=p></span><span class=pa>+</span><span class=pd>−`);
-  var _tmpl$622 = /* @__PURE__ */ template(`<span class="mono hnote">`);
-  var _tmpl$632 = /* @__PURE__ */ template(`<div class=fnchips>`);
-  var _tmpl$64 = /* @__PURE__ */ template(`<p class=iempty>`);
+  var _tmpl$23 = /* @__PURE__ */ template(`<span>`);
+  var _tmpl$24 = /* @__PURE__ */ template(`<svg height=10>`);
+  var _tmpl$33 = /* @__PURE__ */ template(`<title>`);
+  var _tmpl$43 = /* @__PURE__ */ template(`<svg><rect y=0 height=10></svg>`, false, true, false);
+  var _tmpl$53 = /* @__PURE__ */ template(`<p class=empty>`);
+  var _tmpl$63 = /* @__PURE__ */ template(`<div class=grp><div class=ghead><span></span><span>`);
+  var _tmpl$73 = /* @__PURE__ */ template(`<button type=button class=cmd><span></span><span class=p></span><span class=m> · `);
+  var _tmpl$82 = /* @__PURE__ */ template(`<span class=tg> · `);
+  var _tmpl$92 = /* @__PURE__ */ template(`<div class=ctitle><span></span><h1>`);
+  var _tmpl$02 = /* @__PURE__ */ template(`<div class=cdesc>`);
+  var _tmpl$110 = /* @__PURE__ */ template(`<div class=cmeta><span> <span class=mono></span></span><span> <span class=mono>`);
+  var _tmpl$102 = /* @__PURE__ */ template(`<div class=cmeta><span> <b></b></span><span> <b></b></span><span> <b>`);
+  var _tmpl$112 = /* @__PURE__ */ template(`<div class=crates>`);
+  var _tmpl$122 = /* @__PURE__ */ template(`<span class=ctg>`);
+  var _tmpl$132 = /* @__PURE__ */ template(`<div class=cimpact><b>`);
+  var _tmpl$142 = /* @__PURE__ */ template(`<section><h3 class=sh><span></span><span></span></h3><div class=codecap><span>:</span><span></span></div><pre class="code codediff">`);
+  var _tmpl$152 = /* @__PURE__ */ template(`<p class=explain>`);
+  var _tmpl$162 = /* @__PURE__ */ template(`<h3 class=sh><span></span><span>`);
+  var _tmpl$172 = /* @__PURE__ */ template(`<div class=tlist>`);
+  var _tmpl$182 = /* @__PURE__ */ template(`<button><span>`);
+  var _tmpl$192 = /* @__PURE__ */ template(`<section><h2></h2><span class=loc>:</span><div></div><p>`);
+  var _tmpl$202 = /* @__PURE__ */ template(`<section><h3 class=sh><span></span><span></span></h3><p class=explain>`);
+  var _tmpl$212 = /* @__PURE__ */ template(`<section><h3 class=sh><span>`);
+  var _tmpl$223 = /* @__PURE__ */ template(`<section><details class=fold><summary><span></span><span></span></summary><div class=links></div></details><details class=fold><summary><span></span><span></span></summary><div class=links>`);
+  var _tmpl$232 = /* @__PURE__ */ template(`<p class=libt><span class=mono>`);
+  var _tmpl$242 = /* @__PURE__ */ template(`<p class=note>`);
+  var _tmpl$25 = /* @__PURE__ */ template(`<div class=kin>`);
+  var _tmpl$26 = /* @__PURE__ */ template(`<button type=button><span class=c><span></span><span></span></span><span class=chon><small>`);
+  var _tmpl$27 = /* @__PURE__ */ template(`<small class=tg> · `);
+  var _tmpl$28 = /* @__PURE__ */ template(`<span class="dir i">`);
+  var _tmpl$29 = /* @__PURE__ */ template(`<span class="dir d">`);
+  var _tmpl$30 = /* @__PURE__ */ template(`<details class=unreach><summary></summary><p>`);
+  var _tmpl$31 = /* @__PURE__ */ template(`<div class=trail>`);
+  var _tmpl$322 = /* @__PURE__ */ template(`<button type=button>`);
+  var _tmpl$332 = /* @__PURE__ */ template(`<span class=empty>`);
+  var _tmpl$34 = /* @__PURE__ */ template(`<p class="empty libn"> `);
+  var _tmpl$35 = /* @__PURE__ */ template(`<p class=empty> `);
+  var _tmpl$36 = /* @__PURE__ */ template(`<button class=linkish>`);
+  var _tmpl$37 = /* @__PURE__ */ template(`<header><span></span><button type=button id=rclose>`);
+  var _tmpl$38 = /* @__PURE__ */ template(`<p class=explain style="padding:8px 6px 2px">`);
+  var _tmpl$39 = /* @__PURE__ */ template(`<button type=button class=res><span class=n></span><span class=s></span><span class=w>`);
+  var _tmpl$40 = /* @__PURE__ */ template(`<li><button type=button><span class=dot></span><span class=tb><span class=l1><span class=sha></span></span><span class=t>`);
+  var _tmpl$41 = /* @__PURE__ */ template(`<span class="vchip v-base">`);
+  var _tmpl$422 = /* @__PURE__ */ template(`<span class=role>`);
+  var _tmpl$432 = /* @__PURE__ */ template(`<p class=iempty>`);
+  var _tmpl$44 = /* @__PURE__ */ template(`<div class=ihead><h2></h2><span class=range>`);
+  var _tmpl$45 = /* @__PURE__ */ template(`<div><div class=vtop><h3><span class=vpill></span></h3><p></p></div><div class=vstats><div class=vcell><span></span><b></b><small>+<!> ~<!> −</small></div><div class=vcell><span></span><b>+<!> −</b><small></small></div><div class=vcell><span></span><b> / </b><small></small></div><div class=vcell><span></span><b> / </b><small>`);
+  var _tmpl$46 = /* @__PURE__ */ template(`<section class=isec><h3>`);
+  var _tmpl$47 = /* @__PURE__ */ template(`<div class=irow><span class=c><span></span><span></span></span><span class=chon><small></small></span><div class=why><span></span><div class=ipath></div><span class=ifoot>`);
+  var _tmpl$48 = /* @__PURE__ */ template(`<section class=isec><h3></h3><div class=cmdline><pre id=ncmd></pre><button type=button id=ncopy>`);
+  var _tmpl$49 = /* @__PURE__ */ template(`<section class=isec><h3></h3><ul class=rules>`);
+  var _tmpl$50 = /* @__PURE__ */ template(`<section class=isec><h3></h3><div class=flist>`);
+  var _tmpl$51 = /* @__PURE__ */ template(`<p class=ifoot>`);
+  var _tmpl$522 = /* @__PURE__ */ template(`<div class=twrap><table class=ttable><thead><tr><th></th><th></th><th></th></tr></thead><tbody>`);
+  var _tmpl$532 = /* @__PURE__ */ template(`<tr><td class=n></td><td class=k></td><td>`);
+  var _tmpl$54 = /* @__PURE__ */ template(`<details class=unreach><summary></summary><p class=mono>`);
+  var _tmpl$55 = /* @__PURE__ */ template(`<li><span class=st></span><b></b><span class=dt>`);
+  var _tmpl$56 = /* @__PURE__ */ template(`<span class=f><span class=p></span><span class=pa>+</span><span class=pd>−`);
+  var _tmpl$57 = /* @__PURE__ */ template(`<span class="mono hnote">`);
+  var _tmpl$58 = /* @__PURE__ */ template(`<div class=fnchips>`);
+  var _tmpl$59 = /* @__PURE__ */ template(`<button type=button><span>`);
   function ImpactBadge(p) {
-    const x = impactOf(p.c.id);
-    return x ? (() => {
-      var _el$ = _tmpl$33();
-      insert(_el$, (() => {
-        var _c$ = memo(() => x.kind === "new");
-        return () => _c$() ? "새 커맨드" : "영향 " + x.d + "촌 · " + KIND_LABEL[x.kind];
-      })());
-      createRenderEffect(() => className(_el$, "ib k-" + x.kind));
-      return _el$;
-    })() : null;
+    return memo(() => {
+      const x = impactOf(p.c.id);
+      if (!x) return null;
+      const [n, u] = hopLabel(x.d);
+      return (() => {
+        var _el$ = _tmpl$23();
+        insert(_el$, (() => {
+          var _c$ = memo(() => x.kind === "new");
+          return () => _c$() ? tr("새 커맨드", "New cmd") : tr("영향 ", "Impact ") + n + u + " · " + kindLabel(x.kind);
+        })());
+        createRenderEffect(() => className(_el$, "ib k-" + x.kind));
+        return _el$;
+      })();
+    });
   }
   var SHARED = /* @__PURE__ */ new WeakMap();
   function cmdTarget(S, c) {
@@ -3682,59 +3788,116 @@
     return [...groups];
   }
   var catalogTop = (S) => catalogGroups(S, "").flatMap(([, cs]) => cs).slice(0, CATALOG_FIRST).map((c) => c.id);
+  function Barcode(p) {
+    const filled = Math.max(1, Math.min(p.bars, Math.round(p.ratio * p.bars)));
+    const step = p.w / p.bars, bw = Math.max(1, +(step * 0.52).toFixed(2));
+    return (() => {
+      var _el$2 = _tmpl$24();
+      insert(_el$2, (() => {
+        var _c$2 = memo(() => !!p.title);
+        return () => _c$2() ? (() => {
+          var _el$3 = _tmpl$33();
+          insert(_el$3, () => p.title);
+          return _el$3;
+        })() : null;
+      })(), null);
+      insert(_el$2, () => Array.from({
+        length: p.bars
+      }, (_, i) => (() => {
+        var _el$4 = _tmpl$43();
+        setAttribute(_el$4, "width", bw);
+        setAttribute(_el$4, "class", i < filled ? "fg" : "bg");
+        createRenderEffect(() => setAttribute(_el$4, "x", +(i * step).toFixed(2)));
+        return _el$4;
+      })()), null);
+      createRenderEffect((_p$) => {
+        var _v$ = p.cls, _v$2 = p.w, _v$3 = "0 0 " + p.w + " 10", _v$4 = p.title ? void 0 : "true";
+        _v$ !== _p$.e && setAttribute(_el$2, "class", _p$.e = _v$);
+        _v$2 !== _p$.t && setAttribute(_el$2, "width", _p$.t = _v$2);
+        _v$3 !== _p$.a && setAttribute(_el$2, "viewBox", _p$.a = _v$3);
+        _v$4 !== _p$.o && setAttribute(_el$2, "aria-hidden", _p$.o = _v$4);
+        return _p$;
+      }, {
+        e: void 0,
+        t: void 0,
+        a: void 0,
+        o: void 0
+      });
+      return _el$2;
+    })();
+  }
   function Catalog() {
     return memo(() => {
       const S = snap(), list = catalogGroups(S, filter());
-      if (!list.length) return _tmpl$210();
+      if (!list.length) return (() => {
+        var _el$5 = _tmpl$53();
+        insert(_el$5, () => tr("맞는 커맨드가 없습니다.", "No matching commands."));
+        return _el$5;
+      })();
       const order = list.flatMap(([, cs]) => cs), place = new Map(order.map((c, i) => [c, i]));
       const shown = progressive(order.length, CATALOG_FIRST, CATALOG_STEP, true), drawn = (c) => place.get(c) < shown();
       const stats = createMemo(() => ENG.cmdStats(S, order.slice(0, shown()).map((c) => c.id)));
+      const maxN = createMemo(() => {
+        let m = 1;
+        for (const v of stats().values()) if (v.n > m) m = v.n;
+        return m;
+      });
       return createComponent(For, {
         get each() {
           return list.filter(([, cs]) => drawn(cs[0]));
         },
         children: ([g, cs]) => (() => {
-          var _el$3 = _tmpl$34(), _el$4 = _el$3.firstChild, _el$5 = _el$4.firstChild, _el$6 = _el$5.nextSibling;
-          insert(_el$5, g);
-          insert(_el$6, () => cs.length);
-          insert(_el$3, createComponent(For, {
+          var _el$6 = _tmpl$63(), _el$7 = _el$6.firstChild, _el$8 = _el$7.firstChild, _el$9 = _el$8.nextSibling;
+          insert(_el$8, g);
+          insert(_el$9, () => cs.length);
+          insert(_el$6, createComponent(For, {
             get each() {
               return cs.filter(drawn);
             },
             children: (c) => {
               const s = stats().get(c.id);
               return (() => {
-                var _el$7 = _tmpl$43(), _el$8 = _el$7.firstChild, _el$9 = _el$8.nextSibling, _el$0 = _el$9.nextSibling, _el$1 = _el$0.firstChild, _el$12 = _el$1.nextSibling, _el$10 = _el$12.nextSibling, _el$13 = _el$10.nextSibling, _el$11 = _el$13.nextSibling;
-                _el$7.$$click = () => selectCmd(c.id);
-                insert(_el$8, () => c.verb);
-                insert(_el$9, () => c.label, null);
-                insert(_el$9, () => ((t) => t ? (() => {
-                  var _el$14 = _tmpl$53(), _el$15 = _el$14.firstChild;
-                  insert(_el$14, t, null);
-                  return _el$14;
+                var _el$0 = _tmpl$73(), _el$1 = _el$0.firstChild, _el$10 = _el$1.nextSibling, _el$11 = _el$10.nextSibling, _el$12 = _el$11.firstChild;
+                _el$0.$$click = () => selectCmd(c.id);
+                insert(_el$1, () => c.verb);
+                insert(_el$10, () => c.label, null);
+                insert(_el$10, () => ((t) => t ? (() => {
+                  var _el$13 = _tmpl$82(), _el$14 = _el$13.firstChild;
+                  insert(_el$13, t, null);
+                  return _el$13;
                 })() : null)(cmdTarget(S, c)), null);
-                insert(_el$0, () => c.desc, _el$1);
-                insert(_el$0, () => s.n, _el$12);
-                insert(_el$0, () => s.far, _el$13);
-                insert(_el$7, createComponent(ImpactBadge, {
+                insert(_el$0, createComponent(Barcode, {
+                  cls: "cmeter",
+                  get ratio() {
+                    return s.n / maxN();
+                  },
+                  bars: 8,
+                  w: 28
+                }), _el$11);
+                insert(_el$11, () => c.desc, _el$12);
+                insert(_el$11, () => {
+                  const [fn, fu] = hopLabel(s.far);
+                  return isEn() ? s.n + " fns · max " + fn + fu : "함수 " + s.n + " · 최대 " + fn + fu;
+                }, null);
+                insert(_el$0, createComponent(ImpactBadge, {
                   c
                 }), null);
                 createRenderEffect((_p$) => {
-                  var _v$ = c.id, _v$2 = c.id === cur() ? "true" : "false", _v$3 = "verb " + c.verb;
-                  _v$ !== _p$.e && setAttribute(_el$7, "data-cmd", _p$.e = _v$);
-                  _v$2 !== _p$.t && setAttribute(_el$7, "aria-current", _p$.t = _v$2);
-                  _v$3 !== _p$.a && className(_el$8, _p$.a = _v$3);
+                  var _v$5 = c.id, _v$6 = c.id === cur() ? "true" : "false", _v$7 = "verb " + c.verb;
+                  _v$5 !== _p$.e && setAttribute(_el$0, "data-cmd", _p$.e = _v$5);
+                  _v$6 !== _p$.t && setAttribute(_el$0, "aria-current", _p$.t = _v$6);
+                  _v$7 !== _p$.a && className(_el$1, _p$.a = _v$7);
                   return _p$;
                 }, {
                   e: void 0,
                   t: void 0,
                   a: void 0
                 });
-                return _el$7;
+                return _el$0;
               })();
             }
           }), null);
-          return _el$3;
+          return _el$6;
         })()
       });
     });
@@ -3745,50 +3908,61 @@
       const reached = ENG.cmdStats(S, [c.id]).get(c.id);
       const x = impactOf(c.id);
       return [(() => {
-        var _el$16 = _tmpl$63(), _el$17 = _el$16.firstChild, _el$18 = _el$17.nextSibling;
-        insert(_el$17, () => c.verb);
-        insert(_el$18, () => c.label);
-        insert(_el$16, () => ((t) => t ? (() => {
-          var _el$40 = _tmpl$110();
-          insert(_el$40, t);
-          return _el$40;
+        var _el$15 = _tmpl$92(), _el$16 = _el$15.firstChild, _el$17 = _el$16.nextSibling;
+        insert(_el$16, () => c.verb);
+        insert(_el$17, () => c.label);
+        insert(_el$15, () => ((t) => t ? (() => {
+          var _el$37 = _tmpl$122();
+          insert(_el$37, t);
+          return _el$37;
         })() : null)(cmdTarget(S, c)), null);
-        createRenderEffect(() => className(_el$17, "verb " + c.verb));
-        return _el$16;
+        createRenderEffect(() => className(_el$16, "verb " + c.verb));
+        return _el$15;
       })(), (() => {
-        var _el$19 = _tmpl$73();
-        insert(_el$19, () => c.desc);
+        var _el$18 = _tmpl$02();
+        insert(_el$18, () => c.desc);
+        return _el$18;
+      })(), memo(() => x ? (() => {
+        const [n, u] = hopLabel(x.d);
+        return (() => {
+          var _el$38 = _tmpl$132(), _el$39 = _el$38.firstChild;
+          insert(_el$38, () => tr("영향: ", "Impact: "), _el$39);
+          insert(_el$39, (() => {
+            var _c$3 = memo(() => x.kind === "new");
+            return () => _c$3() ? tr("새 커맨드", "New cmd") : n + u + " " + kindLabel(x.kind);
+          })());
+          insert(_el$38, (() => {
+            var _c$4 = memo(() => x.kind === "new");
+            return () => _c$4() ? "" : ", " + S.F[x.via].name;
+          })(), null);
+          return _el$38;
+        })();
+      })() : null), (() => {
+        var _el$19 = _tmpl$110(), _el$20 = _el$19.firstChild, _el$21 = _el$20.firstChild, _el$22 = _el$21.nextSibling, _el$23 = _el$20.nextSibling, _el$24 = _el$23.firstChild, _el$25 = _el$24.nextSibling;
+        insert(_el$20, () => tr("등록 위치", "Registered"), _el$21);
+        insert(_el$22, () => c.reg);
+        insert(_el$23, () => tr("핸들러", "Handler"), _el$24);
+        insert(_el$25, () => S.F[c.root].name);
         return _el$19;
-      })(), x ? (() => {
-        var _el$41 = _tmpl$102(), _el$42 = _el$41.firstChild, _el$43 = _el$42.nextSibling;
-        insert(_el$43, (() => {
-          var _c$2 = memo(() => x.kind === "new");
-          return () => _c$2() ? "새로 추가된 커맨드" : x.d + "촌 " + KIND_LABEL[x.kind];
-        })());
-        insert(_el$41, (() => {
-          var _c$3 = memo(() => x.kind === "new");
-          return () => _c$3() ? "" : ", " + S.F[x.via].name + " 경유";
-        })(), null);
-        return _el$41;
-      })() : null, (() => {
-        var _el$20 = _tmpl$82(), _el$21 = _el$20.firstChild, _el$22 = _el$21.firstChild, _el$23 = _el$22.nextSibling, _el$24 = _el$21.nextSibling, _el$25 = _el$24.firstChild, _el$26 = _el$25.nextSibling;
-        insert(_el$23, () => c.reg);
-        insert(_el$26, () => S.F[c.root].name);
-        return _el$20;
       })(), (() => {
-        var _el$27 = _tmpl$92(), _el$28 = _el$27.firstChild, _el$29 = _el$28.firstChild, _el$30 = _el$29.nextSibling, _el$31 = _el$28.nextSibling, _el$32 = _el$31.firstChild, _el$35 = _el$32.nextSibling, _el$33 = _el$35.nextSibling, _el$34 = _el$33.nextSibling, _el$36 = _el$31.nextSibling, _el$37 = _el$36.firstChild, _el$38 = _el$37.nextSibling;
-        insert(_el$30, () => reached.n);
-        insert(_el$31, unit, _el$35);
-        insert(_el$34, () => Object.keys(byCrate).length);
-        insert(_el$38, bounds);
-        return _el$27;
+        var _el$26 = _tmpl$102(), _el$27 = _el$26.firstChild, _el$28 = _el$27.firstChild, _el$29 = _el$28.nextSibling, _el$30 = _el$27.nextSibling, _el$31 = _el$30.firstChild, _el$32 = _el$31.nextSibling, _el$33 = _el$30.nextSibling, _el$34 = _el$33.firstChild, _el$35 = _el$34.nextSibling;
+        insert(_el$27, () => tr("도달하는 함수", "Reachable fns"), _el$28);
+        insert(_el$29, () => reached.n);
+        insert(_el$27, () => tr("개", ""), null);
+        insert(_el$30, () => tr("거치는 " + unit(), "Traversed " + unit() + "s"), _el$31);
+        insert(_el$32, () => Object.keys(byCrate).length);
+        insert(_el$30, () => tr("개", ""), null);
+        insert(_el$33, () => tr("비동기·네트워크 경계", "Async / net bounds"), _el$34);
+        insert(_el$35, bounds);
+        insert(_el$33, () => tr("곳", ""), null);
+        return _el$26;
       })(), (() => {
-        var _el$39 = _tmpl$02();
-        insert(_el$39, () => Object.entries(byCrate).sort((a, b) => b[1] - a[1]).map(([cr, n]) => createComponent(CrateChip, {
+        var _el$36 = _tmpl$112();
+        insert(_el$36, () => Object.entries(byCrate).sort((a, b) => b[1] - a[1]).map(([cr, n]) => createComponent(CrateChip, {
           cr,
           n
         })));
-        return _el$39;
+        return _el$36;
       })()];
     });
   }
@@ -3807,38 +3981,40 @@
     const hit = ENG.reaching(S, f.id, entries), reaches = new Map(entries.map((en, i) => [en, hit[i]]));
     const tests = D.tests.filter((t) => t.entry.some((en) => reaches.get(en)));
     return (() => {
-      var _el$44 = _tmpl$112(), _el$45 = _el$44.firstChild, _el$46 = _el$45.firstChild, _el$47 = _el$46.nextSibling, _el$48 = _el$45.nextSibling, _el$49 = _el$48.firstChild, _el$50 = _el$49.firstChild, _el$51 = _el$49.nextSibling, _el$52 = _el$48.nextSibling;
-      insert(_el$47, () => dlabel(f.d));
-      insert(_el$44, by ? (() => {
-        var _el$53 = _tmpl$122();
-        insert(_el$53, by);
-        return _el$53;
-      })() : null, _el$48);
-      insert(_el$49, () => f.file, _el$50);
-      insert(_el$49, () => f.line, null);
-      insert(_el$51, (() => {
-        var _c$4 = memo(() => f.d === "mod");
-        return () => _c$4() ? "+" + ops.filter((o) => o[0] === "+").length + " −" + ops.filter((o) => o[0] === "-").length : dlabel(f.d);
+      var _el$40 = _tmpl$142(), _el$41 = _el$40.firstChild, _el$42 = _el$41.firstChild, _el$43 = _el$42.nextSibling, _el$44 = _el$41.nextSibling, _el$45 = _el$44.firstChild, _el$46 = _el$45.firstChild, _el$47 = _el$45.nextSibling, _el$48 = _el$44.nextSibling;
+      insert(_el$42, () => tr("이번 비교에서 바뀐 코드", "Changed in this diff"));
+      insert(_el$43, () => dlabel(f.d));
+      insert(_el$40, by ? (() => {
+        var _el$49 = _tmpl$152();
+        insert(_el$49, by);
+        return _el$49;
+      })() : null, _el$44);
+      insert(_el$45, () => f.file, _el$46);
+      insert(_el$45, () => f.line, null);
+      insert(_el$47, (() => {
+        var _c$5 = memo(() => f.d === "mod");
+        return () => _c$5() ? "+" + ops.filter((o) => o[0] === "+").length + " −" + ops.filter((o) => o[0] === "-").length : dlabel(f.d);
       })());
-      _el$52.innerHTML = lines;
-      insert(_el$44, (() => {
-        var _c$5 = memo(() => !!tests.length);
-        return () => _c$5() ? [(() => {
-          var _el$54 = _tmpl$132(), _el$55 = _el$54.firstChild;
-          insert(_el$54, () => tests.length, null);
-          return _el$54;
+      _el$48.innerHTML = lines;
+      insert(_el$40, (() => {
+        var _c$6 = memo(() => !!tests.length);
+        return () => _c$6() ? [(() => {
+          var _el$50 = _tmpl$162(), _el$51 = _el$50.firstChild, _el$52 = _el$51.nextSibling;
+          insert(_el$51, () => tr("이 함수에 닿는 테스트", "Tests reaching this function"));
+          insert(_el$52, () => tests.length);
+          return _el$50;
         })(), (() => {
-          var _el$56 = _tmpl$142();
-          insert(_el$56, () => tests.map((t) => (() => {
-            var _el$57 = _tmpl$33();
-            insert(_el$57, () => t.name);
-            return _el$57;
+          var _el$53 = _tmpl$172();
+          insert(_el$53, () => tests.map((t) => (() => {
+            var _el$54 = _tmpl$23();
+            insert(_el$54, () => t.name);
+            return _el$54;
           })()));
-          return _el$56;
+          return _el$53;
         })()] : null;
       })(), null);
-      createRenderEffect(() => className(_el$47, "dchip d-" + f.d));
-      return _el$44;
+      createRenderEffect(() => className(_el$43, "dchip d-" + f.d));
+      return _el$40;
     })();
   }
   var KIN_FIRST = 40;
@@ -3852,204 +4028,252 @@
       const callers = callersOf(id), callees = S.E[id] || [], isHandler = S.CMDS.some((c) => c.root === id);
       const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP, true);
       const link = (x, e) => (() => {
-        var _el$58 = _tmpl$152(), _el$59 = _el$58.firstChild;
-        _el$58.$$click = () => inspectLink(x);
-        setAttribute(_el$58, "data-inspect", x);
-        insert(_el$58, createComponent(EkTag, {
+        var _el$55 = _tmpl$182(), _el$56 = _el$55.firstChild;
+        _el$55.$$click = () => inspectLink(x);
+        setAttribute(_el$55, "data-inspect", x);
+        insert(_el$55, createComponent(EkTag, {
           e
-        }), _el$59);
-        insert(_el$59, createComponent(FnName, {
+        }), _el$56);
+        insert(_el$56, createComponent(FnName, {
           get n() {
             return F[x].name;
           }
         }));
-        return _el$58;
+        return _el$55;
       })();
       return [(() => {
-        var _el$60 = _tmpl$162(), _el$61 = _el$60.firstChild, _el$62 = _el$61.nextSibling, _el$63 = _el$62.nextSibling, _el$64 = _el$63.firstChild, _el$65 = _el$63.nextSibling, _el$66 = _el$65.nextSibling;
-        insert(_el$62, createComponent(FnName, {
+        var _el$57 = _tmpl$192(), _el$58 = _el$57.firstChild, _el$59 = _el$58.nextSibling, _el$60 = _el$59.firstChild, _el$61 = _el$59.nextSibling, _el$62 = _el$61.nextSibling;
+        insert(_el$58, createComponent(FnName, {
           get n() {
             return f.name;
           }
         }));
-        insert(_el$63, () => f.file, _el$64);
-        insert(_el$63, () => f.line, null);
-        insert(_el$63, createComponent(FileBadge, {
+        insert(_el$59, () => f.file, _el$60);
+        insert(_el$59, () => f.line, null);
+        insert(_el$59, createComponent(FileBadge, {
           get path() {
             return f.file;
           }
         }), null);
-        insert(_el$65, createComponent(CrateChip, {
+        insert(_el$61, createComponent(CrateChip, {
           get cr() {
             return f.cr;
           }
         }));
-        insert(_el$60, (() => {
-          var _c$6 = memo(() => !!f.lt);
-          return () => _c$6() ? (() => {
-            var _el$82 = _tmpl$212(), _el$83 = _el$82.firstChild, _el$84 = _el$83.nextSibling;
-            insert(_el$84, () => f.lt);
-            return _el$82;
-          })() : null;
-        })(), _el$66);
-        insert(_el$66, () => f.sum);
-        insert(_el$60, (() => {
-          var _c$7 = memo(() => !!docRest(f));
+        insert(_el$57, (() => {
+          var _c$7 = memo(() => !!f.lt);
           return () => _c$7() ? (() => {
-            var _el$85 = _tmpl$122();
-            insert(_el$85, () => docRest(f));
+            var _el$85 = _tmpl$232(), _el$86 = _el$85.firstChild;
+            insert(_el$85, () => tr("라이브러리가 부르는 구현: ", "Library-called impl: "), _el$86);
+            insert(_el$86, () => f.lt);
             return _el$85;
           })() : null;
-        })(), null);
-        insert(_el$60, (() => {
-          var _c$8 = memo(() => !!f.note);
+        })(), _el$62);
+        insert(_el$62, () => f.sum);
+        insert(_el$57, (() => {
+          var _c$8 = memo(() => !!docRest(f));
           return () => _c$8() ? (() => {
-            var _el$86 = _tmpl$223();
-            insert(_el$86, () => f.note);
-            return _el$86;
+            var _el$87 = _tmpl$152();
+            insert(_el$87, () => docRest(f));
+            return _el$87;
           })() : null;
         })(), null);
-        return _el$60;
+        insert(_el$57, (() => {
+          var _c$9 = memo(() => !!f.note);
+          return () => _c$9() ? (() => {
+            var _el$88 = _tmpl$242();
+            insert(_el$88, () => f.note);
+            return _el$88;
+          })() : null;
+        })(), null);
+        return _el$57;
       })(), createComponent(DiffSection, {
         f
       }), createComponent(ChartSection, {
         id
       }), (() => {
-        var _el$67 = _tmpl$172(), _el$68 = _el$67.firstChild, _el$69 = _el$68.nextSibling;
-        insert(_el$67, (() => {
-          var _c$9 = memo(() => !!kin.length);
-          return () => _c$9() ? (() => {
-            var _el$87 = _tmpl$232();
-            insert(_el$87, createComponent(For, {
+        var _el$63 = _tmpl$202(), _el$64 = _el$63.firstChild, _el$65 = _el$64.firstChild, _el$66 = _el$65.nextSibling, _el$67 = _el$64.nextSibling;
+        insert(_el$65, () => tr("커맨드와의 촌수", "Command Distance"));
+        insert(_el$66, () => kin.length);
+        insert(_el$63, (() => {
+          var _c$0 = memo(() => !!kin.length);
+          return () => _c$0() ? (() => {
+            var _el$89 = _tmpl$25();
+            insert(_el$89, createComponent(For, {
               get each() {
                 return kin.slice(0, kinShown());
               },
               children: (k) => (() => {
-                var _el$88 = _tmpl$242(), _el$89 = _el$88.firstChild, _el$90 = _el$89.firstChild, _el$91 = _el$90.nextSibling, _el$92 = _el$89.nextSibling, _el$93 = _el$92.firstChild;
-                _el$88.$$click = () => {
+                var _el$90 = _tmpl$26(), _el$91 = _el$90.firstChild, _el$92 = _el$91.firstChild, _el$93 = _el$92.nextSibling, _el$94 = _el$91.nextSibling, _el$95 = _el$94.firstChild;
+                _el$90.$$click = () => {
                   reveal(k.c.id, id, true);
                   focusIfGraph();
                 };
-                insert(_el$90, () => k.c.verb);
-                insert(_el$91, () => k.c.label, null);
-                insert(_el$91, () => ((t) => t ? (() => {
-                  var _el$94 = _tmpl$252(), _el$95 = _el$94.firstChild;
-                  insert(_el$94, t, null);
-                  return _el$94;
+                insert(_el$92, () => k.c.verb);
+                insert(_el$93, () => k.c.label, null);
+                insert(_el$93, () => ((t) => t ? (() => {
+                  var _el$96 = _tmpl$27(), _el$97 = _el$96.firstChild;
+                  insert(_el$96, t, null);
+                  return _el$96;
                 })() : null)(cmdTarget(S, k.c)), null);
-                insert(_el$92, () => k.d, _el$93);
-                insert(_el$88, (() => {
-                  var _c$11 = memo(() => !!k.ind);
-                  return () => _c$11() ? (() => {
-                    var _el$96 = _tmpl$262(), _el$97 = _el$96.firstChild;
-                    insert(_el$96, () => k.via.join(", "), null);
-                    return _el$96;
-                  })() : _tmpl$272();
+                insert(_el$94, () => hopLabel(k.d)[0], _el$95);
+                insert(_el$95, () => hopLabel(k.d)[1]);
+                insert(_el$90, (() => {
+                  var _c$12 = memo(() => !!k.ind);
+                  return () => _c$12() ? (() => {
+                    var _el$98 = _tmpl$28();
+                    insert(_el$98, () => tr("간접 · ", "Indirect · "), null);
+                    insert(_el$98, () => k.via.join(", "), null);
+                    return _el$98;
+                  })() : (() => {
+                    var _el$99 = _tmpl$29();
+                    insert(_el$99, () => tr("직접", "Direct"));
+                    return _el$99;
+                  })();
                 })(), null);
                 createRenderEffect((_p$) => {
-                  var _v$4 = k.c.id, _v$5 = "verb " + k.c.verb;
-                  _v$4 !== _p$.e && setAttribute(_el$88, "data-reveal", _p$.e = _v$4);
-                  _v$5 !== _p$.t && className(_el$90, _p$.t = _v$5);
+                  var _v$0 = k.c.id, _v$1 = "verb " + k.c.verb;
+                  _v$0 !== _p$.e && setAttribute(_el$90, "data-reveal", _p$.e = _v$0);
+                  _v$1 !== _p$.t && className(_el$92, _p$.t = _v$1);
                   return _p$;
                 }, {
                   e: void 0,
                   t: void 0
                 });
-                return _el$88;
+                return _el$90;
               })()
             }));
-            return _el$87;
+            return _el$89;
           })() : createComponent(NoKin, {
             id
           });
-        })(), _el$69);
-        insert(_el$67, (() => {
-          var _c$0 = memo(() => !!un.length);
-          return () => _c$0() ? (() => {
-            var _el$99 = _tmpl$282(), _el$100 = _el$99.firstChild, _el$101 = _el$100.firstChild, _el$103 = _el$101.nextSibling, _el$102 = _el$103.nextSibling, _el$104 = _el$100.nextSibling;
-            insert(_el$100, () => un.length, _el$103);
-            insert(_el$104, () => un.map((c) => c.verb + " " + c.label).join(", "));
-            return _el$99;
+        })(), _el$67);
+        insert(_el$67, () => tr("촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.", "Hops measure the shortest call chain from a command handler (1 hop). Indirect crosses a channel, spawned task, or network boundary."));
+        insert(_el$63, (() => {
+          var _c$1 = memo(() => !!un.length);
+          return () => _c$1() ? (() => {
+            var _el$100 = _tmpl$30(), _el$101 = _el$100.firstChild, _el$102 = _el$101.nextSibling;
+            insert(_el$101, (() => {
+              var _c$13 = memo(() => !!isEn());
+              return () => _c$13() ? un.length + " unreachable commands" : "호출 경로가 없는 커맨드 " + un.length + "개";
+            })());
+            insert(_el$102, () => un.map((c) => c.verb + " " + c.label).join(", "));
+            return _el$100;
           })() : null;
         })(), null);
-        return _el$67;
+        return _el$63;
       })(), (() => {
-        var _el$70 = _tmpl$182(), _el$71 = _el$70.firstChild, _el$72 = _el$71.firstChild;
-        insert(_el$71, () => c0.verb + " " + c0.label, _el$72);
-        insert(_el$70, p ? (() => {
-          var _el$105 = _tmpl$292();
-          insert(_el$105, () => p.map((s, i) => {
+        var _el$68 = _tmpl$212(), _el$69 = _el$68.firstChild, _el$70 = _el$69.firstChild;
+        insert(_el$70, () => c0.verb + " " + c0.label + tr(" 경로", " path"));
+        insert(_el$68, p ? (() => {
+          var _el$103 = _tmpl$31();
+          insert(_el$103, () => p.map((s, i) => {
             const ind = !!(s.e && ENG.INDIRECT.has(s.e.k));
             return [i ? (() => {
-              var _el$107 = _tmpl$33();
-              className(_el$107, "arr" + (ind ? " ind" : ""));
-              insert(_el$107, (() => {
-                var _c$12 = memo(() => !!(ind && s.e));
-                return () => _c$12() ? s.e.via || "⇢" : "→";
+              var _el$105 = _tmpl$23();
+              className(_el$105, "arr" + (ind ? " ind" : ""));
+              insert(_el$105, (() => {
+                var _c$14 = memo(() => !!(ind && s.e));
+                return () => _c$14() ? s.e.via || "⇢" : "→";
               })());
-              return _el$107;
+              return _el$105;
             })() : null, (() => {
-              var _el$106 = _tmpl$302();
-              _el$106.$$click = () => {
+              var _el$104 = _tmpl$322();
+              _el$104.$$click = () => {
                 reveal(cur(), s.id, true);
                 focusIfGraph();
               };
-              insert(_el$106, createComponent(FnName, {
+              insert(_el$104, createComponent(FnName, {
                 get n() {
                   return F[s.id].name;
                 }
               }));
-              createRenderEffect(() => setAttribute(_el$106, "data-go", s.id));
-              return _el$106;
+              createRenderEffect(() => setAttribute(_el$104, "data-go", s.id));
+              return _el$104;
             })()];
           }));
-          return _el$105;
-        })() : _tmpl$312(), null);
-        return _el$70;
+          return _el$103;
+        })() : (() => {
+          var _el$106 = _tmpl$53();
+          insert(_el$106, () => tr("현재 커맨드에서는 이 함수에 닿지 않습니다.", "Unreachable from the current command."));
+          return _el$106;
+        })(), null);
+        return _el$68;
       })(), (() => {
-        var _el$73 = _tmpl$192(), _el$74 = _el$73.firstChild, _el$75 = _el$74.firstChild, _el$76 = _el$74.nextSibling, _el$77 = _el$76.nextSibling, _el$78 = _el$77.firstChild, _el$79 = _el$77.nextSibling;
-        insert(_el$74, () => callers.length, null);
+        var _el$71 = _tmpl$223(), _el$72 = _el$71.firstChild, _el$73 = _el$72.firstChild, _el$74 = _el$73.firstChild, _el$75 = _el$74.nextSibling, _el$76 = _el$73.nextSibling, _el$77 = _el$72.nextSibling, _el$78 = _el$77.firstChild, _el$79 = _el$78.firstChild, _el$80 = _el$79.nextSibling, _el$81 = _el$78.nextSibling;
+        insert(_el$74, () => tr("호출하는 곳", "Callers"));
+        insert(_el$75, () => callers.length);
         insert(_el$76, (() => {
-          var _c$1 = memo(() => !!callers.length);
-          return () => _c$1() ? callers.map((c) => link(c.id, c.e)) : (() => {
-            var _el$109 = _tmpl$323();
-            insert(_el$109, () => f.lt ? "없음. 라이브러리 코드가 부릅니다." : isHandler ? "없음. 외부 커맨드의 핸들러입니다." : "없음. 공개 그래프 안에 호출자가 없습니다.");
-            return _el$109;
+          var _c$10 = memo(() => !!callers.length);
+          return () => _c$10() ? callers.map((c) => link(c.id, c.e)) : (() => {
+            var _el$107 = _tmpl$332();
+            insert(_el$107, (() => {
+              var _c$15 = memo(() => !!f.lt);
+              return () => _c$15() ? tr("없음. 라이브러리 코드가 부릅니다.", "None. Called by external library code.") : isHandler ? tr("없음. 외부 커맨드의 핸들러입니다.", "None. Entry handler for an external command.") : tr("없음. 공개 그래프 안에 호출자가 없습니다.", "None in the public call graph.");
+            })());
+            return _el$107;
           })();
         })());
-        insert(_el$77, () => callees.length, null);
-        insert(_el$79, (() => {
-          var _c$10 = memo(() => !!callees.length);
-          return () => _c$10() ? callees.map((e) => link(e.to, e)) : _tmpl$332();
+        insert(_el$79, () => tr("호출하는 대상", "Callees"));
+        insert(_el$80, () => callees.length);
+        insert(_el$81, (() => {
+          var _c$11 = memo(() => !!callees.length);
+          return () => _c$11() ? callees.map((e) => link(e.to, e)) : (() => {
+            var _el$108 = _tmpl$332();
+            insert(_el$108, () => tr("없음", "None"));
+            return _el$108;
+          })();
         })());
-        return _el$73;
+        createRenderEffect((_p$) => {
+          var _v$8 = callers.length <= 12, _v$9 = callees.length <= 12;
+          _v$8 !== _p$.e && (_el$72.open = _p$.e = _v$8);
+          _v$9 !== _p$.t && (_el$77.open = _p$.t = _v$9);
+          return _p$;
+        }, {
+          e: void 0,
+          t: void 0
+        });
+        return _el$71;
       })(), (() => {
-        var _el$80 = _tmpl$202(), _el$81 = _el$80.firstChild;
-        insert(_el$80, createComponent(CodeBlock, {
+        var _el$82 = _tmpl$212(), _el$83 = _el$82.firstChild, _el$84 = _el$83.firstChild;
+        insert(_el$84, () => tr("소스 코드", "Source"));
+        insert(_el$82, createComponent(CodeBlock, {
           f
         }), null);
-        return _el$80;
+        return _el$82;
       })()];
     });
   }
   var LIB_SHOWN = 3;
   function NoKin(p) {
-    const S = snap(), r = ENG.reached(S, p.id), none2 = "어느 외부 커맨드에서도 호출 경로가 없습니다.";
-    if (r === "library") return _tmpl$342();
-    if (r !== "underLibrary") return _tmpl$35();
+    const S = snap(), r = ENG.reached(S, p.id), none2 = tr("어느 외부 커맨드에서도 호출 경로가 없습니다.", "Unreachable from any external command.");
+    if (r === "library") return (() => {
+      var _el$109 = _tmpl$34(), _el$110 = _el$109.firstChild;
+      insert(_el$109, none2, _el$110);
+      insert(_el$109, () => tr("저장소 밖 trait의 구현이라 라이브러리 코드가 부릅니다.", "Implements an external trait called by library code."), null);
+      return _el$109;
+    })();
+    if (r !== "underLibrary") return (() => {
+      var _el$111 = _tmpl$35(), _el$112 = _el$111.firstChild;
+      insert(_el$111, none2, _el$112);
+      insert(_el$111, () => tr("테스트나 예제에서만 쓸 수 있습니다.", "May be used only in tests or examples."), null);
+      return _el$111;
+    })();
     const lc = ENG.libraryCallers(S, p.id, LIB_SHOWN);
     return (() => {
-      var _el$113 = _tmpl$36(), _el$114 = _el$113.firstChild;
+      var _el$113 = _tmpl$34(), _el$114 = _el$113.firstChild;
+      insert(_el$113, none2, _el$114);
+      insert(_el$113, () => tr("라이브러리가 부르는 구현에서 닿습니다: ", "Reached via library-called impl: "), null);
       insert(_el$113, () => lc.ids.map((x, i) => [i ? ", " : "", (() => {
-        var _el$116 = _tmpl$37();
-        _el$116.$$click = () => inspectLink(x);
-        setAttribute(_el$116, "data-inspect", x);
-        insert(_el$116, () => S.F[x].name);
-        return _el$116;
+        var _el$115 = _tmpl$36();
+        _el$115.$$click = () => inspectLink(x);
+        setAttribute(_el$115, "data-inspect", x);
+        insert(_el$115, () => S.F[x].name);
+        return _el$115;
       })()]), null);
       insert(_el$113, (() => {
-        var _c$13 = memo(() => lc.total > lc.ids.length);
-        return () => _c$13() ? " 외 " + (lc.total - lc.ids.length) + "개" : "";
+        var _c$16 = memo(() => lc.total > lc.ids.length);
+        return () => _c$16() ? memo(() => !!isEn())() ? " +" + (lc.total - lc.ids.length) + " more" : " 외 " + (lc.total - lc.ids.length) + "개" : "";
       })(), null);
       return _el$113;
     })();
@@ -4058,9 +4282,9 @@
     const S = snap(), r = ENG.reached(S, id);
     if (r === "library") {
       const t = S.F[id].lt;
-      return "라이브러리가 부르는 구현 · " + t.slice(t.lastIndexOf("::") + 2);
+      return tr("라이브러리가 부르는 구현 · ", "Library-called impl · ") + t.slice(t.lastIndexOf("::") + 2);
     }
-    return r === "underLibrary" ? "라이브러리가 부르는 구현에서 닿음" : "외부 커맨드와 연결 없음";
+    return r === "underLibrary" ? tr("라이브러리가 부르는 구현에서 닿음", "Reached via library-called impl") : tr("외부 커맨드와 연결 없음", "No path from external commands");
   }
   var docRest = (f) => f.doc.startsWith(f.sum) ? f.doc.slice(f.sum.length).trim() : f.doc;
   function Results() {
@@ -4069,36 +4293,51 @@
       if (!r) return null;
       const top = r.rows.length ? r.rows[0].s : 1;
       return [(() => {
-        var _el$117 = _tmpl$38(), _el$118 = _el$117.firstChild, _el$119 = _el$118.firstChild, _el$122 = _el$119.nextSibling, _el$120 = _el$122.nextSibling, _el$123 = _el$120.nextSibling, _el$121 = _el$123.nextSibling, _el$124 = _el$118.nextSibling;
-        insert(_el$118, () => r.q, _el$122);
-        insert(_el$118, () => r.rows.length, _el$123);
-        _el$124.$$click = () => setResultsOpen(false);
-        return _el$117;
+        var _el$116 = _tmpl$37(), _el$117 = _el$116.firstChild, _el$118 = _el$117.nextSibling;
+        insert(_el$117, (() => {
+          var _c$17 = memo(() => !!isEn());
+          return () => _c$17() ? r.rows.length + ' results for "' + r.q + '"' : '"' + r.q + '" 결과 ' + r.rows.length + "개";
+        })());
+        _el$118.$$click = () => setResultsOpen(false);
+        insert(_el$118, () => tr("닫기", "Close"));
+        return _el$116;
       })(), memo(() => memo(() => !!r.rows.length)() ? r.rows.map(({
         f,
         s,
         n
-      }) => (() => {
-        var _el$126 = _tmpl$40(), _el$127 = _el$126.firstChild, _el$128 = _el$127.nextSibling, _el$129 = _el$128.firstChild, _el$130 = _el$128.nextSibling, _el$131 = _el$130.nextSibling;
-        _el$126.$$click = () => revealFromSearch(f.id);
-        insert(_el$127, createComponent(FnName, {
-          get n() {
-            return f.name;
-          }
-        }));
-        insert(_el$130, () => f.sum || f.doc);
-        insert(_el$131, () => n ? "가장 가까운 커맨드 " + n.c.verb + " " + n.c.label + " · " + n.d + "촌" + (n.ind ? " · 간접" : "") : unreachedNote(f.id));
-        createRenderEffect((_p$) => {
-          var _v$6 = f.id, _v$7 = "width:" + Math.round(s / top * 100) + "%";
-          _v$6 !== _p$.e && setAttribute(_el$126, "data-hit", _p$.e = _v$6);
-          _p$.t = style(_el$129, _v$7, _p$.t);
-          return _p$;
-        }, {
-          e: void 0,
-          t: void 0
-        });
-        return _el$126;
-      })()) : _tmpl$41()), _tmpl$39()];
+      }) => {
+        const [dn, du] = n ? hopLabel(n.d) : ["", ""];
+        return (() => {
+          var _el$120 = _tmpl$39(), _el$121 = _el$120.firstChild, _el$122 = _el$121.nextSibling, _el$123 = _el$122.nextSibling;
+          _el$120.$$click = () => revealFromSearch(f.id);
+          insert(_el$121, createComponent(FnName, {
+            get n() {
+              return f.name;
+            }
+          }));
+          insert(_el$120, createComponent(Barcode, {
+            cls: "bar",
+            ratio: s / top,
+            bars: 16,
+            w: 64,
+            get title() {
+              return tr("관련도", "Relevance");
+            }
+          }), _el$122);
+          insert(_el$122, () => f.sum || f.doc);
+          insert(_el$123, () => n ? tr("가장 가까운 커맨드 ", "Nearest command ") + n.c.verb + " " + n.c.label + " · " + dn + du + (n.ind ? tr(" · 간접", " · indirect") : "") : unreachedNote(f.id));
+          createRenderEffect(() => setAttribute(_el$120, "data-hit", f.id));
+          return _el$120;
+        })();
+      }) : (() => {
+        var _el$124 = _tmpl$53();
+        insert(_el$124, () => tr("맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.", "No matching code found. Try different keywords."));
+        return _el$124;
+      })()), (() => {
+        var _el$119 = _tmpl$38();
+        insert(_el$119, () => tr("함수 이름, 모듈과 파일 경로(snake_case와 CamelCase 경계로 나눔), 요약, 문서 주석, 키워드를 BM25로 점수 매깁니다. 한국어는 조사를 하나 떼고 두 글자씩 끊어 맞춥니다. 어느 커맨드에서도 닿지 않는 함수는 낮추고, 상위 후보끼리 호출로 가까우면 올립니다.", "BM25 scoring over symbol names, module/file paths (split on snake_case/CamelCase), summaries, doc comments, and keywords. Unreachable functions rank lower; call-adjacent top candidates boost each other."));
+        return _el$119;
+      })()];
     });
   }
   function Timeline() {
@@ -4108,35 +4347,39 @@
         PER_COMMIT
       } = ctx(), on = diffOn(), B = hb(), Hd = hh();
       return COMMITS.map((c, i) => {
-        const inR = on && i > B && i <= Hd, role = on ? i === B ? "기준" : i === Hd ? "비교" : "" : i === Hd ? "보는 중" : "";
+        const inR = on && i > B && i <= Hd, role = on ? i === B ? tr("기준", "Base") : i === Hd ? tr("비교", "Head") : "" : i === Hd ? tr("보는 중", "Viewing") : "";
         const cls = "tc" + (on && i === B ? " base" : "") + (i === Hd ? " head" : "") + (inR ? " in" : "");
         const v = PER_COMMIT[i];
         const seg = on && i >= B && i < Hd;
         return (() => {
-          var _el$133 = _tmpl$422(), _el$134 = _el$133.firstChild, _el$135 = _el$134.firstChild, _el$136 = _el$135.nextSibling, _el$137 = _el$136.firstChild, _el$138 = _el$137.firstChild, _el$139 = _el$137.nextSibling;
-          className(_el$133, seg ? "inr" : "");
-          _el$134.$$click = () => chooseCommit(i);
-          className(_el$134, cls);
-          setAttribute(_el$134, "data-commit", i);
-          setAttribute(_el$134, "aria-pressed", i === Hd ? "true" : "false");
-          insert(_el$138, () => c.sha.slice(0, 12));
-          insert(_el$137, (() => {
-            var _c$14 = memo(() => !!(c.base || !v));
-            return () => _c$14() ? _tmpl$432() : (() => {
-              var _el$141 = _tmpl$33();
-              className(_el$141, "vchip v-" + v);
-              insert(_el$141, () => VERDICT[v][0]);
-              return _el$141;
+          var _el$125 = _tmpl$40(), _el$126 = _el$125.firstChild, _el$127 = _el$126.firstChild, _el$128 = _el$127.nextSibling, _el$129 = _el$128.firstChild, _el$130 = _el$129.firstChild, _el$131 = _el$129.nextSibling;
+          className(_el$125, seg ? "inr" : "");
+          _el$126.$$click = () => chooseCommit(i);
+          className(_el$126, cls);
+          setAttribute(_el$126, "data-commit", i);
+          setAttribute(_el$126, "aria-pressed", i === Hd ? "true" : "false");
+          insert(_el$130, () => c.sha.slice(0, 12));
+          insert(_el$129, (() => {
+            var _c$18 = memo(() => !!(c.base || !v));
+            return () => _c$18() ? (() => {
+              var _el$132 = _tmpl$41();
+              insert(_el$132, () => tr("릴리스", "Base"));
+              return _el$132;
+            })() : (() => {
+              var _el$133 = _tmpl$23();
+              className(_el$133, "vchip v-" + v);
+              insert(_el$133, () => verdictInfo(v)[0]);
+              return _el$133;
             })();
           })(), null);
-          insert(_el$137, role ? (() => {
-            var _el$142 = _tmpl$44();
-            insert(_el$142, role);
-            return _el$142;
+          insert(_el$129, role ? (() => {
+            var _el$134 = _tmpl$422();
+            insert(_el$134, role);
+            return _el$134;
           })() : null, null);
-          insert(_el$139, () => c.title);
-          createRenderEffect(() => setAttribute(_el$134, "title", c.sha + (c.pr ? " · PR #" + c.pr : "") + " · " + c.when + " · " + c.title));
-          return _el$133;
+          insert(_el$131, () => c.title);
+          createRenderEffect(() => setAttribute(_el$126, "title", c.sha + (c.pr ? " · PR #" + c.pr : "") + " · " + c.when + " · " + c.title));
+          return _el$125;
         })();
       });
     });
@@ -4148,219 +4391,252 @@
   function ImpactView() {
     return memo(() => {
       const D = diff();
-      if (!D) return _tmpl$45();
+      if (!D) return (() => {
+        var _el$135 = _tmpl$432();
+        insert(_el$135, () => tr("비교가 꺼져 있습니다. 위쪽 히스토리에서 커밋을 누르거나 비교를 켜면 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트가 여기에 나옵니다.", "Diff comparison is off. Open Commit History above and pick a commit or enable Diff to inspect impacted commands and tests."));
+        return _el$135;
+      })();
       const {
         COMMITS
       } = ctx(), S = snap(), F = S.F;
       const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
       const total = D.tests.length + D.skipped.length;
       const fnN = D.n.add + D.n.mod + D.n.del;
-      const vd = VERDICT[D.verdict], hit = D.rules.filter((r) => r.hit && r.level !== "info");
+      const vd = verdictInfo(D.verdict), hit = D.rules.filter((r) => r.hit && r.level !== "info");
       const ch = Object.keys(D.st);
       const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1], true);
+      const nCommits = D.hi - D.bi;
       return [(() => {
-        var _el$144 = _tmpl$46(), _el$145 = _el$144.firstChild, _el$146 = _el$145.nextSibling, _el$147 = _el$146.nextSibling;
-        insert(_el$145, () => one ? "커밋 1개" : "커밋 " + (D.hi - D.bi) + "개");
-        insert(_el$146, () => one ? hc.title : bc.sha + " 이후 " + (D.hi - D.bi) + "개 커밋");
-        insert(_el$147, () => bc.sha + ".." + hc.sha + (one && hc.pr ? " · PR #" + hc.pr : "") + " · " + hc.when + " 머지 · 파일 " + D.files.length + "개");
-        return _el$144;
+        var _el$136 = _tmpl$44(), _el$137 = _el$136.firstChild, _el$138 = _el$137.nextSibling;
+        insert(_el$137, () => one ? hc.title : isEn() ? nCommits + " commits since " + bc.sha.slice(0, 12) : bc.sha.slice(0, 12) + " 이후 " + nCommits + "개 커밋");
+        insert(_el$138, () => (one ? tr("커밋 1개", "1 commit") : isEn() ? nCommits + " commits" : "커밋 " + nCommits + "개") + " · " + bc.sha + ".." + hc.sha + (one && hc.pr ? " · PR #" + hc.pr : "") + " · " + hc.when + tr(" 머지 · 파일 ", " · ") + D.files.length + tr("개", " files"));
+        return _el$136;
       })(), (() => {
-        var _el$148 = _tmpl$47(), _el$149 = _el$148.firstChild, _el$150 = _el$149.nextSibling, _el$151 = _el$150.nextSibling, _el$152 = _el$151.nextSibling, _el$153 = _el$152.firstChild, _el$154 = _el$153.firstChild, _el$155 = _el$154.nextSibling, _el$156 = _el$155.nextSibling, _el$160 = _el$156.nextSibling, _el$157 = _el$160.nextSibling, _el$161 = _el$157.nextSibling, _el$158 = _el$161.nextSibling, _el$162 = _el$158.nextSibling, _el$159 = _el$162.nextSibling, _el$163 = _el$153.nextSibling, _el$164 = _el$163.firstChild, _el$165 = _el$164.nextSibling, _el$166 = _el$165.firstChild, _el$168 = _el$166.nextSibling, _el$167 = _el$168.nextSibling, _el$169 = _el$163.nextSibling, _el$170 = _el$169.firstChild, _el$171 = _el$170.nextSibling, _el$172 = _el$171.nextSibling, _el$173 = _el$169.nextSibling, _el$174 = _el$173.firstChild, _el$175 = _el$174.nextSibling, _el$176 = _el$175.nextSibling;
-        insert(_el$150, () => vd[0]);
-        insert(_el$151, () => vd[1] + ". " + (hit.length ? "걸린 규칙: " + hit.map((r) => ruleLabel(r.id)).join(", ") + "." : "걸린 규칙이 없습니다."));
-        insert(_el$155, fnN);
-        insert(_el$153, () => D.n.add, _el$160);
-        insert(_el$153, () => D.n.mod, _el$161);
-        insert(_el$153, () => D.n.del, _el$162);
-        insert(_el$165, () => D.eAdd, _el$168);
-        insert(_el$165, () => D.eDel, null);
-        insert(_el$171, () => D.impact.length);
-        insert(_el$169, () => S.CMDS.length, null);
-        insert(_el$175, (() => {
-          var _c$15 = memo(() => D.verdict === "full");
-          return () => _c$15() ? total : D.tests.length;
+        var _el$139 = _tmpl$45(), _el$140 = _el$139.firstChild, _el$141 = _el$140.firstChild, _el$142 = _el$141.firstChild, _el$143 = _el$141.nextSibling, _el$144 = _el$140.nextSibling, _el$145 = _el$144.firstChild, _el$146 = _el$145.firstChild, _el$147 = _el$146.nextSibling, _el$148 = _el$147.nextSibling, _el$149 = _el$148.firstChild, _el$152 = _el$149.nextSibling, _el$150 = _el$152.nextSibling, _el$153 = _el$150.nextSibling, _el$151 = _el$153.nextSibling, _el$154 = _el$145.nextSibling, _el$155 = _el$154.firstChild, _el$156 = _el$155.nextSibling, _el$157 = _el$156.firstChild, _el$159 = _el$157.nextSibling, _el$158 = _el$159.nextSibling, _el$160 = _el$156.nextSibling, _el$161 = _el$154.nextSibling, _el$162 = _el$161.firstChild, _el$163 = _el$162.nextSibling, _el$164 = _el$163.firstChild, _el$165 = _el$163.nextSibling, _el$166 = _el$161.nextSibling, _el$167 = _el$166.firstChild, _el$168 = _el$167.nextSibling, _el$169 = _el$168.firstChild, _el$170 = _el$168.nextSibling;
+        insert(_el$142, () => tr("PR 테스트 판정", "PR Test Verdict"));
+        insert(_el$141, () => vd[0], null);
+        insert(_el$143, () => vd[1] + ". " + (hit.length ? tr("걸린 규칙: ", "Triggered rules: ") + hit.map((r) => ruleLabel(r.id)).join(", ") + "." : tr("걸린 규칙이 없습니다.", "No rules triggered.")));
+        insert(_el$146, () => tr("바뀐 함수", "Changed fns"));
+        insert(_el$147, fnN);
+        insert(_el$148, () => D.n.add, _el$152);
+        insert(_el$148, () => D.n.mod, _el$153);
+        insert(_el$148, () => D.n.del, null);
+        insert(_el$155, () => tr("호출 관계", "Call edges"));
+        insert(_el$156, () => D.eAdd, _el$159);
+        insert(_el$156, () => D.eDel, null);
+        insert(_el$160, () => tr("추가 · 삭제 엣지", "Added · Removed"));
+        insert(_el$162, () => tr("영향 커맨드", "Impacted cmds"));
+        insert(_el$163, () => D.impact.length, _el$164);
+        insert(_el$163, () => S.CMDS.length, null);
+        insert(_el$165, () => tr("외부 진입점", "External entrypoints"));
+        insert(_el$167, () => tr("실행 테스트", "Tests to run"));
+        insert(_el$168, (() => {
+          var _c$19 = memo(() => D.verdict === "full");
+          return () => _c$19() ? total : D.tests.length;
+        })(), _el$169);
+        insert(_el$168, total, null);
+        insert(_el$170, (() => {
+          var _c$20 = memo(() => !!(D.verdict === "widen" && D.packageScope.length));
+          return () => _c$20() ? "+ " + unit() + tr(" 범위", " scope") : memo(() => D.verdict === "full")() ? tr("전체 실행", "Full suite") : tr("선택 실행", "Targeted");
         })());
-        insert(_el$173, total, null);
-        insert(_el$173, (() => {
-          var _c$16 = memo(() => !!(D.verdict === "widen" && D.packageScope.length));
-          return () => _c$16() ? " + " + unit() + " 범위" : "";
-        })(), null);
-        createRenderEffect(() => className(_el$148, "verdict v-" + D.verdict));
-        return _el$148;
+        createRenderEffect(() => className(_el$139, "verdict v-" + D.verdict));
+        return _el$139;
       })(), (() => {
-        var _el$177 = _tmpl$48(), _el$178 = _el$177.firstChild, _el$179 = _el$178.firstChild;
-        insert(_el$178, () => D.impact.length, null);
-        insert(_el$177, (() => {
-          var _c$17 = memo(() => !!D.impact.length);
-          return () => _c$17() ? null : (() => {
-            var _el$180 = _tmpl$49(), _el$181 = _el$180.firstChild, _el$183 = _el$181.nextSibling, _el$182 = _el$183.nextSibling;
-            insert(_el$180, langWord, _el$183);
-            insert(_el$180, () => D.verdict === "full" ? " 그래서 아래 규칙에 따라 전체 테스트를 돌립니다." : "", null);
-            return _el$180;
+        var _el$171 = _tmpl$46(), _el$172 = _el$171.firstChild;
+        insert(_el$172, () => tr("영향받는 외부 커맨드 ", "Impacted External Commands "), null);
+        insert(_el$172, () => D.impact.length, null);
+        insert(_el$171, (() => {
+          var _c$21 = memo(() => !!D.impact.length);
+          return () => _c$21() ? null : (() => {
+            var _el$173 = _tmpl$432();
+            insert(_el$173, (() => {
+              var _c$22 = memo(() => !!isEn());
+              return () => _c$22() ? "No changed " + langWord() + " functions found in the call graph." + (D.verdict === "full" ? " Falling back to full test suite per policy rules below." : "") : "바뀐 " + langWord() + " 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다." + (D.verdict === "full" ? " 그래서 아래 규칙에 따라 전체 테스트를 돌립니다." : "");
+            })());
+            return _el$173;
           })();
         })(), null);
-        insert(_el$177, createComponent(For, {
+        insert(_el$171, createComponent(For, {
           get each() {
             return D.impact.slice(0, shownI());
           },
-          children: (x) => {
-            const why = x.kind === "new" ? "이 비교에서 새로 등록된 커맨드입니다. 등록 위치 " + x.c.reg : x.kind === "data" ? F[x.via].name + "까지는 호출로 닿고, 거기서부터는 " + (x.group ? x.group.label : "") + "으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다." : "바뀐 함수 " + F[x.via].name + (x.kind === "ind" ? "까지 채널이나 네트워크를 건너 닿습니다." : "까지 호출로 바로 닿습니다.");
-            return (() => {
-              var _el$184 = _tmpl$50(), _el$185 = _el$184.firstChild, _el$186 = _el$185.firstChild, _el$187 = _el$186.nextSibling, _el$188 = _el$185.nextSibling, _el$189 = _el$188.firstChild, _el$190 = _el$188.nextSibling, _el$191 = _el$190.firstChild, _el$192 = _el$191.nextSibling, _el$193 = _el$192.nextSibling;
-              insert(_el$186, () => x.c.verb);
-              insert(_el$187, () => x.c.label);
-              insert(_el$188, () => x.d, _el$189);
-              insert(_el$191, () => KIND_LABEL[x.kind]);
-              insert(_el$192, () => x.ids.map((id, i) => {
-                const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
-                return [i ? (() => {
-                  var _el$195 = _tmpl$33();
-                  className(_el$195, "arr" + (ind ? " ind" : ""));
-                  insert(_el$195, () => ind ? e.via || "⇢" : "→");
-                  return _el$195;
-                })() : null, (() => {
-                  var _el$194 = _tmpl$302();
-                  _el$194.$$click = () => revealImpact(x.c.id, id);
-                  insert(_el$194, createComponent(FnName, {
-                    get n() {
-                      return F[id].name;
-                    }
-                  }));
-                  createRenderEffect((_p$) => {
-                    var _v$0 = x.c.id + "|" + id, _v$1 = i === x.ids.length - 1 ? "hitfn" : void 0;
-                    _v$0 !== _p$.e && setAttribute(_el$194, "data-ireveal", _p$.e = _v$0);
-                    _v$1 !== _p$.t && className(_el$194, _p$.t = _v$1);
-                    return _p$;
-                  }, {
-                    e: void 0,
-                    t: void 0
-                  });
-                  return _el$194;
-                })()];
-              }));
-              insert(_el$193, why);
-              createRenderEffect((_p$) => {
-                var _v$8 = "verb " + x.c.verb, _v$9 = "kchip k-" + x.kind;
-                _v$8 !== _p$.e && className(_el$186, _p$.e = _v$8);
-                _v$9 !== _p$.t && className(_el$191, _p$.t = _v$9);
-                return _p$;
-              }, {
-                e: void 0,
-                t: void 0
-              });
-              return _el$184;
-            })();
-          }
+          children: (x) => (() => {
+            var _el$174 = _tmpl$47(), _el$175 = _el$174.firstChild, _el$176 = _el$175.firstChild, _el$177 = _el$176.nextSibling, _el$178 = _el$175.nextSibling, _el$179 = _el$178.firstChild, _el$180 = _el$178.nextSibling, _el$181 = _el$180.firstChild, _el$182 = _el$181.nextSibling, _el$183 = _el$182.nextSibling;
+            insert(_el$176, () => x.c.verb);
+            insert(_el$177, () => x.c.label);
+            insert(_el$178, () => hopLabel(x.d)[0], _el$179);
+            insert(_el$179, () => hopLabel(x.d)[1]);
+            insert(_el$181, () => kindLabel(x.kind));
+            insert(_el$182, () => x.ids.map((id, i) => {
+              const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
+              return [i ? (() => {
+                var _el$185 = _tmpl$23();
+                className(_el$185, "arr" + (ind ? " ind" : ""));
+                insert(_el$185, () => ind ? e.via || "⇢" : "→");
+                return _el$185;
+              })() : null, (() => {
+                var _el$184 = _tmpl$322();
+                _el$184.$$click = () => revealImpact(x.c.id, id);
+                insert(_el$184, createComponent(FnName, {
+                  get n() {
+                    return F[id].name;
+                  }
+                }));
+                createRenderEffect((_p$) => {
+                  var _v$12 = x.c.id + "|" + id, _v$13 = i === x.ids.length - 1 ? "hitfn" : void 0;
+                  _v$12 !== _p$.e && setAttribute(_el$184, "data-ireveal", _p$.e = _v$12);
+                  _v$13 !== _p$.t && className(_el$184, _p$.t = _v$13);
+                  return _p$;
+                }, {
+                  e: void 0,
+                  t: void 0
+                });
+                return _el$184;
+              })()];
+            }));
+            insert(_el$183, (() => {
+              var _c$23 = memo(() => x.kind === "new");
+              return () => _c$23() ? tr("이 비교에서 새로 등록된 커맨드입니다. 등록 위치 ", "Command registered in this diff at ") + x.c.reg : memo(() => x.kind === "data")() ? memo(() => !!isEn())() ? "Calls " + F[x.via].name + ", then connects to changed code via " + (x.group ? x.group.label : "") + " data coupling." : F[x.via].name + "까지는 호출로 닿고, 거기서부터는 " + (x.group ? x.group.label : "") + "으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다." : memo(() => !!isEn())() ? "Reaches changed function " + F[x.via].name + (x.kind === "ind" ? " across a channel or network boundary." : " via direct call chain.") : "바뀐 함수 " + F[x.via].name + (x.kind === "ind" ? "까지 채널이나 네트워크를 건너 닿습니다." : "까지 호출로 바로 닿습니다.");
+            })());
+            createRenderEffect((_p$) => {
+              var _v$10 = "verb " + x.c.verb, _v$11 = "kchip k-" + x.kind;
+              _v$10 !== _p$.e && className(_el$176, _p$.e = _v$10);
+              _v$11 !== _p$.t && className(_el$181, _p$.t = _v$11);
+              return _p$;
+            }, {
+              e: void 0,
+              t: void 0
+            });
+            return _el$174;
+          })()
         }), null);
-        return _el$177;
+        return _el$171;
       })(), memo(() => memo(() => shownI() < D.impact.length)() ? null : (() => {
         const shownT = progressive(D.tests.length, IMPACT_STEP.tests[0], IMPACT_STEP.tests[1], true);
         return [(() => {
-          var _el$196 = _tmpl$51(), _el$197 = _el$196.firstChild, _el$198 = _el$197.firstChild, _el$199 = _el$197.nextSibling, _el$200 = _el$199.firstChild, _el$201 = _el$200.nextSibling;
-          insert(_el$197, (() => {
-            var _c$18 = memo(() => D.verdict === "full");
-            return () => _c$18() ? "(전체 실행. 아래는 그래프로 고른 결과로, 참고용)" : D.tests.length + "개";
+          var _el$186 = _tmpl$48(), _el$187 = _el$186.firstChild, _el$188 = _el$187.nextSibling, _el$189 = _el$188.firstChild, _el$190 = _el$189.nextSibling;
+          insert(_el$187, () => tr("다시 돌릴 테스트 ", "Tests to Run "), null);
+          insert(_el$187, (() => {
+            var _c$24 = memo(() => D.verdict === "full");
+            return () => _c$24() ? tr("(전체 실행 · 아래는 그래프 선택 결과)", "(Full suite · graph selection shown below)") : D.tests.length + tr("개", "");
           })(), null);
-          insert(_el$196, (() => {
-            var _c$19 = memo(() => !!D.tests.length);
-            return () => _c$19() ? (() => {
-              var _el$209 = _tmpl$55(), _el$210 = _el$209.firstChild, _el$211 = _el$210.firstChild, _el$212 = _el$211.nextSibling;
-              insert(_el$212, createComponent(For, {
+          insert(_el$186, (() => {
+            var _c$25 = memo(() => !!D.tests.length);
+            return () => _c$25() ? (() => {
+              var _el$198 = _tmpl$522(), _el$199 = _el$198.firstChild, _el$200 = _el$199.firstChild, _el$201 = _el$200.firstChild, _el$202 = _el$201.firstChild, _el$203 = _el$202.nextSibling, _el$204 = _el$203.nextSibling, _el$205 = _el$200.nextSibling;
+              insert(_el$202, () => tr("테스트", "Test"));
+              insert(_el$203, () => tr("종류", "Kind"));
+              insert(_el$204, () => tr("고른 이유", "Reason"));
+              insert(_el$205, createComponent(For, {
                 get each() {
                   return D.tests.slice(0, shownT());
                 },
                 children: (t) => (() => {
-                  var _el$213 = _tmpl$56(), _el$214 = _el$213.firstChild, _el$215 = _el$214.nextSibling, _el$216 = _el$215.nextSibling;
-                  insert(_el$214, () => t.name);
-                  insert(_el$215, () => t.kind);
-                  insert(_el$216, () => reasonText(t.reason));
-                  createRenderEffect(() => className(_el$216, "r" + (t.reason.kind === "data" ? " data" : "")));
-                  return _el$213;
+                  var _el$206 = _tmpl$532(), _el$207 = _el$206.firstChild, _el$208 = _el$207.nextSibling, _el$209 = _el$208.nextSibling;
+                  insert(_el$207, () => t.name);
+                  insert(_el$208, () => t.kind);
+                  insert(_el$209, () => reasonText(t.reason));
+                  createRenderEffect(() => className(_el$209, "r" + (t.reason.kind === "data" ? " data" : "")));
+                  return _el$206;
                 })()
               }));
-              return _el$209;
-            })() : _tmpl$57();
-          })(), _el$199);
-          insert(_el$196, (() => {
-            var _c$20 = memo(() => D.verdict === "full");
-            return () => _c$20() ? (() => {
-              var _el$218 = _tmpl$58(), _el$219 = _el$218.firstChild, _el$221 = _el$219.nextSibling, _el$220 = _el$221.nextSibling;
-              insert(_el$218, total, _el$221);
-              return _el$218;
+              return _el$198;
+            })() : (() => {
+              var _el$210 = _tmpl$432();
+              insert(_el$210, () => tr("바뀐 함수에 닿는 테스트가 없습니다.", "No tests reach the changed functions."));
+              return _el$210;
+            })();
+          })(), _el$188);
+          insert(_el$186, (() => {
+            var _c$26 = memo(() => D.verdict === "full");
+            return () => _c$26() ? (() => {
+              var _el$211 = _tmpl$51();
+              insert(_el$211, () => isEn() ? "All " + total + " tests run at PR stage." : "PR 단계에서는 테스트 " + total + "개를 모두 돌립니다.");
+              return _el$211;
             })() : memo(() => !!D.skipped.length)() ? (() => {
-              var _el$222 = _tmpl$59(), _el$223 = _el$222.firstChild, _el$224 = _el$223.firstChild, _el$226 = _el$224.nextSibling, _el$225 = _el$226.nextSibling, _el$227 = _el$223.nextSibling;
-              insert(_el$223, () => D.skipped.length, _el$226);
-              insert(_el$227, () => D.skipped.map((t) => t.name).join(", "));
-              return _el$222;
+              var _el$212 = _tmpl$54(), _el$213 = _el$212.firstChild, _el$214 = _el$213.nextSibling;
+              insert(_el$213, (() => {
+                var _c$28 = memo(() => !!isEn());
+                return () => _c$28() ? "Skipped " + D.skipped.length + " unaffected tests" : "이번에 건너뛰는 테스트 " + D.skipped.length + "개";
+              })());
+              insert(_el$214, () => D.skipped.map((t) => t.name).join(", "));
+              return _el$212;
             })() : null;
-          })(), _el$199);
-          insert(_el$200, () => D.testCommand);
-          _el$201.$$click = (ev) => copyCommand(ev.currentTarget);
-          return _el$196;
+          })(), _el$188);
+          insert(_el$189, () => D.testCommand);
+          _el$190.$$click = (ev) => copyCommand(ev.currentTarget);
+          insert(_el$190, () => tr("복사", "Copy"));
+          return _el$186;
         })(), (() => {
-          var _el$202 = _tmpl$522(), _el$203 = _el$202.firstChild, _el$204 = _el$203.nextSibling;
-          insert(_el$204, () => D.rules.map((r) => (() => {
-            var _el$228 = _tmpl$60(), _el$229 = _el$228.firstChild, _el$230 = _el$229.nextSibling, _el$231 = _el$230.nextSibling;
-            insert(_el$229, (() => {
-              var _c$22 = memo(() => !!r.hit);
-              return () => _c$22() ? memo(() => r.level === "full")() ? "전체 실행" : r.level === "widen" ? "범위 넓힘" : "참고" : "해당 없음";
+          var _el$191 = _tmpl$49(), _el$192 = _el$191.firstChild, _el$193 = _el$192.nextSibling;
+          insert(_el$192, () => tr("판정 규칙", "Policy Rules"));
+          insert(_el$193, () => D.rules.map((r) => (() => {
+            var _el$215 = _tmpl$55(), _el$216 = _el$215.firstChild, _el$217 = _el$216.nextSibling, _el$218 = _el$217.nextSibling;
+            insert(_el$216, (() => {
+              var _c$29 = memo(() => !!r.hit);
+              return () => _c$29() ? memo(() => r.level === "full")() ? tr("전체 실행", "Full run") : memo(() => r.level === "widen")() ? tr("범위 넓힘", "Widen") : tr("참고", "Info") : tr("해당 없음", "Clear");
             })());
-            insert(_el$230, () => ruleLabel(r.id));
-            insert(_el$231, () => ruleDetail(r));
-            createRenderEffect(() => className(_el$228, r.hit ? "hit " + r.level : ""));
-            return _el$228;
+            insert(_el$217, () => ruleLabel(r.id));
+            insert(_el$218, () => ruleDetail(r));
+            createRenderEffect(() => className(_el$215, r.hit ? "hit " + r.level : ""));
+            return _el$215;
           })()));
-          return _el$202;
+          return _el$191;
         })(), (() => {
-          var _el$205 = _tmpl$532(), _el$206 = _el$205.firstChild, _el$207 = _el$206.nextSibling;
-          insert(_el$207, () => D.files.map((f) => (() => {
-            var _el$232 = _tmpl$61(), _el$233 = _el$232.firstChild, _el$234 = _el$233.nextSibling, _el$235 = _el$234.firstChild, _el$236 = _el$234.nextSibling, _el$237 = _el$236.firstChild;
-            insert(_el$233, () => f.path);
-            insert(_el$234, () => f.add, null);
-            insert(_el$236, () => f.del, null);
-            insert(_el$232, one ? null : (() => {
-              var _el$238 = _tmpl$622();
-              insert(_el$238, () => f.sha);
-              return _el$238;
+          var _el$194 = _tmpl$50(), _el$195 = _el$194.firstChild, _el$196 = _el$195.nextSibling;
+          insert(_el$195, () => tr("바뀐 파일과 함수", "Changed Files & Functions"));
+          insert(_el$196, () => D.files.map((f) => (() => {
+            var _el$219 = _tmpl$56(), _el$220 = _el$219.firstChild, _el$221 = _el$220.nextSibling, _el$222 = _el$221.firstChild, _el$223 = _el$221.nextSibling, _el$224 = _el$223.firstChild;
+            insert(_el$220, () => f.path);
+            insert(_el$221, () => f.add, null);
+            insert(_el$223, () => f.del, null);
+            insert(_el$219, one ? null : (() => {
+              var _el$225 = _tmpl$57();
+              insert(_el$225, () => f.sha);
+              return _el$225;
             })(), null);
-            return _el$232;
+            return _el$219;
           })()));
-          insert(_el$205, (() => {
-            var _c$21 = memo(() => !!ch.length);
-            return () => _c$21() ? (() => {
-              var _el$239 = _tmpl$632();
-              insert(_el$239, () => ch.map((id) => (() => {
-                var _el$240 = _tmpl$152(), _el$241 = _el$240.firstChild;
-                _el$240.$$click = () => inspectLink(id);
-                setAttribute(_el$240, "data-inspect", id);
-                insert(_el$241, () => DLABEL[D.st[id]]);
-                insert(_el$240, createComponent(FnName, {
+          insert(_el$194, (() => {
+            var _c$27 = memo(() => !!ch.length);
+            return () => _c$27() ? (() => {
+              var _el$226 = _tmpl$58();
+              insert(_el$226, () => ch.map((id) => (() => {
+                var _el$227 = _tmpl$59(), _el$228 = _el$227.firstChild;
+                _el$227.$$click = () => inspectLink(id);
+                setAttribute(_el$227, "data-inspect", id);
+                insert(_el$228, () => dlabel(D.st[id]));
+                insert(_el$227, createComponent(FnName, {
                   get n() {
                     return F[id].name;
                   }
                 }), null);
-                createRenderEffect(() => className(_el$241, "dchip d-" + D.st[id]));
-                return _el$240;
+                createRenderEffect(() => className(_el$228, "dchip d-" + D.st[id]));
+                return _el$227;
               })()));
-              return _el$239;
+              return _el$226;
             })() : (() => {
-              var _el$242 = _tmpl$64();
-              insert(_el$242, (() => {
-                var _c$23 = memo(() => !!cFamily());
-                return () => _c$23() ? "바뀐 " + langWord() + " 함수가 없습니다. 바뀐 것은 빌드 설정 같은 함수 밖의 파일뿐입니다." : "바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.";
+              var _el$229 = _tmpl$432();
+              insert(_el$229, (() => {
+                var _c$30 = memo(() => !!isEn());
+                return () => _c$30() ? "No " + langWord() + " functions changed (only non-function or build/lock files)." : memo(() => !!cFamily())() ? "바뀐 " + langWord() + " 함수가 없습니다. 바뀐 것은 빌드 설정 같은 함수 밖의 파일뿐입니다." : "바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.";
               })());
-              return _el$242;
+              return _el$229;
             })();
           })(), null);
-          return _el$205;
-        })(), _tmpl$54()];
+          return _el$194;
+        })(), (() => {
+          var _el$197 = _tmpl$51();
+          insert(_el$197, () => tr("머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.", "Full CI runs again post-merge; any failure missed by selection is logged and added to policy rules."));
+          return _el$197;
+        })()];
       })())];
     });
   }
   delegateEvents(["click"]);
 
   // src/app/main.tsx
-  var _tmpl$65 = /* @__PURE__ */ template(`<button>`);
+  var _tmpl$60 = /* @__PURE__ */ template(`<button type=button>`);
   var $3 = (s) => document.querySelector(s);
   async function loadEngine() {
     if (ENG.packedEngine) return ENG.packedEngine;
@@ -4479,32 +4755,100 @@
           return ctx().SAMPLES;
         },
         children: (s, i) => (() => {
-          var _el$ = _tmpl$65();
-          _el$.$$click = () => runSearch(s);
+          var _el$ = _tmpl$60();
+          _el$.$$click = () => {
+            $3("#spop").hidden = true;
+            runSearch(s);
+          };
           insert(_el$, s);
           createRenderEffect(() => setAttribute(_el$, "data-sample", i()));
           return _el$;
         })()
       }), $3("#samples"));
       createEffect(() => {
-        const C2 = ctx().COMMITS, on2 = diffOn(), B = hb(), Hd = hh();
+        const S = snap(), ts = $3("#tstats");
+        ts.textContent = isEn() ? S.CMDS.length.toLocaleString() + " cmds · " + Object.keys(S.F).length.toLocaleString() + " fns" : "커맨드 " + S.CMDS.length.toLocaleString() + " · 함수 " + Object.keys(S.F).length.toLocaleString();
+        ts.hidden = false;
+      });
+      createEffect(() => {
+        const C2 = ctx().COMMITS, on2 = diffOn(), B = hb(), Hd = hh(), D = diff();
         const opt = (i, sel2) => '<option value="' + i + '"' + (sel2 ? " selected" : "") + ">" + esc(C2[i].sha.slice(0, 12)) + " " + esc(C2[i].title) + "</option>";
         const base = $3("#hbase"), head = $3("#hhead"), btn = $3("#hdiff");
         base.innerHTML = C2.map((_, i) => i < C2.length - 1 ? opt(i, i === B) : "").join("");
         head.innerHTML = C2.map((_, i) => i ? opt(i, i === Hd) : "").join("");
         base.disabled = head.disabled = !on2;
         btn.setAttribute("aria-pressed", String(on2));
-        btn.textContent = on2 ? "비교 켜짐" : "비교 꺼짐";
+        btn.textContent = on2 ? tr("비교 켜짐", "Diff On") : tr("비교 꺼짐", "Diff Off");
+        const ht = $3("#hist-toggle");
+        const range = on2 ? C2[B].sha.slice(0, 7) + ".." + C2[Hd].sha.slice(0, 7) : C2[Hd].sha.slice(0, 7);
+        const vd = on2 && D ? " v-" + D.verdict : "";
+        ht.innerHTML = '<span class="hdot' + vd + '" aria-hidden="true"></span><span>' + esc(range) + '</span><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5L5 6.5L8 3.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>';
         requestAnimationFrame(() => {
           const tl = $3("#timeline"), pressed = tl.querySelector('[aria-pressed="true"]');
           if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
         });
       });
+      let booted = false;
+      createEffect(() => {
+        const l = lang(), en = l === "en", cf = cFamily();
+        document.documentElement.lang = l;
+        $3("#lang-toggle").dataset.lang = l;
+        const ui = ctx().DATA.ui || {};
+        $3("#q").placeholder = en ? "Search symbols, paths, or behavior" : ui.searchPlaceholder || "심볼·경로·동작으로 코드 검색";
+        $3("#sform button").textContent = en ? "Find" : "찾기";
+        $3(".spop-h").textContent = en ? "Sample queries" : "추천 질의";
+        $3("#hnote").textContent = en ? "Click a commit to compare against its parent." : "커밋을 누르면 바로 앞 커밋과 비교합니다.";
+        $3("#hbase-lb").textContent = en ? "Base" : "기준";
+        $3("#hhead-lb").textContent = en ? "Head" : "비교";
+        $3("#cfilter").placeholder = en ? "Filter commands" : "커맨드 거르기";
+        $3("#vt-impact").textContent = en ? "Impact" : "영향 범위";
+        $3("#vt-graph").textContent = en ? "Graph" : "그래프 지도";
+        $3("#vt-tree").textContent = en ? "Call Tree" : "호출 트리";
+        $3("#d3").textContent = en ? "Depth 3" : "3단계";
+        $3("#dall").textContent = en ? "All" : "모두";
+        $3("#d1").textContent = en ? "Collapse" : "접기";
+        $3("#optsum-lb").textContent = en ? "Summaries" : "요약 보기";
+        $3("#opthub-lb").textContent = en ? "Hide shared utils" : "공통 유틸 숨기기";
+        $3("#gs-cmd").textContent = en ? "Command" : "이 커맨드";
+        $3("#gs-all").textContent = en ? "Repository" : "전체 저장소";
+        $3("#gemph-lb").textContent = en ? "Highlight path" : "경로 강조";
+        $3("#gz-fit").textContent = en ? "Fit" : "맞춤";
+        $3("#gz-sel").textContent = en ? "Focus" : "선택";
+        $3("#gleg-btn").textContent = en ? "Legend" : "범례";
+        $3("#lg-up").textContent = en ? "Upstream callers" : "상류 호출 경로";
+        $3("#lg-down").textContent = en ? "Downstream callees" : "하류 호출 대상";
+        $3("#lg-add").textContent = en ? "Added" : "추가";
+        $3("#lg-mod").textContent = en ? "Modified" : "수정";
+        $3("#lg-del").textContent = en ? "Deleted" : "삭제";
+        $3("#gleg-hint").textContent = en ? "Drag to pan · Scroll to zoom · Click any node to inspect details and source" : "드래그로 이동 · 휠로 확대/축소 · 노드를 누르면 우측 인스펙터에 상세와 코드가 열립니다";
+        document.querySelectorAll(".ek.ek-mw").forEach((e) => {
+          e.textContent = en ? "Middleware" : "미들웨어";
+        });
+        document.querySelectorAll(".ek.ek-dyn").forEach((e) => {
+          e.textContent = cf ? en ? "Virtual" : "가상 호출" : en ? "dyn impl" : "dyn 구현체";
+        });
+        document.querySelectorAll(".ek.ek-chan").forEach((e) => {
+          e.textContent = en ? "Channel · Task" : "채널 · 태스크";
+        });
+        document.querySelectorAll(".ek.ek-net").forEach((e) => {
+          e.textContent = en ? "Network" : "네트워크";
+        });
+        if (booted) {
+          renderTree();
+          markSelected(inspected());
+          clearCachedLayouts();
+          if (view() === "graph") renderGraph(true);
+          refreshChartI18n();
+        }
+        booted = true;
+      });
       createEffect(() => {
         $3("#dlegend").hidden = !diff();
       });
       createEffect(() => {
-        $3("#results").hidden = !resultsOpen();
+        const open = resultsOpen();
+        $3("#results").hidden = !open;
+        if (open) $3("#spop").hidden = true;
       });
       createEffect(() => indexWhileIdle(snap()));
     });
@@ -4524,12 +4868,50 @@
     on("gz-fit", fit);
     on("gz-sel", focusSel);
     on("hdiff", toggleDiff);
+    on("lang-toggle", toggleLang);
     $3("#hbase").addEventListener("change", (e) => chooseBase(+e.target.value));
     $3("#hhead").addEventListener("change", (e) => chooseHead(+e.target.value));
     $3("#sform").addEventListener("submit", (ev) => {
       ev.preventDefault();
+      $3("#spop").hidden = true;
       const q = $3("#q").value.trim();
       if (q) runSearch(q);
+    });
+    const qEl = $3("#q"), spop = $3("#spop");
+    const syncSamples = () => {
+      spop.hidden = !(ctx().SAMPLES.length && !resultsOpen() && !qEl.value.trim() && document.activeElement === qEl);
+    };
+    qEl.addEventListener("focus", syncSamples);
+    qEl.addEventListener("input", syncSamples);
+    const histBtn = $3("#hist-toggle"), histEl = $3("#hist");
+    histBtn.addEventListener("click", () => {
+      const open = histEl.hidden;
+      histEl.hidden = !open;
+      histBtn.setAttribute("aria-expanded", String(open));
+      if (open) requestAnimationFrame(() => {
+        const tl = $3("#timeline"), pressed = tl.querySelector('[aria-pressed="true"]');
+        if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
+      });
+    });
+    const themeBtn = $3("#theme-toggle");
+    const syncTheme = () => {
+      themeBtn.setAttribute("aria-pressed", String(document.documentElement.dataset.theme === "light"));
+    };
+    syncTheme();
+    themeBtn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+      document.documentElement.dataset.theme = next;
+      try {
+        localStorage.setItem("repo-atlas-theme", next);
+      } catch {
+      }
+      syncTheme();
+    });
+    const legBtn = $3("#gleg-btn"), legPop = $3("#gleg-pop");
+    legBtn.addEventListener("click", () => {
+      const open = legPop.hidden;
+      legPop.hidden = !open;
+      legBtn.setAttribute("aria-expanded", String(open));
     });
     $3("#cfilter").addEventListener("input", (e) => setFilter(e.target.value));
     $3("#optsum").addEventListener("change", (e) => $3("#tree").classList.toggle("nosum", !e.target.checked));
@@ -4540,10 +4922,20 @@
     });
     document.addEventListener("click", (ev) => {
       const t = ev.target;
+      if (!t.closest(".searchbox")) spop.hidden = true;
       if (!t.closest("button") && !t.closest(".searchbox")) setResultsOpen(false);
+      if (!legPop.hidden && !t.closest("#gleg-pop") && !t.closest("#gleg-btn")) {
+        legPop.hidden = true;
+        legBtn.setAttribute("aria-expanded", "false");
+      }
     });
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape") setResultsOpen(false);
+      if (ev.key === "Escape") {
+        setResultsOpen(false);
+        spop.hidden = true;
+        legPop.hidden = true;
+        legBtn.setAttribute("aria-expanded", "false");
+      }
     });
     let rzT;
     window.addEventListener("resize", () => {
@@ -4559,18 +4951,13 @@
       $3("#badge").textContent = DATA.repo.badge;
       $3("#badge").hidden = false;
     }
-    if (cFamily()) {
-      document.body.classList.add("cfam");
-      document.querySelectorAll(".ek.ek-dyn").forEach((e) => {
-        e.textContent = "가상 호출";
-      });
-    }
-    if (UI0.searchPlaceholder) $3("#q").placeholder = UI0.searchPlaceholder;
+    if (cFamily()) document.body.classList.add("cfam");
     if (UI0.catalogNote) {
       $3("#catnote").textContent = UI0.catalogNote;
       $3("#catnote").hidden = false;
     }
-    $3("#hist").hidden = !HAS_HIST;
+    $3("#hist-toggle").hidden = !HAS_HIST;
+    $3("#hist").hidden = true;
     $3("#vt-impact").hidden = !HAS_HIST;
     const [C0, F0] = firstPick(snap());
     selectCmd(C0, true);

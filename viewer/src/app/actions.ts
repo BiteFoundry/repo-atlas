@@ -8,6 +8,7 @@ import {
 } from './store';
 import { renderTree, openPath, markSelected, setDepth } from './tree';
 import { renderGraph, applyHighlight, clearLayouts, expandMap, focusSel } from './graph';
+import { tr } from './i18n';
 
 const $ = (s: string): HTMLElement => document.querySelector(s) as HTMLElement;
 
@@ -136,5 +137,5 @@ export function revealImpact(cmdId: string, id: string): void { reveal(cmdId, id
 
 export function copyCommand(btn: HTMLElement): void {
   const pre = $('#ncmd'), txt = pre.textContent || '', sel = () => { getSelection()?.selectAllChildren(pre); };
-  try { navigator.clipboard.writeText(txt).then(() => { btn.textContent = '복사됨'; setTimeout(() => { btn.textContent = '복사'; }, 1400); }, sel); } catch { sel(); }
+  try { navigator.clipboard.writeText(txt).then(() => { btn.textContent = tr('복사됨', 'Copied'); setTimeout(() => { btn.textContent = tr('복사', 'Copy'); }, 1400); }, sel); } catch { sel(); }
 }

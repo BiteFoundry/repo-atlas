@@ -13,7 +13,6 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | 글꼴 | 판 | 파일 | 저작권 | 라이선스 |
 |---|---|---|---|---|
 | JetBrains Mono | Version 2.211 | vendor/fonts/JetBrainsMono-latin.woff2 | Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono) | OFL-1.1 (https://scripts.sil.org/OFL) |
-| Space Grotesk | Version 2.000 | vendor/fonts/SpaceGrotesk-latin.woff2 | Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk) | OFL-1.1 (https://scripts.sil.org/OFL) |
 
 ## npm 패키지
 

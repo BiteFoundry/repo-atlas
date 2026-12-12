@@ -9,6 +9,7 @@ import { render } from 'solid-js/web';
 import type { Statechart } from '../schema';
 import { ENG, ctx, snap, type View } from './store';
 import { esc } from './text';
+import { isEn, tr } from './i18n';
 import { inspect, reveal, setView, viewHooks } from './actions';
 import { mapHooks } from './graph';
 
@@ -166,14 +167,14 @@ function drawChart(): void {
     const m = mid(p), w = tw(t.action) + 16, title = '<title>' + esc(t.action + ': ' + short(sc, t.from) + ' → ' + short(sc, t.to)) + '</title>';
     s += '<g class="st" data-t="' + i + '">' + title + '<path class="st-hit" d="' + pathD(p) + '"/><path class="st-line" d="' + pathD(p) + '" marker-end="url(#sc-ar)"/></g>';
     labels += '<g class="st stl" data-t="' + i + '" data-w="' + fx(w) + '" tabindex="0" role="button" transform="translate(' + fx(m.x) + ',' + fx(m.y) + ')">' + title +
-      '<rect class="st-lb" x="' + fx(-w / 2) + '" y="-10" width="' + fx(w) + '" height="20" rx="10"/><text y="4" text-anchor="middle">' + esc(t.action) + '</text></g>';
+      '<rect class="st-lb" x="' + fx(-w / 2) + '" y="-10" width="' + fx(w) + '" height="20" rx="0"/><text y="4" text-anchor="middle">' + esc(t.action) + '</text></g>';
   });
   for (const st of sc.states) {
     const n = L.nodes.get(st.id); if (!n) continue;
     const x = n.x - n.w / 2, y = n.y - n.h / 2;
-    s += '<g class="ss' + (st.init ? ' init' : '') + '" data-s="' + esc(st.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc((st.init ? '시작 상태 · ' : '') + short(sc, st.id)) + '</title>' +
+    s += '<g class="ss' + (st.init ? ' init' : '') + '" data-s="' + esc(st.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc((st.init ? tr('시작 상태 · ', 'Initial state · ') : '') + short(sc, st.id)) + '</title>' +
       (st.init ? '<circle class="ss-start" cx="' + fx(n.w / 2) + '" cy="-24" r="6"/><path class="ss-startline" d="M' + fx(n.w / 2) + ',-18 L' + fx(n.w / 2) + ',-3" marker-end="url(#sc-ar)"/>' : '') +
-      '<rect class="box" width="' + fx(n.w) + '" height="' + fx(n.h) + '" rx="10"/>' +
+      '<rect class="box" width="' + fx(n.w) + '" height="' + fx(n.h) + '" rx="2"/>' +
       st.label.split('\n').map((l, j) => '<text x="14" y="' + (22 + j * 17) + '">' + esc(l) + '</text>').join('') + '</g>';
   }
   svg.setAttribute('viewBox', '0 0 ' + fx(L.w) + ' ' + fx(L.h)); svg.setAttribute('width', fx(L.w)); svg.setAttribute('height', fx(L.h));
@@ -224,8 +225,8 @@ function drawMarks(): void {
 // ---- the panel under the chart
 function FnButton(p: { id: string; off?: boolean; lib?: boolean }): JSX.Element {
   const f = snap().F[p.id];
-  if (!f) return <span class="sc-fn missing" title="이 스냅샷에 없는 함수">{p.id}</span>;
-  return <button class={'sc-fn' + (p.off ? ' off' : p.lib ? ' lib' : '')} data-scfn={p.id} title={f.sum} onClick={() => showOnMap([p.id])}>{f.name}{p.off ? <small>경로 밖</small> : p.lib ? <small>라이브러리가 부름</small> : null}</button>;
+  if (!f) return <span class="sc-fn missing" title={tr('이 스냅샷에 없는 함수', 'Function not in this snapshot')}>{p.id}</span>;
+  return <button type="button" class={'sc-fn' + (p.off ? ' off' : p.lib ? ' lib' : '')} data-scfn={p.id} title={f.sum} onClick={() => showOnMap([p.id])}>{f.name}{p.off ? <small>{tr('경로 밖', 'Off path')}</small> : p.lib ? <small>{tr('라이브러리가 부름', 'Library-called')}</small> : null}</button>;
 }
 function ChartPanel(): JSX.Element {
   return <>{(() => {
@@ -238,28 +239,28 @@ function ChartPanel(): JSX.Element {
     const offPath = sc.actions.filter(a => a.functions.some(off)), libPath = sc.actions.filter(a => a.functions.some(lib));
     const steps = bugSteps(sc);
     return <>
-      {t ? <section class="sc-sel"><span class="label">선택한 전이</span><h3><span class="sc-act">{t.action}</span> {short(sc, t.from)} → {short(sc, t.to)}</h3>
+      {t ? <section class="sc-sel"><h3><span class="sc-act">{t.action}</span> {short(sc, t.from)} → {short(sc, t.to)}</h3>
         {(() => { const a = actionOf(sc, t.action); return a && a.functions.length ? <>{a.note ? <p class="explain">{a.note}</p> : null}<div class="sc-fns">{a.functions.map(id => <FnButton id={id} off={off(id)} lib={lib(id)} />)}</div>
-          <p class="explain">함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.</p></>
-          : <p class="empty">trace.json에 이 action을 구현하는 함수가 없습니다.</p>; })()}</section>
-        : st ? <section class="sc-sel"><span class="label">선택한 상태</span><h3>{short(sc, st)}</h3>
-          <div class="sc-list">{sc.transitions.map((x, k) => x.from === st || x.to === st ? <button data-sct={k} onClick={() => pickTransition(k, false)}><span class="sc-act">{x.action}</span>{x.from === st ? '→ ' + short(sc, x.to) : '← ' + short(sc, x.from)}</button> : null)}</div></section>
-        : <p class="explain sc-hint">전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.</p>}
-      <section><span class="label">action과 구현 함수 {sc.actions.length}</span>
-        <div class="sc-table"><For each={sc.actions}>{a => <div class="sc-row"><span class="sc-act">{a.name}</span><span class="sc-n">전이 {sc.transitions.filter(x => x.action === a.name).length}</span>
-          <div class="sc-fns">{a.functions.length ? a.functions.map(id => <FnButton id={id} off={off(id)} lib={lib(id)} />) : <span class="empty">구현 함수 없음</span>}</div></div>}</For></div>
-        {unmapped.length ? <p class="sc-warn">구현 함수가 없는 action {unmapped.length}: {unmapped.map(a => a.name).join(', ')}</p> : null}
-        {offPath.length ? <p class="sc-warn">어느 커맨드에서도 닿지 않는 함수가 있는 action {offPath.length}: {offPath.map(a => a.name + ' (' + a.functions.filter(off).map(id => S.F[id].name).join(', ') + ')').join(', ')}</p> : null}
-        {libPath.length ? <p class="sc-lib">어느 커맨드에서도 닿지 않고 라이브러리 코드가 부르는 함수가 있는 action {libPath.length}: {libPath.map(a => a.name + ' (' + a.functions.filter(lib).map(id => S.F[id].name).join(', ') + ')').join(', ')}</p> : null}
-        {unused.length ? <p class="sc-warn">전이가 없는 action {unused.length}: {unused.map(a => a.name).join(', ')}</p> : null}
+          <p class="explain">{tr('함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.', 'Click a function to jump to it on the graph map. Selecting a transition highlights all its implementing functions.')}</p></>
+          : <p class="empty">{tr('trace.json에 이 action을 구현하는 함수가 없습니다.', 'No implementing functions mapped for this action in trace.json.')}</p>; })()}</section>
+        : st ? <section class="sc-sel"><h3>{short(sc, st)}</h3>
+          <div class="sc-list">{sc.transitions.map((x, k) => x.from === st || x.to === st ? <button type="button" data-sct={k} onClick={() => pickTransition(k, false)}><span class="sc-act">{x.action}</span>{x.from === st ? '→ ' + short(sc, x.to) : '← ' + short(sc, x.from)}</button> : null)}</div></section>
+        : <p class="explain sc-hint">{tr('전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.', 'Click a transition label to mark its implementing functions on the graph map. Click a state to list incoming/outgoing transitions.')}</p>}
+      <section><h3 class="sh"><span>{tr('action과 구현 함수', 'Actions & Implementations')}</span><span>{sc.actions.length}</span></h3>
+        <div class="sc-table"><For each={sc.actions}>{a => <div class="sc-row"><span class="sc-act">{a.name}</span><span class="sc-n">{isEn() ? sc.transitions.filter(x => x.action === a.name).length + ' trans' : '전이 ' + sc.transitions.filter(x => x.action === a.name).length}</span>
+          <div class="sc-fns">{a.functions.length ? a.functions.map(id => <FnButton id={id} off={off(id)} lib={lib(id)} />) : <span class="empty">{tr('구현 함수 없음', 'Unmapped')}</span>}</div></div>}</For></div>
+        {unmapped.length ? <p class="sc-warn">{tr('구현 함수가 없는 action ', 'Unmapped actions ') + unmapped.length}: {unmapped.map(a => a.name).join(', ')}</p> : null}
+        {offPath.length ? <p class="sc-warn">{tr('어느 커맨드에서도 닿지 않는 함수가 있는 action ', 'Actions with unreachable functions ') + offPath.length}: {offPath.map(a => a.name + ' (' + a.functions.filter(off).map(id => S.F[id].name).join(', ') + ')').join(', ')}</p> : null}
+        {libPath.length ? <p class="sc-lib">{tr('어느 커맨드에서도 닿지 않고 라이브러리 코드가 부르는 함수가 있는 action ', 'Actions with library-called functions ') + libPath.length}: {libPath.map(a => a.name + ' (' + a.functions.filter(lib).map(id => S.F[id].name).join(', ') + ')').join(', ')}</p> : null}
+        {unused.length ? <p class="sc-warn">{tr('전이가 없는 action ', 'Actions without transitions ') + unused.length}: {unused.map(a => a.name).join(', ')}</p> : null}
       </section>
-      {sc.bug ? <section><span class="label">버그 경로</span>{sc.bug.invariant ? <p class="sc-warn">report.md: <b class="mono">{sc.bug.invariant}</b> 위반까지 {sc.bug.actions.length}단계</p> : null}
-        <ol class="sc-bugs">{sc.bug.actions.map((a, k) => <li><button data-scbug={k} onClick={() => { setBugOn(true); if (steps[k] >= 0) pickTransition(steps[k], false); else drawMarks(); }}><span class="sc-act">{a}</span>{short(sc, (sc.bug as NonNullable<Statechart['bug']>).states[k])} → {short(sc, (sc.bug as NonNullable<Statechart['bug']>).states[k + 1])}</button></li>)}</ol>
-        <button class="sc-go" id="sc-bugmap" onClick={() => { setBugOn(true); drawMarks(); showOnMap(fnsOfActions(sc, (sc.bug as NonNullable<Statechart['bug']>).actions)); }}>버그 경로의 함수를 그래프 지도에서 보기</button></section> : null}
-      {sc.invariants && sc.invariants.length ? <section><span class="label">규칙(INVARIANT) {sc.invariants.length}</span>
-        <div class="sc-table">{sc.invariants.map(v => <div class="sc-row"><span class="sc-act">{v.name}</span><span class="sc-n"></span><div class="sc-fns">{(v.functions || []).map(id => <FnButton id={id} />)}{(v.tests || []).map(n => <span class="sc-test">{n}</span>)}{!(v.functions || []).length && !(v.tests || []).length ? <span class="empty">검사 함수나 테스트 없음</span> : null}</div></div>)}</div></section> : null}
-      {sc.variables && sc.variables.length ? <section><span class="label">상태 변수</span>
-        <div class="sc-table">{sc.variables.map(v => <div class="sc-row"><span class="sc-act">{v.name}</span><span class="sc-n"></span><div class="sc-fns">{(v.maps || []).length ? (v.maps || []).map(m => <span class="sc-test">{m}</span>) : <span class="empty">trace.json에 없음</span>}</div></div>)}</div></section> : null}
+      {sc.bug ? <section><h3 class="sh"><span>{tr('버그 경로', 'Bug Trace')}</span></h3>{sc.bug.invariant ? <p class="sc-warn">report.md: <b class="mono">{sc.bug.invariant}</b> {isEn() ? 'violated in ' + sc.bug.actions.length + ' steps' : '위반까지 ' + sc.bug.actions.length + '단계'}</p> : null}
+        <ol class="sc-bugs">{sc.bug.actions.map((a, k) => <li><button type="button" data-scbug={k} onClick={() => { setBugOn(true); if (steps[k] >= 0) pickTransition(steps[k], false); else drawMarks(); }}><span class="sc-act">{a}</span>{short(sc, (sc.bug as NonNullable<Statechart['bug']>).states[k])} → {short(sc, (sc.bug as NonNullable<Statechart['bug']>).states[k + 1])}</button></li>)}</ol>
+        <button type="button" class="sc-go" id="sc-bugmap" onClick={() => { setBugOn(true); drawMarks(); showOnMap(fnsOfActions(sc, (sc.bug as NonNullable<Statechart['bug']>).actions)); }}>{tr('버그 경로의 함수를 그래프 지도에서 보기', 'Show bug trace functions on graph map')}</button></section> : null}
+      {sc.invariants && sc.invariants.length ? <section><h3 class="sh"><span>{tr('규칙(INVARIANT)', 'Invariants')}</span><span>{sc.invariants.length}</span></h3>
+        <div class="sc-table">{sc.invariants.map(v => <div class="sc-row"><span class="sc-act">{v.name}</span><span class="sc-n"></span><div class="sc-fns">{(v.functions || []).map(id => <FnButton id={id} />)}{(v.tests || []).map(n => <span class="sc-test">{n}</span>)}{!(v.functions || []).length && !(v.tests || []).length ? <span class="empty">{tr('검사 함수나 테스트 없음', 'No check function or test')}</span> : null}</div></div>)}</div></section> : null}
+      {sc.variables && sc.variables.length ? <section><h3 class="sh"><span>{tr('상태 변수', 'State Variables')}</span></h3>
+        <div class="sc-table">{sc.variables.map(v => <div class="sc-row"><span class="sc-act">{v.name}</span><span class="sc-n"></span><div class="sc-fns">{(v.maps || []).length ? (v.maps || []).map(m => <span class="sc-test">{m}</span>) : <span class="empty">{tr('trace.json에 없음', 'Not in trace.json')}</span>}</div></div>)}</div></section> : null}
     </>;
   })()}</>;
 }
@@ -271,23 +272,26 @@ export function ChartSection(p: { id: string }): JSX.Element {
   const rules = (sc.invariants || []).filter(v => (v.functions || []).includes(p.id));
   if (!acts.size && !rules.length) return null;
   const steps = new Set(bugSteps(sc));
-  return <section class="sc-insp"><span class="label">이 함수가 구현하는 전이{acts.size ? ' ' + sc.transitions.filter(t => acts.has(t.action)).length : ''}</span>
-    {acts.size ? <div class="sc-list">{sc.transitions.map((t, k) => acts.has(t.action) ? <button data-sctrans={k} onClick={() => openTransition(k)}><span class="sc-act">{t.action}</span>{short(sc, t.from)} → {short(sc, t.to)}{steps.has(k) ? <small class="sc-bugtag">버그 경로</small> : null}</button> : null)}</div> : <p class="empty">없음</p>}
-    {rules.length ? <p class="explain">이 함수가 지키는 규칙: {rules.map(v => v.name).join(', ')}</p> : null}
-    <p class="explain">상태 차트 {sc.name}의 trace.json 매핑입니다.</p></section>;
+  return <section class="sc-insp"><h3 class="sh"><span>{tr('이 함수가 구현하는 전이', 'Transitions Implemented')}</span><span>{acts.size ? sc.transitions.filter(t => acts.has(t.action)).length : 0}</span></h3>
+    {acts.size ? <div class="sc-list">{sc.transitions.map((t, k) => acts.has(t.action) ? <button type="button" data-sctrans={k} onClick={() => openTransition(k)}><span class="sc-act">{t.action}</span>{short(sc, t.from)} → {short(sc, t.to)}{steps.has(k) ? <small class="sc-bugtag">{tr('버그 경로', 'Bug trace')}</small> : null}</button> : null)}</div> : <p class="empty">{tr('없음', 'None')}</p>}
+    {rules.length ? <p class="explain">{tr('이 함수가 지키는 규칙: ', 'Invariants checked: ')}{rules.map(v => v.name).join(', ')}</p> : null}
+    <p class="explain">{isEn() ? 'Mapped from trace.json for state chart ' + sc.name + '.' : '상태 차트 ' + sc.name + '의 trace.json 매핑입니다.'}</p></section>;
 }
 
 const CSS = String.raw`
-#chartview { display: flex; flex-direction: column; flex: none; }
-.scwrap { flex: none; position: relative; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); max-height: clamp(360px, calc(100vh - 380px), 900px); }
+#chartview { display: flex; flex-direction: column; padding: 0 14px 32px; }
+.scwrap { flex: none; position: relative; overflow: auto; border: 1px solid var(--line-strong); background: var(--bg);
+  background-image: radial-gradient(circle, var(--grid) 1px, transparent 1px); background-size: 24px 24px;
+  max-height: clamp(360px, calc(100vh - 340px), 900px); }
 #scsvg { display: block; margin: 0 auto; }
 .ss { cursor: pointer; }
 .ss .box { fill: var(--panel); stroke: var(--line-strong); stroke-width: 1.2; }
 .ss.init .box { stroke: var(--fg); stroke-width: 2; }
 .ss text { fill: var(--fg); font: 500 12px var(--f-mono); }
-.ss:hover .box, .ss:focus-visible .box { stroke: var(--accent); }
+.ss:hover .box, .ss:focus-visible .box { stroke: var(--fg); stroke-width: 1.8; }
 .ss:focus { outline: none; }
-.ss.on .box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2.2; }
+.ss.on .box { fill: var(--inv-bg); stroke: var(--inv-bg); stroke-width: 2; }
+.ss.on text { fill: var(--inv-fg); }
 .ss.bug .box { stroke: var(--d-del); stroke-width: 2.2; }
 .ss.bad .box { fill: var(--d-del-soft); }
 .ss-start { fill: var(--fg); }
@@ -298,8 +302,8 @@ const CSS = String.raw`
 .st-line { fill: none; stroke: var(--edge); stroke-width: 1.5; }
 .st-lb { fill: var(--panel); stroke: var(--line-strong); }
 .st text { fill: var(--fg); font: 500 11.5px var(--f-mono); }
-.st:hover .st-line, .st:focus-visible .st-line { stroke: var(--accent); }
-.st:hover .st-lb, .st:focus-visible .st-lb { stroke: var(--accent); }
+.st:hover .st-line, .st:focus-visible .st-line { stroke: var(--fg); }
+.st:hover .st-lb, .st:focus-visible .st-lb { stroke: var(--fg); }
 .st.bug .st-line { stroke: var(--d-del); stroke-width: 2.4; }
 .st.bug .st-lb { stroke: var(--d-del); fill: var(--d-del-soft); }
 .st.on .st-line { stroke: var(--k-dyn); stroke-width: 2.6; }
@@ -307,37 +311,57 @@ const CSS = String.raw`
 .sc-mk { fill: var(--edge); } .sc-mk-on { fill: var(--fg); }
 #scinfo section { display: flex; flex-direction: column; gap: 8px; padding-block: 12px; border-bottom: 1px solid var(--line); }
 #scinfo section:last-child { border-bottom: 0; }
-#scinfo h3 { margin: 0; font-size: 14px; font-weight: 500; font-family: var(--f-mono); overflow-wrap: anywhere; }
+#scinfo h3 { margin: 0; font-size: 13.5px; font-weight: 600; font-family: var(--f-mono); overflow-wrap: anywhere; }
+#scinfo h3.sh { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); letter-spacing: .05em; }
 .sc-hint { padding-top: 10px; }
 .sc-act { font: 600 12px var(--f-mono); color: var(--k-dyn); margin-right: 8px; }
 .sc-table { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); gap: 6px 12px; align-items: baseline; }
 .sc-row { display: contents; }
-.sc-n { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.sc-n { font-family: var(--f-mono); font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .sc-fns { display: flex; flex-wrap: wrap; gap: 4px 6px; }
-.sc-fn { font: 500 12px var(--f-mono); padding: 1px 7px; border-radius: 4px; background: var(--sunk); overflow-wrap: anywhere; text-align: left; }
-.sc-fn:hover { color: var(--accent); }
-.sc-fn.off { background: var(--d-mod-soft); }
-.sc-fn.lib { outline: 1px dotted var(--muted); outline-offset: -1px; }
+.sc-fn { font: 500 11.5px var(--f-mono); padding: 1px 7px; border: 1px solid var(--line); background: var(--panel); overflow-wrap: anywhere; text-align: left; }
+.sc-fn:hover { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
+.sc-fn.off { border-color: var(--d-mod); background: var(--d-mod-soft); }
+.sc-fn.lib { border-style: dashed; }
 .sc-fn.lib small { color: var(--muted); }
-.sc-lib { margin: 0; font-size: 12.5px; color: var(--muted); }
-.sc-fn small, .sc-bugtag { flex: none; margin-left: 6px; font: 600 10.5px var(--f-ui); color: var(--d-mod); }
+.sc-lib { margin: 0; font-size: 12px; color: var(--muted); }
+.sc-fn small, .sc-bugtag { flex: none; margin-left: 6px; font: 600 10px var(--f-mono); color: var(--d-mod); }
 .sc-bugtag { color: var(--d-del); }
 .sc-fn.missing { color: var(--faint); text-decoration: line-through; }
-.sc-test { font: 500 12px var(--f-mono); padding: 1px 7px; border-radius: 4px; border: 1px solid var(--line); overflow-wrap: anywhere; }
-.sc-warn { margin: 0; font-size: 12.5px; color: var(--d-mod); }
+.sc-test { font: 500 11.5px var(--f-mono); padding: 1px 7px; border: 1px solid var(--line); overflow-wrap: anywhere; }
+.sc-warn { margin: 0; font-size: 12px; color: var(--d-mod); }
 .sc-list { display: grid; gap: 2px; }
 .sc-list button .sc-act, .sc-bugs button .sc-act { flex: none; }
-.sc-list button, .sc-bugs button { display: flex; align-items: baseline; gap: 2px; text-align: left; padding: 3px 4px; border-radius: 4px; font: 500 12px var(--f-mono); overflow-wrap: anywhere; }
+.sc-list button, .sc-bugs button { display: flex; align-items: baseline; gap: 2px; text-align: left; padding: 3px 4px; font: 500 12px var(--f-mono); overflow-wrap: anywhere; }
 .sc-list button:hover, .sc-bugs button:hover { background: var(--sunk); }
 .sc-bugs { margin: 0; padding-left: 22px; display: grid; gap: 2px; font-size: 12px; color: var(--muted); }
-.sc-go { align-self: flex-start; font-size: 12.5px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
-.sc-go:hover { border-color: var(--accent); color: var(--accent); }
+.sc-go { align-self: flex-start; font-family: var(--f-mono); font-size: 11.5px; padding: 4px 10px; border: 1px solid var(--line-strong); background: var(--panel); }
+.sc-go:hover { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
 .gn.sc-impl .box { stroke: var(--k-dyn); stroke-width: 3; }
 .gn.sc-bug .box { fill: var(--d-del-soft); }
 .gn.sc-bug:not(.sc-impl) .box { stroke: var(--d-del); stroke-width: 2.4; }
 .gn.sc-impl.dim, .gn.sc-bug.dim { opacity: .85; }
-#sc-lg button { font-size: 11.5px; color: var(--muted); text-decoration: underline; text-underline-offset: 2px; margin-left: 4px; }
+#sc-lg button { font-family: var(--f-mono); font-size: 11px; color: var(--fg); text-decoration: underline; margin-left: 4px; }
 `;
+
+/** Updates static state-chart DOM labels when UI language toggles. */
+export function refreshChartI18n(): void {
+  const sc = chart(); if (!sc) return;
+  const tab = document.getElementById('vt-chart');
+  if (tab) tab.textContent = tr('상태 차트', 'State Chart');
+  const bugLb = document.getElementById('sc-bug-lb');
+  if (bugLb) bugLb.textContent = tr('버그 경로 강조', 'Highlight bug trace');
+  const lgSel = document.getElementById('sc-lg-sel');
+  if (lgSel) lgSel.textContent = tr('선택한 전이', 'Selected transition');
+  const lgBug = document.getElementById('sc-lg-bug');
+  if (lgBug && sc.bug) lgBug.textContent = isEn() ? 'Bug trace' + (sc.bug.invariant ? ' (' + sc.bug.invariant + ' violated)' : '') : '버그 경로' + (sc.bug.invariant ? ' (' + sc.bug.invariant + ' 위반)' : '');
+  const meta = document.getElementById('sc-meta');
+  if (meta) meta.textContent = isEn() ? sc.name + ' · ' + sc.states.length + ' states · ' + sc.transitions.length + ' transitions' : sc.name + ' · 상태 ' + sc.states.length + ' · 전이 ' + sc.transitions.length;
+  const lgTxt = document.getElementById('sc-lg-txt'), lgClr = document.getElementById('sc-lg-clr');
+  if (lgTxt) lgTxt.textContent = tr('상태 차트 전이의 구현 함수', 'State chart transition impl');
+  if (lgClr) lgClr.textContent = tr('지우기', 'Clear');
+  if (!document.getElementById('chartview')?.hidden) drawChart();
+}
 
 /** Puts the tab, its panel and the map's legend into the page when the data has a chart, and opens
  * the tab when the address asks for it (#chart). */
@@ -345,22 +369,23 @@ export function startChart(v0: string): void {
   const sc = chart(); if (!sc) return;
   const style = document.createElement('style'); style.id = 'chart-css'; style.textContent = CSS; document.head.appendChild(style);
   const tab = document.createElement('button');
-  tab.setAttribute('role', 'tab'); tab.id = 'vt-chart'; tab.setAttribute('aria-selected', 'false'); tab.textContent = '상태 차트';
+  tab.type = 'button'; tab.setAttribute('role', 'tab'); tab.id = 'vt-chart'; tab.setAttribute('aria-selected', 'false'); tab.textContent = tr('상태 차트', 'State Chart');
   (document.querySelector('.viewtabs') as HTMLElement).appendChild(tab);
   tab.addEventListener('click', () => setView('chart'));
   const panel = document.createElement('div'); panel.id = 'chartview'; panel.hidden = true;
-  panel.innerHTML = '<div class="toolbar"><label><input type="checkbox" id="sc-bug"' + (sc.bug ? '' : ' disabled') + '> 버그 경로 강조</label>' +
-    '<span class="legend"><span class="lg"><i style="background:var(--k-dyn)"></i>선택한 전이</span>' + (sc.bug ? '<span class="lg"><i style="background:var(--d-del)"></i>버그 경로' + (sc.bug.invariant ? ' (' + esc(sc.bug.invariant) + ' 위반)' : '') + '</span>' : '') + '</span>' +
-    '<span class="hnote">' + esc(sc.name) + ' · 상태 ' + sc.states.length + ' · 전이 ' + sc.transitions.length + '</span></div>' +
-    '<div class="scwrap"><svg id="scsvg" role="img" aria-label="상태 차트"></svg></div><div id="scinfo"></div>';
+  panel.innerHTML = '<div class="toolbar"><label><input type="checkbox" id="sc-bug"' + (sc.bug ? '' : ' disabled') + '> <span id="sc-bug-lb"></span></label>' +
+    '<span class="legend"><span class="lg"><i style="background:var(--k-dyn)"></i><span id="sc-lg-sel"></span></span>' + (sc.bug ? '<span class="lg"><i style="background:var(--d-del)"></i><span id="sc-lg-bug"></span></span>' : '') + '</span>' +
+    '<span class="hnote" id="sc-meta"></span></div>' +
+    '<div class="scwrap"><svg id="scsvg" role="img" aria-label="State Chart"></svg></div><div id="scinfo"></div>';
   (document.getElementById('graphview') as HTMLElement).after(panel);
-  const lg = document.querySelector('#graphview .toolbar .legend');
+  const lg = document.querySelector('#gleg-pop .legend');
   if (lg) {
     const item = document.createElement('span'); item.className = 'lg'; item.id = 'sc-lg'; item.hidden = true;
-    item.innerHTML = '<i style="background:var(--k-dyn)"></i>상태 차트 전이의 구현 함수<button type="button">지우기</button>';
+    item.innerHTML = '<i style="background:var(--k-dyn)"></i><span id="sc-lg-txt"></span><button type="button" id="sc-lg-clr"></button>';
     (item.querySelector('button') as HTMLElement).addEventListener('click', () => { setSel(null); setBugOn(false); markMap(); drawMarks(); });
     lg.appendChild(item);
   }
+  refreshChartI18n();
   render(ChartPanel, document.getElementById('scinfo') as HTMLElement);
   const box = document.getElementById('sc-bug') as HTMLInputElement;
   box.addEventListener('change', () => { setBugOn(box.checked); drawMarks(); });

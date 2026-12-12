@@ -40,7 +40,6 @@ mod assets {
     pub const APP: &str = include_str!("../../../viewer/dist/app.js");
     pub const WASM: &[u8] = include_bytes!("../../../viewer/dist/atlas.wasm");
     pub const MONO: &[u8] = include_bytes!("../../../vendor/fonts/JetBrainsMono-latin.woff2");
-    pub const GROTESK: &[u8] = include_bytes!("../../../vendor/fonts/SpaceGrotesk-latin.woff2");
 }
 
 /// The viewer sources: the copy built into the binary, or a template under development.
@@ -105,7 +104,7 @@ const LATIN: &str = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02
 const LT_ESCAPE: &str = concat!("\\", "u003c");
 
 fn font_faces() -> String {
-    [("JetBrains Mono", "400 500", assets::MONO), ("Space Grotesk", "500 600", assets::GROTESK)]
+    [("JetBrains Mono", "400 600", assets::MONO)]
         .iter()
         .map(|(family, weight, bytes)| {
             format!(

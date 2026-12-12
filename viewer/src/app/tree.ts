@@ -1,6 +1,7 @@
 // The call tree, drawn by hand: it can hold thousands of rows, opened lazily.
 import { snap, cur } from './store';
 import { codeBlockHTML, crateChipHTML, ekTagHTML, esc, dlabel, nameHTML } from './text';
+import { tr } from './i18n';
 import type { EdgeV } from './store';
 
 interface TreeNode extends HTMLDivElement { _depth: number; _anc: string[]; _ctx: string | null; _auto: boolean; _rendered?: boolean }
@@ -52,15 +53,15 @@ function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[], ctx
   node.className = 'node' + (f.hub ? ' hub' : ''); node.dataset.id = id; node._depth = depth; node._anc = anc.concat(state); node._ctx = ctx;
   const canOpen = kids.length > 0 && !cyc;
   node.innerHTML = '<div class="row' + (e && e.d === 'del' ? ' edel' : '') + '">' +
-    '<button class="caret' + (canOpen ? '' : ' none') + '" aria-expanded="false" aria-label="하위 호출 펼치기"' + (canOpen ? '' : ' tabindex="-1"') + '>▸</button>' +
-    '<span class="step" title="커맨드에서 이 갈래로 몇 번째 호출인지">' + depth + '</span>' + ekTagHTML(e) +
+    '<button type="button" class="caret' + (canOpen ? '' : ' none') + '" aria-expanded="false" aria-label="' + tr('하위 호출 펼치기', 'Toggle callees') + '"' + (canOpen ? '' : ' tabindex="-1"') + '><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5L7 5L3 8.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>' +
+    '<span class="step" title="' + tr('커맨드에서 이 갈래로 몇 번째 호출인지', 'Call depth along this branch from command handler') + '">' + depth + '</span>' + ekTagHTML(e) +
     '<button class="fname">' + nameHTML(f.name) + '</button>' + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + '</span>' : '') + crateChipHTML(f.cr) +
     (e && e.cond ? '<span class="cond">' + esc(e.cond) + '</span>' : '') +
-    (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === 'add' ? '호출 추가' : '호출 삭제') + '</span>' : '') +
-    (f.hub ? '<span class="tag">공통 유틸 · ' + esc(f.hub) + '</span>' : '') +
-    (cyc ? '<span class="tag">순환</span>' : '') +
-    (dup && !cyc ? '<button class="jump">위에도 나옴 · 이동</button>' : '') +
-    '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">코드</button></div>' +
+    (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === 'add' ? tr('호출 추가', 'Call added') : tr('호출 삭제', 'Call removed')) + '</span>' : '') +
+    (f.hub ? '<span class="tag">' + tr('공통 유틸 · ', 'Shared util · ') + esc(f.hub) + '</span>' : '') +
+    (cyc ? '<span class="tag">' + tr('순환', 'Cycle') + '</span>' : '') +
+    (dup && !cyc ? '<button class="jump">' + tr('위에도 나옴 · 이동', 'Shown above · Jump') + '</button>' : '') +
+    '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">' + tr('코드', 'Code') + '</button></div>' +
     '<div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
   if (!dup) firstInContext.set(state, node);
   if (!firstSeen.has(id)) firstSeen.set(id, node);

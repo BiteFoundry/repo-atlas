@@ -175,15 +175,15 @@ export class MapCanvas {
     for (const cl of m.clusters) {
       const k = this.clusterInk(cl.cls), a = k.area;
       for (const [x, y, w, h] of cl.rects) {
-        c.beginPath(); rrect(c, x, y, w, h, h > 20 ? 10 : 0);
+        c.beginPath(); rrect(c, x, y, w, h, 0);
         if (!none(a.fill)) { c.globalAlpha = a.fo * a.op; c.fillStyle = a.fill; c.fill(); }
         if (!none(a.stroke) && a.sw) { c.globalAlpha = a.so * a.op; c.strokeStyle = a.stroke; c.lineWidth = a.sw; c.setLineDash(a.dash); c.stroke(); }
       }
       const t = k.text, bar = this.color(cl.bar);
       for (const [x, y] of cl.titles) {
-        if (bar) { c.globalAlpha = 1; c.fillStyle = bar; c.beginPath(); rrect(c, x + 12, y + 12, 8, 8, 2); c.fill(); }
+        if (bar) { c.globalAlpha = 1; c.fillStyle = bar; c.beginPath(); rrect(c, x + 12, y + 13, 6, 6, 0); c.fill(); }
         c.globalAlpha = t.fo * t.op; c.fillStyle = t.fill; c.font = t.font; this.spacing(t.ls);
-        c.fillText(cl.title, x + (cl.bar ? 26 : 12), y + 20);
+        c.fillText(cl.title, x + (cl.bar ? 24 : 12), y + 20);
       }
       this.spacing('0px');
     }
@@ -221,7 +221,7 @@ export class MapCanvas {
       const bars = new Map<string, number[]>();
       for (const i of ids) { const bar = m.nodes[i].bar; if (bar) { const g = bars.get(bar); if (g) g.push(i); else bars.set(bar, [i]); } }
       c.globalAlpha = op;
-      for (const [bar, bi] of bars) { c.fillStyle = this.color(bar); c.beginPath(); for (const i of bi) { const n = m.nodes[i]; rrect(c, n.x + 5, n.y + 7, 3, n.h - 14, 1.5); } c.fill(); }
+      for (const [bar, bi] of bars) { c.fillStyle = this.color(bar); c.beginPath(); for (const i of bi) { const n = m.nodes[i]; rrect(c, n.x + 5, n.y + 7, 2, n.h - 14, 0); } c.fill(); }
     }
     // the texts, grouped by look
     const groups = new Map<string, [Ink, number, CvNode, string, number, number][]>();
@@ -252,7 +252,7 @@ export class MapCanvas {
         continue;
       }
       c.globalAlpha = op * k.dm.fo; c.fillStyle = k.dm.fill; c.beginPath();
-      for (const i of marked) { const n = m.nodes[i]; rrect(c, n.x + n.w - 22, n.y - 8, 30, 15, 4); }
+      for (const i of marked) { const n = m.nodes[i]; rrect(c, n.x + n.w - 22, n.y - 8, 30, 15, 0); }
       c.fill();
       c.globalAlpha = op * k.dmText.fo; c.fillStyle = k.dmText.fill; c.font = k.dmText.font;
       for (const i of marked) { const n = m.nodes[i]; c.fillText(n.dmLabel, n.x + n.w - 7, n.y + 3); }
@@ -269,7 +269,7 @@ export class MapCanvas {
     return cv;
   }
   private mark(c: CanvasRenderingContext2D, k: NodeInk, label: string): void {
-    c.globalAlpha = k.dm.fo; c.fillStyle = k.dm.fill; c.beginPath(); rrect(c, 0, 0, 30, 15, 4); c.fill();
+    c.globalAlpha = k.dm.fo; c.fillStyle = k.dm.fill; c.beginPath(); rrect(c, 0, 0, 30, 15, 0); c.fill();
     c.globalAlpha = k.dmText.fo; c.fillStyle = k.dmText.fill; c.font = k.dmText.font; c.textAlign = 'center'; c.fillText(label, 15, 11);
   }
   private badges(m: CvMap, L: CvLooks): void {
@@ -279,14 +279,14 @@ export class MapCanvas {
       const cls = L.node(i, false), op = this.nodeInk(cls, n.dm).g.op, k = this.badgeInk(cls, b.ind);
       if (op < 1) {
         c.globalAlpha = op;
-        c.drawImage(this.sprite('b' + b.label + b.w + k.rect.fill + k.text.fill, b.w, 20, s => {
-          s.globalAlpha = k.rect.fo; s.fillStyle = k.rect.fill; s.beginPath(); rrect(s, 0, 0, b.w, 20, 10); s.fill();
-          s.globalAlpha = k.text.fo; s.fillStyle = k.text.fill; s.font = k.text.font; s.textAlign = 'center'; s.fillText(b.label, b.w / 2, 14);
-        }), n.x + b.x, n.y - 12, b.w, 20);
+        c.drawImage(this.sprite('b' + b.label + b.w + k.rect.fill + k.text.fill, b.w, 18, s => {
+          s.globalAlpha = k.rect.fo; s.fillStyle = k.rect.fill; s.beginPath(); rrect(s, 0, 0, b.w, 18, 0); s.fill();
+          s.globalAlpha = k.text.fo; s.fillStyle = k.text.fill; s.font = k.text.font; s.textAlign = 'center'; s.fillText(b.label, b.w / 2, 13);
+        }), n.x + b.x, n.y - 12, b.w, 18);
         return;
       }
-      c.globalAlpha = op * k.rect.fo; c.fillStyle = k.rect.fill; c.beginPath(); rrect(c, n.x + b.x, n.y - 12, b.w, 20, 10); c.fill();
-      c.globalAlpha = op * k.text.fo; c.fillStyle = k.text.fill; c.font = k.text.font; c.fillText(b.label, n.x + b.x + b.w / 2, n.y + 2);
+      c.globalAlpha = op * k.rect.fo; c.fillStyle = k.rect.fill; c.beginPath(); rrect(c, n.x + b.x, n.y - 12, b.w, 18, 0); c.fill();
+      c.globalAlpha = op * k.text.fo; c.fillStyle = k.text.fill; c.font = k.text.font; c.fillText(b.label, n.x + b.x + b.w / 2, n.y + 1);
     });
     c.textAlign = 'start';
   }

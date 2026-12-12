@@ -7,16 +7,17 @@ import { createEffect, createRoot, For } from 'solid-js';
 import { render } from 'solid-js/web';
 import type { Helper, Snap, Source } from '../engine';
 import {
-  ENG, ctx, setCtx, diff, diffOn, setDiffOn, hb, setHb, hh, setHh, setFilter, resultsOpen, setResultsOpen, setGEmph, view, snap,
+  ENG, ctx, setCtx, diff, diffOn, setDiffOn, hb, setHb, hh, setHh, inspected, setFilter, resultsOpen, setResultsOpen, setGEmph, view, snap,
 } from './store';
 import { Catalog, Head, ImpactView, Inspector, Results, Timeline, catalogTop } from './panels';
 import { cFamily, esc } from './text';
-import { bindTree } from './tree';
+import { isEn, lang, toggleLang, tr } from './i18n';
+import { bindTree, markSelected, renderTree } from './tree';
 import { bindGraph, applyHighlight, clearCachedLayouts, fit, focusSel, renderGraph, zoomCenter } from './graph';
 import {
   chooseBase, chooseDepth, chooseHead, graphPick, inspect, loadFirst, reveal, runSearch, selectCmd, setView, toggleDiff,
 } from './actions';
-import { startChart } from './chart';
+import { refreshChartI18n, startChart } from './chart';
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string): T => document.querySelector(s) as T;
 
@@ -107,24 +108,77 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
   createRoot(() => {
     render(Catalog, $('#catalog')); render(Head, $('#chead')); render(Inspector, $('#insp'));
     render(Results, $('#results')); render(Timeline, $('#timeline')); render(ImpactView, $('#impactview'));
-    render(() => <For each={ctx().SAMPLES}>{(s, i) => <button data-sample={i()} onClick={() => runSearch(s)}>{s}</button>}</For>, $('#samples'));
+    render(() => <For each={ctx().SAMPLES}>{(s, i) => <button type="button" data-sample={i()} onClick={() => { $('#spop').hidden = true; runSearch(s); }}>{s}</button>}</For>, $('#samples'));
     createEffect(() => {
-      const C = ctx().COMMITS, on = diffOn(), B = hb(), Hd = hh();
+      const S = snap(), ts = $('#tstats');
+      ts.textContent = isEn()
+        ? S.CMDS.length.toLocaleString() + ' cmds · ' + Object.keys(S.F).length.toLocaleString() + ' fns'
+        : '커맨드 ' + S.CMDS.length.toLocaleString() + ' · 함수 ' + Object.keys(S.F).length.toLocaleString();
+      ts.hidden = false;
+    });
+    createEffect(() => {
+      const C = ctx().COMMITS, on = diffOn(), B = hb(), Hd = hh(), D = diff();
       const opt = (i: number, sel: boolean) => '<option value="' + i + '"' + (sel ? ' selected' : '') + '>' + esc(C[i].sha.slice(0, 12)) + ' ' + esc(C[i].title) + '</option>';
       const base = $<HTMLSelectElement>('#hbase'), head = $<HTMLSelectElement>('#hhead'), btn = $('#hdiff');
       base.innerHTML = C.map((_, i) => i < C.length - 1 ? opt(i, i === B) : '').join('');
       head.innerHTML = C.map((_, i) => i ? opt(i, i === Hd) : '').join('');
       base.disabled = head.disabled = !on;
-      btn.setAttribute('aria-pressed', String(on)); btn.textContent = on ? '비교 켜짐' : '비교 꺼짐';
-      // the commit shown to the middle of the history, before the frame is drawn (reading the sizes
-      // here would lay out the page in the middle of the first drawing)
+      btn.setAttribute('aria-pressed', String(on)); btn.textContent = on ? tr('비교 켜짐', 'Diff On') : tr('비교 꺼짐', 'Diff Off');
+      const ht = $('#hist-toggle');
+      const range = on ? C[B].sha.slice(0, 7) + '..' + C[Hd].sha.slice(0, 7) : C[Hd].sha.slice(0, 7);
+      const vd = on && D ? ' v-' + D.verdict : '';
+      ht.innerHTML = '<span class="hdot' + vd + '" aria-hidden="true"></span><span>' + esc(range) + '</span><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5L5 6.5L8 3.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>';
       requestAnimationFrame(() => {
         const tl = $('#timeline'), pressed = tl.querySelector<HTMLElement>('[aria-pressed="true"]');
         if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
       });
     });
+    let booted = false;
+    createEffect(() => {
+      const l = lang(), en = l === 'en', cf = cFamily();
+      document.documentElement.lang = l;
+      $('#lang-toggle').dataset.lang = l;
+      const ui = ctx().DATA.ui || {};
+      $<HTMLInputElement>('#q').placeholder = en ? 'Search symbols, paths, or behavior' : (ui.searchPlaceholder || '심볼·경로·동작으로 코드 검색');
+      $('#sform button').textContent = en ? 'Find' : '찾기';
+      $('.spop-h').textContent = en ? 'Sample queries' : '추천 질의';
+      $('#hnote').textContent = en ? 'Click a commit to compare against its parent.' : '커밋을 누르면 바로 앞 커밋과 비교합니다.';
+      $('#hbase-lb').textContent = en ? 'Base' : '기준';
+      $('#hhead-lb').textContent = en ? 'Head' : '비교';
+      $<HTMLInputElement>('#cfilter').placeholder = en ? 'Filter commands' : '커맨드 거르기';
+      $('#vt-impact').textContent = en ? 'Impact' : '영향 범위';
+      $('#vt-graph').textContent = en ? 'Graph' : '그래프 지도';
+      $('#vt-tree').textContent = en ? 'Call Tree' : '호출 트리';
+      $('#d3').textContent = en ? 'Depth 3' : '3단계';
+      $('#dall').textContent = en ? 'All' : '모두';
+      $('#d1').textContent = en ? 'Collapse' : '접기';
+      $('#optsum-lb').textContent = en ? 'Summaries' : '요약 보기';
+      $('#opthub-lb').textContent = en ? 'Hide shared utils' : '공통 유틸 숨기기';
+      $('#gs-cmd').textContent = en ? 'Command' : '이 커맨드';
+      $('#gs-all').textContent = en ? 'Repository' : '전체 저장소';
+      $('#gemph-lb').textContent = en ? 'Highlight path' : '경로 강조';
+      $('#gz-fit').textContent = en ? 'Fit' : '맞춤';
+      $('#gz-sel').textContent = en ? 'Focus' : '선택';
+      $('#gleg-btn').textContent = en ? 'Legend' : '범례';
+      $('#lg-up').textContent = en ? 'Upstream callers' : '상류 호출 경로';
+      $('#lg-down').textContent = en ? 'Downstream callees' : '하류 호출 대상';
+      $('#lg-add').textContent = en ? 'Added' : '추가';
+      $('#lg-mod').textContent = en ? 'Modified' : '수정';
+      $('#lg-del').textContent = en ? 'Deleted' : '삭제';
+      $('#gleg-hint').textContent = en ? 'Drag to pan · Scroll to zoom · Click any node to inspect details and source' : '드래그로 이동 · 휠로 확대/축소 · 노드를 누르면 우측 인스펙터에 상세와 코드가 열립니다';
+      document.querySelectorAll('.ek.ek-mw').forEach(e => { e.textContent = en ? 'Middleware' : '미들웨어'; });
+      document.querySelectorAll('.ek.ek-dyn').forEach(e => { e.textContent = cf ? (en ? 'Virtual' : '가상 호출') : (en ? 'dyn impl' : 'dyn 구현체'); });
+      document.querySelectorAll('.ek.ek-chan').forEach(e => { e.textContent = en ? 'Channel · Task' : '채널 · 태스크'; });
+      document.querySelectorAll('.ek.ek-net').forEach(e => { e.textContent = en ? 'Network' : '네트워크'; });
+      if (booted) {
+        renderTree(); markSelected(inspected());
+        clearCachedLayouts(); if (view() === 'graph') renderGraph(true);
+        refreshChartI18n();
+      }
+      booted = true;
+    });
     createEffect(() => { $('#dlegend').hidden = !diff(); });
-    createEffect(() => { $('#results').hidden = !resultsOpen(); });
+    createEffect(() => { const open = resultsOpen(); $('#results').hidden = !open; if (open) $('#spop').hidden = true; });
     createEffect(() => indexWhileIdle(snap()));
   });
 
@@ -136,16 +190,53 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
   on('gs-cmd', () => setView('graph', 'cmd')); on('gs-all', () => setView('graph', 'all'));
   on('gz-in', () => zoomCenter(1.25)); on('gz-out', () => zoomCenter(0.8)); on('gz-fit', fit); on('gz-sel', focusSel);
   on('hdiff', toggleDiff);
+  on('lang-toggle', toggleLang);
   $('#hbase').addEventListener('change', e => chooseBase(+(e.target as HTMLSelectElement).value));
   $('#hhead').addEventListener('change', e => chooseHead(+(e.target as HTMLSelectElement).value));
-  $('#sform').addEventListener('submit', ev => { ev.preventDefault(); const q = $<HTMLInputElement>('#q').value.trim(); if (q) runSearch(q); });
+  $('#sform').addEventListener('submit', ev => { ev.preventDefault(); $('#spop').hidden = true; const q = $<HTMLInputElement>('#q').value.trim(); if (q) runSearch(q); });
+  const qEl = $<HTMLInputElement>('#q'), spop = $('#spop');
+  const syncSamples = () => { spop.hidden = !(ctx().SAMPLES.length && !resultsOpen() && !qEl.value.trim() && document.activeElement === qEl); };
+  qEl.addEventListener('focus', syncSamples);
+  qEl.addEventListener('input', syncSamples);
+  const histBtn = $('#hist-toggle'), histEl = $('#hist');
+  histBtn.addEventListener('click', () => {
+    const open = histEl.hidden;
+    histEl.hidden = !open;
+    histBtn.setAttribute('aria-expanded', String(open));
+    if (open) requestAnimationFrame(() => {
+      const tl = $('#timeline'), pressed = tl.querySelector<HTMLElement>('[aria-pressed="true"]');
+      if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
+    });
+  });
+  const themeBtn = $('#theme-toggle');
+  const syncTheme = () => { themeBtn.setAttribute('aria-pressed', String(document.documentElement.dataset.theme === 'light')); };
+  syncTheme();
+  themeBtn.addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('repo-atlas-theme', next); } catch { /* private or file storage */ }
+    syncTheme();
+  });
+  const legBtn = $('#gleg-btn'), legPop = $('#gleg-pop');
+  legBtn.addEventListener('click', () => {
+    const open = legPop.hidden;
+    legPop.hidden = !open;
+    legBtn.setAttribute('aria-expanded', String(open));
+  });
   $('#cfilter').addEventListener('input', e => setFilter((e.target as HTMLInputElement).value));
   $('#optsum').addEventListener('change', e => $('#tree').classList.toggle('nosum', !(e.target as HTMLInputElement).checked));
   $('#opthub').addEventListener('change', e => $('#tree').classList.toggle('nohub', (e.target as HTMLInputElement).checked));
   $('#gemph').addEventListener('change', e => { setGEmph((e.target as HTMLInputElement).checked); applyHighlight(); });
-  // a click outside the search box (on anything but a button) closes the results
-  document.addEventListener('click', ev => { const t = ev.target as Element; if (!t.closest('button') && !t.closest('.searchbox')) setResultsOpen(false); });
-  document.addEventListener('keydown', ev => { if (ev.key === 'Escape') setResultsOpen(false); });
+  // a click outside search or legend popovers closes them
+  document.addEventListener('click', ev => {
+    const t = ev.target as Element;
+    if (!t.closest('.searchbox')) spop.hidden = true;
+    if (!t.closest('button') && !t.closest('.searchbox')) setResultsOpen(false);
+    if (!legPop.hidden && !t.closest('#gleg-pop') && !t.closest('#gleg-btn')) { legPop.hidden = true; legBtn.setAttribute('aria-expanded', 'false'); }
+  });
+  document.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') { setResultsOpen(false); spop.hidden = true; legPop.hidden = true; legBtn.setAttribute('aria-expanded', 'false'); }
+  });
   let rzT: ReturnType<typeof setTimeout> | undefined;
   window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(() => { if (view() === 'graph') fit(); }, 150); });
 
@@ -154,15 +245,9 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
   document.title = 'Repo Atlas · ' + DATA.repo.name;
   $('#reponame').textContent = DATA.repo.name;
   if (DATA.repo.badge) { $('#badge').textContent = DATA.repo.badge; $('#badge').hidden = false; }
-  // C and C++ data: long names may break in the change chips too
-  if (cFamily()) {
-    document.body.classList.add('cfam');
-    // the edge legends (the only edge tags on the page before the first command is drawn)
-    document.querySelectorAll('.ek.ek-dyn').forEach(e => { e.textContent = '가상 호출'; });
-  }
-  if (UI0.searchPlaceholder) $<HTMLInputElement>('#q').placeholder = UI0.searchPlaceholder;
+  if (cFamily()) document.body.classList.add('cfam');
   if (UI0.catalogNote) { $('#catnote').textContent = UI0.catalogNote; $('#catnote').hidden = false; }
-  $('#hist').hidden = !HAS_HIST; $('#vt-impact').hidden = !HAS_HIST;
+  $('#hist-toggle').hidden = !HAS_HIST; $('#hist').hidden = true; $('#vt-impact').hidden = !HAS_HIST;
 
   const [C0, F0] = firstPick(snap());
   selectCmd(C0, true);

@@ -2,45 +2,126 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Repo Atlas</title>
 <style>
-:root { --bg:#f3f5f8; --panel:#ffffff; --line:#dce2ea; --fg:#18202b; --muted:#5a6575; --accent:#2a50c8; --accent-soft:#e7ecfb; --bad:#c23a2e; --bad-soft:#fbe6e3;
-  --f-ui:"IBM Plex Sans KR", "Pretendard", "Noto Sans KR", system-ui, sans-serif; --f-mono:"JetBrains Mono", ui-monospace, monospace; color-scheme: light }
-@media (prefers-color-scheme: dark) { :root { --bg:#0d1218; --panel:#131921; --line:#253040; --fg:#e1e6ed; --muted:#9aa5b4; --accent:#86a2ff; --accent-soft:#1b2747; --bad:#f08a7e; --bad-soft:#3a1714; color-scheme: dark } }
-* { box-sizing: border-box }
-body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 15px/1.6 var(--f-ui); padding: 24px }
-main { width: min(560px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 32px 36px }
-h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: -0.01em }
-p { margin: 0 0 16px; color: var(--muted) }
-code { font: 13px var(--f-mono); color: var(--fg) }
-label.pick { display: inline-block; margin-top: 8px; padding: 9px 18px; border-radius: 6px; background: var(--accent); color: var(--panel); font-weight: 600; cursor: pointer }
-label.pick:focus-within { outline: 2px solid var(--accent); outline-offset: 3px }
-input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px }
-.drop { margin-top: 20px; padding: 14px; border: 1.5px dashed var(--line); border-radius: 8px; text-align: center; color: var(--muted); font-size: 14px }
-#status { margin: 16px 0 0; color: var(--fg) }
-#status:empty { display: none }
-#status.bad { color: var(--bad); background: var(--bad-soft); padding: 10px 12px; border-radius: 6px; white-space: pre-wrap; font: 13px/1.5 var(--f-mono) }
-form.path { display: flex; gap: 8px; margin-top: 16px }
-form.path input { flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: 13px var(--f-mono) }
-form.path button { padding: 8px 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent-soft); color: var(--accent); font: 600 14px var(--f-ui); cursor: pointer }
-a.back { display: inline-block; margin-top: 16px; color: var(--accent); font-size: 14px }
+:root, :root[data-theme="dark"] {
+  --bg:#070707; --panel:#0d0d0d; --sunk:#151515; --fg:#f4f4f4; --muted:#b8b8b8; --faint:#8c8c8c;
+  --line:rgba(255,255,255,.17); --line-strong:rgba(255,255,255,.42); --grid:rgba(255,255,255,.08);
+  --inv-bg:#f4f4f4; --inv-fg:#070707; --bad:#f26457; --bad-soft:#2b0d0b;
+  --f-ui:"IBM Plex Sans KR", "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", system-ui, sans-serif;
+  --f-mono:"JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --bg:#ffffff; --panel:#f7f7f7; --sunk:#ebebeb; --fg:#090909; --muted:#3d3d3d; --faint:#595959;
+  --line:rgba(0,0,0,.15); --line-strong:rgba(0,0,0,.42); --grid:rgba(0,0,0,.09);
+  --inv-bg:#090909; --inv-fg:#ffffff; --bad:#b8251c; --bad-soft:#fce8e6;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+::selection { background: var(--inv-bg); color: var(--inv-fg); }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+  background-color: var(--bg); color: var(--fg); font: 14px/1.6 var(--f-ui); text-underline-offset: 3px;
+  background-image: radial-gradient(circle, var(--grid) 1px, transparent 1px); background-size: 24px 24px; }
+button, input { font: inherit; color: inherit; caret-color: var(--fg); }
+input::placeholder { color: var(--faint); opacity: 1; }
+button:focus-visible, input:focus-visible, label.pick:focus-within, a.back:focus-visible { outline: 1.5px solid var(--fg); outline-offset: 2px; }
+main { width: min(560px, 100%); background: var(--panel); border: 1px solid var(--line-strong); }
+.head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.brand { display: flex; align-items: center; gap: 8px; }
+.brand h1 { margin: 0; font: 600 13px/1 var(--f-mono); letter-spacing: .06em; text-transform: uppercase; }
+.head-act { display: flex; align-items: center; gap: 6px; }
+.invbtn { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 1px solid var(--line-strong); background: var(--panel);
+  font: 500 11px var(--f-mono); cursor: pointer; }
+.invbtn:hover { border-color: var(--fg); }
+.invbtn[aria-pressed="true"] { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
+.langbtn { gap: 3px; }
+.langbtn .lo { color: var(--faint); font-weight: 400; }
+.langbtn[data-lang="ko"] .l-ko, .langbtn[data-lang="en"] .l-en { color: var(--fg); font-weight: 600; }
+.langbtn .lsep { color: var(--faint); }
+.body { padding: 24px 22px 26px; }
+.lead { margin: 0 0 20px; color: var(--muted); max-width: 56ch; }
+code { font: 12.5px var(--f-mono); color: var(--fg); padding: 1px 4px; border: 1px solid var(--line); background: var(--bg); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+label.pick { display: inline-flex; align-items: center; justify-content: center; height: 34px; padding: 0 18px;
+  background: var(--inv-bg); color: var(--inv-fg); border: 1px solid var(--inv-bg); font: 600 12.5px var(--f-mono); cursor: pointer; }
+label.pick:hover { opacity: .88; }
+input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.drop { margin-top: 16px; padding: 16px 14px; border: 1px dashed var(--line-strong); background: var(--bg); text-align: center; color: var(--muted); font: 12.5px var(--f-mono); }
+form.path { display: flex; margin-top: 14px; border: 1px solid var(--line-strong); background: var(--bg); }
+form.path:focus-within { border-color: var(--fg); }
+form.path input { flex: 1; min-width: 0; padding: 8px 10px; border: 0; background: transparent; font: 12.5px var(--f-mono); }
+form.path input:focus-visible { outline: none; }
+form.path button { padding: 0 14px; border: 0; border-left: 1px solid var(--line); background: var(--panel); font: 600 12px var(--f-mono); cursor: pointer; white-space: nowrap; }
+form.path button:hover { background: var(--inv-bg); color: var(--inv-fg); }
+#status { margin: 16px 0 0; color: var(--fg); font: 12.5px/1.5 var(--f-mono); }
+#status:empty { display: none; }
+#status.bad { color: var(--bad); background: var(--bad-soft); border: 1px solid var(--bad); padding: 10px 12px; white-space: pre-wrap; }
+a.back { display: inline-block; margin-top: 16px; color: var(--fg); font: 500 12.5px var(--f-mono); text-decoration: underline; }
 </style>
+<script>try{var t=localStorage.getItem('repo-atlas-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;var l=localStorage.getItem('repo-atlas-lang');if(l==='ko'||l==='en')document.documentElement.lang=l;}catch(e){}</script>
 </head>
 <body>
 <main>
-<h1>Repo Atlas</h1>
-<p>커맨드에서 함수까지의 호출 지도를 봅니다. <code>repo-atlas build</code>가 만든 <code>atlas-data.json</code>이나 <code>repo-atlas pack</code>이 만든 HTML 파일을 여세요.</p>
-<label class="pick">파일 열기<input type="file" id="file" accept=".json,.html,application/json,text/html"></label>
-<div class="drop">파일을 이 창에 끌어다 놓아도 됩니다</div>
-<form class="path" id="path-form"><input id="path" type="text" placeholder="또는 파일 경로" aria-label="파일 경로" autocomplete="off" spellcheck="false"><button type="submit">경로로 열기</button></form>
-<p id="status" role="status"><!--STATUS--></p>
-<!--BACK-->
+  <header class="head">
+    <div class="brand">
+      <svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"><rect x="0" y="0" width="2" height="14" fill="currentColor"/><rect x="4" y="0" width="1" height="14" fill="currentColor"/><rect x="7" y="0" width="3" height="14" fill="currentColor"/><rect x="12" y="0" width="1" height="14" fill="currentColor"/><rect x="15" y="0" width="2" height="14" fill="currentColor"/></svg>
+      <h1>Repo Atlas</h1>
+    </div>
+    <div class="head-act">
+      <button type="button" class="invbtn langbtn" id="lang-toggle" data-lang="ko" title="한국어 / English 전환" aria-label="언어 전환 (한국어 / English)"><span class="lo l-ko">KO</span><span class="lsep" aria-hidden="true">/</span><span class="lo l-en">EN</span></button>
+      <button type="button" class="invbtn" id="theme-toggle" aria-pressed="false" title="흑백 극성 반전 (다크 / 라이트)">
+        <svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="1" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="1" y="1" width="6" height="12" fill="currentColor"/></svg>
+        <span>INVERT</span>
+      </button>
+    </div>
+  </header>
+  <div class="body">
+    <p class="lead" id="lead">커맨드에서 함수까지의 호출 지도를 봅니다. <code>repo-atlas build</code>가 만든 <code>atlas-data.json</code>이나 <code>repo-atlas pack</code>이 만든 HTML 파일을 여세요.</p>
+    <div class="actions">
+      <label class="pick"><span id="pick-lb">파일 열기</span><input type="file" id="file" accept=".json,.html,application/json,text/html"></label>
+    </div>
+    <div class="drop" id="drop">파일을 이 창에 끌어다 놓아도 됩니다</div>
+    <form class="path" id="path-form"><input id="path" type="text" placeholder="또는 파일 경로" aria-label="파일 경로" autocomplete="off" spellcheck="false"><button type="submit" id="path-btn">경로로 열기</button></form>
+    <p id="status" role="status"><!--STATUS--></p>
+    <!--BACK-->
+  </div>
 </main>
 <script>
+const langBtn = document.getElementById('lang-toggle');
+const isEn = () => document.documentElement.lang === 'en';
+const syncLang = () => {
+  const en = isEn();
+  langBtn.dataset.lang = en ? 'en' : 'ko';
+  document.getElementById('lead').innerHTML = en
+    ? 'Explore call maps from external commands to functions. Open an <code>atlas-data.json</code> from <code>repo-atlas build</code> or a packed HTML file from <code>repo-atlas pack</code>.'
+    : '커맨드에서 함수까지의 호출 지도를 봅니다. <code>repo-atlas build</code>가 만든 <code>atlas-data.json</code>이나 <code>repo-atlas pack</code>이 만든 HTML 파일을 여세요.';
+  document.getElementById('pick-lb').textContent = en ? 'Open file' : '파일 열기';
+  document.getElementById('drop').textContent = en ? 'Or drop a file anywhere in this window' : '파일을 이 창에 끌어다 놓아도 됩니다';
+  document.getElementById('path').placeholder = en ? 'Or enter a file path' : '또는 파일 경로';
+  document.getElementById('path-btn').textContent = en ? 'Open path' : '경로로 열기';
+};
+syncLang();
+langBtn.addEventListener('click', () => {
+  const next = isEn() ? 'ko' : 'en';
+  document.documentElement.lang = next;
+  try { localStorage.setItem('repo-atlas-lang', next); } catch {}
+  syncLang();
+});
+const themeBtn = document.getElementById('theme-toggle');
+const syncTheme = () => themeBtn.setAttribute('aria-pressed', String(document.documentElement.dataset.theme === 'light'));
+syncTheme();
+themeBtn.addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('repo-atlas-theme', next); } catch {}
+  syncTheme();
+});
 const status = document.getElementById('status');
 if (status.textContent.trim()) status.className = 'bad';
 async function open(name, url, init) {
-  status.className = ''; status.textContent = name + ' 여는 중';
+  status.className = ''; status.textContent = isEn() ? 'Opening ' + name : name + ' 여는 중';
   try {
     const r = await fetch(url, init);
     if (r.ok) { location.replace('/'); return; }

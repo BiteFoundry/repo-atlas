@@ -11,3 +11,5 @@ node_modules/
 /fixtures/extract-mini/target/
 # git worktrees of Claude Code sub-agents
 /.claude/worktrees/
+# local design workflow working state
+/.impeccable/
