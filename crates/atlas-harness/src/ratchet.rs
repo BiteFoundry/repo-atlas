@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -133,6 +133,39 @@ fn rollback(gate: &Gate) -> anyhow::Result<()> {
 
 const NO_RESUME: &str = "재개할 이전 실행이 없습니다";
 
+fn prepare_worktree(
+    repo: &Path,
+    state: &Path,
+    log_file: &Path,
+    base_file: &Path,
+    resume: bool,
+) -> anyhow::Result<(Vec<Value>, String, PathBuf)> {
+    // --resume: the run of the log's last entry, in the worktree and from the atlas it left
+    let earlier = if resume {
+        report::rows(&fs::read_to_string(log_file).unwrap_or_default())
+    } else {
+        Vec::new()
+    };
+    let branch = match report::last_run(&earlier) {
+        Some(run) => run.to_owned(),
+        None if resume => anyhow::bail!(NO_RESUME),
+        None => format!("atlas-harness/{}", now()),
+    };
+    let stamp = branch.trim_start_matches("atlas-harness/");
+    let wt = state.join(format!("wt-{stamp}"));
+    if resume {
+        anyhow::ensure!(wt.is_dir() && base_file.is_file(), NO_RESUME);
+    } else {
+        let mut add = Command::new("git");
+        add.current_dir(repo)
+            .args(["worktree", "add", "-q", "-b", &branch])
+            .arg(&wt)
+            .arg("HEAD");
+        gate::run(&mut add).map_err(Error::msg)?;
+    }
+    Ok((earlier, branch, wt))
+}
+
 pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
     let perf = a.queue.mode == Mode::Perf;
     anyhow::ensure!(
@@ -146,29 +179,7 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
     fs::create_dir_all(&state)?;
     fs::write(state.join(".gitignore"), "*\n")?;
     let (log_file, base_file) = (state.join("log.jsonl"), state.join("base.json"));
-    // --resume: the run of the log's last entry, in the worktree and from the atlas it left
-    let earlier = if a.resume {
-        report::rows(&fs::read_to_string(&log_file).unwrap_or_default())
-    } else {
-        Vec::new()
-    };
-    let branch = match report::last_run(&earlier) {
-        Some(run) => run.to_owned(),
-        None if a.resume => anyhow::bail!(NO_RESUME),
-        None => format!("atlas-harness/{}", now()),
-    };
-    let stamp = branch.trim_start_matches("atlas-harness/");
-    let wt = state.join(format!("wt-{stamp}"));
-    if a.resume {
-        anyhow::ensure!(wt.is_dir() && base_file.is_file(), NO_RESUME);
-    } else {
-        let mut add = Command::new("git");
-        add.current_dir(&repo)
-            .args(["worktree", "add", "-q", "-b", &branch])
-            .arg(&wt)
-            .arg("HEAD");
-        gate::run(&mut add).map_err(Error::msg)?;
-    }
+    let (earlier, branch, wt) = prepare_worktree(&repo, &state, &log_file, &base_file, a.resume)?;
     let submodules = submodule_paths(&wt)?;
     a.queue.exclude_prefix.extend_from_slice(&submodules);
     let mut gate = Gate {
@@ -184,19 +195,7 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
         cpp: false,
     };
 
-    let base = match &a.atlas {
-        _ if a.resume => {
-            // what the interrupted attempt left; base.json is the atlas of the run's last commit
-            rollback(&gate)?;
-            load_atlas(&base_file)?
-        }
-        Some(path) => {
-            // base.json is the atlas of the last commit: what repo-atlas update compares with
-            fs::copy(path, &base_file).with_context(|| path.display().to_string())?;
-            load_atlas(path)?
-        }
-        None => gate.snapshot(&base_file).map_err(Error::msg)?,
-    };
+    let base = initial_atlas(&gate, &base_file)?;
     gate.cpp = cpp::is_cpp(&base);
     let queue = pending_candidates(&a, &base, sidecar.as_ref(), &earlier, &branch)?;
     let committed = run_queue(
@@ -215,6 +214,22 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
         log_file.display()
     );
     Ok(())
+}
+
+fn initial_atlas(gate: &Gate, base_file: &Path) -> anyhow::Result<Atlas> {
+    match &gate.args.atlas {
+        _ if gate.args.resume => {
+            // what the interrupted attempt left; base.json is the atlas of the run's last commit
+            rollback(gate)?;
+            load_atlas(base_file)
+        }
+        Some(path) => {
+            // base.json is the atlas of the last commit: what repo-atlas update compares with
+            fs::copy(path, base_file).with_context(|| path.display().to_string())?;
+            load_atlas(path)
+        }
+        None => gate.snapshot(base_file).map_err(Error::msg),
+    }
 }
 
 fn pending_candidates(

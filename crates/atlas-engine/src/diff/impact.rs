@@ -25,6 +25,26 @@ fn new_command(id: &str, root: &str) -> Impact<'static> {
     }
 }
 
+fn coupled_target<'a>(
+    graph: &Graph<'a>,
+    root: &str,
+    groups: &[&'a Coupling],
+    coupled: &mut HashMap<&'a str, Toward>,
+) -> Option<(&'a str, &'a Coupling)> {
+    let root = graph.node(root)?;
+    for &group in groups {
+        for id in &group.functions {
+            let Some(n) = graph.node(id) else { continue };
+            let id = graph.id(n);
+            let t = coupled.entry(id).or_insert_with(|| graph.toward(&[n]));
+            if t.hops[root as usize] != u32::MAX {
+                return Some((id, group));
+            }
+        }
+    }
+    None
+}
+
 impl<'a> Engine<'a> {
     /// The nearest changed function each command reaches, as one `Impact` per affected command.
     pub(super) fn impact(&self, cmp: &Compared<'_, 'a>) -> Vec<Impact<'a>> {
@@ -42,7 +62,7 @@ impl<'a> Engine<'a> {
             None => (Vec::new(), None),
         };
         // a coupled function's own search, made when a command first needs it
-        let mut coupled: HashMap<&str, Option<Toward>> = HashMap::new();
+        let mut coupled: HashMap<&str, Toward> = HashMap::new();
         let mut impact: Vec<Impact<'a>> = Vec::new();
         for &c in &h.commands {
             let found = |g: &Graph<'a>, t: &Toward, targets: &[&'a str]| {
@@ -65,9 +85,7 @@ impl<'a> Engine<'a> {
                 && let Some(gb) = &gb
                 && let Some(t) = &b_toward
                 && let Some(x) = found(gb, t, &b_targets)
-                && best
-                    .as_ref()
-                    .is_none_or(|(y, _)| x.0 < y.0 || (x.0 == y.0 && x.1 < y.1))
+                && best.as_ref().is_none_or(|(y, _)| (x.0, x.1) < (y.0, y.1))
             {
                 best = Some((x, gb));
             }
@@ -78,24 +96,11 @@ impl<'a> Engine<'a> {
                 continue;
             }
             if best.is_none()
-                && let Some(root) = gh.node(&c.root)
+                && let Some((id, coupling)) = coupled_target(gh, &c.root, groups, &mut coupled)
             {
-                'groups: for g in groups {
-                    for id in &g.functions {
-                        let Some(n) = gh.node(id) else { continue };
-                        let t = coupled
-                            .entry(gh.id(n))
-                            .or_insert_with(|| Some(gh.toward(&[n])));
-                        if let Some(t) = t.as_ref()
-                            && t.hops[root as usize] != u32::MAX
-                        {
-                            best = found(gh, t, &[gh.id(n)]).map(|x| (x, gh));
-                            kind = Some(ImpactKind::Data);
-                            group = Some(g.id.clone());
-                            break 'groups;
-                        }
-                    }
-                }
+                best = found(gh, &coupled[id], &[id]).map(|x| (x, gh));
+                kind = Some(ImpactKind::Data);
+                group = Some(coupling.id.clone());
             }
             if let Some(((d, ind, via, nodes, edges), g)) = best {
                 impact.push(Impact {

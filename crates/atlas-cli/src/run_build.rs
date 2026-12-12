@@ -219,24 +219,7 @@ fn write_rust(
     let checked = validate(&data);
     write_json_file(&out, &data)?;
     if let Some(path) = report {
-        let r = match (&chart_report, &built.atlas.index, &built.rust_analyzer) {
-            (None, None, None) => serde_json::to_string_pretty(&built.report),
-            (chart, index, ra) => {
-                let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
-                if let Some(r) = ra {
-                    v["rustAnalyzer"] = serde_json::to_value(r).context("보고서 직렬화")?;
-                }
-                if let Some(i) = index {
-                    v["index"] = serde_json::to_value(i).context("보고서 직렬화")?;
-                }
-                if let Some(c) = chart {
-                    v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
-                }
-                serde_json::to_string_pretty(&v)
-            }
-        }
-        .context("보고서 직렬화")?;
-        std::fs::write(&path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))?;
+        write_rust_report(&built, chart_report.as_ref(), &path)?;
     }
     let shown = std::path::absolute(&out).unwrap_or(out);
     let mut s = format!("{}\n{}", shown.display(), build::text(&built));
@@ -250,4 +233,29 @@ fn write_rust(
     } else {
         Err(Failure::Data)
     }
+}
+
+fn write_rust_report(
+    built: &build::Built,
+    chart_report: Option<&atlas_engine::ChartReport>,
+    path: &Path,
+) -> anyhow::Result<()> {
+    let r = match (chart_report, &built.atlas.index, &built.rust_analyzer) {
+        (None, None, None) => serde_json::to_string_pretty(&built.report),
+        (chart, index, ra) => {
+            let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
+            if let Some(r) = ra {
+                v["rustAnalyzer"] = serde_json::to_value(r).context("보고서 직렬화")?;
+            }
+            if let Some(i) = index {
+                v["index"] = serde_json::to_value(i).context("보고서 직렬화")?;
+            }
+            if let Some(c) = chart {
+                v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
+            }
+            serde_json::to_string_pretty(&v)
+        }
+    }
+    .context("보고서 직렬화")?;
+    std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))
 }

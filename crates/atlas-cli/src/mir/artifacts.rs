@@ -44,51 +44,59 @@ impl CargoArtifact {
             profile.strip_prefix(target).ok().map(|rel| build.join(rel))
         });
         let build_profile = build_profile.as_deref().filter(|&p| p != profile);
-        let prefix = format!("{name}-");
-        let linked_meta = linked.metadata().ok()?;
-        let mut legacy = None;
-        let mut saw_hashed = false;
-        for dir in build_profile.into_iter().chain([profile]) {
-            let deps = dir.join("deps");
-            let entries = match fs::read_dir(&deps) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            };
-            let mut same_size = Vec::new();
-            for entry in entries {
-                let entry = entry.ok()?;
-                if !hashed_product(&entry.file_name(), &prefix) {
-                    continue;
-                }
-                let meta = entry.metadata().ok()?;
-                if !meta.is_file() {
-                    continue;
-                }
-                saw_hashed = true;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if (meta.dev(), meta.ino()) == (linked_meta.dev(), linked_meta.ino()) {
-                        let ir = entry.path().with_extension("ll");
-                        return ir.is_file().then_some(ir);
-                    }
-                }
-                if meta.len() == linked_meta.len() {
-                    same_size.push(entry.path());
+        linked_ir(linked, &name, build_profile.into_iter().chain([profile]))
+    }
+}
+
+fn linked_ir<'a>(
+    linked: &Path,
+    name: &str,
+    profiles: impl Iterator<Item = &'a Path>,
+) -> Option<PathBuf> {
+    let prefix = format!("{name}-");
+    let linked_meta = linked.metadata().ok()?;
+    let mut legacy = None;
+    let mut saw_hashed = false;
+    for dir in profiles {
+        let deps = dir.join("deps");
+        let entries = match fs::read_dir(&deps) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let mut same_size = Vec::new();
+        for entry in entries {
+            let entry = entry.ok()?;
+            if !hashed_product(&entry.file_name(), &prefix) {
+                continue;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                continue;
+            }
+            saw_hashed = true;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (meta.dev(), meta.ino()) == (linked_meta.dev(), linked_meta.ino()) {
+                    let ir = entry.path().with_extension("ll");
+                    return ir.is_file().then_some(ir);
                 }
             }
-            if let Some(path) = matching_binary(linked, same_size)? {
-                let ir = path.with_extension("ll");
-                return ir.is_file().then_some(ir);
-            }
-            let ir = deps.join(format!("{name}.ll"));
-            if legacy.is_none() && ir.is_file() {
-                legacy = Some(ir);
+            if meta.len() == linked_meta.len() {
+                same_size.push(entry.path());
             }
         }
-        legacy.filter(|_| !saw_hashed)
+        if let Some(path) = matching_binary(linked, same_size)? {
+            let ir = path.with_extension("ll");
+            return ir.is_file().then_some(ir);
+        }
+        let ir = deps.join(format!("{name}.ll"));
+        if legacy.is_none() && ir.is_file() {
+            legacy = Some(ir);
+        }
     }
+    legacy.filter(|_| !saw_hashed)
 }
 
 fn hashed_product(filename: &OsStr, prefix: &str) -> bool {

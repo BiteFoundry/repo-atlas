@@ -84,6 +84,25 @@ fn base_nodes<'a>(
     }
 }
 
+fn push_contexts<'a>(
+    edge: &'a Value,
+    cur: Option<&str>,
+    to: u32,
+    queue: &mut Vec<(u32, Option<&'a str>)>,
+) {
+    if let Some(rules) = get(edge, "ctx").and_then(Value::as_array) {
+        let pairs = rules.iter().map(|r| {
+            (
+                get(r, "from").and_then(Value::as_str),
+                get(r, "to").and_then(Value::as_str),
+            )
+        });
+        crate::schema::visit_edge_contexts(pairs, cur, |next| queue.push((to, next)));
+    } else {
+        queue.push((to, None));
+    }
+}
+
 /// Walks the base call graph from the command roots, then from the library-called
 /// implementations, and sorts the functions no command reaches.
 pub(super) fn find_unreached<'a>(
@@ -127,19 +146,7 @@ pub(super) fn find_unreached<'a>(
                 for &index in successors(u) {
                     let index = index as usize;
                     let to = arcs[index].1;
-                    if let Some(rules) = get(&edge_items[index], "ctx").and_then(Value::as_array) {
-                        let pairs = rules.iter().map(|r| {
-                            (
-                                get(r, "from").and_then(Value::as_str),
-                                get(r, "to").and_then(Value::as_str),
-                            )
-                        });
-                        crate::schema::visit_edge_contexts(pairs, cur, |next| {
-                            queue.push((to, next))
-                        });
-                    } else {
-                        queue.push((to, None));
-                    }
+                    push_contexts(&edge_items[index], cur, to, &mut queue);
                 }
             }
         } else {

@@ -81,15 +81,6 @@ pub(crate) struct IngestHistoryArgs {
     pub out: PathBuf,
 }
 
-pub(super) fn run(command: crate::IngestCommand) -> Result<String, Failure> {
-    use crate::IngestCommand;
-    match command {
-        IngestCommand::Coverage(args) => run_ingest_coverage(args),
-        IngestCommand::Profile(args) => run_ingest_profile(args),
-        IngestCommand::History(args) => run_ingest_history(args),
-    }
-}
-
 fn coverage_inputs(args: &IngestCoverageArgs) -> Result<Vec<(Option<&str>, PathBuf)>, Failure> {
     // (test id from the command line, file)
     let mut inputs: Vec<(Option<&str>, PathBuf)> = Vec::new();

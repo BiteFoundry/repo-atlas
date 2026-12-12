@@ -86,8 +86,12 @@ pub(super) enum Command {
         #[arg(long)]
         metrics: Option<PathBuf>,
     },
-    #[command(flatten)]
-    Ingest(IngestCommand),
+    /// 테스트 커버리지를 atlas 함수에 맞춰 커버리지 사이드카(repo-atlas-coverage/1)로 쓴다. mcp --coverage가 읽음
+    IngestCoverage(crate::ingest::IngestCoverageArgs),
+    /// 프로파일(CPU 비율, 샘플 수)을 atlas 함수에 맞춰 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
+    IngestProfile(crate::ingest::IngestProfileArgs),
+    /// 파일 단위 변경 이력(커밋, 줄 수, 작성자, OWNERS)을 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
+    IngestHistory(crate::ingest::IngestHistoryArgs),
     /// 기준 atlas-data와 지금의 Rust나 C/C++ 작업 트리를 비교해 delta(repo-atlas-delta/1)를 쓴다. mcp --delta가 읽음
     Update(update::UpdateArgs),
     /// atlas-data와 빌드 보고서가 품질 기준을 넘는지 검사한다 (CI용). 기준 미달이면 종료 코드 1, 인자나 파일 문제면 2
@@ -332,17 +336,4 @@ pub(super) fn mcp_slots(
         });
     }
     Ok(slots)
-}
-
-#[derive(Subcommand)]
-pub(super) enum IngestCommand {
-    /// 테스트 커버리지를 atlas 함수에 맞춰 커버리지 사이드카(repo-atlas-coverage/1)로 쓴다. mcp --coverage가 읽음
-    #[command(name = "ingest-coverage")]
-    Coverage(crate::ingest::IngestCoverageArgs),
-    /// 프로파일(CPU 비율, 샘플 수)을 atlas 함수에 맞춰 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
-    #[command(name = "ingest-profile")]
-    Profile(crate::ingest::IngestProfileArgs),
-    /// 파일 단위 변경 이력(커밋, 줄 수, 작성자, OWNERS)을 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
-    #[command(name = "ingest-history")]
-    History(crate::ingest::IngestHistoryArgs),
 }
