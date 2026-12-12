@@ -39,6 +39,9 @@ use crate::workspace::ResolvedFeatures;
 use crate::{Ctx, Def, EdgeKind, LIB_KINDS, Role, Site};
 use std::collections::{HashMap, HashSet};
 
+mod logger;
+pub(crate) use logger::logger_edges;
+
 /// A type's last segment and where it is written, without references: `&mut Walker<'_>` → `Walker`.
 fn ty_name(t: &TyRaw) -> Option<(&str, Pos)> {
     match t {
@@ -176,47 +179,7 @@ fn is_log_registration(raw: &str) -> bool {
 fn value_type(ctx: &Ctx, defs: &[Def], doc: usize, from: usize, shape: &Shape) -> Option<String> {
     match shape.without_try() {
         Shape::Ref(inner) => value_type(ctx, defs, doc, from, inner),
-        Shape::Local(pos) => {
-            let d = &ctx.ix.documents[doc];
-            let i = d.local_occ.partition_point(|(q, _, _)| q < pos);
-            if let Some((_, sym, _)) = d.local_occ.get(i).filter(|(q, _, _)| q == pos)
-                && let Some(info) = d.local_info.get(sym)
-            {
-                let written = info.sig.as_deref().and_then(sig_ty);
-                if let Some((n, _)) = written.as_ref().and_then(ty_name_peeled)
-                    && n != "Self"
-                {
-                    return Some(n.to_string());
-                }
-                if info.kind == LocalKind::SelfParam
-                    || info.sig.as_deref().is_some_and(|s| s.contains("Self"))
-                {
-                    let (ty, _) = defs[from].sym.impl_of()?;
-                    return Some(
-                        crate::symbol::short_type(ty)
-                            .rsplit("::")
-                            .next()?
-                            .to_string(),
-                    );
-                }
-                return None;
-            }
-            // A single-segment path that is not a local: a unit struct (`MyLogger`) or a
-            // `static`/`const` item (`&LOGGER`).
-            let raw = ctx.symbol_at(doc, *pos)?;
-            let kind = ctx.ix.kind(raw);
-            if kind == Kind::Type {
-                return symbol_type_name(raw);
-            }
-            if let Some(sig) = ctx.ix.symbols.get(raw).and_then(|i| i.sig.as_deref())
-                && let Some(written) = sig_ty(sig)
-                && let Some((n, _)) = ty_name_peeled(&written)
-                && n != "Self"
-            {
-                return Some(n.to_string());
-            }
-            None
-        }
+        Shape::Local(pos) => local_value_type(ctx, defs, doc, from, pos),
         Shape::Named(pos) => symbol_type_name(ctx.symbol_at(doc, *pos)?),
         Shape::CallPath(pos, arg) => {
             let raw = ctx.symbol_at(doc, *pos)?;
@@ -250,6 +213,48 @@ fn value_type(ctx: &Ctx, defs: &[Def], doc: usize, from: usize, shape: &Shape) -
         }
         _ => None,
     }
+}
+
+fn local_value_type(ctx: &Ctx, defs: &[Def], doc: usize, from: usize, pos: &Pos) -> Option<String> {
+    let d = &ctx.ix.documents[doc];
+    let i = d.local_occ.partition_point(|(q, _, _)| q < pos);
+    if let Some((_, sym, _)) = d.local_occ.get(i).filter(|(q, _, _)| q == pos)
+        && let Some(info) = d.local_info.get(sym)
+    {
+        let written = info.sig.as_deref().and_then(sig_ty);
+        if let Some((n, _)) = written.as_ref().and_then(ty_name_peeled)
+            && n != "Self"
+        {
+            return Some(n.to_string());
+        }
+        if info.kind == LocalKind::SelfParam
+            || info.sig.as_deref().is_some_and(|s| s.contains("Self"))
+        {
+            let (ty, _) = defs[from].sym.impl_of()?;
+            return Some(
+                crate::symbol::short_type(ty)
+                    .rsplit("::")
+                    .next()?
+                    .to_string(),
+            );
+        }
+        return None;
+    }
+    // A single-segment path that is not a local: a unit struct (`MyLogger`) or a
+    // `static`/`const` item (`&LOGGER`).
+    let raw = ctx.symbol_at(doc, *pos)?;
+    let kind = ctx.ix.kind(raw);
+    if kind == Kind::Type {
+        return symbol_type_name(raw);
+    }
+    if let Some(sig) = ctx.ix.symbols.get(raw).and_then(|i| i.sig.as_deref())
+        && let Some(written) = sig_ty(sig)
+        && let Some((n, _)) = ty_name_peeled(&written)
+        && n != "Self"
+    {
+        return Some(n.to_string());
+    }
+    None
 }
 
 /// Workspace implementations of external traits: `(trait_sym, self_ty_sym) -> methods`,
@@ -319,6 +324,129 @@ fn collect_external_impls<'a>(
     }
 }
 
+fn receiver<'a>(call: &'a crate::syntax::Call, free: bool, owners: &[&str]) -> Option<&'a Shape> {
+    if call.method {
+        return call.recv.as_ref();
+    }
+    if free {
+        return call.shapes.first();
+    }
+    // `Trait::m(x, ..)`: `x` is the value only when the path is the trait
+    let by_trait = call.qual.as_ref().is_some_and(|q| {
+        q.qself.is_none()
+            && owners
+                .iter()
+                .any(|o| symbol_type_name(o).is_some_and(|n| n == q.name))
+    });
+    if !by_trait {
+        return None;
+    }
+    call.shapes.first()
+}
+
+fn concrete_type(
+    ctx: &Ctx,
+    defs: &[Def],
+    di: usize,
+    from: usize,
+    at: Pos,
+    shape: &Shape,
+) -> Option<String> {
+    let ty = value_type(ctx, defs, di, from, shape)?;
+    let syn = ctx.syntax[di].as_ref()?;
+    // a type parameter in scope with that name is no workspace type
+    if syn
+        .generics
+        .iter()
+        .any(|g| g.range.contains(at) && g.params.iter().any(|(n, _)| *n == ty))
+    {
+        return None;
+    }
+    Some(ty)
+}
+
+fn document_symbols(d: &crate::index::Document) -> HashSet<&str> {
+    d.refs
+        .iter()
+        .map(|r| &*r.symbol)
+        .chain(d.defs.iter().map(|x| &*x.symbol))
+        .collect()
+}
+
+impl ExternalImpls<'_> {
+    fn methods_for<'a>(
+        &'a self,
+        owner: &'a str,
+        ty: &str,
+        names: &HashSet<&str>,
+    ) -> Option<&'a [usize]> {
+        let syms = self.named.get(&(owner, ty.to_owned()))?;
+        let mut picked = syms.iter().filter(|s| names.contains(**s));
+        let (Some(ty_sym), None) = (picked.next(), picked.next()) else {
+            return None;
+        };
+        self.impls.get(&(owner, *ty_sym)).map(Vec::as_slice)
+    }
+}
+
+fn static_method(ctx: &Ctx, defs: &[Def], call: &crate::syntax::Call, list: &[usize]) -> bool {
+    // a path call to a method without `self` (`From::from(x)`): `x` is no receiver
+    list.iter().any(|&t| {
+        defs[t].sym.method() == Some(call.name.as_str())
+            && !ctx
+                .ix
+                .symbols
+                .get(&defs[t].symbol)
+                .and_then(|x| x.sig.as_deref())
+                .is_some_and(|s| s.contains("self"))
+    })
+}
+
+struct CallbackSite<'a> {
+    from: usize,
+    owners: Vec<&'a str>,
+    free: bool,
+    call: &'a crate::syntax::Call,
+    ty: String,
+}
+
+fn callback_site<'a>(
+    ctx: &'a Ctx<'_>,
+    defs: &[Def],
+    di: usize,
+    r: &crate::index::Ref,
+    skip: &HashSet<(usize, Pos)>,
+    traits: &HashSet<&'a str>,
+    external: &ExternalImpls<'a>,
+) -> Option<CallbackSite<'a>> {
+    if !r.symbol.ends_with(").") || skip.contains(&(di, r.at)) || is_log_registration(&r.symbol) {
+        return None;
+    }
+    // a method of the trait, or a free function of the trait's module (including crate root)
+    let (owners, free): (Vec<&str>, bool) = match call_owner_or_module(&r.symbol) {
+        (Some(owner), None) => (traits.get(owner).into_iter().copied().collect(), false),
+        (None, Some(module)) => (
+            external.modules.get(module).cloned().unwrap_or_default(),
+            true,
+        ),
+        _ => (Vec::new(), false),
+    };
+    if owners.is_empty() {
+        return None;
+    }
+    let from = ctx.enclosing(di, r.at)?;
+    let call = ctx.call_at(di, r.at)?;
+    let ty =
+        receiver(call, free, &owners).and_then(|s| concrete_type(ctx, defs, di, from, r.at, s))?;
+    Some(CallbackSite {
+        from,
+        owners,
+        free,
+        call,
+        ty,
+    })
+}
+
 /// Edges from calls into a library trait to the workspace implementation it calls back.
 pub(crate) fn edges(
     ctx: &Ctx,
@@ -331,15 +459,11 @@ pub(crate) fn edges(
     if has_mono {
         return Vec::new();
     }
-    let ExternalImpls {
-        impls,
-        named,
-        modules,
-    } = collect_external_impls(ctx, defs, members);
-    if impls.is_empty() {
+    let external = collect_external_impls(ctx, defs, members);
+    if external.impls.is_empty() {
         return Vec::new();
     }
-    let traits: HashSet<&str> = impls.keys().map(|(t, _)| *t).collect();
+    let traits: HashSet<&str> = external.impls.keys().map(|(t, _)| *t).collect();
 
     let mut out = Vec::new();
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
@@ -347,101 +471,35 @@ pub(crate) fn edges(
         if skip_doc[di] {
             continue;
         }
-        let Some(syn) = ctx.syntax[di].as_ref() else {
+        if ctx.syntax[di].is_none() {
             continue;
-        };
+        }
         // the symbols this file names, built when a call needs them
         let mut in_doc: Option<HashSet<&str>> = None;
         for r in &d.refs {
-            if !r.symbol.ends_with(").")
-                || skip.contains(&(di, r.at))
-                || is_log_registration(&r.symbol)
-            {
-                continue;
-            }
-            // a method of the trait, or a free function of the trait's module (including crate root)
-            let (owners, free): (Vec<&str>, bool) = match call_owner_or_module(&r.symbol) {
-                (Some(owner), None) => (traits.get(owner).into_iter().copied().collect(), false),
-                (None, Some(module)) => (modules.get(module).cloned().unwrap_or_default(), true),
-                _ => (Vec::new(), false),
-            };
-            if owners.is_empty() {
-                continue;
-            }
-            let Some(from) = ctx.enclosing(di, r.at) else {
+            let Some(CallbackSite {
+                from,
+                owners,
+                free,
+                call,
+                ty,
+            }) = callback_site(ctx, defs, di, r, skip, &traits, &external)
+            else {
                 continue;
             };
-            let i = syn.calls.partition_point(|c| c.at < r.at);
-            let Some(call) = syn.calls.get(i).filter(|c| c.at == r.at) else {
-                continue;
-            };
-            let shape = if call.method {
-                call.recv.as_ref()
-            } else if free {
-                call.shapes.first()
-            } else {
-                // `Trait::m(x, ..)`: `x` is the value only when the path is the trait
-                let by_trait = call.qual.as_ref().is_some_and(|q| {
-                    q.qself.is_none()
-                        && owners
-                            .iter()
-                            .any(|o| symbol_type_name(o).is_some_and(|n| n == q.name))
-                });
-                if !by_trait {
-                    continue;
-                }
-                call.shapes.first()
-            };
-            let Some(ty) = shape.and_then(|s| value_type(ctx, defs, di, from, s)) else {
-                continue;
-            };
-            // a type parameter in scope with that name is no workspace type
-            if syn
-                .generics
-                .iter()
-                .any(|g| g.range.contains(r.at) && g.params.iter().any(|(n, _)| *n == ty))
-            {
-                continue;
-            }
-            let names = in_doc.get_or_insert_with(|| {
-                d.refs
-                    .iter()
-                    .map(|r| &*r.symbol)
-                    .chain(d.defs.iter().map(|x| &*x.symbol))
-                    .collect()
-            });
+            let names = in_doc.get_or_insert_with(|| document_symbols(d));
             let cond = ctx.cond_at(di, r.at, from);
             for owner in owners {
-                let Some(syms) = named.get(&(owner, ty.clone())) else {
+                let Some(list) = external.methods_for(owner, &ty, names) else {
                     continue;
                 };
-                let mut picked = syms.iter().filter(|s| names.contains(**s));
-                let (Some(ty_sym), None) = (picked.next(), picked.next()) else {
-                    continue;
-                };
-                let Some(list) = impls.get(&(owner, *ty_sym)) else {
-                    continue;
-                };
-                if list.contains(&from) {
-                    continue;
-                }
-                // a path call to a method without `self` (`From::from(x)`): `x` is no receiver
-                if !call.method
-                    && !free
-                    && list.iter().any(|&t| {
-                        defs[t].sym.method() == Some(call.name.as_str())
-                            && !ctx
-                                .ix
-                                .symbols
-                                .get(&defs[t].symbol)
-                                .and_then(|x| x.sig.as_deref())
-                                .is_some_and(|s| s.contains("self"))
-                    })
+                if list.contains(&from)
+                    || (!call.method && !free && static_method(ctx, defs, call, list))
                 {
                     continue;
                 }
                 for &to in list {
-                    if to != from && seen.insert((from, to)) {
+                    if seen.insert((from, to)) {
                         out.push((
                             from,
                             Site {
@@ -459,422 +517,4 @@ pub(crate) fn edges(
         }
     }
     out
-}
-
-/// A product logger registration (`log::set_boxed_logger` / `log::set_logger` / `set_logger_racy`).
-struct LoggerReg {
-    reg_fn: usize,
-    log_fn: usize,
-    impl_methods: Vec<usize>,
-}
-
-/// A workspace binary target with its `main` function and the set of product functions reachable
-/// from it before logger emission edges are added.
-struct BinProg {
-    main_fn: usize,
-    pkg_idx: usize,
-    target_idx: usize,
-    reach: HashSet<usize>,
-}
-
-fn log_emission_via(raw: &str) -> Option<(String, bool)> {
-    let sym = log_symbol(raw)?;
-    match sym.descriptors.as_slice() {
-        [.., Desc::Macro(m)]
-            if matches!(
-                m.as_str(),
-                "error" | "warn" | "info" | "debug" | "trace" | "log"
-            ) =>
-        {
-            Some((format!("log::{m}!"), false))
-        }
-        [Desc::Type(t), Desc::Method(m, _)] if t == "Log" && m == "log" => {
-            Some(("log::logger".into(), true))
-        }
-        _ => None,
-    }
-}
-
-fn is_non_lib_target(ctx: &Ctx, doc: usize) -> Option<(usize, usize)> {
-    let (pkg_idx, target_idx) = ctx.target_of_doc(doc)?;
-    let t = &ctx.ws.packages[pkg_idx].targets[target_idx];
-    let is_lib = t.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str()));
-    (!is_lib).then_some((pkg_idx, target_idx))
-}
-
-fn transitive_pkg_deps<'a>(ctx: &'a Ctx<'a>) -> HashMap<&'a str, HashSet<&'a str>> {
-    let mut deps_map: HashMap<&str, &[String]> = HashMap::new();
-    for p in &ctx.ws.packages {
-        let Some(d) = p.deps.as_deref() else {
-            return HashMap::new();
-        };
-        deps_map.insert(p.name.as_str(), d);
-    }
-    let mut out = HashMap::with_capacity(ctx.ws.packages.len());
-    for p in &ctx.ws.packages {
-        let mut seen: HashSet<&str> = HashSet::from([p.name.as_str()]);
-        let mut stack = vec![p.name.as_str()];
-        while let Some(cur) = stack.pop() {
-            for dep in deps_map.get(cur).into_iter().flat_map(|v| v.iter()) {
-                if seen.insert(dep.as_str()) {
-                    stack.push(dep.as_str());
-                }
-            }
-        }
-        out.insert(p.name.as_str(), seen);
-    }
-    out
-}
-
-/// `fns` is `[emit_fn, reg_fn, log_fn]`.
-fn compatible_in_bin(
-    ctx: &Ctx,
-    bin: &BinProg,
-    fns: [usize; 3],
-    resolved: Option<&ResolvedFeatures>,
-    target_cfg: Option<&TargetCfg>,
-    pkg_deps: &HashMap<&str, HashSet<&str>>,
-) -> bool {
-    let defs = ctx.defs;
-    for f in fns {
-        if let Some((fp, ft)) = is_non_lib_target(ctx, defs[f].doc)
-            && (fp != bin.pkg_idx || ft != bin.target_idx)
-        {
-            return false;
-        }
-    }
-    let bin_pkg = ctx.ws.packages[bin.pkg_idx].name.as_str();
-    if let Some(res) = resolved {
-        let Some(prog) = res
-            .per_program
-            .iter()
-            .find(|p| p.unit == (bin.pkg_idx, bin.target_idx))
-        else {
-            return false;
-        };
-        for f in std::iter::once(bin.main_fn).chain(fns) {
-            let pkg = defs[f].sym.package.as_str();
-            if !prog.linked.contains(pkg) {
-                return false;
-            }
-            let c = CfgContext {
-                test: false,
-                features: prog.features.get(pkg),
-                target: target_cfg,
-            };
-            if defs[f].cfg.eval(&c) == Tri::False {
-                return false;
-            }
-        }
-        true
-    } else if let Some(linked) = pkg_deps.get(bin_pkg) {
-        fns.iter()
-            .all(|&f| linked.contains(defs[f].sym.package.as_str()))
-    } else {
-        true
-    }
-}
-
-/// `fns` is `[emit_fn, reg_fn, log_fn]`.
-fn compatible_any_program(
-    ctx: &Ctx,
-    fns: [usize; 3],
-    resolved: Option<&ResolvedFeatures>,
-    target_cfg: Option<&TargetCfg>,
-    pkg_deps: &HashMap<&str, HashSet<&str>>,
-    dev_only: &HashSet<&str>,
-) -> bool {
-    let defs = ctx.defs;
-    let mut non_lib: Option<(usize, usize)> = None;
-    for f in fns {
-        if let Some(t) = is_non_lib_target(ctx, defs[f].doc) {
-            if non_lib.is_some_and(|prev| prev != t) {
-                return false;
-            }
-            non_lib = Some(t);
-        }
-    }
-    let required_root = non_lib.map(|(p, _)| ctx.ws.packages[p].name.as_str());
-    if let Some(res) = resolved {
-        res.per_program.iter().any(|prog| {
-            if non_lib.is_some_and(|unit| prog.unit != unit) {
-                return false;
-            }
-            fns.iter().all(|&f| {
-                let pkg = defs[f].sym.package.as_str();
-                if !prog.linked.contains(pkg) {
-                    return false;
-                }
-                let c = CfgContext {
-                    test: false,
-                    features: prog.features.get(pkg),
-                    target: target_cfg,
-                };
-                defs[f].cfg.eval(&c) != Tri::False
-            })
-        })
-    } else if !pkg_deps.is_empty() {
-        ctx.ws
-            .packages
-            .iter()
-            .filter(|p| !dev_only.contains(p.name.as_str()))
-            .any(|p| {
-                if required_root.is_some_and(|r| p.name != r) {
-                    return false;
-                }
-                pkg_deps.get(p.name.as_str()).is_some_and(|linked| {
-                    fns.iter()
-                        .all(|&f| linked.contains(defs[f].sym.package.as_str()))
-                })
-            })
-    } else {
-        true
-    }
-}
-
-/// Connects product `log` emissions (`log::info!`, `log::error!`, …, and `log::logger().log(..)`)
-/// to the `Log::log` implementation registered in the same product execution scope.
-///
-/// Edges are inferred `dyn` (runtime registration success and active log level determine whether
-/// `Log::log` runs). Registration alone never emits an edge, and normal emission never connects
-/// to `Log::flush`.
-pub(crate) fn logger_edges(
-    ctx: &Ctx,
-    members: &HashSet<&str>,
-    skip_doc: &[bool],
-    skip: &HashSet<(usize, Pos)>,
-    out: &[Vec<Site>],
-    resolved: Option<&ResolvedFeatures>,
-    target_cfg: Option<&TargetCfg>,
-) -> Vec<(usize, Site)> {
-    let defs = ctx.defs;
-    let ExternalImpls { impls, named, .. } = collect_external_impls(ctx, defs, members);
-    let log_traits: Vec<&str> = impls
-        .keys()
-        .map(|(t, _)| *t)
-        .filter(|t| is_log_trait(t))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    if log_traits.is_empty() {
-        return Vec::new();
-    }
-
-    // 1. Find every product registration (`log::set_boxed_logger` / `set_logger` / `set_logger_racy`).
-    let mut regs: Vec<LoggerReg> = Vec::new();
-    let mut seen_reg: HashSet<(usize, usize)> = HashSet::new();
-    for (di, d) in ctx.ix.documents.iter().enumerate() {
-        if skip_doc[di] {
-            continue;
-        }
-        let Some(syn) = ctx.syntax[di].as_ref() else {
-            continue;
-        };
-        let mut in_doc: Option<HashSet<&str>> = None;
-        for r in &d.refs {
-            if !is_log_registration(&r.symbol) || skip.contains(&(di, r.at)) {
-                continue;
-            }
-            let Some(reg_fn) = ctx
-                .enclosing(di, r.at)
-                .filter(|&i| defs[i].role == Role::Graph)
-            else {
-                continue;
-            };
-            let i = syn.calls.partition_point(|c| c.at < r.at);
-            let Some(call) = syn.calls.get(i).filter(|c| c.at == r.at) else {
-                continue;
-            };
-            let Some(ty) = call
-                .shapes
-                .first()
-                .and_then(|s| value_type(ctx, defs, di, reg_fn, s))
-            else {
-                continue;
-            };
-            if syn
-                .generics
-                .iter()
-                .any(|g| g.range.contains(r.at) && g.params.iter().any(|(n, _)| *n == ty))
-            {
-                continue;
-            }
-            let names = in_doc.get_or_insert_with(|| {
-                d.refs
-                    .iter()
-                    .map(|r| &*r.symbol)
-                    .chain(d.defs.iter().map(|x| &*x.symbol))
-                    .collect()
-            });
-            for &owner in &log_traits {
-                let Some(syms) = named.get(&(owner, ty.clone())) else {
-                    continue;
-                };
-                let mut picked = syms.iter().filter(|s| names.contains(**s));
-                let ty_sym = match (picked.next(), picked.next()) {
-                    (Some(&s), None) => s,
-                    (None, None) if syms.len() == 1 => syms[0],
-                    _ => continue,
-                };
-                let Some(list) = impls.get(&(owner, ty_sym)) else {
-                    continue;
-                };
-                let Some(&log_fn) = list.iter().find(|&&m| defs[m].sym.method() == Some("log"))
-                else {
-                    continue;
-                };
-                if seen_reg.insert((reg_fn, log_fn)) {
-                    regs.push(LoggerReg {
-                        reg_fn,
-                        log_fn,
-                        impl_methods: list.clone(),
-                    });
-                }
-            }
-        }
-    }
-    if regs.is_empty() {
-        return Vec::new();
-    }
-
-    // 2. Collect binary program roots and what each binary reaches.
-    let mut bins: Vec<BinProg> = Vec::new();
-    for (pkg_idx, pkg) in ctx.ws.packages.iter().enumerate() {
-        for (target_idx, t) in pkg.targets.iter().enumerate() {
-            if !t.kind.iter().any(|k| k == "bin") {
-                continue;
-            }
-            let Some(main_fn) = (0..defs.len()).find(|&i| {
-                defs[i].role == Role::Graph
-                    && ctx.ix.documents[defs[i].doc].path == t.src_path
-                    && defs[i].symbol.ends_with(" main().")
-            }) else {
-                continue;
-            };
-            let mut reach = HashSet::from([main_fn]);
-            let mut stack = vec![main_fn];
-            while let Some(u) = stack.pop() {
-                for s in &out[u] {
-                    if defs[s.to].role == Role::Graph && reach.insert(s.to) {
-                        stack.push(s.to);
-                    }
-                }
-            }
-            bins.push(BinProg {
-                main_fn,
-                pkg_idx,
-                target_idx,
-                reach,
-            });
-        }
-    }
-
-    let pkg_deps = transitive_pkg_deps(ctx);
-    let dev_only = ctx.ws.dev_only_crates();
-
-    // 3. Connect product `log` emissions to registered loggers in the same program.
-    let mut edges_out: Vec<(usize, Site)> = Vec::new();
-    let mut seen_site: HashSet<(usize, usize, Option<crate::SiteCond>)> = HashSet::new();
-    for (di, d) in ctx.ix.documents.iter().enumerate() {
-        if skip_doc[di] {
-            continue;
-        }
-        let syn = ctx.syntax[di].as_ref();
-        for r in &d.refs {
-            if skip.contains(&(di, r.at)) {
-                continue;
-            }
-            let Some((via, is_trait_call)) = log_emission_via(&r.symbol) else {
-                continue;
-            };
-            let Some(emit_fn) = ctx
-                .enclosing(di, r.at)
-                .filter(|&i| defs[i].role == Role::Graph)
-            else {
-                continue;
-            };
-            // For `Log::log` calls, skip calls with a known concrete workspace receiver
-            // (`callback::edges` handles direct trait calls on a concrete value).
-            if is_trait_call
-                && let Some(syn) = syn
-                && let i = syn.calls.partition_point(|c| c.at < r.at)
-                && let Some(call) = syn.calls.get(i).filter(|c| c.at == r.at)
-            {
-                let shape = if call.method {
-                    call.recv.as_ref()
-                } else {
-                    call.shapes.first()
-                };
-                if shape
-                    .and_then(|s| value_type(ctx, defs, di, emit_fn, s))
-                    .is_some()
-                {
-                    continue;
-                }
-            }
-            let cond = ctx.cond_at(di, r.at, emit_fn);
-            let emit_bins: Vec<usize> = bins
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.reach.contains(&emit_fn))
-                .map(|(idx, _)| idx)
-                .collect();
-
-            for reg in &regs {
-                if reg.log_fn == emit_fn || reg.impl_methods.contains(&emit_fn) {
-                    continue;
-                }
-                let in_same_program = if !bins.is_empty() {
-                    if !emit_bins.is_empty() {
-                        emit_bins.iter().any(|&bi| {
-                            bins[bi].reach.contains(&reg.reg_fn)
-                                && compatible_in_bin(
-                                    ctx,
-                                    &bins[bi],
-                                    [emit_fn, reg.reg_fn, reg.log_fn],
-                                    resolved,
-                                    target_cfg,
-                                    &pkg_deps,
-                                )
-                        })
-                    } else {
-                        bins.iter().any(|b| {
-                            b.reach.contains(&reg.reg_fn)
-                                && compatible_in_bin(
-                                    ctx,
-                                    b,
-                                    [emit_fn, reg.reg_fn, reg.log_fn],
-                                    resolved,
-                                    target_cfg,
-                                    &pkg_deps,
-                                )
-                        })
-                    }
-                } else {
-                    compatible_any_program(
-                        ctx,
-                        [emit_fn, reg.reg_fn, reg.log_fn],
-                        resolved,
-                        target_cfg,
-                        &pkg_deps,
-                        &dev_only,
-                    )
-                };
-                if in_same_program && seen_site.insert((emit_fn, reg.log_fn, cond.clone())) {
-                    edges_out.push((
-                        emit_fn,
-                        Site {
-                            to: reg.log_fn,
-                            kind: EdgeKind::Dyn,
-                            cond: cond.clone(),
-                            via: Some(via.clone()),
-                            inferred: true,
-                            site: None,
-                        },
-                    ));
-                }
-            }
-        }
-    }
-    edges_out
 }

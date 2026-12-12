@@ -1,4 +1,6 @@
-fn analyze_workspace_params_full_scan<'a>(
+use super::*;
+
+pub(super) fn analyze_workspace_params_full_scan<'a>(
     ctx: &'a Ctx<'a>,
     skip_doc: &[bool],
     impls: &crate::TraitImpls<'a>,
