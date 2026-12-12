@@ -1,0 +1,225 @@
+use crate::parse::Scope;
+use crate::targets::top_folder;
+use crate::{Merged, Targets, cut_lines};
+use std::collections::{BTreeSet, HashMap};
+
+/// The directory segments two paths share.
+pub(super) fn shared_dirs(a: &str, b: &str) -> usize {
+    let a: Vec<&str> = a.split('/').collect();
+    let b: Vec<&str> = b.split('/').collect();
+    a[..a.len().saturating_sub(1)]
+        .iter()
+        .zip(&b[..b.len().saturating_sub(1)])
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Where a call is, as far as its resolver knows: the caller's file, its unit (when the
+/// definitions' units are known too) and its target.
+pub(crate) struct Near<'a> {
+    pub file: Option<&'a str>,
+    pub unit: Option<usize>,
+    pub target: Option<usize>,
+}
+
+/// The definition a call reaches among `list`, which share a USR: one in the caller's file and
+/// unit (or, with no unit, its target), then one in its file or unit, one its target may own,
+/// one a target it links (`linked`) may own, else the first. `file`, `units` and `owners`
+/// give a definition's file, units and possible targets.
+pub(crate) fn pick_definition<'f>(
+    list: &[usize],
+    near: &Near,
+    linked: &[BTreeSet<usize>],
+    file: impl Fn(usize) -> &'f str,
+    units: impl Fn(usize) -> &'f [usize],
+    owners: impl Fn(usize) -> Vec<usize>,
+) -> Option<usize> {
+    if let [one] = list {
+        return Some(*one);
+    }
+    let same_file = |i| near.file == Some(file(i));
+    let same_unit = |i| near.unit.is_some_and(|u| units(i).contains(&u));
+    let same_target = |i| near.target.is_some_and(|t| owners(i).contains(&t));
+    let same_place = |i| match near.unit {
+        Some(_) => same_unit(i),
+        None => same_target(i),
+    };
+    let links = near.target.and_then(|t| linked.get(t));
+    let find = |p: &dyn Fn(usize) -> bool| list.iter().copied().find(|&i| p(i));
+    find(&|i| same_file(i) && same_place(i))
+        .or_else(|| find(&|i| same_file(i) || same_unit(i)))
+        .or_else(|| find(&same_target))
+        .or_else(|| find(&|i| links.is_some_and(|l| owners(i).iter().any(|t| l.contains(t)))))
+        .or(list.first().copied())
+}
+
+/// Sorts the merged functions by file and start and gives each its code; functions whose text
+/// cannot be cut are left out. The functions of a file are next to each other then, so each file
+/// is read and split into lines once (17-2: splitting it again for each of its functions was
+/// most of this step). Returns the codes and each function's index before.
+pub(super) fn cut_code(
+    merged: &mut Vec<Merged>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<String>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..merged.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (am, bm) = (&merged[a], &merged[b]);
+        (am.def.file.as_str(), am.def.start, &am.units).cmp(&(
+            bm.def.file.as_str(),
+            bm.def.start,
+            &bm.units,
+        ))
+    });
+    let mut codes: Vec<String> = Vec::with_capacity(merged.len());
+    let mut kept = Vec::with_capacity(merged.len());
+    for run in order.chunk_by(|&a, &b| merged[a].def.file == merged[b].def.file) {
+        let Some(text) = read(&merged[run[0]].def.file) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        for &k in run {
+            if let Some(c) = cut_lines(&lines, merged[k].def.start, merged[k].def.end) {
+                codes.push(c);
+                kept.push(k);
+            }
+        }
+    }
+    let mut slots: Vec<Option<Merged>> = std::mem::take(merged).into_iter().map(Some).collect();
+    merged.extend(kept.iter().filter_map(|&k| slots[k].take()));
+    (codes, kept)
+}
+
+/// Give each function its file's target or, for a header, the nearest source target; headers
+/// outside any target's directory (and all headers in folder mode) use their own top folder so
+/// IDs do not shift with the set of translation units (A7).
+pub(super) fn function_targets(
+    targets: &mut Targets,
+    scope: &Scope,
+    merged: &[Merged],
+    unit_targets: &[Option<usize>],
+    top: &str,
+) -> Vec<usize> {
+    // C3-3: each target's sources made relative once, and the nearness of a target to a file
+    // worked out once (a header's functions are many, and each was read by many units)
+    let cmake_count = targets.list.len();
+    let rel_sources: Vec<Vec<String>> = if targets.from_cmake {
+        targets
+            .list
+            .iter()
+            .map(|t| t.sources.iter().filter_map(|s| scope.relative(s)).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut header_owner: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(merged.len());
+    for m in merged {
+        let f = &m.def.file;
+        if let Some(ts) = targets.by_file.get(f) {
+            if let Some(t) = m
+                .units
+                .iter()
+                .find_map(|&u| unit_targets[u].filter(|t| ts.contains(t)))
+            {
+                out.push(t);
+                continue;
+            }
+            if let Some(&t) = ts.first() {
+                out.push(t);
+                continue;
+            }
+        }
+        if !targets.from_cmake {
+            let folder = top_folder(f, top);
+            out.push(targets.ensure_folder_target(folder));
+            continue;
+        }
+        if let Some(&t) = header_owner.get(f.as_str()) {
+            out.push(t);
+            continue;
+        }
+        let nearest = rel_sources
+            .iter()
+            .enumerate()
+            .take(cmake_count)
+            .filter(|(t, _)| targets.list[*t].kind != "INTERFACE_LIBRARY")
+            .map(|(t, sources)| {
+                let near = sources.iter().map(|s| shared_dirs(s, f)).max().unwrap_or(0);
+                (near, std::cmp::Reverse(targets.list[t].name.as_str()), t)
+            })
+            .max();
+        let owner = match nearest {
+            Some((near, _, t)) if near > 0 => t,
+            _ => targets.ensure_folder_target(top_folder(f, top)),
+        };
+        header_owner.insert(f.clone(), owner);
+        out.push(owner);
+    }
+    out
+}
+
+/// The functions' ids: target::namespace::class::name; overloads get their parameter types,
+/// then a repeated id the file, then #2, #3.
+pub(super) fn function_ids(
+    merged: &[Merged],
+    target_of: &[usize],
+    targets: &Targets,
+) -> Vec<String> {
+    let base_ids: Vec<String> = merged
+        .iter()
+        .zip(target_of)
+        .map(|(m, &t)| {
+            let mut parts = vec![targets.list[t].name.clone()];
+            parts.extend(m.def.scope.iter().cloned());
+            parts.push(m.def.name.clone());
+            parts.join("::")
+        })
+        .collect();
+    let mut ids = base_ids.clone();
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, b) in base_ids.iter().enumerate() {
+        groups.entry(b.as_str()).or_default().push(i);
+    }
+    for list in groups.values() {
+        if list.len() < 2 {
+            continue;
+        }
+        let first = &merged[list[0]].def.params;
+        if list.iter().any(|&i| &merged[i].def.params != first) {
+            for &i in list {
+                ids[i] = format!("{}{}", base_ids[i], merged[i].def.params);
+            }
+        }
+    }
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for id in &ids {
+        *count.entry(id.clone()).or_default() += 1;
+    }
+    for (i, id) in ids.iter_mut().enumerate() {
+        if count[id.as_str()] > 1 {
+            *id = format!("{id}@{}", merged[i].def.file);
+        }
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for id in ids.iter_mut() {
+        let n = seen.entry(id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            *id = format!("{id}#{n}");
+        }
+    }
+    ids
+}
+
+/// The merged functions and where they belong, which the steps after the ids look up.
+pub(super) struct Placed<'a> {
+    pub(super) merged: &'a [Merged],
+    /// merged function → target
+    pub(super) target_of: &'a [usize],
+    /// unit → representative target
+    pub(super) unit_targets: &'a [Option<usize>],
+    /// unit → all owning targets of that compile variant
+    pub(super) unit_owners: &'a [Vec<usize>],
+    pub(super) ids: &'a [String],
+    pub(super) targets: &'a Targets,
+}

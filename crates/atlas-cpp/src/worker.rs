@@ -1,0 +1,278 @@
+use crate::parse::{Scope, Tu, Unit};
+use crate::report::current_peak_rss_bytes;
+use crate::{WorkerCommand, cache, lock, parse, pch};
+use anyhow::{Context, bail};
+use serde::Serialize;
+
+/// The last line of a worker process that knows its peak memory (Linux), after its results.
+#[derive(Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WorkerMeta {
+    pub(super) worker_peak_rss_bytes: u64,
+}
+
+pub(super) fn worker_meta_line(line: &str) -> Option<u64> {
+    let meta: WorkerMeta = serde_json::from_str(line).ok()?;
+    Some(meta.worker_peak_rss_bytes)
+}
+
+/// Parses `units` in this process and hands each result to `done` in their order.
+fn parse_here(scope: &Scope, units: &[Unit], done: cache::Done) -> anyhow::Result<()> {
+    let _guard = lock();
+    let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    for (i, u) in units.iter().enumerate() {
+        done(i, parser.parse(u, scope));
+    }
+    Ok(())
+}
+
+/// The work of one parsing process, a unit at a time (C3-3): the first line of `input` is the
+/// [`Scope`] as JSON, every next line a [`Unit`]; for each unit one line with its [`Tu`] goes to
+/// `output` as soon as it is parsed. Ends at the end of `input`, where the peak memory is known
+/// (Linux) with one last line: `{"workerPeakRssBytes": bytes}` (B4).
+pub fn worker_lines(
+    input: impl std::io::BufRead,
+    mut output: impl std::io::Write,
+) -> anyhow::Result<()> {
+    let _guard = lock();
+    let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    // a result is written whole with one write, not in the pieces the JSON writer makes
+    let mut buf: Vec<u8> = Vec::new();
+    let mut lines = input.lines();
+    let scope: Scope = match lines.next() {
+        Some(l) => serde_json::from_str(&l.context("작업 읽기")?).context("작업 형식")?,
+        None => return Ok(()),
+    };
+    for line in lines {
+        let line = line.context("작업 읽기")?;
+        if line.is_empty() {
+            continue;
+        }
+        let unit: Unit = serde_json::from_str(&line).context("작업 형식")?;
+        let tu = parser.parse(&unit, &scope);
+        buf.clear();
+        serde_json::to_writer(&mut buf, &tu)?;
+        drop(tu);
+        buf.push(b'\n');
+        output.write_all(&buf)?;
+        output.flush().context("결과 쓰기")?;
+    }
+    if let Some(worker_peak_rss_bytes) = current_peak_rss_bytes() {
+        let meta = WorkerMeta {
+            worker_peak_rss_bytes,
+        };
+        writeln!(output, "{}", serde_json::to_string(&meta)?).context("결과 쓰기")?;
+        output.flush().context("결과 쓰기")?;
+    }
+    Ok(())
+}
+
+/// Parses `units` in `jobs` worker processes. The processes take the units from one queue: the 64
+/// largest source files first, so that one slow process does not hold up the end (C3-3), then the
+/// others in their order, so that few results wait for the ones before them (`InOrder`); a result
+/// is read as soon as its unit is parsed and handed to `done` (by the unit's index, in the order
+/// the results come) on this thread while the processes go on. Which process parses a unit does
+/// not change its result. A unit joins the queue when its PCH is built, or at once (pch.rs).
+/// Gives the largest peak memory the worker processes told of (Linux), in bytes.
+pub(super) fn parse_all(
+    scope: &Scope,
+    units: &[Unit],
+    jobs: usize,
+    worker: Option<&WorkerCommand>,
+    done: cache::Done,
+) -> anyhow::Result<Option<u64>> {
+    let jobs = jobs.clamp(1, units.len().max(1));
+    let Some(start) = worker.filter(|_| jobs > 1) else {
+        let pch = pch::prepare(units, scope);
+        parse_here(scope, pch.units.as_ref(), &mut |i, mut tu| {
+            pch.includes(i, &mut tu.includes);
+            done(i, tu);
+        })?;
+        return Ok(None);
+    };
+    let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(size(&units[i])), i));
+    let top = order.len().min(64);
+    order[top..].sort_unstable();
+    let mut rank = vec![0; units.len()];
+    for (r, &i) in order.iter().enumerate() {
+        rank[i] = r;
+    }
+    let queue = std::sync::Mutex::new(Queue {
+        ready: std::collections::VecDeque::new(),
+        pending_producers: 1,
+        stop: false,
+    });
+    let cv = std::sync::Condvar::new();
+    let publish = |lot: &[usize], pch: Option<PchPatch>| {
+        let mut lot = lot.to_vec();
+        lot.sort_unstable_by_key(|&i| rank[i]);
+        let mut q = queue.lock().unwrap();
+        q.ready.extend(lot.into_iter().map(|i| (i, pch.clone())));
+        cv.notify_all();
+    };
+    let take = || {
+        let mut q = queue.lock().unwrap();
+        while !q.stop && q.ready.is_empty() && q.pending_producers > 0 {
+            q = cv.wait(q).unwrap();
+        }
+        if q.stop { None } else { q.ready.pop_front() }
+    };
+    // results handed on: each unit's comes once
+    let mut got = 0;
+    let scope_line = serde_json::to_string(scope)?;
+    let (queue, cv, take, scope_line) = (&queue, &cv, &take, &scope_line);
+    // the threads that talk to the processes decode the results and send them here: `done`
+    // (the parse cache's store) runs on this thread, one result at a time, as in a build
+    // without processes
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Tu)>();
+    let (results, built) = std::thread::scope(|s| {
+        let producer = s.spawn(|| {
+            let _producing = ProducerGuard(queue, cv);
+            pch::build(units, scope, &publish)
+        });
+        let handles: Vec<_> = (0..jobs)
+            .map(|_| {
+                let tx = tx.clone();
+                let put = move |i: usize, tu: Tu| {
+                    // the receiver lives until every thread has ended
+                    let _ = tx.send((i, tu));
+                };
+                s.spawn(move || {
+                    let r = run_worker(start, scope_line, units, take, &put);
+                    if r.is_err() {
+                        queue.lock().unwrap().stop = true;
+                        cv.notify_all();
+                    }
+                    r
+                })
+            })
+            .collect();
+        drop(tx);
+        for (i, tu) in rx {
+            done(i, tu);
+            got += 1;
+        }
+        let results: Vec<anyhow::Result<Option<u64>>> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| bail!("파싱 스레드가 멈춤")))
+            .collect();
+        (results, producer.join())
+    });
+    let mut peak = None;
+    for r in results {
+        peak = peak.max(r?);
+    }
+    // owns the PCHs' folder: every process has ended
+    let _pch = built.unwrap_or_else(|e| std::panic::resume_unwind(e));
+    if got < units.len() {
+        bail!("파싱 프로세스의 결과가 모자람");
+    }
+    Ok(peak)
+}
+
+/// A unit's PCH in a worker process: `pch::Pch`, shared by the units it serves.
+type PchPatch = std::sync::Arc<pch::Pch>;
+
+/// The units ready for a worker process, with their PCHs, and whether more may come.
+struct Queue {
+    ready: std::collections::VecDeque<(usize, Option<PchPatch>)>,
+    pending_producers: usize,
+    stop: bool,
+}
+
+/// Ends a producer's part in the queue however it ends, so that no process waits for it.
+struct ProducerGuard<'a>(&'a std::sync::Mutex<Queue>, &'a std::sync::Condvar);
+
+impl Drop for ProducerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().pending_producers -= 1;
+        self.1.notify_all();
+    }
+}
+
+/// One worker process: gives it units from `take` one at a time, each with its PCH if it has one,
+/// and hands each result to `put` before it takes the next. Gives the peak memory the process
+/// told of when its input ended, if it did.
+fn run_worker(
+    start: &WorkerCommand,
+    scope_line: &str,
+    units: &[Unit],
+    take: &dyn Fn() -> Option<(usize, Option<PchPatch>)>,
+    put: &dyn Fn(usize, Tu),
+) -> anyhow::Result<Option<u64>> {
+    use std::io::{BufRead, Read};
+    let profile = std::env::var_os("ATLAS_CPP_PROFILE").is_some();
+    let mut child = start()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(if profile {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::piped()
+        })
+        .spawn()
+        .context("파싱 프로세스 실행 실패")?;
+    // the process's messages, kept for when it fails
+    let log = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = e.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut stdin = child.stdin.take().context("stdin")?;
+    let mut stdout = std::io::BufReader::new(child.stdout.take().context("stdout")?);
+    let worked = exchange(&mut stdin, &mut stdout, scope_line, units, take, put);
+    drop(stdin);
+    let mut meta = String::new();
+    if worked.is_ok() {
+        let _ = stdout.read_line(&mut meta);
+    }
+    let status = child.wait().context("파싱 프로세스")?;
+    let log = log
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    if !status.success() || worked.is_err() {
+        let tail: Vec<&str> = log.lines().rev().take(10).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        let why = worked.err().map(|e| format!("{e:#}\n")).unwrap_or_default();
+        bail!("파싱 프로세스 실패 ({status})\n{why}{}", tail.join("\n"));
+    }
+    Ok(worker_meta_line(&meta))
+}
+
+fn exchange(
+    stdin: &mut impl std::io::Write,
+    stdout: &mut impl std::io::BufRead,
+    scope_line: &str,
+    units: &[Unit],
+    take: &dyn Fn() -> Option<(usize, Option<PchPatch>)>,
+    put: &dyn Fn(usize, Tu),
+) -> anyhow::Result<()> {
+    writeln!(stdin, "{scope_line}").context("작업 쓰기")?;
+    let mut line = String::new();
+    while let Some((i, patch)) = take() {
+        let mut unit = std::borrow::Cow::Borrowed(&units[i]);
+        if let Some(pch) = &patch {
+            pch::use_pch(&mut unit.to_mut().args, pch);
+        }
+        writeln!(stdin, "{}", serde_json::to_string(&unit)?).context("작업 쓰기")?;
+        stdin.flush().context("작업 쓰기")?;
+        line.clear();
+        if stdout.read_line(&mut line).context("파싱 프로세스 출력")? == 0 {
+            bail!(
+                "파싱 프로세스가 {}의 결과 없이 끝남",
+                units[i].file.display()
+            );
+        }
+        let mut tu: Tu = serde_json::from_str(&line).context("파싱 프로세스 출력 형식")?;
+        if let Some((_, _, temp_dir, deps)) = patch.as_deref() {
+            pch::apply_includes(temp_dir, deps, &mut tu.includes);
+        }
+        put(i, tu);
+    }
+    Ok(())
+}

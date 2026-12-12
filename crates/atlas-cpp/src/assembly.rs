@@ -1,0 +1,782 @@
+use crate::direct::{Site, direct_sites, edge_list, populate_dyn_candidates};
+use crate::gather::{Gather, production_first};
+use crate::mono::{IrInput, merge_mono_ir};
+use crate::parse::{FnKind, Scope, Sites, Tu, Unit};
+use crate::placement::{Placed, cut_code, function_ids, function_targets};
+use crate::records::{
+    RecordInput, dep_hashes, display_names, function_records, hub_threshold, ref_index, sem_hash_of,
+};
+use crate::report::{ERRORS_KEPT, ratio, report_sites};
+use crate::targets::compile_config_of;
+use crate::{
+    BuildReport, IrSkipped, Laps, Options, Targets, cli, context, doc_comment, http, indirect,
+    member_ptr, parse, py_bridge, tcl_bridge, tests_api,
+};
+use atlas_common::config::Config;
+use atlas_model::schema::{
+    Atlas, Base, Command, Crate, Edge, EdgeContext, Function, Policy, RefIndex, Repo, SnapshotMeta,
+    Test,
+};
+use indexmap::IndexMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+/// The repository record. The one place a `Repo` is made, so the language field of the data
+/// (`repo.lang`, C1-3) is one line here once atlas-model has it.
+fn repo_record(base: &Repo, config: &Config, lang: &str) -> Repo {
+    let mut repo = base.clone();
+    repo.lang = Some(lang.into());
+    if let Some(n) = &config.repo.name {
+        repo.name = n.clone();
+    }
+    repo.badge = config.repo.badge.clone().or(repo.badge);
+    repo.version = config.repo.version.clone().or(repo.version);
+    repo
+}
+
+fn default_policy() -> Policy {
+    Policy {
+        full_run_paths: vec![
+            r"(^|/)(CMakeLists\.txt|Makefile|meson\.build|configure\.ac|vcpkg\.json|conanfile\.(txt|py))$".into(),
+            r"\.cmake$".into(),
+            r"\.proto$".into(),
+        ],
+        full_run_label: Some("CMakeLists.txt, *.cmake, Makefile, meson.build, vcpkg, conan, .proto".into()),
+    }
+}
+
+/// One command per graph `main`, named after its executable target, else its top folder when
+/// that has one `main`, else its file; and (main, program name) for the CLI commands.
+fn program_commands(p: &Placed, c2: &tests_api::Found) -> (Vec<Command>, Vec<(usize, String)>) {
+    let mains: Vec<usize> = p
+        .merged
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| {
+            m.def.name == "main"
+                && m.def.scope.is_empty()
+                && m.def.kind == FnKind::Function
+                && c2.graph(*i)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut per_target: HashMap<usize, usize> = HashMap::new();
+    for &i in &mains {
+        *per_target.entry(p.target_of[i]).or_default() += 1;
+    }
+    let mut commands: Vec<Command> = Vec::new();
+    let mut bins: Vec<(usize, String)> = Vec::new();
+    for &i in &mains {
+        let d = &p.merged[i].def;
+        let t = &p.targets.list[p.target_of[i]];
+        // the program's name: its executable target's, else its file's (`src/ninja.cc` → ninja),
+        // or the folder's for a `main.c` (`app/main.cpp` → app). The label and the CLI paths
+        // (C2-3) both start with it (C3-2)
+        let path = Path::new(&d.file);
+        let stem = path
+            .file_stem()
+            .map_or_else(|| d.file.clone(), |s| s.to_string_lossy().into_owned());
+        let file_name = match path.parent().and_then(|p| p.file_name()) {
+            Some(dir) if stem == "main" => dir.to_string_lossy().into_owned(),
+            _ => stem,
+        };
+        let one = per_target[&p.target_of[i]] == 1;
+        let label = if t.executable && one {
+            t.name.clone()
+        } else {
+            file_name
+        };
+        let program = label.clone();
+        bins.push((i, program));
+        let mut id = format!("bin:{label}");
+        if commands.iter().any(|c| c.id == id) {
+            id = format!("{id}@{}", d.file);
+        }
+        commands.push(Command {
+            id,
+            group: "실행 파일".into(),
+            verb: "BIN".into(),
+            label,
+            root: p.ids[i].clone(),
+            desc: None,
+            reg: Some(format!("{}:{}", d.file, d.start.line)),
+        });
+    }
+    (commands, bins)
+}
+
+/// What the commands step reads besides [`Placed`].
+struct CommandInput<'a> {
+    config: &'a Config,
+    linked: &'a [BTreeSet<usize>],
+    tus: &'a [Tu],
+    names: &'a [String],
+    functions: &'a [Function],
+    c2: &'a tests_api::Found,
+    ind: indirect::Resolved,
+}
+
+/// The commands: programs, tests and API (C2-2), routes and gRPC services (C2-4, whose edges join
+/// `edges`), CLI commands (C2-3), timers (C2-1) and atlas.toml's, each id once; their reports
+/// in `report`.
+fn build_commands(
+    p: &Placed,
+    i: CommandInput,
+    edges: &mut Vec<Edge>,
+    report: &mut BuildReport,
+) -> Vec<Command> {
+    let (merged, ids, c2) = (p.merged, p.ids, i.c2);
+    let (mut commands, bins) = program_commands(p, c2);
+    let summary_of = |k: usize| {
+        merged[k]
+            .def
+            .comment
+            .as_deref()
+            .and_then(doc_comment)
+            .and_then(|c| atlas_common::source::first_sentence(&c))
+    };
+    commands.extend(c2.commands(ids, merged, &summary_of));
+    report.tests_api = c2.report.clone();
+    // routes and gRPC services (C2-4); routes in test programs (C2-2) are not entry points
+    let test_targets: HashSet<String> = c2.report.test_targets.iter().cloned().collect();
+    let found = {
+        let names: Vec<Option<String>> = p
+            .unit_targets
+            .iter()
+            .map(|t| t.map(|t| p.targets.list[t].name.clone()))
+            .collect();
+        let per_unit: Vec<&http::TuHttp> = i.tus.iter().map(|t| &t.http).collect();
+        http::finish(
+            &per_unit,
+            &http::Context {
+                functions: i.functions,
+                unit_targets: &names,
+                test_targets: &test_targets,
+            },
+        )
+    };
+    commands.extend(found.commands);
+    for e in found.edges {
+        report.inferred_edges += 1;
+        *report.edges.entry(e.kind.as_str().to_string()).or_default() += 1;
+        edges.push(e);
+    }
+    report.adapters.add_http(found.report);
+    let cli = cli::commands(
+        &cli::Graph {
+            ids,
+            keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
+            units: merged.iter().map(|m| m.units.as_slice()).collect(),
+            target_of: p.target_of,
+            linked: i.linked,
+            bins: &bins,
+            summaries: (0..merged.len()).map(summary_of).collect(),
+            graph: (0..merged.len()).map(|k| c2.graph(k)).collect(),
+        },
+        i.tus,
+    );
+    commands.extend(cli.commands);
+    report.adapters.add_cli(cli.report);
+    commands.extend(indirect::commands(
+        &i.ind.timers,
+        ids,
+        i.names,
+        &summary_of,
+        &|k| c2.graph(k),
+    ));
+    report.indirect = i.ind.report;
+    let fn_ids: HashSet<&str> = i.functions.iter().map(|f| f.id.as_str()).collect();
+    for c in i.config.commands() {
+        if fn_ids.contains(c.root.as_str()) {
+            commands.push(c);
+        } else {
+            report
+                .config_missing_roots
+                .push(format!("{} → {}", c.id, c.root));
+        }
+    }
+    let mut seen_cmd = HashSet::new();
+    commands.retain(|c| seen_cmd.insert(c.id.clone()));
+    commands
+}
+
+pub(super) struct AssemblyInput<'a> {
+    pub scope: &'a Scope,
+    pub project: &'a tests_api::Project,
+    pub units: &'a [(String, Unit)],
+    pub read: &'a dyn Fn(&str) -> Option<String>,
+}
+
+/// The data from the gathered units. `read` gives a repository file by its relative path.
+pub(super) fn assemble(
+    o: &Options,
+    input: AssemblyInput,
+    mut targets: Targets,
+    mut gathered: Gather,
+    snapshot: Option<SnapshotMeta>,
+) -> (
+    Atlas,
+    tcl_bridge::ResolvedTclBridge,
+    py_bridge::ResolvedPyBridge,
+    BuildReport,
+) {
+    let mut laps = Laps::new("assemble");
+    let Prepared {
+        target_of,
+        unit_targets,
+        ids,
+        mut c2,
+        prod_bases,
+        codes,
+    } = prepare(o, &input, &mut targets, &mut gathered, &mut laps);
+    let Gather {
+        merged,
+        unit_owners,
+        mut tus,
+        bases,
+        sites,
+        unresolved_at,
+        mut report,
+        unit_bad,
+        ref_symbols,
+        ..
+    } = gathered;
+    let targets = &targets;
+    let placed = Placed {
+        merged: &merged,
+        target_of: &target_of,
+        unit_targets: &unit_targets,
+        unit_owners: &unit_owners,
+        ids: &ids,
+        targets,
+    };
+    laps.lap("ids");
+    // 4. edges; indirect edges after the direct ones: edge_list selects the representative kind
+    let linked = targets.linked();
+    let inputs = EdgeInput {
+        linked: &linked,
+        bases: &bases,
+        prod_bases: &prod_bases,
+        sites: &sites,
+        unresolved_at,
+        codes: &codes,
+    };
+    let calls = resolve_calls(&placed, &mut tus, &mut c2, inputs, &mut report, &mut laps);
+    let records = RecordSources {
+        config: o.config,
+        scope: input.scope,
+        linked: &linked,
+        tus: &tus,
+        c2: &c2,
+        prod_bases: &prod_bases,
+        unit_bad: &unit_bad,
+        ref_symbols: &ref_symbols,
+    };
+    let (graph, tcl, py, scratch) =
+        build_graph(&placed, calls, codes, records, &mut report, &mut laps);
+    let atlas = snapshot_atlas(o, input.units, targets, snapshot, graph, &mut report);
+    laps.lap("commands");
+    let history = atlas_model::History::new(&atlas);
+    let u = atlas_engine::View::new(history.snapshot(0)).unreached();
+    report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
+    laps.lap("unreached");
+    // the build's own data is freed on another thread while the caller goes on with the result
+    std::thread::spawn(move || {
+        drop((
+            tus,
+            merged,
+            bases,
+            prod_bases,
+            unit_targets,
+            target_of,
+            c2,
+            ids,
+            scratch,
+        ))
+    });
+    (atlas, tcl, py, report)
+}
+
+struct Prepared {
+    target_of: Vec<usize>,
+    unit_targets: Vec<Option<usize>>,
+    ids: Vec<String>,
+    c2: tests_api::Found,
+    prod_bases: Bases,
+    codes: Vec<String>,
+}
+
+fn prepare(
+    o: &Options,
+    input: &AssemblyInput,
+    targets: &mut Targets,
+    gathered: &mut Gather,
+    laps: &mut Laps,
+) -> Prepared {
+    let AssemblyInput {
+        scope,
+        project,
+        units,
+        read,
+    } = *input;
+    // 1. definitions: merged as the units came (`Gather`)
+    let Gather {
+        report,
+        merged,
+        bases,
+        tus,
+        unit_owners,
+        groups,
+        witnesses,
+        base_groups,
+        ..
+    } = gathered;
+    let unit_targets: Vec<Option<usize>> = unit_owners.iter().map(|o| o.first().copied()).collect();
+    report.translation_units = units.len();
+    report.targets_from = targets.from.into();
+    report_ir(tus, &unit_targets, scope, report);
+    let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
+    report.lang = lang.into();
+    let (codes, kept) = cut_code(merged, read);
+    laps.lap("code");
+    // 2. targets
+    let target_of = function_targets(targets, scope, merged, &unit_targets, &o.repo.name);
+    laps.lap("targets");
+    // tests and the code only tests use leave the graph (C2-2)
+    let c2 = tests_api::Found::new(&tests_api::Input {
+        config: o.config,
+        project,
+        targets,
+        unit_owners,
+        tus,
+        merged,
+        target_of: &target_of,
+    });
+    let prod_bases = production_first(
+        merged,
+        (std::mem::take(witnesses), &kept),
+        groups,
+        c2.test_units(),
+        bases,
+        base_groups,
+    );
+    laps.lap("tests_api");
+    // 3. ids
+    let ids = function_ids(merged, &target_of, targets);
+    Prepared {
+        target_of,
+        unit_targets,
+        ids,
+        c2,
+        prod_bases,
+        codes,
+    }
+}
+
+struct RecordSources<'a> {
+    config: &'a Config,
+    scope: &'a Scope,
+    linked: &'a [BTreeSet<usize>],
+    tus: &'a [Tu],
+    c2: &'a tests_api::Found,
+    prod_bases: &'a Bases,
+    unit_bad: &'a [bool],
+    ref_symbols: &'a [parse::RawRefSymbol],
+}
+
+fn build_graph(
+    placed: &Placed,
+    calls: Calls,
+    codes: Vec<String>,
+    sources: RecordSources,
+    report: &mut BuildReport,
+    laps: &mut Laps,
+) -> (
+    Graph,
+    tcl_bridge::ResolvedTclBridge,
+    py_bridge::ResolvedPyBridge,
+    CallScratch,
+) {
+    let RecordSources {
+        scope,
+        config,
+        linked,
+        tus,
+        c2,
+        prod_bases,
+        unit_bad,
+        ref_symbols,
+    } = sources;
+    let Placed {
+        unit_targets,
+        targets,
+        ..
+    } = *placed;
+    let Calls {
+        scratch,
+        ind,
+        recovered,
+        mut edges,
+        mut tests,
+    } = calls;
+    let CallScratch {
+        out,
+        names,
+        call_sites,
+        ..
+    } = &scratch;
+    // 5. hubs and names
+    report.hub_threshold = hub_threshold(call_sites);
+    // 6. records
+    let mut functions = function_records(
+        placed,
+        codes,
+        RecordInput {
+            scope,
+            names,
+            call_sites,
+            recovered: &recovered,
+            unresolved_indirect: &ind.unresolved_by_owner,
+            unit_bad,
+            c2,
+        },
+        report,
+    );
+    let unit_target =
+        |unit: usize| unit_targets[unit].map(|target| targets.list[target].name.as_str());
+    let tcl = tcl_bridge::resolve(tus, &functions, unit_target);
+    let py = py_bridge::resolve(tus, &functions, unit_target);
+    laps.lap("records");
+    let commands = resolve_commands(
+        placed,
+        CommandInput {
+            config,
+            linked,
+            tus,
+            names,
+            functions: &functions,
+            c2,
+            ind,
+        },
+        prod_bases,
+        &mut tests,
+        &mut edges,
+        out,
+        report,
+    );
+    let refs = references(placed, c2, ref_symbols, &edges, &mut functions);
+    let graph = Graph {
+        functions,
+        edges,
+        commands,
+        tests,
+        refs,
+    };
+    (graph, tcl, py, scratch)
+}
+
+fn report_ir(tus: &[Tu], unit_targets: &[Option<usize>], scope: &Scope, report: &mut BuildReport) {
+    const IR_SKIPPED_KEPT: usize = 50;
+    let mut collected = HashSet::<usize>::new();
+    for (tu, target) in tus.iter().zip(unit_targets) {
+        if tu.ir.is_some() {
+            report.units_with_ir += 1;
+            report.ir_eligible_units += 1;
+            collected.extend(target);
+        } else if let Some(err) = &tu.ir_error {
+            report.ir_eligible_units += 1;
+            report.ir_error_count += 1;
+            if report.ir_errors.len() < ERRORS_KEPT {
+                report.ir_errors.push(format!("{}: {err}", tu.file));
+            }
+            if report.ir_skipped.len() < IR_SKIPPED_KEPT {
+                report.ir_skipped.push(IrSkipped {
+                    unit: tu.file.clone(),
+                    reason: format!("ir_error: {err}"),
+                });
+            }
+        } else if tu.ir_skipped {
+            report.ir_eligible_units += 1;
+            report.ir_skipped_for_errors += 1;
+            if report.ir_skipped.len() < IR_SKIPPED_KEPT {
+                let reason = if tu.missing_include {
+                    "missing_include"
+                } else if tu.error_count > 0 {
+                    "ast_errors"
+                } else {
+                    "skipped"
+                };
+                report.ir_skipped.push(IrSkipped {
+                    unit: tu.file.clone(),
+                    reason: reason.into(),
+                });
+            }
+        } else if let Some(fail) = &tu.failed {
+            report.ir_eligible_units += 1;
+            report.ir_skipped_for_errors += 1;
+            if report.ir_skipped.len() < IR_SKIPPED_KEPT {
+                report.ir_skipped.push(IrSkipped {
+                    unit: tu.file.clone(),
+                    reason: format!("parse_failed: {fail}"),
+                });
+            }
+        }
+    }
+    report.targets_collected = collected.len();
+    report.ir_complete = ir_complete(scope, report);
+}
+
+fn ir_complete(scope: &Scope, report: &BuildReport) -> bool {
+    !scope.no_ir
+        && report.ir_error_count == 0
+        && report.ir_skipped_for_errors == 0
+        && report.failed_units.is_empty()
+        && report.units_with_errors == 0
+}
+
+type Bases = HashMap<String, Vec<String>>;
+struct EdgeInput<'a> {
+    linked: &'a [BTreeSet<usize>],
+    bases: &'a Bases,
+    prod_bases: &'a Bases,
+    sites: &'a Sites,
+    unresolved_at: IndexMap<String, usize>,
+    codes: &'a [String],
+}
+
+// Keep the large call tables together until the background drop after assembly.
+struct CallScratch {
+    out: Vec<Vec<Site>>,
+    call_sites: Vec<u64>,
+    edge_ctxs: HashMap<(usize, usize), Vec<EdgeContext>>,
+    names: Vec<String>,
+    adj: Vec<Vec<usize>>,
+}
+
+struct Calls<'a> {
+    scratch: CallScratch,
+    ind: indirect::Resolved,
+    recovered: HashSet<(&'a str, u32)>,
+    edges: Vec<Edge>,
+    tests: Vec<Test>,
+}
+
+fn resolve_calls<'a>(
+    placed: &Placed<'a>,
+    tus: &mut [Tu],
+    c2: &mut tests_api::Found,
+    input: EdgeInput,
+    report: &mut BuildReport,
+    laps: &mut Laps,
+) -> Calls<'a> {
+    let EdgeInput {
+        linked,
+        bases,
+        prod_bases,
+        sites,
+        unresolved_at,
+        codes,
+    } = input;
+    let Placed {
+        merged,
+        target_of,
+        unit_targets,
+        ids,
+        targets,
+        ..
+    } = *placed;
+    let mut base_cleanups = Vec::new();
+    let (mut out, call_sites, edge_ctxs) = direct_sites(
+        placed,
+        linked,
+        [bases, prod_bases],
+        c2,
+        tus,
+        &mut base_cleanups,
+    );
+    laps.lap("edges");
+    member_ptr::bind(tus, c2.test_units());
+    let ind = indirect::resolve(
+        tus,
+        &indirect::Graph {
+            defs: merged
+                .iter()
+                .zip(target_of)
+                .map(|(m, &t)| (m.def.usr.as_str(), m.def.file.as_str(), m.def.start.line, t))
+                .collect(),
+            def_units: merged.iter().map(|m| m.units.as_slice()).collect(),
+            unit_targets,
+            linked,
+            bases: prod_bases,
+            test_units: c2.test_units(),
+        },
+    );
+    laps.lap("indirect");
+    let names = display_names(placed);
+    laps.lap("names");
+    let recovered = merge_mono_ir(
+        tus,
+        placed,
+        &mut out,
+        IrInput {
+            linked,
+            codes,
+            names: &names,
+            c2,
+            indirect: &ind.edges,
+            unresolved_at: &unresolved_at,
+        },
+    );
+    // a test's calls through values stay for its entries (`Found::tests`), out of the graph
+    for e in ind.test_edges.iter().filter(|e| !c2.graph(e.from)) {
+        out[e.from].push(Site {
+            line: e.at.map_or(0, |a| a.line),
+            at: e.at,
+            to: e.to,
+            kind: e.kind,
+            inferred: e.inferred,
+            via: e.via.clone(),
+            macro_name: None,
+            loop_depth: 0,
+        });
+    }
+    report_sites(report, sites, unresolved_at, &recovered);
+    // Partial IR may lack the base destructor definition. Keep compiler evidence first.
+    for (from, site) in base_cleanups {
+        if !out[from].iter().any(|existing| existing.to == site.to) {
+            out[from].push(site);
+        }
+    }
+    laps.lap("mono_ir");
+    let adj: Vec<Vec<usize>> = out
+        .iter()
+        .map(|l| l.iter().map(|s| s.to).collect())
+        .collect();
+    let scratch = CallScratch {
+        out,
+        call_sites,
+        edge_ctxs,
+        names,
+        adj,
+    };
+    let edges = edge_list(&scratch.out, &scratch.edge_ctxs, placed, c2, report);
+    let tests = c2.tests(&scratch.adj, ids, targets);
+    laps.lap("edge_list_tests");
+    Calls {
+        scratch,
+        ind,
+        recovered,
+        edges,
+        tests,
+    }
+}
+
+fn resolve_commands(
+    placed: &Placed,
+    input: CommandInput,
+    prod_bases: &Bases,
+    tests: &mut [Test],
+    edges: &mut Vec<Edge>,
+    out: &[Vec<Site>],
+    report: &mut BuildReport,
+) -> Vec<Command> {
+    let (tus, c2) = (input.tus, input.c2);
+    let commands = build_commands(placed, input, edges, report);
+    context::apply(
+        placed,
+        tus,
+        c2.test_units(),
+        prod_bases,
+        &commands,
+        tests,
+        edges,
+        out,
+        report,
+    );
+    populate_dyn_candidates(edges);
+    commands
+}
+
+fn references(
+    placed: &Placed,
+    c2: &tests_api::Found,
+    ref_symbols: &[parse::RawRefSymbol],
+    edges: &[Edge],
+    functions: &mut [Function],
+) -> Option<RefIndex> {
+    let Placed { merged, ids, .. } = *placed;
+    // C1, C5: the reference index and the hashes, once the edges are final
+    let refs = ref_index(merged, ids, &|i| c2.graph(i), ref_symbols);
+    let dep = dep_hashes(merged, ids, edges, ref_symbols);
+    let graph_fns = (0..merged.len()).filter(|&i| c2.graph(i));
+    for (f, i) in functions.iter_mut().zip(graph_fns) {
+        f.sem_hash = sem_hash_of(&merged[i]);
+        f.dep_hash = Some(dep[i].clone());
+    }
+    refs
+}
+
+struct Graph {
+    functions: Vec<Function>,
+    edges: Vec<Edge>,
+    commands: Vec<Command>,
+    tests: Vec<Test>,
+    refs: Option<RefIndex>,
+}
+
+fn snapshot_atlas(
+    o: &Options,
+    units: &[(String, Unit)],
+    targets: &Targets,
+    snapshot: Option<SnapshotMeta>,
+    graph: Graph,
+    report: &mut BuildReport,
+) -> Atlas {
+    let Graph {
+        functions,
+        edges,
+        commands,
+        tests,
+        refs,
+    } = graph;
+    let used: HashSet<&str> = functions.iter().map(|f| f.krate.as_str()).collect();
+    let crates: Vec<Crate> = targets
+        .list
+        .iter()
+        .filter(|t| used.contains(t.name.as_str()))
+        .map(|t| Crate {
+            id: t.name.clone(),
+            name: t.name.clone(),
+        })
+        .collect();
+    report.targets = crates.len();
+    report.functions = functions.len();
+    report.inferred_edge_ratio = ratio(report.inferred_edges, edges.len());
+    report.commands = commands.len();
+    let cfg = o.config;
+    Atlas {
+        schema: atlas_model::SCHEMA.into(),
+        repo: repo_record(&o.repo, cfg, &report.lang),
+        index: None,
+        snapshot,
+        compile_config: compile_config_of(units),
+        surfaces: None,
+        refs,
+        no_code: None,
+        crates,
+        base: Base {
+            test_coverage: None,
+            commit: o.commit.clone(),
+            functions,
+            edges,
+            commands,
+            tests: None,
+        },
+        commits: None,
+        tests: (!tests.is_empty()).then_some(tests),
+        couplings: cfg.couplings(),
+        policy: Some(cfg.policy().unwrap_or_else(default_policy)),
+        ui: cfg.ui(),
+        statechart: None,
+    }
+}

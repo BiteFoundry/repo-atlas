@@ -1,0 +1,291 @@
+use crate::parse::Scope;
+use crate::placement::Placed;
+use crate::{BuildReport, Merged, extract_meta, parse, tests_api};
+use atlas_model::schema::{Edge, Function, Hub, RefIndex, RefSymbol, RefUse};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+const HUB_MIN: u64 = 5;
+const HUB_SHARE: f64 = 0.02;
+/// The fewest plain callers that make a function a hub: the top [`HUB_SHARE`] of the called
+/// functions, at least [`HUB_MIN`].
+pub(super) fn hub_threshold(call_sites: &[u64]) -> u64 {
+    let mut called: Vec<u64> = call_sites.iter().copied().filter(|&n| n > 0).collect();
+    called.sort_unstable_by(|a, b| b.cmp(a));
+    let top_n = (((called.len() as f64) * HUB_SHARE) as usize).max(1);
+    called
+        .get(top_n - 1)
+        .or(called.last())
+        .copied()
+        .unwrap_or(0)
+        .max(HUB_MIN)
+}
+
+/// The functions' names: `Class::method` or `function`; a name several functions show gets, as
+/// far as each step tells them apart, its namespaces and its parameter types, and then its
+/// target or its file.
+pub(super) fn display_names(p: &Placed) -> Vec<String> {
+    let merged = p.merged;
+    let short = |m: &Merged| {
+        let mut parts: Vec<&str> = m.def.scope[m.def.namespaces.min(m.def.scope.len())..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        parts.push(&m.def.name);
+        parts.join("::")
+    };
+    let mut names: Vec<String> = merged.iter().map(short).collect();
+    type Step<'a> = &'a dyn Fn(usize, &str) -> String;
+    let steps: [Step; 2] = [
+        &|i, _| {
+            let d = &merged[i].def;
+            let mut parts = d.scope.clone();
+            parts.push(d.name.clone());
+            parts.join("::")
+        },
+        &|i, n| format!("{n}{}", merged[i].def.params),
+    ];
+    for step in steps {
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, n) in names.iter().enumerate() {
+            groups.entry(n.clone()).or_default().push(i);
+        }
+        for list in groups.into_values().filter(|l| l.len() > 1) {
+            let next: Vec<String> = list.iter().map(|&i| step(i, &names[i])).collect();
+            if next.iter().any(|n| n != &next[0]) {
+                for (&i, n) in list.iter().zip(next) {
+                    names[i] = n;
+                }
+            }
+        }
+    }
+    // still the same: the target when each is in another, else the file
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, n) in names.iter().enumerate() {
+        groups.entry(n.clone()).or_default().push(i);
+    }
+    for list in groups.into_values().filter(|l| l.len() > 1) {
+        let mut t: Vec<usize> = list.iter().map(|&i| p.target_of[i]).collect();
+        t.sort_unstable();
+        t.dedup();
+        let by_target = t.len() == list.len();
+        for &i in &list {
+            let tail = if by_target {
+                p.targets.list[p.target_of[i]].name.as_str()
+            } else {
+                merged[i].def.file.as_str()
+            };
+            names[i] = format!("{} ({tail})", names[i]);
+        }
+    }
+    names
+}
+
+pub(super) struct RecordInput<'a> {
+    pub scope: &'a Scope,
+    pub names: &'a [String],
+    pub call_sites: &'a [u64],
+    pub recovered: &'a HashSet<(&'a str, u32)>,
+    pub unresolved_indirect: &'a HashMap<usize, u32>,
+    pub unit_bad: &'a [bool],
+    pub c2: &'a tests_api::Found,
+}
+
+/// The graph functions' records, with their code moved in; summaries, templates, hubs and files
+/// counted in the report.
+pub(super) fn function_records(
+    p: &Placed,
+    codes: Vec<String>,
+    input: RecordInput,
+    report: &mut BuildReport,
+) -> Vec<Function> {
+    let RecordInput {
+        scope,
+        names,
+        call_sites,
+        recovered,
+        unresolved_indirect,
+        unit_bad,
+        c2,
+    } = input;
+    let mut functions = Vec::with_capacity(p.merged.len());
+    let mut files = HashSet::new();
+    for (i, (m, code)) in p.merged.iter().zip(codes).enumerate() {
+        if !c2.graph(i) {
+            continue;
+        }
+        let d = &m.def;
+        files.insert(d.file.as_str());
+        let comment = d
+            .comment
+            .as_deref()
+            .and_then(|c| extract_meta::clean_summary(c, scope.summary_labels.as_deref()));
+        let summary = comment
+            .as_deref()
+            .and_then(atlas_common::source::first_sentence);
+        let doc = comment
+            .as_deref()
+            .and_then(atlas_common::source::first_paragraph);
+        report.summary_missing += usize::from(summary.is_none());
+        report.template_functions += usize::from(d.template);
+        let hub = (call_sites[i] >= report.hub_threshold).then_some(Hub {
+            callers: call_sites[i],
+        });
+        if hub.is_some() {
+            report.hubs.push(p.ids[i].clone());
+        }
+        let mut uniq_unres: Vec<parse::At> = d.unresolved_at.clone();
+        uniq_unres.sort_unstable();
+        uniq_unres.dedup();
+        let unresolved_calls = uniq_unres
+            .into_iter()
+            .filter(|at| !recovered.contains(&(d.file.as_str(), at.line)))
+            .count() as u32;
+        let indirect_calls = unresolved_indirect.get(&i).copied().unwrap_or(0);
+        let end_line = (d.end.line >= d.start.line).then_some(d.end.line);
+        let meta = extract_meta::meta_of(d);
+        let partial = (!m.units.is_empty() && m.units.iter().all(|&u| unit_bad[u])).then_some(true);
+        functions.push(Function {
+            id: p.ids[i].clone(),
+            symbol: Some(d.usr.clone()),
+            krate: p.targets.list[p.target_of[i]].name.clone(),
+            name: names[i].clone(),
+            file: d.file.clone(),
+            line: d.start.line,
+            summary,
+            keywords: None,
+            doc,
+            hash: atlas_model::hash::body_hash(&code),
+            code,
+            hub,
+            note: None,
+            lib_trait: None,
+            end_line,
+            unresolved_calls: Some(unresolved_calls),
+            indirect_calls: Some(indirect_calls),
+            meta,
+            partial,
+            sem_hash: None,
+            sem_lines: d.sem_lines,
+            dep_hash: None,
+            signature: None,
+            metrics: None,
+        });
+    }
+    report.files = files.len();
+    functions
+}
+
+/// 16 hex digits of the SHA-256 of `lines` joined by newlines.
+pub(super) fn hex16(lines: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(lines.join("\n").as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A function's `semHash` (C5): the one its clean units agree on (else all its units), or a hash
+/// of the distinct ones in sorted order, so the units' arrival order does not show.
+pub(super) fn sem_hash_of(m: &Merged) -> Option<String> {
+    let chosen = if m.clean_sem_hashes.is_empty() {
+        &m.all_sem_hashes
+    } else {
+        &m.clean_sem_hashes
+    };
+    match chosen.len() {
+        0 => None,
+        1 => chosen.first().cloned(),
+        _ => Some(hex16(&chosen.iter().cloned().collect::<Vec<_>>())),
+    }
+}
+
+/// `Atlas.refs` (C1): the symbols the graph functions refer to, sorted by (kind, symbol, file,
+/// line, name), and each function's uses of them by symbol.
+pub(super) fn ref_index(
+    merged: &[Merged],
+    ids: &[String],
+    graph: &dyn Fn(usize) -> bool,
+    syms: &[parse::RawRefSymbol],
+) -> Option<RefIndex> {
+    let kept = || merged.iter().enumerate().filter(|(i, _)| graph(*i));
+    let used: BTreeSet<u32> = kept()
+        .flat_map(|(_, m)| m.refs.keys().map(|k| k.0))
+        .filter(|&s| (s as usize) < syms.len())
+        .collect();
+    let mut used: Vec<u32> = used.into_iter().collect();
+    used.sort_by_key(|&s| {
+        let r = &syms[s as usize];
+        (r.kind.as_str(), &r.symbol, &r.file, r.line, &r.name)
+    });
+    let mut new_of = vec![None; syms.len()];
+    for (n, &s) in used.iter().enumerate() {
+        new_of[s as usize] = Some(n as u32);
+    }
+    let mut by_fn = BTreeMap::new();
+    for (i, m) in kept() {
+        // `m.refs` is in (symbol, line) order: each symbol's lines come sorted and once
+        let mut uses: BTreeMap<u32, RefUse> = BTreeMap::new();
+        for (&(s, line), &access) in &m.refs {
+            let Some(sym) = new_of.get(s as usize).copied().flatten() else {
+                continue;
+            };
+            let u = uses.entry(sym).or_insert(RefUse {
+                sym,
+                access: 0,
+                lines: Vec::new(),
+            });
+            u.access |= access;
+            u.lines.push(line);
+        }
+        if !uses.is_empty() {
+            by_fn.insert(ids[i].clone(), uses.into_values().collect());
+        }
+    }
+    let symbols = (used.iter().map(|&s| &syms[s as usize]))
+        .map(|r| RefSymbol {
+            symbol: r.symbol.clone(),
+            name: r.name.clone(),
+            kind: r.kind,
+            file: r.file.clone(),
+            line: r.line,
+        })
+        .collect();
+    (!by_fn.is_empty()).then_some(RefIndex { symbols, by_fn })
+}
+
+/// Each function's `depHash` (C5): its outgoing edges as (kind, callee USR, name, parameters) and
+/// the non-call symbols it refers to as (kind, symbol, signature), both sorted and once.
+pub(super) fn dep_hashes(
+    merged: &[Merged],
+    ids: &[String],
+    edges: &[Edge],
+    syms: &[parse::RawRefSymbol],
+) -> Vec<String> {
+    let by_id: HashMap<&str, usize> = (ids.iter().enumerate())
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let mut callees = vec![BTreeSet::new(); merged.len()];
+    for e in edges {
+        let Some(&from) = by_id.get(e.from.as_str()) else {
+            continue;
+        };
+        let kind = e.kind.as_str();
+        callees[from].insert(match by_id.get(e.to.as_str()) {
+            Some(&to) => {
+                let d = &merged[to].def;
+                format!("{kind}\t{}\t{}\t{}", d.usr, d.name, d.params)
+            }
+            None => format!("{kind}\t{}", e.to),
+        });
+    }
+    (merged.iter().zip(callees))
+        .map(|(m, callees)| {
+            let refs: BTreeSet<String> = (m.refs.keys())
+                .filter_map(|k| syms.get(k.0 as usize))
+                .map(|r| format!("{}\t{}\t{}", r.kind.as_str(), r.symbol, r.sig))
+                .collect();
+            let mut lines: Vec<String> = callees.into_iter().collect();
+            lines.push("--refs".into());
+            lines.extend(refs);
+            hex16(&lines)
+        })
+        .collect()
+}
