@@ -228,6 +228,17 @@ function FnButton(p: { id: string; off?: boolean; lib?: boolean }): JSX.Element 
   if (!f) return <span class="sc-fn missing" title={tr('이 스냅샷에 없는 함수', 'Function not in this snapshot')}>{p.id}</span>;
   return <button type="button" class={'sc-fn' + (p.off ? ' off' : p.lib ? ' lib' : '')} data-scfn={p.id} title={f.sum} onClick={() => showOnMap([p.id])}>{f.name}{p.off ? <small>{tr('경로 밖', 'Off path')}</small> : p.lib ? <small>{tr('라이브러리가 부름', 'Library-called')}</small> : null}</button>;
 }
+function chartSelection(sc: Statechart, t: Statechart['transitions'][number] | null, st: string | null,
+  off: (id: string) => boolean, lib: (id: string) => boolean): JSX.Element {
+  return t ? <section class="sc-sel"><h3><span class="sc-act">{t.action}</span> {short(sc, t.from)} → {short(sc, t.to)}</h3>
+    {(() => { const a = actionOf(sc, t.action); return a && a.functions.length ? <>{a.note ? <p class="explain">{a.note}</p> : null}<div class="sc-fns">{a.functions.map(id => <FnButton id={id} off={off(id)} lib={lib(id)} />)}</div>
+      <p class="explain">{tr('함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.', 'Click a function to jump to it on the graph map. Selecting a transition highlights all its implementing functions.')}</p></>
+      : <p class="empty">{tr('trace.json에 이 action을 구현하는 함수가 없습니다.', 'No implementing functions mapped for this action in trace.json.')}</p>; })()}</section>
+    : st ? <section class="sc-sel"><h3>{short(sc, st)}</h3>
+      <div class="sc-list">{sc.transitions.map((x, k) => x.from === st || x.to === st ? <button type="button" data-sct={k} onClick={() => pickTransition(k, false)}><span class="sc-act">{x.action}</span>{x.from === st ? '→ ' + short(sc, x.to) : '← ' + short(sc, x.from)}</button> : null)}</div></section>
+    : <p class="explain sc-hint">{tr('전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.', 'Click a transition label to mark its implementing functions on the graph map. Click a state to list incoming/outgoing transitions.')}</p>;
+}
+
 function ChartPanel(): JSX.Element {
   return <>{(() => {
     const sc = chart(); if (!sc) return null;
@@ -239,13 +250,7 @@ function ChartPanel(): JSX.Element {
     const offPath = sc.actions.filter(a => a.functions.some(off)), libPath = sc.actions.filter(a => a.functions.some(lib));
     const steps = bugSteps(sc);
     return <>
-      {t ? <section class="sc-sel"><h3><span class="sc-act">{t.action}</span> {short(sc, t.from)} → {short(sc, t.to)}</h3>
-        {(() => { const a = actionOf(sc, t.action); return a && a.functions.length ? <>{a.note ? <p class="explain">{a.note}</p> : null}<div class="sc-fns">{a.functions.map(id => <FnButton id={id} off={off(id)} lib={lib(id)} />)}</div>
-          <p class="explain">{tr('함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.', 'Click a function to jump to it on the graph map. Selecting a transition highlights all its implementing functions.')}</p></>
-          : <p class="empty">{tr('trace.json에 이 action을 구현하는 함수가 없습니다.', 'No implementing functions mapped for this action in trace.json.')}</p>; })()}</section>
-        : st ? <section class="sc-sel"><h3>{short(sc, st)}</h3>
-          <div class="sc-list">{sc.transitions.map((x, k) => x.from === st || x.to === st ? <button type="button" data-sct={k} onClick={() => pickTransition(k, false)}><span class="sc-act">{x.action}</span>{x.from === st ? '→ ' + short(sc, x.to) : '← ' + short(sc, x.from)}</button> : null)}</div></section>
-        : <p class="explain sc-hint">{tr('전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.', 'Click a transition label to mark its implementing functions on the graph map. Click a state to list incoming/outgoing transitions.')}</p>}
+      {chartSelection(sc, t, st, off, lib)}
       <section><h3 class="sh"><span>{tr('action과 구현 함수', 'Actions & Implementations')}</span><span>{sc.actions.length}</span></h3>
         <div class="sc-table"><For each={sc.actions}>{a => <div class="sc-row"><span class="sc-act">{a.name}</span><span class="sc-n">{isEn() ? sc.transitions.filter(x => x.action === a.name).length + ' trans' : '전이 ' + sc.transitions.filter(x => x.action === a.name).length}</span>
           <div class="sc-fns">{a.functions.length ? a.functions.map(id => <FnButton id={id} off={off(id)} lib={lib(id)} />) : <span class="empty">{tr('구현 함수 없음', 'Unmapped')}</span>}</div></div>}</For></div>
@@ -344,6 +349,16 @@ const CSS = String.raw`
 #sc-lg button { font-family: var(--f-mono); font-size: 11px; color: var(--fg); text-decoration: underline; margin-left: 4px; }
 `;
 
+function refreshChartLegend(sc: Statechart): void {
+  const lgSel = document.getElementById('sc-lg-sel');
+  if (lgSel) lgSel.textContent = tr('선택한 전이', 'Selected transition');
+  const lgBug = document.getElementById('sc-lg-bug');
+  if (lgBug && sc.bug) lgBug.textContent = isEn() ? 'Bug trace' + (sc.bug.invariant ? ' (' + sc.bug.invariant + ' violated)' : '') : '버그 경로' + (sc.bug.invariant ? ' (' + sc.bug.invariant + ' 위반)' : '');
+  const lgTxt = document.getElementById('sc-lg-txt'), lgClr = document.getElementById('sc-lg-clr');
+  if (lgTxt) lgTxt.textContent = tr('상태 차트 전이의 구현 함수', 'State chart transition impl');
+  if (lgClr) lgClr.textContent = tr('지우기', 'Clear');
+}
+
 /** Updates static state-chart DOM labels when UI language toggles. */
 export function refreshChartI18n(): void {
   const sc = chart(); if (!sc) return;
@@ -351,15 +366,9 @@ export function refreshChartI18n(): void {
   if (tab) tab.textContent = tr('상태 차트', 'State Chart');
   const bugLb = document.getElementById('sc-bug-lb');
   if (bugLb) bugLb.textContent = tr('버그 경로 강조', 'Highlight bug trace');
-  const lgSel = document.getElementById('sc-lg-sel');
-  if (lgSel) lgSel.textContent = tr('선택한 전이', 'Selected transition');
-  const lgBug = document.getElementById('sc-lg-bug');
-  if (lgBug && sc.bug) lgBug.textContent = isEn() ? 'Bug trace' + (sc.bug.invariant ? ' (' + sc.bug.invariant + ' violated)' : '') : '버그 경로' + (sc.bug.invariant ? ' (' + sc.bug.invariant + ' 위반)' : '');
+  refreshChartLegend(sc);
   const meta = document.getElementById('sc-meta');
   if (meta) meta.textContent = isEn() ? sc.name + ' · ' + sc.states.length + ' states · ' + sc.transitions.length + ' transitions' : sc.name + ' · 상태 ' + sc.states.length + ' · 전이 ' + sc.transitions.length;
-  const lgTxt = document.getElementById('sc-lg-txt'), lgClr = document.getElementById('sc-lg-clr');
-  if (lgTxt) lgTxt.textContent = tr('상태 차트 전이의 구현 함수', 'State chart transition impl');
-  if (lgClr) lgClr.textContent = tr('지우기', 'Clear');
   if (!document.getElementById('chartview')?.hidden) drawChart();
 }
 

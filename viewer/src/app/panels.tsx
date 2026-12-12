@@ -3,7 +3,7 @@
 import { For, createMemo, type JSX } from 'solid-js';
 import {
   ENG, ctx, snap, diff, cur, inspected, filter, results, setResultsOpen, diffOn, hb, hh,
-  kinship, callersOf, pathTo, impactOf, type Cmd, type EdgeV, type Fn, type Snap,
+  kinship, callersOf, pathTo, impactOf, type Cmd, type EdgeV, type Fn, type Snap, type Diff,
 } from './store';
 import { cFamily, dlabel, hl, hopLabel, kindLabel, langWord, reasonText, ruleDetail, ruleLabel, unit, verdictInfo } from './text';
 import { isEn, tr } from './i18n';
@@ -206,12 +206,23 @@ export function Results(): JSX.Element {
   })()}</>;
 }
 
+function commitRole(i: number, on: boolean, base: number, head: number): string {
+  if (!on) return i === head ? tr('보는 중', 'Viewing') : '';
+  if (i === base) return tr('기준', 'Base');
+  return i === head ? tr('비교', 'Head') : '';
+}
+
+function commitClass(i: number, on: boolean, base: number, head: number): string {
+  const inRange = on && i > base && i <= head;
+  return 'tc' + (on && i === base ? ' base' : '') + (i === head ? ' head' : '') + (inRange ? ' in' : '');
+}
+
 export function Timeline(): JSX.Element {
   return <>{(() => {
     const { COMMITS, PER_COMMIT } = ctx(), on = diffOn(), B = hb(), Hd = hh();
     return COMMITS.map((c, i) => {
-      const inR = on && i > B && i <= Hd, role = on ? (i === B ? tr('기준', 'Base') : i === Hd ? tr('비교', 'Head') : '') : (i === Hd ? tr('보는 중', 'Viewing') : '');
-      const cls = 'tc' + (on && i === B ? ' base' : '') + (i === Hd ? ' head' : '') + (inR ? ' in' : '');
+      const role = commitRole(i, on, B, Hd);
+      const cls = commitClass(i, on, B, Hd);
       const v = PER_COMMIT[i];
       const seg = on && i >= B && i < Hd;
       return <li class={seg ? 'inr' : ''}><button type="button" class={cls} data-commit={i} aria-pressed={i === Hd ? 'true' : 'false'} title={c.sha + (c.pr ? ' · PR #' + c.pr : '') + ' · ' + c.when + ' · ' + c.title} onClick={() => chooseCommit(i)}><span class="dot"></span>
@@ -223,30 +234,38 @@ export function Timeline(): JSX.Element {
 /** Impact rows and test rows the comparison view draws at once, and then after each frame. */
 const IMPACT_STEP = { rows: [12, 100], tests: [100, 400] };
 
+function impactSummary(D: Diff, S: Snap, total: number): JSX.Element {
+  const { COMMITS } = ctx();
+  const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
+  const fnN = D.n.add + D.n.mod + D.n.del;
+  const vd = verdictInfo(D.verdict), hit = D.rules.filter(r => r.hit && r.level !== 'info');
+  const nCommits = D.hi - D.bi;
+  return <>
+    <div class="ihead"><h2>{one ? hc.title : (isEn() ? nCommits + ' commits since ' + bc.sha.slice(0, 12) : bc.sha.slice(0, 12) + ' 이후 ' + nCommits + '개 커밋')}</h2>
+      <span class="range">{(one ? tr('커밋 1개', '1 commit') : (isEn() ? nCommits + ' commits' : '커밋 ' + nCommits + '개')) + ' · ' + bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + tr(' 머지 · 파일 ', ' · ') + D.files.length + tr('개', ' files')}</span></div>
+    <div class={'verdict v-' + D.verdict}>
+      <div class="vtop"><h3><span class="vpill">{tr('PR 테스트 판정', 'PR Test Verdict')}</span>{vd[0]}</h3><p>{vd[1] + '. ' + (hit.length ? tr('걸린 규칙: ', 'Triggered rules: ') + hit.map(r => ruleLabel(r.id)).join(', ') + '.' : tr('걸린 규칙이 없습니다.', 'No rules triggered.'))}</p></div>
+      <div class="vstats">
+        <div class="vcell"><span>{tr('바뀐 함수', 'Changed fns')}</span><b>{fnN}</b><small>+{D.n.add} ~{D.n.mod} −{D.n.del}</small></div>
+        <div class="vcell"><span>{tr('호출 관계', 'Call edges')}</span><b>+{D.eAdd} −{D.eDel}</b><small>{tr('추가 · 삭제 엣지', 'Added · Removed')}</small></div>
+        <div class="vcell"><span>{tr('영향 커맨드', 'Impacted cmds')}</span><b>{D.impact.length} / {S.CMDS.length}</b><small>{tr('외부 진입점', 'External entrypoints')}</small></div>
+        <div class="vcell"><span>{tr('실행 테스트', 'Tests to run')}</span><b>{D.verdict === 'full' ? total : D.tests.length} / {total}</b><small>{D.verdict === 'widen' && D.packageScope.length ? '+ ' + unit() + tr(' 범위', ' scope') : D.verdict === 'full' ? tr('전체 실행', 'Full suite') : tr('선택 실행', 'Targeted')}</small></div>
+      </div>
+    </div>
+  </>;
+}
+
 export function ImpactView(): JSX.Element {
   return <>{(() => {
     const D = diff();
     if (!D) return <p class="iempty">{tr('비교가 꺼져 있습니다. 위쪽 히스토리에서 커밋을 누르거나 비교를 켜면 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트가 여기에 나옵니다.', 'Diff comparison is off. Open Commit History above and pick a commit or enable Diff to inspect impacted commands and tests.')}</p>;
-    const { COMMITS } = ctx(), S = snap(), F = S.F;
-    const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
+    const S = snap(), F = S.F, one = D.hi === D.bi + 1;
     const total = D.tests.length + D.skipped.length;
-    const fnN = D.n.add + D.n.mod + D.n.del;
-    const vd = verdictInfo(D.verdict), hit = D.rules.filter(r => r.hit && r.level !== 'info');
+    const summary = impactSummary(D, S, total);
     const ch = Object.keys(D.st) as string[];
     const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1], true);
-    const nCommits = D.hi - D.bi;
     return <>
-      <div class="ihead"><h2>{one ? hc.title : (isEn() ? nCommits + ' commits since ' + bc.sha.slice(0, 12) : bc.sha.slice(0, 12) + ' 이후 ' + nCommits + '개 커밋')}</h2>
-        <span class="range">{(one ? tr('커밋 1개', '1 commit') : (isEn() ? nCommits + ' commits' : '커밋 ' + nCommits + '개')) + ' · ' + bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + tr(' 머지 · 파일 ', ' · ') + D.files.length + tr('개', ' files')}</span></div>
-      <div class={'verdict v-' + D.verdict}>
-        <div class="vtop"><h3><span class="vpill">{tr('PR 테스트 판정', 'PR Test Verdict')}</span>{vd[0]}</h3><p>{vd[1] + '. ' + (hit.length ? tr('걸린 규칙: ', 'Triggered rules: ') + hit.map(r => ruleLabel(r.id)).join(', ') + '.' : tr('걸린 규칙이 없습니다.', 'No rules triggered.'))}</p></div>
-        <div class="vstats">
-          <div class="vcell"><span>{tr('바뀐 함수', 'Changed fns')}</span><b>{fnN}</b><small>+{D.n.add} ~{D.n.mod} −{D.n.del}</small></div>
-          <div class="vcell"><span>{tr('호출 관계', 'Call edges')}</span><b>+{D.eAdd} −{D.eDel}</b><small>{tr('추가 · 삭제 엣지', 'Added · Removed')}</small></div>
-          <div class="vcell"><span>{tr('영향 커맨드', 'Impacted cmds')}</span><b>{D.impact.length} / {S.CMDS.length}</b><small>{tr('외부 진입점', 'External entrypoints')}</small></div>
-          <div class="vcell"><span>{tr('실행 테스트', 'Tests to run')}</span><b>{D.verdict === 'full' ? total : D.tests.length} / {total}</b><small>{D.verdict === 'widen' && D.packageScope.length ? '+ ' + unit() + tr(' 범위', ' scope') : D.verdict === 'full' ? tr('전체 실행', 'Full suite') : tr('선택 실행', 'Targeted')}</small></div>
-        </div>
-      </div>
+      {summary}
       <section class="isec"><h3>{tr('영향받는 외부 커맨드 ', 'Impacted External Commands ')}{D.impact.length}</h3>
         {D.impact.length ? null : <p class="iempty">{isEn() ? 'No changed ' + langWord() + ' functions found in the call graph.' + (D.verdict === 'full' ? ' Falling back to full test suite per policy rules below.' : '') : '바뀐 ' + langWord() + ' 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.' + (D.verdict === 'full' ? ' 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.' : '')}</p>}
         <For each={D.impact.slice(0, shownI())}>{x => <div class="irow"><span class="c"><span class={'verb ' + x.c.verb}>{x.c.verb}</span><span>{x.c.label}</span></span>

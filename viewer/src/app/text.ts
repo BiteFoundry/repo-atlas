@@ -32,14 +32,18 @@ export const ruleLabel = (id: Rule['id']): string => {
   if (id === 'coverage') return tr('테스트 의존성 분석 공백', 'Test coverage analysis gap');
   return cFamily() ? tr('가상 함수 구현체를 거치는 경로', 'Path traverses virtual dispatch') : tr('dyn 구현체를 거치는 경로', 'Path traverses dyn dispatch');
 };
-/** Show the reason for inferred calls and the usual labels for other edge kinds. */
-export function ekOf(e: EdgeV): [string, string] | undefined {
-  if (e.k === 'call' && e.conf === 'inferred' && e.via) return ['', e.via + tr(' (추론)', ' (inferred)')];
+function edgeKindLabel(e: EdgeV): [string, string] | undefined {
   if (e.k === 'mw') return ['ek-mw', e.via || tr('미들웨어', 'Middleware')];
   if (e.k === 'dyn') return ['ek-dyn', e.via || (cFamily() ? tr('가상 호출', 'Virtual') : tr('dyn 구현체', 'dyn impl'))];
   if (e.k === 'chan') return ['ek-chan', e.via || tr('채널 ⇢', 'Channel ⇢')];
   if (e.k === 'spawn') return ['ek-chan', e.via || tr('별도 태스크 ⇢', 'Task ⇢')];
   if (e.k === 'net') return ['ek-net', e.via || tr('네트워크 ⇢', 'Network ⇢')];
+}
+
+/** Show the reason for inferred calls and the usual labels for other edge kinds. */
+export function ekOf(e: EdgeV): [string, string] | undefined {
+  if (e.k === 'call' && e.conf === 'inferred' && e.via) return ['', e.via + tr(' (추론)', ' (inferred)')];
+  return edgeKindLabel(e);
 }
 
 const groupOf = (id: string) => {
@@ -48,12 +52,17 @@ const groupOf = (id: string) => {
   return g;
 };
 type Ev = { gaps: string[]; packages: string[]; paths: string[]; groups: string[]; fns: string[]; crates: string[] };
-export function ruleDetail(r: Rule): string {
-  const ev = r.evidence as Partial<Ev>, { COUPLINGS, POLICY } = ctx(), F = snap().F;
+function fileEvidence(r: Rule, ev: Partial<Ev>): string {
+  const { POLICY } = ctx();
   if (r.id === 'coverage') return [...(ev.gaps || []), ...(ev.paths || []), ...(ev.packages || [])].join(', ');
-  if (r.id === 'deps') return r.hit
+  return r.hit
     ? (ev.paths || []).join(', ') + tr(' 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.', ' changed. Behavior outside function diffs may be affected.')
     : (POLICY.fullRunLabel || tr('전체 실행 대상 파일', 'Full-run trigger files')) + tr(' 변경 없음', ' unchanged');
+}
+
+export function ruleDetail(r: Rule): string {
+  const ev = r.evidence as Partial<Ev>, { COUPLINGS } = ctx(), F = snap().F;
+  if (r.id === 'coverage' || r.id === 'deps') return fileEvidence(r, ev);
   if (r.id === 'coupling') return r.hit
     ? (ev.groups || []).map(id => groupOf(id).label + ': ' + groupOf(id).note).join(' ') + tr(' 결합된 쪽에 닿는 테스트를 함께 고른다.', ' Selecting tests reaching coupled code.')
     : (COUPLINGS.length ? tr('등록된 데이터 결합(', 'No changes hitting registered data couplings (') + COUPLINGS.map(g => g.label).join(', ') + tr(')에 닿는 변경 없음', ')') : tr('등록된 데이터 결합 없음', 'No registered data couplings'));

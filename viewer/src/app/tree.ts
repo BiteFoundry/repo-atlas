@@ -2,7 +2,7 @@
 import { snap, cur } from './store';
 import { codeBlockHTML, crateChipHTML, ekTagHTML, esc, dlabel, nameHTML } from './text';
 import { tr } from './i18n';
-import type { EdgeV } from './store';
+import type { EdgeV, Fn } from './store';
 
 interface TreeNode extends HTMLDivElement { _depth: number; _anc: string[]; _ctx: string | null; _auto: boolean; _rendered?: boolean }
 
@@ -46,6 +46,14 @@ function kidsOf(id: string, ctx: string | null): { e: EdgeV; ctx: string | null 
   return out;
 }
 
+function rowBadges(f: Fn, e: EdgeV | null, cyc: boolean, dup: boolean): string {
+  return (e && e.cond ? '<span class="cond">' + esc(e.cond) + '</span>' : '') +
+    (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === 'add' ? tr('호출 추가', 'Call added') : tr('호출 삭제', 'Call removed')) + '</span>' : '') +
+    (f.hub ? '<span class="tag">' + tr('공통 유틸 · ', 'Shared util · ') + esc(f.hub) + '</span>' : '') +
+    (cyc ? '<span class="tag">' + tr('순환', 'Cycle') + '</span>' : '') +
+    (dup && !cyc ? '<button class="jump">' + tr('위에도 나옴 · 이동', 'Shown above · Jump') + '</button>' : '');
+}
+
 function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[], ctx: string | null): TreeNode {
   const S = snap(), f = S.F[id], kids = kidsOf(id, ctx), state = stateKey(id, ctx);
   const cyc = anc.includes(state), dup = firstInContext.has(state);
@@ -56,11 +64,7 @@ function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[], ctx
     '<button type="button" class="caret' + (canOpen ? '' : ' none') + '" aria-expanded="false" aria-label="' + tr('하위 호출 펼치기', 'Toggle callees') + '"' + (canOpen ? '' : ' tabindex="-1"') + '><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5L7 5L3 8.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>' +
     '<span class="step" title="' + tr('커맨드에서 이 갈래로 몇 번째 호출인지', 'Call depth along this branch from command handler') + '">' + depth + '</span>' + ekTagHTML(e) +
     '<button class="fname">' + nameHTML(f.name) + '</button>' + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + '</span>' : '') + crateChipHTML(f.cr) +
-    (e && e.cond ? '<span class="cond">' + esc(e.cond) + '</span>' : '') +
-    (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === 'add' ? tr('호출 추가', 'Call added') : tr('호출 삭제', 'Call removed')) + '</span>' : '') +
-    (f.hub ? '<span class="tag">' + tr('공통 유틸 · ', 'Shared util · ') + esc(f.hub) + '</span>' : '') +
-    (cyc ? '<span class="tag">' + tr('순환', 'Cycle') + '</span>' : '') +
-    (dup && !cyc ? '<button class="jump">' + tr('위에도 나옴 · 이동', 'Shown above · Jump') + '</button>' : '') +
+    rowBadges(f, e, cyc, dup) +
     '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">' + tr('코드', 'Code') + '</button></div>' +
     '<div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
   if (!dup) firstInContext.set(state, node);
