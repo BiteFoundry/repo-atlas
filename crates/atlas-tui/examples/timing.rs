@@ -105,7 +105,52 @@ fn main() {
     let text = std::fs::read_to_string(&path).expect("read");
     let atlas = Atlas::from_json(&text).expect("atlas");
     let load = ms(t0);
-    let script: Vec<(&str, Vec<KeyCode>)> = vec![
+    let script = key_script();
+    std::thread::scope(|s| {
+        // the worker and the helpers end when their senders are dropped and the scope waits for
+        // them, so a panic here with the senders still in the app would leave the program waiting
+        // for ever
+        // as `repo-atlas tui` does: the helpers start with the app
+        let t = Instant::now();
+        let mut app = App::with_helpers(&atlas, |e| helpers(s, e)).expect("app");
+        let new = ms(t);
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            let t = Instant::now();
+            screen(&mut app, w, h);
+            let first = ms(t);
+            println!(
+                "read+parse {load:.0} ms, app {new:.0} ms, first draw {first:.0} ms, total {:.0} ms",
+                ms(t0)
+            );
+            if std::env::var_os("FIRST_SEARCH").is_some() {
+                first_search(&mut app, (w, h));
+            }
+            // as `repo-atlas tui` does until the first key comes
+            let t = Instant::now();
+            while !app.idle() {
+                if app.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            println!(
+                "idle after the first draw (search index, verdicts) {:.0} ms",
+                ms(t)
+            );
+            let (tx, done) = worker(s, app.engine.clone());
+            app.worker = Some(tx);
+            measure(&mut app, &done, script, (w, h))
+        }));
+        app.worker = None;
+        app.helpers = None;
+        if let Err(p) = run {
+            resume_unwind(p);
+        }
+        println!("tree rows {}", app.rows.len());
+    });
+}
+
+fn key_script() -> Vec<(&'static str, Vec<KeyCode>)> {
+    vec![
         ("commands: down", vec![KeyCode::Down; 20]),
         ("commands: enter (new command)", vec![KeyCode::Enter]),
         ("tree: down", vec![KeyCode::Down; 30]),
@@ -188,48 +233,7 @@ fn main() {
                 .chain([KeyCode::Enter])
                 .collect(),
         ),
-    ];
-    std::thread::scope(|s| {
-        // the worker and the helpers end when their senders are dropped and the scope waits for
-        // them, so a panic here with the senders still in the app would leave the program waiting
-        // for ever
-        // as `repo-atlas tui` does: the helpers start with the app
-        let t = Instant::now();
-        let mut app = App::with_helpers(&atlas, |e| helpers(s, e)).expect("app");
-        let new = ms(t);
-        let run = catch_unwind(AssertUnwindSafe(|| {
-            let t = Instant::now();
-            screen(&mut app, w, h);
-            let first = ms(t);
-            println!(
-                "read+parse {load:.0} ms, app {new:.0} ms, first draw {first:.0} ms, total {:.0} ms",
-                ms(t0)
-            );
-            if std::env::var_os("FIRST_SEARCH").is_some() {
-                first_search(&mut app, (w, h));
-            }
-            // as `repo-atlas tui` does until the first key comes
-            let t = Instant::now();
-            while !app.idle() {
-                if app.waiting() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-            println!(
-                "idle after the first draw (search index, verdicts) {:.0} ms",
-                ms(t)
-            );
-            let (tx, done) = worker(s, app.engine.clone());
-            app.worker = Some(tx);
-            measure(&mut app, &done, script, (w, h))
-        }));
-        app.worker = None;
-        app.helpers = None;
-        if let Err(p) = run {
-            resume_unwind(p);
-        }
-        println!("tree rows {}", app.rows.len());
-    });
+    ]
 }
 
 /// With FIRST_SEARCH set: `/handler` and Enter as soon as the first screen is drawn, each key
@@ -255,6 +259,31 @@ fn first_search(app: &mut App<'_>, (w, h): (u16, u16)) {
 
 /// The key list, then the rounds, the steps of one comparison and the cursors, with the worker.
 fn measure<'a>(
+    app: &mut App<'a>,
+    done: &Receiver<Ready<'a>>,
+    script: Vec<(&str, Vec<KeyCode>)>,
+    size: (u16, u16),
+) {
+    measure_keys(app, done, script, size);
+    measure_largest(app, size);
+
+    // rounds from the same comparison: three `[` back from it need four snapshots
+    let last = app.engine.history().len() - 1;
+    let h0 = app.target().2.max(4).min(last);
+    if h0 >= 3 {
+        rounds(app, done, h0, size);
+    } else {
+        println!(
+            "rounds: skipped, {} snapshot(s) (three [ from one comparison need 4)",
+            last + 1
+        );
+    }
+
+    measure_steps(app, h0);
+    measure_cursors(app, done, h0, size);
+}
+
+fn measure_keys<'a>(
     app: &mut App<'a>,
     done: &Receiver<Ready<'a>>,
     script: Vec<(&str, Vec<KeyCode>)>,
@@ -307,7 +336,10 @@ fn measure<'a>(
         max(&shown),
         max(&apply)
     );
+}
 
+fn measure_largest(app: &mut App<'_>, (w, h): (u16, u16)) {
+    let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
     // the command that reaches the most functions: choosing it builds the largest tree
     let big = (0..app.stats.len())
         .max_by_key(|&i| app.stats[i].0)
@@ -342,19 +374,9 @@ fn measure<'a>(
         times[2],
         times[3]
     );
+}
 
-    // rounds from the same comparison: three `[` back from it need four snapshots
-    let last = app.engine.history().len() - 1;
-    let h0 = app.target().2.max(4).min(last);
-    if h0 >= 3 {
-        rounds(app, done, h0, size);
-    } else {
-        println!(
-            "rounds: skipped, {} snapshot(s) (three [ from one comparison need 4)",
-            last + 1
-        );
-    }
-
+fn measure_steps(app: &App<'_>, h0: usize) {
     // the steps of one comparison (one snapshot alone when there is no other): `stop` is asked
     // between them
     let (on, base, head) = match h0 {
@@ -391,7 +413,15 @@ fn measure<'a>(
         println!("{line} shortest {end:.0} ms, total {:.0} ms", ms(t[0]));
         drop(ready);
     }
+}
 
+fn measure_cursors<'a>(
+    app: &mut App<'a>,
+    done: &Receiver<Ready<'a>>,
+    h0: usize,
+    (w, h): (u16, u16),
+) {
+    let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
     // cursors moved while a comparison is being made stay where they were put. The filter
     // above can match no command of a real repository: back to the whole list first. With one
     // snapshot `d` makes that snapshot again (there is nothing to compare it with)

@@ -120,6 +120,12 @@ pub fn file_badge(lang: Lang, path: &str) -> Option<&'static str> {
         "h" if lang == Lang::C => "C 헤더",
         "h" if lang == Lang::Cpp => "헤더",
         "hpp" | "hh" | "hxx" | "h++" | "H" | "ipp" | "tpp" if lang.is_c_family() => "C++ 헤더",
+        _ => return extension_badge(ext),
+    })
+}
+
+fn extension_badge(ext: &str) -> Option<&'static str> {
+    Some(match ext {
         "py" | "pyi" => "Python",
         "tcl" | "itcl" => "Tcl",
         "tk" => "Tk",

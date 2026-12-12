@@ -3,7 +3,10 @@
 
 use crate::app::{App, Focus, Link, Mode};
 use crate::draw::{Row, blank, clear, dim, label, overlay, pane, verb, wrapped};
-use atlas_engine::{Change, Diff, Evidence, ImpactKind, Reason, RuleId, RuleLevel, Verdict};
+use atlas_engine::{
+    Change, Diff, Evidence, Impact, ImpactKind, Reason, RuleId, RuleLevel, Verdict,
+};
+use atlas_model::schema::Command;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -330,34 +333,8 @@ fn command_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
                 Style::new().fg(Color::LightMagenta),
             ),
         ])];
-        let mut trail = String::new();
-        for (i, id) in x.path.iter().enumerate() {
-            if i > 0 {
-                let e = x.edges[i - 1];
-                trail.push_str(&if e.kind.is_indirect() {
-                    format!(" {} ", e.via.as_deref().unwrap_or("⇢"))
-                } else {
-                    " → ".to_string()
-                });
-            }
-            trail.push_str(name(app, id));
-        }
-        let why = match x.kind {
-            ImpactKind::New => format!(
-                "이 비교에서 새로 등록된 커맨드입니다. 등록 위치 {}",
-                c.reg.as_deref().unwrap_or("")
-            ),
-            ImpactKind::Data => format!(
-                "{}까지는 호출로 닿고, 거기서부터는 {}으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다.",
-                name(app, &x.via),
-                x.group.as_deref().map_or("", |g| group_label(app, g))
-            ),
-            ImpactKind::Ind => format!(
-                "바뀐 함수 {}까지 채널이나 네트워크를 건너 닿습니다.",
-                name(app, &x.via)
-            ),
-            ImpactKind::Dir => format!("바뀐 함수 {}까지 호출로 바로 닿습니다.", name(app, &x.via)),
-        };
+        let trail = command_trail(app, x);
+        let why = command_reason(app, x, c);
         if !trail.is_empty() {
             lines.extend(
                 crate::text::wrap(&trail, w.saturating_sub(4))
@@ -373,6 +350,41 @@ fn command_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
         rows.push(Row::pick(lines));
     }
     rows.push(blank());
+}
+
+fn command_trail(app: &App, x: &Impact) -> String {
+    let mut trail = String::new();
+    for (i, id) in x.path.iter().enumerate() {
+        if i > 0 {
+            let e = x.edges[i - 1];
+            trail.push_str(&if e.kind.is_indirect() {
+                format!(" {} ", e.via.as_deref().unwrap_or("⇢"))
+            } else {
+                " → ".to_string()
+            });
+        }
+        trail.push_str(name(app, id));
+    }
+    trail
+}
+
+fn command_reason(app: &App, x: &Impact, c: &Command) -> String {
+    match x.kind {
+        ImpactKind::New => format!(
+            "이 비교에서 새로 등록된 커맨드입니다. 등록 위치 {}",
+            c.reg.as_deref().unwrap_or("")
+        ),
+        ImpactKind::Data => format!(
+            "{}까지는 호출로 닿고, 거기서부터는 {}으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다.",
+            name(app, &x.via),
+            x.group.as_deref().map_or("", |g| group_label(app, g))
+        ),
+        ImpactKind::Ind => format!(
+            "바뀐 함수 {}까지 채널이나 네트워크를 건너 닿습니다.",
+            name(app, &x.via)
+        ),
+        ImpactKind::Dir => format!("바뀐 함수 {}까지 호출로 바로 닿습니다.", name(app, &x.via)),
+    }
 }
 
 /// The tests to run again with why each is chosen, the ones skipped, and the command that runs them.
