@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-atlas-extract.workspace = true
+atlas-common.workspace = true
 atlas-model.workspace = true
 oxc_allocator = "0.160"
 oxc_ast = { version = "0.160", features = ["serialize"] }

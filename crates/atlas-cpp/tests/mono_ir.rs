@@ -1,5 +1,5 @@
+use atlas_common::config::Config;
 use atlas_cpp::{Extra, Options, cache::Cache};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
 use serde_json::json;
 use std::{env, fs, path::Path, process::Command};
@@ -404,7 +404,7 @@ int main() { A a; B b; return pick(1) + pick(1.0) + mixed(&a) + mixed(&b); }
 
 #[test]
 fn scan_preserves_vtable_owners_and_mediated_site_evidence() {
-    use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units, parse_unit_ir};
+    use atlas_common::mono_ir::{DebugIndex, Lang, contract_units, parse_unit_ir};
     let source = r#"
 @_ZTV1A = constant [1 x ptr] [ptr @one]
 @storage = constant [2 x ptr] [ptr @"??_R4B@@", ptr @two]

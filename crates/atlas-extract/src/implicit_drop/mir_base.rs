@@ -1026,7 +1026,7 @@ pub(super) fn direct_calls<'mir>(
     exec: &ExecEvidence,
 ) -> (Vec<(usize, Site)>, generated::Evidence) {
     let weight = |i: usize| raw[i].text.len();
-    let bodies = crate::par::map(units.len(), weight, |i| {
+    let bodies = atlas_common::par::map(units.len(), weight, |i| {
         let (target, _, funcs) = &units[i];
         let target = (*target)?;
         let raw = &raw[i];
@@ -1100,7 +1100,7 @@ pub(super) fn direct_calls<'mir>(
                 .collect()
         })
         .collect();
-    let lookups = crate::par::map(bodies.len(), weight, |i| {
+    let lookups = atlas_common::par::map(bodies.len(), weight, |i| {
         let (target, _, _) = bodies[i].as_ref()?;
         let mut names = NamedCallees::new();
         for (name, candidates) in &by_name {
@@ -1117,7 +1117,7 @@ pub(super) fn direct_calls<'mir>(
             trait_refs: &trait_refs,
         })
     });
-    let rules = crate::par::map(bodies.len(), weight, |i| {
+    let rules = atlas_common::par::map(bodies.len(), weight, |i| {
         let mut rules = Vec::new();
         if let (Some((target, mapped, nested)), Some(lookup)) = (&bodies[i], &lookups[i])
             && index.ctx.ws.packages[target.0].targets[target.1]
@@ -1142,7 +1142,7 @@ pub(super) fn direct_calls<'mir>(
         rules
     });
     let invoked = solve_callbacks(&rules);
-    let per_unit = crate::par::map(bodies.len(), weight, |i| {
+    let per_unit = atlas_common::par::map(bodies.len(), weight, |i| {
         let mut sites = Vec::new();
         let mut evidence = generated::Evidence::default();
         let (Some((target, mapped, nested)), Some(lookup)) = (&bodies[i], &lookups[i]) else {

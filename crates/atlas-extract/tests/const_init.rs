@@ -1,9 +1,10 @@
 //! Regression tests for D1: functions reading `const` and `static` items reach the functions
 //! referenced in their initializers (including transitive const chains), while unused tables and
 //! same-named constants in other modules do not create spurious production edges.
+use atlas_common::config::Config;
+use atlas_extract::Input;
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
 use std::collections::{HashMap, HashSet};
 

@@ -4,7 +4,7 @@
 //! spawned periodic loop) and the report's counts. Data functions are matched to the answer's
 //! keys by file and line, as scripts/cpp-compare.mjs does. The fixture is configured with
 //! CMake (C++20 for `std::jthread`); without libclang or cmake the test says so and passes.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use pretty_assertions::assert_eq;
 use serde_json::Value;

@@ -3,11 +3,12 @@
 //! `panic::catch_unwind(job)`, direct `thread::Builder::spawn`, and chained wrappers) mark only
 //! the deferred task body as `spawn` without duplicate `call` edges, while keeping pre-call
 //! arguments, same-thread wrappers, and pass-through wrappers as plain `call`.
+use atlas_common::config::Config;
+use atlas_extract::Input;
 use atlas_extract::index::{
     Def, Document, Index, Info, Kind, LocalInfo, LocalKind, Pos, Range, Ref, Sym,
 };
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
 use std::collections::HashMap;
 

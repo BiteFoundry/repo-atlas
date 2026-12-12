@@ -1,7 +1,7 @@
 //! One translation unit through libclang: the function definitions in repository files, the calls
 //! in their bodies and the virtual methods they override. What a worker process sends back.
 use crate::sfinae;
-use atlas_extract::mono_ir::{self, Lang, UnitIr};
+use atlas_common::mono_ir::{self, Lang, UnitIr};
 use clang::{
     Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage, StorageClass, TemplateArgument,
 };
@@ -68,13 +68,13 @@ pub struct Scope {
     pub summary_labels: Option<Vec<String>>,
     /// custom C/C++ command registrar patterns (C8)
     #[serde(default)]
-    pub command_registrars: Vec<atlas_extract::config::CommandRegistrar>,
+    pub command_registrars: Vec<atlas_common::config::CommandRegistrar>,
     /// application variable definition/read patterns (C8)
     #[serde(default)]
-    pub app_vars: Option<atlas_extract::config::AppVarConfig>,
+    pub app_vars: Option<atlas_common::config::AppVarConfig>,
     /// message emission patterns (C8)
     #[serde(default)]
-    pub messages: Option<atlas_extract::config::MessageConfig>,
+    pub messages: Option<atlas_common::config::MessageConfig>,
 }
 
 impl Scope {
@@ -4897,7 +4897,7 @@ int use() {
                 pr: None,
                 merged_at: None,
             },
-            config: &atlas_extract::config::Config::default(),
+            config: &atlas_common::config::Config::default(),
         })
         .expect("build");
         let _ = std::fs::remove_dir_all(&dir);

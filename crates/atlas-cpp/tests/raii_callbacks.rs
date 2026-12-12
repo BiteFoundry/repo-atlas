@@ -1,7 +1,7 @@
 //! Callbacks a scope guard's destructor runs, callbacks taken apart by structured bindings, and
 //! callbacks handed through `std::make_shared<T>` to T's constructor.
+use atlas_common::config::Config;
 use atlas_cpp::{Built, Options, build};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::fs;

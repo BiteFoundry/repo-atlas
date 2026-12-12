@@ -1,7 +1,7 @@
 //! Function pointers carried through `void *` payloads and called through a cast, and lambdas
 //! with no repository callee handed to a `std::function` parameter.
+use atlas_common::config::Config;
 use atlas_cpp::{Built, Options, build};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::fs;

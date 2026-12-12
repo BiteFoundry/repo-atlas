@@ -885,7 +885,7 @@ struct Case {
 }
 
 pub(crate) struct Input<'a> {
-    pub config: &'a atlas_extract::config::Config,
+    pub config: &'a atlas_common::config::Config,
     pub project: &'a crate::tests_api::Project,
     pub targets: &'a Targets,
     pub unit_owners: &'a [Vec<usize>],

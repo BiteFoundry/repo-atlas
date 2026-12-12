@@ -1,8 +1,8 @@
 //! Step 3A: the loops around a C++ call reach `CallSite.loop_depth`, the parse cache keeps them,
 //! and `nested_loop` finds the call. Real libclang on a temporary source file.
+use atlas_common::config::Config;
 use atlas_cpp::{Built, Extra, Options, build_with, cache::Cache};
 use atlas_engine::{Engine, SmellKind, SmellOptions, compute_static_metrics, smells};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use pretty_assertions::assert_eq;
 use serde_json::json;

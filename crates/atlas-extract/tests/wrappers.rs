@@ -1,9 +1,10 @@
 //! A tonic service with two impls of its server trait (the real one and a telemetry wrapper the
 //! server is built over), and two spawned loops that sleep: one runs every period, the other
 //! backs off while it waits for a condition. The index is written here by hand.
+use atlas_common::config::Config;
+use atlas_extract::Input;
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref};
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Repo};
 use std::collections::HashMap;
 

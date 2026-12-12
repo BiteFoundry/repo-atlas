@@ -1,8 +1,8 @@
 //! Stage 2A regression: calls a macro's body writes (A5), `Atlas.compile_config`, and units
 //! whose IR is skipped for their errors (A6), read with libclang from a hand-written
 //! `compile_commands.json`.
+use atlas_common::config::Config;
 use atlas_cpp::Built;
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Edge, EdgeKind, Repo};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};

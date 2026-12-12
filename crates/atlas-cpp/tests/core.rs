@@ -2,7 +2,7 @@
 //! commands, once from compile commands written here (targets from the top folders) and once
 //! through a CMake configure (targets from the File API). libclang is run directly, no index file.
 //! Without libclang (or cmake, for the second) the test says so and passes.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};

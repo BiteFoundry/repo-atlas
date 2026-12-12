@@ -3,7 +3,7 @@
 //! id collisions in the report. The answer names functions by their signature; they are matched
 //! to the data's by file and line. Built through a CMake configure, since the targets and the
 //! test program (CTest) come from it. Without libclang or cmake the test says so and passes.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use pretty_assertions::assert_eq;
 use serde_json::Value;

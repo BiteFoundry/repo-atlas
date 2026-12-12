@@ -2,7 +2,7 @@
 //! class template is outside, a repository template's or a type parameter's stays unresolved, a
 //! line the compiled IR resolved to a repository function is neither counted unresolved nor
 //! listed, and a builtin operator on pointers (an `assert`'s included) is a conversion.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::{env, fs, path::Path, process::Command};

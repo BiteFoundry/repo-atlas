@@ -25,13 +25,13 @@
 
 use crate::adapters;
 use crate::index::{Pos, Range};
-use crate::par;
 use crate::symbol::Symbol;
 use crate::syntax::{
     BindPat, CallArgs, CallableBind, CallableExpr, CallableFieldAssign, ClosureInfo, IndirectCall,
     MacroClosure, Syntax,
 };
 use crate::{Ctx, PhaseTiming, trait_key};
+use atlas_common::par;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
@@ -3549,9 +3549,10 @@ mod tests {
 
     #[test]
     fn rayon_core_callbacks_connect_and_unused_closure_stays_unlinked() {
+        use crate::Input;
         use crate::index::{Def, Document, Index, Info, Kind, Ref, Sym};
         use crate::workspace::{Package, Target, Workspace};
-        use crate::{Input, config::Config};
+        use atlas_common::config::Config;
         use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
 
         let src = r#"fn cb_join_a() {}

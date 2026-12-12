@@ -3,14 +3,15 @@
 //! covering positional `{:?}`, inline capture `{cmd:?}`, indexing `cmds[0]`, distinct type
 //! controls, same-named module disambiguation, Display-only vs Debug isolation, lexical scoping,
 //! and conservative handling of generics / non-std macros.
+use atlas_common::config::Config;
 use atlas_engine::Engine;
+use atlas_extract::Input;
 use atlas_extract::conditions::BuildEnv;
 use atlas_extract::implicit_drop::MirUnit;
 use atlas_extract::index::{
     Def, Document, Index, Info, Kind, LocalInfo, LocalKind, Pos, Range, Ref, Sym,
 };
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Commit, Confidence, Delta, EdgeKind, FunctionDelta, Repo};
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;

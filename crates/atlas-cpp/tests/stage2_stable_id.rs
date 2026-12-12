@@ -3,9 +3,9 @@
 //! that target, and what still moves between targets (a source two targets compile) is matched by
 //! `graph_diff` through its symbol and file. The File API reply is written by hand next to the
 //! compile commands; the units are parsed by the real libclang.
+use atlas_common::config::Config;
 use atlas_cpp::{Options, build};
 use atlas_engine::{GraphDiffOptions, graph_diff};
-use atlas_extract::config::Config;
 use atlas_model::schema::{Atlas, BaseCommit, Function, Repo};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};

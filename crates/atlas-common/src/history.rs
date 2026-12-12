@@ -210,6 +210,17 @@ fn sorted_entries(t: &Test) -> Vec<&str> {
     entries
 }
 
+fn group_by_entry<'a>(tests: &'a [Test], indices: &[usize]) -> HashMap<Vec<&'a str>, Vec<usize>> {
+    let mut groups = HashMap::new();
+    for &i in indices {
+        groups
+            .entry(sorted_entries(&tests[i]))
+            .or_insert_with(Vec::new)
+            .push(i);
+    }
+    groups
+}
+
 /// Conservatively matches legacy (`id: None`) test records to target-scoped (`id: Some`)
 /// reference test records.
 ///
@@ -252,26 +263,13 @@ fn match_legacy_tests<'a>(
         if leg_idxs.len() == 1 && ref_idxs.len() == 1 {
             matched[leg_idxs[0]] = Some(&reference[ref_idxs[0]]);
         } else if from_tip_reindex && leg_idxs.len() == ref_idxs.len() {
-            let mut leg_by_entry: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
-            for &i in &leg_idxs {
-                leg_by_entry
-                    .entry(sorted_entries(&legacy[i]))
-                    .or_default()
-                    .push(i);
-            }
-            let mut ref_by_entry: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
-            for &j in ref_idxs {
-                ref_by_entry
-                    .entry(sorted_entries(&reference[j]))
-                    .or_default()
-                    .push(j);
-            }
-            for (entry_key, l_sub) in leg_by_entry {
-                if let Some(r_sub) = ref_by_entry.get(&entry_key)
-                    && l_sub.len() == 1
-                    && r_sub.len() == 1
+            let leg_by_entry = group_by_entry(legacy, &leg_idxs);
+            let ref_by_entry = group_by_entry(reference, ref_idxs);
+            for (entry, group) in leg_by_entry {
+                if let [i] = group.as_slice()
+                    && let Some([j]) = ref_by_entry.get(&entry).map(Vec::as_slice)
                 {
-                    matched[l_sub[0]] = Some(&reference[r_sub[0]]);
+                    matched[*i] = Some(&reference[*j]);
                 }
             }
         }
@@ -286,6 +284,119 @@ fn match_legacy_tests<'a>(
 /// every snapshot up to the last (`None` when that is the base).
 pub fn extend(data: Atlas, prev: Base, steps: Vec<Step>) -> Atlas {
     extend_with_tip_tests(data, prev, None, steps)
+}
+
+fn commit_test_delta(commit: &mut Commit) -> &mut TestDelta {
+    commit
+        .delta
+        .get_or_insert(Delta {
+            test_coverage: None,
+            functions: None,
+            edges: None,
+            commands: None,
+            tests: None,
+        })
+        .tests
+        .get_or_insert(TestDelta {
+            added: None,
+            modified: None,
+            removed: None,
+        })
+}
+
+fn apply_legacy_deltas(
+    commits: &mut [Commit],
+    mut added_by_sha: HashMap<&str, Vec<Test>>,
+    tip_modified: Vec<Test>,
+) {
+    for commit in commits.iter_mut() {
+        if let Some(added) = added_by_sha.remove(commit.sha.as_str()) {
+            commit_test_delta(commit).added = none_if_empty(added);
+        }
+    }
+    if !tip_modified.is_empty()
+        && let Some(tip) = commits.last_mut()
+    {
+        commit_test_delta(tip).modified = Some(tip_modified);
+    }
+}
+
+// Only the freshly indexed tip can acquire these relations.
+fn apply_tip_observation(test: &mut Test, observed: Option<&Test>) {
+    if let Some(observed) = observed {
+        if test.deps.is_none() {
+            test.deps.clone_from(&observed.deps);
+        }
+        if test.input_files.is_none() {
+            test.input_files.clone_from(&observed.input_files);
+        }
+    }
+}
+
+fn previous_tests(
+    base: &mut Base,
+    prev: &mut Base,
+    commits: &mut [Commit],
+    legacy: &[Test],
+    tip_tests: Option<&[Test]>,
+    first_tests: Option<&[Test]>,
+) -> HashMap<String, Option<String>> {
+    if base.tests.is_some() {
+        return legacy
+            .iter()
+            .map(|t| (t.identity_key().into_owned(), t.since.clone()))
+            .collect();
+    }
+    let matches = match tip_tests.or(first_tests) {
+        Some(reference) if legacy.iter().any(|t| t.id.is_none()) => {
+            match_legacy_tests(legacy, reference, tip_tests.is_some())
+        }
+        _ => vec![None; legacy.len()],
+    };
+    // Preserve the base/since split and the recorded order within each revision.
+    let mut since = HashMap::new();
+    let mut base_tests = Vec::new();
+    let mut added_by_sha: HashMap<&str, Vec<Test>> = HashMap::new();
+    let mut tip_modified = Vec::new();
+    let mut tip_state = Vec::with_capacity(legacy.len());
+    let last = commits.last().map(|c| c.sha.as_str());
+    for (test, matched) in legacy.iter().zip(matches) {
+        let mut rec = without_since(test);
+        if let Some(reference) = matched {
+            rec.id.clone_from(&reference.id);
+        }
+        since.insert(rec.identity_key().into_owned(), test.since.clone());
+        let observed = matched.filter(|_| tip_tests.is_some());
+        let Some(last_sha) = last else {
+            apply_tip_observation(&mut rec, observed);
+            base_tests.push(rec);
+            continue;
+        };
+        let mut tip = rec.clone();
+        apply_tip_observation(&mut tip, observed);
+        let added_at_tip = test.since.as_deref() == Some(last_sha);
+        if !added_at_tip && rec != tip {
+            tip_modified.push(tip.clone());
+        }
+        match test.since.as_deref() {
+            Some(sha) => {
+                let added = if added_at_tip { tip.clone() } else { rec };
+                added_by_sha.entry(sha).or_default().push(added);
+            }
+            None => base_tests.push(rec),
+        }
+        tip_state.push(tip);
+    }
+    if commits.is_empty() {
+        if prev.tests.is_none() {
+            prev.tests = Some(base_tests.clone());
+        }
+    } else {
+        apply_legacy_deltas(commits, added_by_sha, tip_modified);
+        prev.tests = Some(tip_state);
+    }
+    base.tests = Some(base_tests);
+    since
 }
 
 /// Like [`extend`], with optional `tip_tests` freshly extracted at the existing atlas's last
@@ -305,124 +416,14 @@ pub fn extend_with_tip_tests(
     }
     let mut last_tests = data.tests.take();
     let mut commits = data.commits.take().unwrap_or_default();
-    let (reference, from_tip_reindex) = match tip_tests {
-        Some(ts) => (Some(ts), true),
-        None => (steps.first().and_then(|s| s.atlas.tests.as_deref()), false),
-    };
-    let legacy_slice = last_tests.as_deref().unwrap_or_default();
-    let legacy_matches: Vec<Option<&Test>> = match reference {
-        Some(ref_ts) if legacy_slice.iter().any(|t| t.id.is_none()) => {
-            match_legacy_tests(legacy_slice, ref_ts, from_tip_reindex)
-        }
-        _ => vec![None; legacy_slice.len()],
-    };
-
-    let mut test_since: HashMap<String, Option<String>> = HashMap::new();
-    if data.base.tests.is_none() {
-        if commits.is_empty() {
-            let mut base_tests = Vec::with_capacity(legacy_slice.len());
-            for (i, t) in legacy_slice.iter().enumerate() {
-                let mut rec = without_since(t);
-                if let Some(ref_t) = legacy_matches[i] {
-                    rec.id = ref_t.id.clone();
-                    if from_tip_reindex {
-                        if rec.deps.is_none() {
-                            rec.deps = ref_t.deps.clone();
-                        }
-                        if rec.input_files.is_none() {
-                            rec.input_files = ref_t.input_files.clone();
-                        }
-                    }
-                }
-                test_since.insert(rec.identity_key().into_owned(), t.since.clone());
-                base_tests.push(rec);
-            }
-            data.base.tests = Some(base_tests.clone());
-            if prev.tests.is_none() {
-                prev.tests = Some(base_tests);
-            }
-        } else {
-            // Legacy multi-commit atlas without commit-scoped test history: preserve its recorded
-            // base/since split, upgrade unambiguously matched test IDs, and never fabricate `deps`
-            // or `input_files` onto older revisions (base or commits before the re-indexed tip).
-            let last_sha = commits.last().map(|c| c.sha.clone()).unwrap_or_default();
-            let mut base_tests = Vec::new();
-            let mut added_by_sha: HashMap<String, Vec<Test>> = HashMap::new();
-            let mut tip_modified: Vec<Test> = Vec::new();
-            let mut tip_state: Vec<Test> = Vec::with_capacity(legacy_slice.len());
-            for (i, t) in legacy_slice.iter().enumerate() {
-                let mut rec = without_since(t);
-                let matched = legacy_matches[i];
-                if let Some(ref_t) = matched {
-                    rec.id = ref_t.id.clone();
-                }
-                test_since.insert(rec.identity_key().into_owned(), t.since.clone());
-
-                let mut tip = rec.clone();
-                if from_tip_reindex && let Some(observed) = matched {
-                    if tip.deps.is_none() {
-                        tip.deps.clone_from(&observed.deps);
-                    }
-                    if tip.input_files.is_none() {
-                        tip.input_files.clone_from(&observed.input_files);
-                    }
-                }
-                // Only the freshly indexed tip can acquire these relations.
-                let added_at_tip = t.since.as_deref() == Some(last_sha.as_str());
-                if !added_at_tip && rec != tip {
-                    tip_modified.push(tip.clone());
-                }
-                match &t.since {
-                    Some(sha) => {
-                        let added = if added_at_tip { tip.clone() } else { rec };
-                        added_by_sha.entry(sha.clone()).or_default().push(added);
-                    }
-                    None => base_tests.push(rec),
-                }
-                tip_state.push(tip);
-            }
-            data.base.tests = Some(base_tests);
-            for c in &mut commits {
-                if let Some(added) = added_by_sha.remove(&c.sha) {
-                    let d = c.delta.get_or_insert(Delta {
-                        test_coverage: None,
-                        functions: None,
-                        edges: None,
-                        commands: None,
-                        tests: None,
-                    });
-                    let tx = d.tests.get_or_insert(TestDelta {
-                        added: None,
-                        modified: None,
-                        removed: None,
-                    });
-                    tx.added = none_if_empty(added);
-                }
-            }
-            if !tip_modified.is_empty()
-                && let Some(last_commit) = commits.last_mut()
-            {
-                let d = last_commit.delta.get_or_insert(Delta {
-                    test_coverage: None,
-                    functions: None,
-                    edges: None,
-                    commands: None,
-                    tests: None,
-                });
-                let tx = d.tests.get_or_insert(TestDelta {
-                    added: None,
-                    modified: None,
-                    removed: None,
-                });
-                tx.modified = none_if_empty(tip_modified);
-            }
-            prev.tests = Some(tip_state);
-        }
-    } else {
-        for t in legacy_slice {
-            test_since.insert(t.identity_key().into_owned(), t.since.clone());
-        }
-    }
+    let mut test_since = previous_tests(
+        &mut data.base,
+        &mut prev,
+        &mut commits,
+        last_tests.as_deref().unwrap_or_default(),
+        tip_tests,
+        steps[0].atlas.tests.as_deref(),
+    );
     commits.reserve(steps.len());
     for s in steps {
         for c in &s.atlas.crates {

@@ -4,7 +4,7 @@
 //! (targets from the File API); its CLI11 and cxxopts stand-ins are a separate CMake project, so
 //! their functions are not repository functions. Without libclang or cmake the test says so and
 //! passes.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};

@@ -1,8 +1,8 @@
 //! Cross-track Stage 1 integration tests combining Track S1 (A3/C2/C3/A8-summary/F3),
 //! Track S2 (B2 symlinks/overlay/include-root/path-map + cache/17), and Track S3 (graph_diff).
+use atlas_common::config::Config;
 use atlas_cpp::{Extra, Options, cache};
 use atlas_engine::{GraphDiffOptions, extract_signature, graph_diff};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::collections::BTreeMap;

@@ -2615,7 +2615,7 @@ impl<'c, 'a> Solver<'c, 'a> {
 
         // call sites of functions with type parameters
         // each document's calls on their own, on several threads; put together in document order
-        let per_doc = crate::par::map(
+        let per_doc = atlas_common::par::map(
             ix.documents.len(),
             |di| ix.documents[di].refs.len(),
             |di| an.doc_contribs(di),

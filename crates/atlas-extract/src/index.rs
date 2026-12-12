@@ -197,7 +197,7 @@ impl Index {
         // the fields besides the documents, checked as the whole would read them
         scip::types::Index::parse_from_bytes(&rest).ok()?;
         let strings = Interner::new();
-        let converted = crate::par::map(
+        let converted = atlas_common::par::map(
             docs.len(),
             |i| docs[i].len(),
             |i| {

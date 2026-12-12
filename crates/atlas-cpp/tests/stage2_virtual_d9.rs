@@ -1,8 +1,8 @@
 //! Stage 2A regression: the four D9 virtual call shapes, `Edge.candidates` (A4) and callbacks
 //! handed to a function declared outside the repository (A7), read with libclang from a
 //! hand-written `compile_commands.json`.
+use atlas_common::config::Config;
 use atlas_cpp::Built;
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Confidence, Edge, EdgeKind, Repo};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};

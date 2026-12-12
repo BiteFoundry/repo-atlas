@@ -1,5 +1,5 @@
 //! Deltas between extracted snapshots replay to the same snapshots.
-use atlas_extract::history::{Step, assemble, delta, extend, last_snapshot, numstat};
+use atlas_common::history::{Step, assemble, delta, extend, last_snapshot, numstat};
 use atlas_model::schema::{Atlas, BaseCommit, Command, Edge, EdgeKind, FileChange, Function, Test};
 use atlas_model::{History, validate};
 use pretty_assertions::assert_eq;

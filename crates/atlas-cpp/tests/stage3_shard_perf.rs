@@ -1,9 +1,9 @@
 //! Stage 3B (B4): the phases' times and peak memory in the report, and `Extra.shard`: the shards
 //! of a build fill the parse cache an unsharded build then reads whole. Real libclang on temporary
 //! sources.
+use atlas_common::config::Config;
 use atlas_cpp::parse::Scope;
 use atlas_cpp::{Built, Extra, Options, cache::Cache};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::path::{Path, PathBuf};

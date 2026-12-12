@@ -43,7 +43,7 @@ pub mod vendored;
 pub mod vfs;
 
 use anyhow::{Context, bail};
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, CallSite, Command, CompileConfig, Confidence, Crate, Edge,
     EdgeContext, EdgeKind, Function, Hub, Policy, RefIndex, RefSymbol, RefUse, Repo, SnapshotMeta,
@@ -96,7 +96,7 @@ pub struct IrSkipped {
 #[serde(rename_all = "camelCase")]
 pub struct BuildReport {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_input: Option<atlas_extract::source_input::SourceInput>,
+    pub source_input: Option<atlas_common::source_input::SourceInput>,
     /// `cpp`, or `c` when every translation unit is C
     pub lang: String,
     /// the compile commands file read
@@ -1280,7 +1280,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     times.push(("파싱", t.elapsed().as_secs_f64()));
 
     let t = Instant::now();
-    let source = atlas_extract::source_input::SourceReader::new(&root);
+    let source = atlas_common::source_input::SourceReader::new(&root);
     let read = |rel: &str| {
         let disk = vfs::resolve_relative(
             &scope.root,
@@ -3010,7 +3010,7 @@ fn merge_mono_ir<'a>(
     indirect: &[indirect::Found],
     unresolved_at: &IndexMap<String, usize>,
 ) -> HashSet<(&'a str, u32)> {
-    use atlas_extract::mono_ir::{DebugIndex, Lang, Scan, contract_units, contract_units_filtered};
+    use atlas_common::mono_ir::{DebugIndex, Lang, Scan, contract_units, contract_units_filtered};
 
     // each unresolved place in the graph functions around it: (function, line)
     let mut by_file = HashMap::<&str, Vec<usize>>::new();
@@ -3054,7 +3054,7 @@ fn merge_mono_ir<'a>(
         .filter(|&(_, n)| n > 1)
         .map(|(f, _)| f.to_string())
         .collect();
-    let unit_irs: Vec<(usize, String, atlas_extract::mono_ir::UnitIr)> = tus
+    let unit_irs: Vec<(usize, String, atlas_common::mono_ir::UnitIr)> = tus
         .iter_mut()
         .enumerate()
         .filter_map(|(u, tu)| {
@@ -3156,7 +3156,7 @@ fn merge_mono_ir<'a>(
             merged_scan
         }
     };
-    let dead_dtor = |scan: &atlas_extract::mono_ir::Scan, from: usize, to: usize| {
+    let dead_dtor = |scan: &atlas_common::mono_ir::Scan, from: usize, to: usize| {
         scan.dead_nrvo
             .get(&p.ids[from])
             .is_some_and(|targets| targets.contains(&p.ids[to]))
@@ -3280,10 +3280,10 @@ fn function_records(
             .and_then(|c| extract_meta::clean_summary(c, scope.summary_labels.as_deref()));
         let summary = comment
             .as_deref()
-            .and_then(atlas_extract::source::first_sentence);
+            .and_then(atlas_common::source::first_sentence);
         let doc = comment
             .as_deref()
-            .and_then(atlas_extract::source::first_paragraph);
+            .and_then(atlas_common::source::first_paragraph);
         report.summary_missing += usize::from(summary.is_none());
         report.template_functions += usize::from(d.template);
         let hub = (call_sites[i] >= report.hub_threshold).then_some(Hub {
@@ -3537,7 +3537,7 @@ fn build_commands(
             .comment
             .as_deref()
             .and_then(doc_comment)
-            .and_then(|c| atlas_extract::source::first_sentence(&c))
+            .and_then(|c| atlas_common::source::first_sentence(&c))
     };
     commands.extend(c2.commands(ids, merged, &summary_of));
     report.tests_api = c2.report.clone();

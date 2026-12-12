@@ -944,7 +944,7 @@ fn build_cpp(
 fn load_config(
     dir: &Path,
     config_path: Option<&Path>,
-) -> anyhow::Result<atlas_extract::config::Config> {
+) -> anyhow::Result<atlas_common::config::Config> {
     let path = match config_path {
         Some(p) => p.to_path_buf(),
         None => dir.join("atlas.toml"),
@@ -952,15 +952,15 @@ fn load_config(
     if path.exists() {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("{} 읽기 실패", path.display()))?;
-        atlas_extract::config::Config::from_toml(&text).context("설정")
+        atlas_common::config::Config::from_toml(&text).context("설정")
     } else {
-        Ok(atlas_extract::config::Config::default())
+        Ok(atlas_common::config::Config::default())
     }
 }
 
 /// The HEAD commit of `dir`, or a stand-in for an uncommitted work tree.
 pub(crate) fn head_commit(dir: &Path) -> atlas_model::schema::BaseCommit {
-    atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| atlas_model::schema::BaseCommit {
+    atlas_common::git::commit(dir, "HEAD").unwrap_or_else(|_| atlas_model::schema::BaseCommit {
         sha: "worktree".into(),
         title: Some("커밋되지 않은 작업 트리".into()),
         pr: None,

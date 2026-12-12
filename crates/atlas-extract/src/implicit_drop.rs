@@ -4291,7 +4291,7 @@ pub(crate) fn analyze_edges(
 
     let start = Instant::now();
     let weight = |i: usize| mir[i].text.len();
-    let mut parsed_units: Vec<ParsedUnit> = crate::par::map(mir.len(), weight, |i| {
+    let mut parsed_units: Vec<ParsedUnit> = atlas_common::par::map(mir.len(), weight, |i| {
         let unit = &mir[i];
         let target = match_mir_unit_target(ctx, unit);
         let full = is_full_rustc_mir(&unit.text);
@@ -4342,7 +4342,7 @@ pub(crate) fn analyze_edges(
             .or_default()
             .push((*pkg, path, entries));
     }
-    let ((direct_sites, generated), mut conversions) = crate::par::both(
+    let ((direct_sites, generated), mut conversions) = atlas_common::par::both(
         || mir_base::direct_calls(&drop_index, &parsed_units, mir, &type_paths, exec),
         || crate::convert::mir_edges(ctx, &drop_index, &parsed_units),
     );
@@ -4394,7 +4394,7 @@ pub(crate) fn analyze_edges(
                 .map(|(unit, cname)| (Some(cname.as_str()), unit.2.as_slice())),
         )
     });
-    let analyses = crate::par::map(if has_drops { mir.len() } else { 0 }, weight, |i| {
+    let analyses = atlas_common::par::map(if has_drops { mir.len() } else { 0 }, weight, |i| {
         let cname = Some(crate_names[i].as_str());
         parsed_units[i]
             .2
@@ -5107,9 +5107,9 @@ fn variant_downcast_none_vs_unknown() -> () {
     // ---- End-to-end extraction & conservative symbol-to-def mapping tests ----
 
     use crate::conditions::BuildEnv;
-    use crate::config::Config;
     use crate::index::{Def as ScipDef, Document, Index, Info, Range, Ref as ScipRef};
     use crate::workspace::{Package, Target, Workspace};
+    use atlas_common::config::Config;
     use atlas_model::schema::{BaseCommit, Confidence, Repo};
 
     fn pos_of(src: &str, needle: &str) -> Pos {

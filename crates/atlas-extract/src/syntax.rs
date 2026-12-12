@@ -1764,7 +1764,7 @@ fn doc_of(attrs: &[syn::Attribute]) -> Option<String> {
             _ => None,
         })
         .collect();
-    crate::source::first_sentence(&lines.join("\n"))
+    atlas_common::source::first_sentence(&lines.join("\n"))
 }
 
 /// A type as written; `pos` turns a span into a position.

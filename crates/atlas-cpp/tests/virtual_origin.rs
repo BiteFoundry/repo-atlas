@@ -1,5 +1,5 @@
+use atlas_common::config::Config;
 use atlas_cpp::{Built, Extra, Options, build_with, cache::Cache};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
 use serde_json::json;
 use std::collections::BTreeSet;

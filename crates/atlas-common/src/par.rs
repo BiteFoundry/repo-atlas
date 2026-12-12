@@ -8,7 +8,7 @@ const STACK: usize = 64 << 20;
 /// `f(i)` for every `i` in `0..n` on as many threads as the machine has, the heaviest
 /// (`weight`) first so that no thread is left with a big one at the end. The results are in index
 /// order, the same as `(0..n).map(f)`. A panic in `f` goes on in the calling thread.
-pub(crate) fn map<T: Send>(
+pub fn map<T: Send>(
     n: usize,
     weight: impl Fn(usize) -> usize,
     f: impl Fn(usize) -> T + Sync,
@@ -53,7 +53,7 @@ pub(crate) fn map<T: Send>(
 }
 
 /// `a` on another thread while `b` runs on this one. A panic in either goes on in this thread.
-pub(crate) fn both<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+pub fn both<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
     std::thread::scope(|scope| {
         let other = std::thread::Builder::new()
             .stack_size(STACK)

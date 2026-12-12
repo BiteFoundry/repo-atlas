@@ -4,7 +4,7 @@
 //! commands of tests/core.rs. Run on Linux with Linux paths: what is tested is the reading and
 //! the translation of the commands; libclang then parses them as on any OS.
 //! Without libclang the test says so and passes.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

@@ -1,7 +1,7 @@
 //! Batch span-aware MIR collection for workspace product libraries and binaries.
 use crate::build::Features;
+use atlas_common::config::Config;
 use atlas_extract::conditions::{BuildEnv, IndexSource};
-use atlas_extract::config::Config;
 use atlas_extract::implicit_drop::MirUnit;
 use atlas_extract::workspace::{FeatureRequest, ResolvedFeatures, Workspace};
 use atlas_extract::{ImplicitDropMirReport, MirCollectionStatus, MirTargetFailure};
@@ -870,7 +870,7 @@ pub struct Compiler<'a> {
 
 pub struct Collected {
     pub mir: (Vec<MirUnit>, ImplicitDropMirReport),
-    pub ir: Option<atlas_extract::mono_ir::Input>,
+    pub ir: Option<atlas_common::mono_ir::Input>,
     pub times: Vec<(&'static str, f64)>,
 }
 
@@ -947,7 +947,7 @@ impl Compiler<'_> {
         use std::time::Instant;
         let start = Instant::now();
         let empty_ir = || {
-            Some(atlas_extract::mono_ir::Input {
+            Some(atlas_common::mono_ir::Input {
                 workspace: std::path::absolute(self.dir).ok()?,
                 ..Default::default()
             })
@@ -1018,8 +1018,8 @@ impl Compiler<'_> {
         targets: &[MirTarget],
         cargo: &(String, Vec<String>),
         plan: Option<&UnitPlan>,
-    ) -> anyhow::Result<(atlas_extract::mono_ir::Input, Vec<Option<String>>)> {
-        let mut ir = atlas_extract::mono_ir::Input {
+    ) -> anyhow::Result<(atlas_common::mono_ir::Input, Vec<Option<String>>)> {
+        let mut ir = atlas_common::mono_ir::Input {
             workspace: std::path::absolute(self.dir)?,
             ..Default::default()
         };
@@ -1626,16 +1626,16 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
         };
         for (path, expected) in files.iter().zip(expected_ir) {
             let actual = fs::read(path).unwrap();
-            let actual_unit = atlas_extract::mono_ir::parse_unit_ir(
+            let actual_unit = atlas_common::mono_ir::parse_unit_ir(
                 std::io::BufReader::new(actual.as_slice()),
                 root,
-                atlas_extract::mono_ir::Lang::Rust,
+                atlas_common::mono_ir::Lang::Rust,
             )
             .unwrap();
-            let expected_unit = atlas_extract::mono_ir::parse_unit_ir(
+            let expected_unit = atlas_common::mono_ir::parse_unit_ir(
                 std::io::BufReader::new(expected.as_slice()),
                 root,
-                atlas_extract::mono_ir::Lang::Rust,
+                atlas_common::mono_ir::Lang::Rust,
             )
             .unwrap();
             assert_eq!(actual_unit, expected_unit, "UnitIr differs: {path:?}");
@@ -1808,7 +1808,7 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
         let labels: Vec<String> = def.iter().map(MirTarget::label).collect();
         assert_eq!(labels, ["app:bin:app", "core-lib:lib:core_lib"]);
 
-        cfg.index = Some(atlas_extract::config::IndexConfig {
+        cfg.index = Some(atlas_common::config::IndexConfig {
             features: vec!["extra".into()],
             all_features: false,
             no_default_features: false,

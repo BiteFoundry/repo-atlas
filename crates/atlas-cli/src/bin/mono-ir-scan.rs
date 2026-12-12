@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use atlas_extract::mono_ir::{DebugIndex, scan_ir_files};
+use atlas_common::mono_ir::{DebugIndex, scan_ir_files};
 use serde::Deserialize;
 use std::ffi::OsString;
 use std::{
@@ -115,7 +115,7 @@ fn main() -> Result<()> {
             )
         }))
     } else {
-        DebugIndex::new(
+        atlas_extract::rust_debug_index(
             functions.map(|f| (f.file.as_str(), f.line, f.id.as_str(), f.code.as_str())),
         )
     };

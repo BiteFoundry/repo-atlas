@@ -1,7 +1,7 @@
+use atlas_common::config::Config;
 use atlas_engine::Graph;
 use atlas_extract::{
     Input,
-    config::Config,
     index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym},
     workspace::{Package, Target, Workspace},
 };
@@ -411,7 +411,7 @@ define void @custom() !dbg !4 {
         repo: serde_json::from_str(r#"{"name":"closures"}"#).unwrap(),
         commit: serde_json::from_str(r#"{"sha":"0000001"}"#).unwrap(),
     };
-    let ir = atlas_extract::mono_ir::Input {
+    let ir = atlas_common::mono_ir::Input {
         workspace: std::env::current_dir().unwrap(),
         files: vec![file.clone()],
         complete: false,

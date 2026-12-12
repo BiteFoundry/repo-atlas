@@ -1,10 +1,11 @@
 //! Child-process test entries via `CARGO_BIN_EXE_<name>` (RCA 5): positive and negative cases,
 //! including local variables, helpers, constants, non-executing negative cases, and same-named
 //! binaries in different Cargo packages.
+use atlas_common::config::Config;
 use atlas_engine::Engine;
+use atlas_extract::Input;
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref};
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Commit, Delta, FunctionDelta, Repo};
 use std::collections::HashMap;
 

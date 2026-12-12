@@ -3,7 +3,7 @@ mod entries;
 mod parse;
 mod resolve;
 
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::{
     Atlas,
     schema::{Base, BaseCommit, Crate, Repo},

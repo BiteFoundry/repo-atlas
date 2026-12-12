@@ -8,11 +8,12 @@
 //! - separate test loggers (integration tests and uncalled test helpers) and same-named
 //!   macros/functions from other crates are excluded,
 //! - general crate-root library trait callbacks with `Box::new(x)` also work.
+use atlas_common::config::Config;
+use atlas_extract::Input;
 use atlas_extract::index::{
     Def, Document, Index, Info, Kind, LocalInfo, LocalKind, Pos, Range, Ref, Sym,
 };
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
 use std::collections::{HashMap, HashSet};
 

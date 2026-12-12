@@ -36,10 +36,11 @@ fn functions_serde_attributes_name_are_marked_as_called_by_the_derive() {
 
 #[test]
 fn container_serde_default_edges_positive_negative_and_diff() {
+    use atlas_common::config::Config;
     use atlas_engine::Engine;
+    use atlas_extract::Input;
     use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref};
     use atlas_extract::workspace::{Package, Target, Workspace};
-    use atlas_extract::{Input, config::Config};
     use atlas_model::schema::{
         BaseCommit, Commit, Confidence, Delta, EdgeKind, FunctionDelta, Repo,
     };
@@ -566,10 +567,11 @@ mod tests {
 
 #[test]
 fn field_level_serde_default_named_callbacks_positive_negative_and_diff() {
+    use atlas_common::config::Config;
     use atlas_engine::Engine;
+    use atlas_extract::Input;
     use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
     use atlas_extract::workspace::{Package, Target, Workspace};
-    use atlas_extract::{Input, config::Config};
     use atlas_model::schema::{
         BaseCommit, Commit, Confidence, Delta, EdgeKind, FunctionDelta, Repo,
     };
@@ -978,9 +980,10 @@ mod tests {
 
 #[test]
 fn named_serde_callbacks_follow_concrete_payloads_in_each_direction() {
+    use atlas_common::config::Config;
+    use atlas_extract::Input;
     use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
     use atlas_extract::workspace::{Package, Target, Workspace};
-    use atlas_extract::{Input, config::Config};
     use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
     use std::collections::HashMap;
 

@@ -1,6 +1,6 @@
 //! A class template's overrides of a dependent base's virtual methods, and the destructors a smart
 //! pointer runs for an object whose exact class is written.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Edge, EdgeKind, Repo};
 use serde_json::json;
 use std::collections::BTreeSet;

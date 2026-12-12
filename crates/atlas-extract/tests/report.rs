@@ -1,8 +1,9 @@
 //! End-to-end tests for 15-4 report fields and dev-only / outside-workspace crate handling
 //! (N1, N3~N5, reached/reachedRatio). The SCIP index is written here by hand.
+use atlas_common::config::Config;
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{ExcludedCrateReason, Input, ReachScope, config::Config};
+use atlas_extract::{ExcludedCrateReason, Input, ReachScope};
 use atlas_model::schema::{BaseCommit, Repo};
 use std::collections::HashMap;
 

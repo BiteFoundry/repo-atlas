@@ -3,8 +3,8 @@
 //! CMake static and shared library pair that differs only in the shared library's export macros
 //! is parsed once and owned by both. The File API reply and CTestTestfile.cmake are written by hand
 //! next to the compile commands; the units are parsed by the real libclang.
+use atlas_common::config::Config;
 use atlas_cpp::{Built, Extra, Options, build_with, cache::Cache};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::collections::BTreeSet;

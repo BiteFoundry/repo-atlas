@@ -1,5 +1,5 @@
+use atlas_common::config::Config;
 use atlas_cpp::{Options, build};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::fs;

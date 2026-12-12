@@ -2,11 +2,11 @@
 //! and unresolved-indirect call counts per function (A3), every place of a call on its edge (C2),
 //! access / qualifiers / declaration / overridden methods (C3), summaries of banner comments (A8)
 //! and the `-resource-dir` every clang invocation shares (F3). Each test has its own cache folder.
+use atlas_common::config::Config;
 use atlas_cpp::parse::{
     Scope, Unit, clang_args_for_scope, detect_resource_dir, probe_needs_resource_dir,
 };
 use atlas_cpp::{Built, Extra, Options, cache::Cache};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, CallSite, Edge, EdgeKind, Function, Repo};
 use serde_json::json;
 use std::{env, fs, path::PathBuf};

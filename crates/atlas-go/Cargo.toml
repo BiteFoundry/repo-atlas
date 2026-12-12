@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-atlas-extract.workspace = true
+atlas-common.workspace = true
 atlas-model.workspace = true
 anyhow.workspace = true
 serde.workspace = true

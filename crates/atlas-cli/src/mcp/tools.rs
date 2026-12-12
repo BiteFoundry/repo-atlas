@@ -2031,7 +2031,7 @@ mod tests {
                 pr: None,
                 merged_at: None,
             },
-            config: &atlas_extract::config::Config::default(),
+            config: &atlas_common::config::Config::default(),
         });
         let _ = std::fs::remove_dir_all(&dir);
         let atlas = built.expect("cpp-precise build").atlas;

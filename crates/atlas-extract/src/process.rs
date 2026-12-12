@@ -1,9 +1,9 @@
 //! Tracks executable origins, command construction and execution across workspace calls.
 use crate::adapters::CliSubcommand;
-use crate::config::CommandConfig;
 use crate::index::{Kind, Pos};
 use crate::symbol::{Desc, Symbol};
 use crate::{Ctx, EdgeKind, Role, Site};
+use atlas_common::config::CommandConfig;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -1459,7 +1459,7 @@ fn lower_bodies(facts: &Facts<'_, '_>) -> HashMap<usize, Body> {
         proc_macro2::extra::invalidate_current_thread_spans();
         result
     };
-    let result: HashMap<_, _> = crate::par::map(
+    let result: HashMap<_, _> = atlas_common::par::map(
         docs.len(),
         |i| ctx.ix.documents[docs[i]].refs.len(),
         lower_doc,

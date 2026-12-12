@@ -2,8 +2,8 @@
 //! tests still find their entries through them. Each fixture is a CMake build whose File API
 //! reply and CTestTestfile.cmake are written by hand next to the compile commands, built with
 //! the real libclang.
+use atlas_common::config::Config;
 use atlas_cpp::{Built, Extra, Options, build, build_with, cache::Cache};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
 use serde_json::json;
 use std::collections::BTreeSet;

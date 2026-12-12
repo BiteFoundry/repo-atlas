@@ -1,7 +1,7 @@
+use atlas_common::config::Config;
 use atlas_extract::index::{Def, Document, Info, Kind, LocalInfo, LocalKind, Pos, Ref, Sym};
 use atlas_extract::{
     Input,
-    config::Config,
     index::Index,
     workspace::{Package, Target, Workspace},
 };

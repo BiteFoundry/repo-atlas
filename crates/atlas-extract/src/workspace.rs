@@ -2,7 +2,7 @@
 //! relative to the workspace root so that the result does not depend on where the checkout is.
 use crate::BuildUnit;
 use crate::cfg::{CfgContext, TargetCfg, Tri};
-use crate::config::IndexConfig;
+use atlas_common::config::IndexConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};

@@ -1,4 +1,4 @@
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::{hash::body_hash, schema::Function};
 use std::{
     collections::{BTreeMap, HashMap},

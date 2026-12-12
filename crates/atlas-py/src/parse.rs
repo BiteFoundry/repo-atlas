@@ -1,5 +1,5 @@
 use anyhow::Context;
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::{hash::body_hash, schema::Function};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use std::{fmt::Display, fs, path::Path};

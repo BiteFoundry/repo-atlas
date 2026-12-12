@@ -3,8 +3,8 @@
 //! per-package and per-target effective features across product vs dev/test scopes) and marks
 //! unobservable fields as unknown (for example, when reading an external `--scip` file).
 use crate::cfg::TargetCfg;
-use crate::config::Config;
 use crate::workspace::{FeatureRequest, ResolvedFeatures, Target, Workspace};
+use atlas_common::config::Config;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

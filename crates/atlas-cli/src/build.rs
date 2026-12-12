@@ -1,12 +1,12 @@
 //! `repo-atlas build`: a Rust workspace → atlas data, through `rust-analyzer scip`.
 use anyhow::{Context, bail};
+use atlas_common::config::{Config, IndexConfig};
+use atlas_common::git::{first_parent, is_ancestor, rev_parse, run as git};
+use atlas_common::history::{self, Step};
 use atlas_extract::cfg::TargetCfg;
 use atlas_extract::conditions::{
     BuildEnv, CargoConfigTarget, IndexSource, RequestSource, parse_cargo_config_target,
 };
-use atlas_extract::config::{Config, IndexConfig};
-use atlas_extract::git::{first_parent, is_ancestor, rev_parse, run as git};
-use atlas_extract::history::{self, Step};
 use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
 use atlas_model::schema::{Atlas, BaseCommit, FileChange, FunctionMetrics, IndexSettings, Repo};
 use std::path::{Path, PathBuf};
@@ -956,7 +956,7 @@ fn snapshot(
     let t = Instant::now();
     let index = Index::from_bytes(&bytes)?;
     drop(bytes);
-    let source = atlas_extract::source_input::SourceReader::new(dir);
+    let source = atlas_common::source_input::SourceReader::new(dir);
     let read = |rel: &str| source.read(rel);
     let input = Input {
         index: &index,
@@ -1053,7 +1053,7 @@ fn walk_chunk(
     // repository and the workspace is at the same place in it
     let prefix = git(&o.dir, &["rev-parse", "--show-prefix"])?;
     let (stable, mine) = worktree_names(&o.dir, job)?;
-    let wt = atlas_extract::git::Worktree::add(&o.dir, &stable, &mine, start)?;
+    let wt = atlas_common::git::Worktree::add(&o.dir, &stable, &mine, start)?;
     let dir = match prefix.trim() {
         "" => wt.path().to_path_buf(),
         p => wt.path().join(p),
@@ -1067,7 +1067,7 @@ fn walk_chunk(
         if i > 0 {
             git(wt.path(), &["checkout", "--quiet", "--detach", sha])?;
         }
-        let commit = atlas_extract::git::commit(&o.dir, sha)?;
+        let commit = atlas_common::git::commit(&o.dir, sha)?;
         let (atlas, r, ra) = snapshot(
             &dir,
             None,

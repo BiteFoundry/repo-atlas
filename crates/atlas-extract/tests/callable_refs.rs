@@ -2,12 +2,13 @@
 //! dormant vs active closures, `Iterator::any`, thread spawn, workspace callable wrappers,
 //! struct-field callbacks, macro calls/closures, and direct/indirect/callback self-recursion.
 
+use atlas_common::config::Config;
 use atlas_engine::View;
+use atlas_extract::Input;
 use atlas_extract::index::{
     Def, Document, Index, Info, Kind, LocalInfo, LocalKind, Pos, Range, Ref, Sym,
 };
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::History;
 use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
 use pretty_assertions::assert_eq;

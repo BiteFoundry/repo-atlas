@@ -5,7 +5,7 @@
 //! outside (targets from a configure-only run into a temporary folder) and compile commands of a
 //! copy without `CMakeLists.txt` (top folder targets). Without libclang or cmake the test says so
 //! and passes.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use pretty_assertions::assert_eq;
 use serde_json::Value;

@@ -6,13 +6,14 @@
 //!    before/after `history::extend` (`--append`), and legacy atlas migration.
 //! 5. Rust `include_str!` direct literal input-file tracking, same-basename different-directory
 //!    disambiguation, per-commit/`--append` parity, JSON `inputFile` reason, and legacy compat.
-use atlas_engine::{Engine, Reason};
-use atlas_extract::history::{
+use atlas_common::config::Config;
+use atlas_common::history::{
     Step, assemble, extend, extend_with_tip_tests, last_snapshot, needs_legacy_test_upgrade,
 };
+use atlas_engine::{Engine, Reason};
+use atlas_extract::Input;
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::packed::{decode_with_code, encode};
 use atlas_model::schema::{Atlas, BaseCommit, FileChange, Repo, Test, TestDep, TestDepKind};
 use atlas_model::validate;

@@ -1,6 +1,6 @@
 //! Exercise the full build and parse cache without a Tcl installation.
+use atlas_common::config::Config;
 use atlas_cpp::{Extra, Options, build_with, cache::Cache};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::fs;

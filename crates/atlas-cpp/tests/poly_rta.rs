@@ -1,7 +1,7 @@
 //! Call-site return types bound virtual receivers, and a program's RTA denies concrete
 //! subclasses no unit constructs.
+use atlas_common::config::Config;
 use atlas_engine::View;
-use atlas_extract::config::Config;
 use atlas_model::{
     Atlas, History,
     schema::{BaseCommit, EdgeKind, Repo},

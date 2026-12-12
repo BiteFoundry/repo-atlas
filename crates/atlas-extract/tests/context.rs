@@ -1,6 +1,7 @@
 //! Context-specific channel and trait paths in a real rust-analyzer index.
+use atlas_common::config::Config;
 use atlas_engine::{Engine, NowhereReach};
-use atlas_extract::{Input, config::Config, index::Index, workspace::Workspace};
+use atlas_extract::{Input, index::Index, workspace::Workspace};
 use atlas_model::{
     packed,
     schema::{Atlas, BaseCommit, Commit, Delta, EdgeKind, FunctionDelta, Repo},

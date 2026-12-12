@@ -1,5 +1,5 @@
 //! C/C++ history (C3-1): one snapshot per commit, turned into the deltas of docs/DATA-SCHEMA.md
-//! 6장 the way the Rust extractor does (`atlas_extract::history`).
+//! 6장 the way the Rust extractor does (`atlas_common::history`).
 //!
 //! - each commit is checked out in one temporary worktree, one commit after another; its path is
 //!   the same each run, so the CMake build folder made for it (named after the worktree's path)
@@ -18,8 +18,8 @@
 use crate::cache::{Cache, Stats};
 use crate::{BuildReport, Built, Extra, Options, compdb};
 use anyhow::{Context, bail};
-use atlas_extract::git::{first_parent, is_ancestor, rev_parse, run as git};
-use atlas_extract::history::{self, Step};
+use atlas_common::git::{first_parent, is_ancestor, rev_parse, run as git};
+use atlas_common::history::{self, Step};
 use atlas_model::schema::{Atlas, BaseCommit, FileChange};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -373,7 +373,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
 
     let total = shas.len();
     let (stable, mine) = worktree_names(&root)?;
-    let wt = atlas_extract::git::Worktree::add(&root, &stable, &mine, &shas[0])?;
+    let wt = atlas_common::git::Worktree::add(&root, &stable, &mine, &shas[0])?;
     // the repository folder may be a folder inside the git repository
     let prefix = git(&root, &["rev-parse", "--show-prefix"])?
         .trim()
@@ -390,7 +390,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
         if i > 0 {
             git(wt.path(), &["checkout", "--quiet", "--detach", sha])?;
         }
-        let commit = atlas_extract::git::commit(&root, sha)?;
+        let commit = atlas_common::git::commit(&root, sha)?;
         let tc = Instant::now();
         let (cc, cmake_build, how) = plan
             .commands(&checkout)

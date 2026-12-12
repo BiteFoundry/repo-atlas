@@ -1,6 +1,6 @@
+use atlas_common::config::Config;
 use atlas_cpp::{Extra, Options, build_with, cache::Cache};
 use atlas_engine::View;
-use atlas_extract::config::Config;
 use atlas_model::{
     Atlas, History, packed,
     schema::{BaseCommit, Repo},

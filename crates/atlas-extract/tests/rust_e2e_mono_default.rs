@@ -1,6 +1,6 @@
+use atlas_common::config::Config;
 use atlas_extract::{
     Input,
-    config::Config,
     index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym},
 };
 use atlas_model::schema::EdgeKind;

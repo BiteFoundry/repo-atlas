@@ -3,8 +3,8 @@
 //! holds is skipped, not shared), so neither removes the other's worktree or configures CMake in
 //! the other's build folder; both give the same data and leave no worktree behind. Without
 //! libclang, cmake or git the test says so and passes.
+use atlas_common::config::Config;
 use atlas_cpp::history::{HistoryBuilt, HistoryOptions, Outcome, Range, build_history};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use std::path::{Path, PathBuf};
 

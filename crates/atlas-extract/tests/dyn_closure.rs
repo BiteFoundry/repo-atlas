@@ -1,7 +1,7 @@
 //! Product callback dispatch with rustc 1.99.1 span MIR and rust-analyzer SCIP.
+use atlas_common::config::Config;
 use atlas_extract::{
     Input,
-    config::Config,
     implicit_drop::MirUnit,
     index::Index,
     workspace::{Package, Target, Workspace},

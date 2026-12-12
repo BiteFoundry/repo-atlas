@@ -4,10 +4,10 @@
 //! functions, impact, tests, verdict, ctest command). The data is the same with the cache, without
 //! it, on a second run, through `Append`, and for the last commit as a single build.
 //! Without libclang, cmake or git the test says so and passes.
+use atlas_common::config::Config;
 use atlas_cpp::cache::Cache;
 use atlas_cpp::history::{Commands, HistoryBuilt, HistoryOptions, Outcome, Range, build_history};
 use atlas_engine::Engine;
-use atlas_extract::config::Config;
 use atlas_model::schema::{Atlas, BaseCommit, Repo};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -307,7 +307,7 @@ fn history_cache_and_diffs_match_the_answers() {
         config: &single_config,
     })
     .expect("single build");
-    let last = atlas_extract::history::last_snapshot(atlas);
+    let last = atlas_common::history::last_snapshot(atlas);
     let sorted = |v: Value| {
         let mut list: Vec<String> = v
             .as_array()

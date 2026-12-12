@@ -108,6 +108,7 @@ name = "atlas-cli"
 version = "0.3.5"
 dependencies = [
  "anyhow",
+ "atlas-common",
  "atlas-cpp",
  "atlas-engine",
  "atlas-extract",
@@ -128,12 +129,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-common"
+version = "0.3.5"
+dependencies = [
+ "atlas-model",
+ "memchr",
+ "regex",
+ "serde",
+ "sha2",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "atlas-cpp"
 version = "0.3.5"
 dependencies = [
  "anyhow",
+ "atlas-common",
  "atlas-engine",
- "atlas-extract",
  "atlas-model",
  "clang",
  "flate2",
@@ -160,10 +174,10 @@ dependencies = [
 name = "atlas-extract"
 version = "0.3.5"
 dependencies = [
+ "atlas-common",
  "atlas-engine",
  "atlas-model",
  "indexmap",
- "memchr",
  "pretty_assertions",
  "proc-macro2",
  "protobuf",
@@ -172,7 +186,6 @@ dependencies = [
  "scip",
  "serde",
  "serde_json",
- "sha2",
  "syn 2.0.119",
  "thiserror 2.0.21",
  "toml",
@@ -183,7 +196,7 @@ name = "atlas-go"
 version = "0.3.5"
 dependencies = [
  "anyhow",
- "atlas-extract",
+ "atlas-common",
  "atlas-model",
  "pretty_assertions",
  "serde",
@@ -240,7 +253,7 @@ name = "atlas-py"
 version = "0.3.5"
 dependencies = [
  "anyhow",
- "atlas-extract",
+ "atlas-common",
  "atlas-model",
  "pretty_assertions",
  "rustpython-ruff_python_ast",
@@ -254,7 +267,7 @@ name = "atlas-tcl"
 version = "0.3.5"
 dependencies = [
  "anyhow",
- "atlas-extract",
+ "atlas-common",
  "atlas-model",
  "indexmap",
  "pretty_assertions",
@@ -267,7 +280,7 @@ name = "atlas-ts"
 version = "0.3.5"
 dependencies = [
  "anyhow",
- "atlas-extract",
+ "atlas-common",
  "atlas-model",
  "oxc_allocator",
  "oxc_ast",

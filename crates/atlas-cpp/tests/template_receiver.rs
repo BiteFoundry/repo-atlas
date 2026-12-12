@@ -1,8 +1,8 @@
 //! Specialized template receiver bindings with per-caller contexts (RCA 6), verified with actual
 //! libclang, `atlas_engine::Graph` context-aware traversal, `atlas_model::validate`, binary
 //! packing round-trip, and LLVM IR cross-checks.
+use atlas_common::config::Config;
 use atlas_engine::Graph;
-use atlas_extract::config::Config;
 use atlas_model::History;
 use atlas_model::packed;
 use atlas_model::schema::{BaseCommit, Confidence, Edge, EdgeKind, Repo};

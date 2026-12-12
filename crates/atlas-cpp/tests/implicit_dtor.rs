@@ -1,7 +1,7 @@
 //! Implicit scope-exit destructor edges (RCA 4) verified with actual libclang,
 //! `atlas_engine::Graph` reachability, and `atlas_model::validate`.
+use atlas_common::config::Config;
 use atlas_engine::Graph;
-use atlas_extract::config::Config;
 use atlas_model::History;
 use atlas_model::schema::{BaseCommit, Confidence, Edge, EdgeKind, Repo};
 use serde_json::json;
@@ -571,7 +571,7 @@ int main() { with_local(1); competing(2); }
 
 #[test]
 fn named_register_return_requires_private_flag_and_unique_cleanup_entry() {
-    use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units, parse_unit_ir};
+    use atlas_common::mono_ir::{DebugIndex, Lang, contract_units, parse_unit_ir};
     let ir = r#"define i32 @make() !dbg !1 {
 entry:
   %retval = alloca %struct.G, align 4

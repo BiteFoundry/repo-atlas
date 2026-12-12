@@ -23,24 +23,19 @@ mod callback;
 pub mod cfg;
 mod clap_builder;
 pub mod conditions;
-pub mod config;
 mod const_init;
 mod context;
 mod convert;
 mod derive_call;
 mod fnptr;
 mod generic;
-pub mod git;
-pub mod history;
 pub mod implicit_drop;
 pub mod index;
 mod mcp;
-pub mod mono_ir;
-mod par;
 mod process;
 mod reach;
 pub mod source;
-pub mod source_input;
+mod source_input;
 pub mod statechart;
 pub mod symbol;
 pub mod syntax;
@@ -49,6 +44,7 @@ pub mod workspace;
 
 pub use reach::{ExcludedCrate, ExcludedCrateReason, NowhereBreakdown, ReachScope};
 
+use atlas_common::{config, mono_ir, par, source_input::SourceInput};
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, CallSite, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub,
     Policy, Repo, Test, TestEntryCtx,
@@ -105,7 +101,7 @@ impl PhaseTiming {
 pub struct BuildReport {
     pub timings: Vec<PhaseTiming>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_input: Option<source_input::SourceInput>,
+    pub source_input: Option<SourceInput>,
     pub files: usize,
     pub functions: usize,
     pub edges: IndexMap<String, usize>,
@@ -1827,6 +1823,43 @@ fn add_mir_sites(outgoing: &mut [Vec<Site>], direct_sites: Vec<(usize, Site)>) {
     }
 }
 
+/// Atlas includes outer attributes in the source range. LLVM records the fn token.
+pub fn rust_debug_index<'a>(
+    functions: impl IntoIterator<Item = (&'a str, u32, &'a str, &'a str)>,
+) -> mono_ir::DebugIndex {
+    mono_ir::DebugIndex::new(functions.into_iter().map(|(file, line, id, code)| {
+        let offset = if code.trim_start().starts_with('#')
+            && let Ok(item) = syn::parse_str::<syn::ImplItemFn>(code)
+            && item.sig.ident.to_string().trim_start_matches("r#")
+                == id
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(id)
+                    .trim_start_matches("r#")
+        {
+            item.sig.fn_token.span.start().line.saturating_sub(1) as u32
+        } else {
+            0
+        };
+        (file, line, id, code, offset)
+    }))
+}
+
+fn track_impl_headers(index: &mut mono_ir::DebugIndex, ctx: &Ctx, by_def: &HashMap<usize, usize>) {
+    for (doc, syntax) in ctx.syntax.iter().enumerate() {
+        let file = &ctx.ix.documents[doc].path;
+        for im in syntax.iter().flat_map(|s| &s.trait_impls) {
+            for (at, name, _) in &im.methods {
+                if let Some(&id) = ctx.def_at(doc, *at).and_then(|i| by_def.get(&i)) {
+                    for line in im.range.start.line..=im.trait_at.line {
+                        index.register_impl_header(file, line + 1, name, id);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn mono_sites(
     ctx: &Ctx,
     ir: &mono_ir::Input,
@@ -1834,7 +1867,7 @@ fn mono_sites(
     timings: &mut Vec<PhaseTiming>,
 ) -> Option<(mono_ir::Scan, bool)> {
     let graph: Vec<_> = (0..ctx.defs.len()).filter(|&i| ctx.is_graph(i)).collect();
-    let mut index = mono_ir::DebugIndex::new(graph.iter().map(|&i| {
+    let mut index = rust_debug_index(graph.iter().map(|&i| {
         let def = &ctx.defs[i];
         (
             ctx.ix.documents[def.doc].path.as_str(),
@@ -1844,7 +1877,7 @@ fn mono_sites(
         )
     }));
     let by_def: HashMap<_, _> = graph.iter().enumerate().map(|(n, &i)| (i, n)).collect();
-    index.track_impl_headers(ctx, &by_def);
+    track_impl_headers(&mut index, ctx, &by_def);
     let caller = |doc, at| by_def.get(&ctx.enclosing(doc, at)?).copied();
     if ir.complete {
         index.track_trait_lines(
@@ -1860,24 +1893,26 @@ fn mono_sites(
             return None;
         }
     };
-    let complete = ir.complete && scan.mapped_units == ir.files.len();
+    let complete = ir.complete && scan.mapped_units() == ir.files.len();
     if complete {
         for (&(doc, at), site) in narrowed {
             let targets = &mut site.overrides;
             let Some(from) = caller(doc, at) else {
                 continue;
             };
-            let calls = scan.trait_calls.get(&(from, at.line + 1)).filter(|calls| {
-                !calls.dynamic
-                    && targets
-                        .iter()
-                        .any(|to| by_def.get(to).is_some_and(|i| calls.targets.contains(i)))
-            });
+            let calls = scan
+                .trait_calls((from, at.line + 1))
+                .filter(|(dynamic, calls)| {
+                    !dynamic
+                        && targets
+                            .iter()
+                            .any(|to| by_def.get(to).is_some_and(|i| calls.contains(i)))
+                });
             targets.retain(|to| {
                 let id = &ctx.ids[*to];
                 scan.unresolved_targets.contains(id)
                     || match calls {
-                        Some(calls) => by_def.get(to).is_some_and(|i| calls.targets.contains(i)),
+                        Some((_, calls)) => by_def.get(to).is_some_and(|i| calls.contains(i)),
                         None => scan.vtable_targets.contains(id) || scan.mono_targets.contains(id),
                     }
             });
@@ -1890,7 +1925,7 @@ fn mono_sites(
             work: BTreeMap::from([
                 ("targetsCollected", ir.files.len()),
                 ("targetsExpected", ir.expected_targets),
-                ("workspaceUnits", scan.mapped_units),
+                ("workspaceUnits", scan.mapped_units()),
             ]),
         },
         PhaseTiming {
@@ -2023,8 +2058,8 @@ fn build_functions(
             .get(&d.symbol)
             .and_then(|s| s.doc.as_deref())
             .or(inner.as_deref());
-        let summary = comment.and_then(source::first_sentence);
-        let doc = comment.and_then(source::first_paragraph);
+        let summary = comment.and_then(atlas_common::source::first_sentence);
+        let doc = comment.and_then(atlas_common::source::first_paragraph);
         if summary.is_none() {
             report.summary_missing += 1;
         }
@@ -3477,7 +3512,7 @@ impl<'a> Ctx<'a> {
             .symbols
             .get(&self.defs[i].symbol)
             .and_then(|s| s.doc.as_deref())
-            .and_then(source::first_sentence)
+            .and_then(atlas_common::source::first_sentence)
     }
 
     /// All branch and match guards enclosing this position within the function, outermost first.

@@ -4,7 +4,7 @@
 //! since test targets, install rules and ctest come from the build tree. The answers name
 //! functions by key and definition line; the data's ids are matched to them by file and line.
 //! Without libclang or cmake the test says so and passes.
-use atlas_extract::config::Config;
+use atlas_common::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use pretty_assertions::assert_eq;
 use serde_json::Value;

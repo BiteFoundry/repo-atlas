@@ -1,7 +1,7 @@
 //! Stage 1, track S2, through `atlas_cpp::build_with`: `--symlinks=keep`, `--overlay` (Clang's
 //! `-ivfsoverlay`), `--include-root` and `--path-map`. Each test has its own folder and cache.
+use atlas_common::config::Config;
 use atlas_cpp::{Built, Extra, Options, cache::Cache};
-use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::collections::BTreeSet;

@@ -1,6 +1,7 @@
 //! The fixed case fixtures/extract-serde, shared by tests/serde.rs and examples/serde-index.rs.
 #![allow(dead_code)]
-use atlas_extract::{BuildReport, Input, config::Config, index::Index, workspace::Workspace};
+use atlas_common::config::Config;
+use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
 use atlas_model::schema::{Atlas, BaseCommit, Repo};
 use std::path::PathBuf;
 

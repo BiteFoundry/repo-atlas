@@ -147,10 +147,11 @@ fn question_mark_reaches_the_from_impl_of_the_two_error_types() {
 
 #[test]
 fn mir_conversions_reach_only_concrete_workspace_implementations() {
+    use atlas_common::config::Config;
     use atlas_extract::conditions::BuildEnv;
     use atlas_extract::implicit_drop::MirUnit;
     use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
-    use atlas_extract::{Input, config::Config, try_extract_with_mir};
+    use atlas_extract::{Input, try_extract_with_mir};
     use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
 
     let src = r#"pub struct Src;
@@ -456,10 +457,11 @@ fn a_std_trait_calls_back_into_the_implementation_of_the_value_it_gets() {
 
 #[test]
 fn mir_to_string_uses_closure_bodies_and_crate_reexports() {
+    use atlas_common::config::Config;
     use atlas_extract::conditions::BuildEnv;
     use atlas_extract::implicit_drop::MirUnit;
     use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
-    use atlas_extract::{Input, config::Config, try_extract_with_mir};
+    use atlas_extract::{Input, try_extract_with_mir};
     use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
     use std::fmt::Write as _;
 
@@ -719,7 +721,7 @@ define void @circle() !dbg !4 {{
 "#
     );
     std::fs::write(&file, ir).unwrap();
-    let input = atlas_extract::mono_ir::Input {
+    let input = atlas_common::mono_ir::Input {
         workspace: generic_input::dir(),
         files: vec![file.clone()],
         complete: true,

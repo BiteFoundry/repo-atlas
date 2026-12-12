@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 atlas-model.workspace = true
-atlas-extract.workspace = true
+atlas-common.workspace = true
 serde.workspace = true
 indexmap.workspace = true
 anyhow.workspace = true

@@ -1,7 +1,8 @@
 //! The fixed case fixtures/extract-generic, shared by tests/generic.rs and examples/generic-index.rs.
 #![allow(dead_code)]
+use atlas_common::config::Config;
 use atlas_extract::{
-    BuildReport, Input, conditions::BuildEnv, config::Config, implicit_drop::MirUnit, index::Index,
+    BuildReport, Input, conditions::BuildEnv, implicit_drop::MirUnit, index::Index,
     workspace::Workspace,
 };
 use atlas_model::schema::{Atlas, BaseCommit, Repo};
@@ -18,7 +19,7 @@ pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
 pub fn build_with_ir(
     index: &Index,
     workspace: &Workspace,
-    ir: Option<&atlas_extract::mono_ir::Input>,
+    ir: Option<&atlas_common::mono_ir::Input>,
 ) -> (Atlas, BuildReport) {
     let root = dir();
     let config =

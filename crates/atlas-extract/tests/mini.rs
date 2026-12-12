@@ -387,7 +387,7 @@ fn unmatched_index_paths_fail_early_with_samples() {
         doc.path = format!("outside/{}", doc.path);
     }
     let root = mini_input::dir();
-    let config = atlas_extract::config::Config::default();
+    let config = atlas_common::config::Config::default();
     let read = move |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
     let err = atlas_extract::try_extract(&atlas_extract::Input {
         index: &index,

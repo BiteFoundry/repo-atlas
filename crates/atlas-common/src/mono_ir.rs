@@ -37,7 +37,9 @@ pub struct DebugIndex {
 }
 
 impl DebugIndex {
-    pub fn new<'a>(functions: impl IntoIterator<Item = (&'a str, u32, &'a str, &'a str)>) -> Self {
+    pub fn new<'a>(
+        functions: impl IntoIterator<Item = (&'a str, u32, &'a str, &'a str, u32)>,
+    ) -> Self {
         let mut index = Self {
             lang: Lang::Rust,
             files: HashMap::new(),
@@ -45,7 +47,7 @@ impl DebugIndex {
             ids: Vec::new(),
             trait_lines: HashSet::new(),
         };
-        for (file, line, id, code) in functions {
+        for (file, line, id, code, fn_line_offset) in functions {
             let name = id.rsplit("::").next().unwrap_or(id);
             let name = name.trim_start_matches("r#");
             let path = file.replace('\\', "/");
@@ -59,17 +61,10 @@ impl DebugIndex {
             let file = index.files.entry(path).or_default();
             index.ids.push(id.into());
             file.entry((line, name.into())).or_default().push(i);
-            // Atlas includes outer attributes in the source range. LLVM records the fn token.
-            if code.trim_start().starts_with('#')
-                && let Ok(item) = syn::parse_str::<syn::ImplItemFn>(code)
-                && item.sig.ident.to_string().trim_start_matches("r#") == name
-            {
-                let offset = item.sig.fn_token.span.start().line.saturating_sub(1) as u32;
-                if offset > 0 {
-                    file.entry((line + offset, name.into()))
-                        .or_default()
-                        .push(i);
-                }
+            if fn_line_offset > 0 {
+                file.entry((line + fn_line_offset, name.into()))
+                    .or_default()
+                    .push(i);
             }
         }
         index
@@ -138,20 +133,15 @@ impl DebugIndex {
     }
 
     /// Attribute macros can give a handwritten trait method the debug location of its impl header.
-    pub(crate) fn track_impl_headers(&mut self, ctx: &crate::Ctx, by_def: &HashMap<usize, usize>) {
-        for (doc, syntax) in ctx.syntax.iter().enumerate() {
-            let Some(keys) = self.files.get_mut(&ctx.ix.documents[doc].path) else {
-                continue;
-            };
-            for im in syntax.iter().flat_map(|s| &s.trait_impls) {
-                for (at, name, _) in &im.methods {
-                    if let Some(id) = ctx.def_at(doc, *at).and_then(|i| by_def.get(&i)) {
-                        for line in im.range.start.line..=im.trait_at.line {
-                            insert_key(keys, (line + 1, name.clone()), *id);
-                        }
-                    }
-                }
-            }
+    pub fn register_impl_header(
+        &mut self,
+        file: &str,
+        line_1based: u32,
+        method_name: &str,
+        idx: usize,
+    ) {
+        if let Some(keys) = self.files.get_mut(file) {
+            insert_key(keys, (line_1based, method_name.into()), idx);
         }
     }
 
@@ -222,13 +212,23 @@ pub struct Scan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unmapped_workspace_definitions: Option<usize>,
     #[serde(skip)]
-    pub(crate) mapped_units: usize,
+    mapped_units: usize,
     #[serde(skip)]
-    pub(crate) trait_calls: HashMap<CallLine, TraitCalls>,
+    trait_calls: HashMap<CallLine, TraitCalls>,
 }
 
 impl Scan {
-    pub(crate) fn may_have_target(&self, id: &str) -> bool {
+    pub fn mapped_units(&self) -> usize {
+        self.mapped_units
+    }
+
+    pub fn trait_calls(&self, line: CallLine) -> Option<(bool, &HashSet<usize>)> {
+        self.trait_calls
+            .get(&line)
+            .map(|calls| (calls.dynamic, &calls.targets))
+    }
+
+    pub fn may_have_target(&self, id: &str) -> bool {
         self.vtable_targets.contains(id)
             || self.mono_targets.contains(id)
             || self.unresolved_targets.contains(id)
@@ -242,9 +242,9 @@ impl Scan {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct TraitCalls {
-    pub(crate) targets: HashSet<usize>,
-    pub(crate) dynamic: bool,
+struct TraitCalls {
+    targets: HashSet<usize>,
+    dynamic: bool,
 }
 
 #[derive(Debug)]

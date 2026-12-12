@@ -1,6 +1,6 @@
+use atlas_common::config::Config;
 use atlas_extract::{
     Input,
-    config::Config,
     index::Index,
     workspace::{Package, Target, Workspace},
 };

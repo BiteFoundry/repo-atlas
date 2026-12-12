@@ -521,7 +521,7 @@ fn hand_written(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
                 };
                 let desc = descs
                     .get(&name)
-                    .and_then(|s| crate::source::first_sentence(s))
+                    .and_then(|s| atlas_common::source::first_sentence(s))
                     .or_else(|| ctx.summary(root));
                 push(ctx, f, name, root, desc, format!("{file}:{line}"));
             }
@@ -668,7 +668,7 @@ fn rmcp(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
             let desc = t
                 .desc
                 .as_deref()
-                .and_then(crate::source::first_sentence)
+                .and_then(atlas_common::source::first_sentence)
                 .or_else(|| ctx.summary(root));
             push(
                 ctx,
@@ -1102,7 +1102,7 @@ fn manual(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
         };
         let desc = desc
             .as_deref()
-            .and_then(crate::source::first_sentence)
+            .and_then(atlas_common::source::first_sentence)
             .or_else(|| ctx.summary(root));
         push(ctx, f, name, root, desc, reg);
     }

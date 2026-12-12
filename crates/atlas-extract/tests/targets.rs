@@ -1,9 +1,10 @@
 //! A package whose binary calls its library's `main` (rust-analyzer gives both the same symbol)
 //! and clap derive subcommands in another package, nested through a namespace struct, a
 //! flattened enum and an or-pattern. The index is written here by hand.
+use atlas_common::config::Config;
+use atlas_extract::Input;
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref};
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Repo};
 use std::collections::HashMap;
 

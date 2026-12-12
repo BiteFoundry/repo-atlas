@@ -1,10 +1,10 @@
-use atlas_extract::mono_ir::{
+use atlas_common::mono_ir::{
     DebugIndex, Lang, Scan, UnitIr, contract_units, parse_unit_ir, scan_ir_files,
 };
 use std::{collections::HashSet, env, fs, path::Path};
 
 fn scan(test: &str, parts: &[&str]) -> Scan {
-    let index = DebugIndex::new([
+    let index = atlas_extract::rust_debug_index([
         ("src/lib.rs", 10, "test::caller", ""),
         (
             "src/lib.rs",
@@ -351,7 +351,7 @@ define void @other() !dbg !4 {
 
 #[test]
 fn closure_calls_belong_to_the_innermost_source_function() {
-    let index = DebugIndex::new([
+    let index = atlas_extract::rust_debug_index([
         (
             "src/lib.rs",
             1,

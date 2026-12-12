@@ -1,8 +1,8 @@
 //! Regression tests for D2 (dev-feature / `#[cfg(...)]` filtering and per-program product dyn
 //! candidate scoping) and D5 (`BuildConditions` report provenance).
+use atlas_common::config::{Config, IndexConfig};
 use atlas_extract::cfg::TargetCfg;
 use atlas_extract::conditions::{BuildEnv, ConditionStatus, IndexSource, RequestSource};
-use atlas_extract::config::{Config, IndexConfig};
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
 use atlas_extract::workspace::Workspace;
 use atlas_extract::{BuildReport, Input};

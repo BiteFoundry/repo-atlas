@@ -2,10 +2,11 @@
 //! connect concrete fields to manual workspace trait impls through generated MIR and report
 //! resolution counts separately from the
 //! original SCIP `noDefinitionDerived` diagnosis without mixing `no symbol` calls.
+use atlas_common::config::Config;
+use atlas_extract::Input;
 use atlas_extract::implicit_drop::MirUnit;
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
 use std::collections::{HashMap, HashSet};
 
