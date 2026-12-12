@@ -936,7 +936,14 @@ impl Compiler<'_> {
         Some(UnitPlan { triple, units })
     }
 
-    pub fn collect(&self, env: &BuildEnv, ra: Option<&str>, default_flags: bool) -> Collected {
+    /// `no_ir`: MIR alone, no LLVM IR compile (`build --no-ir`).
+    pub fn collect(
+        &self,
+        env: &BuildEnv,
+        ra: Option<&str>,
+        default_flags: bool,
+        no_ir: bool,
+    ) -> Collected {
         use std::time::Instant;
         let start = Instant::now();
         let empty_ir = || {
@@ -963,6 +970,15 @@ impl Compiler<'_> {
         );
         let targets = select_product_targets(self.workspace, self.config, resolved.as_ref());
         let mut times = Vec::new();
+        if no_ir {
+            let mir = self.collect_mir(&targets, &cargo, vec![None; targets.len()]);
+            times.push(("MIR", start.elapsed().as_secs_f64()));
+            return Collected {
+                mir,
+                ir: empty_ir(),
+                times,
+            };
+        }
         if default_flags
             && env.index_source == IndexSource::RustAnalyzer
             && !targets.is_empty()
@@ -1491,7 +1507,7 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
             target_triple: Some(host),
             ..Default::default()
         };
-        let collect = |combined| compiler.collect(&env, Some("rust-analyzer"), combined);
+        let collect = |combined| compiler.collect(&env, Some("rust-analyzer"), combined, false);
         let separate = collect(false);
         let mir = |col: &Collected| col.mir.0.iter().map(|u| u.text.clone()).collect::<Vec<_>>();
         let llvm = |col: &Collected| {
@@ -1825,7 +1841,7 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
             index_source: IndexSource::ExternalScip,
             ..BuildEnv::default()
         };
-        let (units, rep) = compiler.collect(&scip_env, None, true).mir;
+        let (units, rep) = compiler.collect(&scip_env, None, true, false).mir;
         assert!(units.is_empty());
         assert_eq!(rep.status, MirCollectionStatus::Unavailable);
         assert!(
@@ -1839,7 +1855,7 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
             ..BuildEnv::default()
         };
         let (_, rep_custom) = compiler
-            .collect(&custom_env, Some("cmd /C fake-ra.cmd"), true)
+            .collect(&custom_env, Some("cmd /C fake-ra.cmd"), true, false)
             .mir;
         assert_eq!(rep_custom.status, MirCollectionStatus::Unavailable);
         assert!(
@@ -1855,7 +1871,7 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
             ..BuildEnv::default()
         };
         let (_, rep_multi) = compiler
-            .collect(&multi_env, Some("rust-analyzer"), true)
+            .collect(&multi_env, Some("rust-analyzer"), true, false)
             .mir;
         assert_eq!(rep_multi.status, MirCollectionStatus::Unavailable);
         assert!(
@@ -1937,7 +1953,7 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
             target_triple: Some(host),
             ..Default::default()
         };
-        let collected = compiler.collect(&env, Some("rust-analyzer"), true);
+        let collected = compiler.collect(&env, Some("rust-analyzer"), true, false);
         assert_eq!(collected.times[0].0, "MIR + LLVM IR");
         assert_eq!(collected.mir.0.len(), 2);
         let ir = collected.ir.expect("LLVM IR collected under build-dir");

@@ -1,7 +1,7 @@
 //! Personal-workspace delta patch (`repo-atlas-delta/1`): diff-based overlay computed from a
 //! warm full build against a base atlas, and applied in memory on top of the matching base.
 
-use atlas_model::schema::{Atlas, Command, Crate, Edge, Function, RefIndex};
+use atlas_model::schema::{Atlas, Command, Crate, Edge, Function, RefIndex, Test};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -39,6 +39,9 @@ pub struct AtlasDelta {
     /// Whole replacement of `Atlas.refs` when it changed from base (empty clears `base.refs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<RefIndex>,
+    /// Whole replacement of `Atlas.tests` when it changed from base (empty clears `base.tests`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<Test>>,
 }
 
 /// Result of attempting to apply an [`AtlasDelta`] onto a base [`Atlas`].
@@ -102,6 +105,7 @@ pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> Atlas
         } else {
             None
         },
+        tests: (base.tests != head.tests).then(|| head.tests.clone().unwrap_or_default()),
     }
 }
 
@@ -152,6 +156,9 @@ pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
         } else {
             Some(refs.clone())
         };
+    }
+    if let Some(ts) = &delta.tests {
+        out.tests = (!ts.is_empty()).then(|| ts.clone());
     }
     DeltaApplyOutcome::Applied {
         atlas: Box::new(out),
@@ -387,5 +394,44 @@ mod tests {
         let d_clear = compute_delta(&base, &cleared, None);
         assert!(d_clear.refs.is_some());
         assert_eq!(applied(&base, &d_clear).refs, None);
+    }
+
+    fn test(name: &str, entry: &str) -> Test {
+        serde_json::from_value(json!({"name": name, "entry": [entry]})).expect("test")
+    }
+
+    #[test]
+    fn a_delta_written_before_tests_leaves_the_base_tests() {
+        let mut base = base();
+        base.tests = Some(vec![test("t_f", "f")]);
+        let old = json!({"schema": "repo-atlas-delta/1", "base": {"functions": 5, "edges": 5},
+                         "removed": ["d"]});
+        let d: AtlasDelta = serde_json::from_value(old).unwrap();
+        assert_eq!(d.tests, None);
+        assert_eq!(applied(&base, &d).tests, base.tests);
+    }
+
+    #[test]
+    fn tests_changes_and_clear_roundtrip_through_delta() {
+        let mut base = base();
+        base.tests = Some(vec![test("t_f", "f")]);
+        let d = compute_delta(&base, &base, None);
+        assert!(d.tests.is_none() && !json!(d).as_object().unwrap().contains_key("tests"));
+        // t_f enters somewhere else and t_d is new
+        let mut head = base.clone();
+        head.tests = Some(vec![test("t_f", "a"), test("t_d", "d")]);
+        let d = compute_delta(&base, &head, None);
+        assert_eq!(d.tests, head.tests);
+        let back: AtlasDelta = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(applied(&base, &back).tests, head.tests);
+        // a base without tests gets the head's
+        let mut bare = base.clone();
+        bare.tests = None;
+        let d_add = compute_delta(&bare, &head, None);
+        assert_eq!(applied(&bare, &d_add).tests, head.tests);
+        // no tests in head clears base.tests
+        let d_clear = compute_delta(&base, &bare, None);
+        assert_eq!(d_clear.tests, Some(vec![]));
+        assert_eq!(applied(&base, &d_clear).tests, None);
     }
 }

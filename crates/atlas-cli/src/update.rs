@@ -1,4 +1,4 @@
-//! `repo-atlas update`: a warm full C/C++ build of the working tree, written as the
+//! `repo-atlas update`: a warm full Rust or C/C++ build of the working tree, written as the
 //! `repo-atlas-delta/1` patch against a base atlas. `repo-atlas mcp --delta` applies it.
 
 use crate::Failure;
@@ -11,15 +11,15 @@ use std::path::{Path, PathBuf};
 pub(crate) struct UpdateArgs {
     /// 기준 atlas-data JSON 파일 (mcp가 읽는 그 파일)
     base: PathBuf,
-    /// 지금의 C/C++ 저장소 폴더
+    /// 지금의 저장소 폴더 (Rust나 C/C++. 기준 데이터의 언어를 따름)
     repo: PathBuf,
     /// delta를 쓸 파일
     #[arg(long)]
     out: PathBuf,
-    /// 컴파일 명령 파일. build와 같음
+    /// C/C++: 컴파일 명령 파일. build와 같음
     #[arg(long)]
     compile_commands: Option<PathBuf>,
-    /// 파싱 결과 캐시 폴더. 기본은 build와 같은 임시 폴더의 캐시
+    /// C/C++: 파싱 결과 캐시 폴더. 기본은 build와 같은 임시 폴더의 캐시
     #[arg(long)]
     cache_dir: Option<PathBuf>,
     /// 바꾼 파일 목록(한 줄에 하나, #은 주석), -면 표준 입력. 색인에 없는 파일을 경고함
@@ -28,36 +28,97 @@ pub(crate) struct UpdateArgs {
     /// delta에 적을 이름 (MCP 답의 snapshot.overlay.label)
     #[arg(long)]
     label: Option<String>,
-    /// 번역 단위를 동시에 파싱할 프로세스 수
+    /// C/C++: 번역 단위를 동시에 파싱할 프로세스 수
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     jobs: Option<u16>,
     /// 설정 파일. 기본은 폴더 안의 atlas.toml
     #[arg(long)]
     config: Option<PathBuf>,
-    /// symlink를 실제 경로로 풀지(resolve, 기본) 적힌 대로 둘지(keep)
+    /// C/C++: symlink를 실제 경로로 풀지(resolve, 기본) 적힌 대로 둘지(keep)
     #[arg(long, value_parser = ["resolve", "keep"])]
     symlinks: Option<String>,
-    /// 저장소 밖에서 함께 색인할 폴더. "폴더"나 "이름=폴더"
+    /// C/C++: 저장소 밖에서 함께 색인할 폴더. "폴더"나 "이름=폴더"
     #[arg(long)]
     include_root: Vec<String>,
-    /// 컴파일 명령의 경로 앞부분을 바꿈 "from=to"
+    /// C/C++: 컴파일 명령의 경로 앞부분을 바꿈 "from=to"
     #[arg(long)]
     path_map: Vec<String>,
-    /// 저장소 파일 대신 읽을 파일이 든 폴더
+    /// C/C++: 저장소 파일 대신 읽을 파일이 든 폴더
     #[arg(long)]
     overlay: Option<PathBuf>,
-    /// clang에 넘길 -resource-dir
+    /// C/C++: clang에 넘길 -resource-dir
     #[arg(long)]
     clang_resource_dir: Option<PathBuf>,
-    /// Clang LLVM IR 2차 컴파일(mono_ir)을 생략한다 (기준 빌드와 같은 값으로 줄 것)
+    /// LLVM IR 2차 컴파일(mono_ir)을 생략한다. 기준 데이터를 만든 build와 같은 값으로 줄 것
+    /// (IR이 있고 없음에 따라 간접 호출의 엣지가 달라져 그 차이가 delta에 들어감)
     #[arg(long)]
     no_ir: bool,
 }
 
-pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
+pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let start = std::time::Instant::now();
-    crate::rerun_with_found_libclang()?;
     let base = crate::read_checked(&a.base)?;
+    let lang = base.repo.lang();
+    let (mut head, cache) = if lang == atlas_model::schema::Lang::Rust {
+        let head =
+            crate::build::rust_snapshot_for_update(&a.repo, &base, a.config.as_deref(), a.no_ir)?;
+        (head, None)
+    } else if lang.is_c_family() {
+        crate::rerun_with_found_libclang()?;
+        let built = cpp_head(&mut a, &base)?;
+        (built.atlas, built.report.cache)
+    } else {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "update는 Rust와 C/C++ 데이터만 지원합니다"
+        )));
+    };
+    if let Some(list) = &a.changed_files {
+        let text = if list.as_os_str() == "-" {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .context("표준 입력 읽기 실패")?;
+            s
+        } else {
+            std::fs::read_to_string(list)
+                .with_context(|| format!("{} 읽기 실패", list.display()))?
+        };
+        let functions = &head.base.functions;
+        let indexed: HashSet<&str> = functions.iter().map(|f| f.file.as_str()).collect();
+        for line in text.lines().map(str::trim) {
+            let file = line.replace('\\', "/");
+            let file = file.strip_prefix("./").unwrap_or(&file);
+            if !line.is_empty() && !line.starts_with('#') && !indexed.contains(file) {
+                eprintln!(
+                    "WARN  {file}: 색인된 함수가 없는 파일. 이 파일의 변경은 delta에 들어가지 않음"
+                );
+            }
+        }
+    }
+    if base.no_code == Some(true) {
+        // compared as the base was stored, so an unchanged function is not a change
+        crate::build::strip_code(&mut head);
+    }
+    let delta = atlas_engine::compute_delta(&base, &head, a.label);
+    write_atomic(&a.out, &serde_json::to_vec(&delta).context("delta 직렬화")?)?;
+    let shown = std::path::absolute(&a.out).unwrap_or(a.out);
+    let mut s = format!("{}\n", shown.display());
+    if let Some(c) = &cache {
+        s.push_str(&format!("캐시: 적중 {}, 파싱 {}\n", c.hits, c.parsed));
+    }
+    s.push_str(&format!(
+        "functionsChanged {}, functionsRemoved {}, edgeSourcesChanged {}\n{:.1}초\n",
+        delta.functions.len(),
+        delta.removed.len(),
+        delta.edges.len(),
+        start.elapsed().as_secs_f64()
+    ));
+    stdout.write_all(s.as_bytes()).context("출력 실패")?;
+    Ok(())
+}
+
+/// The C/C++ working tree as one snapshot, through the parse cache.
+fn cpp_head(a: &mut UpdateArgs, base: &atlas_model::Atlas) -> anyhow::Result<atlas_cpp::Built> {
     let config = crate::load_config(&a.repo, a.config.as_deref())?;
     let exe = std::env::current_exe().context("실행 파일 경로")?;
     let worker = move || {
@@ -66,12 +127,12 @@ pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure>
         c
     };
     let cache = atlas_cpp::cache::Cache::open(
-        &(a.cache_dir).unwrap_or_else(atlas_cpp::cache::Cache::default_dir),
+        &(a.cache_dir.take()).unwrap_or_else(atlas_cpp::cache::Cache::default_dir),
     )?;
-    let mut built = crate::cpp_snapshot(
+    crate::cpp_snapshot(
         &atlas_cpp::Options {
             dir: a.repo.clone(),
-            compile_commands: a.compile_commands,
+            compile_commands: a.compile_commands.take(),
             jobs: a.jobs.map_or_else(
                 || std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
                 usize::from,
@@ -92,58 +153,15 @@ pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure>
             cmake_build: None,
             snapshot_id: None,
             snapshot_label: None,
-            symlinks_keep: a.symlinks.map(|s| s == "keep"),
-            include_roots: a.include_root,
-            path_map: a.path_map,
-            overlay: a.overlay,
-            clang_resource_dir: a.clang_resource_dir,
+            symlinks_keep: a.symlinks.as_deref().map(|s| s == "keep"),
+            include_roots: std::mem::take(&mut a.include_root),
+            path_map: std::mem::take(&mut a.path_map),
+            overlay: a.overlay.take(),
+            clang_resource_dir: a.clang_resource_dir.take(),
             no_ir: a.no_ir,
             shard: None,
         },
-    )?;
-    if let Some(list) = &a.changed_files {
-        let text = if list.as_os_str() == "-" {
-            let mut s = String::new();
-            std::io::stdin()
-                .read_to_string(&mut s)
-                .context("표준 입력 읽기 실패")?;
-            s
-        } else {
-            std::fs::read_to_string(list)
-                .with_context(|| format!("{} 읽기 실패", list.display()))?
-        };
-        let functions = &built.atlas.base.functions;
-        let indexed: HashSet<&str> = functions.iter().map(|f| f.file.as_str()).collect();
-        for line in text.lines().map(str::trim) {
-            let file = line.replace('\\', "/");
-            let file = file.strip_prefix("./").unwrap_or(&file);
-            if !line.is_empty() && !line.starts_with('#') && !indexed.contains(file) {
-                eprintln!(
-                    "WARN  {file}: 색인된 함수가 없는 파일. 이 파일의 변경은 delta에 들어가지 않음"
-                );
-            }
-        }
-    }
-    if base.no_code == Some(true) {
-        // compared as the base was stored, so an unchanged function is not a change
-        crate::build::strip_code(&mut built.atlas);
-    }
-    let delta = atlas_engine::compute_delta(&base, &built.atlas, a.label);
-    write_atomic(&a.out, &serde_json::to_vec(&delta).context("delta 직렬화")?)?;
-    let shown = std::path::absolute(&a.out).unwrap_or(a.out);
-    let mut s = format!("{}\n", shown.display());
-    if let Some(c) = &built.report.cache {
-        s.push_str(&format!("캐시: 적중 {}, 파싱 {}\n", c.hits, c.parsed));
-    }
-    s.push_str(&format!(
-        "functionsChanged {}, functionsRemoved {}, edgeSourcesChanged {}\n{:.1}초\n",
-        delta.functions.len(),
-        delta.removed.len(),
-        delta.edges.len(),
-        start.elapsed().as_secs_f64()
-    ));
-    stdout.write_all(s.as_bytes()).context("출력 실패")?;
-    Ok(())
+    )
 }
 
 /// Writes beside `out` and renames over it, so a reader (`mcp --delta`) never sees half a file.

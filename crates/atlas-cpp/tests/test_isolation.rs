@@ -776,3 +776,89 @@ int run_mock() {
     );
     assert_eq!(prod_first, test_first);
 }
+
+const GTEST_H: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/cpp-tests/shim/gtest/include/gtest/gtest.h"
+));
+
+const ENV_HPP: &str = r#"#pragma once
+struct Env { void StartThread(void (*f)(void*), void* arg); };
+int db_put(int k);
+int db_get(int k);
+"#;
+
+const ENV_CPP: &str = r#"#include "env.hpp"
+#include <thread>
+void Env::StartThread(void (*f)(void*), void* arg) { std::thread t(f, arg); t.detach(); }
+int db_put(int k) { return k; }
+int db_get(int k) { return k + 1; }
+"#;
+
+const DB_TEST_CPP: &str = r#"#include <gtest/gtest.h>
+#include <thread>
+#include "env.hpp"
+class DBTest : public testing::Test { protected: Env env_; };
+static void MTThreadBody(void* arg) { db_put(*static_cast<int*>(arg)); }
+TEST_F(DBTest, MultiThreaded) { int k = 1; env_.StartThread(MTThreadBody, &k); }
+static void Spawn(void (*f)(void*), void* arg) { std::thread t(f, arg); t.join(); }
+static void ReadBody(void* arg) { db_get(*static_cast<int*>(arg)); }
+TEST_F(DBTest, Wrapped) { int k = 2; Spawn(ReadBody, &k); }
+int main() { return RUN_ALL_TESTS(); }
+"#;
+
+/// Production's thread starter Env::StartThread and db_put, db_get; with `tests`, a gtest
+/// program whose callbacks run on threads.
+fn threads(name: &str, tests: bool) -> Built {
+    let mut files = vec![("include/env.hpp", ENV_HPP), ("src/env.cpp", ENV_CPP)];
+    let mut targets: Vec<Target> =
+        vec![("prod_lib", "STATIC_LIBRARY", &["src/env.cpp"], &[], true)];
+    if tests {
+        files.extend([
+            ("include/gtest/gtest.h", GTEST_H),
+            ("tests/db_test.cpp", DB_TEST_CPP),
+        ]);
+        targets.push((
+            "db_test",
+            "EXECUTABLE",
+            &["tests/db_test.cpp"],
+            &["prod_lib"],
+            false,
+        ));
+    }
+    let ctests: &[&str] = if tests { &["db_test"] } else { &[] };
+    cmake(name, &files, &targets, ctests, "")
+}
+
+/// The names of the tests that reach the function named `target`.
+fn tests_for(b: &Built, target: &str) -> BTreeSet<String> {
+    let engine = atlas_engine::Engine::new(&b.atlas).unwrap();
+    let found = atlas_engine::tests_for(&b.atlas, &engine.view(0), &[function(b, target)], None);
+    found.tests.into_iter().map(|t| t.name).collect()
+}
+
+#[test]
+fn a_test_callback_on_a_production_thread_is_reached_from_the_test() {
+    let tested = threads("thread-tested", true);
+    let alone = threads("thread-alone", false);
+    // MultiThreaded hands MTThreadBody to Env::StartThread, whose thread runs it: db_put
+    let put = tests_for(&tested, "db_put");
+    assert!(put.contains("DBTest.MultiThreaded"), "{put:?}");
+    assert!(!put.contains("DBTest.Wrapped"), "{put:?}");
+    // production has no function of the tests and no edge to one: the graph without the tests
+    let names: Vec<&str> = (tested.atlas.base.functions.iter())
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(names, ["Env::StartThread", "db_put", "db_get"]);
+    assert_eq!(tested.atlas.base.functions, alone.atlas.base.functions);
+    assert_eq!(tested.atlas.base.edges, alone.atlas.base.edges);
+}
+
+#[test]
+fn a_test_callback_on_a_test_wrapper_thread_is_still_reached() {
+    let b = threads("thread-wrapped", true);
+    // Wrapped hands ReadBody to the tests' own Spawn: db_get, and not MultiThreaded's db_put
+    let get = tests_for(&b, "db_get");
+    assert!(get.contains("DBTest.Wrapped"), "{get:?}");
+    assert!(!get.contains("DBTest.MultiThreaded"), "{get:?}");
+}

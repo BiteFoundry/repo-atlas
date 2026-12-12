@@ -4378,6 +4378,7 @@ fn site_edges(
     held: &mut HashMap<String, Held>,
     leafy: &HashSet<String>,
     report: &mut Report,
+    attribute_spawns: bool,
 ) -> (Vec<Found>, Vec<Timer>, Vec<String>, HashMap<usize, u32>) {
     let thread_ctors = thread_ctors(tus);
     let bindings = Bindings::new(tus, ix, held);
@@ -4473,7 +4474,12 @@ fn site_edges(
             _ => None,
         };
         let mut pairs = Vec::new();
-        if s.kind == SiteKind::Dyn && !s.in_lambda && !field_dispatch {
+        // the tests' pass also gives a thread start to whoever handed in the function: a test's
+        // callback run by production's thread starter is reached from the test, not from production
+        if (s.kind == SiteKind::Dyn || (attribute_spawns && s.kind == SiteKind::Spawn))
+            && !s.in_lambda
+            && !field_dispatch
+        {
             for v in &s.from {
                 pairs.extend(bindings.attributed(ix, held, *from, *unit, v));
             }
@@ -4519,14 +4525,14 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
         .map(|u| !g.test_units.get(u).copied().unwrap_or(false))
         .collect();
     let tests = prod.contains(&false);
-    let mut r = pass(tus, &Index::new(g, prod));
+    let mut r = pass(tus, &Index::new(g, prod), false);
     if tests {
-        r.test_edges = pass(tus, &Index::new(g, vec![true; tus.len()])).edges;
+        r.test_edges = pass(tus, &Index::new(g, vec![true; tus.len()]), true).edges;
     }
     r
 }
 
-fn pass(tus: &[crate::parse::Tu], ix: &Index) -> Resolved {
+fn pass(tus: &[crate::parse::Tu], ix: &Index, attribute_spawns: bool) -> Resolved {
     let mut laps = crate::Laps::new("indirect");
     let mut report = Report::default();
 
@@ -4549,7 +4555,7 @@ fn pass(tus: &[crate::parse::Tu], ix: &Index) -> Resolved {
     laps.lap("fixpoint");
     // 2. sites, each once, in function and source order
     let (mut edges, timers, mut unresolved_at, unresolved_by_owner) =
-        site_edges(tus, ix, &mut held, &leafy, &mut report);
+        site_edges(tus, ix, &mut held, &leafy, &mut report, attribute_spawns);
     // 17-2: a set beside the list, which keeps its order
     let mut listed: HashSet<String> = unresolved_at.iter().cloned().collect();
     for (_, tu) in ix.units(tus) {
