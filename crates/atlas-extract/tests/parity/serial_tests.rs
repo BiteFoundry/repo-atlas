@@ -1,5 +1,9 @@
+use crate::{BuildReport, Ctx, Role, Site, process, test_deps};
+use atlas_model::schema::{Test, TestEntryCtx};
+use std::collections::{HashMap, HashSet};
+
 #[allow(clippy::too_many_arguments)]
-fn build_tests_serial(
+pub(super) fn build_tests_serial(
     ctx: &Ctx,
     out: &[Vec<Site>],
     processes: &process::ProcessResult,

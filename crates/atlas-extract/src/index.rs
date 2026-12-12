@@ -350,8 +350,24 @@ fn convert_document(
         local_occ: Vec::new(),
         local_info: HashMap::new(),
     };
+    let symbols = convert_symbols(d.symbols, strings, &mut doc);
+    for o in d.occurrences {
+        add_occurrence(&mut doc, o, strings)?;
+    }
+    doc.defs.sort_by_key(|d| (d.range.start, d.at));
+    doc.refs.sort_by_key(|r| r.at);
+    doc.locals.sort_unstable();
+    doc.local_occ.sort();
+    Ok((doc, symbols))
+}
+
+fn convert_symbols(
+    input: Vec<scip::types::SymbolInformation>,
+    strings: &Interner,
+    doc: &mut Document,
+) -> Vec<(Sym, Info)> {
     let mut symbols = Vec::new();
-    for s in d.symbols {
+    for s in input {
         let sig = s
             .signature_documentation
             .as_ref()
@@ -369,24 +385,7 @@ fn convert_document(
                 .insert(strings.get(&s.symbol), LocalInfo { kind, sig });
             continue;
         }
-        let kind = match s.kind.enum_value() {
-            Ok(ScipKind::Function) => Kind::Function,
-            Ok(ScipKind::Method) => Kind::Method,
-            Ok(ScipKind::StaticMethod) => Kind::StaticMethod,
-            Ok(ScipKind::TraitMethod) => Kind::TraitMethod,
-            Ok(ScipKind::Trait) => Kind::Trait,
-            Ok(ScipKind::Module) => Kind::Module,
-            Ok(ScipKind::Field) => Kind::Field,
-            Ok(ScipKind::Struct | ScipKind::Enum | ScipKind::Union | ScipKind::TypeAlias) => {
-                Kind::Type
-            }
-            Ok(ScipKind::EnumMember) => Kind::Variant,
-            Ok(ScipKind::Constant) => Kind::Constant,
-            Ok(ScipKind::StaticVariable | ScipKind::StaticDataMember | ScipKind::StaticField) => {
-                Kind::Static
-            }
-            _ => Kind::Other,
-        };
+        let kind = symbol_kind(s.kind.enum_value().ok());
         let docs = s
             .documentation
             .first()
@@ -401,42 +400,64 @@ fn convert_document(
             },
         ));
     }
-    for o in d.occurrences {
-        if o.symbol.starts_with("local ") {
-            if let Some(r) = Range::from_scip(&o.range) {
-                doc.locals.push(r.start);
-                let is_def = o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0;
-                doc.local_occ
-                    .push((r.start, strings.get(&o.symbol), is_def));
-            }
-            continue;
+    symbols
+}
+
+fn symbol_kind(kind: Option<ScipKind>) -> Kind {
+    match kind {
+        Some(ScipKind::Function) => Kind::Function,
+        Some(ScipKind::Method) => Kind::Method,
+        Some(ScipKind::StaticMethod) => Kind::StaticMethod,
+        Some(ScipKind::TraitMethod) => Kind::TraitMethod,
+        Some(ScipKind::Trait) => Kind::Trait,
+        Some(ScipKind::Module) => Kind::Module,
+        Some(ScipKind::Field) => Kind::Field,
+        Some(ScipKind::Struct | ScipKind::Enum | ScipKind::Union | ScipKind::TypeAlias) => {
+            Kind::Type
         }
-        let Some(at) = Range::from_scip(&o.range).map(|r| r.start) else {
-            return Err(IndexError::Range {
-                path: d.relative_path.replace('\\', "/"),
-                range: o.range,
-            });
-        };
-        if o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0 {
-            let range =
-                Range::from_scip(&o.enclosing_range).unwrap_or(Range { start: at, end: at });
-            doc.defs.push(Def {
-                symbol: strings.get(&o.symbol),
-                at,
-                range,
-            });
-        } else {
-            doc.refs.push(Ref {
-                symbol: strings.get(&o.symbol),
-                at,
-            });
+        Some(ScipKind::EnumMember) => Kind::Variant,
+        Some(ScipKind::Constant) => Kind::Constant,
+        Some(ScipKind::StaticVariable | ScipKind::StaticDataMember | ScipKind::StaticField) => {
+            Kind::Static
         }
+        _ => Kind::Other,
     }
-    doc.defs.sort_by_key(|d| (d.range.start, d.at));
-    doc.refs.sort_by_key(|r| r.at);
-    doc.locals.sort_unstable();
-    doc.local_occ.sort();
-    Ok((doc, symbols))
+}
+
+fn add_occurrence(
+    doc: &mut Document,
+    o: scip::types::Occurrence,
+    strings: &Interner,
+) -> Result<(), IndexError> {
+    if o.symbol.starts_with("local ") {
+        if let Some(r) = Range::from_scip(&o.range) {
+            doc.locals.push(r.start);
+            let is_def = o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0;
+            doc.local_occ
+                .push((r.start, strings.get(&o.symbol), is_def));
+        }
+        return Ok(());
+    }
+    let Some(at) = Range::from_scip(&o.range).map(|r| r.start) else {
+        return Err(IndexError::Range {
+            path: doc.path.clone(),
+            range: o.range,
+        });
+    };
+    if o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0 {
+        let range = Range::from_scip(&o.enclosing_range).unwrap_or(Range { start: at, end: at });
+        doc.defs.push(Def {
+            symbol: strings.get(&o.symbol),
+            at,
+            range,
+        });
+    } else {
+        doc.refs.push(Ref {
+            symbol: strings.get(&o.symbol),
+            at,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
