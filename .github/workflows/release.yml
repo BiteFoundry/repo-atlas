@@ -1,0 +1,101 @@
+# Release archives of repo-atlas and atlas-harness for Linux, Windows and macOS.
+# A pushed tag vX.Y.Z builds them and publishes a GitHub release. Run by hand (workflow_dispatch) it
+# is a dry run: the same archives, named dry-run, kept as workflow artifacts and not published.
+name: release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-tag:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag is the version in Cargo.toml
+        run: |
+          have=$(awk -F'"' '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 } p && /^version *=/ { print $2 }' Cargo.toml)
+          if [ "${GITHUB_REF_NAME#v}" != "$have" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml [workspace.package] version is $have"
+            exit 1
+          fi
+
+  build:
+    needs: [check-tag]
+    if: always() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+    strategy:
+      matrix:
+        include:
+          # ubuntu-22.04: the binaries run on glibc 2.35 and later
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p atlas-cli --bin repo-atlas -p atlas-harness --bin atlas-harness
+      - name: Archive
+        run: |
+          rustc -vV | grep "^host: $TARGET$"
+          name="repo-atlas-$TAG-$TARGET"
+          mkdir "$name"
+          cp "target/release/repo-atlas$EXE" "target/release/atlas-harness$EXE" THIRD-PARTY-NOTICES.md README.md "$name/"
+          if [ "${{ matrix.ext }}" = zip ]; then
+            7z a "$name.zip" "$name"
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: repo-atlas-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish:
+    needs: [build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release notes from CHANGELOG.md
+        run: |
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["GITHUB_REF_NAME"]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## {re.escape(tag)}(?=\s)[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+          open("release-notes.md", "w", encoding="utf-8").write((m.group(1).strip() if m else tag) + "\n")
+          PY
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          fi
