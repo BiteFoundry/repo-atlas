@@ -1,0 +1,119 @@
+# Everything scripts/check.sh checks, on every pull request and every push to main, plus the
+# Windows tests, a macOS build of the two shipped binaries and the desktop app's check.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      LIBCLANG_PATH: /usr/lib/llvm-18/lib
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml: the channel and rustfmt, clippy, rust-analyzer, rust-src
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: C/C++ tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-18-dev
+          command -v clang++ || sudo apt-get install -y --no-install-recommends clang-18
+          command -v clang++ || sudo ln -s "$(command -v clang++-18)" /usr/local/bin/clang++
+      # scripts/build-viewer.sh needs exactly this wasm-bindgen
+      - run: rustup target add wasm32-unknown-unknown
+      - id: wasm-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-0.2.130
+      - if: steps.wasm-bindgen.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Tool versions
+        run: |
+          rustc --version
+          rust-analyzer --version
+          clang++ --version
+          cmake --version
+          ninja --version
+          node --version
+          python3 --version
+          wasm-bindgen --version
+      - run: bash scripts/check.sh
+      - run: node scripts/third-party-notices.mjs --check
+      - run: python3 -B scripts/eval_ab.test.py
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: LLVM and Ninja
+        run: |
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path "$llvm\libclang.dll")) { choco install llvm -y --no-progress }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          Add-Content $env:GITHUB_PATH $llvm
+          Add-Content $env:GITHUB_ENV "LIBCLANG_PATH=$llvm"
+      - name: Tool versions
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          rust-analyzer --version
+          clang++ --version
+          cmake --version
+          ninja --version
+          python --version
+          "LIBCLANG_PATH=$env:LIBCLANG_PATH"
+          Get-Item "$env:LIBCLANG_PATH\libclang.dll" | Select-Object -ExpandProperty FullName
+      - run: cargo test --workspace --locked
+      - run: python -B scripts/eval_ab.test.py
+
+  # the first native macOS check: the two shipped binaries build
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: Tool versions
+        run: |
+          rustc --version
+          cargo --version
+      - run: cargo build --release --locked -p atlas-cli --bin repo-atlas -p atlas-harness --bin atlas-harness
+
+  desktop-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Tool versions
+        run: |
+          rustc --version
+          cargo --version
+      - run: bash scripts/check-desktop.sh
