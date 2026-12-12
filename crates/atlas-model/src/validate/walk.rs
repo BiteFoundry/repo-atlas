@@ -1,6 +1,6 @@
 use super::fields::{Fields, Need, Ty, fields};
 use super::{Checker, get};
-use crate::js::{object_entries, string, truthy};
+use crate::js::{object_entries, or_question};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -201,15 +201,7 @@ impl Checker {
                     for (i, x) in child.as_array().into_iter().flatten().enumerate() {
                         let commit_where;
                         let cw = if kind == "root" && name == "commits" {
-                            let sha = get(x, "sha");
-                            commit_where = format!(
-                                "commit {}",
-                                if x.is_object() && truthy(sha) {
-                                    string(sha)
-                                } else {
-                                    "?".into()
-                                }
-                            );
+                            commit_where = format!("commit {}", or_question(get(x, "sha")));
                             &commit_where
                         } else if kind == "root" {
                             child_where(name)

@@ -287,13 +287,9 @@ impl Flow<'_, '_> {
                 let val = self.eval_expr(env, vn);
                 if let Some(k) = key {
                     self.record_field(&ty_val, k, &val);
-                    match k {
-                        "Use" => cobra_use = unquote(vn, &self.file.source),
-                        "Run" | "RunE" => {
-                            if let Func(fid) = val.bare() {
-                                cobra_run = Some(fid.clone());
-                            }
-                        }
+                    match (k, val.bare()) {
+                        ("Use", _) => cobra_use = unquote(vn, &self.file.source),
+                        ("Run" | "RunE", Func(fid)) => cobra_run = Some(fid.clone()),
                         _ => {}
                     }
                 }

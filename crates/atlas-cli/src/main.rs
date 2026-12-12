@@ -37,31 +37,6 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             atlas_cpp::worker_lines(std::io::stdin().lock(), &mut stdout)?;
             Ok(())
         }
-        Command::Build(args) => run_build(args, &mut stdout),
-        Command::Validate { file, format } => run_validate(&file, format, &mut stdout),
-        Command::Diff {
-            file,
-            base,
-            head,
-            format,
-        } => run_diff(&file, base.as_deref(), head.as_deref(), format, &mut stdout),
-        Command::DiffData {
-            base,
-            head,
-            delta,
-            format,
-            renames,
-            expect,
-        } => diff_data::run(
-            &base,
-            head.as_deref(),
-            delta.as_deref(),
-            format,
-            renames.as_deref(),
-            expect.is_some(),
-            &mut stdout,
-        ),
-        Command::Tui { file } => run_tui(&file),
         Command::Mcp {
             file,
             data,
@@ -78,17 +53,51 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             std::io::stdin().lock(),
             &mut stdout,
         ),
-        Command::Ingest(command) => print_summary(ingest::run(command)?, &mut stdout),
-        Command::Update(args) => update::run(args, &mut stdout),
-        Command::Gate(args) => gate::run(&args, &mut stdout),
+        command => run_data(command, &mut stdout),
+    };
+    done.map(|()| ExitCode::SUCCESS)
+}
+
+fn run_data(command: Command, stdout: &mut impl std::io::Write) -> Result<(), Failure> {
+    match command {
+        Command::Build(args) => run_build(args, stdout),
+        Command::Validate { file, format } => run_validate(&file, format, stdout),
+        Command::Diff {
+            file,
+            base,
+            head,
+            format,
+        } => run_diff(&file, base.as_deref(), head.as_deref(), format, stdout),
+        Command::DiffData {
+            base,
+            head,
+            delta,
+            format,
+            renames,
+            expect,
+        } => diff_data::run(
+            &base,
+            head.as_deref(),
+            delta.as_deref(),
+            format,
+            renames.as_deref(),
+            expect.is_some(),
+            stdout,
+        ),
+        Command::Tui { file } => run_tui(&file),
+        Command::IngestCoverage(args) => print_summary(ingest::run_ingest_coverage(args)?, stdout),
+        Command::IngestProfile(args) => print_summary(ingest::run_ingest_profile(args)?, stdout),
+        Command::IngestHistory(args) => print_summary(ingest::run_ingest_history(args)?, stdout),
+        Command::Update(args) => update::run(args, stdout),
+        Command::Gate(args) => gate::run(&args, stdout),
         Command::Pack {
             file,
             out,
             encoding,
             template,
-        } => run_pack(&file, out, encoding, template.as_deref(), &mut stdout),
-    };
-    done.map(|()| ExitCode::SUCCESS)
+        } => run_pack(&file, out, encoding, template.as_deref(), stdout),
+        _ => unreachable!("cdb, cpp-worker and mcp are handled by run"),
+    }
 }
 
 fn main() -> ExitCode {

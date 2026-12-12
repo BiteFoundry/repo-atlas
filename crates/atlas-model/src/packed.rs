@@ -460,6 +460,11 @@ impl<'b> Reader<'b> {
     }
     fn functions(&mut self) -> Result<Vec<Function>, PackError> {
         let n = self.len()?;
+        let mut rows = self.function_headers(n)?;
+        self.function_metadata(&mut rows)?;
+        Ok(rows)
+    }
+    fn function_headers(&mut self, n: usize) -> Result<Vec<Function>, PackError> {
         let mut ids = self.column(n, Self::s)?.into_iter();
         let mut symbols = self.column(n, Self::opt)?.into_iter();
         let mut crates = self.column(n, Self::s)?.into_iter();
@@ -470,18 +475,6 @@ impl<'b> Reader<'b> {
                 u32::try_from(r.num()?).map_err(|_| PackError::Bad("line"))
             })?
             .into_iter();
-        let mut summaries = self.column(n, Self::opt)?.into_iter();
-        let mut keywords = self.column(n, Self::keywords)?.into_iter();
-        self.code_lengths(n)?;
-        let mut hashes = self.column(n, Self::s)?.into_iter();
-        let mut hubs = self
-            .column(n, |r| {
-                Ok(r.num()?.checked_sub(1).map(|callers| Hub { callers }))
-            })?
-            .into_iter();
-        let mut notes = self.column(n, Self::opt)?.into_iter();
-        let mut docs = self.column(n, Self::opt)?.into_iter();
-        let mut lib_traits = self.column(n, Self::opt)?.into_iter();
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let next = || PackError::Bad("column");
@@ -492,14 +485,14 @@ impl<'b> Reader<'b> {
                 name: names.next().ok_or_else(next)?,
                 file: files.next().ok_or_else(next)?,
                 line: lines.next().ok_or_else(next)?,
-                summary: summaries.next().ok_or_else(next)?,
-                keywords: keywords.next().ok_or_else(next)?,
-                doc: docs.next().ok_or_else(next)?,
+                summary: None,
+                keywords: None,
+                doc: None,
                 code: String::new(),
-                hash: hashes.next().ok_or_else(next)?,
-                hub: hubs.next().ok_or_else(next)?,
-                note: notes.next().ok_or_else(next)?,
-                lib_trait: lib_traits.next().ok_or_else(next)?,
+                hash: String::new(),
+                hub: None,
+                note: None,
+                lib_trait: None,
                 // Viewer-unused refactoring metadata is intentionally omitted from packed bundles.
                 end_line: None,
                 unresolved_calls: None,
@@ -514,6 +507,31 @@ impl<'b> Reader<'b> {
             });
         }
         Ok(out)
+    }
+    fn function_metadata(&mut self, rows: &mut [Function]) -> Result<(), PackError> {
+        for f in rows.iter_mut() {
+            f.summary = self.opt()?;
+        }
+        for f in rows.iter_mut() {
+            f.keywords = self.keywords()?;
+        }
+        self.code_lengths(rows.len())?;
+        for f in rows.iter_mut() {
+            f.hash = self.s()?;
+        }
+        for f in rows.iter_mut() {
+            f.hub = self.num()?.checked_sub(1).map(|callers| Hub { callers });
+        }
+        for f in rows.iter_mut() {
+            f.note = self.opt()?;
+        }
+        for f in rows.iter_mut() {
+            f.doc = self.opt()?;
+        }
+        for f in rows {
+            f.lib_trait = self.opt()?;
+        }
+        Ok(())
     }
     fn edges(&mut self) -> Result<Vec<Edge>, PackError> {
         let n = self.len()?;

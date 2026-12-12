@@ -298,18 +298,17 @@ impl<'a> App<'a> {
                 Some((path, open))
             })
             .flatten();
-        let links = |a: &Self, at: usize, impact: bool| {
-            let all = if impact { a.impact_links() } else { a.links() };
-            let l = a.link_id(*all.get(at)?);
-            let nth = all[..at].iter().filter(|&&x| a.link_id(x) == l).count();
+        let link_at = |all: Vec<Link<'a>>, at: usize| {
+            let l = self.link_id(*all.get(at)?);
+            let nth = all[..at].iter().filter(|&&x| self.link_id(x) == l).count();
             Some((l, nth))
         };
         let keep_detail = ((was.inspected, was.detail) != (now.inspected, now.detail))
-            .then(|| links(self, self.detail.cursor, false))
+            .then(|| link_at(self.links(), self.detail.cursor))
             .flatten()
             .map(|l| (l, self.detail.offset));
         let keep_impact = (was.impact != now.impact)
-            .then(|| links(self, self.impact.cursor, true))
+            .then(|| link_at(self.impact_links(), self.impact.cursor))
             .flatten();
         let cmd_id = now.cmd;
         self.install_comparison(ready, keep_list);
@@ -319,6 +318,15 @@ impl<'a> App<'a> {
         if let Some((path, open)) = keep_tree {
             self.keep_tree(&path, &open);
         }
+        self.restore_links(keep_detail, keep_impact);
+        true
+    }
+
+    fn restore_links(
+        &mut self,
+        keep_detail: Option<((LinkId<'a>, usize), usize)>,
+        keep_impact: Option<(LinkId<'a>, usize)>,
+    ) {
         let find = |a: &Self, (l, nth): (LinkId<'a>, usize), all: Vec<Link<'a>>| {
             (all.iter().enumerate())
                 .filter(|&(_, &x)| a.link_id(x) == l)
@@ -340,7 +348,6 @@ impl<'a> App<'a> {
             self.impact.cursor = i;
             self.impact.follow = true;
         }
-        true
     }
 
     fn install_comparison(&mut self, ready: Ready<'a>, keep_list: Option<&str>) {

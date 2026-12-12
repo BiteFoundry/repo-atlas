@@ -114,24 +114,14 @@ fn history_range(
 /// `build` of a C/C++ repository (docs/PLAN-cpp.md, BUILD-GUIDE 2.8).
 pub(super) fn build_cpp(
     dir: &Path,
-    args: BuildArgs,
+    mut args: BuildArgs,
     shard: Option<(usize, usize)>,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     check_cpp_options(&args)?;
-    let BuildArgs {
-        name,
-        config,
-        out,
-        append,
-        ..
-    } = args;
-    let out = out
-        .or_else(|| append.clone())
-        .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
     rerun_with_found_libclang()?;
-    let config = load_config(dir, config.as_deref())?;
-    let name = match name {
+    let config = load_config(dir, args.config.as_deref())?;
+    let name = match args.name.take() {
         Some(n) => n,
         None => std::path::absolute(dir)
             .context("폴더 경로")?
@@ -151,7 +141,7 @@ pub(super) fn build_cpp(
     };
     let options = atlas_cpp::Options {
         dir: dir.to_path_buf(),
-        compile_commands: args.compile_commands,
+        compile_commands: args.compile_commands.take(),
         jobs,
         worker: Some(&worker),
         repo: atlas_model::schema::Repo {
@@ -170,16 +160,32 @@ pub(super) fn build_cpp(
         atlas_cpp::libclang_available().map_err(|e| anyhow::anyhow!(e))?;
         let d = args
             .cache_dir
+            .take()
             .unwrap_or_else(atlas_cpp::cache::Cache::default_dir);
         Some(atlas_cpp::cache::Cache::open(&d)?)
     };
+    index_cpp(options, args, cache.as_ref(), shard, stdout)
+}
+
+fn index_cpp(
+    options: atlas_cpp::Options<'_>,
+    args: BuildArgs,
+    cache: Option<&atlas_cpp::cache::Cache>,
+    shard: Option<(usize, usize)>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let append = args.append;
+    let out = args
+        .out
+        .or_else(|| append.clone())
+        .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
     let range = history_range(args.commits, args.last, &append, &args.to)?;
     let report = args.report.as_deref();
     let statechart = args.statechart.as_deref();
     let (built, summary) = match range {
         None => {
-            let extra = cpp_extra(args.cpp, cache.as_ref(), shard);
-            if let (Some((k, n)), Some(cache)) = (shard, &cache) {
+            let extra = cpp_extra(args.cpp, cache, shard);
+            if let (Some((k, n)), Some(cache)) = (shard, cache) {
                 return build_shard(&options, &extra, (k, n), cache, report, stdout);
             }
             let b = cpp_snapshot(&options, &extra)?;
@@ -190,7 +196,7 @@ pub(super) fn build_cpp(
             let outcome = atlas_cpp::history::build_history(&atlas_cpp::history::HistoryOptions {
                 options,
                 range,
-                cache: cache.as_ref(),
+                cache,
             })?;
             match outcome {
                 atlas_cpp::history::Outcome::Built(h) => {

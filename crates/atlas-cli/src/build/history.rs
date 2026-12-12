@@ -275,23 +275,7 @@ pub(super) fn append(o: &Options, config: &Config, path: &Path) -> anyhow::Resul
     if last_full == end {
         return Ok(Outcome::UpToDate { last });
     }
-    if !is_ancestor(&o.dir, &last_full, &end)? {
-        bail!(
-            "기존 데이터의 마지막 커밋 {last}이 {end_rev}({})의 조상이 아님. 히스토리를 다시 썼거나(rebase, force push) 다른 브랜치임. --commits로 처음부터 다시 만들 것",
-            &end[..last.len().min(end.len())]
-        );
-    }
-    let list = first_parent(&o.dir, &last_full, &end)?;
-    // an ancestor reached only through a merged branch: the first-parent line skips it
-    let joined = match list.first() {
-        Some(first) => git(&o.dir, &["rev-parse", &format!("{first}^1")])?.trim() == last_full,
-        None => false,
-    };
-    if !joined {
-        bail!(
-            "기존 데이터의 마지막 커밋 {last}이 {end_rev}의 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). --commits로 처음부터 다시 만들 것"
-        );
-    }
+    let list = append_commits(&o.dir, &last, &last_full, end_rev, &end)?;
     validate_existing(path, &value)?;
     drop(value);
     let prev = history::last_snapshot(&data);
@@ -321,6 +305,33 @@ pub(super) fn append(o: &Options, config: &Config, path: &Path) -> anyhow::Resul
         snapshots: added,
         times: summed(times),
     })))
+}
+
+fn append_commits(
+    dir: &Path,
+    last: &str,
+    last_full: &str,
+    end_rev: &str,
+    end: &str,
+) -> anyhow::Result<Vec<String>> {
+    if !is_ancestor(dir, last_full, end)? {
+        bail!(
+            "기존 데이터의 마지막 커밋 {last}이 {end_rev}({})의 조상이 아님. 히스토리를 다시 썼거나(rebase, force push) 다른 브랜치임. --commits로 처음부터 다시 만들 것",
+            &end[..last.len().min(end.len())]
+        );
+    }
+    let list = first_parent(dir, last_full, end)?;
+    // an ancestor reached only through a merged branch: the first-parent line skips it
+    let joined = match list.first() {
+        Some(first) => git(dir, &["rev-parse", &format!("{first}^1")])?.trim() == last_full,
+        None => false,
+    };
+    if !joined {
+        bail!(
+            "기존 데이터의 마지막 커밋 {last}이 {end_rev}의 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). --commits로 처음부터 다시 만들 것"
+        );
+    }
+    Ok(list)
 }
 
 fn read_existing(path: &Path) -> anyhow::Result<(serde_json::Value, Atlas)> {
