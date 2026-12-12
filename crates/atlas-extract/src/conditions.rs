@@ -296,7 +296,69 @@ pub fn build_report(
         no_default_features: req.no_default_features,
     };
 
-    let rust_analyzer = match env.index_source {
+    let rust_analyzer = analyzer_report(env, &mut unknowns);
+    let target = target_report(env, &mut unknowns);
+    let cfg = cfg_report(env, &mut unknowns);
+    let (workspace_features, requested_feature_estimate) = match (env.index_source, resolved) {
+        (IndexSource::ExternalScip, res) => {
+            unknowns.push("workspaceFeatures: 외부 --scip 파일 생성 시 실제 적용된 cargo feature와 dev-dependency 범위를 확인할 수 없음".into());
+            let actual = WorkspaceFeaturesReport {
+                status: ConditionStatus::Unknown,
+                source: "external-scip".into(),
+                packages: Vec::new(),
+            };
+            let estimate = res.map(|r| WorkspaceFeaturesReport {
+                status: ConditionStatus::Estimated,
+                source: "workspace-resolver (cargo metadata --no-deps + requested options; external --scip unverified)".into(),
+                packages: build_packages(ws, r),
+            });
+            (actual, estimate)
+        }
+        (IndexSource::RustAnalyzer, Some(res)) => (
+            WorkspaceFeaturesReport {
+                status: ConditionStatus::Estimated,
+                source: "workspace-resolver (cargo metadata --no-deps + requested options)".into(),
+                packages: build_packages(ws, res),
+            },
+            None,
+        ),
+        (IndexSource::Direct, Some(res)) => (
+            WorkspaceFeaturesReport {
+                status: ConditionStatus::Estimated,
+                source: "workspace-resolver (cargo metadata --no-deps + config)".into(),
+                packages: build_packages(ws, res),
+            },
+            None,
+        ),
+        (_, None) => {
+            unknowns.push(
+                "workspaceFeatures: workspace 메타데이터에 feature/의존성 정보가 없음".into(),
+            );
+            (
+                WorkspaceFeaturesReport {
+                    status: ConditionStatus::Unknown,
+                    source: "missing-workspace-metadata".into(),
+                    packages: Vec::new(),
+                },
+                None,
+            )
+        }
+    };
+
+    BuildConditions {
+        index_source: env.index_source,
+        requested,
+        rust_analyzer,
+        target,
+        cfg,
+        workspace_features,
+        requested_feature_estimate,
+        unknowns,
+    }
+}
+
+fn analyzer_report(env: &BuildEnv, unknowns: &mut Vec<String>) -> RustAnalyzerReport {
+    match env.index_source {
         IndexSource::RustAnalyzer => {
             if env.rust_analyzer_version.is_none() {
                 unknowns
@@ -330,9 +392,11 @@ pub fn build_report(
                 cache_hit: None,
             }
         }
-    };
+    }
+}
 
-    let target = match (&env.index_source, &env.target_triple, &env.target_multi) {
+fn target_report(env: &BuildEnv, unknowns: &mut Vec<String>) -> TargetReport {
+    match (&env.index_source, &env.target_triple, &env.target_multi) {
         (IndexSource::ExternalScip, _, _) => {
             unknowns
                 .push("target: 외부 --scip 파일 생성 시 사용한 target triple을 알 수 없음".into());
@@ -380,9 +444,11 @@ pub fn build_report(
                 triple: None,
             }
         }
-    };
+    }
+}
 
-    let cfg = match (&env.index_source, &env.target_cfg, &env.target_multi) {
+fn cfg_report(env: &BuildEnv, unknowns: &mut Vec<String>) -> CfgReport {
+    match (&env.index_source, &env.target_cfg, &env.target_multi) {
         (IndexSource::ExternalScip, _, _) => {
             unknowns.push(
                 "cfg: 외부 --scip 파일 생성 시 활성 cfg(플랫폼·rustc 플래그)를 알 수 없음".into(),
@@ -435,134 +501,77 @@ pub fn build_report(
                 values: None,
             }
         }
-    };
-
-    let build_packages = |res: &ResolvedFeatures| -> Vec<PackageFeatureReport> {
-        let dev_only_set = ws.dev_only_crates();
-        ws.packages
-            .iter()
-            .map(|p| {
-                let dev_only = dev_only_set.contains(p.name.as_str());
-                let declared_features: Vec<String> = p
-                    .features
-                    .as_ref()
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
-                let prod_set = res.product.get(&p.name);
-                let dev_set = res.dev.get(&p.name);
-                let product_features: Vec<String> = prod_set
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
-                let dev_features: Vec<String> = dev_set
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
-                let dev_only_features: Vec<String> = dev_set
-                    .map(|ds| {
-                        ds.iter()
-                            .filter(|f| !prod_set.is_some_and(|ps| ps.contains(*f)))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let targets = p
-                    .targets
-                    .iter()
-                    .map(|t| {
-                        let scope = target_scope(t, dev_only);
-                        let req_in_prod = t
-                            .required_features
-                            .iter()
-                            .all(|f| prod_set.is_some_and(|ps| ps.contains(f)));
-                        let req_in_dev = t
-                            .required_features
-                            .iter()
-                            .all(|f| dev_set.is_some_and(|ds| ds.contains(f)));
-                        TargetFeatureReport {
-                            name: t.name.clone(),
-                            kind: t.kind.clone(),
-                            src_path: t.src_path.clone(),
-                            scope,
-                            required_features: t.required_features.clone(),
-                            product_features: if scope == TargetScope::Product {
-                                product_features.clone()
-                            } else {
-                                Vec::new()
-                            },
-                            dev_features: dev_features.clone(),
-                            active_in_product: scope == TargetScope::Product && req_in_prod,
-                            active_in_dev: req_in_dev,
-                        }
-                    })
-                    .collect();
-                PackageFeatureReport {
-                    package: p.name.clone(),
-                    dev_only,
-                    declared_features,
-                    product_features,
-                    dev_features,
-                    dev_only_features,
-                    targets,
-                }
-            })
-            .collect()
-    };
-
-    let (workspace_features, requested_feature_estimate) = match (env.index_source, resolved) {
-        (IndexSource::ExternalScip, res) => {
-            unknowns.push("workspaceFeatures: 외부 --scip 파일 생성 시 실제 적용된 cargo feature와 dev-dependency 범위를 확인할 수 없음".into());
-            let actual = WorkspaceFeaturesReport {
-                status: ConditionStatus::Unknown,
-                source: "external-scip".into(),
-                packages: Vec::new(),
-            };
-            let estimate = res.map(|r| WorkspaceFeaturesReport {
-                status: ConditionStatus::Estimated,
-                source: "workspace-resolver (cargo metadata --no-deps + requested options; external --scip unverified)".into(),
-                packages: build_packages(r),
-            });
-            (actual, estimate)
-        }
-        (IndexSource::RustAnalyzer, Some(res)) => (
-            WorkspaceFeaturesReport {
-                status: ConditionStatus::Estimated,
-                source: "workspace-resolver (cargo metadata --no-deps + requested options)".into(),
-                packages: build_packages(res),
-            },
-            None,
-        ),
-        (IndexSource::Direct, Some(res)) => (
-            WorkspaceFeaturesReport {
-                status: ConditionStatus::Estimated,
-                source: "workspace-resolver (cargo metadata --no-deps + config)".into(),
-                packages: build_packages(res),
-            },
-            None,
-        ),
-        (_, None) => {
-            unknowns.push(
-                "workspaceFeatures: workspace 메타데이터에 feature/의존성 정보가 없음".into(),
-            );
-            (
-                WorkspaceFeaturesReport {
-                    status: ConditionStatus::Unknown,
-                    source: "missing-workspace-metadata".into(),
-                    packages: Vec::new(),
-                },
-                None,
-            )
-        }
-    };
-
-    BuildConditions {
-        index_source: env.index_source,
-        requested,
-        rust_analyzer,
-        target,
-        cfg,
-        workspace_features,
-        requested_feature_estimate,
-        unknowns,
     }
+}
+
+fn build_packages(ws: &Workspace, res: &ResolvedFeatures) -> Vec<PackageFeatureReport> {
+    let dev_only_set = ws.dev_only_crates();
+    ws.packages
+        .iter()
+        .map(|p| {
+            let dev_only = dev_only_set.contains(p.name.as_str());
+            let declared_features: Vec<String> = p
+                .features
+                .as_ref()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let prod_set = res.product.get(&p.name);
+            let dev_set = res.dev.get(&p.name);
+            let product_features: Vec<String> = prod_set
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            let dev_features: Vec<String> = dev_set
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            let dev_only_features: Vec<String> = dev_set
+                .map(|ds| {
+                    ds.iter()
+                        .filter(|f| !prod_set.is_some_and(|ps| ps.contains(*f)))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let targets = p
+                .targets
+                .iter()
+                .map(|t| {
+                    let scope = target_scope(t, dev_only);
+                    let req_in_prod = t
+                        .required_features
+                        .iter()
+                        .all(|f| prod_set.is_some_and(|ps| ps.contains(f)));
+                    let req_in_dev = t
+                        .required_features
+                        .iter()
+                        .all(|f| dev_set.is_some_and(|ds| ds.contains(f)));
+                    TargetFeatureReport {
+                        name: t.name.clone(),
+                        kind: t.kind.clone(),
+                        src_path: t.src_path.clone(),
+                        scope,
+                        required_features: t.required_features.clone(),
+                        product_features: if scope == TargetScope::Product {
+                            product_features.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        dev_features: dev_features.clone(),
+                        active_in_product: scope == TargetScope::Product && req_in_prod,
+                        active_in_dev: req_in_dev,
+                    }
+                })
+                .collect();
+            PackageFeatureReport {
+                package: p.name.clone(),
+                dev_only,
+                declared_features,
+                product_features,
+                dev_features,
+                dev_only_features,
+                targets,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

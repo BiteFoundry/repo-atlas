@@ -123,54 +123,15 @@ fn attrs_have_serde_attr(attrs: &[syn::Attribute]) -> bool {
 }
 
 fn attrs_derive_serde(attrs: &[syn::Attribute]) -> bool {
-    let is_serde_trait = |seg: &str| matches!(seg, "Serialize" | "Deserialize");
-    for attr in attrs {
-        if attr.path().is_ident("derive") {
-            let mut found = false;
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|s| is_serde_trait(&s.ident.to_string()))
-                {
-                    found = true;
-                }
-                Ok(())
-            });
-            if found {
-                return true;
+    attrs.iter().any(|attr| {
+        let mut found = false;
+        crate::defs::visit_derives(attr, |name| {
+            if matches!(name.to_string().as_str(), "Serialize" | "Deserialize") {
+                found = true;
             }
-        } else if attr.path().is_ident("cfg_attr") {
-            let mut found = false;
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("derive") {
-                    let _ = meta.parse_nested_meta(|inner| {
-                        if inner
-                            .path
-                            .segments
-                            .last()
-                            .is_some_and(|s| is_serde_trait(&s.ident.to_string()))
-                        {
-                            found = true;
-                        }
-                        Ok(())
-                    });
-                } else if meta.input.peek(syn::token::Paren) {
-                    let content;
-                    let _ = syn::parenthesized!(content in meta.input);
-                    let _: proc_macro2::TokenStream = content.parse()?;
-                } else if meta.input.peek(syn::Token![=]) {
-                    let _ = meta.value()?.parse::<syn::Expr>();
-                }
-                Ok(())
-            });
-            if found {
-                return true;
-            }
-        }
-    }
-    false
+        });
+        found
+    })
 }
 
 fn is_serde_item(code: &str) -> bool {
@@ -216,6 +177,137 @@ pub(crate) fn test_id(ctx: &Ctx, d: &Def) -> String {
     }
 }
 
+#[derive(Default)]
+struct PendingDeps {
+    const_queue: VecDeque<usize>,
+    const_seen: HashSet<usize>,
+    type_queue: VecDeque<usize>,
+    type_seen: HashSet<usize>,
+}
+
+impl PendingDeps {
+    fn add_const(&mut self, index: &TestDepIndex, ci: usize) {
+        if index.consts[ci].scope.is_none() && self.const_seen.insert(ci) {
+            self.const_queue.push_back(ci);
+        }
+    }
+
+    fn add_type(&mut self, ti: usize) {
+        if self.type_seen.insert(ti) {
+            self.type_queue.push_back(ti);
+        }
+    }
+}
+
+fn collect_items<'a>(
+    ctx: &Ctx<'a>,
+    defs: &[Def],
+    members: &HashSet<&str>,
+    skip_doc: &[bool],
+) -> (Vec<RawConst<'a>>, Vec<RawType<'a>>) {
+    let ix = ctx.ix;
+    // Constants/statics and serde-serializable types across workspace documents
+    let mut raw_consts: Vec<RawConst<'a>> = Vec::new();
+    let mut raw_types: Vec<RawType<'a>> = Vec::new();
+
+    for (di, d) in ix.documents.iter().enumerate() {
+        if skip_doc[di] {
+            continue;
+        }
+        let Some(text) = ctx.text(di) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+
+        for def in &d.defs {
+            let kind = ix.kind(&def.symbol);
+            let Some(sym) = Symbol::parse(&def.symbol) else {
+                continue;
+            };
+            if !members.contains(sym.package.as_str()) {
+                continue;
+            }
+
+            // Serde-annotated or Serialize/Deserialize-deriving types
+            if kind == Kind::Type {
+                if let Some(it) = source::cut(&lines, def.range)
+                    && is_serde_item(&it.code)
+                {
+                    raw_types.push(RawType {
+                        doc: di,
+                        at: def.at,
+                        range: def.range,
+                        path: sym.path(),
+                        hash: body_hash(&it.code),
+                        symbol: &def.symbol,
+                    });
+                }
+                continue;
+            }
+
+            if kind.is_function()
+                || matches!(
+                    kind,
+                    Kind::Field | Kind::Trait | Kind::Module | Kind::Variant
+                )
+            {
+                continue;
+            }
+
+            if let Some(item) = constant(ctx, defs, di, def, &sym, kind, &lines) {
+                raw_consts.push(item);
+            }
+        }
+    }
+    (raw_consts, raw_types)
+}
+
+fn constant<'a>(
+    ctx: &Ctx,
+    defs: &[Def],
+    di: usize,
+    def: &'a crate::index::Def,
+    sym: &Symbol,
+    kind: Kind,
+    lines: &[&str],
+) -> Option<RawConst<'a>> {
+    let ix = ctx.ix;
+    let syn = ctx.syntax[di].as_ref();
+    // Constants and statics (module-level, associated, and block-local for shadowing)
+    let (span, init, scope) =
+        if let Some(ci) = syn.and_then(|s| s.consts.iter().find(|c| c.at == def.at)) {
+            let span = Range {
+                start: def.range.start.min(ci.range.start),
+                end: def.range.end.max(ci.range.end),
+            };
+            (span, ci.init, ci.scope)
+        } else {
+            let sig = ix.symbols.get(&def.symbol).and_then(|i| i.sig.as_deref());
+            let line = lines.get(def.at.line as usize).copied();
+            let looks_const_or_static = kind.is_const_or_static()
+                || (def.symbol.ends_with('.')
+                    && !def.symbol.ends_with(").")
+                    && (sig.is_some_and(is_const_or_static_sig)
+                        || line.is_some_and(is_const_or_static_sig)));
+            if !looks_const_or_static || def.range.start >= def.range.end {
+                return None;
+            }
+            let scope = ctx.enclosing(di, def.at).map(|f| defs[f].range);
+            (def.range, def.range, scope)
+        };
+
+    let it = source::cut(lines, span)?;
+    Some(RawConst {
+        doc: di,
+        at: def.at,
+        init,
+        scope,
+        path: sym.path(),
+        hash: body_hash(&it.code),
+        symbol: &def.symbol,
+    })
+}
+
 impl<'a> TestDepIndex<'a> {
     pub(crate) fn build(
         ctx: &Ctx<'a>,
@@ -225,7 +317,7 @@ impl<'a> TestDepIndex<'a> {
     ) -> Self {
         let ix = ctx.ix;
 
-        // 1. Test-only helper IDs & body hashes
+        // Test-only helper IDs & body hashes
         let helper_indices: Vec<usize> = defs
             .iter()
             .enumerate()
@@ -243,92 +335,51 @@ impl<'a> TestDepIndex<'a> {
             .map(|(i, id)| (i, (id, body_hash(&defs[i].item.code))))
             .collect();
 
-        // 2. Constants/statics and serde-serializable types across workspace documents
-        let mut raw_consts: Vec<RawConst<'a>> = Vec::new();
-        let mut raw_types: Vec<RawType<'a>> = Vec::new();
-
-        for (di, d) in ix.documents.iter().enumerate() {
-            if skip_doc[di] {
-                continue;
-            }
-            let Some(text) = ctx.text(di) else {
-                continue;
-            };
-            let lines: Vec<&str> = text.lines().collect();
-            let syn = ctx.syntax[di].as_ref();
-
-            for def in &d.defs {
-                let kind = ix.kind(&def.symbol);
-                let Some(sym) = Symbol::parse(&def.symbol) else {
-                    continue;
-                };
-                if !members.contains(sym.package.as_str()) {
-                    continue;
-                }
-
-                // Serde-annotated or Serialize/Deserialize-deriving types
-                if kind == Kind::Type {
-                    if let Some(it) = source::cut(&lines, def.range)
-                        && is_serde_item(&it.code)
-                    {
-                        raw_types.push(RawType {
-                            doc: di,
-                            at: def.at,
-                            range: def.range,
-                            path: sym.path(),
-                            hash: body_hash(&it.code),
-                            symbol: &def.symbol,
-                        });
-                    }
-                    continue;
-                }
-
-                if kind.is_function()
-                    || matches!(
-                        kind,
-                        Kind::Field | Kind::Trait | Kind::Module | Kind::Variant
-                    )
-                {
-                    continue;
-                }
-
-                // Constants and statics (module-level, associated, and block-local for shadowing)
-                let (span, init, scope) =
-                    if let Some(ci) = syn.and_then(|s| s.consts.iter().find(|c| c.at == def.at)) {
-                        let span = Range {
-                            start: def.range.start.min(ci.range.start),
-                            end: def.range.end.max(ci.range.end),
-                        };
-                        (span, ci.init, ci.scope)
-                    } else {
-                        let sig = ix.symbols.get(&def.symbol).and_then(|i| i.sig.as_deref());
-                        let line = lines.get(def.at.line as usize).copied();
-                        let looks_const_or_static = kind.is_const_or_static()
-                            || (def.symbol.ends_with('.')
-                                && !def.symbol.ends_with(").")
-                                && (sig.is_some_and(is_const_or_static_sig)
-                                    || line.is_some_and(is_const_or_static_sig)));
-                        if !looks_const_or_static || def.range.start >= def.range.end {
-                            continue;
-                        }
-                        let scope = ctx.enclosing(di, def.at).map(|f| defs[f].range);
-                        (def.range, def.range, scope)
-                    };
-                let Some(it) = source::cut(&lines, span) else {
-                    continue;
-                };
-                raw_consts.push(RawConst {
-                    doc: di,
-                    at: def.at,
-                    init,
-                    scope,
-                    path: sym.path(),
-                    hash: body_hash(&it.code),
-                    symbol: &def.symbol,
-                });
-            }
+        let (raw_consts, raw_types) = collect_items(ctx, defs, members, skip_doc);
+        let (consts, const_by_symbol) = Self::index_constants(ix, raw_consts);
+        let type_ids = disambiguate_paths(
+            raw_types
+                .iter()
+                .map(|rt| (rt.path.clone(), ix.documents[rt.doc].path.as_str()))
+                .collect(),
+        );
+        let mut serde_types = Vec::with_capacity(raw_types.len());
+        let mut serde_by_symbol: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        for (rt, id) in raw_types.into_iter().zip(type_ids) {
+            let idx = serde_types.len();
+            serde_types.push(SerdeTypeEntry {
+                doc: rt.doc,
+                at: rt.at,
+                range: rt.range,
+                id,
+                hash: rt.hash,
+                _symbol: rt.symbol,
+            });
+            serde_by_symbol.entry(rt.symbol).or_default().push(idx);
         }
 
+        let mut index = Self {
+            helpers,
+            consts,
+            const_by_symbol,
+            const_to_const: Vec::new(),
+            const_to_type: Vec::new(),
+            serde_types,
+            serde_by_symbol,
+            type_to_type: Vec::new(),
+            type_to_const: Vec::new(),
+        };
+
+        // Transitive const -> const / serde type and serde type -> serde type / const edges
+        index.link_constants(ctx);
+        index.link_types(ctx);
+        index
+    }
+
+    fn index_constants(
+        ix: &crate::index::Index,
+        raw_consts: Vec<RawConst<'a>>,
+    ) -> (Vec<ConstEntry<'a>>, HashMap<&'a str, Vec<usize>>) {
         // Only non-local (`scope.is_none()`) constants are emitted as TestDeps, so only count
         // those when disambiguating duplicate paths (a function-local shadowing const should not
         // force `@file` onto an otherwise unique module-level const).
@@ -373,43 +424,14 @@ impl<'a> TestDepIndex<'a> {
             const_by_symbol.entry(rc.symbol).or_default().push(idx);
         }
 
-        let type_ids = disambiguate_paths(
-            raw_types
-                .iter()
-                .map(|rt| (rt.path.clone(), ix.documents[rt.doc].path.as_str()))
-                .collect(),
-        );
-        let mut serde_types = Vec::with_capacity(raw_types.len());
-        let mut serde_by_symbol: HashMap<&'a str, Vec<usize>> = HashMap::new();
-        for (rt, id) in raw_types.into_iter().zip(type_ids) {
-            let idx = serde_types.len();
-            serde_types.push(SerdeTypeEntry {
-                doc: rt.doc,
-                at: rt.at,
-                range: rt.range,
-                id,
-                hash: rt.hash,
-                _symbol: rt.symbol,
-            });
-            serde_by_symbol.entry(rt.symbol).or_default().push(idx);
-        }
+        (consts, const_by_symbol)
+    }
 
-        let mut index = Self {
-            helpers,
-            consts,
-            const_by_symbol,
-            const_to_const: Vec::new(),
-            const_to_type: Vec::new(),
-            serde_types,
-            serde_by_symbol,
-            type_to_type: Vec::new(),
-            type_to_const: Vec::new(),
-        };
-
-        // 3. Transitive const -> const / serde type and serde type -> serde type / const edges
-        let mut const_to_const = vec![Vec::new(); index.consts.len()];
-        let mut const_to_type = vec![Vec::new(); index.consts.len()];
-        for (ci, c) in index.consts.iter().enumerate() {
+    fn link_constants(&mut self, ctx: &Ctx) {
+        let ix = ctx.ix;
+        let mut const_to_const = vec![Vec::new(); self.consts.len()];
+        let mut const_to_type = vec![Vec::new(); self.consts.len()];
+        for (ci, c) in self.consts.iter().enumerate() {
             let owner_fn = ctx.enclosing(c.doc, c.at);
             let refs = &ix.documents[c.doc].refs;
             let start = refs.partition_point(|r| r.at < c.init.start);
@@ -420,11 +442,11 @@ impl<'a> TestDepIndex<'a> {
                 {
                     continue;
                 }
-                if let Some(other) = index.resolve_const(ctx, &r.symbol, c.doc, r.at, Some(ci))
+                if let Some(other) = self.resolve_const(ctx, &r.symbol, c.doc, r.at, Some(ci))
                     && !const_to_const[ci].contains(&other)
                 {
                     const_to_const[ci].push(other);
-                } else if let Some(ti) = index.resolve_serde_type(ctx, &r.symbol, c.doc)
+                } else if let Some(ti) = self.resolve_serde_type(ctx, &r.symbol, c.doc)
                     && !const_to_type[ci].contains(&ti)
                 {
                     const_to_type[ci].push(ti);
@@ -432,21 +454,26 @@ impl<'a> TestDepIndex<'a> {
             }
         }
 
-        let mut type_to_type = vec![Vec::new(); index.serde_types.len()];
-        let mut type_to_const = vec![Vec::new(); index.serde_types.len()];
-        for (ti, t) in index.serde_types.iter().enumerate() {
+        self.const_to_const = const_to_const;
+        self.const_to_type = const_to_type;
+    }
+    fn link_types(&mut self, ctx: &Ctx) {
+        let ix = ctx.ix;
+        let mut type_to_type = vec![Vec::new(); self.serde_types.len()];
+        let mut type_to_const = vec![Vec::new(); self.serde_types.len()];
+        for (ti, t) in self.serde_types.iter().enumerate() {
             let refs = &ix.documents[t.doc].refs;
             let start = refs.partition_point(|r| r.at < t.range.start);
             for r in refs[start..].iter().take_while(|r| t.range.contains(r.at)) {
                 if r.at == t.at {
                     continue;
                 }
-                if let Some(other) = index.resolve_serde_type(ctx, &r.symbol, t.doc)
+                if let Some(other) = self.resolve_serde_type(ctx, &r.symbol, t.doc)
                     && other != ti
                     && !type_to_type[ti].contains(&other)
                 {
                     type_to_type[ti].push(other);
-                } else if let Some(ci) = index.resolve_const(ctx, &r.symbol, t.doc, r.at, None)
+                } else if let Some(ci) = self.resolve_const(ctx, &r.symbol, t.doc, r.at, None)
                     && !type_to_const[ti].contains(&ci)
                 {
                     type_to_const[ti].push(ci);
@@ -454,11 +481,8 @@ impl<'a> TestDepIndex<'a> {
             }
         }
 
-        index.const_to_const = const_to_const;
-        index.const_to_type = const_to_type;
-        index.type_to_type = type_to_type;
-        index.type_to_const = type_to_const;
-        index
+        self.type_to_type = type_to_type;
+        self.type_to_const = type_to_const;
     }
 
     fn resolve_const(
@@ -557,12 +581,7 @@ impl<'a> TestDepIndex<'a> {
         entry_defs: &[usize],
     ) -> Vec<TestDep> {
         let mut out: Vec<TestDep> = Vec::new();
-        let mut const_queue: VecDeque<usize> = VecDeque::new();
-        let mut const_seen: HashSet<usize> = HashSet::new();
-        let mut type_queue: VecDeque<usize> = VecDeque::new();
-        let mut type_seen: HashSet<usize> = HashSet::new();
-
-        // 1. Test-only helpers
+        // Test-only helpers
         for &h in helper_defs {
             if let Some((id, hash)) = self.helpers.get(&h) {
                 out.push(TestDep {
@@ -573,50 +592,48 @@ impl<'a> TestDepIndex<'a> {
             }
         }
 
-        // 2. References in the test itself and its reachable TestOnly helpers
+        let mut pending = PendingDeps::default();
         for &f in seen_defs {
-            let doc = defs[f].doc;
-            let range = defs[f].range;
-            let refs = &ctx.ix.documents[doc].refs;
-            let start = refs.partition_point(|r| r.at < range.start);
-            for r in refs[start..].iter().take_while(|r| range.contains(r.at)) {
-                if ctx.in_local_const_init(doc, r.at, f) {
-                    continue;
-                }
-                if let Some(ci) = self.resolve_const(ctx, &r.symbol, doc, r.at, None) {
-                    if self.consts[ci].scope.is_none() && const_seen.insert(ci) {
-                        const_queue.push_back(ci);
-                    }
-                } else if let Some(ti) = self.resolve_serde_type(ctx, &r.symbol, doc)
-                    && type_seen.insert(ti)
-                {
-                    type_queue.push_back(ti);
-                }
-            }
+            self.scan_refs(ctx, &defs[f], f, true, &mut pending);
         }
-
-        // 3. Direct const/static references in direct graph entry functions
         for &f in entry_defs {
-            let doc = defs[f].doc;
-            let range = defs[f].range;
-            let refs = &ctx.ix.documents[doc].refs;
-            let start = refs.partition_point(|r| r.at < range.start);
-            for r in refs[start..].iter().take_while(|r| range.contains(r.at)) {
-                if ctx.in_local_const_init(doc, r.at, f) {
-                    continue;
-                }
-                if let Some(ci) = self.resolve_const(ctx, &r.symbol, doc, r.at, None)
-                    && self.consts[ci].scope.is_none()
-                    && const_seen.insert(ci)
-                {
-                    const_queue.push_back(ci);
-                }
+            self.scan_refs(ctx, &defs[f], f, false, &mut pending);
+        }
+        self.expand_deps(pending, &mut out);
+        out.sort_by(|a, b| a.id.cmp(&b.id).then(a.kind.cmp(&b.kind)));
+        out.dedup_by(|a, b| a.id == b.id && a.kind == b.kind);
+        out
+    }
+
+    // Graph entries only contribute constants. Tests and helpers also contribute serde types.
+    fn scan_refs(
+        &self,
+        ctx: &Ctx,
+        def: &Def,
+        f: usize,
+        include_types: bool,
+        pending: &mut PendingDeps,
+    ) {
+        let doc = def.doc;
+        let range = def.range;
+        let refs = &ctx.ix.documents[doc].refs;
+        let start = refs.partition_point(|r| r.at < range.start);
+        for r in refs[start..].iter().take_while(|r| range.contains(r.at)) {
+            if ctx.in_local_const_init(doc, r.at, f) {
+                continue;
+            }
+            if let Some(ci) = self.resolve_const(ctx, &r.symbol, doc, r.at, None) {
+                pending.add_const(self, ci);
+            } else if include_types && let Some(ti) = self.resolve_serde_type(ctx, &r.symbol, doc) {
+                pending.add_type(ti);
             }
         }
+    }
 
-        // 4. Transitive closure over const -> const/type and type -> type/const
-        while !const_queue.is_empty() || !type_queue.is_empty() {
-            while let Some(ci) = const_queue.pop_front() {
+    fn expand_deps(&self, mut pending: PendingDeps, out: &mut Vec<TestDep>) {
+        // Transitive closure over const -> const/type and type -> type/const
+        while !pending.const_queue.is_empty() || !pending.type_queue.is_empty() {
+            while let Some(ci) = pending.const_queue.pop_front() {
                 let c = &self.consts[ci];
                 out.push(TestDep {
                     id: c.id.clone(),
@@ -624,17 +641,13 @@ impl<'a> TestDepIndex<'a> {
                     hash: c.hash.clone(),
                 });
                 for &next_c in &self.const_to_const[ci] {
-                    if self.consts[next_c].scope.is_none() && const_seen.insert(next_c) {
-                        const_queue.push_back(next_c);
-                    }
+                    pending.add_const(self, next_c);
                 }
                 for &next_t in &self.const_to_type[ci] {
-                    if type_seen.insert(next_t) {
-                        type_queue.push_back(next_t);
-                    }
+                    pending.add_type(next_t);
                 }
             }
-            while let Some(ti) = type_queue.pop_front() {
+            while let Some(ti) = pending.type_queue.pop_front() {
                 let t = &self.serde_types[ti];
                 out.push(TestDep {
                     id: t.id.clone(),
@@ -642,21 +655,13 @@ impl<'a> TestDepIndex<'a> {
                     hash: t.hash.clone(),
                 });
                 for &next_t in &self.type_to_type[ti] {
-                    if type_seen.insert(next_t) {
-                        type_queue.push_back(next_t);
-                    }
+                    pending.add_type(next_t);
                 }
                 for &next_c in &self.type_to_const[ti] {
-                    if self.consts[next_c].scope.is_none() && const_seen.insert(next_c) {
-                        const_queue.push_back(next_c);
-                    }
+                    pending.add_const(self, next_c);
                 }
             }
         }
-
-        out.sort_by(|a, b| a.id.cmp(&b.id).then(a.kind.cmp(&b.kind)));
-        out.dedup_by(|a, b| a.id == b.id && a.kind == b.kind);
-        out
     }
 }
 
