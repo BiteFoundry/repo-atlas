@@ -11,12 +11,12 @@ MCP `initialize` 답의 `instructions`를 모델에 전달하지 않는 하네�
 
 - `atlas_search`(`query`, `file_prefix`): 이름, 요약, 키워드로 함수 찾기. 최대 6건이고, 답의 id를 다른 도구의 `target`으로 쓴다
 - `atlas_trace`(`target`, `command`, `direct_only`): 호출자(inbound)와 피호출자(outbound). `command`를 주면 그 커맨드에서 함수까지의 가장 짧은 경로
-- `atlas_symbol`(`target`): 시그니처, 위치, 한정어, 재정의 관계, 풀리지 않은 호출 수
+- `atlas_symbol`(`target`): 시그니처, 위치, 한정어, 재정의 관계, 풀리지 않은 호출 수. 순수 가상이나 선언만 있는 메서드는 답의 최상위에 `declaredOnly: true`와 재정의한 함수들이 온다
 - `atlas_impact`(`target`, `change`: rename | signature | body | delete | move, `depth`, `direct_only`, `section`): 변경이 닿는 호출자, 커맨드, 공개 표면, 테스트와 위험 점수. 기본 `section: "summary"`를 먼저 본다
 - `atlas_tests_for`(`target`): 그 함수에 닿는 테스트. 행마다 `source`가 static, coverage, static+coverage 중 하나
 - `atlas_refs`(`target`, `kind`, `access`): C/C++의 타입, 필드, 전역, 열거자, 매크로를 참조하는 함수. `access`는 all | read | write
 - `atlas_hotspots`(`scope_prefix`, `crate`, `min_lines`, `sort_by`, `weights`): 먼저 리팩터링할 함수 순위와 점수의 근거
-- `atlas_smells`(`kind`, `scope_prefix`, `crate`): 구조적 스멜 god_function, hub, module_cycle, duplicate, unreached, global_state, nested_loop
+- `atlas_smells`(`kind`, `scope_prefix`, `crate`): 구조적 스멜 여덟 가지 god_function, hub, module_cycle, duplicate, unreached, global_state, nested_loop, loop_hot_op. `loop_hot_op`은 함수 자신의 루프 안에 적힌 힙 할당과 clone, 락, 블로킹 파일 I/O이고 `--no-code` 데이터에서는 나오지 않는다
 - `atlas_graph_diff`(`basePath` 또는 `baseSnapshot`, `headPath` 또는 `headSnapshot`, `renames`, `expect`): 두 스냅샷의 함수, 엣지, 커맨드 도달 차이
 - `atlas_coverage`(`section`: summary | unresolved): 그래프 합계와 풀리지 않은 호출 지점
 
@@ -28,17 +28,24 @@ MCP `initialize` 답의 `instructions`를 모델에 전달하지 않는 하네�
 - **partial**: `partial: true`인 함수는 컴파일 오류가 난 번역 단위에서만 보인 것이라 호출이 빠졌을 수 있다. 수치가 0이어도 `"lower_bound"`로 읽는다
 - **unreached**: `atlas_smells`의 `unreached`와 `atlas_trace`의 `reachable: false`는 색인 범위 안에서 닿는 경로를 못 찾았다는 뜻이다. 죽은 코드라는 판정이 아니다. 스멜의 행은 살펴볼 자리이지 결론이 아니다
 - **사이드카**: `hasCoverageSidecar: false`면 정적 도달만 본 것이라 실행 때만 닿는 테스트가 빠진다. `hasRefs: false`는 참조 색인이 없는 데이터라는 뜻이다. `atlas_hotspots`의 이력은 파일 단위(`historyGranularity: "file"`)라 함수별 변경 빈도가 아니다. `snapshot.overlay.applied: false`면 `--delta`가 다른 기준용이라 답은 기준 데이터뿐이다
-- 순수 가상이나 선언만 있는 메서드는 재정의한 함수 전체로 넓혀 답한다(`target.declarationOnly`, `target.expandedTo`). 이 답도 하한이다
+- 순수 가상이나 선언만 있는 메서드는 `atlas_impact`와 `atlas_tests_for`가 재정의한 함수 전체로 넓혀 답한다(`target.declarationOnly`, `target.expandedTo`). 이 답도 하한이다. `atlas_symbol`은 같은 경우를 `target` 안이 아니라 최상위 `declaredOnly: true`로 알린다(이름이 다르다)
 - 최종 답이나 편집 전에 결론이 걸린 지점 한두 곳은 소스나 `grep`으로 교차 확인한다
 
 ## 리팩터링 검증 체크리스트
 
 1. 후보: `atlas_hotspots`, `atlas_smells`(`kind`, `scope_prefix`로 좁힘)
 2. 수정 전: `atlas_impact`의 `counts`와 `risk`, 필요한 `section`(direct, transitive, commands, surfaces, tests). `atlas_symbol`로 시그니처와 재정의 관계, `atlas_refs`로 필드와 전역의 읽기·쓰기, `atlas_tests_for`로 돌릴 테스트
-3. 수정 후(C/C++): `repo-atlas update <base.json> <repo> --out <delta.json>`. 서버가 `mcp --delta <delta.json>`으로 떠 있으면 다음 호출부터 반영된다. `snapshot.overlay.applied: true`인지 본다
+3. 수정 후(Rust, C/C++): `repo-atlas update <base.json> <repo> --out <delta.json>`. 기준을 `build --no-ir`로 만들었으면 `update`에도 `--no-ir`을 주고, 아니면 주지 않는다(다르면 IR 유무에 따른 엣지 차이가 delta에 섞인다). 서버가 `mcp --delta <delta.json>`으로 떠 있으면 다음 호출부터 반영된다. `snapshot.overlay.applied: true`인지 본다
 4. 전후 비교: CLI `repo-atlas diff-data <base.json> <head.json> --expect refactor`(위반이면 종료 코드 1, 이름을 바꿨으면 `--renames`), 또는 MCP `atlas_graph_diff`에 `expect: "refactor"`(답의 `refactorCheck`, 이름을 바꿨으면 `renames`). `hasSemHash: true`면 `semChanged`, `depChanged`, `cosmeticOnly`로 뜻이 바뀐 함수를 가른다
-   - C/C++: head 파일 없이 3의 delta로 바로 비교한다: `repo-atlas diff-data <base.json> --delta <delta.json> --expect refactor`(다른 기준으로 만든 delta면 종료 코드 2)
+   - head 파일 없이 3의 delta로 바로 비교한다: `repo-atlas diff-data <base.json> --delta <delta.json> --expect refactor`(다른 기준으로 만든 delta면 종료 코드 2)
 5. `atlas_tests_for`가 준 테스트를 실제로 돌린다. 그래프 검사는 테스트를 대신하지 않는다
+
+## 성능 후보와 자동 실행 (atlas-harness)
+
+- 프로파일 넣기: `repo-atlas ingest-profile <atlas.json> --input <파일> --format folded|dhat -o <metrics.json>`. `folded`는 folded stacks(CPU), `dhat`은 `dhat-heap.json`(할당 바이트). 서버를 `mcp --metrics <metrics.json>`으로 띄우면 `atlas_hotspots`의 `sort_by: "profile"`이 쓴다
+- 후보 큐: `atlas-harness triage <atlas.json> --mode struct|perf [--metrics <metrics.json>]`. `perf`는 프로파일 상위 함수와 `nested_loop`, `loop_hot_op` 스멜
+- 자동 실행: `atlas-harness run <repo> --mode struct|perf --agent claude|codex|agy [--atlas <atlas.json>]`. 후보마다 git worktree에서 에이전트를 돌리고 게이트(빌드와 선택 테스트, perf는 벤치, 그래프 불변식, 전체 테스트)를 통과한 변경만 커밋한다. 끊긴 실행은 같은 명령에 `--resume`
+- 결과: `atlas-harness report <repo>`가 마지막 실행의 후보별 표를 Markdown으로 낸다
 
 ## 오프라인 HTML 지도
 
