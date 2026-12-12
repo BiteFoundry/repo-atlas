@@ -1159,23 +1159,30 @@
     if (id === "coverage") return tr("테스트 의존성 분석 공백", "Test coverage analysis gap");
     return cFamily() ? tr("가상 함수 구현체를 거치는 경로", "Path traverses virtual dispatch") : tr("dyn 구현체를 거치는 경로", "Path traverses dyn dispatch");
   };
-  function ekOf(e) {
-    if (e.k === "call" && e.conf === "inferred" && e.via) return ["", e.via + tr(" (추론)", " (inferred)")];
+  function edgeKindLabel(e) {
     if (e.k === "mw") return ["ek-mw", e.via || tr("미들웨어", "Middleware")];
     if (e.k === "dyn") return ["ek-dyn", e.via || (cFamily() ? tr("가상 호출", "Virtual") : tr("dyn 구현체", "dyn impl"))];
     if (e.k === "chan") return ["ek-chan", e.via || tr("채널 ⇢", "Channel ⇢")];
     if (e.k === "spawn") return ["ek-chan", e.via || tr("별도 태스크 ⇢", "Task ⇢")];
     if (e.k === "net") return ["ek-net", e.via || tr("네트워크 ⇢", "Network ⇢")];
   }
+  function ekOf(e) {
+    if (e.k === "call" && e.conf === "inferred" && e.via) return ["", e.via + tr(" (추론)", " (inferred)")];
+    return edgeKindLabel(e);
+  }
   var groupOf = (id) => {
     const g = ctx().COUPLINGS.find((x) => x.id === id);
     if (!g) throw new Error("coupling " + id + " not in the data");
     return g;
   };
-  function ruleDetail(r) {
-    const ev = r.evidence, { COUPLINGS, POLICY } = ctx(), F = snap().F;
+  function fileEvidence(r, ev) {
+    const { POLICY } = ctx();
     if (r.id === "coverage") return [...ev.gaps || [], ...ev.paths || [], ...ev.packages || []].join(", ");
-    if (r.id === "deps") return r.hit ? (ev.paths || []).join(", ") + tr(" 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.", " changed. Behavior outside function diffs may be affected.") : (POLICY.fullRunLabel || tr("전체 실행 대상 파일", "Full-run trigger files")) + tr(" 변경 없음", " unchanged");
+    return r.hit ? (ev.paths || []).join(", ") + tr(" 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.", " changed. Behavior outside function diffs may be affected.") : (POLICY.fullRunLabel || tr("전체 실행 대상 파일", "Full-run trigger files")) + tr(" 변경 없음", " unchanged");
+  }
+  function ruleDetail(r) {
+    const ev = r.evidence, { COUPLINGS } = ctx(), F = snap().F;
+    if (r.id === "coverage" || r.id === "deps") return fileEvidence(r, ev);
     if (r.id === "coupling") return r.hit ? (ev.groups || []).map((id) => groupOf(id).label + ": " + groupOf(id).note).join(" ") + tr(" 결합된 쪽에 닿는 테스트를 함께 고른다.", " Selecting tests reaching coupled code.") : COUPLINGS.length ? tr("등록된 데이터 결합(", "No changes hitting registered data couplings (") + COUPLINGS.map((g) => g.label).join(", ") + tr(")에 닿는 변경 없음", ")") : tr("등록된 데이터 결합 없음", "No registered data couplings");
     if (r.id === "hub") return r.hit ? (ev.fns || []).map((id) => F[id].name).join(", ") + tr(" 변경. 호출 지점이 많아 ", " changed. High fan-in; widening tests to dependent ") + (ev.crates || []).join(", ") + tr("에 의존하는 " + unit() + " 전체 테스트로 넓힌다.", " " + unit() + "s.") : tr("공통 유틸로 표시된 함수 변경 없음", "No shared utility functions changed");
     return r.hit ? tr("구현체 전부를 영향 범위에 넣었다.", "Included all dispatch implementations in impact.") : cFamily() ? tr("영향 경로에 가상 함수 호출 없음", "No virtual calls on affected paths") : tr("영향 경로에 dyn 호출 없음", "No dyn calls on affected paths");
@@ -1419,6 +1426,9 @@
     }
     return out;
   }
+  function rowBadges(f, e, cyc, dup) {
+    return (e && e.cond ? '<span class="cond">' + esc(e.cond) + "</span>" : "") + (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === "add" ? tr("호출 추가", "Call added") : tr("호출 삭제", "Call removed")) + "</span>" : "") + (f.hub ? '<span class="tag">' + tr("공통 유틸 · ", "Shared util · ") + esc(f.hub) + "</span>" : "") + (cyc ? '<span class="tag">' + tr("순환", "Cycle") + "</span>" : "") + (dup && !cyc ? '<button class="jump">' + tr("위에도 나옴 · 이동", "Shown above · Jump") + "</button>" : "");
+  }
   function makeNode(id, depth, e, anc, ctx2) {
     const S = snap(), f = S.F[id], kids = kidsOf(id, ctx2), state = stateKey(id, ctx2);
     const cyc = anc.includes(state), dup = firstInContext.has(state);
@@ -1429,7 +1439,7 @@
     node._anc = anc.concat(state);
     node._ctx = ctx2;
     const canOpen = kids.length > 0 && !cyc;
-    node.innerHTML = '<div class="row' + (e && e.d === "del" ? " edel" : "") + '"><button type="button" class="caret' + (canOpen ? "" : " none") + '" aria-expanded="false" aria-label="' + tr("하위 호출 펼치기", "Toggle callees") + '"' + (canOpen ? "" : ' tabindex="-1"') + '><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5L7 5L3 8.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button><span class="step" title="' + tr("커맨드에서 이 갈래로 몇 번째 호출인지", "Call depth along this branch from command handler") + '">' + depth + "</span>" + ekTagHTML(e) + '<button class="fname">' + nameHTML(f.name) + "</button>" + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + "</span>" : "") + crateChipHTML(f.cr) + (e && e.cond ? '<span class="cond">' + esc(e.cond) + "</span>" : "") + (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === "add" ? tr("호출 추가", "Call added") : tr("호출 삭제", "Call removed")) + "</span>" : "") + (f.hub ? '<span class="tag">' + tr("공통 유틸 · ", "Shared util · ") + esc(f.hub) + "</span>" : "") + (cyc ? '<span class="tag">' + tr("순환", "Cycle") + "</span>" : "") + (dup && !cyc ? '<button class="jump">' + tr("위에도 나옴 · 이동", "Shown above · Jump") + "</button>" : "") + '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">' + tr("코드", "Code") + '</button></div><div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
+    node.innerHTML = '<div class="row' + (e && e.d === "del" ? " edel" : "") + '"><button type="button" class="caret' + (canOpen ? "" : " none") + '" aria-expanded="false" aria-label="' + tr("하위 호출 펼치기", "Toggle callees") + '"' + (canOpen ? "" : ' tabindex="-1"') + '><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5L7 5L3 8.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button><span class="step" title="' + tr("커맨드에서 이 갈래로 몇 번째 호출인지", "Call depth along this branch from command handler") + '">' + depth + "</span>" + ekTagHTML(e) + '<button class="fname">' + nameHTML(f.name) + "</button>" + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + "</span>" : "") + crateChipHTML(f.cr) + rowBadges(f, e, cyc, dup) + '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">' + tr("코드", "Code") + '</button></div><div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
     if (!dup) firstInContext.set(state, node);
     if (!firstSeen.has(id)) firstSeen.set(id, node);
     node._auto = canOpen && !dup && depth < expandDepth;
@@ -1814,13 +1824,19 @@
     }
     /** Nodes do not overlap, so each part is drawn for all nodes of a look at once. */
     nodes(m, list, cls) {
-      const c = this.c, inks = list.map((i) => this.nodeInk(cls(i), m.nodes[i].dm));
+      const inks = list.map((i) => this.nodeInk(cls(i), m.nodes[i].dm));
       const looks = /* @__PURE__ */ new Map();
       list.forEach((i, j) => {
         const k = inks[j], g = looks.get(k);
         if (g) g.push(i);
         else looks.set(k, [i]);
       });
+      this.nodeBoxes(m, looks);
+      this.nodeLabels(m, list, inks);
+      this.nodeMarks(m, looks);
+    }
+    nodeBoxes(m, looks) {
+      const c = this.c;
       for (const [k, ids] of looks) {
         const b = k.box, op = k.g.op;
         c.beginPath();
@@ -1861,6 +1877,9 @@
           c.fill();
         }
       }
+    }
+    nodeLabels(m, list, inks) {
+      const c = this.c;
       const groups = /* @__PURE__ */ new Map();
       list.forEach((i, j) => {
         const n = m.nodes[i], k = inks[j];
@@ -1884,6 +1903,9 @@
           }
         }
       }
+    }
+    nodeMarks(m, looks) {
+      const c = this.c;
       c.textAlign = "center";
       for (const [k, ids] of looks) {
         const marked2 = ids.filter((i) => m.nodes[i].dm);
@@ -2236,17 +2258,17 @@
       if (paintAsked) paint();
     });
   }
-  function renderGraph(keepVP) {
-    const svg = $("#gsvg");
-    const S = snap(), F = S.F, CRI = ctx().CRI;
-    const L = GL = buildLayout(gScope() === "all" ? "all" : cur()), sp = gScope() === "cmd" ? shortest(cur()) : null;
-    const hd = [], many = Object.keys(L.pos).length > FADE_LIMIT, onCv = Object.keys(L.pos).length > CANVAS_NODES || L.edges.length > CANVAS_EDGES;
-    const cvm = onCv ? { nodes: [], edges: [], clusters: [] } : null;
-    let s = (onCv ? '<title id="getip"></title>' : "") + '<g id="vp">';
+  function renderClusters(L, cvm) {
+    const { CRI } = ctx();
+    let s = "";
     if (cvm) for (const c of L.clusters) cvm.clusters.push({ cls: "gcl" + (c.id === "cl:cmd" ? " gcl-cmd" : ""), rects: c.rects, titles: c.titles, title: c.title, bar: c.cr ? "--cr" + CRI[c.cr] : null });
     else for (const c of L.clusters) {
       s += '<g class="gcl' + (c.id === "cl:cmd" ? " gcl-cmd" : "") + '">' + c.rects.map(([rx, ry, rw, rh]) => '<rect class="area" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '" rx="0"/>').join("") + c.titles.map(([x, y]) => (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 13) + '" width="6" height="6" rx="0" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : "") + '<text x="' + fx(x + (c.cr ? 24 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + "</text>").join("") + "</g>";
     }
+    return s;
+  }
+  function renderEdges(L, cvm, hd, many) {
+    let s = "";
     for (const e of L.edges) {
       const h = headOf(e.pts, e.k, e.dd);
       hd.push(h);
@@ -2257,6 +2279,15 @@
       s += '<path class="' + h.cls + '" d="' + pathD(e.pts) + '"/>' + (many ? "" : '<path class="ah mk-' + headColor(h, E_NONE) + '" d="' + arrow(h, strokeW(h, E_NONE)) + '"/>');
     }
     if (many && !cvm) s += '<g class="ahs"></g>';
+    return s;
+  }
+  function groupNode(n, x, y, ty, CRI) {
+    const cls = n.kind === "more" ? " moren" : n.kind === "crate" ? " craten" : " grpn", tip = n.kind === "more" ? isEn() ? n.count.toLocaleString() + " more functions in this " + unit() + ". Click to expand +400" : "이 " + unit() + "에서 지도에 다 그리지 않은 함수 " + n.count.toLocaleString() + "개. 누르면 400개 더 그립니다" : n.label;
+    return '<g class="gn' + cls + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(tip) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/>' + (n.kind === "crate" ? '<rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : "") + '<text x="16" y="' + ty + '">' + esc(n.label) + "</text></g>";
+  }
+  function renderNodes(L, cvm, sp) {
+    const S = snap(), F = S.F, CRI = ctx().CRI;
+    let s = "";
     for (const n of L.nodes) {
       const x = n.x - n.w / 2, y = n.y - n.h / 2, ty = n.h / 2 + 4;
       if (cvm) cvm.nodes.push(cvNode(n, x, y, ty, CRI, sp));
@@ -2264,13 +2295,23 @@
         const c = n.c;
         s += '<g class="gn cmdn' + (c.d ? " d-" + c.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(c.verb + " " + c.label + " · " + c.desc) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text><g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + "</g>";
       } else if (n.kind !== "fn") {
-        const cls = n.kind === "more" ? " moren" : n.kind === "crate" ? " craten" : " grpn", tip = n.kind === "more" ? isEn() ? n.count.toLocaleString() + " more functions in this " + unit() + ". Click to expand +400" : "이 " + unit() + "에서 지도에 다 그리지 않은 함수 " + n.count.toLocaleString() + "개. 누르면 400개 더 그립니다" : n.label;
-        s += '<g class="gn' + cls + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(tip) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/>' + (n.kind === "crate" ? '<rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : "") + '<text x="16" y="' + ty + '">' + esc(n.label) + "</text></g>";
+        s += groupNode(n, x, y, ty, CRI);
       } else {
         const f = F[n.id], st = sp && sp.get(n.id);
         s += '<g class="gn' + (n.lib ? " lib" : "") + (f.d ? " d-" + f.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(f.name + " · " + (f.lt ? tr("라이브러리가 부르는 구현: ", "Library-called impl: ") + f.lt + " · " : "") + f.sum) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[f.cr] + ')"/>' + (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : "–") + "</text>" : "") + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(n.label) + "</text>" + dmark(f.d, n.w) + "</g>";
       }
     }
+    return s;
+  }
+  function renderGraph(keepVP) {
+    const svg = $("#gsvg");
+    const L = GL = buildLayout(gScope() === "all" ? "all" : cur()), sp = gScope() === "cmd" ? shortest(cur()) : null;
+    const hd = [], many = Object.keys(L.pos).length > FADE_LIMIT, onCv = Object.keys(L.pos).length > CANVAS_NODES || L.edges.length > CANVAS_EDGES;
+    const cvm = onCv ? { nodes: [], edges: [], clusters: [] } : null;
+    let s = (onCv ? '<title id="getip"></title>' : "") + '<g id="vp">';
+    s += renderClusters(L, cvm);
+    s += renderEdges(L, cvm, hd, many);
+    s += renderNodes(L, cvm, sp);
     svg.innerHTML = s + "</g>";
     svg.classList.toggle("many", many);
     svg.classList.toggle("cv", !!cvm);
@@ -2397,36 +2438,51 @@
     }
     return a;
   }
-  function applyHighlight() {
-    if (!GL || !DR || view() !== "graph") return;
-    const L = GL, R = DR, S = inspected(), has = !!(S && L.pos[S]), on = gEmph() && has, { fwd, rev } = adjacency(L);
-    const walk = (st, adj) => {
-      const seen = /* @__PURE__ */ new Set(), q = [st];
-      while (q.length) {
-        const u = q.pop();
-        for (const v of adj[u] || []) if (!seen.has(v)) {
-          seen.add(v);
-          q.push(v);
-        }
+  function walk(start, adj) {
+    const seen = /* @__PURE__ */ new Set(), q = [start];
+    while (q.length) {
+      const u = q.pop();
+      for (const v of adj[u] || []) if (!seen.has(v)) {
+        seen.add(v);
+        q.push(v);
       }
-      seen.delete(st);
-      return seen;
-    };
+    }
+    seen.delete(start);
+    return seen;
+  }
+  function highlightPaths(L) {
+    const S = inspected(), has = !!(S && L.pos[S]), on = gEmph() && has, { fwd, rev } = adjacency(L);
     const up = has && S ? walk(S, rev) : /* @__PURE__ */ new Set(), down = has && S ? walk(S, fwd) : /* @__PURE__ */ new Set();
     const kin = new Map(has && S ? kinship(S).map((k) => [k.c.id, k]) : []);
-    const set = (el, k, v) => {
-      if (el.getAttribute(k) !== v) el.setAttribute(k, v);
-    };
+    return { S, on, up, down, kin };
+  }
+  function nodeFlags(id, cmdCur, { S, on, up, down }) {
+    let flags = id === cmdCur ? N_CUR : 0;
+    if (id === S) flags |= N_SEL;
+    else if (on) flags |= up.has(id) ? N_UP : down.has(id) ? N_DOWN : N_DIM;
+    return flags;
+  }
+  function edgeState(v, w, { S, on, up, down }) {
+    if (!on) return E_NONE;
+    if (up.has(v) && (up.has(w) || w === S)) return E_UP;
+    if ((v === S || down.has(v)) && (down.has(w) || v === S && w === S)) return E_DOWN;
+    return E_DIM;
+  }
+  function highlightNodes(L, R, paths) {
     const cmdCur = "cmd:" + cur();
     L.nodes.forEach((n, i) => {
-      const id = n.id, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
-      const fl = (id === S ? N_SEL : 0) | (isUp ? N_UP : 0) | (isDown ? N_DOWN : 0) | (on && id !== S && !isUp && !isDown ? N_DIM : 0) | (id === cmdCur ? N_CUR : 0);
+      const fl = nodeFlags(n.id, cmdCur, paths);
       const was = R.ns[i];
       if (fl === was) return;
       const g = R.nodes[i], dom = R.cv ? N_SEL | N_CUR : -1;
       for (const [bit, c] of NFLAGS) if ((fl ^ was) & bit & dom) g.classList.toggle(c, !!(fl & bit));
       R.ns[i] = fl;
     });
+  }
+  function updateBadges(L, R, kin) {
+    const set = (el, k, v) => {
+      if (el.getAttribute(k) !== v) el.setAttribute(k, v);
+    };
     for (const [i, b] of R.badges) {
       const g = R.nodes[i], k = kin.get(L.nodes[i].id.slice(4));
       if (!k) {
@@ -2455,10 +2511,11 @@
       set(t, "y", "1");
       t.textContent = label;
     }
+  }
+  function highlightEdges(L, R, paths) {
     let changed = false;
     L.edges.forEach((e, i) => {
-      const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && (down.has(w) || v === S && w === S);
-      const st = isUp ? E_UP : isDown ? E_DOWN : on ? E_DIM : E_NONE, was = R.es[i];
+      const st = edgeState(e.v, e.w, paths), was = R.es[i];
       if (st === was) return;
       R.es[i] = st;
       changed = true;
@@ -2467,8 +2524,15 @@
       R.edges[i].setAttribute("class", h.cls + E_CLASS[st]);
       if (!R.ahs && sw !== strokeW(h, was)) R.heads[i].setAttribute("d", arrow(h, sw));
     });
-    R.on = on;
+    R.on = paths.on;
     if (R.ahs && (changed || !R.looks)) drawHeads(R);
+  }
+  function applyHighlight() {
+    if (!GL || !DR || view() !== "graph") return;
+    const L = GL, R = DR, paths = highlightPaths(L), { S, on, up, down } = paths;
+    highlightNodes(L, R, paths);
+    updateBadges(L, R, paths.kin);
+    highlightEdges(L, R, paths);
     L.nodes.forEach((n, i) => {
       const id = n.id, c = "mini-n" + (id === S ? " sel" : on && up.has(id) ? " up" : on && down.has(id) ? " down" : "");
       if (c !== R.ms[i]) {
@@ -2548,16 +2612,8 @@
       if (c) centerOn(c.x, c.y, 0.85);
       return;
     }
-    const rev = {};
-    for (const e of GL.edges) (rev[e.w] = rev[e.w] || []).push(e.v);
-    const seen = /* @__PURE__ */ new Set([id]), q = [id];
-    while (q.length) {
-      const u = q.pop();
-      for (const v of rev[u] || []) if (!seen.has(v)) {
-        seen.add(v);
-        q.push(v);
-      }
-    }
+    const seen = walk(id, adjacency(GL).rev);
+    seen.add(id);
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const s of seen) {
       const n = GL.pos[s];
@@ -2892,14 +2948,14 @@
   var _tmpl$7 = /* @__PURE__ */ template(`<span class="sc-fn missing">`);
   var _tmpl$22 = /* @__PURE__ */ template(`<button type=button>`);
   var _tmpl$32 = /* @__PURE__ */ template(`<small>`);
-  var _tmpl$42 = /* @__PURE__ */ template(`<section><h3 class=sh><span></span><span></span></h3><div class=sc-table>`);
-  var _tmpl$52 = /* @__PURE__ */ template(`<section class=sc-sel><h3><span class=sc-act></span> <!> → `);
-  var _tmpl$62 = /* @__PURE__ */ template(`<div class=sc-fns>`);
-  var _tmpl$72 = /* @__PURE__ */ template(`<p class=explain>`);
-  var _tmpl$8 = /* @__PURE__ */ template(`<p class=empty>`);
-  var _tmpl$9 = /* @__PURE__ */ template(`<section class=sc-sel><h3></h3><div class=sc-list>`);
-  var _tmpl$0 = /* @__PURE__ */ template(`<button type=button><span class=sc-act>`);
-  var _tmpl$1 = /* @__PURE__ */ template(`<p class="explain sc-hint">`);
+  var _tmpl$42 = /* @__PURE__ */ template(`<section class=sc-sel><h3><span class=sc-act></span> <!> → `);
+  var _tmpl$52 = /* @__PURE__ */ template(`<div class=sc-fns>`);
+  var _tmpl$62 = /* @__PURE__ */ template(`<p class=explain>`);
+  var _tmpl$72 = /* @__PURE__ */ template(`<p class=empty>`);
+  var _tmpl$8 = /* @__PURE__ */ template(`<section class=sc-sel><h3></h3><div class=sc-list>`);
+  var _tmpl$9 = /* @__PURE__ */ template(`<button type=button><span class=sc-act>`);
+  var _tmpl$0 = /* @__PURE__ */ template(`<p class="explain sc-hint">`);
+  var _tmpl$1 = /* @__PURE__ */ template(`<section><h3 class=sh><span></span><span></span></h3><div class=sc-table>`);
   var _tmpl$10 = /* @__PURE__ */ template(`<div class=sc-row><span class=sc-act></span><span class=sc-n></span><div class=sc-fns>`);
   var _tmpl$11 = /* @__PURE__ */ template(`<span class=empty>`);
   var _tmpl$12 = /* @__PURE__ */ template(`<p class=sc-warn>: `);
@@ -3236,6 +3292,62 @@
       return _el$2;
     })();
   }
+  function chartSelection(sc, t, st, off, lib) {
+    return t ? (() => {
+      var _el$5 = _tmpl$42(), _el$6 = _el$5.firstChild, _el$7 = _el$6.firstChild, _el$8 = _el$7.nextSibling, _el$0 = _el$8.nextSibling, _el$9 = _el$0.nextSibling;
+      insert(_el$7, () => t.action);
+      insert(_el$6, () => short(sc, t.from), _el$0);
+      insert(_el$6, () => short(sc, t.to), null);
+      insert(_el$5, () => {
+        const a = actionOf(sc, t.action);
+        return a && a.functions.length ? [memo(() => memo(() => !!a.note)() ? (() => {
+          var _el$11 = _tmpl$62();
+          insert(_el$11, () => a.note);
+          return _el$11;
+        })() : null), (() => {
+          var _el$1 = _tmpl$52();
+          insert(_el$1, () => a.functions.map((id) => createComponent(FnButton, {
+            id,
+            get off() {
+              return off(id);
+            },
+            get lib() {
+              return lib(id);
+            }
+          })));
+          return _el$1;
+        })(), (() => {
+          var _el$10 = _tmpl$62();
+          insert(_el$10, () => tr("함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.", "Click a function to jump to it on the graph map. Selecting a transition highlights all its implementing functions."));
+          return _el$10;
+        })()] : (() => {
+          var _el$12 = _tmpl$72();
+          insert(_el$12, () => tr("trace.json에 이 action을 구현하는 함수가 없습니다.", "No implementing functions mapped for this action in trace.json."));
+          return _el$12;
+        })();
+      }, null);
+      return _el$5;
+    })() : st ? (() => {
+      var _el$13 = _tmpl$8(), _el$14 = _el$13.firstChild, _el$15 = _el$14.nextSibling;
+      insert(_el$14, () => short(sc, st));
+      insert(_el$15, () => sc.transitions.map((x, k) => x.from === st || x.to === st ? (() => {
+        var _el$16 = _tmpl$9(), _el$17 = _el$16.firstChild;
+        _el$16.$$click = () => pickTransition(k, false);
+        setAttribute(_el$16, "data-sct", k);
+        insert(_el$17, () => x.action);
+        insert(_el$16, (() => {
+          var _c$2 = memo(() => x.from === st);
+          return () => _c$2() ? "→ " + short(sc, x.to) : "← " + short(sc, x.from);
+        })(), null);
+        return _el$16;
+      })() : null));
+      return _el$13;
+    })() : (() => {
+      var _el$18 = _tmpl$0();
+      insert(_el$18, () => tr("전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.", "Click a transition label to mark its implementing functions on the graph map. Click a state to list incoming/outgoing transitions."));
+      return _el$18;
+    })();
+  }
   function ChartPanel() {
     return memo(() => {
       const sc = chart();
@@ -3249,64 +3361,11 @@
       const unmapped = sc.actions.filter((a) => !a.functions.length), unused = sc.actions.filter((a) => !sc.transitions.some((x) => x.action === a.name));
       const offPath = sc.actions.filter((a) => a.functions.some(off)), libPath = sc.actions.filter((a) => a.functions.some(lib));
       const steps = bugSteps(sc);
-      return [t ? (() => {
-        var _el$0 = _tmpl$52(), _el$1 = _el$0.firstChild, _el$10 = _el$1.firstChild, _el$11 = _el$10.nextSibling, _el$13 = _el$11.nextSibling, _el$12 = _el$13.nextSibling;
-        insert(_el$10, () => t.action);
-        insert(_el$1, () => short(sc, t.from), _el$13);
-        insert(_el$1, () => short(sc, t.to), null);
-        insert(_el$0, () => {
-          const a = actionOf(sc, t.action);
-          return a && a.functions.length ? [memo(() => memo(() => !!a.note)() ? (() => {
-            var _el$16 = _tmpl$72();
-            insert(_el$16, () => a.note);
-            return _el$16;
-          })() : null), (() => {
-            var _el$14 = _tmpl$62();
-            insert(_el$14, () => a.functions.map((id) => createComponent(FnButton, {
-              id,
-              get off() {
-                return off(id);
-              },
-              get lib() {
-                return lib(id);
-              }
-            })));
-            return _el$14;
-          })(), (() => {
-            var _el$15 = _tmpl$72();
-            insert(_el$15, () => tr("함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.", "Click a function to jump to it on the graph map. Selecting a transition highlights all its implementing functions."));
-            return _el$15;
-          })()] : (() => {
-            var _el$17 = _tmpl$8();
-            insert(_el$17, () => tr("trace.json에 이 action을 구현하는 함수가 없습니다.", "No implementing functions mapped for this action in trace.json."));
-            return _el$17;
-          })();
-        }, null);
-        return _el$0;
-      })() : st ? (() => {
-        var _el$18 = _tmpl$9(), _el$19 = _el$18.firstChild, _el$20 = _el$19.nextSibling;
-        insert(_el$19, () => short(sc, st));
-        insert(_el$20, () => sc.transitions.map((x, k) => x.from === st || x.to === st ? (() => {
-          var _el$21 = _tmpl$0(), _el$22 = _el$21.firstChild;
-          _el$21.$$click = () => pickTransition(k, false);
-          setAttribute(_el$21, "data-sct", k);
-          insert(_el$22, () => x.action);
-          insert(_el$21, (() => {
-            var _c$6 = memo(() => x.from === st);
-            return () => _c$6() ? "→ " + short(sc, x.to) : "← " + short(sc, x.from);
-          })(), null);
-          return _el$21;
-        })() : null));
-        return _el$18;
-      })() : (() => {
-        var _el$23 = _tmpl$1();
-        insert(_el$23, () => tr("전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.", "Click a transition label to mark its implementing functions on the graph map. Click a state to list incoming/outgoing transitions."));
-        return _el$23;
-      })(), (() => {
-        var _el$5 = _tmpl$42(), _el$6 = _el$5.firstChild, _el$7 = _el$6.firstChild, _el$8 = _el$7.nextSibling, _el$9 = _el$6.nextSibling;
-        insert(_el$7, () => tr("action과 구현 함수", "Actions & Implementations"));
-        insert(_el$8, () => sc.actions.length);
-        insert(_el$9, createComponent(For, {
+      return [memo(() => chartSelection(sc, t, st, off, lib)), (() => {
+        var _el$19 = _tmpl$1(), _el$20 = _el$19.firstChild, _el$21 = _el$20.firstChild, _el$22 = _el$21.nextSibling, _el$23 = _el$20.nextSibling;
+        insert(_el$21, () => tr("action과 구현 함수", "Actions & Implementations"));
+        insert(_el$22, () => sc.actions.length);
+        insert(_el$23, createComponent(For, {
           get each() {
             return sc.actions;
           },
@@ -3336,43 +3395,43 @@
             return _el$24;
           })()
         }));
-        insert(_el$5, (() => {
-          var _c$2 = memo(() => !!unmapped.length);
-          return () => _c$2() ? (() => {
+        insert(_el$19, (() => {
+          var _c$3 = memo(() => !!unmapped.length);
+          return () => _c$3() ? (() => {
             var _el$29 = _tmpl$12(), _el$30 = _el$29.firstChild;
             insert(_el$29, () => tr("구현 함수가 없는 action ", "Unmapped actions ") + unmapped.length, _el$30);
             insert(_el$29, () => unmapped.map((a) => a.name).join(", "), null);
             return _el$29;
           })() : null;
         })(), null);
-        insert(_el$5, (() => {
-          var _c$3 = memo(() => !!offPath.length);
-          return () => _c$3() ? (() => {
+        insert(_el$19, (() => {
+          var _c$4 = memo(() => !!offPath.length);
+          return () => _c$4() ? (() => {
             var _el$31 = _tmpl$12(), _el$32 = _el$31.firstChild;
             insert(_el$31, () => tr("어느 커맨드에서도 닿지 않는 함수가 있는 action ", "Actions with unreachable functions ") + offPath.length, _el$32);
             insert(_el$31, () => offPath.map((a) => a.name + " (" + a.functions.filter(off).map((id) => S.F[id].name).join(", ") + ")").join(", "), null);
             return _el$31;
           })() : null;
         })(), null);
-        insert(_el$5, (() => {
-          var _c$4 = memo(() => !!libPath.length);
-          return () => _c$4() ? (() => {
+        insert(_el$19, (() => {
+          var _c$5 = memo(() => !!libPath.length);
+          return () => _c$5() ? (() => {
             var _el$33 = _tmpl$13(), _el$34 = _el$33.firstChild;
             insert(_el$33, () => tr("어느 커맨드에서도 닿지 않고 라이브러리 코드가 부르는 함수가 있는 action ", "Actions with library-called functions ") + libPath.length, _el$34);
             insert(_el$33, () => libPath.map((a) => a.name + " (" + a.functions.filter(lib).map((id) => S.F[id].name).join(", ") + ")").join(", "), null);
             return _el$33;
           })() : null;
         })(), null);
-        insert(_el$5, (() => {
-          var _c$5 = memo(() => !!unused.length);
-          return () => _c$5() ? (() => {
+        insert(_el$19, (() => {
+          var _c$6 = memo(() => !!unused.length);
+          return () => _c$6() ? (() => {
             var _el$35 = _tmpl$12(), _el$36 = _el$35.firstChild;
             insert(_el$35, () => tr("전이가 없는 action ", "Actions without transitions ") + unused.length, _el$36);
             insert(_el$35, () => unused.map((a) => a.name).join(", "), null);
             return _el$35;
           })() : null;
         })(), null);
-        return _el$5;
+        return _el$19;
       })(), memo(() => memo(() => !!sc.bug)() ? (() => {
         var _el$37 = _tmpl$14(), _el$38 = _el$37.firstChild, _el$39 = _el$38.firstChild, _el$40 = _el$38.nextSibling, _el$41 = _el$40.nextSibling;
         insert(_el$39, () => tr("버그 경로", "Bug Trace"));
@@ -3409,7 +3468,7 @@
         insert(_el$41, () => tr("버그 경로의 함수를 그래프 지도에서 보기", "Show bug trace functions on graph map"));
         return _el$37;
       })() : null), memo(() => memo(() => !!(sc.invariants && sc.invariants.length))() ? (() => {
-        var _el$50 = _tmpl$42(), _el$51 = _el$50.firstChild, _el$52 = _el$51.firstChild, _el$53 = _el$52.nextSibling, _el$54 = _el$51.nextSibling;
+        var _el$50 = _tmpl$1(), _el$51 = _el$50.firstChild, _el$52 = _el$51.firstChild, _el$53 = _el$52.nextSibling, _el$54 = _el$51.nextSibling;
         insert(_el$52, () => tr("규칙(INVARIANT)", "Invariants"));
         insert(_el$53, () => sc.invariants.length);
         insert(_el$54, () => sc.invariants.map((v) => (() => {
@@ -3495,7 +3554,7 @@
           })() : null));
           return _el$76;
         })() : (() => {
-          var _el$81 = _tmpl$8();
+          var _el$81 = _tmpl$72();
           insert(_el$81, () => tr("없음", "None"));
           return _el$81;
         })();
@@ -3503,7 +3562,7 @@
       insert(_el$71, (() => {
         var _c$13 = memo(() => !!rules.length);
         return () => _c$13() ? (() => {
-          var _el$82 = _tmpl$72();
+          var _el$82 = _tmpl$62();
           insert(_el$82, () => tr("이 함수가 지키는 규칙: ", "Invariants checked: "), null);
           insert(_el$82, () => rules.map((v) => v.name).join(", "), null);
           return _el$82;
@@ -3581,6 +3640,15 @@
 .gn.sc-impl.dim, .gn.sc-bug.dim { opacity: .85; }
 #sc-lg button { font-family: var(--f-mono); font-size: 11px; color: var(--fg); text-decoration: underline; margin-left: 4px; }
 `;
+  function refreshChartLegend(sc) {
+    const lgSel = document.getElementById("sc-lg-sel");
+    if (lgSel) lgSel.textContent = tr("선택한 전이", "Selected transition");
+    const lgBug = document.getElementById("sc-lg-bug");
+    if (lgBug && sc.bug) lgBug.textContent = isEn() ? "Bug trace" + (sc.bug.invariant ? " (" + sc.bug.invariant + " violated)" : "") : "버그 경로" + (sc.bug.invariant ? " (" + sc.bug.invariant + " 위반)" : "");
+    const lgTxt = document.getElementById("sc-lg-txt"), lgClr = document.getElementById("sc-lg-clr");
+    if (lgTxt) lgTxt.textContent = tr("상태 차트 전이의 구현 함수", "State chart transition impl");
+    if (lgClr) lgClr.textContent = tr("지우기", "Clear");
+  }
   function refreshChartI18n() {
     const sc = chart();
     if (!sc) return;
@@ -3588,15 +3656,9 @@
     if (tab) tab.textContent = tr("상태 차트", "State Chart");
     const bugLb = document.getElementById("sc-bug-lb");
     if (bugLb) bugLb.textContent = tr("버그 경로 강조", "Highlight bug trace");
-    const lgSel = document.getElementById("sc-lg-sel");
-    if (lgSel) lgSel.textContent = tr("선택한 전이", "Selected transition");
-    const lgBug = document.getElementById("sc-lg-bug");
-    if (lgBug && sc.bug) lgBug.textContent = isEn() ? "Bug trace" + (sc.bug.invariant ? " (" + sc.bug.invariant + " violated)" : "") : "버그 경로" + (sc.bug.invariant ? " (" + sc.bug.invariant + " 위반)" : "");
+    refreshChartLegend(sc);
     const meta = document.getElementById("sc-meta");
     if (meta) meta.textContent = isEn() ? sc.name + " · " + sc.states.length + " states · " + sc.transitions.length + " transitions" : sc.name + " · 상태 " + sc.states.length + " · 전이 " + sc.transitions.length;
-    const lgTxt = document.getElementById("sc-lg-txt"), lgClr = document.getElementById("sc-lg-clr");
-    if (lgTxt) lgTxt.textContent = tr("상태 차트 전이의 구현 함수", "State chart transition impl");
-    if (lgClr) lgClr.textContent = tr("지우기", "Clear");
     if (!document.getElementById("chartview")?.hidden) drawChart();
   }
   function startChart(v0) {
@@ -3724,9 +3786,9 @@
   var _tmpl$40 = /* @__PURE__ */ template(`<li><button type=button><span class=dot></span><span class=tb><span class=l1><span class=sha></span></span><span class=t>`);
   var _tmpl$41 = /* @__PURE__ */ template(`<span class="vchip v-base">`);
   var _tmpl$422 = /* @__PURE__ */ template(`<span class=role>`);
-  var _tmpl$432 = /* @__PURE__ */ template(`<p class=iempty>`);
-  var _tmpl$44 = /* @__PURE__ */ template(`<div class=ihead><h2></h2><span class=range>`);
-  var _tmpl$45 = /* @__PURE__ */ template(`<div><div class=vtop><h3><span class=vpill></span></h3><p></p></div><div class=vstats><div class=vcell><span></span><b></b><small>+<!> ~<!> −</small></div><div class=vcell><span></span><b>+<!> −</b><small></small></div><div class=vcell><span></span><b> / </b><small></small></div><div class=vcell><span></span><b> / </b><small>`);
+  var _tmpl$432 = /* @__PURE__ */ template(`<div class=ihead><h2></h2><span class=range>`);
+  var _tmpl$44 = /* @__PURE__ */ template(`<div><div class=vtop><h3><span class=vpill></span></h3><p></p></div><div class=vstats><div class=vcell><span></span><b></b><small>+<!> ~<!> −</small></div><div class=vcell><span></span><b>+<!> −</b><small></small></div><div class=vcell><span></span><b> / </b><small></small></div><div class=vcell><span></span><b> / </b><small>`);
+  var _tmpl$45 = /* @__PURE__ */ template(`<p class=iempty>`);
   var _tmpl$46 = /* @__PURE__ */ template(`<section class=isec><h3>`);
   var _tmpl$47 = /* @__PURE__ */ template(`<div class=irow><span class=c><span></span><span></span></span><span class=chon><small></small></span><div class=why><span></span><div class=ipath></div><span class=ifoot>`);
   var _tmpl$48 = /* @__PURE__ */ template(`<section class=isec><h3></h3><div class=cmdline><pre id=ncmd></pre><button type=button id=ncopy>`);
@@ -4340,6 +4402,15 @@
       })()];
     });
   }
+  function commitRole(i, on, base, head) {
+    if (!on) return i === head ? tr("보는 중", "Viewing") : "";
+    if (i === base) return tr("기준", "Base");
+    return i === head ? tr("비교", "Head") : "";
+  }
+  function commitClass(i, on, base, head) {
+    const inRange = on && i > base && i <= head;
+    return "tc" + (on && i === base ? " base" : "") + (i === head ? " head" : "") + (inRange ? " in" : "");
+  }
   function Timeline() {
     return memo(() => {
       const {
@@ -4347,8 +4418,8 @@
         PER_COMMIT
       } = ctx(), on = diffOn(), B = hb(), Hd = hh();
       return COMMITS.map((c, i) => {
-        const inR = on && i > B && i <= Hd, role = on ? i === B ? tr("기준", "Base") : i === Hd ? tr("비교", "Head") : "" : i === Hd ? tr("보는 중", "Viewing") : "";
-        const cls = "tc" + (on && i === B ? " base" : "") + (i === Hd ? " head" : "") + (inR ? " in" : "");
+        const role = commitRole(i, on, B, Hd);
+        const cls = commitClass(i, on, B, Hd);
         const v = PER_COMMIT[i];
         const seg = on && i >= B && i < Hd;
         return (() => {
@@ -4388,67 +4459,72 @@
     rows: [12, 100],
     tests: [100, 400]
   };
+  function impactSummary(D, S, total) {
+    const {
+      COMMITS
+    } = ctx();
+    const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
+    const fnN = D.n.add + D.n.mod + D.n.del;
+    const vd = verdictInfo(D.verdict), hit = D.rules.filter((r) => r.hit && r.level !== "info");
+    const nCommits = D.hi - D.bi;
+    return [(() => {
+      var _el$135 = _tmpl$432(), _el$136 = _el$135.firstChild, _el$137 = _el$136.nextSibling;
+      insert(_el$136, () => one ? hc.title : isEn() ? nCommits + " commits since " + bc.sha.slice(0, 12) : bc.sha.slice(0, 12) + " 이후 " + nCommits + "개 커밋");
+      insert(_el$137, () => (one ? tr("커밋 1개", "1 commit") : isEn() ? nCommits + " commits" : "커밋 " + nCommits + "개") + " · " + bc.sha + ".." + hc.sha + (one && hc.pr ? " · PR #" + hc.pr : "") + " · " + hc.when + tr(" 머지 · 파일 ", " · ") + D.files.length + tr("개", " files"));
+      return _el$135;
+    })(), (() => {
+      var _el$138 = _tmpl$44(), _el$139 = _el$138.firstChild, _el$140 = _el$139.firstChild, _el$141 = _el$140.firstChild, _el$142 = _el$140.nextSibling, _el$143 = _el$139.nextSibling, _el$144 = _el$143.firstChild, _el$145 = _el$144.firstChild, _el$146 = _el$145.nextSibling, _el$147 = _el$146.nextSibling, _el$148 = _el$147.firstChild, _el$151 = _el$148.nextSibling, _el$149 = _el$151.nextSibling, _el$152 = _el$149.nextSibling, _el$150 = _el$152.nextSibling, _el$153 = _el$144.nextSibling, _el$154 = _el$153.firstChild, _el$155 = _el$154.nextSibling, _el$156 = _el$155.firstChild, _el$158 = _el$156.nextSibling, _el$157 = _el$158.nextSibling, _el$159 = _el$155.nextSibling, _el$160 = _el$153.nextSibling, _el$161 = _el$160.firstChild, _el$162 = _el$161.nextSibling, _el$163 = _el$162.firstChild, _el$164 = _el$162.nextSibling, _el$165 = _el$160.nextSibling, _el$166 = _el$165.firstChild, _el$167 = _el$166.nextSibling, _el$168 = _el$167.firstChild, _el$169 = _el$167.nextSibling;
+      insert(_el$141, () => tr("PR 테스트 판정", "PR Test Verdict"));
+      insert(_el$140, () => vd[0], null);
+      insert(_el$142, () => vd[1] + ". " + (hit.length ? tr("걸린 규칙: ", "Triggered rules: ") + hit.map((r) => ruleLabel(r.id)).join(", ") + "." : tr("걸린 규칙이 없습니다.", "No rules triggered.")));
+      insert(_el$145, () => tr("바뀐 함수", "Changed fns"));
+      insert(_el$146, fnN);
+      insert(_el$147, () => D.n.add, _el$151);
+      insert(_el$147, () => D.n.mod, _el$152);
+      insert(_el$147, () => D.n.del, null);
+      insert(_el$154, () => tr("호출 관계", "Call edges"));
+      insert(_el$155, () => D.eAdd, _el$158);
+      insert(_el$155, () => D.eDel, null);
+      insert(_el$159, () => tr("추가 · 삭제 엣지", "Added · Removed"));
+      insert(_el$161, () => tr("영향 커맨드", "Impacted cmds"));
+      insert(_el$162, () => D.impact.length, _el$163);
+      insert(_el$162, () => S.CMDS.length, null);
+      insert(_el$164, () => tr("외부 진입점", "External entrypoints"));
+      insert(_el$166, () => tr("실행 테스트", "Tests to run"));
+      insert(_el$167, (() => {
+        var _c$19 = memo(() => D.verdict === "full");
+        return () => _c$19() ? total : D.tests.length;
+      })(), _el$168);
+      insert(_el$167, total, null);
+      insert(_el$169, (() => {
+        var _c$20 = memo(() => !!(D.verdict === "widen" && D.packageScope.length));
+        return () => _c$20() ? "+ " + unit() + tr(" 범위", " scope") : memo(() => D.verdict === "full")() ? tr("전체 실행", "Full suite") : tr("선택 실행", "Targeted");
+      })());
+      createRenderEffect(() => className(_el$138, "verdict v-" + D.verdict));
+      return _el$138;
+    })()];
+  }
   function ImpactView() {
     return memo(() => {
       const D = diff();
       if (!D) return (() => {
-        var _el$135 = _tmpl$432();
-        insert(_el$135, () => tr("비교가 꺼져 있습니다. 위쪽 히스토리에서 커밋을 누르거나 비교를 켜면 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트가 여기에 나옵니다.", "Diff comparison is off. Open Commit History above and pick a commit or enable Diff to inspect impacted commands and tests."));
-        return _el$135;
+        var _el$170 = _tmpl$45();
+        insert(_el$170, () => tr("비교가 꺼져 있습니다. 위쪽 히스토리에서 커밋을 누르거나 비교를 켜면 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트가 여기에 나옵니다.", "Diff comparison is off. Open Commit History above and pick a commit or enable Diff to inspect impacted commands and tests."));
+        return _el$170;
       })();
-      const {
-        COMMITS
-      } = ctx(), S = snap(), F = S.F;
-      const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
+      const S = snap(), F = S.F, one = D.hi === D.bi + 1;
       const total = D.tests.length + D.skipped.length;
-      const fnN = D.n.add + D.n.mod + D.n.del;
-      const vd = verdictInfo(D.verdict), hit = D.rules.filter((r) => r.hit && r.level !== "info");
+      const summary = impactSummary(D, S, total);
       const ch = Object.keys(D.st);
       const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1], true);
-      const nCommits = D.hi - D.bi;
-      return [(() => {
-        var _el$136 = _tmpl$44(), _el$137 = _el$136.firstChild, _el$138 = _el$137.nextSibling;
-        insert(_el$137, () => one ? hc.title : isEn() ? nCommits + " commits since " + bc.sha.slice(0, 12) : bc.sha.slice(0, 12) + " 이후 " + nCommits + "개 커밋");
-        insert(_el$138, () => (one ? tr("커밋 1개", "1 commit") : isEn() ? nCommits + " commits" : "커밋 " + nCommits + "개") + " · " + bc.sha + ".." + hc.sha + (one && hc.pr ? " · PR #" + hc.pr : "") + " · " + hc.when + tr(" 머지 · 파일 ", " · ") + D.files.length + tr("개", " files"));
-        return _el$136;
-      })(), (() => {
-        var _el$139 = _tmpl$45(), _el$140 = _el$139.firstChild, _el$141 = _el$140.firstChild, _el$142 = _el$141.firstChild, _el$143 = _el$141.nextSibling, _el$144 = _el$140.nextSibling, _el$145 = _el$144.firstChild, _el$146 = _el$145.firstChild, _el$147 = _el$146.nextSibling, _el$148 = _el$147.nextSibling, _el$149 = _el$148.firstChild, _el$152 = _el$149.nextSibling, _el$150 = _el$152.nextSibling, _el$153 = _el$150.nextSibling, _el$151 = _el$153.nextSibling, _el$154 = _el$145.nextSibling, _el$155 = _el$154.firstChild, _el$156 = _el$155.nextSibling, _el$157 = _el$156.firstChild, _el$159 = _el$157.nextSibling, _el$158 = _el$159.nextSibling, _el$160 = _el$156.nextSibling, _el$161 = _el$154.nextSibling, _el$162 = _el$161.firstChild, _el$163 = _el$162.nextSibling, _el$164 = _el$163.firstChild, _el$165 = _el$163.nextSibling, _el$166 = _el$161.nextSibling, _el$167 = _el$166.firstChild, _el$168 = _el$167.nextSibling, _el$169 = _el$168.firstChild, _el$170 = _el$168.nextSibling;
-        insert(_el$142, () => tr("PR 테스트 판정", "PR Test Verdict"));
-        insert(_el$141, () => vd[0], null);
-        insert(_el$143, () => vd[1] + ". " + (hit.length ? tr("걸린 규칙: ", "Triggered rules: ") + hit.map((r) => ruleLabel(r.id)).join(", ") + "." : tr("걸린 규칙이 없습니다.", "No rules triggered.")));
-        insert(_el$146, () => tr("바뀐 함수", "Changed fns"));
-        insert(_el$147, fnN);
-        insert(_el$148, () => D.n.add, _el$152);
-        insert(_el$148, () => D.n.mod, _el$153);
-        insert(_el$148, () => D.n.del, null);
-        insert(_el$155, () => tr("호출 관계", "Call edges"));
-        insert(_el$156, () => D.eAdd, _el$159);
-        insert(_el$156, () => D.eDel, null);
-        insert(_el$160, () => tr("추가 · 삭제 엣지", "Added · Removed"));
-        insert(_el$162, () => tr("영향 커맨드", "Impacted cmds"));
-        insert(_el$163, () => D.impact.length, _el$164);
-        insert(_el$163, () => S.CMDS.length, null);
-        insert(_el$165, () => tr("외부 진입점", "External entrypoints"));
-        insert(_el$167, () => tr("실행 테스트", "Tests to run"));
-        insert(_el$168, (() => {
-          var _c$19 = memo(() => D.verdict === "full");
-          return () => _c$19() ? total : D.tests.length;
-        })(), _el$169);
-        insert(_el$168, total, null);
-        insert(_el$170, (() => {
-          var _c$20 = memo(() => !!(D.verdict === "widen" && D.packageScope.length));
-          return () => _c$20() ? "+ " + unit() + tr(" 범위", " scope") : memo(() => D.verdict === "full")() ? tr("전체 실행", "Full suite") : tr("선택 실행", "Targeted");
-        })());
-        createRenderEffect(() => className(_el$139, "verdict v-" + D.verdict));
-        return _el$139;
-      })(), (() => {
+      return [summary, (() => {
         var _el$171 = _tmpl$46(), _el$172 = _el$171.firstChild;
         insert(_el$172, () => tr("영향받는 외부 커맨드 ", "Impacted External Commands "), null);
         insert(_el$172, () => D.impact.length, null);
         insert(_el$171, (() => {
           var _c$21 = memo(() => !!D.impact.length);
           return () => _c$21() ? null : (() => {
-            var _el$173 = _tmpl$432();
+            var _el$173 = _tmpl$45();
             insert(_el$173, (() => {
               var _c$22 = memo(() => !!isEn());
               return () => _c$22() ? "No changed " + langWord() + " functions found in the call graph." + (D.verdict === "full" ? " Falling back to full test suite per policy rules below." : "") : "바뀐 " + langWord() + " 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다." + (D.verdict === "full" ? " 그래서 아래 규칙에 따라 전체 테스트를 돌립니다." : "");
@@ -4542,7 +4618,7 @@
               }));
               return _el$198;
             })() : (() => {
-              var _el$210 = _tmpl$432();
+              var _el$210 = _tmpl$45();
               insert(_el$210, () => tr("바뀐 함수에 닿는 테스트가 없습니다.", "No tests reach the changed functions."));
               return _el$210;
             })();
@@ -4616,7 +4692,7 @@
               })()));
               return _el$226;
             })() : (() => {
-              var _el$229 = _tmpl$432();
+              var _el$229 = _tmpl$45();
               insert(_el$229, (() => {
                 var _c$30 = memo(() => !!isEn());
                 return () => _c$30() ? "No " + langWord() + " functions changed (only non-function or build/lock files)." : memo(() => !!cFamily())() ? "바뀐 " + langWord() + " 함수가 없습니다. 바뀐 것은 빌드 설정 같은 함수 밖의 파일뿐입니다." : "바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.";
@@ -4694,23 +4770,10 @@
     };
     requestAnimationFrame(() => idle(step));
   }
-  async function startApp(src, help) {
-    if (help) await help.started(100);
-    if (help && !help.read(src)) help = null;
-    const atlas = ENG.load(src), DATA = atlas.DATA, COMMITS = atlas.commits;
-    setCtx({
-      DATA,
-      atlas,
-      CR: atlas.crateName,
-      CRI: Object.fromEntries(DATA.crates.map((c, i) => [c.id, i % 7 + 1])),
-      COMMITS,
-      TESTS: atlas.tests,
-      COUPLINGS: atlas.couplings,
-      POLICY: atlas.policy,
-      PER_COMMIT: atlas.verdicts(),
-      SAMPLES: DATA.ui && DATA.ui.samples || []
-    });
-    const H0 = (location.hash || "").slice(1), P = H0.includes("=") ? new URLSearchParams(H0) : null;
+  function selectCommits(P) {
+    const {
+      COMMITS
+    } = ctx();
     setHh(COMMITS.length - 1);
     setHb(Math.max(0, COMMITS.length - 2));
     setDiffOn(COMMITS.length > 1);
@@ -4730,128 +4793,130 @@
         setDiffOn(false);
       }
     }
-    const UI0 = DATA.ui || {}, START = UI0.start || {}, pc = P && P.get("c"), pf = P && P.get("f");
-    const firstPick = (S) => {
-      const C02 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
-      const F02 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : S.CMD[C02].root;
-      return [C02, F02];
-    };
-    const warm = (S) => {
-      const [C02, F02] = firstPick(S);
-      ENG.cmdStats(S, catalogTop(S));
-      ENG.summary(S, C02);
-      ENG.shortest(S, C02).has(F02);
-    };
-    await loadFirst(help, warm);
-    createRoot(() => {
-      render(Catalog, $3("#catalog"));
-      render(Head, $3("#chead"));
-      render(Inspector, $3("#insp"));
-      render(Results, $3("#results"));
-      render(Timeline, $3("#timeline"));
-      render(ImpactView, $3("#impactview"));
-      render(() => createComponent(For, {
-        get each() {
-          return ctx().SAMPLES;
-        },
-        children: (s, i) => (() => {
-          var _el$ = _tmpl$60();
-          _el$.$$click = () => {
-            $3("#spop").hidden = true;
-            runSearch(s);
-          };
-          insert(_el$, s);
-          createRenderEffect(() => setAttribute(_el$, "data-sample", i()));
-          return _el$;
-        })()
-      }), $3("#samples"));
-      createEffect(() => {
-        const S = snap(), ts = $3("#tstats");
-        ts.textContent = isEn() ? S.CMDS.length.toLocaleString() + " cmds · " + Object.keys(S.F).length.toLocaleString() + " fns" : "커맨드 " + S.CMDS.length.toLocaleString() + " · 함수 " + Object.keys(S.F).length.toLocaleString();
-        ts.hidden = false;
-      });
-      createEffect(() => {
-        const C2 = ctx().COMMITS, on2 = diffOn(), B = hb(), Hd = hh(), D = diff();
-        const opt = (i, sel2) => '<option value="' + i + '"' + (sel2 ? " selected" : "") + ">" + esc(C2[i].sha.slice(0, 12)) + " " + esc(C2[i].title) + "</option>";
-        const base = $3("#hbase"), head = $3("#hhead"), btn = $3("#hdiff");
-        base.innerHTML = C2.map((_, i) => i < C2.length - 1 ? opt(i, i === B) : "").join("");
-        head.innerHTML = C2.map((_, i) => i ? opt(i, i === Hd) : "").join("");
-        base.disabled = head.disabled = !on2;
-        btn.setAttribute("aria-pressed", String(on2));
-        btn.textContent = on2 ? tr("비교 켜짐", "Diff On") : tr("비교 꺼짐", "Diff Off");
-        const ht = $3("#hist-toggle");
-        const range = on2 ? C2[B].sha.slice(0, 7) + ".." + C2[Hd].sha.slice(0, 7) : C2[Hd].sha.slice(0, 7);
-        const vd = on2 && D ? " v-" + D.verdict : "";
-        ht.innerHTML = '<span class="hdot' + vd + '" aria-hidden="true"></span><span>' + esc(range) + '</span><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5L5 6.5L8 3.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>';
-        requestAnimationFrame(() => {
-          const tl = $3("#timeline"), pressed = tl.querySelector('[aria-pressed="true"]');
-          if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
-        });
-      });
-      let booted = false;
-      createEffect(() => {
-        const l = lang(), en = l === "en", cf = cFamily();
-        document.documentElement.lang = l;
-        $3("#lang-toggle").dataset.lang = l;
-        const ui = ctx().DATA.ui || {};
-        $3("#q").placeholder = en ? "Search symbols, paths, or behavior" : ui.searchPlaceholder || "심볼·경로·동작으로 코드 검색";
-        $3("#sform button").textContent = en ? "Find" : "찾기";
-        $3(".spop-h").textContent = en ? "Sample queries" : "추천 질의";
-        $3("#hnote").textContent = en ? "Click a commit to compare against its parent." : "커밋을 누르면 바로 앞 커밋과 비교합니다.";
-        $3("#hbase-lb").textContent = en ? "Base" : "기준";
-        $3("#hhead-lb").textContent = en ? "Head" : "비교";
-        $3("#cfilter").placeholder = en ? "Filter commands" : "커맨드 거르기";
-        $3("#vt-impact").textContent = en ? "Impact" : "영향 범위";
-        $3("#vt-graph").textContent = en ? "Graph" : "그래프 지도";
-        $3("#vt-tree").textContent = en ? "Call Tree" : "호출 트리";
-        $3("#d3").textContent = en ? "Depth 3" : "3단계";
-        $3("#dall").textContent = en ? "All" : "모두";
-        $3("#d1").textContent = en ? "Collapse" : "접기";
-        $3("#optsum-lb").textContent = en ? "Summaries" : "요약 보기";
-        $3("#opthub-lb").textContent = en ? "Hide shared utils" : "공통 유틸 숨기기";
-        $3("#gs-cmd").textContent = en ? "Command" : "이 커맨드";
-        $3("#gs-all").textContent = en ? "Repository" : "전체 저장소";
-        $3("#gemph-lb").textContent = en ? "Highlight path" : "경로 강조";
-        $3("#gz-fit").textContent = en ? "Fit" : "맞춤";
-        $3("#gz-sel").textContent = en ? "Focus" : "선택";
-        $3("#gleg-btn").textContent = en ? "Legend" : "범례";
-        $3("#lg-up").textContent = en ? "Upstream callers" : "상류 호출 경로";
-        $3("#lg-down").textContent = en ? "Downstream callees" : "하류 호출 대상";
-        $3("#lg-add").textContent = en ? "Added" : "추가";
-        $3("#lg-mod").textContent = en ? "Modified" : "수정";
-        $3("#lg-del").textContent = en ? "Deleted" : "삭제";
-        $3("#gleg-hint").textContent = en ? "Drag to pan · Scroll to zoom · Click any node to inspect details and source" : "드래그로 이동 · 휠로 확대/축소 · 노드를 누르면 우측 인스펙터에 상세와 코드가 열립니다";
-        document.querySelectorAll(".ek.ek-mw").forEach((e) => {
-          e.textContent = en ? "Middleware" : "미들웨어";
-        });
-        document.querySelectorAll(".ek.ek-dyn").forEach((e) => {
-          e.textContent = cf ? en ? "Virtual" : "가상 호출" : en ? "dyn impl" : "dyn 구현체";
-        });
-        document.querySelectorAll(".ek.ek-chan").forEach((e) => {
-          e.textContent = en ? "Channel · Task" : "채널 · 태스크";
-        });
-        document.querySelectorAll(".ek.ek-net").forEach((e) => {
-          e.textContent = en ? "Network" : "네트워크";
-        });
-        if (booted) {
-          renderTree();
-          markSelected(inspected());
-          clearCachedLayouts();
-          if (view() === "graph") renderGraph(true);
-          refreshChartI18n();
-        }
-        booted = true;
-      });
-      createEffect(() => {
-        $3("#dlegend").hidden = !diff();
-      });
-      createEffect(() => {
-        const open = resultsOpen();
-        $3("#results").hidden = !open;
-        if (open) $3("#spop").hidden = true;
-      });
-      createEffect(() => indexWhileIdle(snap()));
+  }
+  function updateHeaderText(en) {
+    const ui = ctx().DATA.ui || {};
+    $3("#q").placeholder = en ? "Search symbols, paths, or behavior" : ui.searchPlaceholder || "심볼·경로·동작으로 코드 검색";
+    $3("#sform button").textContent = en ? "Find" : "찾기";
+    $3(".spop-h").textContent = en ? "Sample queries" : "추천 질의";
+    $3("#hnote").textContent = en ? "Click a commit to compare against its parent." : "커밋을 누르면 바로 앞 커밋과 비교합니다.";
+    $3("#hbase-lb").textContent = en ? "Base" : "기준";
+    $3("#hhead-lb").textContent = en ? "Head" : "비교";
+    $3("#cfilter").placeholder = en ? "Filter commands" : "커맨드 거르기";
+  }
+  function updateViewText(en) {
+    $3("#vt-impact").textContent = en ? "Impact" : "영향 범위";
+    $3("#vt-graph").textContent = en ? "Graph" : "그래프 지도";
+    $3("#vt-tree").textContent = en ? "Call Tree" : "호출 트리";
+    $3("#d3").textContent = en ? "Depth 3" : "3단계";
+    $3("#dall").textContent = en ? "All" : "모두";
+    $3("#d1").textContent = en ? "Collapse" : "접기";
+    $3("#optsum-lb").textContent = en ? "Summaries" : "요약 보기";
+    $3("#opthub-lb").textContent = en ? "Hide shared utils" : "공통 유틸 숨기기";
+  }
+  function updateGraphText(en) {
+    $3("#gs-cmd").textContent = en ? "Command" : "이 커맨드";
+    $3("#gs-all").textContent = en ? "Repository" : "전체 저장소";
+    $3("#gemph-lb").textContent = en ? "Highlight path" : "경로 강조";
+    $3("#gz-fit").textContent = en ? "Fit" : "맞춤";
+    $3("#gz-sel").textContent = en ? "Focus" : "선택";
+    $3("#gleg-btn").textContent = en ? "Legend" : "범례";
+  }
+  function updateLegendText(en, cf) {
+    $3("#lg-up").textContent = en ? "Upstream callers" : "상류 호출 경로";
+    $3("#lg-down").textContent = en ? "Downstream callees" : "하류 호출 대상";
+    $3("#lg-add").textContent = en ? "Added" : "추가";
+    $3("#lg-mod").textContent = en ? "Modified" : "수정";
+    $3("#lg-del").textContent = en ? "Deleted" : "삭제";
+    $3("#gleg-hint").textContent = en ? "Drag to pan · Scroll to zoom · Click any node to inspect details and source" : "드래그로 이동 · 휠로 확대/축소 · 노드를 누르면 우측 인스펙터에 상세와 코드가 열립니다";
+    document.querySelectorAll(".ek.ek-mw").forEach((e) => {
+      e.textContent = en ? "Middleware" : "미들웨어";
     });
+    document.querySelectorAll(".ek.ek-dyn").forEach((e) => {
+      e.textContent = cf ? en ? "Virtual" : "가상 호출" : en ? "dyn impl" : "dyn 구현체";
+    });
+    document.querySelectorAll(".ek.ek-chan").forEach((e) => {
+      e.textContent = en ? "Channel · Task" : "채널 · 태스크";
+    });
+    document.querySelectorAll(".ek.ek-net").forEach((e) => {
+      e.textContent = en ? "Network" : "네트워크";
+    });
+  }
+  function centerTimeline() {
+    const tl = $3("#timeline"), pressed = tl.querySelector('[aria-pressed="true"]');
+    if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
+  }
+  function mountPanels() {
+    render(Catalog, $3("#catalog"));
+    render(Head, $3("#chead"));
+    render(Inspector, $3("#insp"));
+    render(Results, $3("#results"));
+    render(Timeline, $3("#timeline"));
+    render(ImpactView, $3("#impactview"));
+    render(() => createComponent(For, {
+      get each() {
+        return ctx().SAMPLES;
+      },
+      children: (s, i) => (() => {
+        var _el$ = _tmpl$60();
+        _el$.$$click = () => {
+          $3("#spop").hidden = true;
+          runSearch(s);
+        };
+        insert(_el$, s);
+        createRenderEffect(() => setAttribute(_el$, "data-sample", i()));
+        return _el$;
+      })()
+    }), $3("#samples"));
+    createEffect(() => {
+      const S = snap(), ts = $3("#tstats");
+      ts.textContent = isEn() ? S.CMDS.length.toLocaleString() + " cmds · " + Object.keys(S.F).length.toLocaleString() + " fns" : "커맨드 " + S.CMDS.length.toLocaleString() + " · 함수 " + Object.keys(S.F).length.toLocaleString();
+      ts.hidden = false;
+    });
+    createEffect(() => {
+      const C2 = ctx().COMMITS, on = diffOn(), B = hb(), Hd = hh(), D = diff();
+      const opt = (i, sel2) => '<option value="' + i + '"' + (sel2 ? " selected" : "") + ">" + esc(C2[i].sha.slice(0, 12)) + " " + esc(C2[i].title) + "</option>";
+      const base = $3("#hbase"), head = $3("#hhead"), btn = $3("#hdiff");
+      base.innerHTML = C2.map((_, i) => i < C2.length - 1 ? opt(i, i === B) : "").join("");
+      head.innerHTML = C2.map((_, i) => i ? opt(i, i === Hd) : "").join("");
+      base.disabled = head.disabled = !on;
+      btn.setAttribute("aria-pressed", String(on));
+      btn.textContent = on ? tr("비교 켜짐", "Diff On") : tr("비교 꺼짐", "Diff Off");
+      const ht = $3("#hist-toggle");
+      const range = on ? C2[B].sha.slice(0, 7) + ".." + C2[Hd].sha.slice(0, 7) : C2[Hd].sha.slice(0, 7);
+      const vd = on && D ? " v-" + D.verdict : "";
+      ht.innerHTML = '<span class="hdot' + vd + '" aria-hidden="true"></span><span>' + esc(range) + '</span><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5L5 6.5L8 3.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>';
+      requestAnimationFrame(centerTimeline);
+    });
+    let booted = false;
+    createEffect(() => {
+      const l = lang(), en = l === "en", cf = cFamily();
+      document.documentElement.lang = l;
+      $3("#lang-toggle").dataset.lang = l;
+      updateHeaderText(en);
+      updateViewText(en);
+      updateGraphText(en);
+      updateLegendText(en, cf);
+      if (booted) {
+        renderTree();
+        markSelected(inspected());
+        clearCachedLayouts();
+        if (view() === "graph") renderGraph(true);
+        refreshChartI18n();
+      }
+      booted = true;
+    });
+    createEffect(() => {
+      $3("#dlegend").hidden = !diff();
+    });
+    createEffect(() => {
+      const open = resultsOpen();
+      $3("#results").hidden = !open;
+      if (open) $3("#spop").hidden = true;
+    });
+    createEffect(() => indexWhileIdle(snap()));
+  }
+  function bindControls() {
     bindTree(inspect);
     bindGraph(graphPick);
     const on = (id, f) => $3("#" + id).addEventListener("click", f);
@@ -4888,10 +4953,7 @@
       const open = histEl.hidden;
       histEl.hidden = !open;
       histBtn.setAttribute("aria-expanded", String(open));
-      if (open) requestAnimationFrame(() => {
-        const tl = $3("#timeline"), pressed = tl.querySelector('[aria-pressed="true"]');
-        if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
-      });
+      if (open) requestAnimationFrame(centerTimeline);
     });
     const themeBtn = $3("#theme-toggle");
     const syncTheme = () => {
@@ -4944,7 +5006,12 @@
         if (view() === "graph") fit();
       }, 150);
     });
-    const V0 = P ? P.get("v") || "" : H0, HAS_HIST = COMMITS.length > 1;
+  }
+  function showHeader() {
+    const {
+      DATA,
+      COMMITS
+    } = ctx(), UI0 = DATA.ui || {}, HAS_HIST = COMMITS.length > 1;
     document.title = "Repo Atlas · " + DATA.repo.name;
     $3("#reponame").textContent = DATA.repo.name;
     if (DATA.repo.badge) {
@@ -4959,11 +5026,48 @@
     $3("#hist-toggle").hidden = !HAS_HIST;
     $3("#hist").hidden = true;
     $3("#vt-impact").hidden = !HAS_HIST;
-    const [C0, F0] = firstPick(snap());
+  }
+  function selectInitialView(V0, [C0, F0]) {
     selectCmd(C0, true);
     reveal(C0, F0, false);
-    setView(V0 === "tree" ? "tree" : V0 === "graph" || V0 === "graph-all" || !HAS_HIST ? "graph" : "impact", V0 === "graph-all" ? "all" : "cmd");
+    setView(V0 === "tree" ? "tree" : V0 === "graph" || V0 === "graph-all" || ctx().COMMITS.length <= 1 ? "graph" : "impact", V0 === "graph-all" ? "all" : "cmd");
     startChart(V0);
+  }
+  async function startApp(src, help) {
+    if (help) await help.started(100);
+    if (help && !help.read(src)) help = null;
+    const atlas = ENG.load(src), DATA = atlas.DATA, COMMITS = atlas.commits;
+    setCtx({
+      DATA,
+      atlas,
+      CR: atlas.crateName,
+      CRI: Object.fromEntries(DATA.crates.map((c, i) => [c.id, i % 7 + 1])),
+      COMMITS,
+      TESTS: atlas.tests,
+      COUPLINGS: atlas.couplings,
+      POLICY: atlas.policy,
+      PER_COMMIT: atlas.verdicts(),
+      SAMPLES: DATA.ui && DATA.ui.samples || []
+    });
+    const H0 = (location.hash || "").slice(1), P = H0.includes("=") ? new URLSearchParams(H0) : null;
+    selectCommits(P);
+    const UI0 = DATA.ui || {}, START = UI0.start || {}, pc = P && P.get("c"), pf = P && P.get("f");
+    const firstPick = (S) => {
+      const C0 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
+      const F0 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : S.CMD[C0].root;
+      return [C0, F0];
+    };
+    const warm = (S) => {
+      const [C0, F0] = firstPick(S);
+      ENG.cmdStats(S, catalogTop(S));
+      ENG.summary(S, C0);
+      ENG.shortest(S, C0).has(F0);
+    };
+    await loadFirst(help, warm);
+    createRoot(mountPanels);
+    bindControls();
+    showHeader();
+    selectInitialView(P ? P.get("v") || "" : H0, firstPick(snap()));
     window.atlas = {
       DATA,
       computeDiff: (bi, hi) => atlas.diff(bi, hi),
