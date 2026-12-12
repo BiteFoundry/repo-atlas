@@ -186,7 +186,8 @@ fn tools_list_has_ten_tools_with_smells_and_snapshot_param() {
                 "duplicate",
                 "unreached",
                 "global_state",
-                "nested_loop"
+                "nested_loop",
+                "loop_hot_op"
             ])
         );
         for k in ["offset", "limit"] {

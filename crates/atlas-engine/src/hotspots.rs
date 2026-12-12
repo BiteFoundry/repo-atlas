@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::array::from_fn;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Static metrics computed on the fly from `Function.code` and the call graph.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,9 +286,10 @@ fn find(s: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
     Some(from + k)
 }
 
-/// The code with each comment, string literal and char literal replaced by one space, so that what
-/// they spell is not counted and the tokens around them stay apart. Every delimiter is ASCII, and
-/// no byte of a multi-byte UTF-8 character is.
+/// The code with every byte of each comment, string literal and char literal replaced by a space
+/// (a newline stays), so that what they spell is not counted, the tokens around them stay apart
+/// and every line keeps its number. Every delimiter is ASCII, and no byte of a multi-byte UTF-8
+/// character is.
 fn strip(s: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
@@ -300,7 +302,8 @@ fn strip(s: &[u8]) -> Vec<u8> {
             _ => None,
         };
         if let Some(end) = end {
-            out.push(b' ');
+            let blank = |&c: &u8| if c == b'\n' { b'\n' } else { b' ' };
+            out.extend(s[i..end].iter().map(blank));
             i = end;
         } else {
             out.push(s[i]);
@@ -435,6 +438,185 @@ fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32) {
         i += 1;
     }
     (branches, deepest.saturating_sub(1), loops as u32)
+}
+
+/// A heap allocation, a lock or blocking file I/O written inside a loop.
+pub(crate) struct LoopHotOp {
+    /// `alloc`, `lock` or `io`.
+    pub kind: &'static str,
+    /// What was matched, without its opening delimiter: `.clone`, `format!`, `malloc`, `new`.
+    pub op: &'static str,
+    pub line: u32,
+    pub loop_depth: u32,
+}
+
+type HotOps = [(&'static str, &'static [&'static str]); 3];
+
+const RUST_HOT_OPS: HotOps = [
+    (
+        "alloc",
+        &[
+            ".clone(",
+            ".to_string(",
+            ".to_owned(",
+            "format!(",
+            "vec![",
+            "Vec::new(",
+            "Vec::with_capacity(",
+            "String::new(",
+            "String::from(",
+            "Box::new(",
+        ],
+    ),
+    ("lock", &[".lock(", ".try_lock("]),
+    (
+        "io",
+        &[
+            "File::open(",
+            "File::create(",
+            "fs::read(",
+            "fs::read_to_string(",
+            "fs::write(",
+            "OpenOptions::new(",
+        ],
+    ),
+];
+
+const C_HOT_OPS: HotOps = [
+    (
+        "alloc",
+        &[
+            "malloc(",
+            "calloc(",
+            "realloc(",
+            "strdup(",
+            "make_shared<",
+            "make_unique<",
+        ],
+    ),
+    (
+        "lock",
+        &[
+            "pthread_mutex_lock(",
+            "pthread_rwlock_rdlock(",
+            "pthread_rwlock_wrlock(",
+            "lock_guard<",
+            "unique_lock<",
+            "scoped_lock<",
+            ".lock(",
+        ],
+    ),
+    (
+        "io",
+        &["fopen(", "fread(", "fwrite(", "fsync(", "fdatasync("],
+    ),
+];
+
+/// The hot operation that starts at `i`, a `.` or the first byte of a word. In C/C++ that is also
+/// `new` before a type, but not placement `new (` nor a member named `new`.
+fn hot_op(s: &[u8], i: usize, rust: bool) -> Option<(&'static str, &'static str)> {
+    if !rust && word_at(s, i, b"new") {
+        let (before, after) = (&s[..i], &s[i + 3..]);
+        let member = [&b"."[..], b"->", b"::"]
+            .iter()
+            .any(|m| before.ends_with(m));
+        let type_start = |&c: &u8| c.is_ascii_alphabetic() || c == b'_' || c == b':';
+        let typed = after.first().is_some_and(u8::is_ascii_whitespace)
+            && after.trim_ascii_start().first().is_some_and(type_start);
+        return (typed && !member).then_some(("alloc", "new"));
+    }
+    let table = if rust { &RUST_HOT_OPS } else { &C_HOT_OPS };
+    table.iter().find_map(|(kind, pats)| {
+        let p = pats.iter().find(|p| s[i..].starts_with(p.as_bytes()))?;
+        Some((*kind, &p[..p.len() - 1]))
+    })
+}
+
+/// The heap allocations, locks and blocking file I/O written inside the loops of `code`, in source
+/// order, each with its line (`base_line` is the first line's) and how many loops are around it.
+/// The language is read from the extension of `file`: Rust or C/C++, nothing for any other.
+///
+/// A loop's body is found as in [`branches_and_nesting`]. What runs on every pass is inside too:
+/// a `while` condition, and the single statement after a C `for (…)`. A Rust `for` header runs
+/// once and a C `for (…)` header is left out whole.
+pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<LoopHotOp> {
+    let ext = Path::new(file).extension().and_then(|e| e.to_str());
+    let rust = match ext.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "rs" => true,
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => false,
+        _ => return Vec::new(),
+    };
+    let s = strip(code.as_bytes());
+    // loops waiting for their body as (parens, braces, keyword); loop blocks as (brace depth
+    // inside, is `do`); whether a `do` block has just closed
+    let (mut waiting, mut looping) = (Vec::<(u32, u32, &[u8])>::new(), Vec::new());
+    let (mut parens, mut depth, mut line, mut after_do) = (0u32, 0u32, base_line, false);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'.' || is_ident(c) {
+            let in_header = |w: &&(u32, u32, &[u8])| w.2 != b"for" || (!rust && w.0 == parens);
+            let loop_depth = (looping.len() + waiting.iter().filter(in_header).count()) as u32;
+            if loop_depth > 0
+                && let Some((kind, op)) = hot_op(&s, i, rust)
+            {
+                out.push(LoopHotOp {
+                    kind,
+                    op,
+                    line,
+                    loop_depth,
+                });
+            }
+        }
+        if is_ident(c) {
+            let start = i;
+            while i < s.len() && is_ident(s[i]) {
+                i += 1;
+            }
+            let word = &s[start..i];
+            let next = s[i..].iter().find(|c| !c.is_ascii_whitespace());
+            let is_loop = match word {
+                b"for" => next != Some(&b'<'),
+                b"while" => !after_do,
+                b"loop" => next == Some(&b'{'),
+                b"do" => true,
+                _ => false,
+            };
+            if is_loop {
+                waiting.push((parens, depth, word));
+            }
+            after_do = false;
+            continue;
+        }
+        after_do &= c.is_ascii_whitespace();
+        let here = |w: &(u32, u32, &[u8])| (w.0, w.1) == (parens, depth);
+        match c {
+            b'\n' => line += 1,
+            b'{' => {
+                while let Some(w) = waiting.pop_if(|w| here(w)) {
+                    looping.push((depth + 1, w.2 == b"do"));
+                }
+                depth += 1;
+            }
+            b'}' => {
+                while let Some((_, was_do)) = looping.pop_if(|l| l.0 == depth) {
+                    after_do = was_do;
+                }
+                depth = depth.saturating_sub(1);
+                waiting.retain(|w| w.1 <= depth);
+            }
+            b'(' | b'[' => parens += 1,
+            b')' | b']' => {
+                parens = parens.saturating_sub(1);
+                waiting.retain(|w| w.0 <= parens);
+            }
+            b';' => waiting.retain(|w| !here(w)),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 /// How many parameters the function's own list holds (see [`list_start`]): `()` and `(void)` hold
