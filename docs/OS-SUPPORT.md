@@ -1,18 +1,18 @@
 # Linux, Windows, macOS에서 쓰기
 
-repo-atlas는 Linux(Ubuntu 24.04)에서 만들고 시험한다. 이 문서는 세 OS마다 무엇을 시험했고 무엇은 될 것으로 보는지, Windows와 macOS에서 C/C++ 저장소의 지도를 만드는 순서를 적는다. C/C++ 추출기의 규칙은 `docs/BUILD-GUIDE.md` 2.8, 이 문서를 만든 작업의 기록은 `docs/result-cpp3/C3-4.md`.
+repo-atlas는 Linux(Ubuntu 24.04)와 Windows(x64, MSVC)에서 빌드하고 시험하며, macOS(Apple silicon)는 CI가 실행 파일을 빌드한다. 이 문서는 세 OS마다 무엇을 시험했는지, Windows와 macOS에서 C/C++ 저장소의 지도를 만드는 순서를 적는다. C/C++ 추출기의 규칙은 `docs/BUILD-GUIDE.md` 2.8, 이 문서를 처음 만든 작업의 기록은 `docs/archive/result-cpp3/C3-4.md`.
 
 ## 1. 한눈에
 
 | 항목 | Linux | Windows | macOS |
 |---|---|---|---|
-| 실행 파일 | 빌드하고 돌림 | Linux에서 교차 빌드(`x86_64-pc-windows-gnu`)만 함. 이 VM에서는 돌리지 못함 | 빌드하지 않음 |
-| Rust 저장소 `build` | 시험함(고정 사례, uv, qdrant, mdBook) | 사용자가 교차 빌드한 `repo-atlas.exe`로 돌림 | 시험하지 않음 |
-| `pack`, `tui`, `diff` | 시험함 | 될 것으로 봄(OS에 기대는 코드가 없음) | 될 것으로 봄 |
-| libclang 찾기 | 시험함(`/usr/lib/llvm-18/lib`, `LIBCLANG_PATH`) | 찾는 폴더 목록과 안내 글을 Linux의 단위 시험으로 확인. 실제 불러오기는 시험하지 않음 | Windows와 같음 |
-| 컴파일 명령 | gcc, clang 명령. 공개 저장소 셋과 고정 사례 | `cl.exe`, `clang-cl` 명령을 clang 옵션으로 바꾸는 것과 Windows식 명령 나누기를 Linux에서 시험(같은 고정 사례가 같은 데이터). Windows의 MSVC 헤더로 읽는 것은 시험하지 않음 | `-isysroot`를 더하는 것만 단위 시험 |
-| 경로 | 그대로 | `\`, 드라이브 문자, 대소문자, `\\?\`, UNC 경로가 같은 상대 경로(`/`)가 되는 것을 Linux의 단위 시험으로 확인 | Linux와 같음 |
-| 파싱 프로세스(`cpp-worker`) | 시험함 | 표준 라이브러리의 프로세스 실행과 파이프만 쓰므로 될 것으로 봄. 돌려 보지 않음 | 될 것으로 봄 |
+| 실행 파일(`repo-atlas`, `atlas-harness`) | 빌드하고 돌림. 릴리스는 `x86_64-unknown-linux-gnu`(glibc 2.35 이상) | MSVC 툴체인(`x86_64-pc-windows-msvc`)으로 Windows에서 빌드하고 돌림. 릴리스도 이 타깃. Linux에서 `x86_64-pc-windows-gnu`로 교차 빌드도 됨 | CI(`macos-14`)와 릴리스가 `aarch64-apple-darwin`으로 빌드함. 시험은 돌리지 않음 |
+| Rust 저장소 `build` | 시험함(고정 사례, uv, qdrant, mdBook) | 시험함(`cargo test --workspace`의 고정 사례) | 시험하지 않음 |
+| `pack`, `tui`, `diff`, `mcp`, `atlas-harness` | 시험함 | 시험함(`cargo test --workspace`) | 시험하지 않음. OS에 기대는 코드가 없음 |
+| libclang 찾기 | 시험함(`/usr/lib/llvm-18/lib`, `LIBCLANG_PATH`) | 시험함(`C:\Program Files\LLVM\bin\libclang.dll`, `LIBCLANG_PATH`) | 찾는 폴더 목록과 안내 글을 단위 시험으로 확인. 실제 불러오기는 시험하지 않음 |
+| 컴파일 명령과 C/C++ 고정 사례 | gcc, clang 명령. 공개 저장소 다섯과 고정 사례 전부 | `cl.exe`, `clang-cl` 명령을 clang 옵션으로 바꾸는 것, Windows식 명령 나누기, MSVC 헤더로 읽는 고정 사례를 시험함. POSIX 헤더(`pthread.h`, `unistd.h`, `getopt.h` 등)를 쓰는 고정 사례(`cpp-indirect`, `cpp-tests`, `cpp-cli`, `cpp-http`)의 정답 대조는 Linux나 WSL에서 함 | `-isysroot`를 더하는 것만 단위 시험 |
+| 경로 | 그대로 | `\`, 드라이브 문자, 대소문자, `\\?\`, UNC 경로가 같은 상대 경로(`/`)가 되는 것을 단위 시험과 Windows 파일 시스템에서 확인 | Linux와 같음 |
+| 파싱 프로세스(`cpp-worker`) | 시험함 | 시험함 | 시험하지 않음. 표준 라이브러리의 프로세스 실행과 파이프만 씀 |
 
 데이터의 파일 경로와 함수 id는 OS와 상관없이 저장소 폴더에서 본 상대 경로이고 `/`로 나눈다. 같은 저장소의 같은 커밋이면 Linux와 Windows의 데이터가 같아야 한다. 다만 C/C++는 표준 라이브러리 헤더가 OS마다 달라(glibc와 MSVC) 저장소 밖으로 가는 호출 수와 `#ifdef _WIN32` 아래 코드가 다를 수 있다.
 
@@ -22,8 +22,8 @@ repo-atlas는 Linux(Ubuntu 24.04)에서 만들고 시험한다. 이 문서는 �
 
 | 무엇 | 어떻게 | 왜 |
 |---|---|---|
-| `repo-atlas.exe` | Linux에서 `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc cargo build --release --target x86_64-pc-windows-gnu -p atlas-cli`(`target/x86_64-pc-windows-gnu/release/repo-atlas.exe`). Windows에서 Rust 1.99.1로 `cargo build --release -p atlas-cli`도 됨 | 뷰어와 글꼴이 실행 파일 안에 들어 있어 이것 하나만 옮기면 됨 |
-| LLVM | `winget install LLVM.LLVM`이나 LLVM 배포 페이지의 `LLVM-<버전>-win64.exe`. `C:\Program Files\LLVM\bin\libclang.dll`이 생김 | C/C++ 색인. 64비트여야 함 |
+| `repo-atlas.exe`, `atlas-harness.exe` | GitHub Release의 `repo-atlas-<태그>-x86_64-pc-windows-msvc.zip`, 또는 Windows에서 Rust 1.99.1(MSVC)로 `cargo build --release -p atlas-cli -p atlas-harness`. Linux에서 교차 빌드하려면 `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc cargo build --release --target x86_64-pc-windows-gnu -p atlas-cli -p atlas-harness`(`target/x86_64-pc-windows-gnu/release/`). `CC_x86_64_pc_windows_gnu`는 `atlas-go`가 쓰는 tree-sitter의 C 소스를 Windows용으로 컴파일하는 데 필요함 | 뷰어와 글꼴이 `repo-atlas.exe` 안에 들어 있어 실행 파일만 옮기면 됨 |
+| LLVM | `winget install LLVM.LLVM`이나 LLVM 배포 페이지의 `LLVM-<버전>-win64.exe`. `C:\Program Files\LLVM\bin`에 `libclang.dll`, `clang.exe`, `clang++.exe`가 생김 | `libclang.dll`은 C/C++ 색인(64비트여야 함). `clang`/`clang++`은 기본으로 하는 Mono-IR(LLVM IR에서 템플릿·람다 호출을 되찾음)이 PATH에서 찾아 씀. `--no-ir`이면 없어도 됨 |
 | C/C++ 표준 헤더 | Visual Studio 2022나 Build Tools for Visual Studio 2022의 "C++를 사용한 데스크톱 개발" | LLVM의 clang은 기본 타깃이 `x86_64-pc-windows-msvc`라서 MSVC의 헤더를 찾아 씀 |
 | CMake, Ninja | `winget install Kitware.CMake Ninja-build.Ninja`, 또는 Visual Studio의 "Windows용 C++ CMake 도구"(둘 다 들어 있음) | CMake 저장소의 컴파일 명령. Visual Studio 생성기는 `compile_commands.json`을 쓰지 않으므로 Ninja가 있어야 함 |
 
@@ -98,7 +98,7 @@ MSVC 명령(`cl.exe`, `clang-cl`, `--driver-mode=cl`)은 repo-atlas가 libclang�
    ```
    repo-atlas.exe build fixtures\cpp-mini --out cpp-mini.json --report cpp-mini.report.json
    ```
-   끝에 함수, 엣지, 커맨드 수가 나온다. Linux에서는 이 고정 사례가 함수 39개, 엣지 42개를 정답과 맞춘다(아래 6)
+   끝에 함수, 엣지, 커맨드 수가 나온다. 이 고정 사례의 정답(`expected.json`)은 함수 48개, 엣지 62개이고 그중 C1 단계가 함수 48개, 엣지 51개다(아래 6이 C1을 대조)
 5. 직접 configure한 컴파일 명령으로도 만들기
    ```
    cmake -S fixtures\cpp-mini -B %TEMP%\cpp-mini-build -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -139,9 +139,14 @@ MSVC 명령(`cl.exe`, `clang-cl`, `--driver-mode=cl`)은 repo-atlas가 libclang�
 
 ### 3.1 필요한 것
 
-- `repo-atlas`: macOS에서 Rust 1.99.1로 `cargo build --release -p atlas-cli`. 이 VM에서는 빌드하지 않았다
+- `repo-atlas`, `atlas-harness`: GitHub Release의 `repo-atlas-<태그>-aarch64-apple-darwin.tar.gz`(Apple silicon), 또는 macOS에서 Rust 1.99.1로 `cargo build --release -p atlas-cli -p atlas-harness`. `ci.yml`과 `release.yml`이 `macos-14`에서 이 두 실행 파일을 빌드한다. macOS에서 시험(`cargo test`)과 C/C++ 분석은 돌려 보지 않았다
 - libclang: `xcode-select --install`(Command Line Tools의 `/Library/Developer/CommandLineTools/usr/lib/libclang.dylib`)이나 `brew install llvm`(Apple silicon은 `/opt/homebrew/opt/llvm/lib/libclang.dylib`)
 - CMake, Ninja: `brew install cmake ninja`. Makefile 저장소는 `brew install bear` 뒤 `bear -- make`
+- C/C++ 분석에 Homebrew LLVM을 쓸 때는 그 `clang`/`clang++`이 Apple Clang보다 먼저 잡히게 하고 SDK 경로를 준다. Mono-IR이 PATH의 `clang++`로 LLVM IR을 만드는데, libclang과 판이 다른 Apple Clang이 잡히면 안 된다
+  ```
+  export PATH="$(brew --prefix llvm)/bin:$PATH"
+  export SDKROOT="$(xcrun --show-sdk-path)"
+  ```
 
 ### 3.2 libclang을 찾는 차례
 
@@ -158,7 +163,8 @@ macOS의 컴파일러는 `xcrun`으로 SDK를 스스로 찾지만 libclang은 �
 
 ```
 git clone <이 저장소> && cd repo-atlas
-cargo build --release -p atlas-cli
+cargo build --release -p atlas-cli -p atlas-harness
+export PATH="$(brew --prefix llvm)/bin:$PATH" SDKROOT="$(xcrun --show-sdk-path)"
 ./target/release/repo-atlas build fixtures/cpp-mini --out cpp-mini.json --report cpp-mini.report.json
 node scripts/cpp-compare.mjs fixtures/cpp-mini/expected.json cpp-mini.json --stage C1
 ./target/release/repo-atlas pack cpp-mini.json --out cpp-mini.html && open cpp-mini.html
@@ -168,15 +174,14 @@ node scripts/cpp-compare.mjs fixtures/cpp-mini/expected.json cpp-mini.json --sta
 
 - 시험한 곳: Ubuntu 24.04, clang 18.1.3(`/usr/lib/llvm-18/lib`), cmake 3.28.3, ninja 1.11.1, bear 3.1.3, gcc 13
 - libclang: `apt install libclang-18-dev`(또는 `libclang1-18`). clang-sys가 `/usr/lib*/…`를 찾으므로 보통 `LIBCLANG_PATH`가 없어도 됨
-- 고정 사례(cpp-core, cpp-mini, cpp-indirect, cpp-tests, cpp-cli, cpp-http)와 공개 저장소 셋(lz4, leveldb, ninja)의 정답 대조는 `watch/cpp/README.md`
+- `clang`/`clang++`: `apt install clang`. 기본으로 하는 Mono-IR이 씀
+- 릴리스 실행 파일은 `ubuntu-22.04`에서 빌드하므로 glibc 2.35 이상에서 돎
+- 고정 사례(cpp-core, cpp-mini, cpp-indirect, cpp-tests, cpp-cli, cpp-http)와 공개 저장소 다섯(lz4, leveldb, ninja, curl, rocksdb)의 정답 대조는 `watch/cpp/README.md`
 
-## 5. 이 VM에서 확인한 것과 하지 못한 것
+## 5. 확인한 것과 하지 못한 것
 
-| 확인함 | 하지 못함 |
-|---|---|
-| Windows 실행 파일이 교차 빌드되고 PE32+ x86-64 콘솔 프로그램이며, 가져오는 DLL에 `libclang.dll`이 없음(실행할 때 불러옴) | Windows에서 실행(`--help`, Rust build, C/C++ build). 이 VM에는 Windows나 wine이 없음 |
-| `atlas-cpp`와 `atlas-cli`가 Windows 타깃으로 컴파일되고 clippy 경고가 없음(시험 실행 파일까지 빌드) | Windows 타깃 시험 실행 |
-| Windows와 macOS의 libclang 후보 폴더, OS마다 안내 글(단위 시험) | 실제 `libclang.dll`, `libclang.dylib` 불러오기 |
-| MSVC 명령을 clang 옵션으로 바꾸기, Windows식 명령 나누기, 응답 파일(UTF-8, UTF-16), `out/build/<프리셋>` 찾기(단위 시험). MSVC 명령으로 쓴 cpp-core가 clang 명령과 같은 데이터(Linux 경로, Linux libclang. `tests/msvc.rs`) | MSVC 헤더로 읽기, Visual Studio가 만든 실제 `compile_commands.json` |
-| Windows 경로(`\`, 드라이브 문자, 대소문자, `\\?\`, UNC, `..`)가 같은 상대 경로가 되는 것(단위 시험) | 실제 Windows 파일 시스템, 네트워크 드라이브 |
-| macOS의 `-isysroot` 더하기(단위 시험) | macOS 빌드와 실행 전부 |
+| OS | 확인함 | 하지 못함 |
+|---|---|---|
+| Linux (Ubuntu 24.04) | `scripts/check.sh` 전부, C/C++ 고정 사례 전부와 공개 저장소 다섯의 정답 대조. CI `linux` job이 PR마다 `check.sh`를 돌림 | |
+| Windows (x64, MSVC) | `repo-atlas.exe`와 `atlas-harness.exe`의 네이티브 빌드와 실행, `cargo test --workspace`(실제 `libclang.dll` 불러오기, MSVC 헤더로 읽기, Windows 경로, 파싱 프로세스 포함). CI `windows` job이 PR마다 돌림 | POSIX 헤더를 쓰는 C/C++ 고정 사례(`cpp-indirect`, `cpp-tests`, `cpp-cli`, `cpp-http`)의 정답 대조는 Linux나 WSL에서 함. `check.sh`(bash, 뷰어 재현성, oracle)도 Linux나 WSL에서. 네트워크 드라이브, MinGW Makefile 저장소 |
+| macOS (Apple silicon) | `repo-atlas`와 `atlas-harness`의 릴리스 빌드(CI `macos` job, `release.yml`). libclang 후보 폴더와 `-isysroot` 더하기(단위 시험) | `cargo test`, 실제 `libclang.dylib` 불러오기, C/C++ 저장소 분석 |

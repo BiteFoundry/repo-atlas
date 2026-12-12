@@ -1,0 +1,61 @@
+---
+name: repo-atlas
+description: "Repo Atlas MCP 서버(atlas_* 도구 10개)로 코드베이스의 호출 그래프를 탐색하고, 리팩터링·성능 후보 선정, 영향 범위 파악, 전후 검증을 한다. atlas-harness로 후보마다 에이전트를 돌리고, 같은 데이터로 오프라인 단일 HTML 지도도 만든다. Use for /repo-atlas, '영향 범위 알려줘', '리팩터링 후보', '성능 병목 후보', '호출자 찾아줘', 'repo 지도 만들어줘', 'codebase map'."
+---
+
+# Repo Atlas
+
+`repo-atlas build`가 만든 atlas-data(정적 호출 그래프 스냅샷 하나)를 MCP 도구로 읽는다. 도구는 모두 읽기 전용이고, 인자는 MCP `tools/list`, 답의 형식은 `docs/DATA-SCHEMA.md` 12~17장에 있다. 여기에는 순서와 해석만 적는다.
+
+## MCP 서버 띄우기
+
+```
+repo-atlas mcp atlas-data.json --report report.json                                        # 데이터 하나
+repo-atlas mcp atlas-data.json --delta delta.json --coverage cov.json --metrics met.json   # 사이드카와 함께
+repo-atlas mcp --data base=base.json --data head=head.json                                 # 여러 스냅샷
+```
+
+- 사이드카: `--delta`는 `repo-atlas update`가 만든 개인 작업 공간, `--coverage`는 `ingest-coverage`, `--metrics`는 `ingest-profile`과 `ingest-history`의 출력. 파일이 바뀌면 다음 호출부터 다시 읽음
+- `--data NAME=PATH`를 되풀이하면 도구의 `snapshot` 인자로 슬롯을 고름(없으면 첫 슬롯). 사이드카는 첫 슬롯에만 적용됨
+- `build --no-code`로 만든 본문 없는 데이터도 그대로 됨. `atlas_symbol`의 시그니처와 `atlas_hotspots`의 지표는 저장된 값을 쓰고, 본문을 읽는 `atlas_smells`의 `loop_hot_op`만 비어 있음
+
+## 리팩터링 순서
+
+1. 후보 선정: `atlas_hotspots`, `atlas_smells`. `atlas_smells`는 `kind`와 `scope_prefix`로 좁혀서 부른다. `kind`는 여덟 가지: `god_function`, `hub`, `module_cycle`, `duplicate`, `unreached`, `global_state`, `nested_loop`(루프 안에서 부른 함수가 또 루프를 돎), `loop_hot_op`(루프 안의 힙 할당·clone, 락, 블로킹 파일 I/O)
+2. 영향·계약·테스트 파악: `atlas_impact`(`target`, `change`)는 기본 `section: "summary"`의 `counts`와 `risk`를 먼저 보고, 필요한 `section`만 `nextOffset`을 따라 넘긴다. 함수 레코드는 `atlas_symbol`, 타입·필드·전역·매크로를 쓰는 함수는 `atlas_refs`, 다시 돌릴 테스트는 `atlas_tests_for`
+3. 코드 수정
+4. 개인 작업 공간 반영(Rust, C/C++): `repo-atlas update <base.json> <repo> --out <delta.json>`. `--no-ir`은 기준을 만든 `build`와 같게 준다(기준이 `build --no-ir`이면 `update --no-ir`, 아니면 없이). 서버를 `mcp --delta <delta.json>`으로 띄워 두었으면 다음 호출부터 답에 반영되고, 답의 `snapshot.overlay.applied`로 확인한다
+5. 전후 불변식 검증: CLI `repo-atlas diff-data <base.json> <head.json> --expect refactor`(위반이면 종료 코드 1), 또는 MCP `atlas_graph_diff`에 `expect: "refactor"`. 여러 슬롯 서버에서는 `baseSnapshot`, `headSnapshot`으로 두 슬롯을 비교한다
+   - head 파일 없이 4의 delta로 바로 비교한다: `repo-atlas diff-data <base.json> --delta <delta.json> --expect refactor`(다른 기준으로 만든 delta면 종료 코드 2)
+
+## 해석 규칙
+
+상세 규칙은 MCP 서버가 `initialize` 답의 `instructions`로 준다. A/B 실측에서 효과가 확인된 세 가지만 적는다.
+
+1. 호출자와 참조 목록은 언제나 **하한(lower bound)**이다. 빈 결과를 "쓰이지 않음"으로 단정하지 않는다
+2. `conf: "inferred"`나 `via: "mono"`인 엣지를 직접 호출로 다루지 않는다. 직접 호출만 필요하면 `atlas_trace`와 `atlas_impact`에 `direct_only: true`를 준다
+3. `via: "macro:<name>"` 호출은 매크로 전개 안에 있어 텍스트 검색에 잡히지 않는다. 최종 답이나 편집 전에 핵심 지점만 한두 번 `grep`이나 소스로 교차 확인한다
+
+## 성능 후보와 atlas-harness
+
+```
+repo-atlas ingest-profile atlas-data.json --input perf.folded --format folded -o metrics.json   # CPU: folded stacks
+repo-atlas ingest-profile atlas-data.json --input dhat-heap.json --format dhat -o metrics.json  # 할당: dhat-rs
+atlas-harness triage atlas-data.json --mode perf --metrics metrics.json                         # 후보 큐(JSON)
+atlas-harness run <repo> --mode struct --agent claude --atlas atlas-data.json                   # 후보마다 에이전트 실행
+atlas-harness run <repo> --mode struct --agent claude --atlas atlas-data.json --resume          # 끊긴 실행 이어 가기
+atlas-harness report <repo>                                                                     # 마지막 실행의 결과 표
+```
+
+- `triage --mode struct`는 `god_function`, `hub`, `duplicate` 스멜과 hotspot 상위, `--mode perf`는 프로파일 상위 함수와 `nested_loop`, `loop_hot_op` 스멜을 후보로 냄
+- `run`은 후보마다 git worktree에서 에이전트를 돌리고 게이트를 통과한 변경만 커밋함. `--agent`는 `claude`, `codex`, `agy` 중 하나이고 `claude`와 `codex`에는 `repo-atlas mcp`가 자동으로 붙음. 다른 에이전트는 `--agent-cmd "<명령>"`(프롬프트를 표준 입력으로 받음)
+- `report`는 `<repo>/.atlas-harness/log.jsonl`에서 후보별 결과를 Markdown 표로 냄
+
+## 오프라인 HTML 지도
+
+```
+repo-atlas build <repo> --out atlas-data.json --report report.json   # 색인
+repo-atlas validate atlas-data.json                                  # 검사. 오류가 있으면 종료 코드 1
+repo-atlas pack atlas-data.json --out repo-atlas.html                # 네트워크 없이 열리는 HTML 한 파일
+repo-atlas tui atlas-data.json                                       # 터미널에서 보기
+```

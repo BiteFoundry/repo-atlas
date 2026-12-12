@@ -11,7 +11,7 @@
 | 비교 | `repo-atlas diff <파일> [--base <sha>] [--head <sha>]` | 판정, 영향받는 커맨드, 다시 돌릴 테스트. `--format json`은 10장 형식 |
 | 스냅샷 비교 | `repo-atlas diff-data <base 파일> <head 파일> [--format text\|json] [--renames <json>] [--expect refactor]` | 두 파일의 호출 그래프 차이: 함수(`added`, `removed`, `bodyChanged`, `semanticOnly`), 엣지, 커맨드 도달. 종료 코드 0, `--expect refactor` 위반이면 1, 못 읽으면 2 |
 | 스냅샷 비교 (delta) | `repo-atlas diff-data <base 파일> --delta <delta.json> [--format text\|json] [--renames <json>] [--expect refactor]` | head 파일 대신 `repo-atlas update`의 delta를 기준에 적용해 같은 비교를 함. 다른 기준으로 만든 delta면 종료 코드 2 |
-| 개인 작업 공간 | `repo-atlas update <기준 파일> <저장소> --out <delta.json>` | 기준 데이터와 지금 작업 트리의 차이만 담은 delta (12장). `repo-atlas mcp <기준 파일> --delta <delta.json>`이 기준 위에 얹어 답함 |
+| 개인 작업 공간 | `repo-atlas update <기준 파일> <저장소> --out <delta.json>` | Rust와 C/C++ 데이터에서, 기준 데이터와 지금 작업 트리의 차이만 담은 delta (12장). `repo-atlas mcp <기준 파일> --delta <delta.json>`이 기준 위에 얹어 답함 |
 | MCP 서버 | `repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>]`, 여러 데이터는 `repo-atlas mcp --data <이름>=<파일>…` | 에이전트가 쓰는 stdio MCP 서버. 도구 10개 (16장) |
 | 테스트 커버리지 | `repo-atlas ingest-coverage <파일> [--test <ID=PATH>]… [--input <파일\|폴더>] -o <coverage.json>` | 커버리지 사이드카 (14장). `mcp --coverage`가 읽음 |
 | 프로파일, 변경 이력 | `repo-atlas ingest-profile <파일> --input <파일> -o <metrics.json>`, `repo-atlas ingest-history <파일> --input <파일> -o <metrics.json>` | 지표 사이드카 (15장). `mcp --metrics`가 읽음 |
@@ -35,7 +35,7 @@
 | `refs` | 선택 | 호출이 아닌 저장소 심볼(타입, 필드, 전역 변수, 열거자, 매크로)을 어느 함수가 참조하는지의 색인 (17장). C/C++ 추출기가 넣음. 없으면 전과 같고, 화면은 읽지 않음. MCP `atlas_refs`가 읽음 |
 | `noCode` | 선택 | `true`면 `build --no-code`로 만든 본문 없는 데이터: 모든 함수의 `code`가 `""`이고 `signature`와 `metrics`가 대신 있음 (18장). 없으면 전과 같음 |
 | `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
-| `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands` |
+| `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands`, 선택: `tests`(기준 커밋의 테스트 목록), `testCoverage`(테스트 선택을 넓힐 때 쓰는 패키지 목록). 둘 다 7장 |
 | `commits` | 선택 | 기준 이후 머지된 커밋. 오래된 것부터. 없으면 히스토리 띠와 영향 범위 탭이 숨음 |
 | `tests` | 선택 | 테스트 선택에 쓰는 테스트 목록 |
 | `couplings` | 선택 | 호출 그래프에 안 나타나는 데이터 결합 |
@@ -107,7 +107,7 @@
 - `conf`: 타입으로 확정하지 못한 엣지면 `"inferred"`
 - `ctx`는 공용 함수가 전달받은 채널이나 trait 구현에 따라 다음 호출이 달라질 때 사용한다. 예를 들어 호출자의 엣지에 `[{"to":"c0"}]`가 있으면 도착 함수에 `c0`로 들어간다. 그 함수에서 `[{"from":"c0"}]`인 엣지는 따라갈 수 있고 `[{"from":"c1"}]`인 엣지는 제외된다. 이름은 각 함수 안에서만 의미가 있다.
 - 문맥을 모르는 진입점에서는 가능한 경로를 보수적으로 유지한다. `ctx`가 없는 기존 엣지는 그대로 따라가며 도착 함수는 기본 상태에서 시작한다. 같은 함수를 서로 다른 문맥으로 방문할 수 있으므로 순회를 구현할 때는 함수 ID와 문맥을 함께 기록한다.
-- `sites`: 이 엣지의 호출 지점 `[{line, col?, loopDepth?}]`. `from` 함수의 파일 안 위치이고 줄, 칸 순으로 정렬해 겹친 것을 뺌. 위치를 모르면 필드가 없음. `loopDepth`는 그 지점을 감싼 `from` 함수의 루프 수이고 루프 밖이면 없음(Rust 추출기가 넣음). C/C++ 추출기와 Rust 추출기(소스에 적힌 참조에서 나온 `call`, `spawn`, `dyn` 엣지)가 넣고, `diff-data`의 `edges.added`/`removed`와 MCP `atlas_trace`가 그대로 보여 줌. 엣지의 같고 다름은 `(from, to, kind)`로만 보므로 `sites`, `via`, `conf`, `ctx`만 바뀐 엣지는 `diff-data`의 `edgeMetadataChanged`에만 세어짐
+- `sites`: 이 엣지의 호출 지점 `[{line, col?, loopDepth?}]`. `from` 함수의 파일 안 위치이고 줄, 칸 순으로 정렬해 겹친 것을 뺌. 위치를 모르면 필드가 없음. `loopDepth`는 그 지점을 감싼 `from` 함수의 루프 수이고 루프 밖이면 없음(Rust와 C/C++ 추출기가 넣음). C/C++ 추출기와 Rust 추출기(소스에 적힌 참조에서 나온 `call`, `spawn`, `dyn` 엣지)가 넣고, `diff-data`의 `edges.added`/`removed`와 MCP `atlas_trace`가 그대로 보여 줌. 엣지의 같고 다름은 `(from, to, kind)`로만 보므로 `sites`, `via`, `conf`, `ctx`만 바뀐 엣지는 `diff-data`의 `edgeMetadataChanged`에만 세어짐
 - `candidates`: `dyn` 엣지의 호출 지점 하나가 가리키는 동적 디스패치 후보의 수(자신 포함). 1이면 그 지점의 대상이 이것 하나뿐이고, 크면 넓게 추정한 것. 엣지에 지점이 여럿이면 그중 가장 작은 수. C/C++ 추출기가 `sites`가 있는 `dyn` 엣지에만 넣고, 엣지의 같고 다름에는 들지 않음
 - 촌수의 간접 판정은 `chan`, `spawn`, `net`을 건널 때
 
@@ -182,6 +182,7 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 | `edges.removed` | `[{from, to}]` |
 | `commands.added`, `commands.removed` | 커맨드 추가(전체 레코드), 삭제(`id`) |
 | `tests.added`, `tests.modified`, `tests.removed` | 기준 커밋의 `base.tests`에 적용하는 테스트 변경. 추가와 수정은 전체 레코드, 삭제는 식별자 목록 |
+| `testCoverage` | 이 커밋에서 패키지 목록(`TestPackage`, 7장)이 달라졌을 때 그 전체. 없으면 앞 스냅샷의 목록 그대로 |
 
 - 적용 순서: 함수 추가와 수정, 함수 삭제, 엣지 삭제, 엣지 추가, 커맨드 삭제, 커맨드 추가
 - 뷰어는 기준 스냅샷에 커밋 변경분을 차례로 적용해 원하는 커밋의 스냅샷을 만듦. 두 스냅샷의 그래프끼리 비교하므로 소스 텍스트 diff는 쓰지 않음
@@ -189,13 +190,15 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 
 ## 7. 테스트, 데이터 결합, 정책, 화면
 
-**테스트 레코드** `{id?, name, crate, kind?, framework?, entry, entryCtx?, deps?, inputFiles?, since?}`
+**테스트 레코드** `{id?, name, crate, kind?, framework?, entry, entryCtx?, deps?, unresolved?, inputFiles?, since?}`
 
 - `inputFiles`는 Rust 테스트 본문에서 `include_str!("상대경로")`로 직접 읽는 파일을 저장소 루트 기준 경로로 기록한다. 비교 구간에서 이 경로의 내용이 바뀌면 해당 테스트를 선택할 수 있다. `[]`는 수집한 경로가 없다는 뜻이고, 필드 생략은 이 정보를 수집하지 않았다는 뜻이다.
 - Rust 색인에서 `id`는 패키지, Cargo 타깃, 테스트 경로를 담는다. 다른 타깃의 동명 테스트는 서로 다른 레코드를 갖는다.
 - `deps`는 이 테스트가 의존하는 상수·정적 변수(`const`), Serde 타입(`type`), 테스트 전용 헬퍼(`helper`)의 `{id, kind, hash}` 목록이다. 비교 구간에서 지문이 바뀌면 선택 이유에 항목의 종류와 식별자가 나온다. Serde 타입 지문은 타입 전체에 적용된다.
 - `entryCtx`는 특정 진입점에서 이 테스트가 사용할 수 있는 호출 문맥을 `{entry, ctx}`로 기록한다. 하위 프로세스에 넘긴 인자나 구체적인 드라이버 타입을 확인할 수 있으면 해당 경로를 따라간다. 진입점의 문맥을 확인할 수 없으면 가능한 경로를 모두 고려한다.
-- 최상위 `tests`는 마지막 커밋의 테스트 목록이다. 새 히스토리에서는 `base.tests`와 커밋별 변경을 적용해 비교 시점의 진입점과 의존성을 복원한다. 구버전 자료를 그대로 열면 저장 당시의 테스트 목록과 `since`를 사용한다.
+- 최상위 `tests`는 마지막 커밋의 테스트 목록이다. `base.tests`는 기준 커밋의 테스트 목록이고, 히스토리가 커밋별 테스트 변경(`delta.tests`, 6장)을 담을 때만 있다. 새 히스토리에서는 `base.tests`와 커밋별 변경을 적용해 비교 시점의 진입점과 의존성을 복원한다. 구버전 자료를 그대로 열면 저장 당시의 테스트 목록과 `since`를 사용한다.
+- `unresolved`는 이 테스트와 그 헬퍼에서 분석이 따라가지 못한 곳을 적은 문자열 목록이다(예: `"unresolved child-process target"`). 정렬하고 겹친 것을 뺀다. 그런 곳이 없으면 필드가 없다. 이 필드가 있는 테스트는 `entry`가 비어 있어도 `test_entry_empty` 경고를 내지 않는다.
+- `base.testCoverage`와 커밋의 `delta.testCoverage`는 `TestPackage` 레코드 `{name, dir, deps?}`의 목록이다. `name`은 패키지 이름, `dir`은 저장소 루트에서 본 패키지 폴더, `deps`는 그 패키지가 의존하는 패키지 이름(일반, dev 의존성을 정렬하고 겹친 것을 뺀 것). 엔진이 테스트 선택을 넓힐 때, 바뀐 패키지에 의존하는 패키지를 `deps`로 따라간다. `base.testCoverage`는 기준 커밋의 목록이고 `delta.testCoverage`는 그 커밋에서 목록이 달라졌을 때의 전체다. Rust 추출기가 넣고, 없는 데이터는 전과 똑같이 읽힌다.
 - `framework`: C/C++ 시험의 시험 틀(`gtest`, `Catch2`, `doctest`, `ctest`, 또는 `atlas.toml`의 `[cpp] test_macros`에 적은 매크로 이름). Rust 데이터에는 없음
 - `entry`: 테스트가 직접 부르는 함수 `id` 목록. 여기서 바뀐 함수에 닿으면 선택됨
 - `since`: 이 테스트가 추가된 커밋의 `sha`. 그 커밋을 포함하는 비교에서는 "추가된 테스트"로 선택
@@ -230,6 +233,7 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 | 커맨드 | `cmd_field_missing`, `cmd_root_unknown`, `cmd_duplicate`, `cmd_none` |
 | 커밋 | `commit_sha_invalid`, `commit_files_invalid`, `delta_fn_add_exists`, `delta_fn_mod_unknown`, `delta_fn_del_unknown`, `delta_edge_del_unknown`, `delta_cmd_add_exists`, `delta_cmd_del_unknown`, `cmd_root_vanished` |
 | 그 밖 | `test_name_missing`, `test_since_unknown`, `test_entry_unknown`, `coupling_fn_unknown`, `policy_regex_invalid`, `ui_start_cmd_unknown`, `ui_start_fn_unknown` |
+| 참조 색인 | `ref_sym_unknown`: `refs.byFn`의 `sym`이 `refs.symbols`의 범위 밖 (17장). `id`는 그 함수의 id |
 | 상태 차트 | `sc_state_duplicate`, `sc_state_unknown`, `sc_action_duplicate`, `sc_action_unknown`, `sc_fn_unknown`, `sc_test_unknown`, `sc_bug_invalid` (11장) |
 
 경고 (pack은 진행)
@@ -247,9 +251,9 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 
 `line`은 0 이상 4294967295 이하 정수, `files`의 `add`와 `del`은 0 이상 정수. 벗어나면 `fn_line_not_int`, `commit_files_invalid`.
 
-검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힘. `cargo test`가 사례 데이터의 필드를 하나씩 다른 형식의 값으로 바꾸거나 지운 1,089가지 경우로 이 성질을 확인함. `statechart`가 있는 사례 데이터로도 같은 방법의 1,639가지 경우를 확인함.
+검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힘. `cargo test`(`crates/atlas-model/tests/golden_validate.rs`)가 사례 데이터의 필드를 하나씩 다른 형식의 값으로 바꾸거나 지운 모든 경우로 이 성질을 확인함. `statechart`가 있는 사례 데이터로도 같은 방법으로 확인함.
 
-`--format json`은 `{ok, errors, warnings, infos}`이고 `infos`는 알림이 있을 때만 있음. 각 항목은 `{code, where, id, message}`. `where`는 `root`, `base`, `commit <sha>`, `tests`, `couplings`, `policy`, `ui`, `statechart` 중 하나이고, `message`는 사람용 문장이라 바뀔 수 있음.
+`--format json`은 `{ok, errors, warnings, infos}`이고 `infos`는 알림이 있을 때만 있음. 각 항목은 `{code, where, id, message}`. `where`는 `root`, `base`, `commit <sha>`, `tests`, `couplings`, `policy`, `ui`, `statechart`, `refs` 중 하나이고, `message`는 사람용 문장이라 바뀔 수 있음.
 
 ## 9. 크기
 
@@ -312,14 +316,16 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 ## 12. 개인 작업 공간 delta (repo-atlas-delta/1)
 
-공용 기준 데이터(야간 빌드 등) 위에 한 사람의 작업 트리 변경만 얹는 파일. 기준 데이터는 그대로 두고 `repo-atlas mcp <기준 파일> --delta <delta.json>`이 메모리에서 합쳐 답함. atlas-data가 아니므로 `validate`, `pack`, 뷰어는 읽지 않음.
+공용 기준 데이터(야간 빌드 등) 위에 한 사람의 작업 트리 변경만 얹는 파일. Rust와 C/C++ 데이터에서 만든다(기준 데이터의 `repo.lang`을 따르고, 다른 언어의 데이터면 `update는 Rust와 C/C++ 데이터만 지원합니다`로 멈춤). 기준 데이터는 그대로 두고 `repo-atlas mcp <기준 파일> --delta <delta.json>`이 메모리에서 합쳐 답함. atlas-data가 아니므로 `validate`, `pack`, 뷰어는 읽지 않음.
 
-만드는 법: `repo-atlas update <기준 파일> <저장소> --out <delta.json> [--compile-commands <파일>] [--cache-dir <폴더>] [--changed-files <파일|->] [--label <이름>] [--jobs <N>] [--config <atlas.toml>] [--symlinks keep|resolve] [--include-root <폴더>]… [--path-map <from=to>]… [--overlay <폴더>] [--clang-resource-dir <폴더>]`
+만드는 법: `repo-atlas update <기준 파일> <저장소> --out <delta.json> [--compile-commands <파일>] [--cache-dir <폴더>] [--changed-files <파일|->] [--label <이름>] [--jobs <N>] [--config <atlas.toml>] [--symlinks keep|resolve] [--include-root <폴더>]… [--path-map <from=to>]… [--overlay <폴더>] [--clang-resource-dir <폴더>] [--no-ir]`
 
-- 작업 트리를 파싱 캐시로 전체 빌드해(바뀌지 않은 번역 단위는 캐시에서 옴) 기준과 비교함. 빌드 옵션은 기준을 만든 `build`와 같게 줌. 캐시 폴더 기본값도 `build`와 같음
+- C/C++: 작업 트리를 파싱 캐시로 전체 빌드해(바뀌지 않은 번역 단위는 캐시에서 옴) 기준과 비교함. 빌드 옵션은 기준을 만든 `build`와 같게 줌. 캐시 폴더 기본값도 `build`와 같음. `--compile-commands`, `--cache-dir`, `--jobs`, `--symlinks`, `--include-root`, `--path-map`, `--overlay`, `--clang-resource-dir`는 C/C++ 데이터에만 쓰임
+- Rust: 작업 트리를 `build`와 같은 방법(rust-analyzer 색인과 추출)으로 스냅샷 하나로 만들어 기준과 비교함. cargo feature는 기준 데이터의 `index`를 따름
+- `--no-ir`: LLVM IR 2차 컴파일(Mono-IR)을 건너뜀. 기준 데이터를 만든 `build`와 같은 값으로 줌(기준이 `build --no-ir`이면 `update --no-ir`, 아니면 없이). IR이 있고 없음에 따라 간접 호출의 엣지가 달라지므로, 값이 다르면 그 차이가 작업 트리의 변경처럼 delta에 들어감
 - `--changed-files`: 바꾼 파일 목록(한 줄에 하나, 빈 줄과 `#` 줄은 건너뜀, `\`는 `/`로, 앞의 `./`는 뗌). 비교 범위를 줄이지 않고, 색인된 함수가 없는 파일(컴파일 명령에 없는 소스, 문서 등)을 stderr에 `WARN`으로 알릴 뿐
 - 파일은 옆의 임시 파일(`<out>.tmp.<pid>`)에 쓴 뒤 이름을 바꿔 넣으므로 읽는 쪽이 반쯤 쓰인 파일을 보지 않음
-- 출력: delta 경로, 캐시 적중과 파싱 수, `functionsChanged`, `functionsRemoved`, `edgeSourcesChanged`, 걸린 시간
+- 출력: delta 경로, 캐시 적중과 파싱 수(C/C++), `functionsChanged`, `functionsRemoved`, `edgeSourcesChanged`, 걸린 시간
 - 기준이 `noCode: true`면 옵션 없이도 작업 트리 쪽을 같은 방법으로 본문 없이 만들어 비교함(18장). 그래서 바뀌지 않은 함수는 delta에 들어가지 않고, delta의 함수 레코드에도 본문이 없음
 
 | 필드 | 필수 | 내용 |
@@ -333,8 +339,9 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `edges` | 선택 | `{호출자 id: [엣지]}`. 나가는 엣지가 달라진 함수마다 그 함수의 나가는 엣지 전체(4장 형식)로 바꿈. 빈 배열이면 전부 없앰 |
 | `commands` | 선택 | 커맨드 목록이 달라졌을 때 그 전체 |
 | `refs` | 선택 | 참조 색인(17장)이 기준과 달라졌을 때 그 전체. 기준의 `refs`를 통째로 바꾸고, 빈 색인이면 기준의 것을 없앰 |
+| `tests` | 선택 | 최상위 `tests`(7장의 테스트 레코드 목록)가 기준과 달라졌을 때 그 전체. 기준의 `tests`를 통째로 바꾸고, 빈 목록이면 기준의 것을 없앰. 없으면 기준의 `tests` 그대로. v0.3.5에서 더함 |
 
-모르는 필드가 있으면 읽지 않음. 비어 있는 선택 필드는 쓰지 않음.
+모르는 필드가 있으면 읽지 않음. 비어 있는 선택 필드는 쓰지 않음. 그래서 `tests`가 든 delta는 v0.3.5 이상의 repo-atlas만 읽고, v0.3.4 이하는 그 delta를 거부함(`tests`가 없는 delta는 어느 판이든 읽음).
 
 **MCP에서**: `--delta`를 준 서버는 모든 답의 `snapshot.overlay`에 상태를 적음
 
@@ -362,7 +369,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `reg` | 선택 | 등록하거나 정의한 위치 `파일:줄`. 알 때만 |
 | `detail` | 선택 | 사람이 읽는 설명(역할, 등록 문맥 등) |
 
-- 모르는 필드가 있으면 읽지 않음(`unknown_field`, 8장)
+- 모르는 필드가 있으면 읽지 않음(`field_unknown`, 8장)
 - `atlas_impact`는 바꾸는 함수에서 호출자를 거슬러 올라가 닿는 `handlers`를 찾고, 그 접점을 `{kind, name, reg?, viaHandler}`로 답함. `viaHandler`는 닿은 핸들러 함수의 `id`
 
 ## 14. 커버리지 사이드카 (repo-atlas-coverage/1)
@@ -476,7 +483,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `atlas_tests_for` | 한 함수에 닿는 테스트: 정적 도달과 커버리지 사이드카(14장) |
 | `atlas_hotspots` | 먼저 리팩터링할 함수 순위: 정적 복잡도, fan-in, fan-out과 지표 사이드카(15장)의 프로파일, 변경 이력을 가중 합한 점수 |
 | `atlas_refs` | 호출이 아닌 C/C++ 저장소 심볼 하나(타입, 필드, 전역 변수, 열거자, 매크로)를 참조하는 함수 (17장) |
-| `atlas_smells` | 구조에서 드러나는 코드 스멜 일곱 가지: 너무 큰 함수, 허브, 모듈 순환, 중복 본문, 닿지 않는 함수, 전역 상태, 함수를 건너 겹친 루프 |
+| `atlas_smells` | 구조에서 드러나는 코드 스멜 여덟 가지: 너무 큰 함수, 허브, 모듈 순환, 중복 본문, 닿지 않는 함수, 전역 상태, 함수를 건너 겹친 루프, 루프 안의 할당·락·파일 I/O |
 
 **`atlas_hotspots`**
 
@@ -497,7 +504,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **`atlas_smells`**
 
-- 인자(모두 선택): `kind`(아래 일곱 중 하나만), `scope_prefix`(이 경로 아래 파일의 것만), `crate`(한 crate만), `offset`, `limit`
+- 인자(모두 선택): `kind`(아래 여덟 중 하나만), `scope_prefix`(이 경로 아래 파일의 것만), `crate`(한 crate만), `offset`, `limit`
 - 답: `counts`(종류마다 찾은 수), `total`(행 수), `smells`(`offset`, `limit`으로 나눈 행)
 - `smells`의 행: `{kind, severity, score, target, file?, line?, crate?, reason, metrics}`. `severity`는 `high`, `medium`, `low`, `target`은 그 스멜이 가리키는 것(함수 id 등), `reason`은 사람용 문장이라 바뀔 수 있고, `metrics`는 그 판정의 근거가 된 수치
 
@@ -509,9 +516,10 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `duplicate` | 겹치는 함수 묶음. `semHash`와 `semLines`가 있는 C/C++ 함수는 `semLines`가 10 이상일 때만 세고 그 값을 `metrics.activeLines`에 적음: 꺼진 `#ifdef` 분기 탓에 활성 본문이 같아진 스텁이 겹침으로 잡히지 않게 함. `semLines`가 없으면 `lines`가 15 이상인 것 |
 | `unreached` | 어느 커맨드에서도 닿지 않는 함수. 근거로 `metrics`에 `commandCount`(그 함수에 닿는 커맨드 수)와 `reachKind`(어떻게 닿지 않는지)를 적음 |
 | `global_state` | 여러 함수가 함께 쓰는 전역 상태. `Atlas.refs`(17장)가 있으면 그것을 먼저 쓰고, 없으면 `couplings`(7장)와 `surfaces`의 `app_var`(13장)로 대신함 |
-| `nested_loop` | 루프 안에서 직접 부르는(`call`, `conf` 없음) 함수가 자기도 루프를 돌거나 자기를 다시 부르는 곳. 한 단계만 봄. `target`은 부르는 함수, `line`은 그 호출 줄, `metrics`는 `callerLoopDepth`(호출 지점의 `sites[].loopDepth` 중 가장 큰 값), `calleeLoopDepth`(부른 함수의 `loopDepth`, 재귀면 1 이상), `callee`, `callLine`. 두 깊이의 합이 `score`이고 3 이상이면 `high`, 2면 `medium`. 루프는 `for`/`while`/`loop`/`do` 문만 세므로 이터레이터 체인(`.iter().map(…)`)과 중괄호 본문이 없는 Python 루프는 들지 않고, `sites[].loopDepth`가 있는 데이터(Rust)에서만 나옴 |
+| `nested_loop` | 루프 안에서 직접 부르는(`call`, `conf` 없음) 함수가 자기도 루프를 돌거나 자기를 다시 부르는 곳. 한 단계만 봄. `target`은 부르는 함수, `line`은 그 호출 줄, `metrics`는 `callerLoopDepth`(호출 지점의 `sites[].loopDepth` 중 가장 큰 값), `calleeLoopDepth`(부른 함수의 `loopDepth`, 재귀면 1 이상), `callee`, `callLine`. 두 깊이의 합이 `score`이고 3 이상이면 `high`, 2면 `medium`. 루프는 `for`/`while`/`loop`/`do` 문만 세므로 이터레이터 체인(`.iter().map(…)`)과 중괄호 본문이 없는 Python 루프는 들지 않고, `sites[].loopDepth`가 있는 데이터(Rust, C/C++)에서만 나옴 |
+| `loop_hot_op` | 함수 자신의 루프 안에 적힌 힙 할당, 락, 블로킹 파일 I/O. 함수마다 한 행. 엔진이 `Function.code`를 읽어 찾으므로 데이터 형식(`repo-atlas/1`)에 더한 필드가 없고, 본문이 없는 `build --no-code` 데이터에서는 나오지 않음. 언어는 파일 확장자로 정함: `.rs`는 Rust, `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hh`, `.hpp`, `.hxx`는 C/C++, 그 밖은 보지 않음. 찾는 것(주석과 문자열 안은 뺌): Rust는 `alloc`(`.clone(`, `.to_string(`, `.to_owned(`, `format!(`, `vec![`, `Vec::new(`, `Vec::with_capacity(`, `String::new(`, `String::from(`, `Box::new(`), `lock`(`.lock(`, `.try_lock(`), `io`(`File::open(`, `File::create(`, `fs::read(`, `fs::read_to_string(`, `fs::write(`, `OpenOptions::new(`). C/C++는 `alloc`(`malloc(`, `calloc(`, `realloc(`, `strdup(`, 타입 앞의 `new`(placement `new (`는 뺌), `make_shared<`, `make_unique<`), `lock`(`pthread_mutex_lock(`, `pthread_rwlock_rdlock(`, `pthread_rwlock_wrlock(`, `lock_guard<`, `unique_lock<`, `scoped_lock<`, `.lock(`), `io`(`fopen(`, `fread(`, `fwrite(`, `fsync(`, `fdatasync(`). Rust `for`의 머리(`in` 뒤의 식)와 C `for (…)`의 머리는 루프 안으로 치지 않고, `while`의 조건은 침. `line`은 가장 깊은(같으면 가장 앞선) 것의 줄. `metrics`는 `maxLoopDepth`(가장 깊은 것의 루프 수), `count`(찾은 수), `byKind`(`{alloc, lock, io}` 종류별 수), `ops`(깊은 것부터 10개까지 `{kind, op, line, loopDepth}`). `score`는 찾은 것마다 루프 수에 무게(`alloc` 1, `lock`과 `io` 3)를 곱해 더한 값. `maxLoopDepth`가 2 이상이거나 `lock`이나 `io`가 하나라도 있으면 `high`, 아니면 `medium` |
 
-- 판정은 스냅샷의 그래프, 정적 지표(`atlas_hotspots`와 같은 것), `refs`만 보므로 같은 데이터면 같은 답. 사이드카(`--coverage`, `--metrics`)는 읽지 않음
+- 판정은 스냅샷의 그래프, 함수 본문, 정적 지표(`atlas_hotspots`와 같은 것), `refs`만 보므로 같은 데이터면 같은 답. 사이드카(`--coverage`, `--metrics`)는 읽지 않음
 - `unreached`와 `global_state`는 색인한 범위 안에서 본 것: 색인 밖에서 부르거나 참조하는 것은 보이지 않음
 
 **여러 데이터를 한 서버에 (`--data NAME=PATH`)**
@@ -577,7 +585,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `endLine` | 없던 함수는 `line` + 본문 줄 수 - 1. 줄 수 지표가 지우기 전과 같게 남음 |
 
 - `validate`: `noCode: true`이고 `code`가 `""`이면 `hash`의 형식만 봄(5장의 `fn_hash_mismatch`). 그 밖의 검사는 같음
-- MCP: `atlas_symbol`의 `function.signature`와 이름이 겹칠 때의 후보 목록은 저장된 `signature`를, `atlas_hotspots`의 `metrics`는 저장된 `metrics`와 `endLine`을 씀. 본문을 읽지 않는 `atlas_search`, `atlas_trace`, `atlas_impact`, `atlas_tests_for`, `atlas_refs`는 전과 같음
+- MCP: `atlas_symbol`의 `function.signature`와 이름이 겹칠 때의 후보 목록은 저장된 `signature`를, `atlas_hotspots`의 `metrics`는 저장된 `metrics`와 `endLine`을 씀. 본문을 읽지 않는 `atlas_search`, `atlas_trace`, `atlas_impact`, `atlas_tests_for`, `atlas_refs`는 전과 같음. `atlas_smells`의 `loop_hot_op`은 본문을 읽으므로 `counts.loop_hot_op`이 0이고 행이 없음
 - `update`: 기준이 `noCode: true`면 작업 트리 쪽도 같은 방법으로 지운 뒤 비교함 (12장)
 - `pack`, `tui`: 그대로 열리고 코드 칸만 비어 보임. 본문 없는 데이터용 화면은 따로 없음
 - `signature`에는 선언부(매개변수 이름과 타입)가 남음. 파일 단위 의사 함수(Python `<module>`, Tcl `<init>` 등)는 첫 `{` 앞의 최상위 문장이 `signature`에 들어갈 수 있음. `summary`, `doc`, `keywords`, 파일 경로, 함수 이름도 그대로 남으므로 파일 권한은 소스와 같은 기준으로 둘 것

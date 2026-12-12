@@ -183,7 +183,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 
 ### 2.8 C/C++ 저장소
 
-`docs/PLAN-cpp.md`의 C1-1. 추출기는 `crates/atlas-cpp`이고 데이터 형식(`repo-atlas/1`), 검사, 패킹, 화면은 Rust와 같음.
+`docs/archive/PLAN-cpp.md`의 C1-1. 추출기는 `crates/atlas-cpp`이고 데이터 형식(`repo-atlas/1`), 검사, 패킹, 화면은 Rust와 같음.
 
 - `repo-atlas build <폴더>`: 폴더에 `Cargo.toml`이 없고 `compile_commands.json`(폴더나 `build/`)이나 `CMakeLists.txt`가 있으면 C/C++로 만듦. `--lang rust|cpp`로 고르고, `--compile-commands`를 주면 C/C++
 - 준비: libclang(배포판 clang 18의 `libclang-18.so.1`, Windows는 LLVM의 `libclang.dll`, macOS는 `libclang.dylib`). 실행할 때 불러오므로 없으면 C/C++ build만 안내와 함께 멈추고 Rust build는 영향이 없음. 찾지 못하는 곳에 있으면 `LIBCLANG_PATH=<폴더>`
@@ -223,7 +223,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - `summary`, `doc`: clang이 함수나 그 선언에 붙인 주석의 첫 문장과 첫 문단. `///`, `/** */`뿐 아니라 바로 위의 `//`, `/* */` 주석도. Doxygen의 `@brief`는 떼고, `@page`, `@file`처럼 다른 것을 설명하는 블록은 쓰지 않음
 - `code`, `hash`: 정의의 처음(템플릿 머리, 반환 타입)부터 `}`까지에서 공통 들여쓰기를 뺀 것. 해시는 Rust와 같은 해시 v1(`atlas_model::hash::body_hash`)
 - 커맨드: 맨 위 이름공간의 `main`마다 `실행 파일` 그룹의 `BIN` 커맨드(Rust의 실행 파일 커맨드와 같은 꼴). 이름은 그 파일을 소스로 가진 CMake 실행 파일 타깃, 아니면 파일 이름(`src/ninja.cc`면 `ninja`). 파일 이름이 `main`이면 그 파일이 든 폴더 이름(`app/main.cpp`면 `app`). CLI 커맨드(C2-3)의 경로도 같은 이름으로 시작함(C3-2). `atlas.toml`의 `[[commands]]`도 받음
-- HTTP와 gRPC 진입점(C2-4, `crates/atlas-cpp/src/http.rs`, 설계는 `docs/result-cpp2/C2-4-design.md`). 프레임워크는 헤더 위치가 아니라 부른 선언의 한정 이름(`httplib::Server`, `crow::Crow`, `drogon::HttpAppFramework`, `boost::beast::http`)으로 알아봄
+- HTTP와 gRPC 진입점(C2-4, `crates/atlas-cpp/src/http.rs`, 설계는 `docs/archive/result-cpp2/C2-4-design.md`). 프레임워크는 헤더 위치가 아니라 부른 선언의 한정 이름(`httplib::Server`, `crow::Crow`, `drogon::HttpAppFramework`, `boost::beast::http`)으로 알아봄
   - 라우트는 `HTTP API` 그룹 커맨드. id는 `동사 경로`, `label`은 경로, `root`는 핸들러, `reg`는 등록한 곳. Rust의 axum, actix-web 커맨드와 같은 꼴
   - cpp-httplib: `Server`의 `Get`, `Post`, `Put`, `Patch`, `Delete`, `Options`. Crow: `CROW_ROUTE`, `CROW_BP_ROUTE`의 `.methods(…)`(없으면 GET)와 `register_blueprint`로 이은 블루프린트 접두사. 등록하지 않은 블루프린트의 라우트는 넣지 않음. Drogon: `registerHandler`(동사가 없으면 ANY)와 컨트롤러의 `ADD_METHOD_TO`, `METHOD_ADD`(`/이름공간/클래스` 접두사). Boost.Beast: 라우터가 없으므로 `if` 조건에서 `req.target()`(이것으로 만든 지역 변수 포함)을 글자 그대로의 경로와 비교하는 것. 동사는 같은 `&&` 사슬의 `req.method() == verb::x`나 둘레의 `switch (req.method())`의 `case`, 없으면 ANY
   - 경로가 글자 그대로가 아니면(`base + "/x"`) 넣지 않음. 정규식 경로(`R"(/a/(\d+))"`)와 매개변수(`:id`, `<int>`, `{id}`)는 쓴 그대로
@@ -234,7 +234,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 같은 id가 둘 이상이면 모두 넣고, 타깃이 다르면 뒤에 ` (타깃)`, 같은 타깃 안이면 ` #2`를 붙임. 보고서 `adapters.commandCollisions`에 `id 등록1 등록2 …`. 웹 뷰어(데스크톱 앱도 같음)와 터미널 화면은 C/C++ 데이터에서 동사와 경로가 같은 커맨드가 둘 이상이면 커맨드 목록, 커맨드 머리, 함수 상세의 촌수 목록에서 경로 뒤에 핸들러의 타깃을 붙임(`/orders · shop_crow`)
   - `net` 엣지(`conf: inferred`): `httplib::Client`(`ClientImpl`, `SSLClient`)의 `Get`, `Post` 등에 글자 그대로 준 URL의 경로가 라우트와 맞으면 요청한 함수에서 핸들러로. `via`는 `GET /api/orders ⇢`. 생성된 gRPC 스텁(`Stub`, `StubInterface`)의 메서드 호출(`Async`, `PrepareAsync` 접두사는 뗌)은 같은 이름의 서비스 메서드로, `via`는 `gRPC 서비스.메서드 ⇢`. 맞는 라우트가 없으면 `adapters.unmatchedRequests`
   - 스텁 인터페이스가 생성된 코드나 제외 경로에 있어도 가상 호출이면 저장소 안의 override로 `dyn` 엣지가 감
-- 시험, 공개 API, 신호 처리기(C2-2, `crates/atlas-cpp/src/tests_api.rs`, 설계는 `docs/result-cpp2/C2-2-design.md`)
+- 시험, 공개 API, 신호 처리기(C2-2, `crates/atlas-cpp/src/tests_api.rs`, 설계는 `docs/archive/result-cpp2/C2-2-design.md`)
   - 시험은 등록하는 식으로 찾음. gtest는 `MakeAndRegisterTestInfo`(`TEST`, `TEST_F`), `AddTestPattern`과 `AddTestSuiteInstantiation`(`TEST_P`, 이름 `접두사/묶음.이름/*`), `TypeParameterizedTest::Register`(`TYPED_TEST`, `TYPED_TEST_P`, 이름 `접두사/묶음/*.이름`). Catch2는 이름공간 범위의 `Catch::AutoReg`, doctest는 `regTest`. 인스턴스가 없는 `TEST_P`와 `TYPED_TEST_P`는 시험이 아님
   - `[cpp] test_macros = ["MY_TEST"]`: 저장소가 스스로 만든 시험 매크로. 그 매크로가 쓴 이름공간 범위 변수가 저장소 함수를 가리키면 그 함수가 시험 본문이고, 변수 초기값의 첫 문자열이 이름. gtest, Catch2, doctest는 이 설정 없이 찾음
   - ctest: 빌드 폴더의 `CTestTestfile.cmake`(`subdirs`로 이어진 것까지)의 `add_test`. 시험 틀의 시험이 없는 시험 프로그램이면 그 `main`에서 시작하는 시험 하나, 시험이 아닌 프로그램(같은 실행 파일을 옵션을 주어 돌림)이면 `entry`가 그 `main`. 시험 틀의 시험이 있는 프로그램은 따로 적지 않음
@@ -247,7 +247,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
     - 공개 헤더의 내보내는 클래스(기본 visibility나 `dllexport`가 붙거나, `class`와 이름 사이에 매크로를 쓴 클래스)의 public 멤버 함수
   - 공개 헤더: 설치 규칙이 있는 CMake 프로젝트는 File API `installers`가 설치하는 파일과 폴더의 헤더. 설치 규칙이 없으면 `include/` 아래 헤더. CMake가 아닌 저장소는 visibility 규칙만 씀
   - 신호 처리기: 저장소 밖의 `signal`, `bsd_signal`, `sigset`, `sigaction`에 넘긴 저장소 함수. `sigaction`은 같은 함수에서 그 호출 앞의 마지막 `변수.sa_handler`나 `변수.sa_sigaction` 대입으로 처리기를 정함. `내부 트리거` 그룹의 `SIGNAL` 커맨드(Rust의 타이머처럼 저장소 안에 부르는 곳 없이 시작하는 코드), `label`은 `이름 (SIGINT, SIGTERM)`, `reg`는 처음 등록한 곳. 등록은 호출이 아니라 엣지가 없음
-- C3-5에서 더한 진입점 모양(`docs/result-cpp3/C3-5.md`)
+- C3-5에서 더한 진입점 모양(`docs/archive/result-cpp3/C3-5.md`)
   - 저장소 안에 둔 헤더 전용 라이브러리(`crates/atlas-cpp/src/vendored.rs`): 맨 위 이름공간 `CLI`, `cxxopts`, `crow`, `httplib`이 그 라이브러리의 표시 클래스와 메서드 본문(`CLI::App::add_subcommand`, `cxxopts::Options::parse_positional`, `crow::Crow::route_dynamic`, `httplib::Server::set_mount_point`)을 저장소 파일에 가지면, 그 이름공간의 함수는 설치된 라이브러리처럼 그래프에 넣지 않고 핸들러도 되지 않음. 경로가 아니라 이름으로 봄. 표시가 공개 헤더(위 "공개 헤더"의 규칙)에 있으면 그 저장소의 라이브러리라서 그대로 넣음
   - CLI: `std::map`, `std::unordered_map`(multi 포함) 이름 표를 `find`, `at`, `count`, `contains`, `[]`로 찾는 것. 매크로가 쓴 표 원소(X-macro, 초기값 안에서 `#include`하는 `.def` 파일)는 펼친 것으로 읽고 `reg`는 펼친 곳(`.def` 파일의 줄, 목록 매크로를 쓴 줄). `argv[2]` 이후의 비교는 그 둘레나 같은 `&&`에서 앞 자리(`argv[1]` … `argv[n-1]`)와 비교한 낱말이 경로 앞부분. 선언 뒤에 대입한 낱말 변수(`cmd = argv[1];`). noreturn으로 선언한 함수(`[[noreturn]]`, `__attribute__((noreturn))`, `_Noreturn`)를 부르거나 `throw`로 끝나는 가지는 `exit`처럼 끝나고 그 호출은 핸들러가 아님. CLI11 하위 명령을 앱을 받는 함수(`void add_x(CLI::App &app)`)나 하위 명령을 돌려주는 함수에서 정의하는 것
   - HTTP: Boost.Beast의 `||`로 묶은 경로, 둘레 `if (req.method() == verb::x)`의 동사, 이른 반환(`if (req.method() != verb::x) return …;`은 블록의 나머지에 동사를 주고, `if (req.target() != "/x") return …;`은 블록의 나머지를 라우트 `/x`로 함. 핸들러는 나머지가 부르는 저장소 함수 하나), 경로 표(`kRoutes.find(std::string(req.target()))`, 원소의 문자열과 비교하는 반복문. `reg`는 원소의 줄). 이름으로 넘긴 대체 응답 함수(`set_error_handler(on_error)`, `CROW_CATCHALL_ROUTE(app)(handler)`)는 `FALLBACK *` 커맨드(람다는 전처럼 보고만 함). `crow::Blueprint`를 상속한 클래스의 생성자가 `*this`에 단 라우트(접두사는 기반 초기화의 인자). gRPC 비동기 서버: 생성된 `WithAsyncMethod_X`의 `RequestX`를 부르는 저장소 함수가 `gRPC 서비스.메서드` 커맨드의 루트, `reg`는 그 호출
@@ -390,7 +390,7 @@ JSON 객체 하나. 최상위 키는 `actions`, `variables`, `invariants`만 쓰
 - 호출 엣지: 무작위 50개 수동 확인 정확도 95% 이상
   - 표본: `node scripts/watch.mjs --edge-sample`이 감시 대상 넷의 엣지 전부에서 고정 seed(20261125, mulberry32)로 50개를 뽑고, 대상과 종류마다 층화 표본(call 8, dyn 4, mw 4, spawn과 chan과 net은 전부)도 뽑아 `edge-sample.json`에 씀. 엣지마다 부르는 함수에서 불리는 함수 이름이 나오는 줄을 붙임
   - 판정: 사람이 그 줄과 둘레 코드를 읽음. call은 그 자리의 호출(또는 값으로 넘긴 함수)이 그 함수로 풀리는지, 조건 라벨은 같은 종류의 모든 호출 지점을 감싼 공통 분기인지, spawn은 그 호출이 spawn 인자 안인지, chan과 net은 보내는 쪽과 받는 쪽이 같은 메시지 타입이나 같은 RPC인지, mw는 핸들러가 그 미들웨어가 감싼 라우터에 있는지. dyn은 그 자리의 trait 호출이 그 구현으로 바로 갈 수 있는 값이 프로그램 안에 있는지를 봄. `Arc<T>`, `&T` 같은 전달용 구현을 거쳐서만 닿는 구현은 "건너뜀", 닿을 수 없으면 "틀림"
-  - 결과와 판정 이유는 `docs/RESULT-rust-10-edges.md`
+  - 결과와 판정 이유는 `docs/archive/RESULT-rust-10-edges.md`
   - 엣지 규칙 중 정확도 때문에 둔 것: 부르는 함수의 crate와 구현의 crate를 함께 담는 프로그램이 없으면(어느 workspace 패키지도 두 crate에 모두 의존하지 않으면, `cargo metadata`의 일반 의존성 기준) 그 구현으로 dyn 엣지를 잇지 않음. `#[cfg(test)] mod tests;`로 다른 파일에 둔 시험 모듈의 함수도 그래프에서 뺌
 - 미해결 호출 비율과 inferred 엣지 비율을 보고서에 명시
   - 호출식: syn이 찾은 함수 호출과 메서드 호출(`f(…)`, `x.m(…)`) 중 그래프 함수 안에 있는 것. 매크로 인자 안은 syn이 풀지 않아 세지 않음. SCIP가 함수가 아닌 것으로 푸는 것(`Some(x)`, 튜플 구조체 만들기)은 호출이 아니라 뺌. 보고서 `callSites`에 나눠 셈: `workspace`(색인에 정의가 있는 workspace 함수), `external`(다른 crate와 std), `local`(변수나 인자에 담은 클로저와 함수 값), `noSymbol`, `noDefinition`, `noDefinitionDerived`
@@ -498,7 +498,7 @@ node scripts/watch.mjs --reuse --edge-sample  # 엣지 확인용 표본을 <out>
 
 ### 7.6 큰 저장소 측정
 
-감시(7장 앞부분)와 따로, 색인에 10분 안팎이 드는 큰 저장소에서 단계마다 시간과 최대 메모리를 잰다. 결과는 `docs/RESULT-rust-10.md`(10-3, uv)와 `docs/RESULT-rust-11.md`(11-3, qdrant).
+감시(7장 앞부분)와 따로, 색인에 10분 안팎이 드는 큰 저장소에서 단계마다 시간과 최대 메모리를 잰다. 결과는 `docs/archive/RESULT-rust-10.md`(10-3, uv)와 `docs/archive/RESULT-rust-11.md`(11-3, qdrant).
 
 | 파일 | 내용 |
 |---|---|
@@ -523,7 +523,7 @@ node scripts/scale-real.mjs --work ~/scale --target uv --steps build --features 
 - jobs: history 단계와 같은 커밋을 `--jobs N`으로 만들어 `history-jN.json`에 쓰고, `--jobs 1`의 `history.json`과 바이트 단위로 같은지 적음. rust-analyzer가 N개 동시에 뜨므로 메모리도 N배 가까이 듦
 - index: `rust-analyzer scip`을 설정마다 돌려(`--index <a,b>`로 고름) SCIP을 만들고 `build --scip`으로 데이터와 보고서(`data-index-<설정>.report.json`)를 만든 뒤, 기본 설정과 함수, 엣지, 커맨드, 테스트 수와 한쪽에만 있는 엣지 수를 견줌. 설정은 `--config-path`로 주는 LSP 설정 JSON(`default`, `no-test`, `no-build-scripts`, `no-test-no-build-scripts`)과 `--num-threads 8`(`threads-8`)
 - `--config-path`에서 rust-analyzer 1.99.1의 `scip`이 따르는 것과 따르지 않는 것: `cfg.setTest: false`는 따름. `cargo.buildScripts.enable: false`와 `procMacro.enable: false`는 따르지 않음(SCIP이 바이트 단위로 같음). 빌드 스크립트는 `cargo.buildScripts.overrideCommand: ["true"]`(아무것도 내지 않는 명령)로만 끌 수 있음
-- `repo-atlas build`는 이 설정을 쓰지 않음. qdrant에서 재 보니 데이터를 그대로 두고 빨라지는 설정이 없었음. `--num-threads`는 같은 시간, `setTest: false`는 21% 빠르지만 테스트가 모두 빠지고, 빌드 스크립트를 끄면 빌드된 target에서는 같은 시간이고 빈 target에서만 33% 빠르지만 proc-macro가 펼친 함수와 엣지가 빠짐. `scip` 시간의 90%는 rust-analyzer가 한 스레드로 SCIP을 쓰는 구간(`docs/RESULT-rust-11.md`의 11-3 절 7장)
+- `repo-atlas build`는 이 설정을 쓰지 않음. qdrant에서 재 보니 데이터를 그대로 두고 빨라지는 설정이 없었음. `--num-threads`는 같은 시간, `setTest: false`는 21% 빠르지만 테스트가 모두 빠지고, 빌드 스크립트를 끄면 빌드된 target에서는 같은 시간이고 빈 target에서만 33% 빠르지만 proc-macro가 펼친 함수와 엣지가 빠짐. `scip` 시간의 90%는 rust-analyzer가 한 스레드로 SCIP을 쓰는 구간(`docs/archive/RESULT-rust-11.md`의 11-3 절 7장)
 
 ### 7.7 C/C++ 대상 (C3-3)
 
@@ -554,7 +554,7 @@ node scripts/scale-real.mjs --work ~/scale --target uv --steps build --features 
 - `watch-report.md`: 요약 표와 대상별 표는 Rust 대상과 같은 꼴. 그 아래 "C/C++ 정답 대조"(대상마다 함수, 엣지, 커맨드, 시험, 공개 API, 신호 처리기, 라우트, 간접 엣지, 호출 표본의 찾음/정답)와 "C/C++ 시간과 메모리"(받기, 빌드 준비, 파싱, 합치기, build 전체, 프로세스 수, 본 프로세스, 파싱 프로세스 합, 최대 메모리, 한도, 부하). Rust 대상의 "시간" 표에도 최대 메모리와 부하 칸이 있음
 - `--lang rust`나 `--lang cpp`로 한 언어의 대상만 돌림
 
-준비: libclang 18(`LIBCLANG_PATH`), cmake, ninja, bear(lz4), curl이 configure에서 찾는 OpenSSL, zlib, zstd, libpsl, nghttp2의 개발 헤더. 큰 저장소 둘의 측정값과 줄인 것은 `docs/result-cpp3/C3-3.md`.
+준비: libclang 18(`LIBCLANG_PATH`), cmake, ninja, bear(lz4), curl이 configure에서 찾는 OpenSSL, zlib, zstd, libpsl, nghttp2의 개발 헤더. 큰 저장소 둘의 측정값과 줄인 것은 `docs/archive/result-cpp3/C3-3.md`.
 
 ### 7.8 컴파일러로 직접 호출 대조
 

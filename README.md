@@ -1,6 +1,6 @@
 # Repo Atlas
 
-Rust 저장소의 외부 커맨드별 E2E 경로, 촌수, 커밋별 diff와 영향 범위를 오프라인 HTML 하나로 보여 주는 지도. 예시 데이터는 가상의 저장소 strata이고, `repo-atlas build`로 실제 저장소의 데이터를 만든다.
+Rust와 C/C++ 저장소(Go, Python, TypeScript/JavaScript, Tcl 추출기도 있음)의 정적 호출 그래프를 만들어 외부 커맨드별 E2E 경로, 촌수, 커밋별 diff와 영향 범위를 보여 주는 지도. 같은 데이터를 오프라인 HTML 하나, 터미널(`tui`), 데스크톱 앱으로 보고, 에이전트는 MCP 서버(`repo-atlas mcp`)로 읽으며, `atlas-harness`가 그 데이터로 리팩터링·성능 최적화 에이전트를 돌린다. 예시 데이터는 가상의 저장소 strata이고, `repo-atlas build`로 실제 저장소의 데이터를 만든다.
 
 ## 사용법
 
@@ -8,13 +8,13 @@ Rust 저장소의 외부 커맨드별 E2E 경로, 촌수, 커밋별 diff와 영�
 
 ```
 git clone https://github.com/Shinick-Han/repo-atlas.git && cd repo-atlas
-cargo build --release                 # target/release/repo-atlas (뷰어와 글꼴이 실행 파일 안에 들어감)
+cargo build --release                 # target/release/repo-atlas (뷰어와 글꼴이 실행 파일 안에 들어감), target/release/atlas-harness
 ```
 
 - Rust는 `rust-toolchain.toml`이 1.99.1로 고정하고, `rust-analyzer`와 `rust-src` 컴포넌트를 함께 받는다. 다른 폴더에서 쓰려면 `rustup component add rust-analyzer`로 PATH에 `rust-analyzer`가 있게 한다
 - 지도로 만들 저장소는 `cargo check --all-targets`가 통과해야 한다. build.rs가 코드를 만드는 저장소(prost, tonic)는 그 도구(`protoc` 등)도 있어야 한다
 - 메모리와 시간: rust-analyzer 색인이 거의 전부다. Rust 59만 줄(uv, qdrant)에서 커밋 하나에 6~10분, 메모리 7~9GB. 감시 대상 같은 작은 저장소(mdBook, tokio-console 등)는 20~40초
-- C/C++ 저장소는 libclang(배포판 clang 18의 `libclang-18.so.1`)이 있어야 하고, CMake 저장소는 `cmake`(ninja가 있으면 씀)도. Makefile 저장소는 `bear -- make`로 `compile_commands.json`을 만들어 둔다
+- C/C++ 저장소는 libclang(배포판 clang 18의 `libclang-18.so.1`)이 있어야 하고, 기본으로 하는 Mono-IR(LLVM IR에서 템플릿·람다 호출을 되찾음)에 `clang`과 `clang++`이 PATH에 있어야 한다(`--no-ir`이면 없어도 됨). CMake 저장소는 `cmake`(ninja가 있으면 씀)도. Makefile 저장소는 `bear -- make`로 `compile_commands.json`을 만들어 둔다
 
 ### 2. 내 저장소의 지도 만들기
 
@@ -27,15 +27,15 @@ cargo build --release                 # target/release/repo-atlas (뷰어와 글
 - `pack`이 만든 HTML 하나를 브라우저로 연다. 네트워크 없이 열리고 외부 요청을 하지 않는다. 파일만 건네면 다른 사람도 볼 수 있음
 - 같은 저장소를 다시 만들 때 색인을 다시 하지 않으려면, 한 번 만든 SCIP 파일을 `--scip <파일>`로 준다(`rust-analyzer scip <폴더> --output <파일>`로 만듦)
 - 기본이 아닌 cargo feature 아래 코드도 보려면 `--features a,b`, `--all-features`, `--no-default-features`. 어떤 feature로 색인했는지 데이터에 남음
-- C/C++ 저장소: 폴더에 `Cargo.toml`이 없고 `compile_commands.json`(폴더나 `build/`)이나 `CMakeLists.txt`가 있으면 같은 `build`가 libclang으로 만든다(`--lang cpp`로 정할 수도 있음). 컴파일 명령이 없으면 CMake를 임시 폴더에 configure만 하고, 타깃은 CMake의 실행 파일과 라이브러리. 지금은 함수, 직접 호출, 가상 호출(`dyn`), `main`마다 실행 파일 커맨드까지. 자세한 것은 `docs/BUILD-GUIDE.md` 2.8
+- C/C++ 저장소: 폴더에 `Cargo.toml`이 없고 `compile_commands.json`(폴더나 `build/`)이나 `CMakeLists.txt`가 있으면 같은 `build`가 libclang으로 만든다(`--lang cpp`로 정할 수도 있음). 컴파일 명령이 없으면 CMake를 임시 폴더에 configure만 하고, 타깃은 CMake의 실행 파일과 라이브러리. 만드는 것: 직접 호출, 가상 호출(`dyn`), 간접 호출(함수 포인터와 그 표, 콜백, `std::function`, 스레드, 큐), Mono-IR로 되찾은 템플릿·람다 호출, 암시적 소멸자 호출, 진입점 어댑터(HTTP, gRPC, CLI, 시험, 공개 API, `main`마다 실행 파일 커맨드), 비호출 참조 색인(`refs`), 함수의 `semHash`/`semLines`/`depHash`, 호출 지점의 `loopDepth`. 자세한 것은 `docs/BUILD-GUIDE.md` 2.8
 - 진입점을 자동으로 찾는 프레임워크: axum, actix-web, tonic(단항과 스트리밍 RPC), clap(빌더와 derive), MCP 서버(직접 만든 JSON-RPC의 `tools/call`과 `#[serde(tag = "method")]` enum, rmcp `#[tool]`과 손으로 만든 `ToolRoute`, `with_async_tool`), wasm_bindgen, 주기 작업(타이머 루프), 실행 파일의 `main`. 다른 프레임워크(warp, rocket, poem 등)를 쓰면 커맨드가 비어 보이므로 아래 `atlas.toml`의 `[[commands]]`로 진입점을 직접 적는다
 
 #### C/C++ 저장소
 
-필요한 것은 libclang, 그리고 CMake 저장소는 `cmake`(ninja가 있으면 씀), CMake가 아닌 저장소는 `compile_commands.json`이다. Makefile 저장소는 `bear -- make`로 이 파일을 만들어 `--compile-commands`로 준다. 같은 `build` 명령이 폴더를 보고 C/C++로 만든다.
+필요한 것은 libclang과 `clang`/`clang++`(Mono-IR용, `--no-ir`이면 없어도 됨), 그리고 CMake 저장소는 `cmake`(ninja가 있으면 씀), CMake가 아닌 저장소는 `compile_commands.json`이다. Makefile 저장소는 `bear -- make`로 이 파일을 만들어 `--compile-commands`로 준다. 같은 `build` 명령이 폴더를 보고 C/C++로 만든다.
 
 ```
-# Linux (Ubuntu): apt install libclang-18-dev cmake ninja-build
+# Linux (Ubuntu): apt install libclang-18-dev clang cmake ninja-build
 ./target/release/repo-atlas build ~/src/mycpp --out mycpp.json
 bear -- make && ./target/release/repo-atlas build . --compile-commands compile_commands.json --out mycpp.json
 
@@ -70,7 +70,7 @@ repo-atlas build . --no-code --out mycpp.json
 - `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함
 - `build --shard K/N --cache-dir <폴더>`: 번역 단위 중 `i % N == K`인 조각만 파싱해 캐시에 넣고 끝남(`0 <= K < N`). 데이터를 쓰지 않고 검사도 하지 않으며, `--report`를 주면 보고서만 씀. 모든 조각이 같은 `--cache-dir`과 같은 빌드 옵션을 써야 하고, 마지막의 평소 `build --cache-dir <폴더>`가 캐시에서 읽어 데이터를 만듦. `--no-cache`, 히스토리 옵션(`--append`, `--commits`, `--last`), C/C++가 아닌 언어와는 함께 쓸 수 없음
 - `build --no-code`: 모든 함수의 `code`를 비우고 선언부(`signature`), 정적 지표(`metrics`), 본문 해시(`hash`)만 남김. 모든 언어에서 되고, 언어 브리지를 합친 뒤에 지움. `validate`, `pack`, `diff`, `mcp`(시그니처와 hotspots 지표 포함)는 그대로 되고, `pack`의 화면과 `tui`는 코드 칸이 비어 보임. 이 데이터를 기준으로 한 `update`는 delta도 본문 없이 만듦. 함수 이름, 선언부, 요약, 파일 경로는 남으므로 접근이 제한된 저장소의 데이터는 파일 권한을 소스와 같은 범위로 두고(예: `chmod 640`), 파싱 캐시 폴더(`--cache-dir`)에는 본문이 그대로 있으니 같은 권한으로 둠. 형식은 `docs/DATA-SCHEMA.md` 18장
-- `build --no-ir` / `update --no-ir`: C/C++에서 LLVM Mono-IR 방출과 스캔을 건너뛰어 람다·템플릿 간접 호출 좁히기 대신 빠른 AST 인덱싱을 선택함. 보고서에 `irComplete: false`가 기록되고 캐시 키가 기본 빌드와 분리되므로 `update`는 기준 빌드와 같은 값으로 줌
+- `build --no-ir` / `update --no-ir`: Rust와 C/C++의 히스토리 없는 빌드에서 LLVM IR 2차 컴파일(Mono-IR)을 건너뛰는 빠른 색인. 히스토리 옵션(`--commits`, `--last`, `--append`)과는 함께 쓸 수 없음. C/C++는 람다·템플릿 간접 호출을 좁히지 않고, 보고서에 `irComplete: false`가 기록되며 캐시 키가 기본 빌드와 분리됨. IR이 있고 없음에 따라 간접 호출 엣지가 달라지므로 `update`에는 기준 데이터를 만든 `build`와 같은 값을 줌
 
 ### 3. `atlas.toml` (선택)
 
@@ -176,13 +176,14 @@ cargo build --release
 - `build --append <파일> [--to <커밋>]`: 히스토리가 있는 데이터에 마지막 커밋 뒤 first-parent 커밋만 색인해 붙임(CI용). 결과는 `--commits`로 한 번에 만든 것과 같음. `--out`이 없으면 그 파일을 고쳐 씀. 거부하는 경우와 새 커밋이 없을 때는 `docs/BUILD-GUIDE.md` 2.7
 - `build --statechart <폴더>`: TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 `trace.json`으로 상태 차트를 넣고, 구현 함수가 없거나 어느 커맨드에서도 닿지 않는 action을 보고함. 데이터만 있으면 `build --data <파일> --statechart <폴더>`. 화면에 `상태 차트` 탭이 생김(같은 두 상태 사이 전이는 서로 다른 쪽으로 휘어 그림). 형식은 `docs/BUILD-GUIDE.md` 4장
 - `build --features <a,b>`, `--all-features`, `--no-default-features`: 이 cargo feature로 색인함(옵션이 없으면 기본 feature). rust-analyzer와 그것이 빌드 스크립트에 돌리는 `cargo check`에 넘기고, 데이터의 `index`와 보고서, 요약에 적음. `atlas.toml`의 `[index]`로도 주고 명령줄이 앞섬. 히스토리와 `--append`도 같은 설정으로 색인하고, `--append`는 기존 데이터와 설정이 다르면 거부함(`docs/BUILD-GUIDE.md` 2.7)
-- `build <폴더> --lang cpp`, `--compile-commands <파일>`: C/C++ 저장소에서 만듦(`--lang`이 없으면 폴더를 보고 고름). `--jobs <N>`은 번역 단위를 나눠 파싱할 프로세스 수(기본 코어 수, 8까지). `atlas.toml`의 `[cpp]`에 `compile_commands`, `cmake_args`, `build_dir`, `exclude`. 히스토리 옵션(`--commits`, `--last`, `--append`)은 Rust와 같고 커밋마다 필요할 때만 configure함. 파싱 결과 캐시(`--cache-dir`, `--no-cache`)로 바뀌지 않은 번역 단위는 다시 파싱하지 않음. `diff`는 C/C++ 데이터에서 ctest 명령을 보임. `--scip`, feature 옵션은 받지 않음. `docs/BUILD-GUIDE.md` 2.8
+- `build <폴더> --lang cpp`, `--compile-commands <파일>`: C/C++ 저장소에서 만듦(`--lang`이 없으면 폴더를 보고 고름). `--jobs <N>`은 번역 단위를 나눠 파싱할 프로세스 수(기본 코어 수, 16까지). `atlas.toml`의 `[cpp]`에 `compile_commands`, `cmake_args`, `build_dir`, `exclude`. 히스토리 옵션(`--commits`, `--last`, `--append`)은 Rust와 같고 커밋마다 필요할 때만 configure함. 파싱 결과 캐시(`--cache-dir`, `--no-cache`)로 바뀌지 않은 번역 단위는 다시 파싱하지 않음. `diff`는 C/C++ 데이터에서 ctest 명령을 보임. `--scip`, feature 옵션은 받지 않음. `docs/BUILD-GUIDE.md` 2.8
 - `build --no-code`, `build --shard K/N`, `cdb generate|audit`: 본문 없는 데이터, 캐시를 나눠 채우기, `compile_commands.json` 만들기와 점검. 위 "C/C++ 저장소"
+- `update <기준 파일> <저장소> --out <delta.json>`: 기준 데이터와 지금 작업 트리의 차이만 담은 delta를 만듦. Rust와 C/C++ 데이터에서 되고(기준 데이터의 언어를 따름), `--no-ir`는 기준을 만든 `build`와 같은 값으로 줌. `mcp --delta`와 `diff-data --delta`가 읽음. 형식은 `docs/DATA-SCHEMA.md` 12장
 - `build --jobs <N>`: 히스토리(`--commits`, `--last`, `--append`)에서 커밋 N개를 동시에 색인함(기본 1). 커밋마다 따로 색인하므로 결과는 같고, rust-analyzer가 N개 떠서 메모리도 N배(uv에서 하나에 약 7GB). 히스토리용 임시 worktree는 대상 저장소의 target 폴더를 같이 써서 의존성의 빌드 스크립트와 proc-macro를 커밋마다 다시 빌드하지 않음
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
 - `tui <파일>`: 터미널 화면. 왼쪽부터 커맨드 목록, 가운데 칸(호출 트리 또는 영향 범위), 선택한 함수(촌수, 경로, 호출하는 곳과 대상, 바뀐 코드, 코드). 웹 화면처럼 마지막 커밋을 바로 앞 커밋과 비교한 상태로 열림. `r`로 비교할 커밋을 고르고, `o`로 같은 커맨드, 함수, 비교 구간의 웹 화면(그래프 지도)을 브라우저로 엶(처음 한 번 임시 폴더에 패킹함, `BROWSER`로 브라우저 지정). 키보드로만 다루고, 폭이 110칸보다 좁으면 한 칸씩 보임. `?`로 키 목록. 비교 구간을 바꾸면(히스토리에서 고르기, `[` `]`, `d`) 계산은 다른 스레드에서 하고, 그동안 머리줄에 "계산 중"이 보이며 다른 키도 받음. 계산 중에 구간을 또 바꾸면 새 계산을 바로 시작하고 앞 계산은 다음 단계에서 멈춤. 계산 중에 옮긴 커서(커맨드 목록, 트리, 함수 칸, 영향 범위)는 결과가 와도 같은 커맨드, 경로, 링크에 남음. 데이터에 상태 차트가 있으면 `s`로 상태, 전이와 구현 함수, 구현 함수가 없는 action, 버그 경로를 봄. 전이나 함수에서 Enter를 누르면 구현 함수를 가장 많이 품은 커맨드의 호출 트리로 가고, 그 전이의 구현 함수에 `[action]` 표시가 붙음
-- `node scripts/watch.mjs`: 공개 Rust 저장소 넷(`watch/targets.json`)을 고정한 커밋에서 `build`로 돌리고 수치를 `watch/baseline.json`과 비교함. 종료 코드는 0 기준 안, 1 바뀐 수치, 2 오류. `--update`로 기준을 다시 씀. CI는 `.github/workflows/watch.yml`(손으로 돌릴 때만). 자세한 것은 `docs/BUILD-GUIDE.md` 7장
+- `node scripts/watch.mjs`: 공개 저장소 아홉(`watch/targets.json`. Rust 넷: mdbook, rust-playground, tokio-console, rustypaste. C/C++ 다섯: lz4, leveldb, ninja, curl, rocksdb)을 고정한 커밋에서 `build`로 돌리고 수치를 `watch/baseline.json`과 비교함. 종료 코드는 0 기준 안, 1 바뀐 수치, 2 오류. `--update`로 기준을 다시 씀. CI는 `.github/workflows/watch.yml`(손으로 돌릴 때만). 자세한 것은 `docs/BUILD-GUIDE.md` 7장
 - `pack --template viewer/template.html`: 실행 파일 안의 뷰어 대신 저장소의 템플릿과 `viewer/dist/`를 씀. 템플릿을 고친 뒤 다시 빌드하지 않고 확인할 때
 
 뷰어(`viewer/template.html`, `viewer/dist/`)와 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
@@ -194,10 +195,29 @@ cargo build --release
 ./target/release/repo-atlas mcp --data main=a.json --data rel=b.json         # 여러 데이터를 이름 붙여 한 서버에
 ```
 
-- stdio MCP 서버(한 줄에 JSON-RPC 메시지 하나). 도구는 읽기 전용 10개: `atlas_search`(함수 찾기), `atlas_trace`(호출자, 피호출자, 커맨드에서의 경로), `atlas_symbol`(함수 레코드), `atlas_graph_diff`(두 데이터의 그래프 차이), `atlas_coverage`(그래프 합계와 풀리지 않은 호출), `atlas_impact`(바꿀 때 닿는 범위와 위험 점수), `atlas_tests_for`(닿는 테스트), `atlas_hotspots`(먼저 리팩터링할 함수 순위), `atlas_refs`(타입, 필드, 전역 변수, 열거자, 매크로를 참조하는 함수), `atlas_smells`(구조적 코드 스멜 여섯 가지)
+- stdio MCP 서버(한 줄에 JSON-RPC 메시지 하나). 도구는 읽기 전용 10개: `atlas_search`(함수 찾기), `atlas_trace`(호출자, 피호출자, 커맨드에서의 경로), `atlas_symbol`(함수 레코드), `atlas_graph_diff`(두 데이터의 그래프 차이), `atlas_coverage`(그래프 합계와 풀리지 않은 호출), `atlas_impact`(바꿀 때 닿는 범위와 위험 점수), `atlas_tests_for`(닿는 테스트), `atlas_hotspots`(먼저 리팩터링할 함수 순위), `atlas_refs`(타입, 필드, 전역 변수, 열거자, 매크로를 참조하는 함수), `atlas_smells`(구조적 코드 스멜 여덟 가지: `god_function`, `hub`, `module_cycle`, `duplicate`, `unreached`, `global_state`, `nested_loop`, `loop_hot_op`)
 - 선택 파일: `--report`(빌드 보고서), `--delta`(`update`가 만든 개인 작업 공간), `--coverage`(`ingest-coverage`), `--metrics`(`ingest-profile`, `ingest-history`). 파일이 바뀌면 다음 호출부터 다시 읽음
 - `--data NAME=PATH`를 되풀이하면 데이터마다 슬롯이 생김. 도구의 `snapshot` 인자로 슬롯을 고르고(없으면 첫 슬롯), 답의 `snapshot.name`이 답한 슬롯을 말함. 사이드카 옵션은 첫 슬롯에만 적용되고, `atlas_graph_diff`는 `baseSnapshot`, `headSnapshot`으로 두 슬롯을 비교함
 - 도구별 인자와 답, 사이드카 형식은 `docs/DATA-SCHEMA.md` 12~17장
+
+### atlas-harness (리팩터링·성능 에이전트 하네스)
+
+```
+./target/release/atlas-harness triage myrepo.json --mode struct                         # 후보 큐를 JSON으로
+./target/release/atlas-harness triage myrepo.json --mode perf --metrics metrics.json --exclude-prefix vendor/
+./target/release/atlas-harness run ~/src/myrepo --mode struct --agent claude --atlas myrepo.json
+./target/release/atlas-harness run ~/src/myrepo --mode perf --agent codex --model <이름> --bench-bin mybin
+./target/release/atlas-harness run ~/src/myrepo --mode struct --agent-cmd "my-agent --stdin"
+./target/release/atlas-harness run ~/src/myrepo --mode struct --agent claude --resume   # 끊긴 실행을 이어서
+./target/release/atlas-harness report ~/src/myrepo                                      # 마지막 실행의 결과 표
+```
+
+- `triage <atlas.json> --mode struct|perf [--metrics <metrics.json>] [--limit <N>] [--exclude-prefix <경로>]…`: 고칠 후보 함수를 골라 JSON으로 냄. `struct`는 `god_function`, `hub`, `duplicate` 스멜과 hotspot 상위, `perf`는 프로파일 상위 함수(`--metrics`: `repo-atlas ingest-profile`이 만든 사이드카)와 `nested_loop`, `loop_hot_op` 스멜. `--limit` 기본 10
+- `run <저장소> --mode struct|perf --agent claude|codex|agy [--model <이름>] [--atlas <atlas.json>] [--resume]`: 후보마다 git worktree에서 에이전트를 돌리고 게이트 넷을 통과한 변경만 커밋함. 저장소의 작업 트리는 건드리지 않음. `--atlas`가 없으면 `--atlas-cmd`(기본 `repo-atlas build .`)로 만듦. 대상은 cargo workspace, 또는 `repo.lang`이 `c`나 `cpp`인 데이터의 CMake 저장소
+- `--agent claude|codex`는 그 worktree의 기준 데이터로 `repo-atlas mcp`를 에이전트에 붙여 띄움(`repo-atlas`가 PATH에 있어야 함). `agy`는 MCP 없이 프롬프트 파일을 읽게 함. 다른 에이전트나 직접 만든 래퍼는 `--agent-cmd "<명령>"`: 셸(`sh -c`, Windows는 `cmd /C`)로 worktree에서 실행하고 프롬프트를 표준 입력으로 줌. `--agent`와 `--agent-cmd`는 하나만 줌
+- `--resume`: `<저장소>/.atlas-harness/log.jsonl`의 마지막 실행을 그 worktree에서 이어 감. 이미 끝난 후보(커밋됨, 마지막 게이트인 전체 테스트와 그래프 비교에서 실패, 시도 횟수를 다 씀)는 건너뜀
+- `run`의 그 밖 옵션: `--max-attempts`(기본 3), `--target <함수 id>`, `--readonly-prefix`, `--test-cmd`, `--extra-check`. `--mode perf`는 `--bench-bin`(hyperfine), `--bench-cmd`, C/C++의 `--gbench`(google/benchmark) 중 하나로 고치기 전후를 재고, `--min-speedup-pct`(기본 5)만큼 빨라지지 않은 변경은 버림
+- `report <저장소|log.jsonl> [--run <branch>]`: 실행 기록에서 후보별 표(시도 수, 결과, 커밋이나 실패한 게이트, 속도 향상, 메모리, 걸린 시간)와 요약을 Markdown으로 냄. `--run`이 없으면 마지막 실행
 
 ## 데스크톱 앱 (`desktop/`)
 
@@ -239,6 +259,11 @@ cargo build --release --manifest-path desktop/Cargo.toml
 - `scripts/build-viewer.sh`를 다시 돌려 `viewer/dist/`가 그대로인지
 - `cargo test`가 보는 것: 해시 사례(`fixtures/hash`), 검사 코드별 사례(`fixtures/validate`), 모든 fixture의 정답 파일(스냅샷, 비교, 검색), 검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힌다는 성질, CLI 종료 코드와 출력
 - `node scripts/golden.mjs --check`: 뷰어의 엔진(`viewer/dist/`)이 낸 결과가 정답 파일과 같은지
+- oracle: 방금 빌드한 `repo-atlas`로 이 저장소 자신의 데이터를 만들고(추출이 60초를 넘으면 실패) `node scripts/oracle.mjs`가 rustc MIR의 workspace 직접 호출이 그 데이터의 엣지에 모두 있는지 대조함
+
+CI는 `.github/workflows/ci.yml`(PR과 `main` 푸시): Linux에서 `check.sh`, 라이선스 고지 확인, `scripts/eval_ab.test.py`. Windows에서 `cargo test --workspace`. macOS(`macos-14`)에서 `repo-atlas`와 `atlas-harness`의 릴리스 빌드. Linux에서 `check-desktop.sh`.
+
+릴리스는 `.github/workflows/release.yml`: `vX.Y.Z` 태그를 푸시하면 `repo-atlas`와 `atlas-harness`를 담은 아카이브 셋(`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`)을 GitHub Release에 올림. Linux 실행 파일은 `ubuntu-22.04`에서 빌드하므로 glibc 2.35 이상에서 돎. 손으로 돌리면(`workflow_dispatch`) 게시 없이 아카이브만 만듦.
 
 ## 라이선스 고지
 
@@ -278,7 +303,7 @@ python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.js
 - `--report`(C/C++ `build --report`)를 주면 단계별 시간, 번역 단위당 파싱 시간(`msPerTu`), 빌드의 최대 메모리도 적음
 - 한 줄 요약과 JSON을 냄. `--out`이 없으면 JSON은 stdout, 요약은 stderr. Python 3 표준 라이브러리만 씀. 종료 코드 2는 서버를 못 띄웠거나 답이 끊긴 것
 
-`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌. `--features <a,b>`는 모든 `build`에 같은 feature 옵션을 넘기고 결과를 따로 씀(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3(uv)과 `docs/RESULT-rust-11.md`의 11-3(qdrant)
+`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌. `--features <a,b>`는 모든 `build`에 같은 feature 옵션을 넘기고 결과를 따로 씀(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/archive/RESULT-rust-10.md`의 10-3(uv)과 `docs/archive/RESULT-rust-11.md`의 11-3(qdrant)
 
 ## 폴더
 
@@ -288,8 +313,13 @@ python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.js
 | `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색, 그래프 지도에 그릴 것(400개에서 자르기, crate로 접기). 정답 파일을 쓰는 example |
 | `crates/atlas-layout` | 그래프 지도의 계층 배치: 층, 교차 줄이기, crate 영역 열, 엣지 경로 |
 | `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, actix-web, tonic 단항과 스트리밍, clap, wasm_bindgen, 주기 작업 TIMER)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
-| `crates/atlas-cpp` | C/C++ 추출: 컴파일 명령 찾기와 CMake configure, CMake File API 타깃, libclang으로 함수, 직접 호출, 가상 호출, 본문과 해시, `main` 커맨드 |
+| `crates/atlas-cpp` | C/C++ 추출: 컴파일 명령 찾기와 CMake configure, CMake File API 타깃, libclang으로 함수, 직접·가상·간접 호출, LLVM Mono-IR로 되찾는 템플릿·람다 호출, 암시적 소멸자, 진입점 어댑터(HTTP, gRPC, CLI, 시험, 공개 API, `main`), 비호출 참조(`refs`), `semHash`/`semLines`/`depHash`, 호출 지점의 `loopDepth`, 파싱 캐시와 히스토리, Python·Tcl 다리 |
+| `crates/atlas-go` | Go 추출(tree-sitter-go) |
+| `crates/atlas-py` | Python 추출 |
+| `crates/atlas-tcl` | Tcl 추출 |
+| `crates/atlas-ts` | TypeScript, JavaScript 추출 |
 | `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `diff-data`, `tui`, `pack`, `mcp`, `update`, `gate`, `cdb`, `ingest-coverage`, `ingest-profile`, `ingest-history` |
+| `crates/atlas-harness` | `atlas-harness` 실행 파일: 후보 큐(`triage`), worktree에서 에이전트를 돌리고 게이트를 통과한 변경만 커밋(`run`), 실행 결과 표(`report`) |
 | `crates/atlas-pack` | 오프라인 HTML 한 장 만들기(뷰어, 엔진, 데이터, 글꼴). `pack`과 데스크톱 앱이 같이 씀 |
 | `crates/atlas-tui` | 터미널 화면(ratatui). 키 입력별 화면 정답 파일은 `tests/screens/`, 다시 쓰기는 `UPDATE_SCREENS=1 cargo test -p atlas-tui` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
@@ -325,6 +355,8 @@ python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.js
 | `scripts/watch.mjs`, `watch/` | 실제 저장소 감시: 대상 목록, 기준 수치, 비교 스크립트 |
 | `scripts/scale-real.mjs` | 큰 실제 저장소의 단계별 시간과 메모리 측정 |
 | `scripts/eval_perf.py` | MCP 서버의 시작 시간, 메모리, 도구별 지연 시간과 데이터 크기 측정 |
+| `.github/workflows/ci.yml` | PR과 `main` 푸시의 CI: Linux `check.sh`, Windows 시험, macOS 빌드, 데스크톱 확인 |
+| `.github/workflows/release.yml` | 태그 푸시로 Linux, Windows, macOS 실행 파일 아카이브를 만들어 GitHub Release에 올림 |
 | `.github/workflows/watch.yml` | 실제 저장소 감시 CI(손으로 돌릴 때만) |
 | `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1, 본문은 `vendor/fonts/OFL.txt`) |
 | `CHANGELOG.md` | 릴리스별 변경 내역과 호환성 안내 |
@@ -334,7 +366,7 @@ python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.js
 | `docs/BUILD-GUIDE.md` | 실제 저장소로 만드는 방법 |
 | `docs/OS-SUPPORT.md` | 지원 OS와 플랫폼별 참고 |
 | `docs/AGENT-PROMPT.md` | MCP `instructions`를 전달하지 않는 하네스의 에이전트에 붙여 넣는 프롬프트: 도구 선택, 답을 읽는 규칙, 리팩터링 검증 순서 |
-| `docs/skill-draft/` | 에이전트 스킬 초안(`repo-atlas/SKILL.md`): MCP 서버 띄우기, 리팩터링 순서, 해석 규칙, HTML 지도 명령 |
+| `docs/skills/repo-atlas/` | 에이전트 스킬(`SKILL.md`): MCP 서버 띄우기, 리팩터링 순서, 해석 규칙, `atlas-harness`, HTML 지도 명령 |
 | `docs/archive/` | 과거 개발 단계별 계획·결과·RCA 기록 |
 
 ## 템플릿을 고치면서 보기
