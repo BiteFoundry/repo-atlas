@@ -88,58 +88,8 @@ pub(crate) fn main_command(flow: &mut Flow<'_, '_>, stmt: &ast::StmtIf) {
 pub(crate) fn decorated<'a>(flow: &mut Flow<'a, '_>, def: &'a ast::StmtFunctionDef) {
     for decorator in &def.decorator_list {
         let offset = decorator.range.start().into();
-        let (expr, args) = match &decorator.expression {
-            Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
-            expr => (expr, None),
-        };
-        let argument = args.and_then(|a| a.args.first()).and_then(literal);
-        if let Expr::Attribute(attr) = expr {
-            let name = def.name.as_str();
-            let base = match flow.from.strip_suffix("<module>") {
-                Some(prefix) => prefix.into(),
-                None => format!("{}.", flow.from),
-            };
-            let target = Value::Known(format!("{base}{name}"));
-            let method = attr.attr.as_str();
-            if method == "command"
-                && (is_name(&attr.value, "group")
-                    || matches!(flow.value(expr).bare(), Value::External(module, name) if module == "click" && name == "command"))
-            {
-                let label = argument.unwrap_or(name);
-                command(flow, "CLI", "CLI", label, offset, &target);
-            }
-            if let Some(route) = argument.filter(|route| route.starts_with('/'))
-                && (is_name(&attr.value, "app")
-                    || matches!(flow.value(&attr.value).bare(), Value::Foreign(module, _) if matches!(module.as_str(), "fastapi" | "flask")))
-            {
-                let methods = args.and_then(|a| a.find_keyword("methods"));
-                if method == "route"
-                    && let Some(kw) = methods
-                {
-                    let elements = match &kw.value {
-                        Expr::List(v) => Some(&v.elts),
-                        Expr::Tuple(v) => Some(&v.elts),
-                        Expr::Set(v) => Some(&v.elts),
-                        _ => None,
-                    };
-                    let verbs = elements.and_then(|elts| {
-                        elts.iter()
-                            .map(|e| literal(e).map(str::to_ascii_uppercase))
-                            .collect::<Option<std::collections::BTreeSet<_>>>()
-                    });
-                    if let Some(verbs) = verbs {
-                        for verb in verbs {
-                            command(flow, "HTTP API", &verb, route, offset, &target);
-                        }
-                    } else {
-                        command(flow, "HTTP API", "ANY", route, offset, &target);
-                    }
-                } else if let Some(verb) = http_verb(method) {
-                    command(flow, "HTTP API", verb, route, offset, &target);
-                }
-            }
-        }
         let decorator = &decorator.expression;
+        register_decorator(flow, def.name.as_str(), decorator, offset);
         if matches!(decorator, Expr::Call(_)) {
             flow.visit_expr(decorator);
         } else {
@@ -151,6 +101,70 @@ pub(crate) fn decorated<'a>(flow: &mut Flow<'a, '_>, def: &'a ast::StmtFunctionD
                 Some("decorator"),
             );
         }
+    }
+}
+
+fn register_decorator(flow: &mut Flow<'_, '_>, name: &str, decorator: &Expr, offset: usize) {
+    let (expr, args) = match decorator {
+        Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
+        expr => (expr, None),
+    };
+    let argument = args.and_then(|a| a.args.first()).and_then(literal);
+    if let Expr::Attribute(attr) = expr {
+        let base = match flow.from.strip_suffix("<module>") {
+            Some(prefix) => prefix.into(),
+            None => format!("{}.", flow.from),
+        };
+        let target = Value::Known(format!("{base}{name}"));
+        let method = attr.attr.as_str();
+        if method == "command"
+            && (is_name(&attr.value, "group")
+                || matches!(flow.value(expr).bare(), Value::External(module, name) if module == "click" && name == "command"))
+        {
+            let label = argument.unwrap_or(name);
+            command(flow, "CLI", "CLI", label, offset, &target);
+        }
+        if let Some(route) = argument.filter(|route| route.starts_with('/'))
+            && (is_name(&attr.value, "app")
+                || matches!(flow.value(&attr.value).bare(), Value::Foreign(module, _) if matches!(module.as_str(), "fastapi" | "flask")))
+        {
+            let methods = args.and_then(|a| a.find_keyword("methods"));
+            register_route(flow, method, methods, route, offset, &target);
+        }
+    }
+}
+
+fn register_route(
+    flow: &mut Flow<'_, '_>,
+    method: &str,
+    methods: Option<&ast::Keyword>,
+    route: &str,
+    offset: usize,
+    target: &Value,
+) {
+    if method == "route"
+        && let Some(kw) = methods
+    {
+        let elements = match &kw.value {
+            Expr::List(v) => Some(&v.elts),
+            Expr::Tuple(v) => Some(&v.elts),
+            Expr::Set(v) => Some(&v.elts),
+            _ => None,
+        };
+        let verbs = elements.and_then(|elts| {
+            elts.iter()
+                .map(|e| literal(e).map(str::to_ascii_uppercase))
+                .collect::<Option<std::collections::BTreeSet<_>>>()
+        });
+        if let Some(verbs) = verbs {
+            for verb in verbs {
+                command(flow, "HTTP API", &verb, route, offset, target);
+            }
+        } else {
+            command(flow, "HTTP API", "ANY", route, offset, target);
+        }
+    } else if let Some(verb) = http_verb(method) {
+        command(flow, "HTTP API", verb, route, offset, target);
     }
 }
 
