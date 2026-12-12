@@ -99,58 +99,40 @@ impl<'a> Writer<'a> {
             }
         }
     }
-    fn functions(&mut self, list: &'a [Function]) {
-        self.num(list.len() as u64);
+    fn function_column(&mut self, list: &'a [Function], write: impl Fn(&mut Self, &'a Function)) {
         for f in list {
-            self.s(&f.id);
+            write(self, f);
         }
-        for f in list {
-            self.opt(f.symbol.as_deref());
-        }
-        for f in list {
-            self.s(&f.krate);
-        }
-        for f in list {
-            self.s(&f.name);
-        }
-        for f in list {
-            self.s(&f.file);
-        }
-        for f in list {
-            self.num(u64::from(f.line));
-        }
-        for f in list {
-            self.opt(f.summary.as_deref());
-        }
-        for f in list {
-            match &f.keywords {
-                None => self.num(0),
-                Some(k) => {
-                    self.num(k.len() as u64 + 1);
-                    for w in k {
-                        self.s(w);
-                    }
+    }
+    fn keywords(&mut self, f: &'a Function) {
+        match &f.keywords {
+            None => self.num(0),
+            Some(k) => {
+                self.num(k.len() as u64 + 1);
+                for w in k {
+                    self.s(w);
                 }
             }
         }
-        for f in list {
-            self.num(f.code.len() as u64);
-        }
-        for f in list {
-            self.s(&f.hash);
-        }
-        for f in list {
-            self.num(f.hub.as_ref().map_or(0, |h| h.callers + 1));
-        }
-        for f in list {
-            self.opt(f.note.as_deref());
-        }
-        for f in list {
-            self.opt(f.doc.as_deref());
-        }
-        for f in list {
-            self.opt(f.lib_trait.as_deref());
-        }
+    }
+    fn functions(&mut self, list: &'a [Function]) {
+        self.num(list.len() as u64);
+        self.function_column(list, |w, f| w.s(&f.id));
+        self.function_column(list, |w, f| w.opt(f.symbol.as_deref()));
+        self.function_column(list, |w, f| w.s(&f.krate));
+        self.function_column(list, |w, f| w.s(&f.name));
+        self.function_column(list, |w, f| w.s(&f.file));
+        self.function_column(list, |w, f| w.num(u64::from(f.line)));
+        self.function_column(list, |w, f| w.opt(f.summary.as_deref()));
+        self.function_column(list, Self::keywords);
+        self.function_column(list, |w, f| w.num(f.code.len() as u64));
+        self.function_column(list, |w, f| w.s(&f.hash));
+        self.function_column(list, |w, f| {
+            w.num(f.hub.as_ref().map_or(0, |h| h.callers + 1))
+        });
+        self.function_column(list, |w, f| w.opt(f.note.as_deref()));
+        self.function_column(list, |w, f| w.opt(f.doc.as_deref()));
+        self.function_column(list, |w, f| w.opt(f.lib_trait.as_deref()));
     }
     fn edges(&mut self, list: &'a [Edge]) {
         self.num(list.len() as u64);
@@ -458,70 +440,66 @@ impl<'b> Reader<'b> {
     ) -> Result<Vec<T>, PackError> {
         (0..n).map(|_| f(self)).collect()
     }
-    fn functions(&mut self) -> Result<Vec<Function>, PackError> {
-        let n = self.len()?;
-        let ids = self.column(n, Self::s)?;
-        let symbols = self.column(n, Self::opt)?;
-        let crates = self.column(n, Self::s)?;
-        let names = self.column(n, Self::s)?;
-        let files = self.column(n, Self::s)?;
-        let lines = self.column(n, |r| {
-            u32::try_from(r.num()?).map_err(|_| PackError::Bad("line"))
-        })?;
-        let summaries = self.column(n, Self::opt)?;
-        let keywords = self.column(n, |r| match r.num()? {
+    fn keywords(&mut self) -> Result<Option<Vec<String>>, PackError> {
+        match self.num()? {
             0 => Ok(None),
-            k => r
+            k => self
                 .column(
                     usize::try_from(k - 1).map_err(|_| PackError::Bad("keywords"))?,
                     Self::s,
                 )
                 .map(Some),
-        })?;
+        }
+    }
+    fn code_lengths(&mut self, n: usize) -> Result<(), PackError> {
         let lens = self.column(n, |r| {
             u32::try_from(r.num()?).map_err(|_| PackError::Bad("code length"))
         })?;
         self.code_lens.extend(&lens);
-        let hashes = self.column(n, Self::s)?;
-        let hubs = self.column(n, |r| {
-            Ok(r.num()?.checked_sub(1).map(|callers| Hub { callers }))
-        })?;
-        let notes = self.column(n, Self::opt)?;
-        let docs = self.column(n, Self::opt)?;
-        let lib_traits = self.column(n, Self::opt)?;
+        Ok(())
+    }
+    fn functions(&mut self) -> Result<Vec<Function>, PackError> {
+        let n = self.len()?;
+        let mut ids = self.column(n, Self::s)?.into_iter();
+        let mut symbols = self.column(n, Self::opt)?.into_iter();
+        let mut crates = self.column(n, Self::s)?.into_iter();
+        let mut names = self.column(n, Self::s)?.into_iter();
+        let mut files = self.column(n, Self::s)?.into_iter();
+        let mut lines = self
+            .column(n, |r| {
+                u32::try_from(r.num()?).map_err(|_| PackError::Bad("line"))
+            })?
+            .into_iter();
+        let mut summaries = self.column(n, Self::opt)?.into_iter();
+        let mut keywords = self.column(n, Self::keywords)?.into_iter();
+        self.code_lengths(n)?;
+        let mut hashes = self.column(n, Self::s)?.into_iter();
+        let mut hubs = self
+            .column(n, |r| {
+                Ok(r.num()?.checked_sub(1).map(|callers| Hub { callers }))
+            })?
+            .into_iter();
+        let mut notes = self.column(n, Self::opt)?.into_iter();
+        let mut docs = self.column(n, Self::opt)?.into_iter();
+        let mut lib_traits = self.column(n, Self::opt)?.into_iter();
         let mut out = Vec::with_capacity(n);
-        let mut cols = (
-            ids.into_iter(),
-            symbols.into_iter(),
-            crates.into_iter(),
-            names.into_iter(),
-            files.into_iter(),
-            lines.into_iter(),
-            summaries.into_iter(),
-            keywords.into_iter(),
-            hashes.into_iter(),
-            hubs.into_iter(),
-            notes.into_iter(),
-            docs.into_iter(),
-            lib_traits.into_iter(),
-        );
         for _ in 0..n {
             let next = || PackError::Bad("column");
             out.push(Function {
-                id: cols.0.next().ok_or_else(next)?,
-                symbol: cols.1.next().ok_or_else(next)?,
-                krate: cols.2.next().ok_or_else(next)?,
-                name: cols.3.next().ok_or_else(next)?,
-                file: cols.4.next().ok_or_else(next)?,
-                line: cols.5.next().ok_or_else(next)?,
-                summary: cols.6.next().ok_or_else(next)?,
-                keywords: cols.7.next().ok_or_else(next)?,
-                doc: cols.11.next().ok_or_else(next)?,
+                id: ids.next().ok_or_else(next)?,
+                symbol: symbols.next().ok_or_else(next)?,
+                krate: crates.next().ok_or_else(next)?,
+                name: names.next().ok_or_else(next)?,
+                file: files.next().ok_or_else(next)?,
+                line: lines.next().ok_or_else(next)?,
+                summary: summaries.next().ok_or_else(next)?,
+                keywords: keywords.next().ok_or_else(next)?,
+                doc: docs.next().ok_or_else(next)?,
                 code: String::new(),
-                hash: cols.8.next().ok_or_else(next)?,
-                hub: cols.9.next().ok_or_else(next)?,
-                note: cols.10.next().ok_or_else(next)?,
-                lib_trait: cols.12.next().ok_or_else(next)?,
+                hash: hashes.next().ok_or_else(next)?,
+                hub: hubs.next().ok_or_else(next)?,
+                note: notes.next().ok_or_else(next)?,
+                lib_trait: lib_traits.next().ok_or_else(next)?,
                 // Viewer-unused refactoring metadata is intentionally omitted from packed bundles.
                 end_line: None,
                 unresolved_calls: None,
@@ -616,6 +594,41 @@ impl<'b> Reader<'b> {
             _ => Err(PackError::Bad("list flag")),
         }
     }
+    fn commit_lists(&mut self, c: &mut Commit) -> Result<(), PackError> {
+        let added = self.maybe(Self::functions)?;
+        let modified = self.maybe(Self::functions)?;
+        let edges = self.maybe(Self::edges)?;
+        let commands = self.maybe(Self::commands)?;
+        if added.is_none() && modified.is_none() && edges.is_none() && commands.is_none() {
+            return Ok(());
+        }
+        // the JSON part kept each list's parent wherever a list was there
+        let d = c
+            .delta
+            .as_mut()
+            .ok_or(PackError::Bad("list without a delta"))?;
+        if added.is_some() || modified.is_some() {
+            let fx = d
+                .functions
+                .as_mut()
+                .ok_or(PackError::Bad("functions without a delta"))?;
+            fx.added = added;
+            fx.modified = modified;
+        }
+        if edges.is_some() {
+            d.edges
+                .as_mut()
+                .ok_or(PackError::Bad("edges without a delta"))?
+                .added = edges;
+        }
+        if commands.is_some() {
+            d.commands
+                .as_mut()
+                .ok_or(PackError::Bad("commands without a delta"))?
+                .added = commands;
+        }
+        Ok(())
+    }
 }
 
 /// The atlas from its structure part, with empty code bodies, and each function's code length in
@@ -652,38 +665,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Atlas, Vec<u32>), PackError> {
     atlas.base.edges = r.edges()?;
     atlas.base.commands = r.commands()?;
     for c in atlas.commits.iter_mut().flatten() {
-        let added = r.maybe(Reader::functions)?;
-        let modified = r.maybe(Reader::functions)?;
-        let edges = r.maybe(Reader::edges)?;
-        let commands = r.maybe(Reader::commands)?;
-        if added.is_none() && modified.is_none() && edges.is_none() && commands.is_none() {
-            continue;
-        }
-        // the JSON part kept each list's parent wherever a list was there
-        let d = c
-            .delta
-            .as_mut()
-            .ok_or(PackError::Bad("list without a delta"))?;
-        if added.is_some() || modified.is_some() {
-            let fx = d
-                .functions
-                .as_mut()
-                .ok_or(PackError::Bad("functions without a delta"))?;
-            fx.added = added;
-            fx.modified = modified;
-        }
-        if edges.is_some() {
-            d.edges
-                .as_mut()
-                .ok_or(PackError::Bad("edges without a delta"))?
-                .added = edges;
-        }
-        if commands.is_some() {
-            d.commands
-                .as_mut()
-                .ok_or(PackError::Bad("commands without a delta"))?
-                .added = commands;
-        }
+        r.commit_lists(c)?;
     }
     if r.at != bytes.len() {
         return Err(PackError::Bad("bytes left over"));
