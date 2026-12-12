@@ -1,0 +1,386 @@
+use crate::parse::Sites;
+use crate::{Built, cache, cli, http, indirect, parse, tests_api};
+use indexmap::IndexMap;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::time::Instant;
+
+/// One timed build phase in [`BuildReport::timings`] (B4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseTiming {
+    pub phase: String,
+    pub wall_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+}
+
+/// Numbers about the result, for judging its quality (BUILD-GUIDE 2.8).
+/// A translation unit whose IR emission was skipped or failed (A6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IrSkipped {
+    pub unit: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_input: Option<atlas_common::source_input::SourceInput>,
+    /// `cpp`, or `c` when every translation unit is C
+    pub lang: String,
+    /// the compile commands file read
+    pub compile_commands: String,
+    /// the build folder CMake configured, when it did
+    pub cmake_build_dir: Option<String>,
+    /// `cmake` (File API of the build folder), `cmake-configure` (File API of a configure-only
+    /// run into a temporary folder, for compile commands made outside; C3-2) or `folders` (top
+    /// folders)
+    pub targets_from: String,
+    /// why the targets are the top folders although the repository is a CMake project
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets_note: Option<String>,
+    pub targets: usize,
+    pub translation_units: usize,
+    /// compile commands of files outside the repository or excluded, not parsed
+    pub skipped_units: usize,
+    /// processes that parsed
+    pub jobs: usize,
+    /// units libclang could not parse at all
+    pub failed_units: Vec<String>,
+    /// units with error diagnostics (their functions are still read)
+    pub units_with_errors: usize,
+    pub units_with_ir: usize,
+    /// Units eligible for IR emission (succeeded, failed, or skipped due to errors).
+    pub ir_eligible_units: usize,
+    /// Units skipped from IR emission because of AST errors or missing includes.
+    pub ir_skipped_for_errors: usize,
+    /// Distinct selected targets with a successful IR unit.
+    pub targets_collected: usize,
+    /// Uncapped count of units whose IR emission failed.
+    pub ir_error_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ir_errors: Vec<String>,
+    /// Units whose IR emission was skipped due to errors (capped at 50).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ir_skipped: Vec<IrSkipped>,
+    /// Every eligible unit succeeded (including a clean build with no eligible units).
+    /// AST failures or errors leave eligibility unknown and make this false.
+    pub ir_complete: bool,
+    /// Error/fatal diagnostics broken down by category (A6).
+    #[serde(skip_serializing_if = "parse::ErrorCategories::is_empty")]
+    pub error_categories: parse::ErrorCategories,
+    /// the first error messages, `unit: file:line: message`
+    pub errors: Vec<String>,
+    /// files with at least one function
+    pub files: usize,
+    pub functions: usize,
+    /// functions from templates (function templates, members of class templates)
+    pub template_functions: usize,
+    pub edges: IndexMap<String, usize>,
+    pub inferred_edges: usize,
+    /// `inferred_edges` over all edges, to 4 decimals
+    pub inferred_edge_ratio: f64,
+    pub call_sites: CallSites,
+    /// `call_sites.unresolved` over `call_sites.total`, to 4 decimals
+    pub unresolved_call_ratio: f64,
+    /// where the unresolved calls are: `file:line name` (the first 200)
+    pub unresolved_call_sites: Vec<String>,
+    pub commands: usize,
+    pub summary_missing: usize,
+    pub hub_threshold: u64,
+    pub hubs: Vec<String>,
+    /// commands in atlas.toml whose root function does not exist
+    pub config_missing_roots: Vec<String>,
+    /// functions no command reaches
+    pub unreached: usize,
+    /// entry points the adapters found (C2-3 CLI, C2-4 HTTP and gRPC), with Rust's names
+    pub adapters: Adapters,
+    /// tests, FFI API and signal handlers (C2-2)
+    pub tests_api: tests_api::Report,
+    /// indirect edges (C2-1)
+    pub indirect: indirect::Report,
+    /// what the parse cache did (C3-1); none without a cache
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<cache::Stats>,
+    /// Operator expressions whose read/write classification remained unresolved in macros (C1).
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub refs_op_unknown: usize,
+    /// Per-phase wall clock timings (and Linux VmHWM RSS when available) (B4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timings: Vec<PhaseTiming>,
+    /// Main process peak resident memory in bytes (Linux `/proc/self/status` `VmHWM`) (B4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+    /// Max worker process peak resident memory in bytes (Linux `/proc/self/status` `VmHWM`) (B4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_peak_rss_bytes: Option<u64>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// The report's adapter part, with the field names of the Rust report's `adapters`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adapters {
+    /// HTTP routes (C2-4)
+    pub routes: usize,
+    /// gRPC service methods (C2-4)
+    pub rpcs: usize,
+    /// CLI commands (C2-3)
+    pub subcommands: usize,
+    /// HTTP requests whose path matched no route, gRPC calls that matched no service method
+    pub unmatched_requests: Vec<String>,
+    /// routes and CLI branches handled by code written in place rather than a function
+    pub inline_handlers: Vec<String>,
+    /// commands that got the same id: the id and where each is registered. All are kept
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_collisions: Vec<String>,
+}
+
+impl Adapters {
+    pub(super) fn add_http(&mut self, r: http::AdapterReport) {
+        self.routes += r.routes;
+        self.rpcs += r.rpcs;
+        self.unmatched_requests.extend(r.unmatched_requests);
+        self.inline_handlers.extend(r.inline_handlers);
+        self.command_collisions.extend(r.command_collisions);
+    }
+
+    pub(super) fn add_cli(&mut self, r: cli::Adapters) {
+        self.subcommands += r.subcommands;
+        self.inline_handlers.extend(r.inline_handlers);
+        self.command_collisions.extend(r.command_collisions);
+    }
+}
+
+/// Call expressions in the graph's functions (each translation unit's, summed: a function in a
+/// header counts once per unit that includes it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallSites {
+    pub total: usize,
+    pub repo: usize,
+    pub external: usize,
+    pub indirect: usize,
+    pub dependent: usize,
+    pub unresolved: usize,
+    pub copies: usize,
+    /// conversions and builtin operators written as calls in templates (`char(c)`, `T(x)`,
+    /// `p != nullptr`), no function (C3-2)
+    pub conversions: usize,
+    /// of `unresolved`: member calls on an object of a template parameter's type (C3-2)
+    pub unresolved_type_param: usize,
+}
+
+pub(super) const UNRESOLVED_KEPT: usize = 200;
+pub(super) const ERRORS_KEPT: usize = 20;
+
+pub(super) fn ratio(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    ((part as f64) / (whole as f64) * 10_000.0).round() / 10_000.0
+}
+
+/// Section times of one step on stderr when `ATLAS_CPP_PROFILE` is set (C3-3).
+pub struct Laps {
+    on: Option<(Instant, String)>,
+}
+
+impl Laps {
+    pub fn new(what: &str) -> Self {
+        Self {
+            on: std::env::var_os("ATLAS_CPP_PROFILE").map(|_| (Instant::now(), what.to_string())),
+        }
+    }
+
+    pub fn lap(&mut self, section: &str) {
+        if let Some((t, what)) = &mut self.on {
+            eprintln!("profile {what} {section}={:.4}", t.elapsed().as_secs_f64());
+            *t = Instant::now();
+        }
+    }
+}
+
+/// The peak resident memory (`VmHWM`, in kB) in the text of Linux's `/proc/self/status`, in
+/// bytes (B4).
+pub fn parse_proc_status_vmhwm(text: &str) -> Option<u64> {
+    let rest = text.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+/// This process's peak resident memory in bytes; none where there is no `/proc/self/status`.
+pub(crate) fn current_peak_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_status_vmhwm(&std::fs::read_to_string("/proc/self/status").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// One more entry of [`BuildReport::timings`]: a phase that took `wall`, and the peak memory now.
+pub(super) fn phase(timings: &mut Vec<PhaseTiming>, name: &str, wall: std::time::Duration) {
+    timings.push(PhaseTiming {
+        phase: name.into(),
+        wall_ms: u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
+        peak_rss_bytes: current_peak_rss_bytes(),
+    });
+}
+
+/// The call-site counts and the first unresolved places in the report; the calls at a place
+/// whose line the compiled IR resolved to a repository function (`recovered`) count as
+/// dependent, and the place is not listed.
+pub(super) fn report_sites(
+    report: &mut BuildReport,
+    sites: &Sites,
+    unresolved_at: IndexMap<String, usize>,
+    recovered: &HashSet<(&str, u32)>,
+) {
+    let resolved: usize = unresolved_at
+        .iter()
+        .filter(|(u, _)| label_at(u).is_some_and(|at| recovered.contains(&at)))
+        .map(|(_, n)| n)
+        .sum();
+    let unresolved = sites.unresolved.saturating_sub(resolved);
+    report.call_sites = CallSites {
+        total: sites.total,
+        repo: sites.repo,
+        external: sites.external,
+        indirect: sites.indirect,
+        dependent: sites.dependent + (sites.unresolved - unresolved),
+        unresolved,
+        copies: sites.copies,
+        conversions: sites.conversions,
+        unresolved_type_param: sites.type_param,
+    };
+    report.unresolved_call_ratio = ratio(unresolved, sites.total);
+    report.unresolved_call_sites = unresolved_at
+        .into_keys()
+        .filter(|u| label_at(u).is_none_or(|at| !recovered.contains(&at)))
+        .take(UNRESOLVED_KEPT)
+        .collect();
+}
+
+/// The `file:line` an unresolved place's `file:line name` starts with.
+pub(super) fn label_at(label: &str) -> Option<(&str, u32)> {
+    label.match_indices(' ').find_map(|(i, _)| {
+        let (file, line) = label[..i].rsplit_once(':')?;
+        Some((file, line.parse().ok()?))
+    })
+}
+
+/// The report as lines for people.
+pub fn text(b: &Built) -> String {
+    let r = &b.report;
+    let edges: Vec<String> = r.edges.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    let c = &r.call_sites;
+    let mut s = format!(
+        "{} 번역 단위 {} (건너뜀 {}, 프로세스 {}), 타깃 {} ({}), 컴파일 명령 {}\n",
+        if r.lang == "c" { "C" } else { "C/C++" },
+        r.translation_units,
+        r.skipped_units,
+        r.jobs,
+        r.targets,
+        match r.targets_from.as_str() {
+            "cmake" => "CMake File API",
+            "cmake-configure" => "CMake File API, 임시 폴더 configure",
+            _ => "맨 위 폴더",
+        },
+        r.compile_commands
+    );
+    if r.units_with_ir > 0 || !r.ir_complete {
+        s.push_str(&format!(
+            "IR 번역 단위 {}/{}, 오류 건너뜀 {}, 타깃 {}, 수집 완료 {}\n",
+            r.units_with_ir,
+            r.ir_eligible_units,
+            r.ir_skipped_for_errors,
+            r.targets_collected,
+            r.ir_complete
+        ));
+        if let Some(err) = r.ir_errors.first() {
+            s.push_str(&format!("{err}\n"));
+        }
+    }
+    if let Some(note) = &r.targets_note {
+        s.push_str(&format!("타깃: {note}\n"));
+    }
+    if let Some(input) = &r.source_input {
+        s.push_str(&format!("{input}\n"));
+    }
+    s.push_str(&format!(
+        "파일 {}, 함수 {} (템플릿 {}), 엣지 {} (추론 {}), 커맨드 {}\n",
+        r.files,
+        r.functions,
+        r.template_functions,
+        if edges.is_empty() {
+            "0".into()
+        } else {
+            edges.join(", ")
+        },
+        r.inferred_edges,
+        r.commands
+    ));
+    s.push_str(&format!(
+        "호출 지점 {}: 저장소 {}, 바깥 {}, 포인터와 람다 {}, 템플릿 의존 {}, 못 찾음 {}, 복사와 이동 생성자 {}\n",
+        c.total, c.repo, c.external, c.indirect, c.dependent, c.unresolved, c.copies
+    ));
+    s.push_str(&format!(
+        "요약 없음 {}, 공통 유틸 {} (호출 지점 {} 이상), 커맨드에서 닿지 않는 함수 {}\n",
+        r.summary_missing,
+        r.hubs.len(),
+        r.hub_threshold,
+        r.unreached
+    ));
+    if !r.failed_units.is_empty() {
+        s.push_str(&format!(
+            "파싱하지 못한 번역 단위 {}: {}\n",
+            r.failed_units.len(),
+            r.failed_units.join("; ")
+        ));
+    }
+    if r.units_with_errors > 0 {
+        let cats = &r.error_categories;
+        let cat_note = if !cats.is_empty() {
+            format!(
+                " [헤더 없음 {}, 미선언 {}, 기타 {}]",
+                cats.missing_header, cats.undeclared, cats.other
+            )
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            "오류가 난 번역 단위 {}{cat_note} (함수는 읽음). 처음 것: {}\n",
+            r.units_with_errors,
+            r.errors.first().map_or("", String::as_str)
+        ));
+    }
+    if !r.config_missing_roots.is_empty() {
+        s.push_str(&format!(
+            "atlas.toml 커맨드 중 시작 함수가 없어 뺀 것: {}\n",
+            r.config_missing_roots.join(", ")
+        ));
+    }
+    if let Some(c) = &r.cache {
+        s.push_str(&format!(
+            "파싱 캐시: 캐시에서 {}, 새로 파싱 {} (저장 {}, 저장하지 않음 {})\n",
+            c.hits, c.parsed, c.stored, c.not_stored
+        ));
+    }
+    let times: Vec<String> = b
+        .times
+        .iter()
+        .map(|(k, v)| format!("{k} {v:.1}초"))
+        .collect();
+    s.push_str(&times.join(", "));
+    s.push('\n');
+    s
+}

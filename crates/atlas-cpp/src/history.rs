@@ -127,7 +127,7 @@ fn cmake_input(path: &str) -> bool {
 
 /// What a configure of the checkout at `dir` depends on: the CMake arguments, the compiler
 /// variables of the environment, every tracked path (a `file(GLOB)` sees a new file) and the
-/// content of the files [`cmake_input`] names. Equal digests give the same compile commands.
+/// content of the files `cmake_input` names. Equal digests give the same compile commands.
 pub fn configure_digest(dir: &Path, args: &[String]) -> anyhow::Result<String> {
     let mut h = Sha256::new();
     for a in args {
@@ -194,18 +194,7 @@ impl Plan {
             }
         }
         if wt.join("CMakeLists.txt").is_file() {
-            let build = compdb::build_dir(wt, None)?;
-            let digest = configure_digest(wt, &self.cmake_args)?;
-            let cc = build.join("compile_commands.json");
-            let stamp = build.join(STAMP);
-            if cc.is_file() && std::fs::read_to_string(&stamp).ok().as_deref() == Some(&digest) {
-                return Ok((cc, Some(build), Commands::ConfigureKept));
-            }
-            let _ = std::fs::remove_file(&stamp);
-            let cc = compdb::cmake_configure(wt, &build, &self.cmake_args)?;
-            std::fs::write(&stamp, &digest)
-                .with_context(|| format!("{} 쓰기 실패", stamp.display()))?;
-            return Ok((cc, Some(build), Commands::Configured));
+            return self.configure(wt);
         }
         if let Some(f) = &self.found {
             return Ok((self.mapped(f, wt)?, None, Commands::Reused));
@@ -214,6 +203,21 @@ impl Plan {
             "{}에 compile_commands.json도 CMakeLists.txt도 없음. CMake가 아니면 bear -- make 같은 도구로 컴파일 명령을 만들고 --compile-commands로 줄 것",
             self.root.display()
         )
+    }
+
+    fn configure(&self, wt: &Path) -> anyhow::Result<(PathBuf, Option<PathBuf>, Commands)> {
+        let build = compdb::build_dir(wt, None)?;
+        let digest = configure_digest(wt, &self.cmake_args)?;
+        let cc = build.join("compile_commands.json");
+        let stamp = build.join(STAMP);
+        if cc.is_file() && std::fs::read_to_string(&stamp).ok().as_deref() == Some(&digest) {
+            return Ok((cc, Some(build), Commands::ConfigureKept));
+        }
+        let _ = std::fs::remove_file(&stamp);
+        let cc = compdb::cmake_configure(wt, &build, &self.cmake_args)?;
+        std::fs::write(&stamp, &digest)
+            .with_context(|| format!("{} 쓰기 실패", stamp.display()))?;
+        Ok((cc, Some(build), Commands::Configured))
     }
 
     /// `file` with the repository folder's paths moved into the worktree `wt`, written next to
@@ -227,44 +231,7 @@ impl Plan {
             .with_context(|| format!("{} 형식 오류 (JSON compilation database)", file.display()))?;
         let root = self.root.to_string_lossy().into_owned();
         let wt_s = wt.to_string_lossy().into_owned();
-        let mut keep: Vec<String> = entries
-            .iter()
-            .filter_map(|e| e["directory"].as_str())
-            .filter(|d| d.starts_with(&root) && d.len() > root.len())
-            .map(str::to_string)
-            .collect();
-        keep.sort();
-        keep.dedup();
-        let map = |s: &str| -> String {
-            let mut out = String::with_capacity(s.len());
-            let mut rest = s;
-            while let Some(i) = rest.find(&root) {
-                out.push_str(&rest[..i]);
-                let tail = &rest[i..];
-                if keep.iter().any(|k| tail.starts_with(k.as_str())) {
-                    out.push_str(&root);
-                } else {
-                    out.push_str(&wt_s);
-                }
-                rest = &tail[root.len()..];
-            }
-            out.push_str(rest);
-            out
-        };
-        for e in entries.iter_mut() {
-            for k in ["directory", "file", "command", "output"] {
-                if let Some(s) = e[k].as_str() {
-                    e[k] = map(s).into();
-                }
-            }
-            if let Some(list) = e.get_mut("arguments").and_then(|a| a.as_array_mut()) {
-                for a in list.iter_mut() {
-                    if let Some(s) = a.as_str() {
-                        *a = map(s).into();
-                    }
-                }
-            }
-        }
+        remap_entries(&mut entries, &root, &wt_s);
         entries.retain(|e| {
             let dir = Path::new(e["directory"].as_str().unwrap_or(""));
             let f = Path::new(e["file"].as_str().unwrap_or(""));
@@ -282,6 +249,47 @@ impl Plan {
         std::fs::write(&out, serde_json::to_string_pretty(&entries)?)
             .with_context(|| format!("{} 쓰기 실패", out.display()))?;
         Ok(out)
+    }
+}
+
+fn remap_entries(entries: &mut [serde_json::Value], root: &str, wt_s: &str) {
+    let mut keep: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e["directory"].as_str())
+        .filter(|d| d.starts_with(root) && d.len() > root.len())
+        .map(str::to_string)
+        .collect();
+    keep.sort();
+    keep.dedup();
+    let map = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find(root) {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            if keep.iter().any(|k| tail.starts_with(k.as_str())) {
+                out.push_str(root);
+            } else {
+                out.push_str(wt_s);
+            }
+            rest = &tail[root.len()..];
+        }
+        out.push_str(rest);
+        out
+    };
+    for e in entries.iter_mut() {
+        for k in ["directory", "file", "command", "output"] {
+            if let Some(s) = e[k].as_str() {
+                e[k] = map(s).into();
+            }
+        }
+        if let Some(list) = e.get_mut("arguments").and_then(|a| a.as_array_mut()) {
+            for a in list.iter_mut() {
+                if let Some(s) = a.as_str() {
+                    *a = map(s).into();
+                }
+            }
+        }
     }
 }
 
@@ -355,6 +363,17 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
             (Some(last_full), list, Some(data))
         }
     };
+    build_commits(h, &root, prev.as_deref(), &shas, data.map(Box::as_ref))
+}
+
+fn build_commits(
+    h: &HistoryOptions,
+    root: &Path,
+    prev: Option<&str>,
+    shas: &[String],
+    data: Option<&Atlas>,
+) -> anyhow::Result<Outcome> {
+    let o = &h.options;
     let cpp = o.config.cpp.clone().unwrap_or_default();
     let given = o
         .compile_commands
@@ -362,20 +381,20 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
         .or_else(|| cpp.compile_commands.as_ref().map(PathBuf::from));
     let plan = Plan {
         found: if given.is_none() {
-            compdb::find(&root, None)?
+            compdb::find(root, None)?
         } else {
             None
         },
         given,
-        root: root.clone(),
+        root: root.to_path_buf(),
         cmake_args: cpp.cmake_args.clone(),
     };
 
     let total = shas.len();
-    let (stable, mine) = worktree_names(&root)?;
-    let wt = atlas_common::git::Worktree::add(&root, &stable, &mine, &shas[0])?;
+    let (stable, mine) = worktree_names(root)?;
+    let wt = atlas_common::git::Worktree::add(root, &stable, &mine, &shas[0])?;
     // the repository folder may be a folder inside the git repository
-    let prefix = git(&root, &["rev-parse", "--show-prefix"])?
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?
         .trim()
         .to_string();
     let checkout = wt.path().join(&prefix);
@@ -390,30 +409,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
         if i > 0 {
             git(wt.path(), &["checkout", "--quiet", "--detach", sha])?;
         }
-        let commit = atlas_common::git::commit(&root, sha)?;
-        let tc = Instant::now();
-        let (cc, cmake_build, how) = plan
-            .commands(&checkout)
-            .with_context(|| format!("커밋 {sha}의 컴파일 명령"))?;
-        times.push(("컴파일 명령 찾기와 configure", tc.elapsed().as_secs_f64()));
-        let step = Options {
-            dir: checkout.clone(),
-            compile_commands: Some(cc),
-            jobs: o.jobs,
-            worker: o.worker,
-            repo: o.repo.clone(),
-            commit: commit.clone(),
-            config: o.config,
-        };
-        let b = crate::build_with(
-            &step,
-            &Extra {
-                cache: h.cache,
-                cmake_build,
-                ..Extra::default()
-            },
-        )
-        .with_context(|| format!("커밋 {sha}"))?;
+        let (commit, how, b) = plan.build_commit(&checkout, h, sha, &mut times)?;
         let seconds = t.elapsed().as_secs_f64();
         let stats = b.report.cache.clone();
         eprintln!(
@@ -441,17 +437,78 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
     }
     drop(wt);
 
+    let (atlas, commits_total) = assemble_steps(root, prev, shas, data, snapshots)?;
+    report.cache = sum_stats(&notes);
+    Ok(Outcome::Built(Box::new(HistoryBuilt {
+        built: Built {
+            atlas,
+            tcl,
+            py,
+            report,
+            times: summed(times),
+        },
+        snapshots: total,
+        commits_total,
+        steps: notes,
+    })))
+}
+
+impl Plan {
+    fn build_commit(
+        &self,
+        checkout: &Path,
+        h: &HistoryOptions,
+        sha: &str,
+        times: &mut Vec<(&'static str, f64)>,
+    ) -> anyhow::Result<(BaseCommit, Commands, Built)> {
+        let o = &h.options;
+        let commit = atlas_common::git::commit(&self.root, sha)?;
+        let tc = Instant::now();
+        let (cc, cmake_build, how) = self
+            .commands(checkout)
+            .with_context(|| format!("커밋 {sha}의 컴파일 명령"))?;
+        times.push(("컴파일 명령 찾기와 configure", tc.elapsed().as_secs_f64()));
+        let step = Options {
+            dir: checkout.to_path_buf(),
+            compile_commands: Some(cc),
+            jobs: o.jobs,
+            worker: o.worker,
+            repo: o.repo.clone(),
+            commit: commit.clone(),
+            config: o.config,
+        };
+        let b = crate::build_with(
+            &step,
+            &Extra {
+                cache: h.cache,
+                cmake_build,
+                ..Extra::default()
+            },
+        )
+        .with_context(|| format!("커밋 {sha}"))?;
+        Ok((commit, how, b))
+    }
+}
+
+fn assemble_steps(
+    root: &Path,
+    prev: Option<&str>,
+    shas: &[String],
+    data: Option<&Atlas>,
+    snapshots: Vec<(BaseCommit, Atlas)>,
+) -> anyhow::Result<(Atlas, Option<usize>)> {
+    let total = shas.len();
     let mut steps: Vec<Step> = Vec::with_capacity(total);
     let mut first: Option<Atlas> = None;
     for (i, (commit, atlas)) in snapshots.into_iter().enumerate() {
         let before = if i > 0 {
             Some(shas[i - 1].as_str())
         } else {
-            prev.as_deref()
+            prev
         };
         let files: Option<Vec<FileChange>> = match before {
             Some(p) => Some(history::numstat(&git(
-                &root,
+                root,
                 &["diff", "--numstat", "--no-renames", p, &shas[i]],
             )?)),
             None => None,
@@ -468,7 +525,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
     let (atlas, commits_total) = match data {
         Some(d) => {
             let prev = history::last_snapshot(d);
-            let a = history::extend((**d).clone(), prev, steps);
+            let a = history::extend(d.clone(), prev, steps);
             let n = a.commits().len();
             (a, Some(n))
         }
@@ -477,19 +534,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
             None,
         ),
     };
-    report.cache = sum_stats(&notes);
-    Ok(Outcome::Built(Box::new(HistoryBuilt {
-        built: Built {
-            atlas,
-            tcl,
-            py,
-            report,
-            times: summed(times),
-        },
-        snapshots: total,
-        commits_total,
-        steps: notes,
-    })))
+    Ok((atlas, commits_total))
 }
 
 /// The cache numbers of every step together.
