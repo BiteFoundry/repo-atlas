@@ -52,6 +52,84 @@ fn join(os: Os, dir: &str, part: &str) -> String {
     format!("{dir}{}{part}", os.sep())
 }
 
+fn windows_candidates(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let os = Os::Windows;
+    let mut out = Vec::new();
+    // the LLVM installer can add its bin to PATH; so do winget, Chocolatey and Scoop
+    if let Some(path) = var("PATH") {
+        for d in path.split(os.list_sep()) {
+            let d = d.trim().trim_matches('"');
+            if !d.is_empty() {
+                out.push(d.to_string());
+            }
+        }
+    }
+    for k in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(p) = var(k) {
+            out.push(join(os, &join(os, &p, "LLVM"), "bin"));
+        }
+    }
+    if let Some(p) = var("LOCALAPPDATA") {
+        out.push(join(
+            os,
+            &join(os, &join(os, &p, "Programs"), "LLVM"),
+            "bin",
+        ));
+    }
+    if let Some(p) = var("USERPROFILE") {
+        out.push(join(os, &p, r"scoop\apps\llvm\current\bin"));
+    }
+    // a Developer Command Prompt of Visual Studio with its "C++ Clang tools"
+    if let Some(p) = var("VCINSTALLDIR") {
+        out.push(join(os, &p, r"Tools\Llvm\x64\bin"));
+        out.push(join(os, &p, r"Tools\Llvm\bin"));
+    }
+
+    out
+}
+
+fn macos_candidates(
+    var: impl Fn(&str) -> Option<String>,
+    list: &dyn Fn(&str) -> Vec<String>,
+) -> Vec<String> {
+    let os = Os::Macos;
+    let mut out = Vec::new();
+    let mut prefixes = Vec::new();
+    if let Some(p) = var("HOMEBREW_PREFIX") {
+        prefixes.push(p);
+    }
+    for p in ["/opt/homebrew", "/usr/local"] {
+        if !prefixes.iter().any(|x| x == p) {
+            prefixes.push(p.into());
+        }
+    }
+    for p in prefixes {
+        let opt = join(os, &p, "opt");
+        out.push(join(os, &join(os, &opt, "llvm"), "lib"));
+        // llvm@19, llvm@18, …: the newest first
+        let mut versioned: Vec<String> = list(&opt)
+            .into_iter()
+            .filter(|n| n.starts_with("llvm@"))
+            .collect();
+        versioned.sort_by_key(|n| std::cmp::Reverse(version(n)));
+        for n in versioned {
+            out.push(join(os, &join(os, &opt, &n), "lib"));
+        }
+    }
+    // MacPorts
+    let mut ports: Vec<String> = list("/opt/local/libexec")
+        .into_iter()
+        .filter(|n| n.starts_with("llvm-"))
+        .collect();
+    ports.sort_by_key(|n| std::cmp::Reverse(version(n)));
+    for n in ports {
+        out.push(format!("/opt/local/libexec/{n}/lib"));
+    }
+    out.push("/Library/Developer/CommandLineTools/usr/lib".into());
+
+    out
+}
+
 /// The folders to look in for libclang after clang-sys's, in order. `env` reads an environment
 /// variable; `list` gives the names in a folder (for `llvm@18`-like Homebrew folders).
 pub fn candidates(
@@ -64,75 +142,12 @@ pub fn candidates(
             .and_then(|v| v.into_string().ok())
             .filter(|v| !v.is_empty())
     };
-    let mut out = Vec::new();
-    match os {
-        Os::Windows => {
-            // the LLVM installer can add its bin to PATH; so do winget, Chocolatey and Scoop
-            if let Some(path) = var("PATH") {
-                for d in path.split(os.list_sep()) {
-                    let d = d.trim().trim_matches('"');
-                    if !d.is_empty() {
-                        out.push(d.to_string());
-                    }
-                }
-            }
-            for k in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-                if let Some(p) = var(k) {
-                    out.push(join(os, &join(os, &p, "LLVM"), "bin"));
-                }
-            }
-            if let Some(p) = var("LOCALAPPDATA") {
-                out.push(join(
-                    os,
-                    &join(os, &join(os, &p, "Programs"), "LLVM"),
-                    "bin",
-                ));
-            }
-            if let Some(p) = var("USERPROFILE") {
-                out.push(join(os, &p, r"scoop\apps\llvm\current\bin"));
-            }
-            // a Developer Command Prompt of Visual Studio with its "C++ Clang tools"
-            if let Some(p) = var("VCINSTALLDIR") {
-                out.push(join(os, &p, r"Tools\Llvm\x64\bin"));
-                out.push(join(os, &p, r"Tools\Llvm\bin"));
-            }
-        }
-        Os::Macos => {
-            let mut prefixes = Vec::new();
-            if let Some(p) = var("HOMEBREW_PREFIX") {
-                prefixes.push(p);
-            }
-            for p in ["/opt/homebrew", "/usr/local"] {
-                if !prefixes.iter().any(|x| x == p) {
-                    prefixes.push(p.into());
-                }
-            }
-            for p in prefixes {
-                let opt = join(os, &p, "opt");
-                out.push(join(os, &join(os, &opt, "llvm"), "lib"));
-                // llvm@19, llvm@18, …: the newest first
-                let mut versioned: Vec<String> = list(&opt)
-                    .into_iter()
-                    .filter(|n| n.starts_with("llvm@"))
-                    .collect();
-                versioned.sort_by_key(|n| std::cmp::Reverse(version(n)));
-                for n in versioned {
-                    out.push(join(os, &join(os, &opt, &n), "lib"));
-                }
-            }
-            // MacPorts
-            let mut ports: Vec<String> = list("/opt/local/libexec")
-                .into_iter()
-                .filter(|n| n.starts_with("llvm-"))
-                .collect();
-            ports.sort_by_key(|n| std::cmp::Reverse(version(n)));
-            for n in ports {
-                out.push(format!("/opt/local/libexec/{n}/lib"));
-            }
-            out.push("/Library/Developer/CommandLineTools/usr/lib".into());
-        }
-        Os::Linux => {}
-    }
+
+    let mut out = match os {
+        Os::Windows => windows_candidates(var),
+        Os::Macos => macos_candidates(var, list),
+        Os::Linux => Vec::new(),
+    };
     let mut seen = std::collections::HashSet::new();
     out.retain(|d| seen.insert(d.to_lowercase()));
     out

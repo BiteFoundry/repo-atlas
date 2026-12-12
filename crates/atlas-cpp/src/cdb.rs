@@ -224,6 +224,46 @@ fn source_files(args: &[String]) -> Vec<usize> {
     out
 }
 
+fn scan_commands(
+    line: &str,
+    mut cwd: String,
+    opts: &GenerateOptions,
+    report: &mut GenerateReport,
+    mut emit: impl FnMut(CdbEntry),
+) {
+    let mut open = 0;
+    for command in split_subcommands(line) {
+        let mut command = command.trim();
+        while let Some(rest) = command.strip_prefix('(') {
+            (command, open) = (rest.trim_start(), open + 1);
+        }
+        while let Some(rest) = command.strip_suffix(')').filter(|_| open > 0) {
+            (command, open) = (rest.trim_end(), open - 1);
+        }
+        let words = program_words(compdb::split_command(command));
+        let Some(program) = words.first() else {
+            continue;
+        };
+        if program == "cd" {
+            if let Some(dir) = words.get(1) {
+                cwd = join(&cwd, dir);
+            }
+            continue;
+        }
+        let found = if is_compiler(&tool_name(program)) {
+            compile_entries(words, &cwd, opts)
+        } else {
+            Vec::new()
+        };
+        if found.is_empty() {
+            report.skipped_non_compile += 1;
+        }
+        for e in found {
+            emit(e);
+        }
+    }
+}
+
 /// The compile commands of a `make -n` (better `make -n -w`) log, in the log's order and each
 /// once. An error when the log has none.
 pub fn generate_from_str(
@@ -250,40 +290,18 @@ pub fn generate_from_str(
             }
             continue;
         }
-        let mut cwd = stack[stack.len() - 1].clone();
-        let mut open = 0;
-        for command in split_subcommands(line) {
-            let mut command = command.trim();
-            while let Some(rest) = command.strip_prefix('(') {
-                (command, open) = (rest.trim_start(), open + 1);
-            }
-            while let Some(rest) = command.strip_suffix(')').filter(|_| open > 0) {
-                (command, open) = (rest.trim_end(), open - 1);
-            }
-            let words = program_words(compdb::split_command(command));
-            let Some(program) = words.first() else {
-                continue;
-            };
-            if program == "cd" {
-                if let Some(dir) = words.get(1) {
-                    cwd = join(&cwd, dir);
-                }
-                continue;
-            }
-            let found = if is_compiler(&tool_name(program)) {
-                compile_entries(words, &cwd, opts)
-            } else {
-                Vec::new()
-            };
-            if found.is_empty() {
-                report.skipped_non_compile += 1;
-            }
-            for e in found {
+
+        scan_commands(
+            line,
+            stack[stack.len() - 1].clone(),
+            opts,
+            &mut report,
+            |e| {
                 if seen.insert(e.clone()) {
                     entries.push(e);
                 }
-            }
-        }
+            },
+        );
     }
     if entries.is_empty() {
         bail!(

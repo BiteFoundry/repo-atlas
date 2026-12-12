@@ -275,15 +275,7 @@ impl Session<'_> {
         serde_json::from_str(&self.json_concrete(&found.tu)).ok()
     }
 
-    /// Stores a parsed result under `key` (newest first, [`VARIANTS`] at most). Writing goes
-    /// through a temporary file and a rename, so a reader never sees half an entry; a failed
-    /// write only loses the entry.
-    pub fn put(&mut self, key: &Key, unit: &Unit, tu: &mut Tu) {
-        self.stats.parsed += 1;
-        if tu.missing_include || tu.failed.is_some() {
-            self.stats.not_stored += 1;
-            return;
-        }
+    fn dependency_hashes(&self, unit: &Unit, tu: &Tu) -> Option<Vec<(String, String)>> {
         let mut deps: Vec<(String, String)> = Vec::with_capacity(tu.includes.len());
         let mut dirs = Vec::new();
         for (i, arg) in unit.args.iter().enumerate().skip(1) {
@@ -316,12 +308,18 @@ impl Session<'_> {
                 canonical = crate::paths::canonical(p);
                 &canonical
             };
-            let Some(h) = self.hash(p) else {
-                self.stats.not_stored += 1;
-                return;
-            };
+
+            let h = self.hash(p)?;
             deps.push((self.generic(&p.to_string_lossy()), h));
         }
+        deps.sort();
+        deps.dedup();
+
+        Some(deps)
+    }
+
+    fn variant(&self, unit: &Unit, tu: &mut Tu) -> Option<Variant> {
+        let deps = self.dependency_hashes(unit, tu)?;
         let mut excluded_deps: Vec<_> = std::iter::once(&unit.file)
             .chain(&tu.includes)
             .filter_map(|p| crate::paths::relative_to(&self.scope.root, p))
@@ -332,13 +330,29 @@ impl Session<'_> {
             .collect();
         excluded_deps.sort_unstable();
         excluded_deps.dedup();
-        deps.sort();
-        deps.dedup();
         // the result without `includes` (not written when empty), without copying it
         let includes = std::mem::take(&mut tu.includes);
         let text = serde_json::to_string(&*tu);
         tu.includes = includes;
-        let Ok(text) = text else {
+
+        Some(Variant {
+            deps,
+            excluded_deps,
+            tu: self.json_generic(&text.ok()?),
+        })
+    }
+
+    /// Stores a parsed result under `key` (newest first, [`VARIANTS`] at most). Writing goes
+    /// through a temporary file and a rename, so a reader never sees half an entry; a failed
+    /// write only loses the entry.
+    pub fn put(&mut self, key: &Key, unit: &Unit, tu: &mut Tu) {
+        self.stats.parsed += 1;
+        if tu.missing_include || tu.failed.is_some() {
+            self.stats.not_stored += 1;
+            return;
+        }
+
+        let Some(variant) = self.variant(unit, tu) else {
             self.stats.not_stored += 1;
             return;
         };
@@ -347,15 +361,8 @@ impl Session<'_> {
         });
         entry
             .variants
-            .retain(|v| v.deps != deps || v.excluded_deps != excluded_deps);
-        entry.variants.insert(
-            0,
-            Variant {
-                deps,
-                excluded_deps,
-                tu: self.json_generic(&text),
-            },
-        );
+            .retain(|v| v.deps != variant.deps || v.excluded_deps != variant.excluded_deps);
+        entry.variants.insert(0, variant);
         entry.variants.truncate(VARIANTS);
         if write_entry(&key.path, &entry).is_ok() {
             self.stats.stored += 1;
@@ -432,36 +439,17 @@ pub(crate) fn progress(total: usize) -> impl FnMut(bool) {
     }
 }
 
-/// The results of `units`, handed to `take` one at a time in their order (17-12): what
-/// `session` has, as it is read (on up to `jobs` threads), and the rest from `parse` (given the
-/// units the cache lacks, in order). `parse` hands each result to its [`Done`] as soon as the unit
-/// is parsed, and the result is stored then, while the other units are parsed (C3-3).
-pub fn parse(
-    session: &mut Session,
+fn lookup_units(
+    shared: &Session,
     units: &[Unit],
     jobs: usize,
-    take: Done,
-    parse: impl FnOnce(&[Unit], Done) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    mut found: impl FnMut(usize, Option<Key>, Option<Tu>),
+) {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let mut progress = progress(units.len());
-    let mut order = InOrder::new(take);
-    let mut keys: Vec<Option<Key>> = std::iter::repeat_with(|| None).take(units.len()).collect();
-    let mut hit = vec![false; units.len()];
-    let shared: &Session = session;
     let lookup = |u: &Unit| {
         let key = shared.key(u);
         let tu = key.as_ref().and_then(|k| shared.get(k));
         (key, tu)
-    };
-    // on this thread, whichever thread looked the unit up
-    let mut found = |i: usize, key: Option<Key>, tu: Option<Tu>| {
-        if let Some(tu) = tu {
-            hit[i] = true;
-            progress(true);
-            order.put(i, tu);
-        }
-        keys[i] = key;
     };
     let threads = jobs.clamp(1, units.len().max(1));
     if threads < 2 {
@@ -493,6 +481,32 @@ pub fn parse(
             }
         });
     }
+}
+
+/// The results of `units`, handed to `take` one at a time in their order (17-12): what
+/// `session` has, as it is read (on up to `jobs` threads), and the rest from `parse` (given the
+/// units the cache lacks, in order). `parse` hands each result to its [`Done`] as soon as the unit
+/// is parsed, and the result is stored then, while the other units are parsed (C3-3).
+pub fn parse(
+    session: &mut Session,
+    units: &[Unit],
+    jobs: usize,
+    take: Done,
+    parse: impl FnOnce(&[Unit], Done) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut progress = progress(units.len());
+    let mut order = InOrder::new(take);
+    let mut keys: Vec<Option<Key>> = std::iter::repeat_with(|| None).take(units.len()).collect();
+    let mut hit = vec![false; units.len()];
+    // on this thread, whichever thread looked the unit up
+    lookup_units(session, units, jobs, |i, key, tu| {
+        if let Some(tu) = tu {
+            hit[i] = true;
+            progress(true);
+            order.put(i, tu);
+        }
+        keys[i] = key;
+    });
     // the place in `units` of each miss, in their order
     let missed: Vec<usize> = (0..units.len()).filter(|&i| !hit[i]).collect();
     session.stats.hits += units.len() - missed.len();
