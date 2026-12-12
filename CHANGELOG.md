@@ -2,6 +2,33 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.5 (2026-12-12)
+
+`v0.3.4`(`4354b56`) 이후 `atlas-harness` 제품화(에이전트 프리셋·재개·리포트), 루프 핫 연산 스멜(`loop_hot_op`), Rust 작업 트리 증분 `update`, C++ 테스트 스레드 콜백 귀속 및 `-isystem` 헤더 수집 보강, GitHub Actions CI/릴리스 자동화 및 문서·스킬 정비를 묶은 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음(`v0.3.4` 데이터와 완전 호환)
+- **증분 델타(`repo-atlas-delta/1`)**: 선택 필드 `tests`를 추가(additive-optional). `tests`가 없는 기존 델타도 그대로 읽히며, `tests`가 실린 델타는 `v0.3.5` 이상에서 테스트 델타 오버레이를 적용함
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지(바이너리 해시·`libclang` 버전 salt로 이전 바이너리 캐시와 자연 분리)
+- **묶은 형식(`packed`)**: 판 **4 유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 워크스페이스와 같은 **`0.3.5`**로 동기화
+
+### 주요 변경 사항
+
+- **`atlas-harness` 제품화 (`crates/atlas-harness`)**:
+  - `--agent claude|codex|agy` 프리셋 및 `--model` 추가: 각 에이전트 CLI 호출 방식과 임시 MCP 설정(`repo-atlas mcp` 자동 연결)을 일괄 구성해 `--agent-cmd` 수동 작성 부담을 제거
+  - `Mode::Perf` 트리아지에 `SmellKind::LoopHotOp` 후보 합류 및 C/C++ 확장자 판별(`is_c_family`) 보완
+  - `.atlas-harness/log.jsonl`에 `"run"` 실행 식별자 기록 및 `--resume` 중단 재개(완료 후보 건너뛰기), `atlas-harness report <path> [--run R]` Markdown 요약 리포트 커맨드 추가
+- **엔진 루프 핫 연산 스멜 (`atlas-engine`, `atlas-cli`)**:
+  - `SmellKind::LoopHotOp` (`loop_hot_op`) 신설: 루프 내부의 힙 할당·락·블로킹 I/O 패턴을 언어별(Rust / C·C++ / Python / JS·TS / Go / Tcl) 주석·문자열 제거 스캐너로 탐지(스키마·파싱 캐시 변경 없음, `atlas_smells` MCP 도구 및 `atlas-harness` perf 트리아지 연동)
+- **C++ 테스트 스레드 콜백 정밀도 & Rust 작업 트리 증분 `update` (`atlas-cpp`, `atlas-engine`, `atlas-cli`)**:
+  - C++ 테스트 패스(`indirect.rs`)에서 스레드 생성 사이트(`SiteKind::Spawn`)에도 콜백 전달자 귀속(`attribute_spawns`)을 적용하고, CMake 테스트 타깃의 `-isystem <repo-root>` 경유 저장소 내부 헤더를 `indirect.rs`가 수집하도록 수정 (`google/leveldb` `DBTest.MultiThreaded` → `DBImpl::Put`/`DBImpl::Write`/`LookupKey::LookupKey` 누락 해소, 프로덕션 그래프·`db_bench` 격리 유지)
+  - `repo-atlas update`의 Rust 워크스페이스 지원 및 `repo-atlas build --no-ir` Rust 지원 추가 (`AtlasDelta.tests` 포함, 변경된 크레이트 기준 재추출)
+- **GitHub Actions CI/릴리스 자동화 및 문서·스킬 정비 (`.github/workflows/`, `docs/`)**:
+  - `.github/workflows/ci.yml`(Linux `scripts/check.sh` + notices + `eval_ab.test.py`, Windows 워크스페이스 테스트, macOS 릴리스 빌드, `desktop-linux`) 및 `.github/workflows/release.yml`(Linux `ubuntu-22.04` / Windows / macOS `macos-14` `repo-atlas`+`atlas-harness` 아카이브, `workflow_dispatch` dry-run 및 태그 자동 발행) 도입
+  - `README.md`·`docs/OS-SUPPORT.md`·`docs/BUILD-GUIDE.md`(깨진 링크 9건 수정)·`docs/AGENT-PROMPT.md`·`docs/DATA-SCHEMA.md` 최신화 및 `docs/skill-draft/repo-atlas/SKILL.md` → `docs/skills/repo-atlas/SKILL.md` 정식 승격
+
 ## v0.3.4 (2026-12-12)
 
 `v0.3.3`(`a753093`) 이후 C/C++ 멀티 타깃(CMake) 크로스-바이너리 컨텍스트 정밀도와 `atlas_tests_for`·`atlas_impact`·`eval_ab.py`의 컨텍스트 정합성을 고친 패치 릴리스.
