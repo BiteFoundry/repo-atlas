@@ -1,17 +1,19 @@
 //! The loop: a git worktree of the repository, and for each candidate the agent, the gates, and a
-//! commit or a rollback. Every attempt is one line of `.atlas-harness/log.jsonl`.
+//! commit or a rollback. Every attempt is one line of `.atlas-harness/log.jsonl`, with the `run` (the
+//! worktree's branch) it belongs to: what `--resume` continues and `report` sums up.
 
 use crate::context::{Pack, pack};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
 use crate::triage::{Candidate, candidates};
-use crate::{Mode, RunArgs, cpp, load_atlas};
+use crate::{Mode, RunArgs, agent, cpp, load_atlas, report};
 use anyhow::{Context as _, Error};
 use atlas_model::Atlas;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn now() -> u64 {
@@ -112,6 +114,24 @@ fn submodule_paths(wt: &Path) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
+/// What was not committed goes, files git does not track included.
+fn rollback(gate: &Gate) -> anyhow::Result<()> {
+    let git = |args: &[&str]| gate.git(args).map_err(Error::msg);
+    git(&["reset", "-q", "--hard"])?;
+    git(&["clean", "-q", "-fd"])?;
+    if gate.wt.join(".gitmodules").is_file() {
+        git(&[
+            "submodule",
+            "foreach",
+            "--recursive",
+            r#"git reset -q --hard "$sha1" && git clean -q -fd"#,
+        ])?;
+    }
+    Ok(())
+}
+
+const NO_RESUME: &str = "재개할 이전 실행이 없습니다";
+
 pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
     let perf = a.queue.mode == Mode::Perf;
     anyhow::ensure!(
@@ -124,17 +144,30 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
     let state = repo.join(".atlas-harness");
     fs::create_dir_all(&state)?;
     fs::write(state.join(".gitignore"), "*\n")?;
-    let stamp = now();
-    let (wt, branch) = (
-        state.join(format!("wt-{stamp}")),
-        format!("atlas-harness/{stamp}"),
-    );
-    let mut add = Command::new("git");
-    add.current_dir(&repo)
-        .args(["worktree", "add", "-q", "-b", &branch])
-        .arg(&wt)
-        .arg("HEAD");
-    gate::run(&mut add).map_err(Error::msg)?;
+    let (log_file, base_file) = (state.join("log.jsonl"), state.join("base.json"));
+    // --resume: the run of the log's last entry, in the worktree and from the atlas it left
+    let earlier = if a.resume {
+        report::rows(&fs::read_to_string(&log_file).unwrap_or_default())
+    } else {
+        Vec::new()
+    };
+    let branch = match report::last_run(&earlier) {
+        Some(run) => run.to_owned(),
+        None if a.resume => anyhow::bail!(NO_RESUME),
+        None => format!("atlas-harness/{}", now()),
+    };
+    let stamp = branch.trim_start_matches("atlas-harness/");
+    let wt = state.join(format!("wt-{stamp}"));
+    if a.resume {
+        anyhow::ensure!(wt.is_dir() && base_file.is_file(), NO_RESUME);
+    } else {
+        let mut add = Command::new("git");
+        add.current_dir(&repo)
+            .args(["worktree", "add", "-q", "-b", &branch])
+            .arg(&wt)
+            .arg("HEAD");
+        gate::run(&mut add).map_err(Error::msg)?;
+    }
     let submodules = submodule_paths(&wt)?;
     a.queue.exclude_prefix.extend_from_slice(&submodules);
     let mut gate = Gate {
@@ -150,8 +183,12 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
         cpp: false,
     };
 
-    let base_file = state.join("base.json");
     let mut base = match &a.atlas {
+        _ if a.resume => {
+            // what the interrupted attempt left; base.json is the atlas of the run's last commit
+            rollback(&gate)?;
+            load_atlas(&base_file)?
+        }
         Some(path) => {
             // base.json is the atlas of the last commit: what repo-atlas update compares with
             fs::copy(path, &base_file).with_context(|| path.display().to_string())?;
@@ -161,14 +198,30 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
     };
     gate.cpp = cpp::is_cpp(&base);
     let git = |args: &[&str]| gate.git(args).map_err(Error::msg);
-    let queue = candidates(
+    let mut queue = candidates(
         &base,
         &a.queue,
         sidecar.as_ref(),
         &a.readonly_prefix,
         a.target.as_deref(),
     )?;
-    let log_file = state.join("log.jsonl");
+    // a resumed run leaves out what it committed, what stage 3 ended and what used up its attempts
+    let done: HashSet<&str> = (earlier.iter())
+        .filter(|e| {
+            e["run"] == branch.as_str()
+                && (e["outcome"] == "commit"
+                    || e["stage"] == 3
+                    || e["attempt"].as_u64() >= Some(a.max_attempts.into()))
+        })
+        .filter_map(|e| e["candidate"].as_str())
+        .collect();
+    queue.retain(|c| !done.contains(c.id.as_str()));
+    let (agent_cmd, on_stdin) = agent::command(&a, &state, &wt)?;
+    let guide = if agent::has_mcp(a.agent) {
+        agent::MCP_GUIDE
+    } else {
+        ""
+    };
     let mut log = File::options().create(true).append(true).open(&log_file)?;
     let prompt_file = state.join("prompt.md");
     let mut committed = 0;
@@ -188,18 +241,20 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
             fs::write(
                 &prompt_file,
                 format!(
-                    "{}{}{feedback}",
+                    "{}{}{guide}{feedback}",
                     task(&gate, cand, before.as_ref()),
                     pack.text
                 ),
             )?;
-            let mut agent = shell(&a.agent_cmd);
-            agent.current_dir(&wt).stdin(File::open(&prompt_file)?);
-            agent
-                .status()
-                .with_context(|| format!("--agent-cmd {}", a.agent_cmd))?;
+            let mut agent = shell(&agent_cmd);
+            agent.current_dir(&wt).stdin(if on_stdin {
+                Stdio::from(File::open(&prompt_file)?)
+            } else {
+                Stdio::null()
+            });
+            (agent.status()).with_context(|| format!("agent command {agent_cmd}"))?;
 
-            let mut entry = json!({"ts": now(), "candidate": cand.id, "kind": cand.kind,
+            let mut entry = json!({"ts": now(), "run": branch, "candidate": cand.id, "kind": cand.kind,
                 "mode": a.queue.mode.name(), "attempt": attempt,
                 "selectedTests": pack.tests.len()});
             let result = verify(&gate, &base, &pack, before.as_ref(), &mut entry);
@@ -232,17 +287,7 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
                 break;
             }
         }
-        // what was not committed goes, files git does not track included
-        git(&["reset", "-q", "--hard"])?;
-        git(&["clean", "-q", "-fd"])?;
-        if wt.join(".gitmodules").is_file() {
-            git(&[
-                "submodule",
-                "foreach",
-                "--recursive",
-                r#"git reset -q --hard "$sha1" && git clean -q -fd"#,
-            ])?;
-        }
+        rollback(&gate)?;
     }
     println!(
         "{committed} of {} candidates committed on branch {branch} ({}); log: {}",

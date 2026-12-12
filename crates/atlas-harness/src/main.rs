@@ -2,16 +2,20 @@
 //! an agent command inside a git worktree, and commits only what passes the gates.
 //!
 //! - [`triage`]: the candidate queue
+//! - [`agent`]: the agent's command, `--agent-cmd` or a preset wired to the atlas over MCP
 //! - [`context`]: one candidate's context pack, the body of the agent's prompt
 //! - [`gate`]: the four gates of a change
 //! - [`cpp`]: what the gates and the pack do for a C or C++ repository (`repo.lang` of the atlas)
 //! - [`ratchet`]: the worktree loop that commits or rolls back
+//! - [`report`]: a run of the log as Markdown
 #![forbid(unsafe_code)]
 
+mod agent;
 mod context;
 mod cpp;
 mod gate;
 mod ratchet;
+mod report;
 mod triage;
 
 use anyhow::Context as _;
@@ -40,13 +44,31 @@ enum Cmd {
     },
     /// 후보마다 git worktree에서 에이전트를 돌리고, 게이트를 통과한 변경만 커밋한다
     Run(RunArgs),
+    /// .atlas-harness/log.jsonl 실행 결과를 Markdown 표로 요약한다
+    Report {
+        /// 대상 저장소, 또는 log.jsonl 파일
+        path: PathBuf,
+        /// 요약할 실행 (로그의 run 값, 예: atlas-harness/1765480000). 기본은 마지막 실행
+        #[arg(long)]
+        run: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AgentPreset {
+    /// claude -p, repo-atlas MCP 서버 연결
+    Claude,
+    /// codex exec, repo-atlas MCP 서버 연결
+    Codex,
+    /// agy -p (MCP 없음)
+    Agy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Mode {
     /// 구조 리팩터링: god_function, hub, duplicate 스멜과 hotspot 상위
     Struct,
-    /// 성능 최적화: 프로파일 상위 함수와 nested_loop 스멜
+    /// 성능 최적화: 프로파일 상위 함수와 nested_loop, loop_hot_op 스멜
     Perf,
 }
 
@@ -94,9 +116,24 @@ pub struct RunArgs {
     pub atlas: Option<PathBuf>,
     #[command(flatten)]
     pub queue: Queue,
+    /// 에이전트 프리셋. 명령을 조립해 worktree에서 실행하고, claude와 codex에는 이 실행의 atlas를 읽는 repo-atlas MCP 서버를 붙인다
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "agent_cmd",
+        required_unless_present = "agent_cmd"
+    )]
+    pub agent: Option<AgentPreset>,
     /// 에이전트 명령. 셸(sh -c, Windows는 cmd /C)로 worktree에서 실행하고 프롬프트를 표준 입력으로 준다: "claude -p", "codex exec -"
+    #[arg(long, conflicts_with = "agent", required_unless_present = "agent")]
+    pub agent_cmd: Option<String>,
+    /// --agent 프리셋에 넘길 모델 이름
+    // clap drops a requirement whose target conflicts with what was given, so both are said
+    #[arg(long, requires = "agent", conflicts_with = "agent_cmd")]
+    pub model: Option<String>,
+    /// 중단된 마지막 실행을 그 worktree에서 이어 간다: 로그에서 이미 끝난 후보는 건너뛴다
     #[arg(long)]
-    pub agent_cmd: String,
+    pub resume: bool,
     /// 후보 하나에 에이전트를 돌리는 횟수
     #[arg(long, default_value_t = 3)]
     pub max_attempts: u32,
@@ -169,6 +206,10 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Run(args) => ratchet::run(args),
+        Cmd::Report { path, run } => {
+            print!("{}", report::report(&path, run.as_deref())?);
+            Ok(())
+        }
     }
 }
 
@@ -232,7 +273,7 @@ pub mod fixture {
         ];
         match Cli::parse_from(base.iter().chain(extra)).command {
             Cmd::Run(args) => args,
-            Cmd::Triage { .. } => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
