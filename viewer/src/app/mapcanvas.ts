@@ -209,9 +209,15 @@ export class MapCanvas {
   }
   /** Nodes do not overlap, so each part is drawn for all nodes of a look at once. */
   private nodes(m: CvMap, list: number[], cls: (i: number) => string): void {
-    const c = this.c, inks = list.map(i => this.nodeInk(cls(i), m.nodes[i].dm));
+    const inks = list.map(i => this.nodeInk(cls(i), m.nodes[i].dm));
     const looks = new Map<NodeInk, number[]>();
     list.forEach((i, j) => { const k = inks[j], g = looks.get(k); if (g) g.push(i); else looks.set(k, [i]); });
+    this.nodeBoxes(m, looks);
+    this.nodeLabels(m, list, inks);
+    this.nodeMarks(m, looks);
+  }
+  private nodeBoxes(m: CvMap, looks: Map<NodeInk, number[]>): void {
+    const c = this.c;
     for (const [k, ids] of looks) {
       const b = k.box, op = k.g.op;
       c.beginPath(); for (const i of ids) { const n = m.nodes[i]; rrect(c, n.x, n.y, n.w, n.h, n.rx); }
@@ -223,6 +229,9 @@ export class MapCanvas {
       c.globalAlpha = op;
       for (const [bar, bi] of bars) { c.fillStyle = this.color(bar); c.beginPath(); for (const i of bi) { const n = m.nodes[i]; rrect(c, n.x + 5, n.y + 7, 2, n.h - 14, 0); } c.fill(); }
     }
+  }
+  private nodeLabels(m: CvMap, list: number[], inks: NodeInk[]): void {
+    const c = this.c;
     // the texts, grouped by look
     const groups = new Map<string, [Ink, number, CvNode, string, number, number][]>();
     list.forEach((i, j) => {
@@ -240,6 +249,9 @@ export class MapCanvas {
         if (t.strike) { const w = c.measureText(s).width; c.fillRect(n.x + x, n.y + y - t.size * 0.3, w, Math.max(1, t.size / 14)); }
       }
     }
+  }
+  private nodeMarks(m: CvMap, looks: Map<NodeInk, number[]>): void {
+    const c = this.c;
     // the comparison marks
     c.textAlign = 'center';
     for (const [k, ids] of looks) {

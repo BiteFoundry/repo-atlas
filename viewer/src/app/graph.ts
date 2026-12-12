@@ -3,7 +3,7 @@
 // regions, and the SVG is written by hand. Pan, zoom and the minimap work on the drawn SVG;
 // selection only changes classes. A large map is painted on a canvas instead (mapcanvas.ts), under
 // an SVG that keeps only its nodes, unpainted, for the pointer and the keyboard.
-import { ENG, ctx, snap, cur, diff, inspected, view, gScope, gEmph, shortest, kinship, type Cmd } from './store';
+import { ENG, ctx, snap, cur, diff, inspected, view, gScope, gEmph, shortest, kinship, type Cmd, type Kin, type Reach } from './store';
 import { cFamily, dlabel, esc, shortName, unit } from './text';
 import { isEn, tr } from './i18n';
 import { MapCanvas, TEXT, VERB, DIST, type CvBadge, type CvLooks, type CvMap, type CvNode } from './mapcanvas';
@@ -226,14 +226,9 @@ let paintAsked = false;
 /** A paint in the next frame (the view moved, the size or the theme changed). */
 function askPaint(): void { if (!DR || !DR.cv || paintAsked) return; paintAsked = true; requestAnimationFrame(() => { if (paintAsked) paint(); }); }
 
-export function renderGraph(keepVP: boolean): void {
-  const svg = $('#gsvg');
-  const S = snap(), F = S.F, CRI = ctx().CRI;
-  const L = GL = buildLayout(gScope() === 'all' ? 'all' : cur()), sp = gScope() === 'cmd' ? shortest(cur()) : null;
-  const hd: Head[] = [], many = Object.keys(L.pos).length > FADE_LIMIT, onCv = Object.keys(L.pos).length > CANVAS_NODES || L.edges.length > CANVAS_EDGES;
-  const cvm: CvMap | null = onCv ? { nodes: [], edges: [], clusters: [] } : null;
-  // on the canvas, the edges' tooltip is the map's own title (edgeTip)
-  let s = (onCv ? '<title id="getip"></title>' : '') + '<g id="vp">';
+function renderClusters(L: Layout, cvm: CvMap | null): string {
+  const { CRI } = ctx();
+  let s = '';
   // a region is a band per layer, joined where consecutive bands overlap; each separate piece has a title
   if (cvm) for (const c of L.clusters) cvm.clusters.push({ cls: 'gcl' + (c.id === 'cl:cmd' ? ' gcl-cmd' : ''), rects: c.rects, titles: c.titles, title: c.title, bar: c.cr ? '--cr' + CRI[c.cr] : null });
   else for (const c of L.clusters) {
@@ -241,6 +236,11 @@ export function renderGraph(keepVP: boolean): void {
       c.titles.map(([x, y]) => (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 13) + '" width="6" height="6" rx="0" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : '') +
         '<text x="' + fx(x + (c.cr ? 24 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + '</text>').join('') + '</g>';
   }
+  return s;
+}
+
+function renderEdges(L: Layout, cvm: CvMap | null, hd: Head[], many: boolean): string {
+  let s = '';
   for (const e of L.edges) {
     const h = headOf(e.pts, e.k, e.dd); hd.push(h);
     if (cvm) { cvm.edges.push(new Path2D(pathD(e.pts))); continue; }
@@ -248,6 +248,19 @@ export function renderGraph(keepVP: boolean): void {
     s += '<path class="' + h.cls + '" d="' + pathD(e.pts) + '"/>' + (many ? '' : '<path class="ah mk-' + headColor(h, E_NONE) + '" d="' + arrow(h, strokeW(h, E_NONE)) + '"/>');
   }
   if (many && !cvm) s += '<g class="ahs"></g>';
+  return s;
+}
+
+function groupNode(n: GNode, x: number, y: number, ty: number, CRI: Record<string, number>): string {
+  const cls = n.kind === 'more' ? ' moren' : n.kind === 'crate' ? ' craten' : ' grpn', tip = n.kind === 'more' ? (isEn() ? n.count.toLocaleString() + ' more functions in this ' + unit() + '. Click to expand +400' : '이 ' + unit() + '에서 지도에 다 그리지 않은 함수 ' + n.count.toLocaleString() + '개. 누르면 400개 더 그립니다') : n.label;
+  return '<g class="gn' + cls + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(tip) + '</title>' +
+    '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/>' + (n.kind === 'crate' ? '<rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : '') +
+    '<text x="16" y="' + ty + '">' + esc(n.label) + '</text></g>';
+}
+
+function renderNodes(L: Layout, cvm: CvMap | null, sp: Reach | null): string {
+  const S = snap(), F = S.F, CRI = ctx().CRI;
+  let s = '';
   for (const n of L.nodes) {
     const x = n.x - n.w / 2, y = n.y - n.h / 2, ty = n.h / 2 + 4;
     if (cvm) cvm.nodes.push(cvNode(n, x, y, ty, CRI, sp));
@@ -256,16 +269,26 @@ export function renderGraph(keepVP: boolean): void {
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text>' +
         '<g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + '</g>';
     } else if (n.kind !== 'fn') {
-      const cls = n.kind === 'more' ? ' moren' : n.kind === 'crate' ? ' craten' : ' grpn', tip = n.kind === 'more' ? (isEn() ? n.count.toLocaleString() + ' more functions in this ' + unit() + '. Click to expand +400' : '이 ' + unit() + '에서 지도에 다 그리지 않은 함수 ' + n.count.toLocaleString() + '개. 누르면 400개 더 그립니다') : n.label;
-      s += '<g class="gn' + cls + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(tip) + '</title>' +
-        '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/>' + (n.kind === 'crate' ? '<rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : '') +
-        '<text x="16" y="' + ty + '">' + esc(n.label) + '</text></g>';
+      s += groupNode(n, x, y, ty, CRI);
     } else { const f = F[n.id], st = sp && sp.get(n.id);
       s += '<g class="gn' + (n.lib ? ' lib' : '') + (f.d ? ' d-' + f.d : '') + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(f.name + ' · ' + (f.lt ? tr('라이브러리가 부르는 구현: ', 'Library-called impl: ') + f.lt + ' · ' : '') + f.sum) + '</title>' +
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[f.cr] + ')"/>' +
         (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : '–') + '</text>' : '') + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(n.label) + '</text>' + dmark(f.d, n.w) + '</g>';
     }
   }
+  return s;
+}
+
+export function renderGraph(keepVP: boolean): void {
+  const svg = $('#gsvg');
+  const L = GL = buildLayout(gScope() === 'all' ? 'all' : cur()), sp = gScope() === 'cmd' ? shortest(cur()) : null;
+  const hd: Head[] = [], many = Object.keys(L.pos).length > FADE_LIMIT, onCv = Object.keys(L.pos).length > CANVAS_NODES || L.edges.length > CANVAS_EDGES;
+  const cvm: CvMap | null = onCv ? { nodes: [], edges: [], clusters: [] } : null;
+  // on the canvas, the edges' tooltip is the map's own title (edgeTip)
+  let s = (onCv ? '<title id="getip"></title>' : '') + '<g id="vp">';
+  s += renderClusters(L, cvm);
+  s += renderEdges(L, cvm, hd, many);
+  s += renderNodes(L, cvm, sp);
   svg.innerHTML = s + '</g>';
   // fading hundreds of nodes at once keeps the browser redrawing the map for the whole fade
   svg.classList.toggle('many', many); svg.classList.toggle('cv', !!cvm);
@@ -354,26 +377,55 @@ function adjacency(L: Layout) {
   return a;
 }
 
-/** Marks the selected function, what leads to it (up) and what it calls on (down). */
-export function applyHighlight(): void {
-  if (!GL || !DR || view() !== 'graph') return;
-  const L = GL, R = DR, S = inspected(), has = !!(S && L.pos[S]), on = gEmph() && has, { fwd, rev } = adjacency(L);
-  const walk = (st: string, adj: Record<string, string[]>) => { const seen = new Set<string>(), q = [st]; while (q.length) { const u = q.pop() as string; for (const v of adj[u] || []) if (!seen.has(v)) { seen.add(v); q.push(v); } } seen.delete(st); return seen; };
+function walk(start: string, adj: Record<string, string[]>): Set<string> {
+  const seen = new Set<string>(), q = [start];
+  while (q.length) {
+    const u = q.pop() as string;
+    for (const v of adj[u] || []) if (!seen.has(v)) { seen.add(v); q.push(v); }
+  }
+  seen.delete(start);
+  return seen;
+}
+
+function highlightPaths(L: Layout) {
+  const S = inspected(), has = !!(S && L.pos[S]), on = gEmph() && has, { fwd, rev } = adjacency(L);
   const up = has && S ? walk(S, rev) : new Set<string>(), down = has && S ? walk(S, fwd) : new Set<string>();
   // each command's distance to the selected function, from one backward search
   const kin = new Map(has && S ? kinship(S).map(k => [k.c.id, k]) : []);
-  // only what changed is written: a rewritten attribute makes the browser redo the whole map
-  const set = (el: Element, k: string, v: string) => { if (el.getAttribute(k) !== v) el.setAttribute(k, v); };
+  return { S, on, up, down, kin };
+}
+
+type Highlight = ReturnType<typeof highlightPaths>;
+
+function nodeFlags(id: string, cmdCur: string, { S, on, up, down }: Highlight): number {
+  let flags = id === cmdCur ? N_CUR : 0;
+  if (id === S) flags |= N_SEL;
+  else if (on) flags |= up.has(id) ? N_UP : down.has(id) ? N_DOWN : N_DIM;
+  return flags;
+}
+
+function edgeState(v: string, w: string, { S, on, up, down }: Highlight): number {
+  if (!on) return E_NONE;
+  if (up.has(v) && (up.has(w) || w === S)) return E_UP;
+  if ((v === S || down.has(v)) && (down.has(w) || (v === S && w === S))) return E_DOWN;
+  return E_DIM;
+}
+
+function highlightNodes(L: Layout, R: Drawn, paths: Highlight): void {
   const cmdCur = 'cmd:' + cur();
   L.nodes.forEach((n, i) => {
-    const id = n.id, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
-    const fl = (id === S ? N_SEL : 0) | (isUp ? N_UP : 0) | (isDown ? N_DOWN : 0) | (on && id !== S && !isUp && !isDown ? N_DIM : 0) | (id === cmdCur ? N_CUR : 0);
+    const fl = nodeFlags(n.id, cmdCur, paths);
     const was = R.ns[i]; if (fl === was) return;
     // a canvas map's nodes are drawn from these flags: the unpainted SVG node keeps only sel and cur
     const g = R.nodes[i], dom = R.cv ? N_SEL | N_CUR : -1;
     for (const [bit, c] of NFLAGS) if ((fl ^ was) & bit & dom) g.classList.toggle(c, !!(fl & bit));
     R.ns[i] = fl;
   });
+}
+
+function updateBadges(L: Layout, R: Drawn, kin: Map<string, Kin>): void {
+  // only what changed is written: a rewritten attribute makes the browser redo the whole map
+  const set = (el: Element, k: string, v: string) => { if (el.getAttribute(k) !== v) el.setAttribute(k, v); };
   for (const [i, b] of R.badges) {
     const g = R.nodes[i], k = kin.get(L.nodes[i].id.slice(4));
     if (!k) { R.bl[i] = null; if (b.style.display !== 'none') b.style.display = 'none'; continue; }
@@ -387,10 +439,12 @@ export function applyHighlight(): void {
     set(r, 'x', fx(bx)); set(r, 'y', '-12'); set(r, 'width', fx(w)); set(r, 'height', '18'); set(r, 'rx', '0');
     set(t, 'x', fx(bx + w / 2)); set(t, 'y', '1'); t.textContent = label;
   }
+}
+
+function highlightEdges(L: Layout, R: Drawn, paths: Highlight): void {
   let changed = false;
   L.edges.forEach((e, i) => {
-    const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && (down.has(w) || (v === S && w === S));
-    const st = isUp ? E_UP : isDown ? E_DOWN : on ? E_DIM : E_NONE, was = R.es[i];
+    const st = edgeState(e.v, e.w, paths), was = R.es[i];
     if (st === was) return;
     R.es[i] = st; changed = true;
     if (R.cv) return;
@@ -398,8 +452,17 @@ export function applyHighlight(): void {
     R.edges[i].setAttribute('class', h.cls + E_CLASS[st]);
     if (!R.ahs && sw !== strokeW(h, was)) R.heads[i].setAttribute('d', arrow(h, sw));
   });
-  R.on = on;
+  R.on = paths.on;
   if (R.ahs && (changed || !R.looks)) drawHeads(R);
+}
+
+/** Marks the selected function, what leads to it (up) and what it calls on (down). */
+export function applyHighlight(): void {
+  if (!GL || !DR || view() !== 'graph') return;
+  const L = GL, R = DR, paths = highlightPaths(L), { S, on, up, down } = paths;
+  highlightNodes(L, R, paths);
+  updateBadges(L, R, paths.kin);
+  highlightEdges(L, R, paths);
   L.nodes.forEach((n, i) => { const id = n.id, c = 'mini-n' + (id === S ? ' sel' : on && up.has(id) ? ' up' : on && down.has(id) ? ' down' : ''); if (c !== R.ms[i]) { R.mini[i].setAttribute('class', c); R.ms[i] = c; } });
   for (const h of mapHooks) h();
   if (R.cv) paint();
@@ -446,9 +509,8 @@ function initialView(): void {
   const id = inspected(), S = id && GL.pos[id];
   if (!id || !S) { const c = GL.nodes.find(x => x.kind === 'cmd'); if (c) centerOn(c.x, c.y, 0.85); return; }
   // frame the selected function together with every caller chain back to the command
-  const rev: Record<string, string[]> = {}; for (const e of GL.edges) (rev[e.w] = rev[e.w] || []).push(e.v);
-  const seen = new Set([id]), q = [id];
-  while (q.length) { const u = q.pop() as string; for (const v of rev[u] || []) if (!seen.has(v)) { seen.add(v); q.push(v); } }
+  const seen = walk(id, adjacency(GL).rev);
+  seen.add(id);
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const s of seen) { const n = GL.pos[s]; x0 = Math.min(x0, n.x - n.w / 2); x1 = Math.max(x1, n.x + n.w / 2); y0 = Math.min(y0, n.y - n.h / 2); y1 = Math.max(y1, n.y + n.h / 2); }
   const r = mapBox();

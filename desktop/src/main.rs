@@ -12,19 +12,17 @@
 
 use anyhow::{Context, bail};
 use serde::Deserialize as _;
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use tauri::http::{Response, StatusCode, header};
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::PageLoadEvent;
 use tauri::{
     AppHandle, DragDropEvent, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent, Wry,
 };
 
-const OPEN_PAGE: &str = include_str!("open.html");
+mod serve;
 
 #[cfg(any(windows, target_os = "android"))]
 const BASE: &str = "http://atlas.localhost/";
@@ -441,153 +439,6 @@ fn load(app: &App, path: &Path, cache_dir: Option<&Path>) -> bool {
     }
 }
 
-fn html(body: Cow<'static, [u8]>) -> Response<Cow<'static, [u8]>> {
-    Response::builder()
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(body)
-        .expect("response")
-}
-
-fn text(status: StatusCode, body: String) -> Response<Cow<'static, [u8]>> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Cow::Owned(body.into_bytes()))
-        .expect("response")
-}
-
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn serve(
-    handle: &AppHandle,
-    app: &App,
-    req: tauri::http::Request<Vec<u8>>,
-) -> Response<Cow<'static, [u8]>> {
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or("").to_string();
-    match (req.method().as_str(), path.as_str()) {
-        ("GET", "/") if query == "open" => {
-            // the File menu's 열기: the open page, with a way back to the file shown
-            let shown = app.shown.lock().expect("state");
-            let back = match &shown.page {
-                Some(_) => format!(
-                    "<a class=\"back\" href=\"/\">{} 화면으로 돌아가기</a>",
-                    escape(&shown.name)
-                ),
-                None => String::new(),
-            };
-            html(Cow::Owned(
-                OPEN_PAGE.replace("<!--BACK-->", &back).into_bytes(),
-            ))
-        }
-        ("GET", "/") => {
-            let loading = app.shown.lock().expect("state").loading.take();
-            if let Some(job) = loading {
-                let _ = job.join();
-            }
-            let shown = app.shown.lock().expect("state");
-            match &shown.page {
-                Some(page) => {
-                    if let Some(w) = handle.get_webview_window("main") {
-                        let _ = w.set_title(&format!("{} - Repo Atlas", shown.name));
-                    }
-                    let page = page.clone();
-                    drop(shown);
-                    app.mark("page");
-                    html(Cow::Owned(page.as_ref().clone()))
-                }
-                None => {
-                    let msg = shown.error.as_deref().map(escape).unwrap_or_default();
-                    html(Cow::Owned(
-                        (OPEN_PAGE.replace("<!--STATUS-->", &msg))
-                            .replace("<!--BACK-->", "")
-                            .into_bytes(),
-                    ))
-                }
-            }
-        }
-        ("POST", "/open") => {
-            let name = req
-                .headers()
-                .get("x-file-name")
-                .and_then(|v| v.to_str().ok())
-                .map(percent_decode)
-                .unwrap_or_else(|| "파일".to_string());
-            // a file chosen on the open page comes without its path: not kept
-            match page_for(app, &name, req.into_body()) {
-                Ok((page, _)) => {
-                    let mut shown = app.shown.lock().expect("state");
-                    shown.page = Some(Arc::new(page));
-                    shown.name = name;
-                    shown.path = None;
-                    shown.error = None;
-                    text(StatusCode::OK, "ok".into())
-                }
-                Err(e) => text(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
-            }
-        }
-        ("POST", "/open-path") => {
-            // a path typed on the open page: opened as one given on the command line
-            let path = PathBuf::from(String::from_utf8_lossy(req.body()).trim());
-            let dir = app.cache.get().cloned().flatten();
-            if load(app, &path, dir.as_deref()) {
-                text(StatusCode::OK, "ok".into())
-            } else {
-                let msg = app.shown.lock().expect("state").error.clone();
-                text(StatusCode::UNPROCESSABLE_ENTITY, msg.unwrap_or_default())
-            }
-        }
-        ("GET", "/__mark") if app.probe.is_some() => {
-            app.mark(&percent_decode(&query));
-            text(StatusCode::OK, "ok".into())
-        }
-        ("POST", "/__probe") if app.probe.is_some() => {
-            let p = app.probe.as_ref().expect("probe");
-            let result: serde_json::Value =
-                serde_json::from_slice(req.body()).unwrap_or(serde_json::Value::Null);
-            let marks: serde_json::Map<String, serde_json::Value> = p
-                .marks
-                .lock()
-                .expect("marks")
-                .iter()
-                .map(|(k, v)| (k.clone(), serde_json::Value::from(*v as u64)))
-                .collect();
-            let out = serde_json::json!({ "marks": marks, "result": result });
-            let _ = std::fs::write(&p.out, serde_json::to_string_pretty(&out).expect("json"));
-            handle.exit(0);
-            text(StatusCode::OK, "ok".into())
-        }
-        _ => text(StatusCode::NOT_FOUND, format!("{path}: 없음")),
-    }
-}
-
-/// `%XX` sequences back to bytes (the file name header and the mark names are encoded by the page).
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(if b[i] == b'+' { b' ' } else { b[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Opens a file dropped on the window or chosen in the File menu: a note on the page while it is
 /// read, then the page again.
 fn open_path(handle: AppHandle, app: Arc<App>, path: PathBuf) {
@@ -732,7 +583,7 @@ fn main() {
             let handle = ctx.app_handle().clone();
             let app = served.clone();
             // packing a large file takes seconds: off the window's thread
-            std::thread::spawn(move || responder.respond(serve(&handle, &app, req)));
+            std::thread::spawn(move || responder.respond(serve::serve(&handle, &app, req)));
         })
         .on_page_load(move |webview, payload| {
             if payload.event() != PageLoadEvent::Finished {
