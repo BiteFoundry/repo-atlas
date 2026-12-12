@@ -57,11 +57,9 @@ pub(crate) fn use_pch(args: &mut Vec<String>, (resource, pch, ..): &Pch) {
     args.extend(["-include-pch".into(), pch.to_string_lossy().into_owned()]);
 }
 
-// Cache direct directives, not their closure: a header cycle can be entered from either end.
-fn directives(path: &Path, unit: bool, scope: &Scope) -> Option<Vec<String>> {
-    let source = scope.read_to_string(path).ok()?;
+fn directive_lines(source: &str) -> Option<Vec<&str>> {
     let mut lines = Vec::new();
-    let mut rest = source.as_str();
+    let mut rest = source;
     while !rest.trim_start().is_empty() {
         rest = rest.trim_start();
         if let Some(comment) = rest.strip_prefix("/*") {
@@ -74,6 +72,15 @@ fn directives(path: &Path, unit: bool, scope: &Scope) -> Option<Vec<String>> {
             lines.push(directive.split("//").next()?.trim());
         }
     }
+
+    Some(lines)
+}
+
+// Cache direct directives, not their closure: a header cycle can be entered from either end.
+fn directives(path: &Path, unit: bool, scope: &Scope) -> Option<Vec<String>> {
+    let source = scope.read_to_string(path).ok()?;
+
+    let mut lines = directive_lines(&source)?;
     // The conventional outer #ifndef / #define pair only prevents repeat inclusion.
     if !unit
         && let [first, second, .., "endif"] = lines.as_slice()
@@ -235,7 +242,14 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
             let (dir, cxx) = (&dir, &cxx);
             s.spawn(move || {
                 for ((cwd, args), indices) in run {
-                    prepare_group(units, dir, cwd, args, indices, cxx, scope, publish);
+                    let group = Group {
+                        dir,
+                        cwd,
+                        args,
+                        cxx,
+                        scope,
+                    };
+                    group.prepare_group(units, indices, publish);
                 }
             });
         }
@@ -243,65 +257,81 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
     result
 }
 
-/// A group's passes in order: a pass is built only after the one before it.
-#[allow(clippy::too_many_arguments)]
-fn prepare_group(
-    units: &[Unit],
-    dir: &Path,
-    cwd: &Path,
-    args: &[String],
-    indices: &[usize],
-    cxx: &Path,
-    scope: &Scope,
-    publish: &Publish,
-) {
-    let mut rest = indices.to_vec();
-    let dirs = search_dirs(args, cwd);
-    let mut seen = HashMap::new();
-    let mut eligible: Vec<_> = indices
-        .iter()
-        .filter_map(|&i| Some((i, candidates(&units[i].file, &dirs, &mut seen, scope)?)))
-        .collect();
-    for pass in 0..2 {
-        let mut counts = BTreeMap::new();
-        for h in eligible.iter().flat_map(|(_, headers)| headers) {
-            *counts.entry(h).or_insert(0usize) += 1;
+fn select_headers(eligible: &[(usize, BTreeSet<String>)]) -> (BTreeSet<String>, Vec<usize>) {
+    let mut counts = BTreeMap::new();
+    for h in eligible.iter().flat_map(|(_, headers)| headers) {
+        *counts.entry(h).or_insert(0usize) += 1;
+    }
+    let (mut headers, mut matches) = (BTreeSet::new(), Vec::new());
+    for percent in [80, 75, 70, 50] {
+        let threshold = (percent * eligible.len()).div_ceil(100);
+        let subset: BTreeSet<_> = counts
+            .iter()
+            .filter(|(_, n)| **n >= threshold)
+            .map(|(&h, _)| h.clone())
+            .collect();
+        let matching: Vec<_> = eligible
+            .iter()
+            .filter_map(|(i, h)| h.is_superset(&subset).then_some(*i))
+            .collect();
+        if matching.len() >= 2 && subset.len() * matching.len() > headers.len() * matches.len() {
+            (headers, matches) = (subset, matching);
         }
-        let (mut headers, mut matches) = (BTreeSet::new(), Vec::new());
-        for percent in [80, 75, 70, 50] {
-            let threshold = (percent * eligible.len()).div_ceil(100);
-            let subset: BTreeSet<_> = counts
-                .iter()
-                .filter(|(_, n)| **n >= threshold)
-                .map(|(&h, _)| h.clone())
-                .collect();
-            let matching: Vec<_> = eligible
-                .iter()
-                .filter_map(|(i, h)| h.is_superset(&subset).then_some(*i))
-                .collect();
-            if matching.len() >= 2 && subset.len() * matching.len() > headers.len() * matches.len()
-            {
-                (headers, matches) = (subset, matching);
+    }
+
+    (headers, matches)
+}
+
+struct Group<'a> {
+    dir: &'a Path,
+    cwd: &'a Path,
+    args: &'a [String],
+    cxx: &'a Path,
+    scope: &'a Scope,
+}
+
+impl Group<'_> {
+    /// A group's passes in order: a pass is built only after the one before it.
+    fn prepare_group(&self, units: &[Unit], indices: &[usize], publish: &Publish) {
+        let mut rest = indices.to_vec();
+        let dirs = search_dirs(self.args, self.cwd);
+        let mut seen = HashMap::new();
+        let mut eligible: Vec<_> = indices
+            .iter()
+            .filter_map(|&i| Some((i, candidates(&units[i].file, &dirs, &mut seen, self.scope)?)))
+            .collect();
+        for pass in 0..2 {
+            let (headers, matches) = select_headers(&eligible);
+            if matches.is_empty() {
+                break;
             }
+
+            let Some(pch) = self.build_pass(indices[0], pass, headers) else {
+                break;
+            };
+            eligible.retain(|(i, _)| matches.binary_search(i).is_err());
+            rest.retain(|i| matches.binary_search(i).is_err());
+
+            publish(&matches, Some(Arc::new(pch)));
         }
-        if matches.is_empty() {
-            break;
-        }
-        let hpp = dir.join(format!("group_{}_{pass}.hpp", indices[0]));
+        publish(&rest, None);
+    }
+
+    fn build_pass(&self, first: usize, pass: usize, headers: BTreeSet<String>) -> Option<Pch> {
+        let hpp = self.dir.join(format!("group_{first}_{pass}.hpp"));
         let pch = hpp.with_extension("pch");
         let text = headers
             .into_iter()
             .map(|h| format!("#include <{h}>\n"))
             .collect::<String>();
-        if fs::write(&hpp, text).is_err() {
-            break;
-        }
+
+        fs::write(&hpp, text).ok()?;
         // the templates the headers use are instantiated once, in the PCH, where the compiler can
         const INSTANTIATE: &str = "-fpch-instantiate-templates";
         let compile = |instantiate: bool| {
-            Command::new(cxx)
-                .current_dir(cwd)
-                .args(args)
+            Command::new(self.cxx)
+                .current_dir(self.cwd)
+                .args(self.args)
                 .args(instantiate.then_some(INSTANTIATE))
                 .args(["-MMD", "-MP", "-MF"])
                 .arg(hpp.with_extension("d"))
@@ -327,7 +357,7 @@ fn prepare_group(
         if compiled.is_ok_and(|out| out.status.success())
             && fs::read_to_string(hpp.with_extension("d"))
                 .is_ok_and(|d| !d.lines().any(|l| l.ends_with(':')))
-            && let Ok(info) = Command::new(cxx)
+            && let Ok(info) = Command::new(self.cxx)
                 .arg("-module-file-info")
                 .arg(&pch)
                 .output()
@@ -345,15 +375,12 @@ fn prepare_group(
                 .filter_map(|p| p.strip_suffix(" [System]"))
                 .map(PathBuf::from)
                 .collect();
-            eligible.retain(|(i, _)| matches.binary_search(i).is_err());
-            rest.retain(|i| matches.binary_search(i).is_err());
-            let pch = Arc::new((resource, pch, dir.to_owned(), deps));
-            publish(&matches, Some(pch));
+
+            Some((resource, pch, self.dir.to_owned(), deps))
         } else {
-            break;
+            None
         }
     }
-    publish(&rest, None);
 }
 
 #[cfg(test)]
