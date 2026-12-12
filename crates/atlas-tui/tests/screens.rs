@@ -24,26 +24,35 @@ fn load(fixture: &str) -> Atlas {
 /// or single characters; `'text` types the text and `$sample` the data's first sample question.
 fn press(app: &mut App<'_>, keys: &str, sample: &str) {
     for k in keys.split(' ').filter(|k| !k.is_empty()) {
-        let codes: Vec<KeyCode> = match k {
-            "down" => vec![KeyCode::Down],
-            "up" => vec![KeyCode::Up],
-            "left" => vec![KeyCode::Left],
-            "right" => vec![KeyCode::Right],
-            "enter" => vec![KeyCode::Enter],
-            "tab" => vec![KeyCode::Tab],
-            "btab" => vec![KeyCode::BackTab],
-            "esc" => vec![KeyCode::Esc],
-            "pgdn" => vec![KeyCode::PageDown],
-            "pgup" => vec![KeyCode::PageUp],
-            "bs" => vec![KeyCode::Backspace],
-            "$sample" => sample.chars().map(KeyCode::Char).collect(),
-            t if t.starts_with('\'') => t[1..].chars().map(KeyCode::Char).collect(),
-            t => t.chars().map(KeyCode::Char).collect(),
+        if let Some(code) = named_key(k) {
+            app.key(KeyEvent::new(code, KeyModifiers::NONE));
+            continue;
+        }
+        let text = match k {
+            "$sample" => sample,
+            t => t.strip_prefix('\'').unwrap_or(t),
         };
-        for c in codes {
-            app.key(KeyEvent::new(c, KeyModifiers::NONE));
+        for c in text.chars() {
+            app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
     }
+}
+
+fn named_key(k: &str) -> Option<KeyCode> {
+    Some(match k {
+        "down" => KeyCode::Down,
+        "up" => KeyCode::Up,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "enter" => KeyCode::Enter,
+        "tab" => KeyCode::Tab,
+        "btab" => KeyCode::BackTab,
+        "esc" => KeyCode::Esc,
+        "pgdn" => KeyCode::PageDown,
+        "pgup" => KeyCode::PageUp,
+        "bs" => KeyCode::Backspace,
+        _ => return None,
+    })
 }
 
 /// Each case: a name, terminal size and keys. The file holds the screen after each step.

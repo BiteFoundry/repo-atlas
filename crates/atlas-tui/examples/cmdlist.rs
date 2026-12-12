@@ -58,11 +58,26 @@ fn main() {
         let s = screen(app, w, h);
         (ms(t), s)
     };
-    let vis = app.visible_commands();
+    let visible = app.visible_commands();
+    let n = visible.len();
+    let mut every = browse(&mut app, &visible, &first, &key, &save);
+    every.extend(choose(&mut app, n, &key, &save));
+    every.extend(filter(&mut app, &key, &save));
+    every.extend(views(&mut app, &key, &save));
+    println!("every key: {}", stats(&every));
+}
+
+fn browse(
+    app: &mut App<'_>,
+    vis: &[usize],
+    first: &str,
+    key: &impl Fn(&mut App<'_>, KeyCode) -> (f64, String),
+    save: &impl Fn(&str, &str),
+) -> Vec<f64> {
     let n = vis.len();
     let all = app.view().snapshot.commands.len();
     let mut groups: Vec<(String, usize)> = Vec::new();
-    for &i in &vis {
+    for &i in vis {
         let g = &app.view().snapshot.commands[i].group;
         match groups.iter_mut().find(|(x, _)| x == g) {
             Some((_, k)) => *k += 1,
@@ -82,11 +97,11 @@ fn main() {
             }
         }
     };
-    heading(&first, &mut seen);
+    heading(first, &mut seen);
     let mut down = Vec::new();
     let mut at_group: Vec<(String, usize)> = Vec::new();
     for step in 1..n {
-        let (d, s) = key(&mut app, KeyCode::Down);
+        let (d, s) = key(app, KeyCode::Down);
         down.push(d);
         heading(&s, &mut seen);
         let c = &app.view().snapshot.commands[app.visible_commands()[app.cmds.cursor]];
@@ -102,30 +117,39 @@ fn main() {
         groups.len(),
         seen
     );
-    let (d, s) = key(&mut app, KeyCode::Home);
+    let (d, s) = key(app, KeyCode::Home);
     println!("home {d:.2} ms");
     save("home", &s);
-    let (d, s) = key(&mut app, KeyCode::End);
+    let (d, s) = key(app, KeyCode::End);
     println!("end {d:.2} ms");
     save("end", &s);
     let mut pg = Vec::new();
     for _ in 0..5 {
-        pg.push(key(&mut app, KeyCode::PageUp).0);
+        pg.push(key(app, KeyCode::PageUp).0);
     }
     for _ in 0..5 {
-        pg.push(key(&mut app, KeyCode::PageDown).0);
+        pg.push(key(app, KeyCode::PageDown).0);
     }
     println!("page up/down: {}", stats(&pg));
+    down.extend(pg);
+    down
+}
 
+fn choose(
+    app: &mut App<'_>,
+    n: usize,
+    key: &impl Fn(&mut App<'_>, KeyCode) -> (f64, String),
+    save: &impl Fn(&str, &str),
+) -> Vec<f64> {
     // choose every command in turn (Enter builds its call tree), from the top
-    key(&mut app, KeyCode::Home);
+    key(app, KeyCode::Home);
     let mut enter = Vec::new();
     let mut slow = (0.0, String::new(), 0usize);
     let mut per_group: Vec<(String, Vec<f64>)> = Vec::new();
     for p in 0..n {
         app.focus = Focus::Commands;
         app.cmds.cursor = p;
-        let (d, _) = key(&mut app, KeyCode::Enter);
+        let (d, _) = key(app, KeyCode::Enter);
         enter.push(d);
         let c = app.command();
         if d > slow.0 {
@@ -153,7 +177,7 @@ fn main() {
     {
         app.focus = Focus::Commands;
         app.cmds.cursor = p;
-        let (d, s) = key(&mut app, KeyCode::Enter);
+        let (d, s) = key(app, KeyCode::Enter);
         println!("MCP first command {}: enter {d:.2} ms", app.command().id);
         save("mcp-first", &s);
     } else {
@@ -169,10 +193,17 @@ fn main() {
         .expect("commands");
     app.focus = Focus::Commands;
     app.cmds.cursor = long;
-    let (d, s) = key(&mut app, KeyCode::Enter);
+    let (d, s) = key(app, KeyCode::Enter);
     println!("longest id {:?}: enter {d:.2} ms", app.command().id);
     save("longest", &s);
+    enter
+}
 
+fn filter(
+    app: &mut App<'_>,
+    key: &impl Fn(&mut App<'_>, KeyCode) -> (f64, String),
+    save: &impl Fn(&str, &str),
+) -> Vec<f64> {
     // filter the list
     let mut ft = Vec::new();
     for c in [
@@ -181,9 +212,9 @@ fn main() {
         KeyCode::Char('c'),
         KeyCode::Char('p'),
     ] {
-        ft.push(key(&mut app, c).0);
+        ft.push(key(app, c).0);
     }
-    let (d, s) = key(&mut app, KeyCode::Enter);
+    let (d, s) = key(app, KeyCode::Enter);
     ft.push(d);
     println!(
         "filter 'mcp': {}, {} commands shown",
@@ -193,15 +224,22 @@ fn main() {
     save("filter-mcp", &s);
     let mut fc = Vec::new();
     for c in [KeyCode::Char('f'), KeyCode::Esc] {
-        fc.push(key(&mut app, c).0);
+        fc.push(key(app, c).0);
     }
     println!(
         "filter cleared: {}, {} commands shown",
         stats(&fc),
         app.visible_commands().len()
     );
+    ft.extend(fc);
+    ft
+}
 
-    // views
+fn views(
+    app: &mut App<'_>,
+    key: &impl Fn(&mut App<'_>, KeyCode) -> (f64, String),
+    save: &impl Fn(&str, &str),
+) -> Vec<f64> {
     let views: &[(&str, &[KeyCode])] = &[
         ("tree focus (2)", &[KeyCode::Char('2')]),
         ("tree down", &[KeyCode::Down, KeyCode::Down, KeyCode::Down]),
@@ -237,7 +275,7 @@ fn main() {
         let mut t = Vec::new();
         let mut last = String::new();
         for &c in *keys {
-            let (d, s) = key(&mut app, c);
+            let (d, s) = key(app, c);
             t.push(d);
             last = s;
         }
@@ -250,11 +288,5 @@ fn main() {
         vt.extend(t);
     }
     println!("views: {}", stats(&vt));
-    let mut every = down.clone();
-    every.extend(&pg);
-    every.extend(&enter);
-    every.extend(&ft);
-    every.extend(&fc);
-    every.extend(&vt);
-    println!("every key: {}", stats(&every));
+    vt
 }

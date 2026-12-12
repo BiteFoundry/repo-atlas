@@ -19,11 +19,11 @@ pub use app::{
 };
 pub use chart::ChartPick;
 
-use atlas_engine::Engine;
+use atlas_engine::{Engine, SearchIndex};
 use atlas_model::Atlas;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,49 +91,60 @@ pub fn helpers<'scope, 'a: 'scope>(
     scope: &'scope Scope<'scope, '_>,
     engine: &Arc<Engine<'a>>,
 ) -> Helpers<'a> {
-    let (index, jobs) = mpsc::channel::<(u64, atlas_engine::SearchIndex<'a>)>();
+    let (index, jobs) = mpsc::channel();
     let (done, indexed) = mpsc::channel();
     let (tx, verdicts) = mpsc::channel();
     let verdicts_started = Arc::new(AtomicBool::new(false));
     let (engine, started) = (engine.clone(), verdicts_started.clone());
-    let mut verdicts_next = Some(move || {
+    let verdicts_next = move || {
         // unless the app asked for them first and makes them itself
         if !started.swap(true, Ordering::SeqCst) {
             let _ = tx.send(engine.verdicts());
         }
-    });
+    };
     scope.spawn(move || {
-        let mut next = jobs.recv().ok();
-        while let Some((n, mut ix)) = next.take() {
-            loop {
-                let full = ix.add_functions(INDEX_STEP);
-                match jobs.try_recv() {
-                    // a newer snapshot is on screen: this index is not wanted (it is freed here)
-                    Ok(newer) => {
-                        next = Some(newer);
-                        break;
-                    }
-                    Err(TryRecvError::Disconnected) => return,
-                    Err(TryRecvError::Empty) if full => {
-                        let _ = done.send((n, ix));
-                        if let Some(v) = verdicts_next.take() {
-                            scope.spawn(v);
-                        }
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
-            }
-            if next.is_none() {
-                next = jobs.recv().ok();
-            }
-        }
+        build_indexes(jobs, done, || {
+            scope.spawn(verdicts_next);
+        });
     });
     Helpers {
         index,
         indexed,
         verdicts,
         verdicts_started,
+    }
+}
+
+fn build_indexes<'a>(
+    jobs: Receiver<(u64, SearchIndex<'a>)>,
+    done: Sender<(u64, SearchIndex<'a>)>,
+    start_verdicts: impl FnOnce(),
+) {
+    let mut verdicts_next = Some(start_verdicts);
+    let mut next = jobs.recv().ok();
+    while let Some((n, mut ix)) = next.take() {
+        loop {
+            let full = ix.add_functions(INDEX_STEP);
+            match jobs.try_recv() {
+                // a newer snapshot is on screen: this index is not wanted (it is freed here)
+                Ok(newer) => {
+                    next = Some(newer);
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) if full => {
+                    let _ = done.send((n, ix));
+                    if let Some(v) = verdicts_next.take() {
+                        v();
+                    }
+                    break;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if next.is_none() {
+            next = jobs.recv().ok();
+        }
     }
 }
 
@@ -168,36 +179,9 @@ fn event_loop<'a>(
 ) -> io::Result<()> {
     loop {
         terminal.draw(|f| draw::draw(f, app))?;
-        // while a comparison is being made, look for its result between keys
-        let mut applied = false;
-        while app.pending.is_some() {
-            if let Ok(r) = done.try_recv() {
-                applied = app.apply(r);
-                if applied {
-                    break;
-                }
-                continue;
-            }
-            if event::poll(Duration::from_millis(15))? {
-                break;
-            }
-        }
-        if applied {
-            continue;
-        }
-        // until a key comes: the search index and the rest that can wait (see `App::idle`), and
-        // while helpers make them, a look every few milliseconds for what they have sent
-        while !event::poll(Duration::ZERO)? && !app.idle() {
-            if app.waiting() && event::poll(Duration::from_millis(5))? {
-                break;
-            }
-        }
-        let Event::Key(k) = event::read()? else {
+        let Some(k) = read_key(app, done)? else {
             continue;
         };
-        if k.kind == KeyEventKind::Release {
-            continue;
-        }
         match app.key(k) {
             Action::Quit => return Ok(()),
             Action::None => {}
@@ -216,6 +200,32 @@ fn event_loop<'a>(
                     Some("테스트 명령을 클립보드로 보냄 (OSC 52를 받는 터미널에서)".into());
             }
         }
+    }
+}
+
+fn read_key<'a>(app: &mut App<'a>, done: &Receiver<Ready<'a>>) -> io::Result<Option<KeyEvent>> {
+    // while a comparison is being made, look for its result between keys
+    while app.pending.is_some() {
+        if let Ok(r) = done.try_recv() {
+            if app.apply(r) {
+                return Ok(None);
+            }
+            continue;
+        }
+        if event::poll(Duration::from_millis(15))? {
+            break;
+        }
+    }
+    // until a key comes: the search index and the rest that can wait (see `App::idle`), and
+    // while helpers make them, a look every few milliseconds for what they have sent
+    while !event::poll(Duration::ZERO)? && !app.idle() {
+        if app.waiting() && event::poll(Duration::from_millis(5))? {
+            break;
+        }
+    }
+    match event::read()? {
+        Event::Key(k) if k.kind != KeyEventKind::Release => Ok(Some(k)),
+        _ => Ok(None),
     }
 }
 
