@@ -1,7 +1,8 @@
 //! Deterministic structural code smell detectors (`god_function`, `hub`, `module_cycle`,
-//! `duplicate`, `unreached`, `global_state`, `nested_loop`) (C10).
+//! `duplicate`, `unreached`, `global_state`, `nested_loop`, `loop_hot_op`) (C10).
 //! Implemented in Wave 3C Track 3C-1.
 
+use crate::hotspots::scan_loop_hot_ops;
 use crate::{NowhereReach, RefsIndex, StaticMetrics, StaticMetricsIndex, View, build_refs_index};
 use atlas_model::schema::{Atlas, EdgeKind, Function, RefKind};
 use serde::{Deserialize, Serialize};
@@ -18,10 +19,11 @@ pub enum SmellKind {
     Unreached,
     GlobalState,
     NestedLoop,
+    LoopHotOp,
 }
 
 impl SmellKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::GodFunction,
         Self::Hub,
         Self::ModuleCycle,
@@ -29,6 +31,7 @@ impl SmellKind {
         Self::Unreached,
         Self::GlobalState,
         Self::NestedLoop,
+        Self::LoopHotOp,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -40,6 +43,7 @@ impl SmellKind {
             Self::Unreached => "unreached",
             Self::GlobalState => "global_state",
             Self::NestedLoop => "nested_loop",
+            Self::LoopHotOp => "loop_hot_op",
         }
     }
 
@@ -52,6 +56,7 @@ impl SmellKind {
             "unreached" => Some(Self::Unreached),
             "global_state" => Some(Self::GlobalState),
             "nested_loop" => Some(Self::NestedLoop),
+            "loop_hot_op" => Some(Self::LoopHotOp),
             _ => None,
         }
     }
@@ -98,7 +103,7 @@ pub struct SmellsResult {
 }
 
 /// Detects structural smells across the active snapshot: every kind, or only `opts.kind`.
-/// Items come most severe first, then by score; `counts` always has all seven kinds.
+/// Items come most severe first, then by score; `counts` always has all eight kinds.
 pub fn smells(
     atlas: &Atlas,
     view: &View<'_>,
@@ -126,6 +131,7 @@ pub fn smells(
             SmellKind::Unreached => cx.unreached(&mut items),
             SmellKind::GlobalState => cx.global_state(refs_index, &mut items),
             SmellKind::NestedLoop => cx.nested_loops(&mut items),
+            SmellKind::LoopHotOp => cx.loop_hot_ops(&mut items),
         }
     }
     items.sort_by(|a, b| {
@@ -300,6 +306,53 @@ impl<'a> Cx<'_, 'a> {
             );
             out.push(SmellItem {
                 line: Some(line),
+                ..item
+            });
+        }
+    }
+
+    /// Heap allocations, locks and blocking file I/O written inside a loop of the function's own
+    /// body: one item per function, at the deepest (then the first) of them.
+    fn loop_hot_ops(&self, out: &mut Vec<SmellItem>) {
+        let functions = self.view.snapshot.functions.values().copied();
+        for f in functions.filter(|f| self.in_scope(f)) {
+            let mut ops = scan_loop_hot_ops(&f.code, f.line, &f.file);
+            ops.sort_by_key(|o| (std::cmp::Reverse(o.loop_depth), o.line));
+            let Some(best) = ops.first() else {
+                continue;
+            };
+            let of = |kind: &'static str| ops.iter().filter(move |o| o.kind == kind);
+            let [alloc, lock, io] = ["alloc", "lock", "io"].map(|kind| of(kind).count());
+            let weight = |kind: &str| if kind == "alloc" { 1.0 } else { 3.0 };
+            let score = ops.iter().map(|o| f64::from(o.loop_depth) * weight(o.kind));
+            let named: Vec<String> = ["alloc", "lock", "io"]
+                .iter()
+                .filter_map(|&kind| {
+                    let names: BTreeSet<&str> = of(kind).map(|o| o.op).collect();
+                    let names: Vec<&str> = names.into_iter().collect();
+                    (!names.is_empty()).then(|| format!("{kind}: {}", names.join(", ")))
+                })
+                .collect();
+            let listed: Vec<Value> = (ops.iter().take(10))
+                .map(|o| json!({"kind": o.kind, "op": o.op, "line": o.line, "loopDepth": o.loop_depth}))
+                .collect();
+            let item = fn_item(
+                SmellKind::LoopHotOp,
+                severity(best.loop_depth >= 2 || lock + io > 0),
+                score.sum(),
+                f,
+                format!(
+                    "loop depth {} contains {} hot op{} ({})",
+                    best.loop_depth,
+                    ops.len(),
+                    if ops.len() == 1 { "" } else { "s" },
+                    named.join("; ")
+                ),
+                json!({"maxLoopDepth": best.loop_depth, "count": ops.len(),
+                    "byKind": {"alloc": alloc, "lock": lock, "io": io}, "ops": listed}),
+            );
+            out.push(SmellItem {
+                line: Some(best.line),
                 ..item
             });
         }
