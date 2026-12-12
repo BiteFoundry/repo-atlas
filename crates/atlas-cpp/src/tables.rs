@@ -292,6 +292,33 @@ pub(crate) fn resolve(
     function: &dyn Fn(&FnRef, usize) -> Option<usize>,
     resolve: &dyn Fn(&str, Option<usize>) -> Option<usize>,
 ) -> Vec<TableInfo> {
+    let (mut out, raw) = collect_tables(tus);
+    record_uses(tus, function, &mut out);
+    for (t, r) in out.iter_mut().zip(raw) {
+        let near = t.used_by.first().copied();
+        t.entries = r
+            .entries
+            .iter()
+            .filter_map(|e| {
+                resolve(&e.func, near).map(|func| EntryInfo {
+                    name: e.name.clone(),
+                    desc: e.desc.clone(),
+                    func,
+                    line: e.at.line,
+                    file: e.file.clone().unwrap_or_else(|| r.file.clone()),
+                })
+            })
+            .collect();
+        t.used_by.sort_unstable();
+        t.iterated_by.sort_unstable();
+    }
+    out.sort_by(|a, b| {
+        (&a.file, a.line, &a.usr, &a.units).cmp(&(&b.file, b.line, &b.usr, &b.units))
+    });
+    out
+}
+
+fn collect_tables(tus: &[crate::parse::Tu]) -> (Vec<TableInfo>, Vec<&Table>) {
     let mut out: Vec<TableInfo> = Vec::new();
     let mut by_key: HashMap<(String, String, u32), Vec<usize>> = HashMap::new();
     let mut raw: Vec<&Table> = Vec::new();
@@ -324,6 +351,14 @@ pub(crate) fn resolve(
             });
         }
     }
+    (out, raw)
+}
+
+fn record_uses(
+    tus: &[crate::parse::Tu],
+    function: &dyn Fn(&FnRef, usize) -> Option<usize>,
+    out: &mut [TableInfo],
+) {
     let mut seen: HashSet<(usize, usize, bool)> = HashSet::new();
     for (ui, tu) in tus.iter().enumerate() {
         for u in &tu.cli.uses {
@@ -349,28 +384,6 @@ pub(crate) fn resolve(
             }
         }
     }
-    for (t, r) in out.iter_mut().zip(raw) {
-        let near = t.used_by.first().copied();
-        t.entries = r
-            .entries
-            .iter()
-            .filter_map(|e| {
-                resolve(&e.func, near).map(|func| EntryInfo {
-                    name: e.name.clone(),
-                    desc: e.desc.clone(),
-                    func,
-                    line: e.at.line,
-                    file: e.file.clone().unwrap_or_else(|| r.file.clone()),
-                })
-            })
-            .collect();
-        t.used_by.sort_unstable();
-        t.iterated_by.sort_unstable();
-    }
-    out.sort_by(|a, b| {
-        (&a.file, a.line, &a.usr, &a.units).cmp(&(&b.file, b.line, &b.usr, &b.units))
-    });
-    out
 }
 
 #[cfg(test)]
