@@ -330,6 +330,58 @@ fn matched_on(
     on
 }
 
+fn matching_children(nodes: &[Node], p: usize, words: &[&str]) -> Vec<usize> {
+    let mut cur = vec![p];
+    for w in words {
+        cur = cur
+            .iter()
+            .flat_map(|&c| nodes[c].children.iter().copied())
+            .filter(|&c| nodes[c].name == Some(*w))
+            .collect();
+        cur.dedup();
+    }
+
+    cur
+}
+
+fn pick_defined<'s>(
+    ctx: &Ctx,
+    nodes: &[Node],
+    d: &Disp<'s>,
+    words: &[&str],
+    on: Vec<usize>,
+    picks: &mut Vec<Pick<'s>>,
+) -> bool {
+    let mut found = false;
+    for p in on {
+        for last in matching_children(nodes, p, words) {
+            found = true;
+            // a defined command with subcommands of its own is a group
+            if !nodes[last].children.is_empty() {
+                continue;
+            }
+            for mut full in def_paths(ctx, nodes, p, 0) {
+                full.extend(words.iter().map(|w| w.to_string()));
+                if picks
+                    .iter()
+                    .any(|q| q.node == Some(last) && q.words == full && std::ptr::eq(q.arm, d.arm))
+                {
+                    continue;
+                }
+                picks.push(Pick {
+                    doc: d.doc,
+                    arm: d.arm,
+                    words: full,
+                    desc: nodes[last].about.map(str::to_string),
+                    node: Some(last),
+                });
+            }
+        }
+    }
+
+    found
+}
+
 pub(crate) fn find<'s>(ctx: &'s Ctx, abouts: &HashMap<(String, String), String>) -> Found<'s> {
     // the defined commands and which adds which
     let nodes = commands(ctx);
@@ -358,41 +410,7 @@ pub(crate) fn find<'s>(ctx: &'s Ctx, abouts: &HashMap<(String, String), String>)
         let file = &ctx.ix.documents[d.doc].path;
         for (top, words) in disp_paths(&disp, &parents, k, 0) {
             let on = matched_on(&nodes, &by_child, &disp, top, words[0]);
-            let mut found = false;
-            for p in on {
-                let mut cur = vec![p];
-                for w in &words {
-                    cur = cur
-                        .iter()
-                        .flat_map(|&c| nodes[c].children.iter().copied())
-                        .filter(|&c| nodes[c].name == Some(*w))
-                        .collect();
-                    cur.dedup();
-                }
-                for last in cur {
-                    found = true;
-                    // a defined command with subcommands of its own is a group
-                    if !nodes[last].children.is_empty() {
-                        continue;
-                    }
-                    for mut full in def_paths(ctx, &nodes, p, 0) {
-                        full.extend(words.iter().map(|w| w.to_string()));
-                        if picks.iter().any(|q| {
-                            q.node == Some(last) && q.words == full && std::ptr::eq(q.arm, d.arm)
-                        }) {
-                            continue;
-                        }
-                        picks.push(Pick {
-                            doc: d.doc,
-                            arm: d.arm,
-                            words: full,
-                            desc: nodes[last].about.map(str::to_string),
-                            node: Some(last),
-                        });
-                    }
-                }
-            }
-            if found {
+            if pick_defined(ctx, &nodes, d, &words, on, &mut picks) {
                 continue;
             }
             // no definition found: the binary and the names the arms give
