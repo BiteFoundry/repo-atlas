@@ -148,6 +148,30 @@ pub(crate) struct Reach<'a> {
     pub edge: Option<&'a Edge>,
 }
 
+impl<'a> Reach<'a> {
+    fn consider(&mut self, dist: usize, indirect: bool, edge: &'a Edge) {
+        if self.dist == dist {
+            self.indirect &= indirect;
+            if edge.conf.is_none() && self.edge.is_some_and(|old| old.conf.is_some()) {
+                self.edge = Some(edge);
+            }
+        }
+    }
+}
+
+fn reverse_edges<'a>(
+    snap: &Snapshot<'a>,
+    keep: impl Fn(&Edge) -> bool,
+) -> FxHashMap<&'a str, Vec<&'a Edge>> {
+    let mut rev: FxHashMap<&str, Vec<&'a Edge>> = FxHashMap::default();
+    for &e in snap.edges.values().flatten() {
+        if keep(e) {
+            rev.entry(e.to.as_str()).or_default().push(e);
+        }
+    }
+    rev
+}
+
 /// Breadth-first search backwards from the targets that are functions of `snap`, over the edges
 /// for which `keep` is true.
 pub(crate) fn reverse_reach<'a>(
@@ -155,12 +179,7 @@ pub(crate) fn reverse_reach<'a>(
     targets: &[&str],
     keep: impl Fn(&Edge) -> bool,
 ) -> FxHashMap<&'a str, Reach<'a>> {
-    let mut rev: FxHashMap<&str, Vec<&'a Edge>> = FxHashMap::default();
-    for &e in snap.edges.values().flatten() {
-        if keep(e) {
-            rev.entry(e.to.as_str()).or_default().push(e);
-        }
-    }
+    let rev = reverse_edges(snap, keep);
     let mut reach: FxHashMap<&'a str, Reach<'a>> = FxHashMap::default();
     let mut queue = VecDeque::new();
     for t in targets {
@@ -189,13 +208,7 @@ pub(crate) fn reverse_reach<'a>(
                     queue.push_back(e.from.as_str());
                 }
                 Entry::Occupied(mut o) => {
-                    let r = o.get_mut();
-                    if r.dist == dist {
-                        r.indirect &= indirect;
-                        if e.conf.is_none() && r.edge.is_some_and(|old| old.conf.is_some()) {
-                            r.edge = Some(e);
-                        }
-                    }
+                    o.get_mut().consider(dist, indirect, e);
                 }
             }
         }
@@ -226,6 +239,52 @@ pub fn impact(
     if reach.is_empty() {
         return out;
     }
+
+    collect_callers(&mut out, snap, &reach, opts.depth, keep);
+    collect_commands(&mut out, view, targets, opts.direct_only);
+
+    for surf in atlas.surfaces.as_deref().unwrap_or_default() {
+        let nearest = surf
+            .handlers
+            .iter()
+            .filter_map(|h| Some((reach.get(h.as_str())?.dist, h)))
+            .min();
+        if let Some((_, h)) = nearest {
+            out.surfaces.push(ImpactSurface {
+                kind: surf.kind.clone(),
+                name: surf.name.clone(),
+                reg: surf.reg.clone(),
+                via_handler: h.clone(),
+            });
+        }
+    }
+    out.surfaces.sort_by(|a, b| {
+        (&a.kind, &a.name, &a.via_handler).cmp(&(&b.kind, &b.name, &b.via_handler))
+    });
+
+    out.tests = crate::tests_for(atlas, view, targets, coverage)
+        .tests
+        .into_iter()
+        .map(|t| ImpactTest {
+            name: t.name,
+            krate: t.krate,
+            framework: t.framework,
+            source: t.source,
+            distance: t.distance,
+        })
+        .collect();
+
+    out.risk = risk(opts.change, &out);
+    out
+}
+
+fn collect_callers(
+    out: &mut ImpactResult,
+    snap: &Snapshot<'_>,
+    reach: &FxHashMap<&str, Reach<'_>>,
+    depth: usize,
+    keep: impl Fn(&Edge) -> bool,
+) {
     let is_target = |id: &str| reach.get(id).is_some_and(|r| r.dist == 0);
     let caller = |e: &Edge, depth: usize| {
         let f = snap.functions.get(e.from.as_str());
@@ -268,7 +327,7 @@ pub fn impact(
     out.direct = direct.into_values().collect();
     out.transitive = reach
         .values()
-        .filter(|r| (2..=opts.depth).contains(&r.dist))
+        .filter(|r| (2..=depth).contains(&r.dist))
         .filter_map(|r| Some(caller(r.edge?, r.dist)))
         .collect();
     for list in [&mut out.direct, &mut out.transitive] {
@@ -276,11 +335,12 @@ pub fn impact(
             (a.depth, &a.file, a.line, &a.id).cmp(&(b.depth, &b.file, b.line, &b.id))
         });
     }
+}
 
+fn collect_commands(out: &mut ImpactResult, view: &View<'_>, targets: &[&str], direct_only: bool) {
+    let snap = &view.snapshot;
     // a command starts at its root unconstrained, so edge contexts decide what it reaches
-    let direct_graph = opts
-        .direct_only
-        .then(|| Graph::with_hidden(snap, |e| e.conf.is_some()));
+    let direct_graph = direct_only.then(|| Graph::with_hidden(snap, |e| e.conf.is_some()));
     let graph = direct_graph.as_ref().unwrap_or(&view.graph);
     let target_nodes: Vec<_> = targets
         .iter()
@@ -305,40 +365,6 @@ pub fn impact(
     }
     out.commands
         .sort_by(|a, b| (a.distance, &a.id).cmp(&(b.distance, &b.id)));
-
-    for surf in atlas.surfaces.as_deref().unwrap_or_default() {
-        let nearest = surf
-            .handlers
-            .iter()
-            .filter_map(|h| Some((reach.get(h.as_str())?.dist, h)))
-            .min();
-        if let Some((_, h)) = nearest {
-            out.surfaces.push(ImpactSurface {
-                kind: surf.kind.clone(),
-                name: surf.name.clone(),
-                reg: surf.reg.clone(),
-                via_handler: h.clone(),
-            });
-        }
-    }
-    out.surfaces.sort_by(|a, b| {
-        (&a.kind, &a.name, &a.via_handler).cmp(&(&b.kind, &b.name, &b.via_handler))
-    });
-
-    out.tests = crate::tests_for(atlas, view, targets, coverage)
-        .tests
-        .into_iter()
-        .map(|t| ImpactTest {
-            name: t.name,
-            krate: t.krate,
-            framework: t.framework,
-            source: t.source,
-            distance: t.distance,
-        })
-        .collect();
-
-    out.risk = risk(opts.change, &out);
-    out
 }
 
 /// The score is the sum of its factors, at most 100; only factors that add points are listed.

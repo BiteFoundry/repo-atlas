@@ -97,27 +97,7 @@ impl<'a> View<'a> {
         // hops over every listed edge, for functions the shortest paths do not reach (an edge
         // hidden from searches, or a removed one in a comparison), respecting call contexts
         let (hops, bfs_order, active_edges) = g.scene_reach(root);
-        let sp = self.shortest(command);
-        let mut place = vec![usize::MAX; g.len()];
-        let mut tail = 0;
-        if let Some(r) = sp {
-            for (i, &n) in r.order().iter().enumerate() {
-                place[n as usize] = i;
-            }
-            tail = r.order().len();
-        }
-        let mut fns: Vec<(u32, usize, u32)> = bfs_order
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| {
-                let rank = sp
-                    .and_then(|r| r.get(n))
-                    .map_or(hops[n as usize], |st| st.d);
-                let at = place[n as usize];
-                (rank, if at == usize::MAX { tail + i } else { at }, n)
-            })
-            .collect();
-        fns.sort_unstable();
+        let fns = self.ranked_functions(command, &hops, &bfs_order);
         scene.total = fns.len();
         let kept = fns.len().min(limit);
         scene.shown = kept;
@@ -201,6 +181,37 @@ impl<'a> View<'a> {
             }
         }
         Some(scene)
+    }
+
+    fn ranked_functions(
+        &self,
+        command: &str,
+        hops: &[u32],
+        bfs_order: &[u32],
+    ) -> Vec<(u32, usize, u32)> {
+        let g = &self.graph;
+        let sp = self.shortest(command);
+        let mut place = vec![usize::MAX; g.len()];
+        let mut tail = 0;
+        if let Some(r) = sp {
+            for (i, &n) in r.order().iter().enumerate() {
+                place[n as usize] = i;
+            }
+            tail = r.order().len();
+        }
+        let mut fns: Vec<(u32, usize, u32)> = bfs_order
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let rank = sp
+                    .and_then(|r| r.get(n))
+                    .map_or(hops[n as usize], |st| st.d);
+                let at = place[n as usize];
+                (rank, if at == usize::MAX { tail + i } else { at }, n)
+            })
+            .collect();
+        fns.sort_unstable();
+        fns
     }
 
     /// The map of the whole repository.
