@@ -7,6 +7,7 @@ use crate::gate::{self, Before, Gate, NO_BENCH, shell};
 use crate::triage::{Candidate, candidates};
 use crate::{Mode, RunArgs, agent, cpp, load_atlas, report};
 use anyhow::{Context as _, Error};
+use atlas_engine::MetricsSidecar;
 use atlas_model::Atlas;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -183,7 +184,7 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
         cpp: false,
     };
 
-    let mut base = match &a.atlas {
+    let base = match &a.atlas {
         _ if a.resume => {
             // what the interrupted attempt left; base.json is the atlas of the run's last commit
             rollback(&gate)?;
@@ -197,18 +198,43 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
         None => gate.snapshot(&base_file).map_err(Error::msg)?,
     };
     gate.cpp = cpp::is_cpp(&base);
-    let git = |args: &[&str]| gate.git(args).map_err(Error::msg);
-    let mut queue = candidates(
-        &base,
-        &a.queue,
+    let queue = pending_candidates(&a, &base, sidecar.as_ref(), &earlier, &branch)?;
+    let committed = run_queue(
+        &gate,
+        base,
+        &base_file,
+        &queue,
         sidecar.as_ref(),
+        &branch,
+        &log_file,
+    )?;
+    println!(
+        "{committed} of {} candidates committed on branch {branch} ({}); log: {}",
+        queue.len(),
+        wt.display(),
+        log_file.display()
+    );
+    Ok(())
+}
+
+fn pending_candidates(
+    a: &RunArgs,
+    base: &Atlas,
+    sidecar: Option<&MetricsSidecar>,
+    earlier: &[Value],
+    branch: &str,
+) -> anyhow::Result<Vec<Candidate>> {
+    let mut queue = candidates(
+        base,
+        &a.queue,
+        sidecar,
         &a.readonly_prefix,
         a.target.as_deref(),
     )?;
     // a resumed run leaves out what it committed, what stage 3 ended and what used up its attempts
     let done: HashSet<&str> = (earlier.iter())
         .filter(|e| {
-            e["run"] == branch.as_str()
+            e["run"] == branch
                 && (e["outcome"] == "commit"
                     || e["stage"] == 3
                     || e["attempt"].as_u64() >= Some(a.max_attempts.into()))
@@ -216,21 +242,34 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
         .filter_map(|e| e["candidate"].as_str())
         .collect();
     queue.retain(|c| !done.contains(c.id.as_str()));
-    let (agent_cmd, on_stdin) = agent::command(&a, &state, &wt)?;
+    Ok(queue)
+}
+
+fn run_queue(
+    gate: &Gate,
+    mut base: Atlas,
+    base_file: &Path,
+    queue: &[Candidate],
+    sidecar: Option<&MetricsSidecar>,
+    branch: &str,
+    log_file: &Path,
+) -> anyhow::Result<usize> {
+    let a = gate.args;
+    let (agent_cmd, on_stdin) = agent::command(a, gate.state, gate.wt)?;
     let guide = if agent::has_mcp(a.agent) {
         agent::MCP_GUIDE
     } else {
         ""
     };
-    let mut log = File::options().create(true).append(true).open(&log_file)?;
-    let prompt_file = state.join("prompt.md");
+    let mut log = File::options().create(true).append(true).open(log_file)?;
+    let prompt_file = gate.state.join("prompt.md");
     let mut committed = 0;
-    for cand in &queue {
+    for cand in queue {
         // an earlier commit may have removed the function; its lines are read from the new atlas
-        let Some(pack) = pack(&base, &wt, cand, sidecar.as_ref())? else {
+        let Some(pack) = pack(&base, gate.wt, cand, sidecar)? else {
             continue;
         };
-        let before = if perf {
+        let before = if a.queue.mode == Mode::Perf {
             Some(gate.before().map_err(Error::msg)?)
         } else {
             None
@@ -242,12 +281,12 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
                 &prompt_file,
                 format!(
                     "{}{}{guide}{feedback}",
-                    task(&gate, cand, before.as_ref()),
+                    task(gate, cand, before.as_ref()),
                     pack.text
                 ),
             )?;
             let mut agent = shell(&agent_cmd);
-            agent.current_dir(&wt).stdin(if on_stdin {
+            agent.current_dir(gate.wt).stdin(if on_stdin {
                 Stdio::from(File::open(&prompt_file)?)
             } else {
                 Stdio::null()
@@ -257,16 +296,13 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
             let mut entry = json!({"ts": now(), "run": branch, "candidate": cand.id, "kind": cand.kind,
                 "mode": a.queue.mode.name(), "attempt": attempt,
                 "selectedTests": pack.tests.len()});
-            let result = verify(&gate, &base, &pack, before.as_ref(), &mut entry);
+            let result = verify(gate, &base, &pack, before.as_ref(), &mut entry);
             let stop = match result {
                 Ok(head) => {
-                    let message = format!("atlas-harness({}): {}", a.queue.mode.name(), cand.id);
-                    git(&["commit", "-q", "-m", &message])?;
-                    entry["outcome"] = json!("commit");
-                    entry["commit"] = json!(git(&["rev-parse", "HEAD"])?.trim());
+                    commit(gate, cand, &mut entry)?;
                     // the next candidate is read from, and compared with, the atlas of this commit
                     base = head;
-                    fs::copy(state.join("head.json"), &base_file)?;
+                    fs::copy(gate.state.join("head.json"), base_file)?;
                     committed += 1;
                     true
                 }
@@ -287,13 +323,20 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
                 break;
             }
         }
-        rollback(&gate)?;
+        rollback(gate)?;
     }
-    println!(
-        "{committed} of {} candidates committed on branch {branch} ({}); log: {}",
-        queue.len(),
-        wt.display(),
-        log_file.display()
+    Ok(committed)
+}
+
+fn commit(gate: &Gate, cand: &Candidate, entry: &mut Value) -> anyhow::Result<()> {
+    let git = |args: &[&str]| gate.git(args).map_err(Error::msg);
+    let message = format!(
+        "atlas-harness({}): {}",
+        gate.args.queue.mode.name(),
+        cand.id
     );
+    git(&["commit", "-q", "-m", &message])?;
+    entry["outcome"] = json!("commit");
+    entry["commit"] = json!(git(&["rev-parse", "HEAD"])?.trim());
     Ok(())
 }
