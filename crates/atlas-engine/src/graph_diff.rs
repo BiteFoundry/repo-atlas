@@ -61,23 +61,23 @@ fn differs(a: &Option<String>, b: &Option<String>) -> bool {
     a.is_some() && b.is_some() && a != b
 }
 
-/// `head` against `base`. Functions are matched by `renames`, then by (symbol or id, file, crate),
-/// then by (symbol, file); several records of one key (build variants) pair in line order. An edge is its (from, to, kind);
-/// a change of `conf`, `via` or `ctx` alone is only counted. `semanticOnly` lists the functions with
-/// the same body hash whose direct (not inferred) edges in or out changed.
-///
-/// `hasSemHash` says whether some matched pair has `semHash` on both sides (C/C++ atlases of
-/// stage 3). Then `functions` also lists `semChanged` (the `semHash` differs), `depChanged` (the
-/// `depHash` differs: a callee's signature or a referenced type, macro, field or global changed)
-/// and `cosmeticOnly` (the body hash differs while `semHash` is equal and `depHash` does not differ).
-///
-/// With `expect_refactor`, `refactorCheck` says whether every matched function reaches the same
-/// matched functions over direct edges once the paths through removed (base) or added (head)
-/// functions are contracted, and whether each command still reaches the same matched functions.
-pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) -> Value {
-    let (b, h) = (last(base), last(head));
-    let bf: Vec<&Function> = b.functions.values().copied().collect();
-    let hf: Vec<&Function> = h.functions.values().copied().collect();
+struct Matches {
+    of_base: Vec<Option<usize>>,
+    of_head: Vec<Option<usize>>,
+    b_variants: Vec<usize>,
+    h_variants: Vec<usize>,
+}
+
+impl Matches {
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.of_base
+            .iter()
+            .enumerate()
+            .filter_map(|(i, j)| j.map(|j| (i, j)))
+    }
+}
+
+fn match_functions<'a>(bf: &[&'a Function], hf: &[&'a Function], o: &GraphDiffOptions) -> Matches {
     let (nb, nh) = (bf.len(), hf.len());
 
     // matching: of_base[i] is base function i's head function, of_head[j] the reverse
@@ -127,9 +127,33 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
         }
     }
 
+    Matches {
+        of_base,
+        of_head,
+        b_variants,
+        h_variants,
+    }
+}
+
+struct Numbered<'a> {
+    ids: Vec<&'a str>,
+    base_edges: BTreeMap<Key, &'a Edge>,
+    head_edges: BTreeMap<Key, &'a Edge>,
+    base_commands: BTreeMap<&'a str, usize>,
+    head_commands: BTreeMap<&'a str, usize>,
+}
+
+fn number_graphs<'a>(
+    b: &Snapshot<'a>,
+    h: &Snapshot<'a>,
+    bf: &[&'a Function],
+    hf: &[&'a Function],
+    of_head: &[Option<usize>],
+) -> Numbered<'a> {
+    let nb = bf.len();
     // nodes: a base function is its index, a head function its base function's or nb + its index,
     // any other id (an edge end that is no function) a number after those
-    let mut ids: Vec<&str> = bf.iter().chain(&hf).map(|f| f.id.as_str()).collect();
+    let mut ids: Vec<&str> = bf.iter().chain(hf).map(|f| f.id.as_str()).collect();
     let mut other: FxHashMap<&str, usize> = FxHashMap::default();
     let mut number = |own: &FxHashMap<&'a str, usize>, id: &'a str| {
         own.get(id).copied().unwrap_or_else(|| {
@@ -162,54 +186,30 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
             .collect();
         (edges, roots)
     };
-    let ((be, bc), (he, hc)) = (side(&b, &b_ids), side(&h, &h_ids));
-    let direct = |m: &BTreeMap<Key, &Edge>| -> BTreeSet<Key> {
-        (m.iter().filter(|(_, e)| e.conf.is_none()).map(|(k, _)| *k)).collect()
-    };
-    let (bd, hd) = (direct(&be), direct(&he));
-    let touched: FxHashSet<usize> = bd
-        .symmetric_difference(&hd)
-        .flat_map(|k| [k.0, k.1])
-        .collect();
-    let gone = |n: usize| n < nb && of_base[n].is_none();
-    let new = |n: usize| (nb..nb + nh).contains(&n);
-    let kept = |n: &usize| !gone(*n) && !new(*n);
 
-    let function = |f: &Function, variants: usize| {
-        let mut v = json!({"id": f.id, "name": f.name, "file": f.file, "line": f.line});
-        if variants > 1 {
-            v["variants"] = json!(variants);
-        }
-        v
-    };
-    let pairs = || (0..nb).filter_map(|i| of_base[i].map(|j| (i, j)));
-    let listed = |keep: &dyn Fn(usize, usize) -> bool| -> Vec<Value> {
-        (pairs()
-            .filter(|&(i, j)| keep(i, j))
-            .map(|(_, j)| function(hf[j], h_variants[j])))
-        .collect()
-    };
-    let edge = |e: &Edge| {
-        let mut v = json!(e);
-        for k in ["cond", "ctx"] {
-            v.as_object_mut().expect("an edge").shift_remove(k);
-        }
-        v
-    };
-    let only = |a: &BTreeMap<Key, &Edge>, b: &BTreeMap<Key, &Edge>| -> Vec<Value> {
-        (a.iter()
-            .filter(|(k, _)| !b.contains_key(k))
-            .map(|(_, e)| edge(e)))
-        .collect()
-    };
+    let (base_edges, base_commands) = side(b, &b_ids);
+    let (head_edges, head_commands) = side(h, &h_ids);
+    Numbered {
+        ids,
+        base_edges,
+        head_edges,
+        base_commands,
+        head_commands,
+    }
+}
+
+impl Numbered<'_> {
     // per command of both sides: what its reach gained and lost, over the edges of adj and the
     // nodes keep passes
-    let reach_changes = |ba: &Adjacent,
-                         ha: &Adjacent,
-                         keep: &dyn Fn(&usize) -> bool|
-     -> Vec<Value> {
+    fn reach_changes(
+        &self,
+        ba: &Adjacent,
+        ha: &Adjacent,
+        keep: &dyn Fn(&usize) -> bool,
+    ) -> Vec<Value> {
+        let (bc, hc, ids) = (&self.base_commands, &self.head_commands, &self.ids);
         let mut out = Vec::new();
-        for (c, &br) in &bc {
+        for (c, &br) in bc {
             let Some(&hr) = hc.get(c) else { continue };
             let all = |adj, root| -> BTreeSet<usize> {
                 (reach(adj, root, |_| true)
@@ -231,8 +231,101 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
             }
         }
         out
-    };
+    }
 
+    fn refactor_check(&self, matches: &Matches, bd: &BTreeSet<Key>, hd: &BTreeSet<Key>) -> Value {
+        let ids = &self.ids;
+        let of_base = &matches.of_base;
+        let (nb, nh) = (of_base.len(), matches.of_head.len());
+        let gone = |n: usize| n < nb && of_base[n].is_none();
+        let new = |n: usize| (nb..nb + nh).contains(&n);
+        let kept = |n: &usize| !gone(*n) && !new(*n);
+        let (ba, ha) = (adjacent(bd.iter()), adjacent(hd.iter()));
+        let mut violations = Vec::new();
+        for u in matches.pairs().map(|(i, _)| i) {
+            let was: BTreeSet<usize> = reach(&ba, u, gone).into_iter().filter(kept).collect();
+            let now: BTreeSet<usize> = reach(&ha, u, new).into_iter().filter(kept).collect();
+            for v in was.symmetric_difference(&now) {
+                let only = if was.contains(v) { "base" } else { "head" };
+                violations.push(json!({"from": ids[u], "to": ids[*v], "only": only}));
+            }
+        }
+        violations.extend(self.reach_changes(&ba, &ha, &kept));
+        json!({
+            "checked": "call-graph (direct edges)",
+            "ok": violations.is_empty(),
+            "violations": violations,
+        })
+    }
+}
+
+fn edges_only(a: &BTreeMap<Key, &Edge>, b: &BTreeMap<Key, &Edge>) -> Vec<Value> {
+    let edge = |e: &Edge| {
+        let mut v = json!(e);
+        for k in ["cond", "ctx"] {
+            v.as_object_mut().expect("an edge").shift_remove(k);
+        }
+        v
+    };
+    (a.iter()
+        .filter(|(k, _)| !b.contains_key(k))
+        .map(|(_, e)| edge(e)))
+    .collect()
+}
+
+/// `head` against `base`. Functions are matched by `renames`, then by (symbol or id, file, crate),
+/// then by (symbol, file); several records of one key (build variants) pair in line order. An edge is its (from, to, kind);
+/// a change of `conf`, `via` or `ctx` alone is only counted. `semanticOnly` lists the functions with
+/// the same body hash whose direct (not inferred) edges in or out changed.
+///
+/// `hasSemHash` says whether some matched pair has `semHash` on both sides (C/C++ atlases of
+/// stage 3). Then `functions` also lists `semChanged` (the `semHash` differs), `depChanged` (the
+/// `depHash` differs: a callee's signature or a referenced type, macro, field or global changed)
+/// and `cosmeticOnly` (the body hash differs while `semHash` is equal and `depHash` does not differ).
+///
+/// With `expect_refactor`, `refactorCheck` says whether every matched function reaches the same
+/// matched functions over direct edges once the paths through removed (base) or added (head)
+/// functions are contracted, and whether each command still reaches the same matched functions.
+pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) -> Value {
+    let (b, h) = (last(base), last(head));
+    let bf: Vec<&Function> = b.functions.values().copied().collect();
+    let hf: Vec<&Function> = h.functions.values().copied().collect();
+    let (nb, nh) = (bf.len(), hf.len());
+
+    let matches = match_functions(&bf, &hf, o);
+    let Matches {
+        of_base,
+        of_head,
+        b_variants,
+        h_variants,
+    } = &matches;
+    let graph = number_graphs(&b, &h, &bf, &hf, of_head);
+    let (be, he) = (&graph.base_edges, &graph.head_edges);
+    let (bc, hc) = (&graph.base_commands, &graph.head_commands);
+    let direct = |m: &BTreeMap<Key, &Edge>| -> BTreeSet<Key> {
+        (m.iter().filter(|(_, e)| e.conf.is_none()).map(|(k, _)| *k)).collect()
+    };
+    let (bd, hd) = (direct(be), direct(he));
+    let touched: FxHashSet<usize> = bd
+        .symmetric_difference(&hd)
+        .flat_map(|k| [k.0, k.1])
+        .collect();
+    let gone = |n: usize| n < nb && of_base[n].is_none();
+
+    let function = |f: &Function, variants: usize| {
+        let mut v = json!({"id": f.id, "name": f.name, "file": f.file, "line": f.line});
+        if variants > 1 {
+            v["variants"] = json!(variants);
+        }
+        v
+    };
+    let listed = |keep: &dyn Fn(usize, usize) -> bool| -> Vec<Value> {
+        (matches
+            .pairs()
+            .filter(|&(i, j)| keep(i, j))
+            .map(|(_, j)| function(hf[j], h_variants[j])))
+        .collect()
+    };
     let files =
         |fs: &[&Function]| -> BTreeSet<String> { fs.iter().map(|f| f.file.clone()).collect() };
     let (b_files, h_files) = (files(&bf), files(&hf));
@@ -262,14 +355,16 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
             "bodyChanged": listed(&|i, j| bf[i].hash != hf[j].hash),
             "semanticOnly": listed(&|i, j| bf[i].hash == hf[j].hash && touched.contains(&i)),
         },
-        "edges": {"added": only(&he, &be), "removed": only(&be, &he)},
+        "edges": {"added": edges_only(he, be), "removed": edges_only(be, he)},
         "commands": {
-            "added": commands(&hc, &bc),
-            "removed": commands(&bc, &hc),
-            "reachabilityChanged": reach_changes(&adjacent(be.keys()), &adjacent(he.keys()), &|_| true),
+            "added": commands(hc, bc),
+            "removed": commands(bc, hc),
+            "reachabilityChanged": graph.reach_changes(&adjacent(be.keys()), &adjacent(he.keys()), &|_| true),
         },
     });
-    let has_sem_hash = pairs().any(|(i, j)| bf[i].sem_hash.is_some() && hf[j].sem_hash.is_some());
+    let has_sem_hash = matches
+        .pairs()
+        .any(|(i, j)| bf[i].sem_hash.is_some() && hf[j].sem_hash.is_some());
     out["hasSemHash"] = json!(has_sem_hash);
     if has_sem_hash {
         let sem = |i: usize, j: usize| differs(&bf[i].sem_hash, &hf[j].sem_hash);
@@ -284,22 +379,7 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
         }));
     }
     if o.expect_refactor {
-        let (ba, ha) = (adjacent(bd.iter()), adjacent(hd.iter()));
-        let mut violations = Vec::new();
-        for u in pairs().map(|(i, _)| i) {
-            let was: BTreeSet<usize> = reach(&ba, u, gone).into_iter().filter(kept).collect();
-            let now: BTreeSet<usize> = reach(&ha, u, new).into_iter().filter(kept).collect();
-            for v in was.symmetric_difference(&now) {
-                let only = if was.contains(v) { "base" } else { "head" };
-                violations.push(json!({"from": ids[u], "to": ids[*v], "only": only}));
-            }
-        }
-        violations.extend(reach_changes(&ba, &ha, &kept));
-        out["refactorCheck"] = json!({
-            "checked": "call-graph (direct edges)",
-            "ok": violations.is_empty(),
-            "violations": violations,
-        });
+        out["refactorCheck"] = graph.refactor_check(&matches, &bd, &hd);
     }
     out
 }

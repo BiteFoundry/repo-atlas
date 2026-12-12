@@ -358,6 +358,74 @@ fn char_end(s: &[u8], q: usize) -> Option<usize> {
     closed.then_some(q + 2 + len)
 }
 
+// Both scans consume identifiers and enter/leave loop bodies at the same positions.
+#[derive(Default)]
+struct Loops<'a> {
+    parens: u32,
+    depth: u32,
+    // Loops awaiting a body: parenthesis depth, brace depth and keyword.
+    waiting: Vec<(u32, u32, &'a [u8])>,
+    // Open loop blocks: inner brace depth and whether the keyword was `do`.
+    looping: Vec<(u32, bool)>,
+    after_do: bool,
+}
+
+impl<'a> Loops<'a> {
+    fn word(&mut self, s: &'a [u8], i: &mut usize) -> &'a [u8] {
+        let start = *i;
+        while *i < s.len() && is_ident(s[*i]) {
+            *i += 1;
+        }
+        let word = &s[start..*i];
+        let next = s[*i..].iter().find(|c| !c.is_ascii_whitespace());
+        let is_loop = match word {
+            b"for" => next != Some(&b'<'),
+            b"while" => !self.after_do,
+            b"loop" => next == Some(&b'{'),
+            b"do" => true,
+            _ => false,
+        };
+        if is_loop {
+            self.waiting.push((self.parens, self.depth, word));
+        }
+        self.after_do = false;
+        word
+    }
+
+    fn hot_op_depth(&self, rust: bool) -> u32 {
+        let in_header = |w: &&(u32, u32, &[u8])| w.2 != b"for" || (!rust && w.0 == self.parens);
+        (self.looping.len() + self.waiting.iter().filter(in_header).count()) as u32
+    }
+
+    fn punctuation(&mut self, c: u8) {
+        self.after_do &= c.is_ascii_whitespace();
+        let (parens, depth) = (self.parens, self.depth);
+        let here = |w: &(u32, u32, &[u8])| (w.0, w.1) == (parens, depth);
+        match c {
+            b'{' => {
+                while let Some(w) = self.waiting.pop_if(|w| here(w)) {
+                    self.looping.push((depth + 1, w.2 == b"do"));
+                }
+                self.depth += 1;
+            }
+            b'}' => {
+                while let Some((_, was_do)) = self.looping.pop_if(|l| l.0 == depth) {
+                    self.after_do = was_do;
+                }
+                self.depth = depth.saturating_sub(1);
+                self.waiting.retain(|w| w.1 <= self.depth);
+            }
+            b'(' | b'[' => self.parens += 1,
+            b')' | b']' => {
+                self.parens = parens.saturating_sub(1);
+                self.waiting.retain(|w| w.0 <= self.parens);
+            }
+            b';' => self.waiting.retain(|w| !here(w)),
+            _ => {}
+        }
+    }
+}
+
 /// McCabe's number (1, plus one per `if`, `for`, `while`, `case`, `catch`, `&&`, `||` and `?`,
 /// with `??` once), the deepest `{` nesting inside the body's own braces, and the deepest
 /// nesting of loops.
@@ -367,73 +435,38 @@ fn char_end(s: &[u8], q: usize) -> Option<usize> {
 /// depth, so a closure in its header is not, or else the statement up to the first `;` there.
 /// A `:` there first (Python, whose bodies have no braces) means it is not counted.
 fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32) {
-    let (mut branches, mut depth, mut deepest) = (1, 0u32, 0);
-    // open parentheses and brackets; loops waiting for their body as (parens, braces, is `do`);
-    // loop blocks as (brace depth inside, is `do`); whether a `do` block has just closed
-    let (mut parens, mut waiting, mut looping) = (0u32, Vec::new(), Vec::new());
-    let (mut loops, mut after_do) = (0, false);
+    let (mut branches, mut deepest, mut loops) = (1, 0u32, 0);
+    let mut state = Loops::default();
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
         if is_ident(c) {
-            let start = i;
-            while i < s.len() && is_ident(s[i]) {
-                i += 1;
-            }
-            let word = &s[start..i];
+            let word = state.word(s, &mut i);
             if matches!(word, b"if" | b"for" | b"while" | b"case" | b"catch") {
                 branches += 1;
             }
-            let next = s[i..].iter().find(|c| !c.is_ascii_whitespace());
-            let is_loop = match word {
-                b"for" => next != Some(&b'<'),
-                b"while" => !after_do,
-                b"loop" => next == Some(&b'{'),
-                b"do" => true,
-                _ => false,
-            };
-            if is_loop {
-                waiting.push((parens, depth, word == b"do"));
-            }
-            after_do = false;
             continue;
         }
-        after_do &= c.is_ascii_whitespace();
-        let here = |w: &(u32, u32, bool)| (w.0, w.1) == (parens, depth);
+        let (parens, depth) = (state.parens, state.depth);
+        let here = |w: &(u32, u32, &[u8])| (w.0, w.1) == (parens, depth);
         match (c, s.get(i + 1).copied()) {
             (b'&', Some(b'&')) | (b'|', Some(b'|')) | (b'?', Some(b'?')) => {
                 branches += 1;
                 i += 1;
             }
             (b'?', _) => branches += 1,
-            (b'{', _) => {
-                while let Some(w) = waiting.pop_if(|w| here(w)) {
-                    looping.push((depth + 1, w.2));
-                }
-                loops = loops.max(looping.len());
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            (b'}', _) => {
-                while let Some((_, was_do)) = looping.pop_if(|l| l.0 == depth) {
-                    after_do = was_do;
-                }
-                depth = depth.saturating_sub(1);
-                waiting.retain(|w| w.1 <= depth);
-            }
-            (b'(' | b'[', _) => parens += 1,
-            (b')' | b']', _) => {
-                parens = parens.saturating_sub(1);
-                waiting.retain(|w| w.0 <= parens);
-            }
             (b';', _) => {
-                let body = waiting.iter().filter(|w| here(w)).count();
-                loops = loops.max(looping.len() + body);
-                waiting.retain(|w| !here(w));
+                let body = state.waiting.iter().filter(|w| here(w)).count();
+                loops = loops.max(state.looping.len() + body);
             }
             (b':', Some(b':')) => i += 1,
-            (b':', _) => waiting.retain(|w| !here(w)),
+            (b':', _) => state.waiting.retain(|w| !here(w)),
             _ => {}
+        }
+        state.punctuation(c);
+        if c == b'{' {
+            loops = loops.max(state.looping.len());
+            deepest = deepest.max(state.depth);
         }
         i += 1;
     }
@@ -547,17 +580,14 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
         _ => return Vec::new(),
     };
     let s = strip(code.as_bytes());
-    // loops waiting for their body as (parens, braces, keyword); loop blocks as (brace depth
-    // inside, is `do`); whether a `do` block has just closed
-    let (mut waiting, mut looping) = (Vec::<(u32, u32, &[u8])>::new(), Vec::new());
-    let (mut parens, mut depth, mut line, mut after_do) = (0u32, 0u32, base_line, false);
+    let mut state = Loops::default();
+    let mut line = base_line;
     let mut out = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
         if c == b'.' || is_ident(c) {
-            let in_header = |w: &&(u32, u32, &[u8])| w.2 != b"for" || (!rust && w.0 == parens);
-            let loop_depth = (looping.len() + waiting.iter().filter(in_header).count()) as u32;
+            let loop_depth = state.hot_op_depth(rust);
             if loop_depth > 0
                 && let Some((kind, op)) = hot_op(&s, i, rust)
             {
@@ -570,50 +600,13 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
             }
         }
         if is_ident(c) {
-            let start = i;
-            while i < s.len() && is_ident(s[i]) {
-                i += 1;
-            }
-            let word = &s[start..i];
-            let next = s[i..].iter().find(|c| !c.is_ascii_whitespace());
-            let is_loop = match word {
-                b"for" => next != Some(&b'<'),
-                b"while" => !after_do,
-                b"loop" => next == Some(&b'{'),
-                b"do" => true,
-                _ => false,
-            };
-            if is_loop {
-                waiting.push((parens, depth, word));
-            }
-            after_do = false;
+            state.word(&s, &mut i);
             continue;
         }
-        after_do &= c.is_ascii_whitespace();
-        let here = |w: &(u32, u32, &[u8])| (w.0, w.1) == (parens, depth);
-        match c {
-            b'\n' => line += 1,
-            b'{' => {
-                while let Some(w) = waiting.pop_if(|w| here(w)) {
-                    looping.push((depth + 1, w.2 == b"do"));
-                }
-                depth += 1;
-            }
-            b'}' => {
-                while let Some((_, was_do)) = looping.pop_if(|l| l.0 == depth) {
-                    after_do = was_do;
-                }
-                depth = depth.saturating_sub(1);
-                waiting.retain(|w| w.1 <= depth);
-            }
-            b'(' | b'[' => parens += 1,
-            b')' | b']' => {
-                parens = parens.saturating_sub(1);
-                waiting.retain(|w| w.0 <= parens);
-            }
-            b';' => waiting.retain(|w| !here(w)),
-            _ => {}
+        if c == b'\n' {
+            line += 1;
         }
+        state.punctuation(c);
         i += 1;
     }
     out

@@ -41,16 +41,36 @@ fn main() {
     let atlas = Atlas::from_json(&text).expect("atlas");
     drop(text);
     let engine = Engine::new(&atlas).expect("engine");
-    let n = engine.history().len();
-    let last = n - 1;
+    let last = engine.history().len() - 1;
+    measure_snapshot(&engine, last, runs, on);
+    if last > 0 {
+        measure_changes(&engine, last, runs, on);
+    }
+    if only == "queries" {
+        print_queries(engine.view(last));
+        return;
+    }
+    if on("nearest") {
+        measure_nearest(engine.view(last), runs);
+    }
+    if on("decode") {
+        let structure = atlas_model::packed::structure(&atlas);
+        step("packed::decode", runs, || {
+            atlas_model::packed::decode(&structure).expect("decode")
+        });
+    }
+}
+
+fn measure_snapshot(engine: &Engine<'_>, last: usize, runs: usize, on: impl Fn(&str) -> bool) {
+    let atlas = engine.atlas();
     if on("engine") {
-        step("Engine::new", runs, || Engine::new(&atlas).expect("engine"));
+        step("Engine::new", runs, || Engine::new(atlas).expect("engine"));
     }
     if on("history") {
-        step("History::new", runs, || History::new(&atlas));
+        step("History::new", runs, || History::new(atlas));
     }
     if on("ids") {
-        step("Ids::new", runs, || Ids::new(&atlas));
+        step("Ids::new", runs, || Ids::new(atlas));
     }
     if on("snapshot") {
         step("snapshot(last)", runs, || engine.history().snapshot(last));
@@ -69,77 +89,73 @@ fn main() {
             v
         });
     }
-    if n > 1 && on("merged") {
+}
+
+fn measure_changes(engine: &Engine<'_>, last: usize, runs: usize, on: impl Fn(&str) -> bool) {
+    if on("merged") {
         step("merged(last-1, last)", runs, || {
             engine.merged(last - 1, last)
         });
     }
-    if n > 1 && on("diff") {
+    if on("diff") {
         step("diff(last-1, last)", runs, || engine.diff(last - 1, last));
     }
-    if n > 1 && on("verdicts") {
+    if on("verdicts") {
         step("verdicts", runs, || engine.verdicts());
     }
-    if only == "queries" {
-        // every hit of a fixed list of queries, to compare builds: words of function names and
-        // summaries, and a few Korean and mixed ones
-        let v = engine.view(last);
-        let mut qs: Vec<String> = [
-            "handler",
-            "삭제하면 어디서",
-            "fsync한다",
-            "replayed",
-            "compaction",
-            "read write",
-            "points search",
-            "configuration loading",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        for f in v.snapshot.functions.values().step_by(97) {
-            qs.push(f.name.clone());
-            if let Some(s) = &f.summary {
-                qs.push(s.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
-            }
+}
+
+fn print_queries(v: View<'_>) {
+    // every hit of a fixed list of queries, to compare builds: words of function names and
+    // summaries, and a few Korean and mixed ones
+    let mut qs: Vec<String> = [
+        "handler",
+        "삭제하면 어디서",
+        "fsync한다",
+        "replayed",
+        "compaction",
+        "read write",
+        "points search",
+        "configuration loading",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for f in v.snapshot.functions.values().step_by(97) {
+        qs.push(f.name.clone());
+        if let Some(s) = &f.summary {
+            qs.push(s.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
         }
-        for q in qs.iter().take(400) {
-            let hits: Vec<String> = v
-                .search(q)
-                .iter()
-                .map(|h| format!("{}={}", h.function.id, h.score))
-                .collect();
-            println!("{q}\t{}", hits.join(" "));
-        }
-        return;
     }
-    if on("nearest") {
-        // nearest_command against the first of kinship, for every function; and their times
-        let v = engine.view(last);
-        let ids: Vec<&str> = v.snapshot.functions.keys().copied().collect();
-        let differ = ids
+    for q in qs.iter().take(400) {
+        let hits: Vec<String> = v
+            .search(q)
             .iter()
-            .filter(|id| v.nearest_command(id) != v.kinship(id).into_iter().next())
-            .count();
-        println!(
-            "nearest_command = kinship[0]: {} of {} differ",
-            differ,
-            ids.len()
-        );
-        let some: Vec<&str> = ids.iter().copied().step_by(ids.len() / 200 + 1).collect();
-        step("kinship x200", runs, || {
-            some.iter().map(|id| v.kinship(id).len()).sum::<usize>()
-        });
-        step("nearest_command x200", runs, || {
-            some.iter()
-                .filter(|id| v.nearest_command(id).is_some())
-                .count()
-        });
+            .map(|h| format!("{}={}", h.function.id, h.score))
+            .collect();
+        println!("{q}\t{}", hits.join(" "));
     }
-    if on("decode") {
-        let structure = atlas_model::packed::structure(&atlas);
-        step("packed::decode", runs, || {
-            atlas_model::packed::decode(&structure).expect("decode")
-        });
-    }
+}
+
+fn measure_nearest(v: View<'_>, runs: usize) {
+    // nearest_command against the first of kinship, for every function; and their times
+    let ids: Vec<&str> = v.snapshot.functions.keys().copied().collect();
+    let differ = ids
+        .iter()
+        .filter(|id| v.nearest_command(id) != v.kinship(id).into_iter().next())
+        .count();
+    println!(
+        "nearest_command = kinship[0]: {} of {} differ",
+        differ,
+        ids.len()
+    );
+    let some: Vec<&str> = ids.iter().copied().step_by(ids.len() / 200 + 1).collect();
+    step("kinship x200", runs, || {
+        some.iter().map(|id| v.kinship(id).len()).sum::<usize>()
+    });
+    step("nearest_command x200", runs, || {
+        some.iter()
+            .filter(|id| v.nearest_command(id).is_some())
+            .count()
+    });
 }
