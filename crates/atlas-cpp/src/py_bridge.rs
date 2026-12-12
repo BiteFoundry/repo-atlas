@@ -488,15 +488,7 @@ fn bound_class<'tu>(mut expr: Entity<'tu>, param: Entity<'tu>) -> Option<(String
         return None;
     }
     let args = expr.get_arguments()?;
-    let mut module = strip(*args.first()?);
-    // pybind11 takes the class's scope as a handle, copied from the module.
-    if let Some(copy) = module.get_reference()
-        && copy.get_kind() == K::Constructor
-        && pybind_member(copy, "handle")
-    {
-        module = strip(*module.get_arguments()?.first()?);
-    }
-    if module.get_reference() != Some(param) {
+    if class_scope(*args.first()?)? != param {
         return None;
     }
     let name = string_value(&strip(*args.get(1)?))?;
@@ -507,6 +499,18 @@ fn bound_class<'tu>(mut expr: Entity<'tu>, param: Entity<'tu>) -> Option<(String
         .into_iter()
         .next()??;
     Some((name, ty))
+}
+
+fn class_scope(expr: Entity<'_>) -> Option<Entity<'_>> {
+    let mut module = strip(expr);
+    // pybind11 takes the class's scope as a handle, copied from the module.
+    if let Some(copy) = module.get_reference()
+        && copy.get_kind() == K::Constructor
+        && pybind_member(copy, "handle")
+    {
+        module = strip(*module.get_arguments()?.first()?);
+    }
+    module.get_reference()
 }
 
 fn constructors(ty: Type, init: Entity) -> Option<Vec<String>> {
@@ -554,33 +558,97 @@ fn initialized_expr(e: Entity) -> Entity {
 fn embedded_call<'tu>(call: Entity<'tu>) -> Option<(String, String)> {
     let callee = call.get_reference()?;
     let name = callee.get_name()?;
-    let first_arg = |e: Entity<'tu>| e.get_arguments()?.first().copied();
     let (import, attr) = match name.as_str() {
-        "PyObject_CallObject" | "PyObject_CallNoArgs" | "PyObject_Call" => {
-            let attr = initialized_expr(first_arg(call)?);
-            named_ref(attr, "PyObject_GetAttrString")?;
-            let args = attr.get_arguments()?;
-            let import = initialized_expr(*args.first()?);
-            named_ref(import, "PyImport_ImportModule")?;
-            (import, *args.get(1)?)
-        }
-        "operator()" if in_pybind11(callee) => {
-            let attr = strip(first_arg(call)?);
-            if !in_pybind11(named_ref(attr, "attr")?) {
-                return None;
-            }
-            let import = receiver(attr)?;
-            if !pybind_member(named_ref(import, "import")?, "module_") {
-                return None;
-            }
-            (import, first_arg(attr)?)
-        }
+        "PyObject_CallObject" | "PyObject_CallNoArgs" | "PyObject_Call" => cpython_attr(call)?,
+        "operator()" if in_pybind11(callee) => pybind_attr(call)?,
         _ => return None,
     };
     Some((
-        string_value(&strip(first_arg(import)?))?,
+        string_value(&strip(*import.get_arguments()?.first()?))?,
         string_value(&strip(attr))?,
     ))
+}
+
+fn cpython_attr(call: Entity<'_>) -> Option<(Entity<'_>, Entity<'_>)> {
+    let attr = initialized_expr(*call.get_arguments()?.first()?);
+    named_ref(attr, "PyObject_GetAttrString")?;
+    let args = attr.get_arguments()?;
+    let import = initialized_expr(*args.first()?);
+    named_ref(import, "PyImport_ImportModule")?;
+    Some((import, *args.get(1)?))
+}
+
+fn pybind_attr(call: Entity<'_>) -> Option<(Entity<'_>, Entity<'_>)> {
+    let attr = strip(*call.get_arguments()?.first()?);
+    if !in_pybind11(named_ref(attr, "attr")?) {
+        return None;
+    }
+    let import = receiver(attr)?;
+    if !pybind_member(named_ref(import, "import")?, "module_") {
+        return None;
+    }
+    Some((import, *attr.get_arguments()?.first()?))
+}
+
+// the modules each helper is given, from `pybind11_init_*` down the helpers it calls
+fn helper_modules(tus: &[Tu]) -> HashMap<&str, BTreeSet<&str>> {
+    let passes: Vec<&RawModulePass> = tus.iter().flat_map(|tu| &tu.py.module_passes).collect();
+    let mut given = HashMap::<&str, BTreeSet<&str>>::new();
+    let mut work: Vec<(&str, &str)> = passes
+        .iter()
+        .filter(|p| !p.module.is_empty())
+        .map(|p| (p.callee.as_str(), p.module.as_str()))
+        .collect();
+    while let Some((f, module)) = work.pop() {
+        if given.entry(f).or_default().insert(module) {
+            work.extend(
+                passes
+                    .iter()
+                    .filter(|p| p.module.is_empty() && p.caller == f)
+                    .map(|p| (p.callee.as_str(), module)),
+            );
+        }
+    }
+    given
+}
+
+fn bind_pybind(
+    bindings: &mut Vec<PyBinding>,
+    defs: &[RawPybindDef],
+    given: &HashMap<&str, BTreeSet<&str>>,
+    find: &impl Fn(&str, Option<&str>) -> Option<String>,
+) {
+    for reg in defs {
+        let mut ids: Vec<_> = reg
+            .target_usrs
+            .iter()
+            .filter_map(|usr| find(usr, Some(&reg.file)))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            continue;
+        }
+        let modules: Vec<&str> = match &reg.helper {
+            None => vec![reg.module.as_str()],
+            Some(h) => given
+                .get(h.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        for module in modules {
+            bindings.push(PyBinding {
+                module: module.to_owned(),
+                class_name: reg.class_name.clone(),
+                py_name: reg.py_name.clone(),
+                target_ids: ids.clone(),
+                via: "pybind11".into(),
+                reg: format!("{}:{}", reg.file, reg.line),
+            });
+        }
+    }
 }
 
 pub(crate) fn resolve<'a>(
@@ -603,24 +671,7 @@ pub(crate) fn resolve<'a>(
     for t in tus.iter().flat_map(|tu| &tu.indirect.table_defs) {
         tables.entry(t.usr.as_str()).or_insert(t);
     }
-    // the modules each helper is given, from `pybind11_init_*` down the helpers it calls
-    let passes: Vec<&RawModulePass> = tus.iter().flat_map(|tu| &tu.py.module_passes).collect();
-    let mut given = HashMap::<&str, BTreeSet<&str>>::new();
-    let mut work: Vec<(&str, &str)> = passes
-        .iter()
-        .filter(|p| !p.module.is_empty())
-        .map(|p| (p.callee.as_str(), p.module.as_str()))
-        .collect();
-    while let Some((f, module)) = work.pop() {
-        if given.entry(f).or_default().insert(module) {
-            work.extend(
-                passes
-                    .iter()
-                    .filter(|p| p.module.is_empty() && p.caller == f)
-                    .map(|p| (p.callee.as_str(), module)),
-            );
-        }
-    }
+    let given = helper_modules(tus);
     for (unit, tu) in tus.iter().enumerate() {
         let target = unit_target(unit);
         let find = |usr: &str, file: Option<&str>| {
@@ -663,37 +714,7 @@ pub(crate) fn resolve<'a>(
                 });
             }
         }
-        for reg in &tu.py.pybind_defs {
-            let mut ids: Vec<_> = reg
-                .target_usrs
-                .iter()
-                .filter_map(|usr| find(usr, Some(&reg.file)))
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            if ids.is_empty() {
-                continue;
-            }
-            let modules: Vec<&str> = match &reg.helper {
-                None => vec![reg.module.as_str()],
-                Some(h) => given
-                    .get(h.as_str())
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect(),
-            };
-            for module in modules {
-                out.bindings.push(PyBinding {
-                    module: module.to_owned(),
-                    class_name: reg.class_name.clone(),
-                    py_name: reg.py_name.clone(),
-                    target_ids: ids.clone(),
-                    via: "pybind11".into(),
-                    reg: format!("{}:{}", reg.file, reg.line),
-                });
-            }
-        }
+        bind_pybind(&mut out.bindings, &tu.py.pybind_defs, &given, &find);
         for export in &tu.py.c_exports {
             if let Some(target_id) = find(&export.fn_usr, None) {
                 out.c_exports.push(CExport {
