@@ -281,6 +281,11 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
         "must not add indiscriminate run_batch -> handle_worker shortcut"
     );
 
+    positive_controls(&work, &ra);
+    negative_controls(&work, &ra);
+}
+
+fn positive_controls(work: &WorkDir, ra: &str) {
     // 1b. Identity-return positive controls: passing `&plan` through a call-site-specific
     // identity helper (single-arg and multi-arg) preserves the exact inferred spawn edge.
     for label in ["identityPlanHelper", "secondArgIdentityHelper"] {
@@ -316,7 +321,7 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
         assert_ne!(before, after.as_str(), "mutation for {label} had no effect");
         let updated = format!("{}{}{}", &code[..start], after, &code[end..]);
         std::fs::write(&cli_path, updated).unwrap();
-        let atlas = build_and_validate(&case_ws, &work, label, &ra);
+        let atlas = build_and_validate(&case_ws, work, label, ra);
         assert_eq!(
             spawn_edges_to(&atlas, "worker_core::handle_worker"),
             vec![(
@@ -330,7 +335,9 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
         assert!(reached.contains("worker_core::spawn_unit"));
         assert!(reached.contains("worker_core::handle_worker"));
     }
+}
 
+fn negative_controls(work: &WorkDir, ra: &str) {
     // 2. Adversarial negative controls: every single variant must emit 0 spawn edges to handle_worker.
     let cases = [
         "differentProgram",
@@ -349,119 +356,8 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
     for label in cases {
         let case_ws = work.child(label);
         copy_dir_recursive(&fixture_dir(), &case_ws);
-        let cli_path = case_ws.join("crates/tool-cli/src/main.rs");
-        let code = std::fs::read_to_string(&cli_path).unwrap();
-        let start = code.find("fn run_batch(").unwrap();
-        let end = code[start..].find("\n}").unwrap() + start + 2;
-        let before = &code[start..end];
-        let mut after = before.to_string();
-        match label {
-            "differentProgram" => {
-                after = after.replace(
-                    "ProcessCommand::new(&exe)",
-                    "ProcessCommand::new(\"unrelated-program\")",
-                );
-            }
-            "factoryNotPassed" => {
-                after = after.replace("worker: Some(&worker)", "worker: None");
-            }
-            "unknownLeadingArg" => {
-                after = after.replace(
-                    "c.arg(\"batch-worker\");",
-                    "let _setup = c.arg(\"some-other-subcommand\"); c.arg(\"batch-worker\");",
-                );
-            }
-            "disjointHelperCalls" => {
-                after = after.replace(
-                    "let out = worker_core::execute(&plan,",
-                    "let _unused = pass_plan(&plan); let other = || ProcessCommand::new(\"unrelated-program\"); let active = worker_core::Plan { jobs, worker: Some(&other) }; let out = worker_core::execute(pass_plan(&active),",
-                );
-                after.push_str(
-                    "\nfn pass_plan<'a>(p: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { p }\n",
-                );
-            }
-            "wrongArgIdentityHelper" => {
-                after = after.replace(
-                    "let out = worker_core::execute(&plan,",
-                    "let other = || ProcessCommand::new(\"unrelated-program\"); let active = worker_core::Plan { jobs, worker: Some(&other) }; let out = worker_core::execute(pick_second(&plan, &active),",
-                );
-                after.push_str(
-                    "\nfn pick_second<'a>(_first: &'a worker_core::Plan<'a>, second: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { second }\n",
-                );
-            }
-            "mutatedRefIdentityHelper" => {
-                after = after
-                    .replace(
-                        "let plan = worker_core::Plan",
-                        "let mut plan = worker_core::Plan",
-                    )
-                    .replace(
-                        "let out = worker_core::execute(&plan,",
-                        "let out = worker_core::execute(clear_worker(&mut plan),",
-                    );
-                after.push_str(
-                    "\nfn clear_worker<'a>(p: &'a mut worker_core::Plan<'a>) -> &'a mut worker_core::Plan<'a> { p.worker = None; p }\n",
-                );
-            }
-            "branchingReturnHelper" => {
-                after = after.replace(
-                    "let out = worker_core::execute(&plan,",
-                    "let other = || ProcessCommand::new(\"unrelated-program\"); let active = worker_core::Plan { jobs, worker: Some(&other) }; let out = worker_core::execute(maybe_plan(&plan, &active, false),",
-                );
-                after.push_str(
-                    "\nfn maybe_plan<'a>(p: &'a worker_core::Plan<'a>, other: &'a worker_core::Plan<'a>, flag: bool) -> &'a worker_core::Plan<'a> { if flag { return p; } other }\n",
-                );
-            }
-            "mutatedPath" => {
-                after = after.replace(
-                    "let exe = std::env::current_exe()?;",
-                    "let mut exe = std::env::current_exe()?; exe.set_file_name(\"other-program\");",
-                );
-            }
-            "literalMethod" => {
-                let full = code.replace(
-                    "arg(\"no-such-cmd\")",
-                    "arg(\"batch-worker\".replace(\"batch-worker\", \"other\"))",
-                );
-                assert_ne!(code, full, "mutation for literalMethod had no effect");
-                std::fs::write(&cli_path, full).unwrap();
-            }
-            "reboundExe" => {
-                after = after.replace(
-                    "let exe = std::env::current_exe()?;",
-                    "let mut exe = std::env::current_exe()?; exe = std::path::PathBuf::from(\"unrelated-program\");",
-                );
-            }
-            "lookalikePassthrough" => {
-                after = after.replace(
-                    "let exe = std::env::current_exe()?;",
-                    "let exe = FakeCtx(std::env::current_exe()?).context(\"x\");",
-                );
-                after.push_str(
-                    "\nstruct FakeCtx(std::path::PathBuf);\nimpl FakeCtx { fn context(self, _: &str) -> std::path::PathBuf { std::path::PathBuf::from(\"unrelated-program\") } }\n",
-                );
-            }
-            "commandOnlyBuilt" => {
-                let lib_path = case_ws.join("crates/worker-core/src/lib.rs");
-                let t = std::fs::read_to_string(&lib_path).unwrap();
-                let a = t.find("fn spawn_unit(").unwrap();
-                let c = t[a..].find('{').unwrap() + a;
-                let b = t[c..].find("\n}").unwrap() + c;
-                let updated = format!(
-                    "{}{{ let _command = start(); Ok(String::new()) {}",
-                    &t[..c],
-                    &t[b..]
-                );
-                std::fs::write(&lib_path, updated).unwrap();
-            }
-            _ => unreachable!(),
-        }
-        if !matches!(label, "commandOnlyBuilt" | "literalMethod") {
-            assert_ne!(before, after.as_str(), "mutation for {label} had no effect");
-            let updated = format!("{}{}{}", &code[..start], after, &code[end..]);
-            std::fs::write(&cli_path, updated).unwrap();
-        }
-        let atlas = build_and_validate(&case_ws, &work, label, &ra);
+        mutate_negative(&case_ws, label);
+        let atlas = build_and_validate(&case_ws, work, label, ra);
         if label == "literalMethod" {
             assert_eq!(
                 spawn_edges_to(&atlas, "worker_core::handle_worker"),
@@ -480,4 +376,120 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
             );
         }
     }
+}
+
+fn mutate_negative(case_ws: &Path, label: &str) {
+    let cli_path = case_ws.join("crates/tool-cli/src/main.rs");
+    let code = std::fs::read_to_string(&cli_path).unwrap();
+    let start = code.find("fn run_batch(").unwrap();
+    let end = code[start..].find("\n}").unwrap() + start + 2;
+    let before = &code[start..end];
+    let mut after = before.to_string();
+    match label {
+        "differentProgram" => {
+            after = after.replace(
+                "ProcessCommand::new(&exe)",
+                "ProcessCommand::new(\"unrelated-program\")",
+            );
+        }
+        "factoryNotPassed" => {
+            after = after.replace("worker: Some(&worker)", "worker: None");
+        }
+        "unknownLeadingArg" => {
+            after = after.replace(
+                "c.arg(\"batch-worker\");",
+                "let _setup = c.arg(\"some-other-subcommand\"); c.arg(\"batch-worker\");",
+            );
+        }
+        "disjointHelperCalls" => {
+            after = after.replace(
+                    "let out = worker_core::execute(&plan,",
+                    "let _unused = pass_plan(&plan); let other = || ProcessCommand::new(\"unrelated-program\"); let active = worker_core::Plan { jobs, worker: Some(&other) }; let out = worker_core::execute(pass_plan(&active),",
+                );
+            after.push_str(
+                    "\nfn pass_plan<'a>(p: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { p }\n",
+                );
+        }
+        "wrongArgIdentityHelper" => {
+            after = after.replace(
+                    "let out = worker_core::execute(&plan,",
+                    "let other = || ProcessCommand::new(\"unrelated-program\"); let active = worker_core::Plan { jobs, worker: Some(&other) }; let out = worker_core::execute(pick_second(&plan, &active),",
+                );
+            after.push_str(
+                    "\nfn pick_second<'a>(_first: &'a worker_core::Plan<'a>, second: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { second }\n",
+                );
+        }
+        "mutatedRefIdentityHelper" => {
+            after = after
+                .replace(
+                    "let plan = worker_core::Plan",
+                    "let mut plan = worker_core::Plan",
+                )
+                .replace(
+                    "let out = worker_core::execute(&plan,",
+                    "let out = worker_core::execute(clear_worker(&mut plan),",
+                );
+            after.push_str(
+                    "\nfn clear_worker<'a>(p: &'a mut worker_core::Plan<'a>) -> &'a mut worker_core::Plan<'a> { p.worker = None; p }\n",
+                );
+        }
+        "branchingReturnHelper" => {
+            after = after.replace(
+                    "let out = worker_core::execute(&plan,",
+                    "let other = || ProcessCommand::new(\"unrelated-program\"); let active = worker_core::Plan { jobs, worker: Some(&other) }; let out = worker_core::execute(maybe_plan(&plan, &active, false),",
+                );
+            after.push_str(
+                    "\nfn maybe_plan<'a>(p: &'a worker_core::Plan<'a>, other: &'a worker_core::Plan<'a>, flag: bool) -> &'a worker_core::Plan<'a> { if flag { return p; } other }\n",
+                );
+        }
+        "mutatedPath" => {
+            after = after.replace(
+                "let exe = std::env::current_exe()?;",
+                "let mut exe = std::env::current_exe()?; exe.set_file_name(\"other-program\");",
+            );
+        }
+        "literalMethod" => {
+            let full = code.replace(
+                "arg(\"no-such-cmd\")",
+                "arg(\"batch-worker\".replace(\"batch-worker\", \"other\"))",
+            );
+            assert_ne!(code, full, "mutation for literalMethod had no effect");
+            std::fs::write(&cli_path, full).unwrap();
+            return;
+        }
+        "reboundExe" => {
+            after = after.replace(
+                    "let exe = std::env::current_exe()?;",
+                    "let mut exe = std::env::current_exe()?; exe = std::path::PathBuf::from(\"unrelated-program\");",
+                );
+        }
+        "lookalikePassthrough" => {
+            after = after.replace(
+                "let exe = std::env::current_exe()?;",
+                "let exe = FakeCtx(std::env::current_exe()?).context(\"x\");",
+            );
+            after.push_str(
+                    "\nstruct FakeCtx(std::path::PathBuf);\nimpl FakeCtx { fn context(self, _: &str) -> std::path::PathBuf { std::path::PathBuf::from(\"unrelated-program\") } }\n",
+                );
+        }
+        "commandOnlyBuilt" => {
+            let lib_path = case_ws.join("crates/worker-core/src/lib.rs");
+            let t = std::fs::read_to_string(&lib_path).unwrap();
+            let a = t.find("fn spawn_unit(").unwrap();
+            let c = t[a..].find('{').unwrap() + a;
+            let b = t[c..].find("\n}").unwrap() + c;
+            let updated = format!(
+                "{}{{ let _command = start(); Ok(String::new()) {}",
+                &t[..c],
+                &t[b..]
+            );
+            std::fs::write(&lib_path, updated).unwrap();
+            return;
+        }
+        _ => unreachable!(),
+    }
+
+    assert_ne!(before, after.as_str(), "mutation for {label} had no effect");
+    let updated = format!("{}{}{}", &code[..start], after, &code[end..]);
+    std::fs::write(&cli_path, updated).unwrap();
 }

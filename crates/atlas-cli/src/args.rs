@@ -1,0 +1,348 @@
+use super::{cdb, gate, mcp, update};
+use atlas_pack as pack;
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "repo-atlas",
+    version,
+    about = "Repo Atlas 데이터 만들기, 검사, 오프라인 HTML 패킹"
+)]
+pub(super) struct Cli {
+    #[command(subcommand)]
+    pub(super) command: Command,
+}
+
+// Made once from the command line, so the size of Build (its many path options) costs nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+pub(super) enum Command {
+    /// Rust workspace나 C/C++ 저장소에서 atlas-data를 만든다. Rust는 rust-analyzer scip, C/C++는 libclang으로 색인하고 결과를 검사한다
+    Build(BuildArgs),
+    /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
+    Validate {
+        /// atlas-data JSON 파일
+        file: PathBuf,
+        /// 출력 형식
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
+    },
+    /// 두 커밋을 비교해 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트, PR 판정을 보인다
+    Diff {
+        /// atlas-data JSON 파일
+        file: PathBuf,
+        /// 기준 커밋 sha (앞부분만 적어도 됨). 기본은 --head 바로 앞 커밋
+        #[arg(long)]
+        base: Option<String>,
+        /// 비교할 커밋 sha. 기본은 마지막 커밋
+        #[arg(long)]
+        head: Option<String>,
+        /// 출력 형식. json은 정답 파일의 비교 형식에 시험 명령을 더한 것(Rust는 nextest, C/C++는 ctest)
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
+    },
+    /// 터미널에서 데이터를 본다: 커맨드 목록, 호출 트리, 촌수, 호출하는 곳과 대상, 코드
+    Tui {
+        /// atlas-data JSON 파일
+        file: PathBuf,
+    },
+    /// 두 atlas-data 파일을 호출 그래프로 비교한다: 추가·삭제·본문 변경 함수, 본문은 같고 직접 호출만 바뀐 함수, 엣지, 커맨드 도달. --expect refactor 위반이면 종료 코드 1
+    DiffData {
+        /// 기준 atlas-data JSON 파일
+        base: PathBuf,
+        /// 비교할 atlas-data JSON 파일. --delta와 함께 쓸 수 없음
+        head: Option<PathBuf>,
+        /// head 파일 대신, 기준에 적용해 비교할 repo-atlas update의 delta JSON 파일. 다른 기준으로 만든 delta면 종료 코드 2
+        #[arg(long, conflicts_with = "head", required_unless_present = "head")]
+        delta: Option<PathBuf>,
+        /// 출력 형식
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
+        /// 이름이 바뀐 함수: {"옛 symbol/id": "새 symbol/id"} JSON, 또는 그 JSON 파일
+        #[arg(long)]
+        renames: Option<String>,
+        /// refactor: 남은 함수 사이의 직접 호출 도달 관계가 그대로인지(추가·삭제된 함수를 거치는 경로는 이어 붙여) 검사한다
+        #[arg(long, value_parser = ["refactor"])]
+        expect: Option<String>,
+    },
+    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_symbol, atlas_graph_diff, atlas_coverage, atlas_impact, atlas_tests_for, atlas_hotspots, atlas_refs, atlas_smells)
+    Mcp {
+        /// atlas-data JSON 파일. --data와 함께 쓸 수 없음
+        file: Option<PathBuf>,
+        /// 이름 붙인 atlas-data (여러 번 가능). 도구의 snapshot 인자로 고르고, 첫 번째가 기본값. --report, --delta, --coverage, --metrics는 첫 번째에만 적용
+        #[arg(long = "data", value_name = "NAME=PATH")]
+        data: Vec<String>,
+        /// repo-atlas build --report로 만든 JSON 보고서 파일 (선택)
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// repo-atlas update로 만든 개인 작업 공간 delta (선택). 파일이 바뀌면 다음 호출에서 다시 읽고, 아직 없으면 기준 데이터만 보임
+        #[arg(long)]
+        delta: Option<PathBuf>,
+        /// ingest-coverage로 만든 커버리지 사이드카(repo-atlas-coverage/1, 선택). atlas_impact와 atlas_tests_for가 쓰고, 파일이 바뀌면 다음 호출에서 다시 읽음
+        #[arg(long)]
+        coverage: Option<PathBuf>,
+        /// ingest-profile, ingest-history로 만든 지표 사이드카(repo-atlas-metrics/1, 선택). atlas_hotspots가 쓰고, 파일이 바뀌면 다음 호출에서 다시 읽음
+        #[arg(long)]
+        metrics: Option<PathBuf>,
+    },
+    #[command(flatten)]
+    Ingest(IngestCommand),
+    /// 기준 atlas-data와 지금의 Rust나 C/C++ 작업 트리를 비교해 delta(repo-atlas-delta/1)를 쓴다. mcp --delta가 읽음
+    Update(update::UpdateArgs),
+    /// atlas-data와 빌드 보고서가 품질 기준을 넘는지 검사한다 (CI용). 기준 미달이면 종료 코드 1, 인자나 파일 문제면 2
+    Gate(gate::GateArgs),
+    /// compile_commands.json을 make -n 로그에서 만들거나(generate) 점검한다(audit)
+    Cdb {
+        #[command(subcommand)]
+        cmd: cdb::CdbCommand,
+    },
+    /// build가 C/C++ 번역 단위를 나눠 파싱할 때 돌리는 프로세스. 표준 입력의 작업을 파싱해 표준 출력에 씀
+    #[command(hide = true)]
+    CppWorker,
+    /// 검사를 통과한 데이터를 뷰어, 글꼴과 함께 HTML 한 파일로 묶는다
+    Pack {
+        /// atlas-data JSON 파일
+        file: PathBuf,
+        /// 출력 파일
+        #[arg(long, default_value = "repo-atlas.html")]
+        out: PathBuf,
+        /// 데이터를 넣는 방식
+        #[arg(long, value_enum, default_value_t = pack::Encoding::Packed)]
+        encoding: pack::Encoding,
+        /// 실행 파일에 들어 있는 뷰어 대신 쓸 템플릿. 같은 폴더의 dist/(engine.js, app.js, atlas.wasm)를 함께 읽는다
+        #[arg(long)]
+        template: Option<PathBuf>,
+    },
+}
+
+/// `repo-atlas build`'s options.
+#[derive(clap::Args)]
+pub(super) struct BuildArgs {
+    /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)나 C/C++ 저장소 폴더. --data를 쓰면 없음
+    #[arg(required_unless_present = "data")]
+    pub(super) dir: Option<PathBuf>,
+    /// 언어 (rust/rs, cpp/c/c++/cxx, go/golang, python/py, ts/js/typescript/javascript, tcl/tk). 기본은 저장소의 설정 파일과 소스 확장자로 고름
+    #[arg(long, value_enum)]
+    pub(super) lang: Option<Lang>,
+    /// C/C++: 컴파일 명령 파일 (JSON compilation database). 없으면 폴더의 compile_commands.json, build/compile_commands.json을 찾고, 그것도 없으면 CMakeLists.txt를 cmake로 configure만 함
+    #[arg(long)]
+    pub(super) compile_commands: Option<PathBuf>,
+    /// 출력 파일. 기본은 atlas-data.json, --append일 때는 그 파일
+    #[arg(long)]
+    pub(super) out: Option<PathBuf>,
+    /// 이미 만든 SCIP 색인. 없으면 rust-analyzer scip을 돌린다
+    #[arg(long)]
+    pub(super) scip: Option<PathBuf>,
+    /// 화면에 보일 저장소 이름. 기본은 폴더 이름
+    #[arg(long)]
+    pub(super) name: Option<String>,
+    /// 수치 보고서를 JSON으로 함께 쓸 파일
+    #[arg(long)]
+    pub(super) report: Option<PathBuf>,
+    /// rust-analyzer 명령. 인자를 붙여도 됨: "rustup run 1.99.1 rust-analyzer" (기본: rust-analyzer, 툴체인에 없으면 rustup에서 찾음)
+    #[arg(long)]
+    pub(super) rust_analyzer: Option<String>,
+    /// 설정 파일. 기본은 폴더 안의 atlas.toml (있으면)
+    #[arg(long)]
+    pub(super) config: Option<PathBuf>,
+    /// 커밋 범위 A..B: A를 기준 스냅샷으로, B까지 first-parent 커밋마다 다시 색인해 변경분을 만든다
+    #[arg(long, conflicts_with = "last")]
+    pub(super) commits: Option<String>,
+    /// 마지막 N개 커밋 (HEAD~N..HEAD)
+    #[arg(long)]
+    pub(super) last: Option<usize>,
+    /// 히스토리가 있는 기존 데이터. 마지막 커밋 뒤 first-parent 커밋만 색인해 이어 붙인다 (CI용)
+    #[arg(long, conflicts_with_all = ["commits", "last", "scip"])]
+    pub(super) append: Option<PathBuf>,
+    /// --append로 붙일 마지막 커밋. 기본은 HEAD
+    #[arg(long, requires = "append")]
+    pub(super) to: Option<String>,
+    /// statechart 산출물 폴더 (SPEC.tla, graph.dot, trace.json, report.md). 데이터의 statechart를 이것으로 바꾼다
+    #[arg(long)]
+    pub(super) statechart: Option<PathBuf>,
+    /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
+    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard"])]
+    pub(super) data: Option<PathBuf>,
+    /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 16까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub(super) jobs: Option<u16>,
+    /// 색인할 cargo feature. 쉼표로 나누고 패키지/feature도 됨: --features self-update,uv-dev/render. rust-analyzer와 그것이 빌드 스크립트에 돌리는 cargo check에 넘기고 데이터의 index에 적음. 셋 중 하나라도 주면 atlas.toml의 [index]는 보지 않음
+    #[arg(long, value_delimiter = ',')]
+    pub(super) features: Vec<String>,
+    /// 모든 feature를 켜고 색인 (cargo --all-features)
+    #[arg(long, conflicts_with_all = ["features", "no_default_features"])]
+    pub(super) all_features: bool,
+    /// 기본 feature를 끄고 색인 (cargo --no-default-features)
+    #[arg(long)]
+    pub(super) no_default_features: bool,
+    /// C/C++: 파싱 결과 캐시 폴더. 기본은 임시 폴더의 repo-atlas-cpp-cache. 컴파일 명령과 읽은 파일이 같은 번역 단위는 다시 파싱하지 않는다
+    #[arg(long, conflicts_with = "no_cache")]
+    pub(super) cache_dir: Option<PathBuf>,
+    /// C/C++: 파싱 결과 캐시를 쓰지 않음
+    #[arg(long)]
+    pub(super) no_cache: bool,
+    /// 함수 본문 `code`를 제거하고 `signature`·`metrics`·`hash`만 저장한다
+    #[arg(long)]
+    pub(super) no_code: bool,
+    /// C/C++ 번역 단위 중 `i % N == K` 조각만 `--cache-dir`에 파싱·저장하고 종료한다
+    #[arg(long, value_name = "K/N")]
+    pub(super) shard: Option<String>,
+    #[command(flatten)]
+    pub(super) cpp: CppArgs,
+}
+
+/// `--shard K/N`: `0 <= K < N`.
+pub(super) fn parse_shard(s: &str) -> anyhow::Result<(usize, usize)> {
+    let parsed = s
+        .split_once('/')
+        .and_then(|(k, n)| Some((k.trim().parse().ok()?, n.trim().parse().ok()?)));
+    match parsed {
+        Some((k, n)) if k < n => Ok((k, n)),
+        _ => anyhow::bail!("--shard {s}: K/N 꼴이어야 하고 0 <= K < N이어야 함 (예: 0/4)"),
+    }
+}
+
+/// `build`'s snapshot and path options of one C/C++ snapshot (`atlas_cpp::Extra`).
+#[derive(clap::Args, Default, PartialEq)]
+pub(super) struct CppArgs {
+    /// C/C++: 데이터의 snapshot.id (예: P4:14679153). 주면 데이터에 snapshot을 적음
+    #[arg(long)]
+    pub(super) snapshot_id: Option<String>,
+    /// C/C++: 데이터의 snapshot.label
+    #[arg(long, requires = "snapshot_id")]
+    pub(super) snapshot_label: Option<String>,
+    /// C/C++: symlink를 실제 경로로 풀지(resolve, 기본) 적힌 대로 둘지(keep)
+    #[arg(long, value_parser = ["resolve", "keep"])]
+    pub(super) symlinks: Option<String>,
+    /// C/C++: 저장소 밖에서 함께 색인할 폴더. "폴더"나 "이름=폴더", 여러 번 줄 수 있음
+    #[arg(long)]
+    pub(super) include_root: Vec<String>,
+    /// C/C++: 컴파일 명령의 경로 앞부분을 바꿈 "from=to", 여러 번 줄 수 있음
+    #[arg(long)]
+    pub(super) path_map: Vec<String>,
+    /// C/C++: 저장소 파일 대신 읽을 파일이 든 폴더 (저장소는 그대로 둠)
+    #[arg(long)]
+    pub(super) overlay: Option<PathBuf>,
+    /// C/C++: clang에 넘길 -resource-dir
+    #[arg(long)]
+    pub(super) clang_resource_dir: Option<PathBuf>,
+    /// Rust, C/C++: LLVM IR 2차 컴파일(mono_ir)을 생략한다 (빠른 색인. 히스토리 빌드에는 못 씀)
+    #[arg(long)]
+    pub(super) no_ir: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(super) enum Lang {
+    #[value(aliases = ["rs"])]
+    Rust,
+    #[value(aliases = ["c", "c++", "cxx"])]
+    Cpp,
+    #[value(aliases = ["golang"])]
+    Go,
+    #[value(aliases = ["py"])]
+    Python,
+    #[value(aliases = ["typescript", "js", "javascript"])]
+    Ts,
+    #[value(aliases = ["tk"])]
+    Tcl,
+}
+
+/// The language of the repository in `dir` when `--lang` is not given.
+pub(super) fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
+    if dir.join("Cargo.toml").is_file() {
+        return Lang::Rust;
+    }
+    let cpp = compile_commands
+        || [
+            "compile_commands.json",
+            "build/compile_commands.json",
+            "CMakeLists.txt",
+        ]
+        .iter()
+        .any(|f| dir.join(f).is_file());
+    if cpp {
+        return Lang::Cpp;
+    }
+    if dir.join("go.mod").is_file() || dir.join("go.work").is_file() || has_ext(dir, &["go"]) {
+        return Lang::Go;
+    }
+    if dir.join("pyproject.toml").is_file()
+        || dir.join("setup.py").is_file()
+        || has_ext(dir, &["py"])
+    {
+        return Lang::Python;
+    }
+    if dir.join("tsconfig.json").is_file()
+        || dir.join("package.json").is_file()
+        || has_ext(dir, &["ts", "tsx", "js", "jsx"])
+    {
+        return Lang::Ts;
+    }
+    if has_ext(dir, &["tcl", "tk"]) {
+        return Lang::Tcl;
+    }
+    Lang::Rust
+}
+
+fn has_ext(dir: &Path, exts: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| exts.contains(&ext))
+    })
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum Format {
+    Text,
+    Json,
+}
+
+/// The atlas files of `mcp`: FILE alone, or every `--data NAME=PATH` in the order given.
+pub(super) fn mcp_slots(
+    file: Option<PathBuf>,
+    data: Vec<String>,
+) -> anyhow::Result<Vec<mcp::SlotSpec>> {
+    match (file, data.is_empty()) {
+        (Some(_), false) => anyhow::bail!("FILE과 --data는 함께 쓸 수 없음"),
+        (None, true) => anyhow::bail!("FILE 또는 --data NAME=PATH가 필요함"),
+        (Some(path), true) => return Ok(vec![mcp::SlotSpec { name: None, path }]),
+        (None, false) => {}
+    }
+    let mut slots: Vec<mcp::SlotSpec> = Vec::new();
+    for entry in data {
+        let named = entry
+            .split_once('=')
+            .filter(|(n, p)| !n.is_empty() && !p.is_empty());
+        let Some((name, path)) = named else {
+            anyhow::bail!("--data는 NAME=PATH 형식이어야 함: {entry}");
+        };
+        if slots.iter().any(|s| s.name.as_deref() == Some(name)) {
+            anyhow::bail!("중복된 스냅샷 이름: {name}");
+        }
+        slots.push(mcp::SlotSpec {
+            name: Some(name.into()),
+            path: path.into(),
+        });
+    }
+    Ok(slots)
+}
+
+#[derive(Subcommand)]
+pub(super) enum IngestCommand {
+    /// 테스트 커버리지를 atlas 함수에 맞춰 커버리지 사이드카(repo-atlas-coverage/1)로 쓴다. mcp --coverage가 읽음
+    #[command(name = "ingest-coverage")]
+    Coverage(crate::ingest::IngestCoverageArgs),
+    /// 프로파일(CPU 비율, 샘플 수)을 atlas 함수에 맞춰 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
+    #[command(name = "ingest-profile")]
+    Profile(crate::ingest::IngestProfileArgs),
+    /// 파일 단위 변경 이력(커밋, 줄 수, 작성자, OWNERS)을 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
+    #[command(name = "ingest-history")]
+    History(crate::ingest::IngestHistoryArgs),
+}

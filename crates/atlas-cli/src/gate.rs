@@ -71,10 +71,7 @@ fn delta(name: String, prev: usize, cur: usize, max: f64) -> Value {
     )
 }
 
-pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
-    let atlas = crate::read_checked(&a.atlas)?;
-    let report = crate::read_json(&a.report)?;
-    let prev = (a.prev.as_deref().map(crate::read_checked)).transpose()?;
+fn report_checks(a: &GateArgs, report: &Value) -> anyhow::Result<Vec<Value>> {
     // a number the report must have for a check that was asked for
     let num = |key: &str| {
         (report[key].as_f64()).with_context(|| format!("{}: 숫자 {key}가 없음", a.report.display()))
@@ -123,67 +120,83 @@ pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> 
             detail,
         ));
     }
+    Ok(checks)
+}
+
+fn delta_checks(a: &GateArgs, atlas: &Atlas, prev: &Atlas, checks: &mut Vec<Value>) {
+    let (p, c) = (&prev.base, &atlas.base);
+    if let Some(max) = a.max_fn_delta_pct {
+        let name = "max-fn-delta-pct".into();
+        checks.push(delta(name, p.functions.len(), c.functions.len(), max));
+    }
+    if let Some(max) = a.max_edge_delta_pct {
+        checks.push(delta(
+            "max-edge-delta-pct".into(),
+            p.edges.len(),
+            c.edges.len(),
+            max,
+        ));
+    }
+    for &(kind, max) in &a.max_kind_delta_pct {
+        let count = |x: &Atlas| x.base.edges.iter().filter(|e| e.kind == kind).count();
+        let name = format!("max-kind-delta-pct {}", kind.as_str());
+        checks.push(delta(name, count(prev), count(atlas), max));
+    }
+}
+
+fn anchor_check(view: &atlas_engine::View<'_>, spec: &str) -> anyhow::Result<Value> {
+    // the id of the one function a target names; several functions of one name are a
+    // mistake in the option, not in the data
+    let find = |target: &str| match tools::resolve(view, target) {
+        Ok(f) => Ok(f.map(|(id, _)| id)),
+        Err(e) => Err(anyhow!("--anchor {spec}: {e}")),
+    };
+    // a function's own name may hold '=' (operator==): the whole spec is tried first
+    let (passed, detail) = match (find(spec)?, spec.split_once('=')) {
+        (Some(id), _) => (true, id.to_string()),
+        (None, None) => (false, "함수 없음".to_string()),
+        (None, Some((cmd, target))) => {
+            let commands = &view.snapshot.commands;
+            let named: Vec<_> = (commands.iter())
+                .filter(|c| c.id == cmd || c.label == cmd)
+                .collect();
+            match (named.as_slice(), find(target)?) {
+                ([], _) => (false, format!("커맨드 없음: {cmd}")),
+                ([_], None) => (false, format!("함수 없음: {target}")),
+                ([c], Some(id)) => {
+                    let ok = view.path_to(&c.id, id).is_some();
+                    let how = if ok { "닿음" } else { "닿지 않음" };
+                    (ok, format!("{} -> {id}: {how}", c.id))
+                }
+                (many, _) => {
+                    let n = many.len();
+                    return Err(anyhow!("--anchor {spec}: 커맨드 {cmd}가 {n}개"));
+                }
+            }
+        }
+    };
+    Ok(check(
+        format!("anchor {spec}"),
+        passed,
+        json!(passed),
+        json!(true),
+        detail,
+    ))
+}
+
+pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
+    let atlas = crate::read_checked(&a.atlas)?;
+    let report = crate::read_json(&a.report)?;
+    let prev = (a.prev.as_deref().map(crate::read_checked)).transpose()?;
+    let mut checks = report_checks(a, &report)?;
     if let Some(prev) = &prev {
-        let (p, c) = (&prev.base, &atlas.base);
-        if let Some(max) = a.max_fn_delta_pct {
-            let name = "max-fn-delta-pct".into();
-            checks.push(delta(name, p.functions.len(), c.functions.len(), max));
-        }
-        if let Some(max) = a.max_edge_delta_pct {
-            checks.push(delta(
-                "max-edge-delta-pct".into(),
-                p.edges.len(),
-                c.edges.len(),
-                max,
-            ));
-        }
-        for &(kind, max) in &a.max_kind_delta_pct {
-            let count = |x: &Atlas| x.base.edges.iter().filter(|e| e.kind == kind).count();
-            let name = format!("max-kind-delta-pct {}", kind.as_str());
-            checks.push(delta(name, count(prev), count(&atlas), max));
-        }
+        delta_checks(a, &atlas, prev, &mut checks);
     }
     if !a.anchor.is_empty() {
         let engine = atlas_engine::Engine::new(&atlas).context("policy 정규식")?;
         let view = engine.view(engine.history().len().saturating_sub(1));
         for spec in &a.anchor {
-            // the id of the one function a target names; several functions of one name are a
-            // mistake in the option, not in the data
-            let find = |target: &str| match tools::resolve(&view, target) {
-                Ok(f) => Ok(f.map(|(id, _)| id)),
-                Err(e) => Err(anyhow!("--anchor {spec}: {e}")),
-            };
-            // a function's own name may hold '=' (operator==): the whole spec is tried first
-            let (passed, detail) = match (find(spec)?, spec.split_once('=')) {
-                (Some(id), _) => (true, id.to_string()),
-                (None, None) => (false, "함수 없음".to_string()),
-                (None, Some((cmd, target))) => {
-                    let commands = &view.snapshot.commands;
-                    let named: Vec<_> = (commands.iter())
-                        .filter(|c| c.id == cmd || c.label == cmd)
-                        .collect();
-                    match (named.as_slice(), find(target)?) {
-                        ([], _) => (false, format!("커맨드 없음: {cmd}")),
-                        ([_], None) => (false, format!("함수 없음: {target}")),
-                        ([c], Some(id)) => {
-                            let ok = view.path_to(&c.id, id).is_some();
-                            let how = if ok { "닿음" } else { "닿지 않음" };
-                            (ok, format!("{} -> {id}: {how}", c.id))
-                        }
-                        (many, _) => {
-                            let n = many.len();
-                            return Err(anyhow!("--anchor {spec}: 커맨드 {cmd}가 {n}개").into());
-                        }
-                    }
-                }
-            };
-            checks.push(check(
-                format!("anchor {spec}"),
-                passed,
-                json!(passed),
-                json!(true),
-                detail,
-            ));
+            checks.push(anchor_check(&view, spec)?);
         }
     }
 
