@@ -218,8 +218,30 @@ impl<'tu> Walker<'_, 'tu> {
     }
 
     fn function_definition(&mut self, e: Entity<'tu>, file: String) {
-        let Some(usr) = e.get_usr() else { return };
-        let Some(range) = e.get_range() else { return };
+        let Some(mut def) = self.definition_metadata(e, file) else {
+            return;
+        };
+        self.poly.constructor(e);
+        if !self.tu.c {
+            self.poly.function(e);
+        }
+        self.calls(e, &mut def.calls, &mut def.template_bindings);
+        def.unresolved_at = std::mem::take(&mut self.unresolved);
+        if !self.tu.c {
+            self.collect_implicit_dtors(e, &mut def.implicit_dtors, &mut def.dead_dtors);
+        }
+        let key = crate::cli::FnRef {
+            usr: def.usr.clone(),
+            file: def.file.clone(),
+            line: def.start.line,
+        };
+        self.collect_cli(e, key);
+        self.tu.defs.push(def);
+    }
+
+    fn definition_metadata(&mut self, e: Entity<'tu>, file: String) -> Option<Def> {
+        let usr = e.get_usr()?;
+        let range = e.get_range()?;
         let (s, t) = (
             range.get_start().get_expansion_location(),
             range.get_end().get_expansion_location(),
@@ -233,30 +255,11 @@ impl<'tu> Walker<'_, 'tu> {
                 e.get_linkage(),
                 Some(Linkage::Internal | Linkage::UniqueExternal)
             );
-        let mut calls = Vec::new();
-        let mut template_bindings = Vec::new();
-        self.poly.constructor(e);
-        if !self.tu.c {
-            self.poly.function(e);
-        }
-        self.calls(e, &mut calls, &mut template_bindings);
-        let unresolved_at = std::mem::take(&mut self.unresolved);
         let (access, qualifiers) = method_attributes(&e);
         let decl_site = self.declaration_site(e, &file, s.line);
         let override_refs = override_references(&e);
-        let mut implicit_dtors = Vec::new();
-        let mut dead_dtors = Vec::new();
-        if !self.tu.c {
-            self.collect_implicit_dtors(e, &mut implicit_dtors, &mut dead_dtors);
-        }
-        let key = crate::cli::FnRef {
-            usr: usr.0.clone(),
-            file: file.clone(),
-            line: s.line,
-        };
-        self.collect_cli(e, key);
         let (refs, sem_hash, sem_lines) = self.refs.function(e, s.line, t.line);
-        self.tu.defs.push(Def {
+        Some(Def {
             usr: usr.0,
             kind,
             template: in_template || e.get_kind() == EntityKind::FunctionTemplate,
@@ -277,19 +280,19 @@ impl<'tu> Walker<'_, 'tu> {
             internal,
             comment: e.get_comment(),
             overrides: overridden(&e),
-            calls,
-            implicit_dtors,
-            dead_dtors,
-            template_bindings,
+            calls: Vec::new(),
+            implicit_dtors: Vec::new(),
+            dead_dtors: Vec::new(),
+            template_bindings: Vec::new(),
             qualifiers,
             access,
             decl_site,
             override_refs,
-            unresolved_at,
+            unresolved_at: Vec::new(),
             refs,
             sem_hash: Some(sem_hash),
             sem_lines: Some(sem_lines),
-        });
+        })
     }
 
     /// The declaration clang calls canonical (the first one), when it is not this definition.

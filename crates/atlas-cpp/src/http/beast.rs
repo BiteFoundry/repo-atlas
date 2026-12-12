@@ -28,20 +28,15 @@ impl Reader<'_> {
             match c.get_kind() {
                 EntityKind::LambdaExpr => {}
                 EntityKind::SwitchStmt => self.beast_switch(c, from, case_verb.as_deref()),
-                EntityKind::IfStmt => {
-                    if block && let Some(g) = beast_guard(&c) {
-                        match g {
-                            Guard::Verb(v) => case_verb = Some(v),
-                            Guard::Path(path, at) => {
-                                let handler = self.calls_one_of(&kids[i + 1..]);
-                                let verb = case_verb.clone().unwrap_or_else(|| "ANY".into());
-                                self.route(&at, from, vec![verb], path, handler, None);
-                            }
-                        }
-                        continue;
+                EntityKind::IfStmt if block && let Some(g) = beast_guard(&c) => match g {
+                    Guard::Verb(v) => case_verb = Some(v),
+                    Guard::Path(path, at) => {
+                        let handler = self.calls_one_of(&kids[i + 1..]);
+                        let verb = case_verb.clone().unwrap_or_else(|| "ANY".into());
+                        self.route(&at, from, vec![verb], path, handler, None);
                     }
-                    self.beast_branch(c, from, case_verb.as_deref());
-                }
+                },
+                EntityKind::IfStmt => self.beast_branch(c, from, case_verb.as_deref()),
                 EntityKind::CaseStmt | EntityKind::DefaultStmt => {
                     case_verb = None;
                     self.beast(c, from, None);

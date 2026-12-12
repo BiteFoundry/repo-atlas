@@ -95,15 +95,19 @@ fn unique_cleanup(body: &str, flag: &str, cleanup: &str) -> bool {
         && operands.filter(|&word| word == cleanup).count() == 1
 }
 
+fn return_slot<'a>(header: &'a str, body: &str) -> Option<&'a str> {
+    if header.is_empty() {
+        returns_named_alloca(body)?.then_some("%retval")
+    } else {
+        let param = header.split_once(" sret(")?.1.split_once(')')?.1;
+        param.split([',', ')']).next()?.split_whitespace().last()
+    }
+}
+
 /// Clang -O0 writes true immediately before loading its NRVO flag. The false
 /// successor must have no other entry, and the cleanup must use the return slot.
 fn nrvo_cleanup(header: &str, body: &str, first: usize) -> Option<usize> {
-    let slot = if header.is_empty() {
-        returns_named_alloca(body)?.then_some("%retval")?
-    } else {
-        let param = header.split_once(" sret(")?.1.split_once(')')?.1;
-        param.split([',', ')']).next()?.split_whitespace().last()?
-    };
+    let slot = return_slot(header, body)?;
     for c in cleanup_candidates(body) {
         let instruction = c.get(8)?;
         let (_, args) = operation(instruction.as_str())?;

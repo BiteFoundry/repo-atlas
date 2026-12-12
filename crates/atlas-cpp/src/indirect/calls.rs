@@ -456,18 +456,7 @@ impl Collect<'_> {
             if x.get_kind() == EntityKind::CallExpr {
                 let r = x.get_reference();
                 let name = r.and_then(|r| r.get_name()).unwrap_or_default();
-                let in_std = r.is_some_and(|r| std_name(&r).is_some());
-                let parent_this_thread = r
-                    .and_then(|r| r.get_semantic_parent())
-                    .and_then(|p| p.get_name())
-                    .is_some_and(|n| n == "this_thread");
-                let free_sleep = matches!(name.as_str(), "sleep" | "usleep" | "nanosleep")
-                    && !in_std
-                    && r.is_some_and(|r| r.get_location().is_some_and(|l| l.is_in_system_header()));
-                if ((parent_this_thread && matches!(name.as_str(), "sleep_for" | "sleep_until"))
-                    || free_sleep)
-                    && sleep.is_none()
-                {
+                if sleep.is_none() && r.is_some_and(|r| is_sleep(r, &name)) {
                     sleep = Some(x);
                 }
                 if matches!(
@@ -517,6 +506,19 @@ impl Collect<'_> {
             .and_then(|r| r.get_name())
             .unwrap_or_default();
         Some(period_ms(&name, &arg_toks))
+    }
+}
+
+fn is_sleep(r: Entity, name: &str) -> bool {
+    match name {
+        "sleep_for" | "sleep_until" => r
+            .get_semantic_parent()
+            .and_then(|p| p.get_name())
+            .is_some_and(|n| n == "this_thread"),
+        "sleep" | "usleep" | "nanosleep" => {
+            std_name(&r).is_none() && r.get_location().is_some_and(|l| l.is_in_system_header())
+        }
+        _ => false,
     }
 }
 

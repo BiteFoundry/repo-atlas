@@ -1,5 +1,13 @@
 use super::*;
 
+fn container_element(obj: Entity) -> Option<Type> {
+    let t = record_of(obj.get_type()?)?.get_type()?;
+    t.get_template_argument_types()?
+        .into_iter()
+        .next()
+        .flatten()
+}
+
 impl Collect<'_> {
     /// The container a value is named after: a variable, a field, a function returning it.
     pub(super) fn container_name(&mut self, e: Entity) -> Option<String> {
@@ -189,19 +197,14 @@ impl Collect<'_> {
         c: &Entity,
     ) {
         if PUSH.contains(&name) {
-            let ot = obj.get_type();
-            let elem = ot
-                .and_then(|t| {
-                    let t = record_of(t)?.get_type()?;
-                    t.get_template_argument_types()
-                })
-                .and_then(|a| a.into_iter().next().flatten());
+            let elem = container_element(obj);
             self.push_values(obj, args);
             // a container of threads: `pool.emplace_back(f)`
             if name.starts_with("emplace")
-                && elem
-                    .and_then(std_class)
-                    .is_some_and(|n| n == "thread" || n == "jthread")
+                && matches!(
+                    elem.and_then(std_class).as_deref(),
+                    Some("thread" | "jthread")
+                )
                 && let Some(a) = args.first()
             {
                 if let Some(owner) = owner {

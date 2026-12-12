@@ -221,21 +221,8 @@ impl Collect<'_> {
                 from.push(Val::Null);
             }
             self.write_value(key, from, init);
-        } else if self.fs.is_some()
-            && let Some(d) = record_of(t)
-            && !self.in_repo(&d)
-            && std_name(&d).is_some()
-            && init.get_kind() == EntityKind::CallExpr
-            && init
-                .get_reference()
-                .is_some_and(|m| m.get_kind() == EntityKind::Method && !self.in_repo(&m))
-        {
-            // `auto it = m.find(k)` on a container of functions: the iterator reads its slot
-            let from = self.eval(init);
-            if !from.is_empty() {
-                self.fs.as_mut().unwrap().iter_slots.insert(key.clone());
-                self.flow(key, from, None, None);
-            }
+        } else {
+            self.track_iterator_init(key, t, init);
         }
         // A smart pointer made fresh (`std::make_unique<R>()`) holds no unknown object.
         if init.get_kind() != EntityKind::InitListExpr
@@ -248,6 +235,25 @@ impl Collect<'_> {
                 .push((fs.owner.clone(), format!("v:{}", usr_of(&v)), None));
         }
         self.walk(init);
+    }
+
+    // `auto it = m.find(k)` on a container of functions: the iterator reads its slot
+    fn track_iterator_init(&mut self, key: String, t: Type, init: Entity) {
+        if self.fs.is_some()
+            && let Some(d) = record_of(t)
+            && !self.in_repo(&d)
+            && std_name(&d).is_some()
+            && init.get_kind() == EntityKind::CallExpr
+            && init
+                .get_reference()
+                .is_some_and(|m| m.get_kind() == EntityKind::Method && !self.in_repo(&m))
+        {
+            let from = self.eval(init);
+            if !from.is_empty() {
+                self.fs.as_mut().unwrap().iter_slots.insert(key.clone());
+                self.flow(key, from, None, None);
+            }
+        }
     }
 
     fn track_container_init(&mut self, key: &str, init: Entity) {

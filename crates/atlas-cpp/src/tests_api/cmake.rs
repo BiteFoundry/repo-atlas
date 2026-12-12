@@ -73,24 +73,6 @@ impl Project {
             };
             self.add_target(&t, &build_root, scope);
         }
-        let rel = |p: &str, kind: &str| {
-            let p = Path::new(p);
-            let p = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                source.join(p)
-            };
-            scope.relative(&p).or_else(|| {
-                let sub = crate::paths::relative_to(&build_root, &p)?;
-                let source = scope.root.join(sub);
-                match kind {
-                    "file" if scope.exists(&source) => (),
-                    "directory" if source.is_dir() => (),
-                    _ => return None,
-                }
-                scope.relative(&source)
-            })
-        };
         for d in config["directories"].as_array().into_iter().flatten() {
             let Some(d) = d["jsonFile"].as_str().and_then(|f| read(&reply.join(f))) else {
                 continue;
@@ -103,7 +85,9 @@ impl Project {
                         .as_str()
                         .or_else(|| path["from"].as_str())
                         .unwrap_or("");
-                    let Some(r) = rel(from, kind) else { continue };
+                    let Some(r) = install_path(from, kind, &source, &build_root, scope) else {
+                        continue;
+                    };
                     match kind {
                         "file" => {
                             self.installed_files.insert(r);
@@ -199,6 +183,31 @@ impl Project {
             file.starts_with("include/")
         }
     }
+}
+
+fn install_path(
+    from: &str,
+    kind: &str,
+    source: &Path,
+    build_root: &Path,
+    scope: &Scope,
+) -> Option<String> {
+    let p = Path::new(from);
+    let p = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        source.join(p)
+    };
+    scope.relative(&p).or_else(|| {
+        let sub = crate::paths::relative_to(build_root, &p)?;
+        let source = scope.root.join(sub);
+        match kind {
+            "file" if scope.exists(&source) => (),
+            "directory" if source.is_dir() => (),
+            _ => return None,
+        }
+        scope.relative(&source)
+    })
 }
 
 /// The arguments of a CMake command line up to its `)`: `[=[x]=]`, `"x"` and bare words.

@@ -182,36 +182,29 @@ fn routes(
                 if !seen.insert((verb.clone(), path.clone(), reg.clone())) {
                     continue;
                 }
-                let fixed = verb == "SERVICE";
-                match handler.filter(|_| !fixed) {
-                    // a fallback given a function: what answers any path no route takes
-                    Some(h) if verb == "FALLBACK" => cmds.push(Cmd {
-                        id: "FALLBACK *".into(),
-                        verb: verb.clone(),
-                        label: "*".into(),
-                        group: "HTTP API",
-                        handler: h,
-                        reg: reg.clone(),
-                    }),
-                    Some(h) => {
-                        cmds.push(Cmd {
-                            id: format!("{verb} {path}"),
-                            verb: verb.clone(),
-                            label: path.clone(),
-                            group: "HTTP API",
-                            handler: h,
-                            reg: reg.clone(),
-                        });
-                        route_list.push((verb.clone(), path.clone(), h));
-                    }
-                    None => {
-                        let words: Vec<&str> = [verb.as_str(), path.as_str(), reg.as_str()]
-                            .into_iter()
-                            .filter(|w| !w.is_empty())
-                            .collect();
-                        report.inline_handlers.push(words.join(" "));
-                    }
-                }
+                let Some(h) = handler.filter(|_| verb != "SERVICE") else {
+                    let words: Vec<&str> = [verb.as_str(), path.as_str(), reg.as_str()]
+                        .into_iter()
+                        .filter(|w| !w.is_empty())
+                        .collect();
+                    report.inline_handlers.push(words.join(" "));
+                    continue;
+                };
+                // a fallback given a function: what answers any path no route takes
+                let label = if verb == "FALLBACK" {
+                    "*".into()
+                } else {
+                    route_list.push((verb.clone(), path.clone(), h));
+                    path.clone()
+                };
+                cmds.push(Cmd {
+                    id: format!("{verb} {label}"),
+                    verb: verb.clone(),
+                    label,
+                    group: "HTTP API",
+                    handler: h,
+                    reg: reg.clone(),
+                });
             }
         }
     }

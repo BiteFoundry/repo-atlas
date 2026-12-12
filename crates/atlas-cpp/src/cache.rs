@@ -457,30 +457,30 @@ fn lookup_units(
             let (key, tu) = lookup(u);
             found(i, key, tu);
         }
-    } else {
-        // reading, unzipping and decoding the entries take the time: the threads take the units
-        // from one queue and send what they found here
-        let next = AtomicUsize::new(0);
-        let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Key>, Option<Tu>)>();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                let (tx, next, lookup) = (tx.clone(), &next, &lookup);
-                s.spawn(move || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(u) = units.get(i) else { break };
-                        let (key, tu) = lookup(u);
-                        // the receiver lives until every thread has ended
-                        let _ = tx.send((i, key, tu));
-                    }
-                });
-            }
-            drop(tx);
-            for (i, key, tu) in rx {
-                found(i, key, tu);
-            }
-        });
+        return;
     }
+    // reading, unzipping and decoding the entries take the time: the threads take the units
+    // from one queue and send what they found here
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Key>, Option<Tu>)>();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let (tx, next, lookup) = (tx.clone(), &next, &lookup);
+            s.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(u) = units.get(i) else { break };
+                    let (key, tu) = lookup(u);
+                    // the receiver lives until every thread has ended
+                    let _ = tx.send((i, key, tu));
+                }
+            });
+        }
+        drop(tx);
+        for (i, key, tu) in rx {
+            found(i, key, tu);
+        }
+    });
 }
 
 /// The results of `units`, handed to `take` one at a time in their order (17-12): what
