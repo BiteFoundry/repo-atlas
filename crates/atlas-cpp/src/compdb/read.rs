@@ -1,6 +1,8 @@
 use super::{
-    Entry, Syntax, Target, args::compiler_syntax, command_syntax, expand_response_files,
-    file_api_targets, is_msvc, msvc_to_clang, split_command, split_windows,
+    Entry, Syntax, Target,
+    args::{compiler_syntax, strip_wrappers},
+    command_syntax, expand_response_files, file_api_targets, is_msvc, msvc_to_clang, split_command,
+    split_windows,
 };
 use crate::parse::Unit;
 use anyhow::{Context, bail};
@@ -121,6 +123,7 @@ fn read_unit(
     let file = crate::paths::normalize_path(&file, symlinks_keep);
     let (args, syntax) = match (e.arguments, e.command) {
         (Some(a), _) => {
+            let a = strip_wrappers(a);
             let s = a.first().map_or(Syntax::Gnu, |c| compiler_syntax(c));
             (a, s)
         }
@@ -130,7 +133,7 @@ fn read_unit(
                 Syntax::Gnu => split_command(&c),
                 Syntax::Windows => split_windows(&c),
             };
-            (words, s)
+            (strip_wrappers(words), s)
         }
         (None, None) => bail!(
             "{}: {}의 항목에 arguments도 command도 없음",

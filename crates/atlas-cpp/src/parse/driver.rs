@@ -27,18 +27,34 @@ pub(crate) fn driver(name: &str) -> Option<PathBuf> {
         .and_then(|p| std::path::absolute(p).ok())
 }
 
+fn clang_command(unit: &Unit, args: &[String], driver: &Path) -> Command {
+    let mut cmd = Command::new(driver);
+    cmd.current_dir(&unit.dir).args(args).stdin(Stdio::null());
+    if args.iter().any(|a| a == "-include-pch") {
+        cmd.args(["-Xclang", "-detailed-preprocessing-record"]);
+    }
+    cmd
+}
+
+pub(super) fn diagnose_failure(unit: &Unit, args: &[String], driver: &Path) -> Option<String> {
+    let output = clang_command(unit, args, driver)
+        .arg("-fsyntax-only")
+        .arg(&unit.file)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find(|line| line.contains("error:"))
+        .map(str::to_owned)
+}
+
 pub(super) fn emit_ir(
     unit: &Unit,
     scope: &Scope,
     args: &[String],
     driver: &Path,
 ) -> std::io::Result<UnitIr> {
-    let mut cmd = Command::new(driver);
-    cmd.current_dir(&unit.dir).args(args);
-    if args.iter().any(|a| a == "-include-pch") {
-        cmd.args(["-Xclang", "-detailed-preprocessing-record"]);
-    }
-    let mut clang = cmd
+    let mut clang = clang_command(unit, args, driver)
         .args([
             "-S",
             "-emit-llvm",
@@ -58,7 +74,6 @@ pub(super) fn emit_ir(
             "-",
         ])
         .arg(&unit.file)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;

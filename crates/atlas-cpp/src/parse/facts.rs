@@ -50,6 +50,9 @@ pub struct Scope {
     /// explicit or probed Clang builtin resource directory (`-resource-dir`)
     #[serde(default)]
     pub clang_resource_dir: Option<PathBuf>,
+    /// Parse .c inputs as C++ unless the command sets the language.
+    #[serde(default)]
+    pub force_cpp: bool,
     /// skip second-pass Clang LLVM IR (`mono_ir`) compilation for faster AST-only indexing
     #[serde(default)]
     pub no_ir: bool,

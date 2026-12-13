@@ -74,6 +74,88 @@ fn base_opts<'a>(dir: &Path, cc: &Path, cfg: &'a Config) -> Options<'a> {
     }
 }
 
+#[test]
+fn cpp_driver_or_config_extracts_calls_from_c_sources() {
+    let dir = temp_dir("cpp-driver");
+    let db = dir.join("compile_commands.json");
+    write_file(
+        &dir.join("a.c"),
+        "class Foo { public: int get() { return 7; } };\nint use() { Foo f; return f.get(); }\n",
+    );
+    let default = Config::default();
+    let forced = Config::from_toml("[cpp]\nforce_cpp = true").unwrap();
+    for (arguments, config) in [
+        (
+            json!(["g++", "-std=c++17", "-c", "a.c", "-o", "a.o"]),
+            &default,
+        ),
+        (
+            json!(["env", "KEY=1", "ccache", "g++", "-std=c++17", "-c", "a.c"]),
+            &default,
+        ),
+        (json!(["gcc", "-c", "a.c"]), &forced),
+    ] {
+        write_file(
+            &db,
+            &json!([{"directory":dir,"file":"a.c","arguments":arguments}]).to_string(),
+        );
+        let built = atlas_cpp::build(&base_opts(&dir, &db, config)).unwrap();
+        let r = &built.report;
+        assert!(r.failed_units.is_empty(), "{:?}", r.failed_units);
+        assert_eq!(r.units_with_errors, 0, "{:?}", r.errors);
+        let base = &built.atlas.base;
+        let id = |name: &str| &base.functions.iter().find(|f| f.name == name).unwrap().id;
+        let (caller, callee) = (id("use"), id("Foo::get"));
+        assert!(
+            base.edges
+                .iter()
+                .any(|e| &e.from == caller && &e.to == callee && e.kind.as_str() == "call")
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cl_mode_keeps_c_and_failed_units_include_the_clang_error() {
+    let dir = temp_dir("clang-errors");
+    let db = dir.join("compile_commands.json");
+    write_file(&dir.join("util.c"), "int util(void) { return 1; }\n");
+    let mut entries = vec![json!({"directory":dir, "file":"util.c",
+        "command":"ccache clang++ --driver-mode=cl /std:c11 /c util.c"})];
+    for file in ["a.c", "b.c", "c.c", "d.c", "e.c", "f.c"] {
+        write_file(&dir.join(file), "int n;\n");
+        entries.push(
+            json!({"directory":dir,"file":file,"arguments":["gcc", "-std=c++17", "-c", file]}),
+        );
+    }
+    write_file(&db, &json!(entries).to_string());
+    let built = atlas_cpp::build(&base_opts(&dir, &db, &Config::default())).unwrap();
+    assert_eq!(
+        built.report.units_with_errors, 0,
+        "{:?}",
+        built.report.errors
+    );
+    assert!(built.atlas.base.functions.iter().any(|f| f.name == "util"));
+    let report = json!(built.report);
+    let failed = report["failedUnits"].as_array().unwrap();
+    assert_eq!(failed.len(), 6, "{failed:?}");
+    let first = failed[0].as_str().unwrap();
+    assert!(
+        first.contains("lang=c, driver=gcc; error: invalid argument '-std=c++17'"),
+        "{first}"
+    );
+    let text = atlas_cpp::text(&built);
+    let summary = text
+        .lines()
+        .find(|l| l.starts_with("파싱하지 못한 번역 단위"))
+        .unwrap();
+    assert!(summary.contains("6/7 (85.7%)"));
+    assert!(summary.contains(failed[4].as_str().unwrap()));
+    assert!(!summary.contains(failed[5].as_str().unwrap()));
+    assert!(summary.ends_with("… 외 1건 (--report 참조)"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Test 1 (CL 14679153 simulation): `--overlay` swaps `#define mtc_printf` in a header ->
 /// unmodified caller is flagged as `semanticOnly` in `graph_diff`, untouched TU hits cache/17,
 /// and multi-site `Edge.sites` records both call locations.

@@ -3,11 +3,47 @@ use clang::{Clang, Index};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub(crate) fn is_cpp_driver(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--driver-mode=g++") {
+        return true;
+    }
+    let Some(driver) = args.first() else {
+        return false;
+    };
+    let name = driver
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(driver)
+        .to_ascii_lowercase();
+    let mut parts = name.strip_suffix(".exe").unwrap_or(&name).rsplit('-');
+    let mut tool = parts.next().unwrap_or_default();
+    if !tool.is_empty() && tool.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        tool = parts.next().unwrap_or_default();
+    }
+    matches!(tool, "g++" | "c++" | "clang++")
+}
+
+pub(crate) fn is_c_source(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == "c")
+}
+
+fn has_explicit_lang(args: &[String]) -> bool {
+    args.iter().any(|a| a.starts_with("-x"))
+}
+
 /// Whether libclang reads `file` as C with `args`: the last `-x` language, else the file name
 /// ending, as clang decides (the compiler itself is not among the arguments libclang gets). Not a
 /// declaration's language: libclang reports C for every C-like declaration (`int main()`) of a C++
 /// unit too.
 pub fn is_c(file: &Path, args: &[String]) -> bool {
+    matches!(language(file, args), "c" | "c-header" | "cpp-output")
+}
+
+pub(super) fn effective_lang(file: &Path, args: &[String]) -> String {
+    language(file, args).to_owned()
+}
+
+fn language<'a>(file: &Path, args: &'a [String]) -> &'a str {
     let mut lang: Option<&str> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -19,17 +55,19 @@ pub fn is_c(file: &Path, args: &[String]) -> bool {
             lang = Some(l);
         }
     }
-    match lang {
-        Some(l) => matches!(l, "c" | "c-header" | "cpp-output"),
-        None => file
-            .extension()
-            .is_some_and(|e| e == "c" || e == "h" || e == "i"),
-    }
+    lang.unwrap_or_else(|| match file.extension().and_then(|e| e.to_str()) {
+        Some("c" | "h" | "i") => "c",
+        _ => "c++",
+    })
 }
 
 /// The arguments libclang gets for `unit`: the command without the compiler, the source file,
 /// the output and the dependency-file options; warnings off and every comment kept for summaries.
 pub fn clang_args(unit: &Unit) -> Vec<String> {
+    clang_args_inner(unit, false)
+}
+
+pub(crate) fn clang_args_inner(unit: &Unit, force_cpp: bool) -> Vec<String> {
     let out = frontend_args(unit);
     // relative include paths are relative to the command's folder
     let mut fixed = Vec::with_capacity(out.len() + 2);
@@ -54,6 +92,12 @@ pub fn clang_args(unit: &Unit) -> Vec<String> {
     }
     fixed.push("-w".into());
     fixed.push("-fparse-all-comments".into());
+    if is_c_source(&unit.file)
+        && !has_explicit_lang(&fixed)
+        && (is_cpp_driver(&unit.args) || force_cpp)
+    {
+        fixed.splice(..0, ["-x".into(), "c++".into()]);
+    }
     // On Windows MSVC targets Clang enables -fdelayed-template-parsing by default, leaving
     // uninstantiated template bodies without a CompoundStmt in libclang's AST. Disable it for C++
     // units unless the compile command explicitly chose a delayed-template-parsing mode.
@@ -98,7 +142,7 @@ fn frontend_args(unit: &Unit) -> Vec<String> {
 /// Stable clang arguments for `unit` under `scope` (shared by libclang, IR, PCH, and cache keys).
 /// Excludes transient `-ivfsoverlay` temp paths.
 pub fn clang_args_for_scope(unit: &Unit, scope: &Scope) -> Vec<String> {
-    let mut args = clang_args(unit);
+    let mut args = clang_args_inner(unit, scope.force_cpp);
     // F3: the builtin headers of the clang that parses, unless the command names its own
     if !args
         .iter()
@@ -113,12 +157,12 @@ pub fn clang_args_for_scope(unit: &Unit, scope: &Scope) -> Vec<String> {
 
 /// Checks once whether libclang can resolve `<stddef.h>` and `<stdarg.h>` with `sample`'s flags
 /// without injecting `-resource-dir`. Returns `true` when those builtin headers are missing.
-pub fn probe_needs_resource_dir(sample: &Unit) -> bool {
+pub fn probe_needs_resource_dir(sample: &Unit, force_cpp: bool) -> bool {
     let _guard = crate::lock();
     let Ok(clang) = Clang::new() else {
         return true;
     };
-    let raw = clang_args(sample);
+    let raw = clang_args_inner(sample, force_cpp);
     let mut args = Vec::with_capacity(raw.len());
     let mut it = raw.into_iter();
     while let Some(a) = it.next() {

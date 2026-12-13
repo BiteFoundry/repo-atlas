@@ -341,11 +341,17 @@ pub fn text(b: &Built) -> String {
         r.unreached
     ));
     if !r.failed_units.is_empty() {
+        let failed = r.failed_units.len();
+        let total = r.translation_units;
+        let pct = failed as f64 * 100.0 / total as f64;
         s.push_str(&format!(
-            "파싱하지 못한 번역 단위 {}: {}\n",
-            r.failed_units.len(),
-            r.failed_units.join("; ")
+            "파싱하지 못한 번역 단위 {failed}/{total} ({pct:.1}%): {}",
+            r.failed_units[..failed.min(5)].join("; ")
         ));
+        if failed > 5 {
+            s.push_str(&format!(" … 외 {}건 (--report 참조)", failed - 5));
+        }
+        s.push('\n');
     }
     if r.units_with_errors > 0 {
         let cats = &r.error_categories;
