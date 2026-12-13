@@ -148,8 +148,8 @@ function stageMeta({ outDir, version }) {
     description: 'Static call-graph explorer, MCP server, and refactoring/perf agent harness for Rust and C/C++ repositories',
     license: LICENSE_FIELD,
     bin: {
-      'repo-atlas': './bin/repo-atlas.js',
-      'atlas-harness': './bin/atlas-harness.js',
+      'repo-atlas': 'bin/repo-atlas.js',
+      'atlas-harness': 'bin/atlas-harness.js',
     },
     files: ['bin/', 'skills/', 'LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.md'],
     engines: { node: '>=18.0.0' },
