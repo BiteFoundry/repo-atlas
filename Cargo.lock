@@ -105,7 +105,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "atlas-cli"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "atlas-common",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-common"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "atlas-model",
  "memchr",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-cpp"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "atlas-common",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-engine"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "atlas-model",
  "indexmap",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-extract"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "atlas-common",
  "atlas-engine",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-go"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "atlas-common",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-harness"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "atlas-engine",
@@ -220,11 +220,11 @@ dependencies = [
 
 [[package]]
 name = "atlas-layout"
-version = "0.3.8"
+version = "0.3.9"
 
 [[package]]
 name = "atlas-model"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "indexmap",
  "pretty_assertions",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-pack"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "atlas-model",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-py"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "atlas-common",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-tcl"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "atlas-common",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-ts"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "atlas-common",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-tui"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "atlas-engine",
  "atlas-model",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-wasm"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "atlas-engine",
  "atlas-layout",
