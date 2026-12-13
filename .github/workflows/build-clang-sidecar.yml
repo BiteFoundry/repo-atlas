@@ -54,11 +54,10 @@ jobs:
             -v /tmp/clang-out:/out \
             quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
               git config --global --add safe.directory "*"
-              if ! command -v ninja >/dev/null 2>&1; then
-                dnf install -y ninja-build
-                command -v ninja >/dev/null 2>&1 || ln -s "$(command -v ninja-build)" /usr/local/bin/ninja
-              fi
-              PY=$(ls -d /opt/python/cp31*/bin/python3 | sort -V | tail -n 1)
+              PY=$(ls -d /opt/python/cp312-cp312/bin/python3 /opt/python/cp31[0-3]*/bin/python3 2>/dev/null | head -n 1)
+              PY_BIN=$(dirname "$PY")
+              "$PY" -m pip install --no-cache-dir ninja
+              export PATH="$PY_BIN:$PATH"
               "$PY" --version
               cmake --version
               ninja --version
@@ -120,8 +119,9 @@ jobs:
           docker pull --platform=linux/arm64 quay.io/pypa/manylinux_2_28_aarch64
           cid=$(docker create --platform=linux/arm64 quay.io/pypa/manylinux_2_28_aarch64)
           mkdir -p /tmp/sysroot-arm64
-          docker export "$cid" | tar -xf - -C /tmp/sysroot-arm64
+          docker export "$cid" | tar --no-same-owner -xf - -C /tmp/sysroot-arm64
           docker rm "$cid"
+          find /tmp/sysroot-arm64 -type d -exec chmod u+w {} +
           python3 - <<'PY'
           import os
           root = "/tmp/sysroot-arm64"
