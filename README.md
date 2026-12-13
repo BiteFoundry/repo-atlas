@@ -272,7 +272,7 @@ cargo build --release --manifest-path desktop/Cargo.toml
 
 CI는 `.github/workflows/ci.yml`(PR과 `main` 푸시): Linux에서 `check.sh`, 라이선스 고지 확인, `scripts/eval_ab.test.py`. Windows에서 `cargo test --workspace`. macOS(`macos-15`)에서 `repo-atlas`와 `atlas-harness`의 릴리스 빌드. Linux에서 `check-desktop.sh`.
 
-릴리스는 `.github/workflows/release.yml`: `vX.Y.Z` 태그를 푸시하면 `repo-atlas`와 `atlas-harness`를 담은 아카이브 셋(`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`)을 GitHub Release에 올림. Linux 실행 파일은 `ubuntu-22.04`에서 빌드하므로 glibc 2.35 이상에서 돎. 손으로 돌리면(`workflow_dispatch`) 게시 없이 아카이브만 만듦.
+릴리스는 `.github/workflows/release.yml`: `vX.Y.Z` 태그를 푸시하면 `repo-atlas`와 `atlas-harness`를 담은 6개 플랫폼 아카이브(`x86_64`/`aarch64-unknown-linux-gnu`, `x86_64`/`aarch64-pc-windows-msvc`, `aarch64`/`x86_64-apple-darwin`)를 GitHub Release와 npm(`@bitefoundry/repo-atlas`)에 올림. Linux 실행 파일은 `cargo-zigbuild`로 glibc 2.28을 타깃해 AlmaLinux 8 / RHEL 8 이상에서 돎(`scripts/verify-glibc.mjs` 및 `almalinux:8` 컨테이너 스모크 검증 포함). 손으로 돌리면(`workflow_dispatch`) 게시 없이 빌드·검증만 함.
 
 ## 라이선스 고지
 

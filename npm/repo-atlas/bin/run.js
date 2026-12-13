@@ -39,7 +39,7 @@ function resolveBinary(binName) {
   }
   if (isLinuxMusl()) {
     return {
-      error: `Linux musl (e.g. Alpine) is not supported by ${pkg}; glibc 2.35+ is required.`,
+      error: `Linux musl (e.g. Alpine) is not supported by ${pkg}; glibc 2.28+ is required.`,
     };
   }
   const exe = process.platform === 'win32' ? `${binName}.exe` : binName;
