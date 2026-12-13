@@ -68,11 +68,6 @@ jobs:
       EXE: ${{ matrix.ext == 'zip' && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
-      - name: Configure MSVC ARM64 cross-compiler
-        if: matrix.cross == 'win32-arm64'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: amd64_arm64
       - name: Install Linux ARM64 cross-compiler
         if: matrix.cross == 'linux-arm64'
         run: |
