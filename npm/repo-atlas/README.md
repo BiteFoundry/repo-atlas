@@ -76,7 +76,7 @@ The binaries themselves require no Rust toolchain to install or run. Depending o
 | `pack`, `tui`, `validate`, `diff`, `diff-data`, `mcp`, `gate`, `ingest-*` | None |
 | Go, Python, TypeScript/JS, Tcl indexing | None |
 | Rust indexing (`build` / `update`) | `rust-analyzer` on `PATH` (target workspace must pass `cargo check`) |
-| C/C++ indexing (`build` / `update`) | `libclang` (runtime-loaded; set `LIBCLANG_PATH` if non-standard), `cmake` or `compile_commands.json`, and `clang`/`clang++` for Mono-IR (`--no-ir` skips IR) |
+| C/C++ indexing (`build` / `update`) | Bundled single-pass `libclang` (LLVM 21.1.8) is installed automatically via optional platform packages — no host LLVM/Clang needed. Provide `compile_commands.json` (or `cmake`). Set `LIBCLANG_PATH` to override with a host `libclang` (falls back to host `clang`/`clang++` for Mono-IR; `--no-ir` skips IR). |
 
 ## License
 

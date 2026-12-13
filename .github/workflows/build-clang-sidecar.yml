@@ -1,0 +1,444 @@
+# Build, verify, and publish @bitefoundry/repo-atlas-clang-* (bundled single-pass libclang + resource headers)
+# for all 6 platforms: Linux (x64, arm64 — glibc <= 2.28, static libstdc++/libgcc),
+# Windows (x64, arm64 — static /MT CRT), and macOS (arm64, x64 — macOS 11.0+).
+#
+# - Tag push `clang-vX.Y.Z`: builds all 6 targets, publishes GitHub release, and publishes to npm via OIDC.
+# - Manual `workflow_dispatch`: dry run (builds, verifies, runs AlmaLinux 8 + npm pack smoke checks without publishing).
+name: build-clang-sidecar
+
+on:
+  push:
+    tags: ['clang-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-tag:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches atlas-clang/VERSION
+        run: |
+          have=$(tr -d '[:space:]' < atlas-clang/VERSION)
+          if [ "${GITHUB_REF_NAME#clang-v}" != "$have" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but atlas-clang/VERSION is $have"
+            exit 1
+          fi
+
+  build-linux-x64:
+    needs: [check-tag]
+    if: always() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sparse checkout LLVM source
+        run: |
+          LLVM_VER=$(tr -d '[:space:]' < atlas-clang/LLVM_VERSION)
+          git clone --depth 1 --branch "$LLVM_VER" --filter=blob:none --sparse \
+            https://github.com/llvm/llvm-project.git /tmp/llvm-src
+          git -C /tmp/llvm-src sparse-checkout set cmake llvm clang third-party
+      - name: Build libatlas_clang inside manylinux_2_28_x86_64 (AlmaLinux 8 / glibc 2.28)
+        run: |
+          mkdir -p /tmp/clang-out
+          docker run --rm \
+            -e TAG="$TAG" \
+            -e TARGET="$TARGET" \
+            -v "$PWD:/repo" \
+            -v /tmp/llvm-src:/llvm-src \
+            -v /tmp/clang-out:/out \
+            quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              if ! command -v ninja >/dev/null 2>&1; then
+                dnf install -y ninja-build
+                command -v ninja >/dev/null 2>&1 || ln -s "$(command -v ninja-build)" /usr/local/bin/ninja
+              fi
+              PY=$(ls -d /opt/python/cp31*/bin/python3 | sort -V | tail -n 1)
+              "$PY" --version
+              cmake --version
+              ninja --version
+              g++ --version
+              "$PY" -u /repo/atlas-clang/scripts/build.py \
+                --llvm-src /llvm-src \
+                --build-dir /tmp/build-linux-x64 \
+                --out-dir /out/dist \
+                --archive "/out/libatlas-clang-${TAG}-${TARGET}.tar.gz" \
+                --target-triple "$TARGET" \
+                --static-crt \
+                --jobs "$(nproc)"
+              chmod -R a+rX /out
+            '
+      - name: Verify ELF, glibc <= 2.28, static C++ runtime, ABI exports, and host load
+        run: |
+          python3 atlas-clang/scripts/verify.py \
+            --dist-dir /tmp/clang-out/dist \
+            --target linux-x64 \
+            --require-static-crt \
+            --max-glibc 2.28 \
+            --native-smoke
+          node scripts/verify-glibc.mjs /tmp/clang-out/dist/lib/libclang.so --max 2.28
+      - name: Smoke test dlopen() inside clean AlmaLinux 8 container (zero LLVM/GCC)
+        run: |
+          docker run --rm -v /tmp/clang-out/dist:/sidecar:ro almalinux:8 python3 -c '
+          import ctypes, os
+          lib = ctypes.CDLL("/sidecar/lib/libclang.so")
+          lib.atlas_clang_abi_version.restype = ctypes.c_uint32
+          lib.atlas_clang_resource_dir.restype = ctypes.c_char_p
+          assert lib.atlas_clang_abi_version() == 1
+          res = lib.atlas_clang_resource_dir().decode("utf-8")
+          assert os.path.isfile(os.path.join(res, "include", "stddef.h")), res
+          print("AlmaLinux 8 smoke OK:", res)
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libatlas-clang-${{ env.TARGET }}
+          path: /tmp/clang-out/libatlas-clang-${{ env.TAG }}-${{ env.TARGET }}.tar.gz
+          if-no-files-found: error
+
+  build-linux-arm64:
+    needs: [check-tag]
+    if: always() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+      TARGET: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host cross-compile toolchain (clang + lld + ninja)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm ninja-build cmake
+          clang++ --version
+          ld.lld --version
+      - name: Export manylinux_2_28_aarch64 sysroot (glibc 2.28 + gcc-toolset static libstdc++)
+        run: |
+          docker pull --platform=linux/arm64 quay.io/pypa/manylinux_2_28_aarch64
+          cid=$(docker create --platform=linux/arm64 quay.io/pypa/manylinux_2_28_aarch64)
+          mkdir -p /tmp/sysroot-arm64
+          docker export "$cid" | tar -xf - -C /tmp/sysroot-arm64
+          docker rm "$cid"
+          python3 - <<'PY'
+          import os
+          root = "/tmp/sysroot-arm64"
+          for dp, dirs, files in os.walk(root):
+              for name in dirs + files:
+                  p = os.path.join(dp, name)
+                  if os.path.islink(p):
+                      t = os.readlink(p)
+                      if t.startswith("/"):
+                          abs_t = os.path.join(root, t.lstrip("/"))
+                          os.unlink(p)
+                          os.symlink(os.path.relpath(abs_t, dp), p)
+          PY
+          CRT_BEGIN=$(find /tmp/sysroot-arm64/opt/rh -name crtbegin.o -path '*aarch64*' | sort -V | tail -n 1)
+          test -f "$CRT_BEGIN"
+          GCC_INSTALL=$(dirname "$CRT_BEGIN")
+          echo "GCC_INSTALL=$GCC_INSTALL" >> "$GITHUB_ENV"
+          echo "Found sysroot GCC install: $GCC_INSTALL"
+      - name: Sparse checkout LLVM source
+        run: |
+          LLVM_VER=$(tr -d '[:space:]' < atlas-clang/LLVM_VERSION)
+          git clone --depth 1 --branch "$LLVM_VER" --filter=blob:none --sparse \
+            https://github.com/llvm/llvm-project.git /tmp/llvm-src
+          git -C /tmp/llvm-src sparse-checkout set cmake llvm clang third-party
+      - name: Build native host TableGen tools
+        run: |
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir /tmp/build-native \
+            --tblgen-only \
+            --use-lld \
+            --jobs "$(nproc)"
+      - name: Cross-compile libatlas_clang for linux-arm64 (glibc 2.28, static libstdc++/libgcc)
+        run: |
+          mkdir -p /tmp/clang-out
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir /tmp/build-linux-arm64 \
+            --out-dir /tmp/clang-out/dist \
+            --archive "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz" \
+            --target-triple "$TARGET" \
+            --sysroot /tmp/sysroot-arm64 \
+            --gcc-install-dir "$GCC_INSTALL" \
+            --native-tool-dir /tmp/build-native/bin \
+            --use-lld \
+            --static-crt \
+            --skip-patch \
+            --jobs "$(nproc)"
+      - name: Verify ELF aarch64, glibc <= 2.28, static C++ runtime, and ABI exports
+        run: |
+          python3 atlas-clang/scripts/verify.py \
+            --dist-dir /tmp/clang-out/dist \
+            --target linux-arm64 \
+            --require-static-crt \
+            --max-glibc 2.28
+          node scripts/verify-glibc.mjs /tmp/clang-out/dist/lib/libclang.so --max 2.28
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libatlas-clang-${{ env.TARGET }}
+          path: /tmp/clang-out/libatlas-clang-${{ env.TAG }}-${{ env.TARGET }}.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    needs: [check-tag]
+    if: always() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: win32-x64
+            target: x86_64-pc-windows-msvc
+            msvc_arch: amd64
+            cross: false
+          - id: win32-arm64
+            target: aarch64-pc-windows-msvc
+            msvc_arch: amd64_arm64
+            cross: true
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate LLVM (clang-cl / lld-link) and Ninja
+        run: |
+          $vsBase = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $vsLlvm = if ($vsBase) { Join-Path $vsBase 'VC\Tools\Llvm\x64\bin' } else { '' }
+          if ($vsLlvm -and (Test-Path "$vsLlvm\clang-cl.exe") -and (Test-Path "$vsLlvm\lld-link.exe")) {
+            $llvm = $vsLlvm
+          } elseif (Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe') {
+            $llvm = 'C:\Program Files\LLVM\bin'
+          } else {
+            choco install llvm -y --no-progress
+            $llvm = 'C:\Program Files\LLVM\bin'
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          Add-Content $env:GITHUB_PATH $llvm
+          Add-Content $env:GITHUB_ENV "VS_BASE=$vsBase"
+          & "$llvm\clang-cl.exe" --version
+      - name: Sparse checkout LLVM source
+        run: |
+          $llvmVer = (Get-Content -Raw atlas-clang/LLVM_VERSION).Trim()
+          $src = Join-Path $env:RUNNER_TEMP 'llvm-src'
+          git clone --depth 1 --branch $llvmVer --filter=blob:none --sparse `
+            https://github.com/llvm/llvm-project.git $src
+          git -C $src sparse-checkout set cmake llvm clang third-party
+          Add-Content $env:GITHUB_ENV "LLVM_SRC=$src"
+      - name: Build native x64 TableGen tools (for ARM64 cross-compile)
+        if: matrix.cross
+        shell: cmd
+        run: |
+          call "%VS_BASE%\VC\Auxiliary\Build\vcvars64.bat"
+          python -u atlas-clang\scripts\build.py ^
+            --llvm-src "%LLVM_SRC%" ^
+            --build-dir "%RUNNER_TEMP%\build-native" ^
+            --tblgen-only ^
+            --jobs %NUMBER_OF_PROCESSORS%
+      - name: Initialize MSVC ${{ matrix.msvc_arch }} environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+      - name: Build libatlas_clang (${{ matrix.id }}, static /MT CRT)
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'clang-out\dist'
+          $archive = Join-Path $env:RUNNER_TEMP "clang-out\libatlas-clang-$env:TAG-$env:TARGET.tar.gz"
+          $extra = @()
+          if ('${{ matrix.cross }}' -eq 'true') {
+            $extra += @('--native-tool-dir', (Join-Path $env:RUNNER_TEMP 'build-native\bin'), '--skip-patch')
+          }
+          python -u atlas-clang/scripts/build.py `
+            --llvm-src $env:LLVM_SRC `
+            --build-dir (Join-Path $env:RUNNER_TEMP "build-${{ matrix.id }}") `
+            --out-dir $outDir `
+            --archive $archive `
+            --target-triple $env:TARGET `
+            --static-crt `
+            --jobs $env:NUMBER_OF_PROCESSORS `
+            @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify PE arch, static /MT CRT, ABI exports, and native smoke
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'clang-out\dist'
+          $extra = if ('${{ matrix.cross }}' -eq 'false') { @('--native-smoke') } else { @() }
+          python atlas-clang/scripts/verify.py `
+            --dist-dir $outDir `
+            --target ${{ matrix.id }} `
+            --require-static-crt `
+            @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libatlas-clang-${{ env.TARGET }}
+          path: ${{ runner.temp }}/clang-out/libatlas-clang-${{ env.TAG }}-${{ env.TARGET }}.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    needs: [check-tag]
+    if: always() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: darwin-arm64
+            target: aarch64-apple-darwin
+            llvm_triple: arm64-apple-darwin
+            osx_arch: arm64
+            cross: false
+          - id: darwin-x64
+            target: x86_64-apple-darwin
+            llvm_triple: x86_64-apple-darwin
+            osx_arch: x86_64
+            cross: true
+    runs-on: macos-15
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure Ninja is installed
+        run: |
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+          cmake --version
+          ninja --version
+          clang++ --version
+      - name: Sparse checkout LLVM source
+        run: |
+          LLVM_VER=$(tr -d '[:space:]' < atlas-clang/LLVM_VERSION)
+          git clone --depth 1 --branch "$LLVM_VER" --filter=blob:none --sparse \
+            https://github.com/llvm/llvm-project.git /tmp/llvm-src
+          git -C /tmp/llvm-src sparse-checkout set cmake llvm clang third-party
+      - name: Build native arm64 TableGen tools (for x86_64 cross-compile)
+        if: matrix.cross
+        run: |
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir /tmp/build-native \
+            --target-triple arm64-apple-darwin \
+            --osx-arch arm64 \
+            --tblgen-only \
+            --jobs "$(sysctl -n hw.ncpu)"
+      - name: Build libatlas_clang (${{ matrix.id }})
+        run: |
+          mkdir -p /tmp/clang-out
+          EXTRA=()
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            EXTRA=(--native-tool-dir /tmp/build-native/bin --skip-patch)
+          fi
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir "/tmp/build-${{ matrix.id }}" \
+            --out-dir /tmp/clang-out/dist \
+            --archive "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz" \
+            --target-triple "${{ matrix.llvm_triple }}" \
+            --osx-arch "${{ matrix.osx_arch }}" \
+            --osx-deployment-target 11.0 \
+            --jobs "$(sysctl -n hw.ncpu)" \
+            ${EXTRA[@]+"${EXTRA[@]}"}
+      - name: Verify Mach-O arch, system-only deps, ABI exports, and native smoke
+        run: |
+          EXTRA=()
+          if [ "${{ matrix.cross }}" = "false" ]; then
+            EXTRA=(--native-smoke)
+          fi
+          python3 atlas-clang/scripts/verify.py \
+            --dist-dir /tmp/clang-out/dist \
+            --target "${{ matrix.id }}" \
+            ${EXTRA[@]+"${EXTRA[@]}"}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libatlas-clang-${{ env.TARGET }}
+          path: /tmp/clang-out/libatlas-clang-${{ env.TAG }}-${{ env.TARGET }}.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-linux-x64, build-linux-arm64, build-windows, build-macos]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clang-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-clang
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LLVM_VER=$(tr -d '[:space:]' < atlas-clang/LLVM_VERSION)
+          NOTES="Bundled single-pass libclang sidecar (${LLVM_VER}, Atlas ABI v1) for 6 platforms."
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist-clang/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist-clang/* --title "$GITHUB_REF_NAME" --notes "$NOTES"
+          fi
+
+  publish-npm:
+    needs: [build-linux-x64, build-linux-arm64, build-windows, build-macos, publish-release]
+    if: >-
+      always()
+      && needs.build-linux-x64.result == 'success'
+      && needs.build-linux-arm64.result == 'success'
+      && needs.build-windows.result == 'success'
+      && needs.build-macos.result == 'success'
+      && (needs.publish-release.result == 'success' || needs.publish-release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # npm Trusted Publishing OIDC (no static NPM_TOKEN)
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          # Do not set registry-url here: setup-node writes a dummy NODE_AUTH_TOKEN
+          # into .npmrc, which causes npm to skip OIDC Trusted Publishing.
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-clang
+          merge-multiple: true
+      - name: Stage @bitefoundry/repo-atlas-clang-* packages
+        run: node scripts/stage-npm-clang.mjs --dist dist-clang --out dist-npm-clang --tag "$TAG"
+      - name: Verify staged packages with npm pack --dry-run
+        run: |
+          set -euo pipefail
+          for dir in $(node -p "JSON.parse(require('fs').readFileSync('dist-npm-clang/publish-order.json','utf8')).join(' ')"); do
+            (cd "dist-npm-clang/$dir" && npm pack --dry-run --json > /dev/null)
+          done
+      - name: Ensure npm supports Trusted Publishing (>= 11.5.1)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clang-v')
+        run: |
+          npm_version=$(npm --version)
+          echo "npm version: ${npm_version}"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) {
+              console.error(`npm ${process.argv[1]} is below 11.5.1 required for Trusted Publishing`);
+              process.exit(1);
+            }
+          ' "${npm_version}"
+      - name: Publish @bitefoundry/repo-atlas-clang-* to npm via OIDC
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clang-v')
+        run: |
+          set -euo pipefail
+          for dir in $(node -p "JSON.parse(require('fs').readFileSync('dist-npm-clang/publish-order.json','utf8')).join(' ')"); do
+            pkg=$(node -p "const p=require('./dist-npm-clang/$dir/package.json'); p.name + '@' + p.version")
+            if npm view "$pkg" version >/dev/null 2>&1; then
+              echo "skipping already published $pkg"
+            else
+              echo "publishing $pkg"
+              # Private GitHub repository: OIDC auth works, provenance must be disabled (requires public repo).
+              (cd "dist-npm-clang/$dir" && npm publish --provenance=false --access public)
+            fi
+          done
