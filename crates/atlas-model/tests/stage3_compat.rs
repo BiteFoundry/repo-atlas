@@ -49,6 +49,37 @@ fn stage3() -> Value {
 }
 
 #[test]
+fn commandless_library_warns_and_round_trips_in_v4() {
+    let mut val = stage3();
+    val["base"]["commands"] = json!([]);
+    val["repo"]["library"] = json!(true);
+    let report = validate(&val);
+    assert!(report.ok(), "{:?}", report.errors);
+    for code in ["cmd_none", "fn_unreachable"] {
+        assert!(report.warnings.iter().any(|w| w.code == code), "{code}");
+    }
+    let atlas = Atlas::from_value(val).unwrap();
+    let (structure, code) = encode(&atlas);
+    assert!(structure.starts_with(MAGIC_V4));
+    let (back, _) = decode(&structure).unwrap();
+    assert_eq!(back.repo.library, Some(true));
+    assert!(back.base.commands.is_empty());
+    assert_eq!(encode(&back), (structure, code));
+}
+
+#[test]
+fn missing_or_false_library_still_requires_commands() {
+    let mut atlas = Atlas::from_value(stage3()).unwrap();
+    atlas.base.commands.clear();
+    for library in [None, Some(false)] {
+        atlas.repo.library = library;
+        let report = validate(&serde_json::to_value(&atlas).unwrap());
+        assert!(!report.ok());
+        assert!(report.errors.iter().any(|e| e.code == "cmd_none"));
+    }
+}
+
+#[test]
 fn legacy_stage0_to_stage2_fixtures_stay_valid_and_packable() {
     for name in ["strata", "synth-small", "cpp-synth"] {
         let val = read_json(&format!("{name}/atlas-data.json"));

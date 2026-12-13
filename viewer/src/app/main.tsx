@@ -139,6 +139,7 @@ function mountPanels(): void {
   render(() => <For each={ctx().SAMPLES}>{(s, i) => <button type="button" data-sample={i()} onClick={() => { $('#spop').hidden = true; runSearch(s); }}>{s}</button>}</For>, $('#samples'));
   createEffect(() => {
     const S = snap(), ts = $('#tstats');
+    $<HTMLButtonElement>('#gs-cmd').disabled = !S.CMDS.length;
     ts.textContent = isEn()
       ? S.CMDS.length.toLocaleString() + ' cmds · ' + Object.keys(S.F).length.toLocaleString() + ' fns'
       : '커맨드 ' + S.CMDS.length.toLocaleString() + ' · 함수 ' + Object.keys(S.F).length.toLocaleString();
@@ -247,9 +248,15 @@ function showHeader(): void {
 }
 
 function selectInitialView(V0: string, [C0, F0]: [string, string]): void {
-  selectCmd(C0, true);
-  reveal(C0, F0, false);
-  setView(V0 === 'tree' ? 'tree' : V0 === 'graph' || V0 === 'graph-all' || ctx().COMMITS.length <= 1 ? 'graph' : 'impact', V0 === 'graph-all' ? 'all' : 'cmd');
+  if (!C0) {
+    renderTree();
+    setView('graph', 'all');
+    if (F0) inspect(F0);
+  } else {
+    selectCmd(C0, true);
+    reveal(C0, F0, false);
+    setView(V0 === 'tree' ? 'tree' : V0 === 'graph' || V0 === 'graph-all' || ctx().COMMITS.length <= 1 ? 'graph' : 'impact', V0 === 'graph-all' ? 'all' : 'cmd');
+  }
   startChart(V0);
 }
 
@@ -271,12 +278,16 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
   // the command and function shown first
   const UI0 = DATA.ui || {}, START = UI0.start || {}, pc = P && P.get('c'), pf = P && P.get('f');
   const firstPick = (S: Snap): [string, string] => {
-    const C0 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
-    const F0 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : S.CMD[C0].root;
+    const C0 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : (S.CMDS[0]?.id ?? '');
+    const F0 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : (C0 ? S.CMD[C0].root : (Object.keys(S.F)[0] ?? ''));
     return [C0, F0];
   };
   // what the first screen asks of the engine, asked while the helper makes the comparison
-  const warm = (S: Snap) => { const [C0, F0] = firstPick(S); ENG.cmdStats(S, catalogTop(S)); ENG.summary(S, C0); ENG.shortest(S, C0).has(F0); };
+  const warm = (S: Snap) => {
+    const [C0, F0] = firstPick(S);
+    if (!C0) return;
+    ENG.cmdStats(S, catalogTop(S)); ENG.summary(S, C0); ENG.shortest(S, C0).has(F0);
+  };
   await loadFirst(help, warm);
 
   createRoot(mountPanels);

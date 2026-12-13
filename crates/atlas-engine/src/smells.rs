@@ -520,6 +520,9 @@ impl<'a> Cx<'_, 'a> {
     /// Functions that no command, no library trait and, where the atlas lists tests, no test
     /// reaches. Without a test list the test roots are unknown and the reason says so.
     fn unreached(&self, out: &mut Vec<SmellItem>) {
+        if self.atlas.repo.library == Some(true) && self.view.snapshot.commands.is_empty() {
+            return;
+        }
         let snapshot = &self.view.snapshot;
         let commands = snapshot.commands.len();
         let tests = match &snapshot.tests {

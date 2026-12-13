@@ -175,7 +175,7 @@ impl Snapshot<'_> {
                 example: None,
                 version: None,
                 lang: None,
-                library: None,
+                library: (o.library || config.repo.library).then_some(true),
             },
             commit,
             config,
