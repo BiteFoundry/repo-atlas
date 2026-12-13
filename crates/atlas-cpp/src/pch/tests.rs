@@ -223,3 +223,76 @@ fn prefix_stops_at_context_changes_and_shortens_on_unsafe_headers() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn msvc_intrin_tax_guard_skips_only_libc_only_windows_c_system_pchs() {
+    let scope_none = Scope::default();
+    let scope_res = Scope {
+        clang_resource_dir: Some(PathBuf::from("/clang/res")),
+        ..Scope::default()
+    };
+    let no_args: [String; 0] = [];
+    let with_res_arg = ["-resource-dir=/clang/res".to_owned()];
+    let libc_only = [PathBuf::from("stdio.h"), PathBuf::from("stdlib.h")];
+    let with_windows = [PathBuf::from("windows.h"), PathBuf::from("stdio.h")];
+    let with_intrin = [PathBuf::from("intrin.h")];
+    assert_eq!(
+        c_system_pch_triggers_msvc_intrin_tax(
+            true,
+            false,
+            &no_args,
+            &scope_none,
+            Some("/res"),
+            &libc_only
+        ),
+        cfg!(windows)
+    );
+    assert!(!c_system_pch_triggers_msvc_intrin_tax(
+        true,
+        false,
+        &with_res_arg,
+        &scope_none,
+        Some("/res"),
+        &libc_only
+    ));
+    assert!(!c_system_pch_triggers_msvc_intrin_tax(
+        true,
+        false,
+        &no_args,
+        &scope_none,
+        Some("/res"),
+        &with_windows
+    ));
+    assert!(!c_system_pch_triggers_msvc_intrin_tax(
+        true,
+        false,
+        &no_args,
+        &scope_none,
+        Some("/res"),
+        &with_intrin
+    ));
+    assert!(!c_system_pch_triggers_msvc_intrin_tax(
+        true,
+        true,
+        &no_args,
+        &scope_none,
+        Some("/res"),
+        &libc_only
+    ));
+    assert!(!c_system_pch_triggers_msvc_intrin_tax(
+        false,
+        false,
+        &no_args,
+        &scope_none,
+        Some("/res"),
+        &libc_only
+    ));
+    assert!(!c_system_pch_triggers_msvc_intrin_tax(
+        true,
+        false,
+        &no_args,
+        &scope_res,
+        Some("/res"),
+        &libc_only
+    ));
+}

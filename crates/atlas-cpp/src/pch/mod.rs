@@ -373,6 +373,16 @@ impl Group<'_> {
                 .map(|p| PathBuf::from(p.strip_suffix(" [System]").unwrap_or(p)))
                 .filter(|p| !p.starts_with(self.dir))
                 .collect();
+            if c_system_pch_triggers_msvc_intrin_tax(
+                self.c_mode,
+                allow_project,
+                self.args,
+                self.scope,
+                resource.as_deref(),
+                &deps,
+            ) {
+                return None;
+            }
 
             Some(Pch {
                 resource,
@@ -387,6 +397,29 @@ impl Group<'_> {
             None
         }
     }
+}
+
+fn c_system_pch_triggers_msvc_intrin_tax(
+    c_mode: bool,
+    allow_project: bool,
+    args: &[String],
+    scope: &Scope,
+    resource: Option<&str>,
+    deps: &[PathBuf],
+) -> bool {
+    cfg!(windows)
+        && c_mode
+        && !allow_project
+        && scope.clang_resource_dir.is_none()
+        && !args
+            .iter()
+            .any(|a| a == "-resource-dir" || a.starts_with("-resource-dir="))
+        && resource.is_some()
+        && !deps.iter().any(|p| {
+            p.file_name().is_some_and(|n| {
+                n.eq_ignore_ascii_case("intrin.h") || n.eq_ignore_ascii_case("windows.h")
+            })
+        })
 }
 
 #[cfg(test)]
