@@ -1,0 +1,41 @@
+BiteFoundry Repo Atlas License
+Copyright (c) 2026 BiteFoundry. All rights reserved.
+
+1. Permitted Use
+   Subject to the terms of this License, BiteFoundry grants you a limited,
+   non-exclusive, non-transferable, royalty-free license to install and run
+   distributed Repo Atlas binaries (including `repo-atlas` and `atlas-harness`)
+   for personal, educational, open-source, and internal business use —
+   including analyzing, visualizing, verifying, and refactoring codebases
+   owned or maintained by you or your organization.
+
+2. Restrictions
+   Without prior written commercial permission from BiteFoundry, you may NOT:
+   (a) redistribute, resell, sublicense, rent, or bundle the software or its
+       binaries as part of a commercial product or distribution;
+   (b) offer the software or its functionality to third parties as a hosted
+       service, managed service, API, or SaaS;
+   (c) decompile, disassemble, or reverse engineer the distributed binaries,
+       except to the extent expressly permitted by applicable law;
+   (d) remove or alter copyright, license, or third-party notices included
+       with the software.
+
+3. Trademarks
+   This License does not grant any rights to use BiteFoundry or Repo Atlas
+   trademarks, logos, or brand names except as required to identify the
+   origin of unmodified distributions.
+
+4. Third-Party Components
+   Distributed binaries include third-party open-source components governed
+   by their respective licenses, as listed in THIRD-PARTY-NOTICES.md.
+
+5. Disclaimer of Warranty and Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+   BITEFOUNDRY OR ITS CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE
+   USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+For commercial redistribution, OEM bundling, or hosted-service licensing,
+contact BiteFoundry (https://github.com/bitefoundry/repo-atlas).
