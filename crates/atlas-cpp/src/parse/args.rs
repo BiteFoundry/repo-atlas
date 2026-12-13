@@ -85,6 +85,12 @@ pub(crate) fn clang_args_inner(unit: &Unit, force_cpp: bool) -> Vec<String> {
             && !rest.is_empty()
         {
             fixed.push(format!("-I{}", absolute(&unit.dir, rest)));
+        } else if let Some((flag, rest)) = ["-isystem", "-iquote", "-idirafter"]
+            .into_iter()
+            .find_map(|f| a.strip_prefix(f).filter(|r| !r.is_empty()).map(|r| (f, r)))
+        {
+            fixed.push(flag.into());
+            fixed.push(absolute(&unit.dir, rest));
         } else {
             fixed.push(a.clone());
         }

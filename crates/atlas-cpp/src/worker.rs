@@ -269,8 +269,8 @@ fn exchange(
             );
         }
         let mut tu: Tu = serde_json::from_str(&line).context("파싱 프로세스 출력 형식")?;
-        if let Some((_, _, temp_dir, deps)) = patch.as_deref() {
-            pch::apply_includes(temp_dir, deps, &mut tu.includes);
+        if let Some(pch) = patch.as_deref() {
+            pch::apply_includes(&pch.dir, &pch.deps, &mut tu.includes);
         }
         put(i, tu);
     }
