@@ -27,7 +27,7 @@
 | 필드 | 필수 | 내용 |
 |---|---|---|
 | `schema` | 필수 | `"repo-atlas/1"`. 다르면 뷰어가 열지 않음 |
-| `repo` | 필수 | `name`, 선택: `badge`(헤더에 붙는 표시), `example`, `version`, `lang`(소스 언어. 아래) |
+| `repo` | 필수 | `name`, 선택: `badge`(헤더에 붙는 표시), `example`, `version`, `lang`(소스 언어. 아래), `library`(`true`면 외부 커맨드 없는 라이브러리: `cmd_none`이 경고가 되고, 커맨드가 0개일 때 `atlas_smells`가 `unreached`를 생략) |
 | `snapshot` | 선택 | 이 데이터가 어느 소스 상태인지: `{id, label?, toolVersion?}`. `id`는 `build --snapshot-id`에 준 이름(`P4:14679153`, git sha 등), `label`은 `--snapshot-label`, `toolVersion`은 만든 repo-atlas의 버전. C/C++ 빌드에 `--snapshot-id`를 줄 때만 들어가고, 없는 데이터는 전과 같음. `diff-data`와 MCP 답의 머리글이 그대로 보여 줌 |
 | `index` | 선택 | `repo-atlas build`가 기본이 아닌 cargo feature로 색인했을 때 그 설정: `{features?: [이름], allFeatures?: true, noDefaultFeatures?: true}`. `features`는 `--features`(또는 `atlas.toml`의 `[index]`)에 준 이름을 정렬하고 겹친 것을 뺀 것(`["render", "self-update"]`, `uv-dev/render` 같은 이름도 그대로). 없으면 기본 feature로 색인한 데이터. 히스토리의 모든 스냅샷이 같은 설정. 화면과 엔진은 읽지 않고, `build --append`가 설정이 같은지 볼 때 씀(BUILD-GUIDE 2.7) |
 | `compileConfig` | 선택 | C/C++ 데이터가 어느 컴파일 설정으로 색인됐는지: `{target?, stds?, defines?, defineSets?}`. 컴파일 명령의 인자에서만 만들어 같은 명령이면 언제나 같음. `target`은 모든 번역 단위가 같은 `--target`을 줄 때만 그 값, `stds`는 쓰인 `-std=` 값을 정렬한 목록, `defines`는 모든 번역 단위에 공통인 매크로 정의(`NAME`, 값이 1이 아니면 `NAME=값`), `defineSets`는 서로 다른 정의 집합의 수(2 이상이면 번역 단위마다 `#if` 가지가 다를 수 있음). 해당 인자가 하나도 없으면 필드가 없고, 화면과 엔진은 읽지 않음 |
@@ -230,7 +230,7 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 | 필드 | `field_missing`: 위 코드들이 따로 다루지 않는 필수 필드가 없음 (`crates[].id`, `couplings[].label`, `hub.callers` 등) |
 | id | `id_numeric`: 함수나 커맨드 id가 숫자로만 됨. JS 객체가 숫자 키를 앞으로 정렬해 순서 규칙(10장)이 깨지므로 금지 |
 | 엣지 | `edge_from_unknown`, `edge_to_unknown`, `edge_kind_invalid`, `edge_conf_invalid` |
-| 커맨드 | `cmd_field_missing`, `cmd_root_unknown`, `cmd_duplicate`, `cmd_none` |
+| 커맨드 | `cmd_field_missing`, `cmd_root_unknown`, `cmd_duplicate`, `cmd_none`(`repo.library: true`이면 경고로 내려감) |
 | 커밋 | `commit_sha_invalid`, `commit_files_invalid`, `delta_fn_add_exists`, `delta_fn_mod_unknown`, `delta_fn_del_unknown`, `delta_edge_del_unknown`, `delta_cmd_add_exists`, `delta_cmd_del_unknown`, `cmd_root_vanished` |
 | 그 밖 | `test_name_missing`, `test_since_unknown`, `test_entry_unknown`, `coupling_fn_unknown`, `policy_regex_invalid`, `ui_start_cmd_unknown`, `ui_start_fn_unknown` |
 | 참조 색인 | `ref_sym_unknown`: `refs.byFn`의 `sym`이 `refs.symbols`의 범위 밖 (17장). `id`는 그 함수의 id |
@@ -238,7 +238,7 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 
 경고 (pack은 진행)
 
-- `fn_symbol_missing`, `fn_summary_missing`, `cmd_reg_missing`, `commit_title_missing`, `test_entry_empty`, `fn_unreachable`
+- `fn_symbol_missing`, `fn_summary_missing`, `cmd_reg_missing`, `cmd_none`(`repo.library: true`일 때), `commit_title_missing`, `test_entry_empty`, `fn_unreachable`
 - `sc_init_missing`, `sc_action_unmapped` (11장)
 
 알림 (경고로 세지 않음)
@@ -459,7 +459,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
   - Rust 심볼은 끝의 해시(`::h…`)와 클로저(`::{{closure}}`)를 떼어 바깥 함수에 맞추고, `<T as Trait>::f`는 `T::f`로 맞춤
   - `folded`: 리프 프레임에 `selfPct`와 `samples`를 주고, `totalPct`는 스택에 그 함수가 몇 번 나오든(재귀, 클로저) 스택마다 한 번만 더함. `profileStats`의 레코드는 서로 다른 프레임 하나씩
   - `dhat`: 할당 지점의 리프는 표준 라이브러리이므로, 리프에서 거슬러 올라가 처음 나오는 atlas 함수에 `selfPct`(바이트 비율)와 `samples`(블록 수)를 줌
-- `repo-atlas ingest-history <atlas 파일> --input <파일> [--format auto|json|git|p4] [--strip-prefix <앞부분>]… [--owners-root <폴더>] [--merge <metrics.json>] -o <metrics.json>`: 파일별 변경 이력을 `history`, `historySource`, `historyGranularity`, `historyStats`로 씀. `git`은 `git log --numstat` 출력, `p4`는 `p4 filelog` 출력. `--owners-root`를 주면 그 저장소 루트에서 폴더마다 `OWNERS` 파일을 찾아 `owners`를 채움
+- `repo-atlas ingest-history <atlas 파일> --input <파일> [--format auto|json|git|p4] [--strip-prefix <앞부분>]… [--owners-root <폴더>] [--merge <metrics.json>] -o <metrics.json>`: 파일별 변경 이력을 `history`, `historySource`, `historyGranularity`, `historyStats`로 씀. `--input`은 실제 파일 경로(stdin `-` 미지원). `git`은 `git log --numstat` 출력, `p4`는 `p4 filelog` 출력(리비전 수·고유 작성자 수·최근 날짜를 읽고 증감 줄 수는 0), `json`은 배열 또는 `{"files": [{"file": "src/a.cc", "commits": 3, "linesAdded": 10, "linesDeleted": 2, "authors": 2, "lastChanged": "2026-12-01", "owners": ["alice"]}]}`(필수 `file`·`commits`, 나머지 선택). `--owners-root`를 주면 `owners`가 비어 있는 파일에 폴더별 `OWNERS` 파일을 찾아 채움
 - `--merge <metrics.json>`: 이미 있는 지표 사이드카에 합쳐 씀. `ingest-profile`은 그 파일의 이력을, `ingest-history`는 프로파일을 그대로 둠
 - `--format`과 `--strip-prefix`는 14장의 `ingest-coverage`와 같음. stdout에 요약 JSON을 씀
 
@@ -617,7 +617,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **`repo-atlas/1`: 더하기만 함 (additive-optional)**
 
-- 새 정보는 선택 필드로만 더함. 그 필드가 없는 데이터는 전과 바이트 단위로 같게 읽히고, 검사되고, 패킹되어야 함. Stage 3이 더한 `refs`, `noCode`, `semHash`, `depHash`, `signature`, `metrics`와 v0.3.0의 `semLines`가 그 예이고, Stage 0~2의 fixture(`strata`, `synth-small`, `cpp-synth`)가 그대로 통과하는지를 시험이 봄
+- 새 정보는 선택 필드로만 더함. 그 필드가 없는 데이터는 전과 바이트 단위로 같게 읽히고, 검사되고, 패킹되어야 함. Stage 3이 더한 `refs`, `noCode`, `semHash`, `depHash`, `signature`, `metrics`, v0.3.0의 `semLines`, v0.3.8의 `repo.library`가 그 예이고, Stage 0~2의 fixture(`strata`, `synth-small`, `cpp-synth`)가 그대로 통과하는지를 시험이 봄
 - 새 필드는 비어 있으면 쓰지 않음(`skip_serializing_if`). 그래야 그 필드를 안 쓰는 추출기의 출력이 달라지지 않음
 - 모르는 필드는 받지 않음: 타입 있는 레코드는 모두 `deny_unknown_fields`이고 `validate`는 `field_unknown`으로 잡음(8장). 그래서 새 필드를 쓰는 데이터는 그 필드를 아는 판 이상의 repo-atlas로만 읽힘. 읽는 쪽(MCP 서버, CI의 `validate`)을 먼저 올리고 만드는 쪽(`build`)을 나중에 올릴 것
 - 필드를 더할 때 함께 고치는 것: `schema.rs`의 레코드, `validate.rs`의 허용 필드와 형식 검사, 이 문서의 표, 그리고 화면이 쓰지 않으면 `packed.rs`에서 뺀다는 것(9장 목록)
