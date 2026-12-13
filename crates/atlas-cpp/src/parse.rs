@@ -169,8 +169,12 @@ impl Parser {
     }
 
     pub fn parse(&self, unit: &Unit, scope: &Scope) -> Tu {
+        self.parse_with_pch(unit, scope, false)
+    }
+
+    pub(crate) fn parse_with_pch(&self, unit: &Unit, scope: &Scope, exclude_pch: bool) -> Tu {
         let mut prof = Profile::start(unit);
-        let index = Index::new(&self.clang, false, false);
+        let index = Index::new(&self.clang, exclude_pch, false);
         let shown = scope
             .relative(&unit.file)
             .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
@@ -321,7 +325,24 @@ fn collect_facts(
                 }
             }
             EntityKind::MacroDefinition => {}
-            _ => decls.push(child),
+            k => {
+                let open = matches!(
+                    k,
+                    EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl
+                );
+                let external_sys = !open
+                    && child.get_location().is_some_and(|l| {
+                        l.is_in_system_header()
+                            && l.get_expansion_location().file.is_some_and(|f| {
+                                !*macro_files
+                                    .entry(f.get_id())
+                                    .or_insert_with(|| scope.relative(&f.get_path()).is_some())
+                            })
+                    });
+                if !external_sys {
+                    decls.push(child);
+                }
+            }
         }
         EntityVisitResult::Continue
     });
