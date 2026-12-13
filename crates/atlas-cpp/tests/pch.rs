@@ -467,10 +467,15 @@ fn c_units_share_system_pch() {
         ),
     ];
     let dir = project("pure-c", &files);
-    let args: &[&str] = &["clang", "-std=c11"];
+    let res_flag =
+        atlas_cpp::parse::detect_resource_dir().map(|d| format!("-resource-dir={}", d.display()));
+    let mut args = vec!["clang", "-std=c11"];
+    if let Some(flag) = res_flag.as_deref() {
+        args.push(flag);
+    }
     check_shared(
         &dir,
-        &[("a.c", args), ("b.c", args)],
+        &[("a.c", &args), ("b.c", &args)],
         &["a.c", "b.c"],
         "-xc-header",
         "_0.pch",
