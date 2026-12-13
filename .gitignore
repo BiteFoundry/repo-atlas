@@ -13,3 +13,5 @@ node_modules/
 /.claude/worktrees/
 # local design workflow working state
 /.impeccable/
+/atlas-clang/dist/
+/atlas-clang/build/

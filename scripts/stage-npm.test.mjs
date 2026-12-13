@@ -103,6 +103,39 @@ function testRuntimeShim(outDir, version) {
     );
     assert.equal(pathCheck.status, 0, pathCheck.stderr);
     assert.equal(pathCheck.stdout.toLowerCase(), binDir.toLowerCase());
+
+    // 3) Bundled @bitefoundry/repo-atlas-clang-* optional package wires LIBCLANG_PATH unless user set it
+    const clangPkgDir = path.join(outDir, 'repo-atlas', 'node_modules', '@bitefoundry', `repo-atlas-clang-${host.os}-${host.cpu}`);
+    const clangBinDir = path.join(clangPkgDir, 'bin');
+    fs.mkdirSync(clangBinDir, { recursive: true });
+    fs.writeFileSync(path.join(clangBinDir, 'libclang.dll'), 'stub', 'utf8');
+    const cleanEnv = { ...process.env };
+    for (const k of Object.keys(cleanEnv)) {
+      if (k.toLowerCase() === 'libclang_path') delete cleanEnv[k];
+    }
+    const autoClang = spawnSync(
+      process.execPath,
+      [
+        path.join(outDir, 'repo-atlas', 'bin', 'repo-atlas.js'),
+        '-e',
+        'process.stdout.write(process.env.LIBCLANG_PATH || "");',
+      ],
+      { encoding: 'utf8', env: cleanEnv }
+    );
+    assert.equal(autoClang.status, 0, autoClang.stderr);
+    assert.equal(autoClang.stdout.toLowerCase(), clangBinDir.toLowerCase());
+
+    const overrideClang = spawnSync(
+      process.execPath,
+      [
+        path.join(outDir, 'repo-atlas', 'bin', 'repo-atlas.js'),
+        '-e',
+        'process.stdout.write(process.env.LIBCLANG_PATH || "");',
+      ],
+      { encoding: 'utf8', env: { ...cleanEnv, LIBCLANG_PATH: 'C:\\custom\\llvm' } }
+    );
+    assert.equal(overrideClang.status, 0, overrideClang.stderr);
+    assert.equal(overrideClang.stdout, 'C:\\custom\\llvm');
   } else {
     fs.writeFileSync(atlasBin, '#!/bin/sh\nprintf "args:%s" "$*"\nexit 42\n', 'utf8');
     fs.chmodSync(atlasBin, 0o755);

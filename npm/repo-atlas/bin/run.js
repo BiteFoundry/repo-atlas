@@ -13,6 +13,15 @@ const TARGETS = {
   'darwin:x64': '@bitefoundry/repo-atlas-darwin-x64',
 };
 
+const CLANG_TARGETS = {
+  'linux:x64': { pkg: '@bitefoundry/repo-atlas-clang-linux-x64', rel: 'lib/libclang.so' },
+  'linux:arm64': { pkg: '@bitefoundry/repo-atlas-clang-linux-arm64', rel: 'lib/libclang.so' },
+  'win32:x64': { pkg: '@bitefoundry/repo-atlas-clang-win32-x64', rel: 'bin/libclang.dll' },
+  'win32:arm64': { pkg: '@bitefoundry/repo-atlas-clang-win32-arm64', rel: 'bin/libclang.dll' },
+  'darwin:arm64': { pkg: '@bitefoundry/repo-atlas-clang-darwin-arm64', rel: 'lib/libclang.dylib' },
+  'darwin:x64': { pkg: '@bitefoundry/repo-atlas-clang-darwin-x64', rel: 'lib/libclang.dylib' },
+};
+
 function isLinuxMusl() {
   if (process.platform !== 'linux') return false;
   try {
@@ -52,6 +61,19 @@ function resolveBinary(binName) {
   }
 }
 
+function resolveBundledClang() {
+  const key = `${process.platform}:${process.arch}`;
+  const entry = CLANG_TARGETS[key];
+  if (!entry || isLinuxMusl()) {
+    return null;
+  }
+  try {
+    return path.dirname(require.resolve(`${entry.pkg}/${entry.rel}`));
+  } catch {
+    return null;
+  }
+}
+
 function envWithBinDir(binPath) {
   const binDir = path.dirname(binPath);
   const env = { ...process.env };
@@ -63,6 +85,15 @@ function envWithBinDir(binPath) {
   const sep = path.delimiter;
   if (current.split(sep)[0] !== binDir) {
     env[pathKey] = current ? `${binDir}${sep}${current}` : binDir;
+  }
+  const hasLibclangPath = Object.keys(env).some((k) =>
+    process.platform === 'win32' ? k.toLowerCase() === 'libclang_path' : k === 'LIBCLANG_PATH'
+  );
+  if (!hasLibclangPath) {
+    const clangDir = resolveBundledClang();
+    if (clangDir) {
+      env.LIBCLANG_PATH = clangDir;
+    }
   }
   return env;
 }
@@ -97,4 +128,5 @@ function run(binName) {
 
 module.exports = run;
 module.exports.resolveBinary = resolveBinary;
+module.exports.resolveBundledClang = resolveBundledClang;
 module.exports.envWithBinDir = envWithBinDir;

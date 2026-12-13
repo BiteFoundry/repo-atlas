@@ -104,6 +104,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "atlas-clang-ext"
+version = "0.3.9"
+dependencies = [
+ "clang-sys",
+ "libloading",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "atlas-cli"
 version = "0.3.9"
 dependencies = [
@@ -136,6 +146,7 @@ dependencies = [
  "memchr",
  "regex",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "toml",
@@ -146,6 +157,7 @@ name = "atlas-cpp"
 version = "0.3.9"
 dependencies = [
  "anyhow",
+ "atlas-clang-ext",
  "atlas-common",
  "atlas-engine",
  "atlas-model",

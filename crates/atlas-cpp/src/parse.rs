@@ -153,6 +153,7 @@ const ERRORS_KEPT: usize = 5;
 /// libclang loaded in this process, kept for every unit it parses.
 pub struct Parser {
     clang: Clang,
+    atlas_ext: Option<atlas_clang_ext::AtlasClangExt>,
     c_driver: Option<PathBuf>,
     cpp_driver: Option<PathBuf>,
 }
@@ -161,8 +162,11 @@ impl Parser {
     /// Loads libclang. Only one may exist in a process at a time, and it must stay on the thread
     /// that made it.
     pub fn new() -> Result<Self, String> {
+        let clang = Clang::new()?;
+        let atlas_ext = atlas_clang_ext::AtlasClangExt::from_loaded();
         Ok(Self {
-            clang: Clang::new()?,
+            clang,
+            atlas_ext,
             c_driver: driver("clang"),
             cpp_driver: driver("clang++"),
         })
@@ -189,6 +193,9 @@ impl Parser {
         } else {
             &self.cpp_driver
         };
+        if let Some(ext) = &self.atlas_ext {
+            ext.set_record_ir(!scope.no_ir);
+        }
         // relative paths in the arguments and #include are relative to the command's folder;
         // libclang reads them against the process's, so the unit is parsed by absolute paths
         let parsed = index
@@ -221,12 +228,26 @@ impl Parser {
         collect_diagnostics(&parsed, scope, &mut tu);
         prof.lap("diagnostics");
         let callback = collect_facts(&parsed, unit, scope, &args, &mut tu, &mut prof);
-        drop(parsed);
-        prof.lap("dispose");
         if !tu.needs_ir(scope, callback) {
+            drop(parsed);
+            prof.lap("dispose");
             // eligibility is not known to be false when the unit did not compile cleanly
             tu.ir_skipped = tu.missing_include || tu.error_count > 0;
+            prof.lap("mono_ir");
+        } else if let Some(ext) = &self.atlas_ext {
+            match ext.emit_active_ir().and_then(|json| {
+                atlas_common::mono_ir::parse_unit_ir_json(&json, &scope.root)
+                    .map_err(|e| e.to_string())
+            }) {
+                Ok(ir) => tu.ir = Some(ir),
+                Err(reason) => tu.ir_error = Some(format!("libatlas_clang: {reason}")),
+            }
+            prof.lap("mono_ir");
+            drop(parsed);
+            prof.lap("dispose");
         } else {
+            drop(parsed);
+            prof.lap("dispose");
             let name = if tu.c { "clang" } else { "clang++" };
             match driver
                 .as_ref()
@@ -236,8 +257,8 @@ impl Parser {
                 Ok(ir) => tu.ir = Some(ir),
                 Err(reason) => tu.ir_error = Some(reason),
             }
+            prof.lap("mono_ir");
         }
-        prof.lap("mono_ir");
         prof.finish(&tu);
         tu
     }
