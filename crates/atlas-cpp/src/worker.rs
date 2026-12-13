@@ -4,6 +4,14 @@ use crate::{WorkerCommand, cache, lock, parse, pch};
 use anyhow::{Context, bail};
 use serde::Serialize;
 
+#[derive(Serialize, serde::Deserialize)]
+struct WorkerJob<U = Unit> {
+    #[serde(flatten)]
+    unit: U,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exclude_pch: bool,
+}
+
 /// The last line of a worker process that knows its peak memory (Linux), after its results.
 #[derive(Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -17,19 +25,24 @@ pub(super) fn worker_meta_line(line: &str) -> Option<u64> {
 }
 
 /// Parses `units` in this process and hands each result to `done` in their order.
-fn parse_here(scope: &Scope, units: &[Unit], done: cache::Done) -> anyhow::Result<()> {
+fn parse_here(
+    scope: &Scope,
+    units: &[Unit],
+    exclude_pch: impl Fn(usize) -> bool,
+    done: cache::Done,
+) -> anyhow::Result<()> {
     let _guard = lock();
     let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
     for (i, u) in units.iter().enumerate() {
-        done(i, parser.parse(u, scope));
+        done(i, parser.parse_with_pch(u, scope, exclude_pch(i)));
     }
     Ok(())
 }
 
 /// The work of one parsing process, a unit at a time (C3-3): the first line of `input` is the
-/// [`Scope`] as JSON, every next line a [`Unit`]; for each unit one line with its [`Tu`] goes to
-/// `output` as soon as it is parsed. Ends at the end of `input`, where the peak memory is known
-/// (Linux) with one last line: `{"workerPeakRssBytes": bytes}` (B4).
+/// [`Scope`] as JSON, every next line a [`Unit`] with an optional `exclude_pch` flag.
+/// Writes each [`Tu`] to `output` on its own line as soon as it is parsed. Where peak memory
+/// is known (Linux), writes one last line at the end of `input`: `{"workerPeakRssBytes": bytes}` (B4).
 pub fn worker_lines(
     input: impl std::io::BufRead,
     mut output: impl std::io::Write,
@@ -48,8 +61,8 @@ pub fn worker_lines(
         if line.is_empty() {
             continue;
         }
-        let unit: Unit = serde_json::from_str(&line).context("작업 형식")?;
-        let tu = parser.parse(&unit, &scope);
+        let job: WorkerJob = serde_json::from_str(&line).context("작업 형식")?;
+        let tu = parser.parse_with_pch(&job.unit, &scope, job.exclude_pch);
         buf.clear();
         serde_json::to_writer(&mut buf, &tu)?;
         drop(tu);
@@ -57,6 +70,10 @@ pub fn worker_lines(
         output.write_all(&buf)?;
         output.flush().context("결과 쓰기")?;
     }
+    write_worker_meta(output)
+}
+
+fn write_worker_meta(mut output: impl std::io::Write) -> anyhow::Result<()> {
     if let Some(worker_peak_rss_bytes) = current_peak_rss_bytes() {
         let meta = WorkerMeta {
             worker_peak_rss_bytes,
@@ -84,10 +101,15 @@ pub(super) fn parse_all(
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
         let pch = pch::prepare(units, scope);
-        parse_here(scope, pch.units.as_ref(), &mut |i, mut tu| {
-            pch.includes(i, &mut tu.includes);
-            done(i, tu);
-        })?;
+        parse_here(
+            scope,
+            pch.units.as_ref(),
+            |i| pch.is_external_only(i),
+            &mut |i, mut tu| {
+                pch.includes(i, &mut tu.includes);
+                done(i, tu);
+            },
+        )?;
         return Ok(None);
     };
     let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
@@ -112,13 +134,7 @@ pub(super) fn parse_all(
         q.ready.extend(lot.into_iter().map(|i| (i, pch.clone())));
         cv.notify_all();
     };
-    let take = || {
-        let mut q = queue.lock().unwrap();
-        while !q.stop && q.ready.is_empty() && q.pending_producers > 0 {
-            q = cv.wait(q).unwrap();
-        }
-        if q.stop { None } else { q.ready.pop_front() }
-    };
+    let take = || take_ready(&queue, &cv);
     // results handed on: each unit's comes once
     let mut got = 0;
     let scope_line = serde_json::to_string(scope)?;
@@ -180,6 +196,17 @@ struct Queue {
     ready: std::collections::VecDeque<(usize, Option<PchPatch>)>,
     pending_producers: usize,
     stop: bool,
+}
+
+fn take_ready(
+    queue: &std::sync::Mutex<Queue>,
+    cv: &std::sync::Condvar,
+) -> Option<(usize, Option<PchPatch>)> {
+    let mut q = queue.lock().unwrap();
+    while !q.stop && q.ready.is_empty() && q.pending_producers > 0 {
+        q = cv.wait(q).unwrap();
+    }
+    if q.stop { None } else { q.ready.pop_front() }
 }
 
 /// Ends a producer's part in the queue however it ends, so that no process waits for it.
@@ -259,7 +286,11 @@ fn exchange(
         if let Some(pch) = &patch {
             pch::use_pch(&mut unit.to_mut().args, pch);
         }
-        writeln!(stdin, "{}", serde_json::to_string(&unit)?).context("작업 쓰기")?;
+        let job = WorkerJob {
+            unit: unit.as_ref(),
+            exclude_pch: patch.as_ref().is_some_and(|p| p.external_only),
+        };
+        writeln!(stdin, "{}", serde_json::to_string(&job)?).context("작업 쓰기")?;
         stdin.flush().context("작업 쓰기")?;
         line.clear();
         if stdout.read_line(&mut line).context("파싱 프로세스 출력")? == 0 {
@@ -275,4 +306,41 @@ fn exchange(
         put(i, tu);
     }
     Ok(())
+}
+
+#[test]
+fn worker_lines_accepts_plain_units_and_pch_jobs() {
+    let scope = Scope {
+        root: crate::paths::canonical(&std::env::temp_dir()),
+        ..Scope::default()
+    };
+    let name = format!("atlas-worker-{}.c", std::process::id());
+    let unit = Unit {
+        file: scope.root.join(name),
+        dir: scope.root.clone(),
+        args: vec!["clang".into()],
+        outputs: Vec::new(),
+    };
+    std::fs::write(&unit.file, "int run(void) { return 1; }").unwrap();
+    let mut input = serde_json::to_string(&scope).unwrap();
+    let mut wire = serde_json::to_value(&unit).unwrap();
+    for exclude_pch in [false, true] {
+        if exclude_pch {
+            wire["exclude_pch"] = true.into();
+        }
+        let job: WorkerJob = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(job.exclude_pch, exclude_pch);
+        assert_eq!(serde_json::to_value(&job).unwrap(), wire);
+        input.push('\n');
+        input.push_str(&wire.to_string());
+    }
+    let mut out = Vec::new();
+    worker_lines(input.as_bytes(), &mut out).unwrap();
+    std::fs::remove_file(unit.file).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let mut lines = out.lines();
+    for _ in 0..2 {
+        let tu: Tu = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(tu.defs[0].name, "run");
+    }
 }
