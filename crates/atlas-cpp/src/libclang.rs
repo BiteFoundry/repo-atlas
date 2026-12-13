@@ -194,7 +194,7 @@ pub fn help(os: Os) -> &'static str {
             "macOS: brew install llvm(/opt/homebrew/opt/llvm/lib/libclang.dylib) 또는 xcode-select --install(/Library/Developer/CommandLineTools/usr/lib/libclang.dylib). 다른 곳에 있으면 LIBCLANG_PATH=<libclang.dylib가 있는 폴더>"
         }
         Os::Linux => {
-            "Ubuntu는 apt install libclang-18-dev(또는 libclang1-18), 다른 곳에 있으면 LIBCLANG_PATH=<libclang.so가 있는 폴더>"
+            "Ubuntu는 apt install libclang-18-dev(또는 libclang1-18), AlmaLinux/RHEL은 dnf install clang-libs, 다른 곳에 있으면 LIBCLANG_PATH=<libclang.so가 있는 폴더>"
         }
     }
 }

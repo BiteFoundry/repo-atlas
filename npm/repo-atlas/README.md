@@ -2,7 +2,7 @@
 
 Static call-graph builder, offline HTML/TUI explorer, MCP server, and refactoring/performance agent harness for **Rust** and **C/C++** repositories (with Go, Python, TypeScript/JavaScript, and Tcl extractors).
 
-This package ships prebuilt native binaries (`repo-atlas` and `atlas-harness`) for Linux (`x64`/`arm64`, glibc 2.35+), Windows (`x64`/`arm64`), and macOS (`arm64`/`x64`).
+This package ships prebuilt native binaries (`repo-atlas` and `atlas-harness`) for Linux (`x64`/`arm64`, glibc 2.28+ / AlmaLinux 8+), Windows (`x64`/`arm64`), and macOS (`arm64`/`x64`).
 
 ## Install
 

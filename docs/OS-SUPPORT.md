@@ -6,7 +6,7 @@ repo-atlas는 Linux(Ubuntu 24.04)와 Windows(x64, MSVC)에서 빌드하고 시�
 
 | 항목 | Linux | Windows | macOS |
 |---|---|---|---|
-| 실행 파일(`repo-atlas`, `atlas-harness`) | 빌드하고 돌림. 릴리스는 `x86_64-unknown-linux-gnu`(glibc 2.35 이상) | MSVC 툴체인(`x86_64-pc-windows-msvc`)으로 Windows에서 빌드하고 돌림. 릴리스도 이 타깃. Linux에서 `x86_64-pc-windows-gnu`로 교차 빌드도 됨 | CI(`macos-15`)와 릴리스가 `aarch64-apple-darwin`으로 빌드함. 시험은 돌리지 않음 |
+| 실행 파일(`repo-atlas`, `atlas-harness`) | 빌드하고 돌림. 릴리스는 `x86_64`/`aarch64-unknown-linux-gnu`(glibc 2.28 이상, AlmaLinux 8 / RHEL 8+ 지원) | MSVC 툴체인(`x86_64`/`aarch64-pc-windows-msvc`)으로 Windows에서 빌드하고 돌림. 릴리스도 이 타깃. Linux에서 `x86_64-pc-windows-gnu`로 교차 빌드도 됨 | CI(`macos-15`)와 릴리스가 `aarch64`/`x86_64-apple-darwin`으로 빌드함. 시험은 돌리지 않음 |
 | Rust 저장소 `build` | 시험함(고정 사례, uv, qdrant, mdBook) | 시험함(`cargo test --workspace`의 고정 사례) | 시험하지 않음 |
 | `pack`, `tui`, `diff`, `mcp`, `atlas-harness` | 시험함 | 시험함(`cargo test --workspace`) | 시험하지 않음. OS에 기대는 코드가 없음 |
 | libclang 찾기 | 시험함(`/usr/lib/llvm-18/lib`, `LIBCLANG_PATH`) | 시험함(`C:\Program Files\LLVM\bin\libclang.dll`, `LIBCLANG_PATH`) | 찾는 폴더 목록과 안내 글을 단위 시험으로 확인. 실제 불러오기는 시험하지 않음 |
@@ -173,9 +173,9 @@ node scripts/cpp-compare.mjs fixtures/cpp-mini/expected.json cpp-mini.json --sta
 ## 4. Linux
 
 - 시험한 곳: Ubuntu 24.04, clang 18.1.3(`/usr/lib/llvm-18/lib`), cmake 3.28.3, ninja 1.11.1, bear 3.1.3, gcc 13
-- libclang: `apt install libclang-18-dev`(또는 `libclang1-18`). clang-sys가 `/usr/lib*/…`를 찾으므로 보통 `LIBCLANG_PATH`가 없어도 됨
-- `clang`/`clang++`: `apt install clang`. 기본으로 하는 Mono-IR이 씀
-- 릴리스 실행 파일은 `ubuntu-22.04`에서 빌드하므로 glibc 2.35 이상에서 돎
+- libclang: Ubuntu는 `apt install libclang-18-dev`(또는 `libclang1-18`), AlmaLinux/RHEL 8+는 `dnf install clang-libs`(또는 `clang-devel`). clang-sys가 `/usr/lib*/…`를 찾으므로 보통 `LIBCLANG_PATH`가 없어도 됨
+- `clang`/`clang++`: Ubuntu는 `apt install clang`, AlmaLinux/RHEL 8+는 `dnf install clang`. 기본으로 하는 Mono-IR이 씀
+- 릴리스 실행 파일은 `cargo-zigbuild`로 glibc 2.28을 타깃해 빌드하므로 AlmaLinux 8 / RHEL 8(glibc 2.28) 이상에서 돎
 - 고정 사례(cpp-core, cpp-mini, cpp-indirect, cpp-tests, cpp-cli, cpp-http)와 공개 저장소 다섯(lz4, leveldb, ninja, curl, rocksdb)의 정답 대조는 `watch/cpp/README.md`
 
 ## 5. 확인한 것과 하지 못한 것
