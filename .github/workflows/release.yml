@@ -193,7 +193,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
+          # Do not set registry-url here: setup-node writes a dummy NODE_AUTH_TOKEN
+          # into .npmrc, which causes npm to skip OIDC Trusted Publishing.
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -233,7 +234,7 @@ jobs:
               echo "skipping already published $pkg"
             else
               echo "publishing $pkg"
-              # Private GitHub repository: OIDC auth works, --provenance is omitted (requires public repo).
-              (cd "dist-npm/$dir" && npm publish --access public)
+              # Private GitHub repository: OIDC auth works, provenance must be disabled (requires public repo).
+              (cd "dist-npm/$dir" && npm publish --provenance=false --access public)
             fi
           done
