@@ -37,7 +37,11 @@ fn compiles(log: &Path) -> Compiles {
         let record = fs::read_to_string(entry.unwrap().path()).unwrap();
         let record: Value = serde_json::from_str(record.trim_end().trim_end_matches(',')).unwrap();
         let args = record["arguments"].as_array().unwrap();
-        if args.iter().any(|a| a == "-xc++-header") && record["output"].is_string() {
+        if args
+            .iter()
+            .any(|a| a == "-xc++-header" || a == "-xc-header")
+            && record["output"].is_string()
+        {
             generated.push(record["output"].as_str().unwrap().to_owned());
         } else {
             let file = Path::new(record["file"].as_str().unwrap())
@@ -148,10 +152,11 @@ static int chosen(void) { return 0; }
         .output()
         .unwrap();
     let resources = std::str::from_utf8(&resources.stdout).unwrap().trim();
-    let write_db = |explicit_language: bool, with_resource_dir: bool, log: &Path| {
+    let write_db = |plain: bool, with_resource_dir: bool, log: &Path| {
         let commands: Vec<_> = files
             .iter()
-            .map(|file| {
+            .enumerate()
+            .map(|(idx, file)| {
                 let cpp = !file.ends_with(".c");
                 let mut args = vec![if cpp { "clang++" } else { "clang" }];
                 if cpp {
@@ -163,8 +168,9 @@ static int chosen(void) { return 0; }
                 if with_resource_dir {
                     args.extend(["-resource-dir", resources]);
                 }
-                if explicit_language {
-                    args.extend(["-x", if cpp { "c++" } else { "c" }]);
+                let unique = format!("-U_ATLAS_TEST_NO_PCH_{idx}");
+                if plain {
+                    args.push(&unique);
                 }
                 args.extend(["-gen-cdb-fragment-path", log.to_str().unwrap(), "-c", file]);
                 json!({"directory": dir, "file": file, "arguments": args})
@@ -306,8 +312,7 @@ fn project(name: &str, files: &[(&str, String)]) -> PathBuf {
     dir
 }
 
-/// Builds `units` of `dir` (file, more arguments), each compiled as `clang++ -std=c++17 ...`:
-/// with `-x c++` when `plain`, so that none shares a PCH; in `jobs` processes when `jobs > 1`.
+/// Builds each file from its own directory. A unique unused -U keeps plain units separate.
 /// The compiles are recorded in `log`.
 fn build_units(
     dir: &Path,
@@ -317,14 +322,25 @@ fn build_units(
 ) -> anyhow::Result<atlas_cpp::Built> {
     let commands: Vec<_> = units
         .iter()
-        .map(|(file, more)| {
-            let mut args = vec!["clang++", "-std=c++17"];
+        .enumerate()
+        .map(|(idx, (file, more))| {
+            let path = dir.join(file);
+            let mut args = match more.first().copied() {
+                Some("clang" | "g++") => Vec::new(),
+                _ => vec!["clang++", "-std=c++17"],
+            };
             args.extend_from_slice(more);
+            let unique = format!("-U_ATLAS_TEST_NO_PCH_{idx}");
             if plain {
-                args.extend(["-x", "c++"]);
+                args.push(&unique);
             }
-            args.extend(["-gen-cdb-fragment-path", log.to_str().unwrap(), "-c", file]);
-            json!({"directory": dir, "file": file, "arguments": args})
+            args.extend([
+                "-gen-cdb-fragment-path",
+                log.to_str().unwrap(),
+                "-c",
+                path.to_str().unwrap(),
+            ]);
+            json!({"directory": path.parent(), "file": path, "arguments": args})
         })
         .collect();
     let db = dir.join("compile_commands.json");
@@ -357,6 +373,179 @@ fn build_units(
         ..Extra::default()
     };
     atlas_cpp::build_with(&options, &extra)
+}
+
+fn check_shared(
+    dir: &Path,
+    units: &[(&str, &[&str])],
+    shared: &[&str],
+    language: &str,
+    suffix: &str,
+) -> Value {
+    // On Windows the SDK and Clang both ship stddef.h. Check the default graph,
+    // then use the same Clang resource headers on both sides for dependency hashes.
+    let plain = build_units(dir, units, (true, 1, None), &dir.join("default-plain")).unwrap();
+    let actual = build_units(dir, units, (false, 1, None), &dir.join("default-pch")).unwrap();
+    assert_eq!(json!(actual.atlas), json!(plain.atlas));
+    let resource = atlas_cpp::parse::detect_resource_dir().unwrap();
+    let flags: Vec<_> = units
+        .iter()
+        .map(|(f, args)| {
+            let mut args = args.to_vec();
+            args.extend(["-resource-dir", resource.to_str().unwrap()]);
+            (*f, args)
+        })
+        .collect();
+    let units: Vec<_> = flags
+        .iter()
+        .map(|(f, args)| (*f, args.as_slice()))
+        .collect();
+    let plain_cache = Cache::open(&dir.join("plain-cache")).unwrap();
+    let cache = Cache::open(&dir.join("cache")).unwrap();
+    let plain_log = dir.join("plain-log");
+    let log = dir.join("log");
+    let plain = build_units(dir, &units, (true, 1, Some(&plain_cache)), &plain_log).unwrap();
+    let actual = build_units(dir, &units, (false, 2, Some(&cache)), &log).unwrap();
+    assert!(compiles(&plain_log).0.is_empty());
+    assert_eq!(actual.report.cache.as_ref().unwrap().stored, units.len());
+    assert_eq!(json!(actual.atlas), json!(plain.atlas));
+    let variants = cache_variants(&cache);
+    assert_eq!(variants, cache_variants(&plain_cache));
+    let (generated, consumers) = compiles(&log);
+    assert_eq!(generated.len(), 1, "{generated:?}");
+    assert!(generated[0].ends_with(suffix));
+    assert!(fs::read_dir(log).unwrap().any(|entry| {
+        let record = fs::read_to_string(entry.unwrap().path()).unwrap();
+        record.contains(language) && record.contains(suffix)
+    }));
+    for (file, _) in &units {
+        let name = Path::new(file).file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            consumers[&(name.to_owned(), false)].as_ref(),
+            shared.contains(file).then_some(&generated[0]),
+            "{file}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+    json!(variants)
+}
+
+#[test]
+fn cpp_driver_c_and_cc_share_pch_across_subdirs() {
+    let files = [
+        (
+            "sub_a/a.c",
+            "#include <cstddef>\nint a() { return sizeof(nullptr); }\n".into(),
+        ),
+        (
+            "sub_b/b.cc",
+            "#include <cstddef>\nint b() { return sizeof(nullptr); }\n".into(),
+        ),
+    ];
+    let dir = project("cpp-driver", &files);
+    let args: &[&str] = &["g++", "-std=c++17", "-I", dir.to_str().unwrap()];
+    let units = files.each_ref().map(|(f, _)| (*f, args));
+    check_shared(
+        &dir,
+        &units,
+        &["sub_a/a.c", "sub_b/b.cc"],
+        "-xc++-header",
+        "_0.pch",
+    );
+}
+
+#[test]
+fn c_units_share_system_pch() {
+    let files = [
+        (
+            "a.c",
+            "#include <stddef.h>\nsize_t a(void) { return 1; }\n".into(),
+        ),
+        (
+            "b.c",
+            "#include <stddef.h>\nsize_t b(void) { return 2; }\n".into(),
+        ),
+    ];
+    let dir = project("pure-c", &files);
+    let args: &[&str] = &["clang", "-std=c11"];
+    check_shared(
+        &dir,
+        &[("a.c", args), ("b.c", args)],
+        &["a.c", "b.c"],
+        "-xc-header",
+        "_0.pch",
+    );
+}
+
+#[test]
+fn verbatim_leading_prefix_pch_and_negative_guards() {
+    let common = r#"#ifndef COMMON_H
+#define COMMON_H
+#ifndef B
+#define B primary
+#endif
+static int primary() { return 1; }
+static int alt() { return 2; }
+static int chosen() { return B(); }
+#endif // COMMON_H
+"#;
+    let positive = |name| {
+        format!(
+            "/* license\n */ #include \"common.h\"\n#include \"detail.h\"\n#include \"repeat.h\"\nint {name}() {{ return detail() + repeated(); }}\n"
+        )
+    };
+    let files = [
+        ("inc/common.h", common.into()),
+        ("inc/detail.h", "#pragma once\nstatic int detail() { return chosen(); }\n".into()),
+        ("inc/repeat.h", "/* #pragma once */\nstatic int repeated() { return 3; }\n".into()),
+        ("a.cc", positive("a")),
+        ("b.cc", positive("b")),
+        ("c.cc", positive("c")),
+        ("macro.cc", "#define B alt\n#define WIN32_LEAN_AND_MEAN\n#define FD_SETSIZE 128\n#include \"common.h\"\nint macro() { return chosen(); }\n".into()),
+        ("linkage.cc", "extern \"C\" {\n#include \"common.h\"\n}\nint linkage() { return chosen(); }\n".into()),
+        ("unguarded.cc", "#include \"repeat.h\"\nint plain() { return repeated(); }\n".into()),
+    ];
+    let dir = project("prefix", &files);
+    let args: &[&str] = &["-Iinc"];
+    let units: Vec<_> = files[3..].iter().map(|(f, _)| (*f, args)).collect();
+    let variants = check_shared(
+        &dir,
+        &units,
+        &["a.cc", "b.cc", "c.cc"],
+        "-xc++-header",
+        "_p.pch",
+    );
+    assert!(variants["a.cc"]["deps"].to_string().contains("common.h"));
+    assert!(variants["macro.cc"]["tu"].to_string().contains("alt"));
+}
+
+#[test]
+fn repo_isystem_header_not_marked_external_only() {
+    let files = [
+        (
+            "inc/real.hpp",
+            "#pragma once\ninline int secret() { return 42; }\n".into(),
+        ),
+        (
+            "a.cc",
+            "#include <real.hpp>\nint a() { return secret(); }\n".into(),
+        ),
+        (
+            "b.cc",
+            "#include <real.hpp>\nint b() { return secret(); }\n".into(),
+        ),
+    ];
+    let dir = project("isystem", &files);
+    let args: &[&str] = &["-isystem", "inc"];
+    let variants = check_shared(
+        &dir,
+        &[("a.cc", args), ("b.cc", args)],
+        &["a.cc", "b.cc"],
+        "-xc++-header",
+        "_0.pch",
+    );
+    assert!(variants["a.cc"]["tu"].to_string().contains("secret"));
+    assert!(variants["b.cc"]["deps"].to_string().contains("real.hpp"));
 }
 
 /// Review P0: a group's second PCH serves units only after its first one does. Here the first
