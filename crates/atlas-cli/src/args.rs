@@ -141,6 +141,9 @@ pub(super) struct BuildArgs {
     /// 화면에 보일 저장소 이름. 기본은 폴더 이름
     #[arg(long)]
     pub(super) name: Option<String>,
+    /// 외부 커맨드가 없는 라이브러리로 색인 (cmd_none을 경고로 낮춤)
+    #[arg(long)]
+    pub(super) library: bool,
     /// 수치 보고서를 JSON으로 함께 쓸 파일
     #[arg(long)]
     pub(super) report: Option<PathBuf>,

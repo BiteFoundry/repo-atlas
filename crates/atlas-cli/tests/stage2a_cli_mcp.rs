@@ -469,6 +469,61 @@ fn run(args: &[&std::ffi::OsStr]) -> Output {
     Command::new(BIN).args(args).output().unwrap()
 }
 
+#[test]
+fn commandless_cpp_library_builds_validates_packs_and_serves_smells() {
+    if let Err(e) = atlas_cpp::libclang_available() {
+        eprintln!("SKIP: libclang: {e}");
+        return;
+    }
+    let dir = tmp("library");
+    let file = dir.join("lib.cpp");
+    std::fs::write(
+        &file,
+        "int leaf() { return 1; }\nint api() { return leaf(); }\n",
+    )
+    .unwrap();
+    write_json(
+        &dir.join("compile_commands.json"),
+        &json!([{"directory": dir, "file": file, "arguments": ["clang++", "-c", file]}]),
+    );
+    let cli = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        text(&out.stdout)
+    };
+    cli(&["build", ".", "--lang", "cpp", "--library", "--no-ir"]);
+    let path = dir.join("atlas-data.json");
+    let atlas: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(atlas["repo"]["library"], true);
+    assert_eq!(atlas["base"]["commands"], json!([]));
+    assert_eq!(atlas["base"]["functions"].as_array().unwrap().len(), 2);
+    assert!(cli(&["validate", "atlas-data.json"]).contains("cmd_none"));
+    cli(&["pack", "atlas-data.json", "--out", "library.html"]);
+    let html = std::fs::read_to_string(dir.join("library.html")).unwrap();
+    assert!(html.contains("id=\"atlas-data\""));
+
+    let (mut server, _) = Server::start(&path, None);
+    let smells = server.tool("atlas_smells", json!({}));
+    assert_eq!(smells["counts"]["unreached"], 0, "{smells}");
+    server.finish();
+
+    cli(&[
+        "update",
+        "atlas-data.json",
+        ".",
+        "--out",
+        "delta.json",
+        "--no-ir",
+    ]);
+    std::fs::write(dir.join("atlas.toml"), "[repo]\nlibrary = true\n").unwrap();
+    cli(&["build", ".", "--lang", "cpp", "--no-ir"]);
+    assert!(cli(&["validate", "atlas-data.json"]).contains("cmd_none"));
+}
+
 /// `update` after one file of a two-unit C++ repository changed: the delta file, the cache
 /// numbers, the warning for a listed file the index does not have, and `mcp --delta` reading it.
 #[test]

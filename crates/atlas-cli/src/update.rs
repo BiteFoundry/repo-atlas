@@ -148,7 +148,7 @@ fn cpp_head(a: &mut UpdateArgs, base: &atlas_model::Atlas) -> anyhow::Result<atl
                 example: None,
                 version: None,
                 lang: None,
-                library: None,
+                library: base.repo.library,
             },
             commit: crate::head_commit(&a.repo),
             config: &config,

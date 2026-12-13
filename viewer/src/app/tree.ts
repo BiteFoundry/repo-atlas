@@ -91,7 +91,12 @@ export function renderTree(): void {
   firstSeen.clear();
   firstInContext.clear();
   const t = tree(); t.innerHTML = '';
-  const root = makeNode(snap().CMD[cur()].root, 1, null, [], null);
+  const cmd = snap().CMD[cur()];
+  if (!cmd) {
+    t.textContent = tr('외부 커맨드가 없습니다. 검색이나 그래프 지도로 함수를 찾아보세요.', 'No external commands. Find functions using search or the repository graph.');
+    return;
+  }
+  const root = makeNode(cmd.root, 1, null, [], null);
   t.appendChild(root); if (expandDepth > 1) expand(root, true);
 }
 

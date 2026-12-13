@@ -69,6 +69,7 @@ function Barcode(p: { cls: string; ratio: number; bars: number; w: number; title
 export function Catalog(): JSX.Element {
   return <>{(() => {
     const S = snap(), list = catalogGroups(S, filter());
+    if (!S.CMDS.length) return <p class="empty">{tr('외부 커맨드가 없습니다.', 'No external commands.')}</p>;
     if (!list.length) return <p class="empty">{tr('맞는 커맨드가 없습니다.', 'No matching commands.')}</p>;
     // in the order drawn; a long list draws its top first
     const order = list.flatMap(([, cs]) => cs), place = new Map(order.map((c, i) => [c, i]));
@@ -85,7 +86,9 @@ export function Catalog(): JSX.Element {
 
 export function Head(): JSX.Element {
   return <>{(() => {
-    const S = snap(), c = S.CMD[cur()], sm = ENG.summary(S, c.id), byCrate: Record<string, number> = Object.fromEntries(sm.crates), bounds = sm.bounds;
+    const S = snap(), c = S.CMD[cur()];
+    if (!c) return <div class="ctitle"><h1>{ctx().DATA.repo.name} · {tr('전체 저장소', 'Repository')}</h1></div>;
+    const sm = ENG.summary(S, c.id), byCrate: Record<string, number> = Object.fromEntries(sm.crates), bounds = sm.bounds;
     const reached = ENG.cmdStats(S, [c.id]).get(c.id) as { n: number };
     const x = impactOf(c.id);
     return <>
@@ -130,7 +133,7 @@ export function Inspector(): JSX.Element {
     const id = inspected();
     if (!id) return null;
     const S = snap(), F = S.F, f = F[id], kin = kinship(id), reach = new Set(kin.map(k => k.c.id));
-    const un = S.CMDS.filter(c => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
+    const un = S.CMDS.filter(c => !reach.has(c.id)), c0 = S.CMD[cur()], p = c0 && pathTo(c0.id, id);
     const callers = callersOf(id), callees = S.E[id] || [], isHandler = S.CMDS.some(c => c.root === id);
     // a function many commands reach lists them all; the rows past the panel's height come later,
     // once clicks have stopped for a moment (drawing them took the processor from the next click)
@@ -140,7 +143,7 @@ export function Inspector(): JSX.Element {
       <section><h2><FnName n={f.name} /></h2><span class="loc">{f.file}:{f.line}<FileBadge path={f.file} /></span><div><CrateChip cr={f.cr} /></div>{f.lt ? <p class="libt">{tr('라이브러리가 부르는 구현: ', 'Library-called impl: ')}<span class="mono">{f.lt}</span></p> : null}<p>{f.sum}</p>{docRest(f) ? <p class="explain">{docRest(f)}</p> : null}{f.note ? <p class="note">{f.note}</p> : null}</section>
       <DiffSection f={f} />
       <ChartSection id={id} />
-      <section><h3 class="sh"><span>{tr('커맨드와의 촌수', 'Command Distance')}</span><span>{kin.length}</span></h3>
+      {c0 && <><section><h3 class="sh"><span>{tr('커맨드와의 촌수', 'Command Distance')}</span><span>{kin.length}</span></h3>
         {kin.length ? <div class="kin"><For each={kin.slice(0, kinShown())}>{k => <button type="button" data-reveal={k.c.id} onClick={() => { reveal(k.c.id, id, true); focusIfGraph(); }}><span class="c"><span class={'verb ' + k.c.verb}>{k.c.verb}</span><span>{k.c.label}{(t => t ? <small class="tg"> · {t}</small> : null)(cmdTarget(S, k.c))}</span></span>
           <span class="chon">{hopLabel(k.d)[0]}<small>{hopLabel(k.d)[1]}</small></span>
           {k.ind ? <span class="dir i">{tr('간접 · ', 'Indirect · ')}{k.via.join(', ')}</span> : <span class="dir d">{tr('직접', 'Direct')}</span>}</button>}</For></div> : <NoKin id={id} />}
@@ -152,7 +155,7 @@ export function Inspector(): JSX.Element {
           const ind = !!(s.e && ENG.INDIRECT.has(s.e.k));
           return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind && s.e ? s.e.via || '⇢' : '→'}</span> : null}<button type="button" data-go={s.id} onClick={() => { reveal(cur(), s.id, true); focusIfGraph(); }}><FnName n={F[s.id].name} /></button></>;
         })}</div> : <p class="empty">{tr('현재 커맨드에서는 이 함수에 닿지 않습니다.', 'Unreachable from the current command.')}</p>}
-      </section>
+      </section></>}
       <section>
         <details class="fold" open={callers.length <= 12}><summary><span>{tr('호출하는 곳', 'Callers')}</span><span>{callers.length}</span></summary>
           <div class="links">{callers.length ? callers.map(c => link(c.id, c.e)) : <span class="empty">{f.lt ? tr('없음. 라이브러리 코드가 부릅니다.', 'None. Called by external library code.') : isHandler ? tr('없음. 외부 커맨드의 핸들러입니다.', 'None. Entry handler for an external command.') : tr('없음. 공개 그래프 안에 호출자가 없습니다.', 'None in the public call graph.')}</span>}</div>
