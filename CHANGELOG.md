@@ -2,6 +2,37 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.8 (2026-12-13)
+
+사내 make 래퍼·C++ 드라이버 `.c` 컴파일·커맨드 없는 라이브러리·Perforce 및 대규모 분할 색인 실사용자 피드백 6건을 반영한 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. `repo.library` 선택 필드를 추가(additive-optional, 없으면 생략되어 기존 데이터와 바이트 동치). `repo.library: true`인 데이터를 읽고 검증하려면 `v0.3.8` 이상이 필요함
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지
+- **묶은 형식(`packed`)**: 판 **4 유지** (`viewer/dist/` 재빌드 포함)
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.8`**으로 동기화
+
+### 주요 변경 사항
+
+- **C++ 드라이버 `.c` 자동 C++ 파싱 및 `[cpp] force_cpp` (`crates/atlas-cpp`)**:
+  - 기존 `compile_commands.json`의 앞단 래퍼(`env`, `FOO=bar`, `ccache`, `sccache`, `distcc`, `libtool --mode=…`)를 제거해 실제 컴파일러를 식별하고 여분 토큰으로 인한 `CXError`를 방지
+  - 명령에 명시적 `-x`가 없고 `.c` 파일을 `g++`·`c++`·`clang++`(접두사/버전 접미사 포함) 또는 `--driver-mode=g++`로 컴파일할 때 `-x c++`를 자동 주입 (`clang++ --driver-mode=cl`의 기본 C 입력은 `-x c`로 보존)
+  - 비표준 사내 드라이버용 `atlas.toml` `[cpp] force_cpp = true` 추가 (`-fno-delayed-template-parsing`, 리소스 디렉터리·VFS C++ 표본 프로브까지 일관 적용)
+- **`cdb generate --dir-marker` 및 디렉터리 이동 미감지 경고 (`crates/atlas-cpp`, `crates/atlas-cli`)**:
+  - `repo-atlas cdb generate --dir-marker <REGEX>` 추가: 캡처 그룹 1에서 따옴표를 제거한 뒤 `--cwd`(기본 `<root>`) 기준 상대 경로로 작업 디렉터리를 추적
+  - `GenerateReport`에 `dirChanges`와 조건부 `warnings`를 추가해 디렉터리 이동 표시가 0건인 상대 경로 로그에 stderr 경고를 출력
+- **실패 번역 단위(`failedUnits`) clang 진단 및 비율 요약 (`crates/atlas-cpp`)**:
+  - `libclang` 파싱 실패 시 `failedUnits`에 유효 언어(`lang`), 컴파일 DB 드라이버(`driver`), 그리고 `clang -fsyntax-only`의 첫 `error:`/`fatal error:` 줄을 함께 기록
+  - `build` 텍스트 요약에 실패 비율과 처음 5건(초과 시 생략 건수 및 `--report` 안내)을 표시
+- **라이브러리 모드 (`--library` / `[repo] library = true`) 및 HTML 뷰어 빈 커맨드 대응 (`atlas-model`, `atlas-engine`, `atlas-cli`, `viewer/`)**:
+  - 외부 커맨드가 없는 라이브러리 색인 시 `cmd_none`을 `ERROR` 대신 `WARN`으로 낮춰 `build`(종료 코드 0)·`pack`·`mcp`·`update`가 정상 동작하도록 지원
+  - `repo.library == true`이고 커맨드가 0개일 때 `atlas_smells`에서 무의미한 `unreached` 스멜을 생략
+  - 오프라인 HTML 뷰어가 커맨드 0개 데이터를 크래시 없이 전체 지도(`all`)·검색·인스펙터로 열도록 수정하고 `viewer/dist/` 재빌드
+- **문서 보강 (`docs/BUILD-GUIDE.md`, `docs/DATA-SCHEMA.md`, `npm/repo-atlas/README.md`)**:
+  - Perforce(비-git VCS) 지원 범위 및 `ingest-history --format p4|json` 스키마·예시 정리
+  - 대규모 분할 색인(`--shard K/N`), 타 경로 워크스페이스 간 캐시 공유 조건, 스파스 뷰(`--symlinks keep` + `--include-root`), `gate --max-unit-errors`, 수동 진입점(`[[commands]]`, `[[cpp.command_registrars]]`) 가이드 보강
+
 ## v0.3.7 (2026-12-13)
 
 AlmaLinux 8 / RHEL 8(`glibc 2.28`) 지원을 위한 Linux 릴리스 빌드 타깃 하향 및 자동 검증 파이프라인을 추가한 패치 릴리스.

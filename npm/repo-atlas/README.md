@@ -22,8 +22,11 @@ npx -y -p @bitefoundry/repo-atlas atlas-harness --help
 ### 1. Build a repository map & view it
 
 ```bash
-# Index + extract + validate
+# Index + extract + validate (add --library for commandless libraries)
 repo-atlas build /path/to/repo --out myrepo.json --report myrepo.report.json
+
+# Generate compile_commands.json from make / custom make-wrapper logs
+repo-atlas cdb generate /path/to/repo --log make.log --dir-marker 'Making (\S+)' --out compile_commands.json
 
 # Pack into a single offline HTML file
 repo-atlas pack myrepo.json --out myrepo.html
