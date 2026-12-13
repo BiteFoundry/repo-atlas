@@ -2,6 +2,30 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.9 (2026-12-13)
+
+C/C++ 콜드 색인에서 PCH 공유 범위 확대(언어/서브디렉터리 정규화, 순수 C PCH, 선두 공통 `#include` Prefix PCH)와 `libclang` AST 횡단 최적화를 적용한 패치 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지
+- **묶은 형식(`packed`)**: 판 **4 유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.9`**으로 동기화하고 삭제된 `SpaceGrotesk-latin.woff2` 참조를 `desktop/build.rs`에서 정리
+
+### 주요 변경 사항
+
+- **PCH 언어·서브디렉터리 정규화 및 순수 C PCH (`crates/atlas-cpp`)**:
+  - `-x c++`/`-x c` 플래그가 붙은 번역 단위도 PCH 그룹에서 제외하지 않고 언어별(`-x c++-header` / `-x c-header`)로 공유하도록 개선
+  - `-isystem`/`-iquote`/`-idirafter` 붙임 인자를 정규화하고, 상대 경로 인자가 남지 않은 경우 `directory`가 다른 서브디렉터리 번역 단위끼리도 같은 PCH를 공유하도록 개선 (`-x c++` + 59개 서브디렉터리 RocksDB 기준 `libclang` 1.59× / wall 1.24× 단축)
+  - `-idirafter` 검색 경로 반영 및 `Scope` 경로 기반 `is_in_scope` 판정으로 `-isystem`으로 들어온 저장소 헤더를 외부 전용 PCH로 오판하지 않도록 보강
+  - Windows MSVC 환경(`-resource-dir` 미지정)에서 `windows.h`/`intrin.h` 없이 소형 libc 헤더만 담긴 C System PCH가 Clang `<intrin.h>` 파싱 비용을 유발하지 않도록 가드 추가
+- **선두 공통 `#include` Prefix PCH (`crates/atlas-cpp`)**:
+  - 번역 단위 선두에 주석·공백 외 선행 컨텍스트 변경 없이 반복되는 guarded(`#pragma once` 또는 전 파일 `#ifndef` 가드) 프로젝트/시스템 헤더 접두사를 verbatim 공유 PCH로 자동 생성
+- **`libclang` 횡단 및 외부 C PCH 선언 스킵 (`crates/atlas-cpp`)**:
+  - 순수 C 외부-only PCH에 `excludeDeclarationsFromPCH`를 적용해 대형 시스템 헤더(`<windows.h>` 등)의 횡단·역직렬화 비용을 제거 (128 TU `<windows.h>` 기준 wall 3.65×, `libclang` 28.45×, `walk` 20.60× 단축)
+  - `root.visit_children` 단계에서 비-컨테이너 외부 시스템 선언을 1패스로 선제 필터링해 후처리 패스(`walk`/`indirect`/`tests_api`/`tcl`/`py`/`http`) 비용 절감 (`libgit2` 후처리 1.54×, RocksDB IR ON 후처리 1.11× 단축)
+
 ## v0.3.8 (2026-12-13)
 
 사내 make 래퍼·C++ 드라이버 `.c` 컴파일·커맨드 없는 라이브러리·Perforce 및 대규모 분할 색인 실사용자 피드백 6건을 반영한 릴리스.

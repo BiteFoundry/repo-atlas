@@ -11,7 +11,6 @@ fn main() {
         "viewer/dist/app.js",
         "viewer/dist/atlas.wasm",
         "vendor/fonts/JetBrainsMono-latin.woff2",
-        "vendor/fonts/SpaceGrotesk-latin.woff2",
         "crates/atlas-pack/src/lib.rs",
     ] {
         let path = root.join(p);
