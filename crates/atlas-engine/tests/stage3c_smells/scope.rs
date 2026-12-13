@@ -253,6 +253,23 @@ fn mixed() -> Atlas {
 }
 
 #[test]
+fn only_commandless_libraries_skip_unreached() {
+    let mut a = mixed();
+    assert!(a.base.commands.is_empty());
+    let counts = |a: &Atlas| run(a, &SmellOptions::default()).counts;
+    let mut expected = counts(&a);
+    a.repo.library = Some(false);
+    assert_eq!(counts(&a), expected);
+    a.repo.library = Some(true);
+    assert_eq!(expected.insert("unreached".into(), 0), Some(21));
+    assert_eq!(counts(&a), expected);
+
+    let mut with_commands = reach_atlas(true, true);
+    with_commands.repo.library = Some(true);
+    assert_eq!(counts(&with_commands)["unreached"], 2);
+}
+
+#[test]
 fn counts_name_all_eight_kinds_and_items_come_most_severe_first() {
     let a = mixed();
     let all = run(&a, &SmellOptions::default());

@@ -191,6 +191,7 @@ fn probes_rustc_host_and_cargo_config_target() {
         dir: dir.clone(),
         scip: None,
         name: None,
+        library: false,
         rust_analyzer: None,
         config: None,
         commits: None,
