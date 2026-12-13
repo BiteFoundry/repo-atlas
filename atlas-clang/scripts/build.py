@@ -1,26 +1,19 @@
 #!/usr/bin/env python3
 """Build libatlas_clang (libclang + single-pass IR & in-process PCH) from llvmorg-21.1.8."""
 
+from __future__ import annotations
+
 import argparse
 import os
 import platform
 import shutil
 import subprocess
-import sys
 import tarfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ATLAS_CLANG_DIR = REPO_ROOT / "atlas-clang"
 SRC_DIR = ATLAS_CLANG_DIR / "src"
-
-PATCHED_FILES = [
-    "clang/include/clang/Frontend/ASTUnit.h",
-    "clang/lib/Frontend/ASTUnit.cpp",
-    "clang/tools/libclang/CMakeLists.txt",
-    "clang/tools/libclang/CIndex.cpp",
-    "clang/tools/libclang/libclang.map",
-]
 
 COPIED_SOURCES = [
     "AtlasExt.h",
@@ -52,13 +45,7 @@ def git_head_text(llvm_src: Path, rel: str) -> str:
     return out.replace("\r\n", "\n")
 
 
-def apply_patches(llvm_src: Path) -> None:
-    libclang_dir = llvm_src / "clang" / "tools" / "libclang"
-    for name in COPIED_SOURCES:
-        src = (SRC_DIR / name).read_text(encoding="utf-8")
-        write_if_changed(libclang_dir / name, src)
-
-    # 1. ASTUnit.h: forward-declare CodeGenOptions, add hook + getCodeGenOpts().
+def patch_ast_unit(llvm_src: Path) -> None:
     rel = "clang/include/clang/Frontend/ASTUnit.h"
     text = git_head_text(llvm_src, rel)
     text = patch_text(
@@ -79,7 +66,6 @@ def apply_patches(llvm_src: Path) -> None:
     )
     write_if_changed(llvm_src / rel, text)
 
-    # 2. ASTUnit.cpp: hook implementation + MultiplexConsumer in TopLevelDeclTrackerAction.
     rel = "clang/lib/Frontend/ASTUnit.cpp"
     text = git_head_text(llvm_src, rel)
     text = patch_text(
@@ -123,7 +109,8 @@ def apply_patches(llvm_src: Path) -> None:
     )
     write_if_changed(llvm_src / rel, text)
 
-    # 3. clang/tools/libclang/CMakeLists.txt: add AtlasExt.cpp, UnitIrEmitter.cpp, clangCodeGen.
+
+def patch_libclang(llvm_src: Path) -> None:
     rel = "clang/tools/libclang/CMakeLists.txt"
     text = git_head_text(llvm_src, rel)
     text = patch_text(
@@ -140,7 +127,6 @@ def apply_patches(llvm_src: Path) -> None:
     )
     write_if_changed(llvm_src / rel, text)
 
-    # 4. CIndex.cpp: notify AtlasExt on TU creation and disposal.
     rel = "clang/tools/libclang/CIndex.cpp"
     text = git_head_text(llvm_src, rel)
     text = patch_text(
@@ -173,7 +159,6 @@ def apply_patches(llvm_src: Path) -> None:
     )
     write_if_changed(llvm_src / rel, text)
 
-    # 5. libclang.map: export ATLAS_1 symbols on Linux/macOS.
     rel = "clang/tools/libclang/libclang.map"
     map_text = git_head_text(llvm_src, rel)
     if "ATLAS_1 {" not in map_text:
@@ -191,47 +176,76 @@ def apply_patches(llvm_src: Path) -> None:
     write_if_changed(llvm_src / rel, map_text)
 
 
-def stage_output(build_dir: Path, out_dir: Path, is_windows: bool) -> None:
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+def apply_patches(llvm_src: Path) -> None:
+    libclang_dir = llvm_src / "clang" / "tools" / "libclang"
+    for name in COPIED_SOURCES:
+        src = (SRC_DIR / name).read_text(encoding="utf-8")
+        write_if_changed(libclang_dir / name, src)
+    patch_ast_unit(llvm_src)
+    patch_libclang(llvm_src)
 
+
+def postprocess_unix_binary(main_bin: Path, dst_name: str) -> None:
+    if dst_name == "libclang.so":
+        strip_tool = shutil.which("llvm-strip") or shutil.which("strip")
+        if strip_tool:
+            subprocess.run([strip_tool, "--strip-unneeded", str(main_bin)], check=False)
+        return
+    if dst_name == "libclang.dylib":
+        if shutil.which("install_name_tool"):
+            subprocess.run(["install_name_tool", "-id", "@rpath/libclang.dylib", str(main_bin)], check=True)
+        if shutil.which("codesign"):
+            subprocess.run(["codesign", "--force", "--sign", "-", str(main_bin)], check=True)
+
+
+def stage_binary(build_dir: Path, out_dir: Path, is_windows: bool) -> Path:
     if is_windows:
         dll = build_dir / "bin" / "libclang.dll"
         if not dll.is_file():
             raise RuntimeError(f"Expected {dll} not found")
         (out_dir / "bin").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(dll, out_dir / "bin" / "libclang.dll")
         main_bin = out_dir / "bin" / "libclang.dll"
-    else:
-        lib_dir = build_dir / "lib"
-        candidates = sorted(
-            [p for p in lib_dir.glob("libclang.so*") if not p.is_symlink()]
-            + [p for p in lib_dir.glob("libclang*.dylib") if not p.is_symlink()],
-            key=lambda p: p.stat().st_size,
-            reverse=True,
-        )
-        if not candidates:
-            raise RuntimeError(f"No built libclang shared library found in {lib_dir}")
-        src_lib = candidates[0]
-        dst_name = "libclang.dylib" if src_lib.suffix == ".dylib" else "libclang.so"
-        (out_dir / "lib").mkdir(parents=True, exist_ok=True)
-        main_bin = out_dir / "lib" / dst_name
-        shutil.copy2(src_lib, main_bin)
-        if dst_name == "libclang.so" and shutil.which("strip"):
-            subprocess.run(["strip", "--strip-unneeded", str(main_bin)], check=False)
+        shutil.copy2(dll, main_bin)
+        return main_bin
 
-    # Copy bundled Clang resource headers (lib/clang/21/include).
+    lib_dir = build_dir / "lib"
+    candidates = sorted(
+        [p for p in lib_dir.glob("libclang.so*") if not p.is_symlink()]
+        + [p for p in lib_dir.glob("libclang*.dylib") if not p.is_symlink()],
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    if not candidates:
+        raise RuntimeError(f"No built libclang shared library found in {lib_dir}")
+    src_lib = candidates[0]
+    dst_name = "libclang.dylib" if src_lib.suffix == ".dylib" else "libclang.so"
+    (out_dir / "lib").mkdir(parents=True, exist_ok=True)
+    main_bin = out_dir / "lib" / dst_name
+    shutil.copy2(src_lib, main_bin)
+    postprocess_unix_binary(main_bin, dst_name)
+    return main_bin
+
+
+def stage_output(llvm_src: Path, build_dir: Path, out_dir: Path, is_windows: bool, archive: Path | None) -> None:
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    main_bin = stage_binary(build_dir, out_dir, is_windows)
     res_roots = sorted((build_dir / "lib" / "clang").glob("*/include"))
     if not res_roots:
         raise RuntimeError(f"No Clang resource headers found under {build_dir / 'lib' / 'clang'}")
     res_inc = res_roots[0]
     ver_name = res_inc.parent.name
-    dst_inc = out_dir / "lib" / "clang" / ver_name / "include"
-    shutil.copytree(res_inc, dst_inc)
+    shutil.copytree(res_inc, out_dir / "lib" / "clang" / ver_name / "include")
+
+    llvm_license = llvm_src / "llvm" / "LICENSE.TXT"
+    if llvm_license.is_file():
+        shutil.copy2(llvm_license, out_dir / "LLVM-LICENSE.txt")
 
     size_mb = main_bin.stat().st_size / (1024 * 1024)
-    tar_path = out_dir.parent / f"{out_dir.name}.tar.gz"
+    tar_path = archive if archive is not None else out_dir.parent / f"{out_dir.name}.tar.gz"
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(tar_path, "w:gz", compresslevel=6) as tf:
         tf.add(out_dir, arcname=".")
     tar_mb = tar_path.stat().st_size / (1024 * 1024)
@@ -249,24 +263,72 @@ def default_target_triple() -> str:
     return "aarch64-unknown-linux-gnu" if is_arm64 else "x86_64-unknown-linux-gnu"
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--llvm-src", required=True, type=Path)
-    ap.add_argument("--build-dir", required=True, type=Path)
-    ap.add_argument("--out-dir", required=True, type=Path)
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
-    ap.add_argument("--target-triple", default=default_target_triple())
-    ap.add_argument("--static-crt", action="store_true")
-    ap.add_argument("--skip-patch", action="store_true")
-    ap.add_argument("--reconfigure", action="store_true")
-    ap.add_argument("--configure-only", action="store_true")
-    args = ap.parse_args()
+def append_windows_flags(cmake_args: list[str], args: argparse.Namespace) -> None:
+    cmake_args += [
+        "-DCMAKE_C_COMPILER=clang-cl",
+        "-DCMAKE_CXX_COMPILER=clang-cl",
+        "-DCMAKE_LINKER=lld-link",
+        "-DLLVM_USE_CRT_RELEASE=MT",
+    ]
+    if args.static_crt:
+        cmake_args.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded")
+    if args.target_triple.startswith("aarch64") and platform.machine().lower() not in ("arm64", "aarch64"):
+        cmake_args += [
+            "-DCMAKE_SYSTEM_NAME=Windows",
+            "-DCMAKE_SYSTEM_PROCESSOR=ARM64",
+            f"-DCMAKE_C_COMPILER_TARGET={args.target_triple}",
+            f"-DCMAKE_CXX_COMPILER_TARGET={args.target_triple}",
+            "-DCMAKE_EXE_LINKER_FLAGS=/machine:arm64",
+            "-DCMAKE_SHARED_LINKER_FLAGS=/machine:arm64",
+        ]
 
-    is_windows = platform.system() == "Windows"
-    if not args.skip_patch:
-        print("Applying minimal AtlasExt patches to llvm-project ...", flush=True)
-        apply_patches(args.llvm_src)
 
+def append_linux_flags(cmake_args: list[str], args: argparse.Namespace) -> None:
+    c_flags = ["-ffunction-sections", "-fdata-sections"]
+    exe_link_flags: list[str] = []
+    shared_link_flags = ["-Wl,--gc-sections"]
+    if args.static_crt:
+        shared_link_flags += ["-static-libstdc++", "-static-libgcc", "-Wl,--exclude-libs,ALL"]
+    if args.use_lld:
+        cmake_args.append("-DLLVM_USE_LINKER=lld")
+        exe_link_flags.append("-fuse-ld=lld")
+        shared_link_flags.append("-fuse-ld=lld")
+    if args.sysroot:
+        sysroot = str(args.sysroot.resolve())
+        proc = "aarch64" if args.target_triple.startswith("aarch64") else "x86_64"
+        cmake_args += [
+            "-DCMAKE_SYSTEM_NAME=Linux",
+            f"-DCMAKE_SYSTEM_PROCESSOR={proc}",
+            "-DCMAKE_C_COMPILER=clang",
+            "-DCMAKE_CXX_COMPILER=clang++",
+            f"-DCMAKE_SYSROOT={sysroot}",
+            f"-DCMAKE_C_COMPILER_TARGET={args.target_triple}",
+            f"-DCMAKE_CXX_COMPILER_TARGET={args.target_triple}",
+        ]
+        if args.gcc_install_dir:
+            gcc_flag = f"--gcc-install-dir={args.gcc_install_dir.resolve()}"
+            c_flags.append(gcc_flag)
+            exe_link_flags.append(gcc_flag)
+            shared_link_flags.append(gcc_flag)
+    flag_str = " ".join(c_flags)
+    cmake_args += [
+        f"-DCMAKE_C_FLAGS={flag_str}",
+        f"-DCMAKE_CXX_FLAGS={flag_str}",
+        f"-DCMAKE_SHARED_LINKER_FLAGS={' '.join(shared_link_flags)}",
+    ]
+    if exe_link_flags:
+        cmake_args.append(f"-DCMAKE_EXE_LINKER_FLAGS={' '.join(exe_link_flags)}")
+
+
+def append_macos_flags(cmake_args: list[str], args: argparse.Namespace) -> None:
+    arch = args.osx_arch or ("x86_64" if args.target_triple.startswith("x86_64") else "arm64")
+    cmake_args += [
+        f"-DCMAKE_OSX_ARCHITECTURES={arch}",
+        f"-DCMAKE_OSX_DEPLOYMENT_TARGET={args.osx_deployment_target}",
+    ]
+
+
+def build_cmake_args(args: argparse.Namespace, sys_name: str) -> list[str]:
     cmake_args = [
         "cmake",
         "-G", "Ninja",
@@ -276,7 +338,9 @@ def main() -> None:
         "-DLLVM_ENABLE_PROJECTS=clang",
         "-DLLVM_TARGETS_TO_BUILD=",
         f"-DLLVM_DEFAULT_TARGET_TRIPLE={args.target_triple}",
+        f"-DLLVM_HOST_TRIPLE={args.target_triple}",
         "-DBUILD_SHARED_LIBS=OFF",
+        "-DLLVM_ENABLE_ASSERTIONS=OFF",
         "-DLLVM_INCLUDE_TESTS=OFF",
         "-DLLVM_INCLUDE_EXAMPLES=OFF",
         "-DLLVM_INCLUDE_BENCHMARKS=OFF",
@@ -294,34 +358,73 @@ def main() -> None:
         "-DLLVM_ENABLE_LIBEDIT=OFF",
         "-DLLVM_ENABLE_CURL=OFF",
     ]
-    if is_windows:
+    if args.lto:
+        cmake_args.append("-DLLVM_ENABLE_LTO=Thin")
+    if args.native_tool_dir:
+        exe = ".exe" if sys_name == "Windows" else ""
+        ndir = args.native_tool_dir.resolve()
         cmake_args += [
-            "-DCMAKE_C_COMPILER=clang-cl",
-            "-DCMAKE_CXX_COMPILER=clang-cl",
-            "-DCMAKE_LINKER=lld-link",
-            "-DLLVM_USE_CRT_RELEASE=MT",
+            f"-DLLVM_NATIVE_TOOL_DIR={ndir}",
+            f"-DLLVM_TABLEGEN={ndir / f'llvm-tblgen{exe}'}",
+            f"-DCLANG_TABLEGEN={ndir / f'clang-tblgen{exe}'}",
         ]
-        if args.static_crt:
-            cmake_args.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded")
-    elif platform.system() == "Linux":
-        cmake_args += [
-            "-DCMAKE_C_FLAGS=-ffunction-sections -fdata-sections",
-            "-DCMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections",
-            "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--gc-sections",
-        ]
+    if sys_name == "Windows":
+        append_windows_flags(cmake_args, args)
+    elif sys_name == "Linux":
+        append_linux_flags(cmake_args, args)
+    elif sys_name == "Darwin":
+        append_macos_flags(cmake_args, args)
+    return cmake_args
 
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--llvm-src", required=True, type=Path)
+    ap.add_argument("--build-dir", required=True, type=Path)
+    ap.add_argument("--out-dir", type=Path)
+    ap.add_argument("--archive", type=Path)
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
+    ap.add_argument("--target-triple", default=default_target_triple())
+    ap.add_argument("--static-crt", action="store_true")
+    ap.add_argument("--lto", action="store_true")
+    ap.add_argument("--use-lld", action="store_true")
+    ap.add_argument("--sysroot", type=Path)
+    ap.add_argument("--gcc-install-dir", type=Path)
+    ap.add_argument("--osx-arch", choices=["arm64", "x86_64"])
+    ap.add_argument("--osx-deployment-target", default="11.0")
+    ap.add_argument("--native-tool-dir", type=Path)
+    ap.add_argument("--tblgen-only", action="store_true")
+    ap.add_argument("--skip-patch", action="store_true")
+    ap.add_argument("--reconfigure", action="store_true")
+    ap.add_argument("--configure-only", action="store_true")
+    return ap.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if not args.tblgen_only and not args.configure_only and not args.out_dir:
+        raise SystemExit("--out-dir is required unless --tblgen-only or --configure-only is set")
+
+    sys_name = platform.system()
+    if not args.skip_patch:
+        print("Applying minimal AtlasExt patches to llvm-project ...", flush=True)
+        apply_patches(args.llvm_src)
+
+    cmake_args = build_cmake_args(args, sys_name)
     if args.reconfigure or not (args.build_dir / "build.ninja").is_file():
         print("Configuring CMake ...", flush=True)
         subprocess.run(cmake_args, check=True)
     if args.configure_only:
         return
 
-    print(f"Building libclang + clang-resource-headers with -j {args.jobs} ...", flush=True)
+    targets = ["llvm-min-tblgen", "llvm-tblgen", "clang-tblgen"] if args.tblgen_only else ["libclang", "clang-resource-headers"]
+    print(f"Building {' + '.join(targets)} with -j {args.jobs} ...", flush=True)
     subprocess.run(
-        ["cmake", "--build", str(args.build_dir), "--target", "libclang", "clang-resource-headers", "-j", str(args.jobs)],
+        ["cmake", "--build", str(args.build_dir), "--target", *targets, "-j", str(args.jobs)],
         check=True,
     )
-    stage_output(args.build_dir, args.out_dir, is_windows)
+    if not args.tblgen_only:
+        stage_output(args.llvm_src, args.build_dir, args.out_dir, sys_name == "Windows", args.archive)
 
 
 if __name__ == "__main__":

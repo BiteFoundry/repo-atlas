@@ -9,10 +9,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SCOPE = '@bitefoundry';
-const REPO_URL = 'git+https://github.com/bitefoundry/repo-atlas.git';
-const HOMEPAGE = 'https://github.com/bitefoundry/repo-atlas';
-const LICENSE_FIELD = 'SEE LICENSE IN LICENSE';
+export const SCOPE = '@bitefoundry';
+export const REPO_URL = 'git+https://github.com/bitefoundry/repo-atlas.git';
+export const HOMEPAGE = 'https://github.com/bitefoundry/repo-atlas';
+export const LICENSE_FIELD = 'SEE LICENSE IN LICENSE';
 const BINS = ['repo-atlas', 'atlas-harness'];
 
 export const PLATFORMS = [
@@ -23,6 +23,37 @@ export const PLATFORMS = [
   { dir: 'repo-atlas-darwin-arm64', pkg: `${SCOPE}/repo-atlas-darwin-arm64`, target: 'aarch64-apple-darwin', ext: 'tar.gz', os: 'darwin', cpu: 'arm64' },
   { dir: 'repo-atlas-darwin-x64', pkg: `${SCOPE}/repo-atlas-darwin-x64`, target: 'x86_64-apple-darwin', ext: 'tar.gz', os: 'darwin', cpu: 'x64' },
 ];
+
+export const CLANG_PLATFORMS = PLATFORMS.map((p) => {
+  const suffix = `${p.os}-${p.cpu}`;
+  const libRel =
+    p.os === 'win32'
+      ? 'bin/libclang.dll'
+      : p.os === 'darwin'
+        ? 'lib/libclang.dylib'
+        : 'lib/libclang.so';
+  return {
+    dir: `repo-atlas-clang-${suffix}`,
+    pkg: `${SCOPE}/repo-atlas-clang-${suffix}`,
+    target: p.target,
+    suffix,
+    os: p.os,
+    cpu: p.cpu,
+    ...(p.libc ? { libc: p.libc } : {}),
+    libRel,
+  };
+});
+
+export function clangVersion(repoRoot = root) {
+  const ver = fs.readFileSync(path.join(repoRoot, 'atlas-clang', 'VERSION'), 'utf8').trim();
+  if (!ver) throw new Error('Empty atlas-clang/VERSION');
+  return ver;
+}
+
+export function clangLlvmVersion(repoRoot = root) {
+  const raw = fs.readFileSync(path.join(repoRoot, 'atlas-clang', 'LLVM_VERSION'), 'utf8').trim();
+  return raw.replace(/^llvmorg-/, '');
+}
 
 export function workspaceVersion(repoRoot = root) {
   const cargo = fs.readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
@@ -52,7 +83,7 @@ function parseArgs(argv) {
   return opts;
 }
 
-function extractArchive(archivePath, destDir, ext) {
+export function extractArchive(archivePath, destDir, ext) {
   fs.mkdirSync(destDir, { recursive: true });
   if (ext === 'tar.gz') {
     execFileSync('tar', ['-xzf', archivePath, '-C', destDir], { stdio: 'inherit' });
@@ -65,7 +96,7 @@ function extractArchive(archivePath, destDir, ext) {
   execFileSync('python3', ['-m', 'zipfile', '-e', archivePath, destDir], { stdio: 'inherit' });
 }
 
-function writeJson(filePath, obj) {
+export function writeJson(filePath, obj) {
   fs.writeFileSync(filePath, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
 }
 
@@ -122,7 +153,7 @@ function stagePlatform(p, { distDir, outDir, version, tag, tmpRoot }) {
   writeJson(path.join(pkgDir, 'package.json'), manifest);
 }
 
-function stageMeta({ outDir, version }) {
+function stageMeta({ outDir, version, clangVer }) {
   const pkgDir = path.join(outDir, 'repo-atlas');
   const binDir = path.join(pkgDir, 'bin');
   const skillDir = path.join(pkgDir, 'skills', 'repo-atlas');
@@ -141,7 +172,10 @@ function stageMeta({ outDir, version }) {
   fs.copyFileSync(path.join(root, 'THIRD-PARTY-NOTICES.md'), path.join(pkgDir, 'THIRD-PARTY-NOTICES.md'));
   fs.copyFileSync(path.join(root, 'docs', 'skills', 'repo-atlas', 'SKILL.md'), path.join(skillDir, 'SKILL.md'));
 
-  const optionalDependencies = Object.fromEntries(PLATFORMS.map((p) => [p.pkg, version]));
+  const optionalDependencies = {
+    ...Object.fromEntries(PLATFORMS.map((p) => [p.pkg, version])),
+    ...Object.fromEntries(CLANG_PLATFORMS.map((p) => [p.pkg, clangVer])),
+  };
   const manifest = {
     name: `${SCOPE}/repo-atlas`,
     version,
@@ -162,8 +196,9 @@ function stageMeta({ outDir, version }) {
   writeJson(path.join(pkgDir, 'package.json'), manifest);
 }
 
-export function stageAll({ distDir, outDir, version, tag }) {
+export function stageAll({ distDir, outDir, version, tag, clangVer }) {
   const resolvedVersion = version || workspaceVersion();
+  const resolvedClangVer = clangVer || clangVersion();
   const resolvedTag = tag || `v${resolvedVersion}`;
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
@@ -173,10 +208,10 @@ export function stageAll({ distDir, outDir, version, tag }) {
     for (const p of PLATFORMS) {
       stagePlatform(p, { distDir, outDir, version: resolvedVersion, tag: resolvedTag, tmpRoot });
     }
-    stageMeta({ outDir, version: resolvedVersion });
+    stageMeta({ outDir, version: resolvedVersion, clangVer: resolvedClangVer });
     const order = [...PLATFORMS.map((p) => p.dir), 'repo-atlas'];
     writeJson(path.join(outDir, 'publish-order.json'), order);
-    return { version: resolvedVersion, tag: resolvedTag, order };
+    return { version: resolvedVersion, clangVersion: resolvedClangVer, tag: resolvedTag, order };
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
