@@ -237,6 +237,16 @@ def patch_libclang(llvm_src: Path) -> None:
         )
     write_if_changed(llvm_src / rel, map_text)
 
+    rel = "clang/tools/libclang/linker-script-to-export-list.py"
+    export_py = git_head_text(llvm_src, rel)
+    export_py = patch_text(
+        export_py,
+        llvm_src / rel,
+        'r"^\\s+(clang_[^;]+)"',
+        'r"^\\s+((?:clang|atlas_clang)_[^;]+)"',
+    )
+    write_if_changed(llvm_src / rel, export_py)
+
 
 def apply_patches(llvm_src: Path) -> None:
     libclang_dir = llvm_src / "clang" / "tools" / "libclang"
