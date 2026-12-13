@@ -2,6 +2,29 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.6 (2026-12-13)
+
+`v0.3.5` 이후 HTML 뷰어 리디자인(한·영 전환 및 인버트 테마), 전 워크스페이스 기술부채 분해(`atlas-common` 신설, 파일 `< 1,000L` · 함수 `CCN < 15` · `god_function == 0`), 6종 플랫폼 `@bitefoundry/repo-atlas` npm 프리빌드 배포 파이프라인을 묶은 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음(`v0.3.5` 데이터와 바이트 동치 검증 통과)
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지
+- **묶은 형식(`packed`)**: 판 **4 유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.6`**으로 동기화
+
+### 주요 변경 사항
+
+- **6종 플랫폼 `@bitefoundry/repo-atlas` npm 프리빌드 배포**:
+  - `linux-x64`, `linux-arm64`, `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`용 `optionalDependencies` 플랫폼 패키지 및 `repo-atlas`·`atlas-harness` 래퍼 심(`npm/repo-atlas/`, `scripts/stage-npm.mjs`) 추가
+  - `.github/workflows/release.yml` 6종 크로스 빌드 매트릭스 및 OIDC Trusted Publishing 기반 npm 자동 발행 구성
+  - 자체 바이너리 라이선스(`LICENSE`) 추가 (개인·학습·오픈소스·사내 업무 사용 무료, 재배포·재판매·SaaS 금지)
+- **HTML 뷰어 리디자인 (`viewer/`)**:
+  - 편집적(editorial) 밀도 개선, KO/EN 언어 토글 및 INVERT 테마 지원, `viewer/dist/{app.js,atlas.wasm}` 재빌드
+- **전 워크스페이스 구조 분해 및 `atlas-common` 분리 (`crates/`, `viewer/src/`, `desktop/src/`)**:
+  - 공용 추출 인프라를 `crates/atlas-common`으로 분리해 비 Rust 5크레이트(`atlas-{cpp,go,py,ts,tcl}`)의 `atlas-extract`·`syn` 의존 제거
+  - 대형 파일 53건 → **0건**, 고복잡도 함수(`CCN >= 15`) 279건 → **0건**, `god_function` 253건 → **0건** 달성 (`diff-data --expect refactor` 위반 0건, 고정 입력 바이트 동치 통과)
+
 ## v0.3.5 (2026-12-12)
 
 `v0.3.4`(`4354b56`) 이후 `atlas-harness` 제품화(에이전트 프리셋·재개·리포트), 루프 핫 연산 스멜(`loop_hot_op`), Rust 작업 트리 증분 `update`, C++ 테스트 스레드 콜백 귀속 및 `-isystem` 헤더 수집 보강, GitHub Actions CI/릴리스 자동화 및 문서·스킬 정비를 묶은 릴리스.
