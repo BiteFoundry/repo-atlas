@@ -2,6 +2,7 @@ use crate::parse::{Scope, Tu, Unit};
 use crate::report::current_peak_rss_bytes;
 use crate::{WorkerCommand, cache, lock, parse, pch};
 use anyhow::{Context, bail};
+use atlas_clang_ext::LoadedPpMode;
 use serde::Serialize;
 
 #[derive(Serialize, serde::Deserialize)]
@@ -10,6 +11,8 @@ struct WorkerJob<U = Unit> {
     unit: U,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     exclude_pch: bool,
+    #[serde(default, skip_serializing_if = "LoadedPpMode::is_full")]
+    loaded_pp: LoadedPpMode,
 }
 
 /// The last line of a worker process that knows its peak memory (Linux), after its results.
@@ -28,19 +31,23 @@ pub(super) fn worker_meta_line(line: &str) -> Option<u64> {
 fn parse_here(
     scope: &Scope,
     units: &[Unit],
-    exclude_pch: impl Fn(usize) -> bool,
+    pch_mode: impl Fn(usize) -> (bool, LoadedPpMode),
     done: cache::Done,
 ) -> anyhow::Result<()> {
     let _guard = lock();
     let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
     for (i, u) in units.iter().enumerate() {
-        done(i, parser.parse_with_pch(u, scope, exclude_pch(i)));
+        let (exclude_pch, loaded_pp) = pch_mode(i);
+        done(
+            i,
+            parser.parse_with_pch_mode(u, scope, exclude_pch, loaded_pp),
+        );
     }
     Ok(())
 }
 
 /// The work of one parsing process, a unit at a time (C3-3): the first line of `input` is the
-/// [`Scope`] as JSON, every next line a [`Unit`] with an optional `exclude_pch` flag.
+/// [`Scope`] as JSON, every next line a [`Unit`] with optional `exclude_pch` and `loaded_pp`.
 /// Writes each [`Tu`] to `output` on its own line as soon as it is parsed. Where peak memory
 /// is known (Linux), writes one last line at the end of `input`: `{"workerPeakRssBytes": bytes}` (B4).
 pub fn worker_lines(
@@ -62,7 +69,7 @@ pub fn worker_lines(
             continue;
         }
         let job: WorkerJob = serde_json::from_str(&line).context("작업 형식")?;
-        let tu = parser.parse_with_pch(&job.unit, &scope, job.exclude_pch);
+        let tu = parser.parse_with_pch_mode(&job.unit, &scope, job.exclude_pch, job.loaded_pp);
         buf.clear();
         serde_json::to_writer(&mut buf, &tu)?;
         drop(tu);
@@ -104,7 +111,7 @@ pub(super) fn parse_all(
         parse_here(
             scope,
             pch.units.as_ref(),
-            |i| pch.is_external_only(i),
+            |i| (pch.is_external_only(i), pch.loaded_pp_mode(i)),
             &mut |i, mut tu| {
                 pch.includes(i, &mut tu.includes);
                 done(i, tu);
@@ -289,6 +296,9 @@ fn exchange(
         let job = WorkerJob {
             unit: unit.as_ref(),
             exclude_pch: patch.as_ref().is_some_and(|p| p.external_only),
+            loaded_pp: patch
+                .as_ref()
+                .map_or_else(Default::default, |p| p.loaded_pp_mode),
         };
         writeln!(stdin, "{}", serde_json::to_string(&job)?).context("작업 쓰기")?;
         stdin.flush().context("작업 쓰기")?;
@@ -330,6 +340,7 @@ fn worker_lines_accepts_plain_units_and_pch_jobs() {
         }
         let job: WorkerJob = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(job.exclude_pch, exclude_pch);
+        assert!(job.loaded_pp.is_full());
         assert_eq!(serde_json::to_value(&job).unwrap(), wire);
         input.push('\n');
         input.push_str(&wire.to_string());

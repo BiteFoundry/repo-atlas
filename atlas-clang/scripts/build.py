@@ -20,7 +20,51 @@ COPIED_SOURCES = [
     "AtlasExtInternal.h",
     "AtlasExt.cpp",
     "UnitIrEmitter.cpp",
+    "RootFilter.cpp",
 ]
+
+
+# ASTReader::FindExternalLexicalDecls for the translation unit, one declaration at a time:
+# ASTUnit is a friend of ASTReader, so the reader itself stays unpatched.
+ATLAS_TU_LEXICAL_DECLS = """\
+bool ASTUnit::visitAtlasExternalTULexicalDecls(
+    llvm::function_ref<bool(Decl::Kind)> IsClosedKind,
+    llvm::function_ref<int(SourceLocation)> FilterLoc,
+    llvm::function_ref<bool(Decl *)> OnDecl) const {
+  if (!Reader)
+    return false;
+  const TranslationUnitDecl *TUDecl = getASTContext().getTranslationUnitDecl();
+  bool PredefsVisited[NUM_PREDEF_DECL_IDS] = {};
+  for (const auto &Lexical : Reader->TULexicalDecls) {
+    auto *M = Lexical.first;
+    auto Contents = Lexical.second;
+    for (size_t I = 0, N = Contents.size(); I + 1 < N; I += 2) {
+      auto K = (Decl::Kind)+Contents[I];
+      auto RawID = (uint64_t)+Contents[I + 1];
+      if (RawID < NUM_PREDEF_DECL_IDS) {
+        if (PredefsVisited[RawID])
+          continue;
+        PredefsVisited[RawID] = true;
+      }
+      GlobalDeclID GID =
+          Reader->getGlobalDeclID(*M, LocalDeclID::get(*Reader, *M, RawID));
+      if (IsClosedKind(K)) {
+        // the location is in the declaration offset table: nothing is deserialized
+        int Decision = FilterLoc(Reader->getSourceLocationForDeclID(GID));
+        if (Decision < 0)
+          return true;
+        if (Decision > 0)
+          continue;
+      }
+      Decl *D = Reader->GetDecl(GID);
+      if (D && !TUDecl->isDeclInLexicalTraversal(D) && OnDecl(D))
+        return true;
+    }
+  }
+  return false;
+}
+
+"""
 
 
 def write_if_changed(path: Path, content: str) -> None:
@@ -61,7 +105,11 @@ def patch_ast_unit(llvm_src: Path) -> None:
         "  using AtlasConsumerHook = std::unique_ptr<ASTConsumer> (*)(ASTUnit &);\n"
         "  static void setAtlasConsumerHook(AtlasConsumerHook Hook);\n"
         "  static std::unique_ptr<ASTConsumer> createAtlasHookConsumer(ASTUnit &Unit);\n"
-        "  const CodeGenOptions &getCodeGenOpts() const;\n\n"
+        "  const CodeGenOptions &getCodeGenOpts() const;\n"
+        "  bool visitAtlasExternalTULexicalDecls(\n"
+        "      llvm::function_ref<bool(Decl::Kind)> IsClosedKind,\n"
+        "      llvm::function_ref<int(SourceLocation)> FilterLoc,\n"
+        "      llvm::function_ref<bool(Decl *)> OnDecl) const;\n\n"
         "  const PreprocessorOptions &getPreprocessorOpts() const {",
     )
     write_if_changed(llvm_src / rel, text)
@@ -105,7 +153,8 @@ def patch_ast_unit(llvm_src: Path) -> None:
         "const CodeGenOptions &ASTUnit::getCodeGenOpts() const {\n"
         "  return Invocation->getCodeGenOpts();\n"
         "}\n\n"
-        "StringRef ASTUnit::getMainFileName() const {",
+        + ATLAS_TU_LEXICAL_DECLS
+        + "StringRef ASTUnit::getMainFileName() const {",
     )
     write_if_changed(llvm_src / rel, text)
 
@@ -117,7 +166,7 @@ def patch_libclang(llvm_src: Path) -> None:
         text,
         llvm_src / rel,
         "  Obsolete.cpp\n",
-        "  Obsolete.cpp\n  AtlasExt.cpp\n  UnitIrEmitter.cpp\n",
+        "  Obsolete.cpp\n  AtlasExt.cpp\n  UnitIrEmitter.cpp\n  RootFilter.cpp\n",
     )
     text = patch_text(
         text,
@@ -157,6 +206,18 @@ def patch_libclang(llvm_src: Path) -> None:
         "    delete cxtu::getASTUnit(CTUnit);",
         "    atlas_clang::onTuDisposed(Unit);\n    delete cxtu::getASTUnit(CTUnit);",
     )
+    visit_order = "    int VisitOrder[2] = {VisitPreprocessorLast, !VisitPreprocessorLast};"
+    text = patch_text(
+        text,
+        llvm_src / rel,
+        visit_order,
+        "    if (RegionOfInterest.isInvalid() && !VisitDeclsOnly &&\n"
+        "        atlas_clang::hasRootFilter())\n"
+        "      return atlas_clang::visitFilteredTranslationUnit(\n"
+        "          *this, TU, *CXXUnit, VisitPreprocessorLast,\n"
+        "          [this](const Decl *D) { return handleDeclForVisitation(D); });\n\n"
+        + visit_order,
+    )
     write_if_changed(llvm_src / rel, text)
 
     rel = "clang/tools/libclang/libclang.map"
@@ -171,6 +232,7 @@ def patch_libclang(llvm_src: Path) -> None:
             "    atlas_clang_emit_active_ir;\n"
             "    atlas_clang_build_pch;\n"
             "    atlas_clang_free_string;\n"
+            "    atlas_clang_set_root_filter;\n"
             "};\n"
         )
     write_if_changed(llvm_src / rel, map_text)

@@ -3,6 +3,7 @@ mod prefix;
 mod system;
 
 use crate::parse::{Scope, Unit, clang_args_with_tail, driver, is_c};
+use atlas_clang_ext::LoadedPpMode;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +16,7 @@ pub(crate) struct GroupPch<'a> {
     dir: Option<PathBuf>,
     deps: BTreeMap<usize, Arc<[PathBuf]>>,
     external_only: BTreeSet<usize>,
+    loaded_pp: BTreeMap<usize, LoadedPpMode>,
 }
 
 impl Drop for GroupPch<'_> {
@@ -33,6 +35,10 @@ impl GroupPch<'_> {
     }
     pub(crate) fn is_external_only(&self, i: usize) -> bool {
         self.external_only.contains(&i)
+    }
+    /// [`Pch::loaded_pp_mode`] of the unit's PCH; everything for a unit without one.
+    pub(crate) fn loaded_pp_mode(&self, i: usize) -> LoadedPpMode {
+        self.loaded_pp.get(&i).copied().unwrap_or_default()
     }
     fn directory(&mut self) -> Option<&Path> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -64,6 +70,10 @@ pub(crate) struct Pch {
     pub(crate) dir: PathBuf,
     pub(crate) deps: Arc<[PathBuf]>,
     pub(crate) external_only: bool,
+    /// How much of the PCH's preprocessing record a unit still has to read: [`apply_includes`]
+    /// adds every input of the PCH, so the inclusion directives of its system headers are only
+    /// needed where one of them could reach a file the scope excludes.
+    pub(crate) loaded_pp_mode: LoadedPpMode,
 }
 
 /// Makes a unit's `args` (compiler first) load the PCH.
@@ -159,6 +169,7 @@ pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
             if pch.external_only {
                 result.external_only.insert(i);
             }
+            result.loaded_pp.insert(i, pch.loaded_pp_mode);
         }
     }
     result
@@ -176,6 +187,7 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
         dir: None,
         deps: BTreeMap::new(),
         external_only: BTreeSet::new(),
+        loaded_pp: BTreeMap::new(),
     };
     let atlas_ext = crate::libclang::resolved_library_path()
         .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
@@ -442,13 +454,27 @@ impl Group<'_> {
         ) {
             return None;
         }
+        let any_in_scope = deps.iter().any(|p| is_in_scope(p, self.scope));
+        let has_excluded_dep = any_in_scope
+            && deps.iter().any(|p| {
+                crate::paths::relative_to(&self.scope.root, p)
+                    .is_some_and(|rel| self.scope.excluded(&rel))
+            });
+        let loaded_pp_mode = if !any_in_scope {
+            LoadedPpMode::SkipAll
+        } else if !has_excluded_dep {
+            LoadedPpMode::SkipSystem
+        } else {
+            LoadedPpMode::Full
+        };
         Some(Pch {
             resource,
             path,
             dir: self.dir.to_owned(),
             // Only C PCHs use excludeDeclarationsFromPCH: in C++, libclang switches to
             // ASTUnit::TopLevelDecls, which surfaces implicit template instantiations.
-            external_only: self.c_mode && !deps.iter().any(|p| is_in_scope(p, self.scope)),
+            external_only: self.c_mode && !any_in_scope,
+            loaded_pp_mode,
             deps,
         })
     }

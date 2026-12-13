@@ -9,6 +9,8 @@ mod driver;
 mod dtors;
 mod facts;
 mod forwards;
+#[cfg(test)]
+mod root_filter_tests;
 mod templates;
 #[cfg(test)]
 mod tests;
@@ -20,6 +22,7 @@ pub(crate) use driver::driver;
 pub use facts::*;
 pub(crate) use templates::peel_type_param_name;
 
+use atlas_clang_ext::LoadedPpMode;
 use atlas_common::mono_ir::UnitIr;
 use clang::{Clang, Entity, EntityKind, EntityVisitResult, Index};
 use driver::{Profile, emit_ir, includes};
@@ -177,6 +180,45 @@ impl Parser {
     }
 
     pub(crate) fn parse_with_pch(&self, unit: &Unit, scope: &Scope, exclude_pch: bool) -> Tu {
+        self.parse_with_pch_mode(unit, scope, exclude_pch, LoadedPpMode::Full)
+    }
+
+    /// `loaded_pp`: what the unit's PCH lets the root visit skip ([`crate::pch::Pch`]).
+    pub(crate) fn parse_with_pch_mode(
+        &self,
+        unit: &Unit,
+        scope: &Scope,
+        exclude_pch: bool,
+        loaded_pp: LoadedPpMode,
+    ) -> Tu {
+        self.parse_filtered(unit, scope, exclude_pch, Some(loaded_pp))
+    }
+
+    /// The same parse with libclang's own root visit, to compare the filtered one with.
+    #[cfg(test)]
+    fn parse_with_options(
+        &self,
+        unit: &Unit,
+        scope: &Scope,
+        exclude_pch: bool,
+        loaded_pp: LoadedPpMode,
+        use_root_filter: bool,
+    ) -> Tu {
+        self.parse_filtered(
+            unit,
+            scope,
+            exclude_pch,
+            use_root_filter.then_some(loaded_pp),
+        )
+    }
+
+    fn parse_filtered(
+        &self,
+        unit: &Unit,
+        scope: &Scope,
+        exclude_pch: bool,
+        loaded_pp: Option<LoadedPpMode>,
+    ) -> Tu {
         let mut prof = Profile::start(unit);
         let index = Index::new(&self.clang, exclude_pch, false);
         let shown = scope
@@ -227,7 +269,8 @@ impl Parser {
         };
         collect_diagnostics(&parsed, scope, &mut tu);
         prof.lap("diagnostics");
-        let callback = collect_facts(&parsed, unit, scope, &args, &mut tu, &mut prof);
+        let filter = self.atlas_ext.as_ref().zip(loaded_pp);
+        let callback = collect_facts(&parsed, unit, scope, &args, filter, &mut tu, &mut prof);
         if !tu.needs_ir(scope, callback) {
             drop(parsed);
             prof.lap("dispose");
@@ -302,71 +345,118 @@ fn collect_diagnostics(parsed: &clang::TranslationUnit, scope: &Scope, tu: &mut 
     }
 }
 
-fn collect_facts(
-    parsed: &clang::TranslationUnit,
-    unit: &Unit,
-    scope: &Scope,
-    args: &[String],
-    tu: &mut Tu,
-    prof: &mut Profile,
-) -> bool {
-    let root = parsed.get_entity();
-    let mut decls = Vec::new();
-    let mut directives = HashMap::new();
-    // where a macro written in a repository file starts expanding → its name (A5); the
-    // outermost of nested expansions comes first and is kept
-    let mut macro_expansions = HashMap::new();
-    let mut macro_files: HashMap<(u64, u64, u64), bool> = HashMap::new();
-    // every macro expansion written in a repository file, for the references (C1)
-    let mut expansions = Vec::new();
-    root.visit_children(|child, _| {
+/// libatlas_clang and what it does with a PCH's preprocessing record: the root visit leaves out
+/// what [`RootChildren::add`] drops anyway, before it is deserialized and handed over.
+type RootFilter<'a> = (&'a atlas_clang_ext::AtlasClangExt, LoadedPpMode);
+
+/// The children of a translation unit that the facts are made from.
+#[derive(Default)]
+struct RootChildren<'tu> {
+    decls: Vec<Entity<'tu>>,
+    /// a file → what its `#include` directives name (none: not found)
+    directives: HashMap<PathBuf, Vec<Option<PathBuf>>>,
+    /// where a macro written in a repository file starts expanding → its name (A5); the
+    /// outermost of nested expansions comes first and is kept
+    macro_expansions: HashMap<(FileId, u32, u32), String>,
+    /// file → whether it is a repository file
+    macro_files: HashMap<FileId, bool>,
+    /// every macro expansion written in a repository file, for the references (C1)
+    expansions: Vec<(FileId, u32, Entity<'tu>)>,
+}
+
+impl<'tu> RootChildren<'tu> {
+    fn add(&mut self, child: Entity<'tu>, scope: &Scope) {
         match child.get_kind() {
             EntityKind::InclusionDirective => {
                 if let Some(source) = child
                     .get_location()
                     .and_then(|l| l.get_expansion_location().file)
                 {
-                    let targets: &mut Vec<_> = directives.entry(source.get_path()).or_default();
+                    let targets = self.directives.entry(source.get_path()).or_default();
                     targets.push(child.get_file().map(|f| f.get_path()));
                 }
             }
-            EntityKind::MacroExpansion => {
-                if let Some(exp) = child.get_location().map(|l| l.get_expansion_location())
-                    && let Some(file) = exp.file
-                    && let id = file.get_id()
-                    && *macro_files
-                        .entry(id)
-                        .or_insert_with(|| scope.relative(&file.get_path()).is_some())
-                    && let Some(name) = child.get_name()
-                {
-                    expansions.push((id, exp.line, child));
-                    macro_expansions
-                        .entry((id, exp.line, exp.column))
-                        .or_insert(name);
-                }
-            }
+            EntityKind::MacroExpansion => self.add_expansion(child, scope),
             EntityKind::MacroDefinition => {}
             k => {
                 let open = matches!(
                     k,
                     EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl
                 );
-                let external_sys = !open
-                    && child.get_location().is_some_and(|l| {
-                        l.is_in_system_header()
-                            && l.get_expansion_location().file.is_some_and(|f| {
-                                !*macro_files
-                                    .entry(f.get_id())
-                                    .or_insert_with(|| scope.relative(&f.get_path()).is_some())
-                            })
-                    });
-                if !external_sys {
-                    decls.push(child);
+                if open || !self.external_system(&child, scope) {
+                    self.decls.push(child);
                 }
             }
         }
-        EntityVisitResult::Continue
-    });
+    }
+
+    fn add_expansion(&mut self, child: Entity<'tu>, scope: &Scope) {
+        if let Some(exp) = child.get_location().map(|l| l.get_expansion_location())
+            && let Some(file) = exp.file
+            && let id = file.get_id()
+            && *self
+                .macro_files
+                .entry(id)
+                .or_insert_with(|| scope.relative(&file.get_path()).is_some())
+            && let Some(name) = child.get_name()
+        {
+            self.expansions.push((id, exp.line, child));
+            self.macro_expansions
+                .entry((id, exp.line, exp.column))
+                .or_insert(name);
+        }
+    }
+
+    /// In a system header that is not a repository file.
+    fn external_system(&mut self, child: &Entity<'tu>, scope: &Scope) -> bool {
+        child.get_location().is_some_and(|l| {
+            l.is_in_system_header()
+                && l.get_expansion_location().file.is_some_and(|f| {
+                    !*self
+                        .macro_files
+                        .entry(f.get_id())
+                        .or_insert_with(|| scope.relative(&f.get_path()).is_some())
+                })
+        })
+    }
+}
+
+fn collect_root_children<'tu>(
+    root: Entity<'tu>,
+    scope: &Scope,
+    filter: Option<RootFilter<'_>>,
+) -> RootChildren<'tu> {
+    let mut out = RootChildren::default();
+    let mut visit = || {
+        root.visit_children(|child, _| {
+            out.add(child, scope);
+            EntityVisitResult::Continue
+        });
+    };
+    match filter {
+        Some((ext, mode)) => ext.with_root_filter(mode, |p| scope.relative(p).is_some(), visit),
+        None => visit(),
+    }
+    out
+}
+
+fn collect_facts(
+    parsed: &clang::TranslationUnit,
+    unit: &Unit,
+    scope: &Scope,
+    args: &[String],
+    filter: Option<RootFilter<'_>>,
+    tu: &mut Tu,
+    prof: &mut Profile,
+) -> bool {
+    let root = parsed.get_entity();
+    let RootChildren {
+        decls,
+        directives,
+        macro_expansions,
+        expansions,
+        ..
+    } = collect_root_children(root, scope, filter);
     tu.vendored = crate::vendored::libraries_in(&decls, scope);
     let walker = Walker {
         scope,
