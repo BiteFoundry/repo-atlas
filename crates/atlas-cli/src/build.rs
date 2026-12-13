@@ -29,6 +29,7 @@ pub struct Options {
     pub dir: PathBuf,
     pub scip: Option<PathBuf>,
     pub name: Option<String>,
+    pub library: bool,
     pub rust_analyzer: Option<String>,
     /// atlas.toml; by default the one in `dir` if there is one
     pub config: Option<PathBuf>,
@@ -196,6 +197,7 @@ pub(crate) fn rust_snapshot_for_update(
         dir: dir.into(),
         scip: None,
         name: Some(base.repo.name.clone()),
+        library: base.repo.library == Some(true),
         rust_analyzer: None,
         config: config.map(Into::into),
         commits: None,
@@ -207,7 +209,10 @@ pub(crate) fn rust_snapshot_for_update(
         no_ir,
     })?;
     match outcome {
-        Outcome::Built(b) => Ok(b.atlas),
+        Outcome::Built(mut b) => {
+            b.atlas.repo.library = base.repo.library;
+            Ok(b.atlas)
+        }
         Outcome::UpToDate { .. } => unreachable!("only --append is up to date"),
     }
 }

@@ -18,6 +18,7 @@ export function inspect(id: string): void {
 }
 
 export function selectCmd(id: string, keep = false): void {
+  if (!snap().CMD[id]) return;
   setCur(id);
   renderTree();
   if (view() === 'graph') renderGraph(gScope() === 'all');
@@ -36,7 +37,7 @@ export const focusIfGraph = (): void => { if (view() === 'graph') focusSel(); };
 
 /** A function link: under the current command when it reaches it, else under the nearest command. */
 export function inspectLink(id: string): void {
-  if (shortest(cur()).has(id)) reveal(cur(), id, true);
+  if (cur() && shortest(cur()).has(id)) reveal(cur(), id, true);
   else { const n = nearestCmd(id); if (n) reveal(n.c.id, id, true); else inspect(id); }
   focusIfGraph();
 }
@@ -53,15 +54,21 @@ export function revealFromSearch(id: string): void {
   focusIfGraph();
 }
 
+function setScope(scope: 'cmd' | 'all'): void {
+  setGScope(scope);
+  $('#gs-cmd').setAttribute('aria-pressed', String(scope === 'cmd'));
+  $('#gs-all').setAttribute('aria-pressed', String(scope === 'all'));
+}
+
 /** Called at the end of every setView (the state chart tab keeps its own tab and panel). */
 export const viewHooks: ((v: View) => void)[] = [];
 
 export function setView(v: View, scope?: 'cmd' | 'all'): void {
-  setViewSignal(v); if (scope) setGScope(scope);
+  setViewSignal(v);
+  if (scope) setScope(snap().CMDS.length ? scope : 'all');
   const s = gScope();
   $('#vt-tree').setAttribute('aria-selected', String(v === 'tree')); $('#vt-graph').setAttribute('aria-selected', String(v === 'graph')); $('#vt-impact').setAttribute('aria-selected', String(v === 'impact'));
   $('#treeview').hidden = v !== 'tree'; $('#graphview').hidden = v !== 'graph'; $('#impactview').hidden = v !== 'impact'; $('#chead').hidden = v === 'impact'; $('#chead').classList.toggle('compact', v === 'graph');
-  $('#gs-cmd').setAttribute('aria-pressed', String(s === 'cmd')); $('#gs-all').setAttribute('aria-pressed', String(s === 'all'));
   try { history.replaceState(null, '', '#' + (v === 'tree' ? 'tree' : v === 'impact' ? 'impact' : s === 'all' ? 'graph-all' : 'graph')); } catch { /* file: pages in some browsers */ }
   if (v === 'graph') requestAnimationFrame(() => renderGraph(false)); else if (v === 'tree') markSelected(inspected());
   for (const h of viewHooks) h(v);
@@ -73,7 +80,7 @@ export function graphPick(id: string): void {
   if (id.indexOf('cmd:') === 0) return selectCmd(id.slice(4));
   if (id.indexOf('more:') === 0) return expandMap();
   if (id.indexOf('cr:') === 0 || id.indexOf('grp:') === 0) return;
-  if (shortest(cur()).has(id)) reveal(cur(), id, false); else inspect(id);
+  if (cur() && shortest(cur()).has(id)) reveal(cur(), id, false); else inspect(id);
 }
 
 /** The snapshot for the current history choice: the merged comparison, or one commit. */
@@ -87,15 +94,15 @@ function loadSnapshot() {
 export function refreshAll(focusChange: boolean): void {
   const { d, s } = loadSnapshot();
   clearLayouts(); // the drawn layout belongs to the previous snapshot and may name commands that no longer exist
-  let c = s.CMD[cur()] ? cur() : s.CMDS[0].id;
+  let c = s.CMD[cur()] ? cur() : (s.CMDS[0]?.id ?? '');
   const i = inspected();
   let target = i && s.F[i] ? i : null;
   if (focusChange && d) { const first = d.impact.find(x => x.kind !== 'new') || d.impact[0];
     if (first) { c = first.c.id; target = first.via; } }
-  if (!target || !s.F[target]) target = s.CMD[c].root;
-  batch(() => { setSnap(s); setDiff(d); setCur(c); setInspected(target); });
+  if (!target || !s.F[target]) target = s.CMD[c]?.root ?? Object.keys(s.F)[0] ?? '';
+  batch(() => { setSnap(s); setDiff(d); setCur(c); setInspected(target); if (!c) setScope('all'); });
   renderTree();
-  if (shortest(c).has(target)) reveal(c, target, false); else inspect(target);
+  if (c && shortest(c).has(target)) reveal(c, target, false); else if (target) inspect(target);
   if (view() === 'graph') renderGraph(false);
 }
 
@@ -115,7 +122,7 @@ export async function loadFirst(help: Helper | null, warm: (s: Snap) => void): P
     warm(s);
   }
   if (help) help.close();
-  batch(() => { setSnap(s); setDiff(d); setCur(s.CMD[cur()] ? cur() : s.CMDS[0].id); });
+  batch(() => { setSnap(s); setDiff(d); setCur(s.CMD[cur()] ? cur() : (s.CMDS[0]?.id ?? '')); });
 }
 
 export function chooseCommit(i: number): void {

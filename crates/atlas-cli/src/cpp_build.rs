@@ -150,7 +150,7 @@ pub(super) fn build_cpp(
             example: None,
             version: None,
             lang: None,
-            library: None,
+            library: (args.library || config.repo.library).then_some(true),
         },
         commit,
         config: &config,

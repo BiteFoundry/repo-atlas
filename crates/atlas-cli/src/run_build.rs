@@ -59,16 +59,7 @@ pub(super) fn run_build(mut args: BuildArgs, stdout: &mut impl Write) -> Result<
                     "--last, --commits, --append는 Rust와 C/C++ 빌드에서만 지원함"
                 )));
             }
-            let out = args.out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
-            script_build::build_script_lang(
-                lang,
-                &dir,
-                &out,
-                args.name,
-                args.config.as_deref(),
-                args.no_code,
-                stdout,
-            )
+            script_build::build_script_lang(lang, &dir, args, stdout)
         }
     }
 }
@@ -144,6 +135,7 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
         dir,
         scip,
         name,
+        library: args.library,
         rust_analyzer,
         config,
         commits,

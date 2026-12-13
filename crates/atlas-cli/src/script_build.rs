@@ -1,4 +1,6 @@
-use super::{Failure, Lang, build, head_commit, load_config, merge, text_report, write_json_file};
+use super::{
+    BuildArgs, Failure, Lang, build, head_commit, load_config, merge, text_report, write_json_file,
+};
 use anyhow::Context;
 use atlas_model::validate;
 use std::io::Write;
@@ -8,20 +10,19 @@ use std::path::Path;
 pub(super) fn build_script_lang(
     lang: Lang,
     dir: &Path,
-    out: &Path,
-    name: Option<String>,
-    config_path: Option<&Path>,
-    no_code: bool,
+    args: BuildArgs,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
-    let config = load_config(dir, config_path)?;
+    let config = load_config(dir, args.config.as_deref())?;
+    let out = args.out.as_deref().unwrap_or(Path::new("atlas-data.json"));
     let (display, language) = match lang {
         Lang::Tcl => ("Tcl", "tcl"),
         Lang::Ts => ("TS/JS", "typescript"),
         Lang::Go => ("Go", "go"),
         _ => ("Python", "python"),
     };
-    let name = name
+    let name = args
+        .name
         .or_else(|| config.repo.name.clone())
         .or_else(|| {
             std::path::absolute(dir)
@@ -36,7 +37,7 @@ pub(super) fn build_script_lang(
         example: None,
         version: config.repo.version,
         lang: Some(language.into()),
-        library: None,
+        library: (args.library || config.repo.library).then_some(true),
     };
     let (atlas, files) = match lang {
         Lang::Tcl => {
@@ -88,7 +89,7 @@ pub(super) fn build_script_lang(
             (built.atlas, built.files)
         }
     };
-    write_script(atlas, files, display, no_code, out, stdout)
+    write_script(atlas, files, display, args.no_code, out, stdout)
 }
 
 fn write_script(
