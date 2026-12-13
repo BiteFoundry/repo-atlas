@@ -46,6 +46,33 @@ ATLAS_CLANG_API int atlas_clang_build_pch(int argc, const char *const *argv,
 /* Frees a string allocated by atlas_clang_emit_active_ir or atlas_clang_build_pch. */
 ATLAS_CLANG_API void atlas_clang_free_string(char *ptr);
 
+/* What the TU root visit does with the preprocessing record loaded from a PCH. */
+typedef enum AtlasLoadedPpMode {
+  /* Every loaded inclusion directive; macro definitions and macro expansions outside the
+   * repository are left out. Right for any -include-pch. */
+  ATLAS_LOADED_PP_FULL = 0,
+  /* Loaded entries that begin in a system header outside the repository are not read. */
+  ATLAS_LOADED_PP_SKIP_SYSTEM = 1,
+  /* No loaded entry is read. */
+  ATLAS_LOADED_PP_SKIP_ALL = 2,
+} AtlasLoadedPpMode;
+
+/* Asked once per SourceManager FileID the root visit meets.
+ * 1: a repository file, 0: outside, <0: stop the visit. */
+typedef int (*AtlasClassifyFileFn)(const char *path, void *user_data);
+
+typedef struct AtlasRootFilter {
+  AtlasClassifyFileFn classify;
+  void *user_data;
+  int loaded_pp_mode; /* AtlasLoadedPpMode */
+} AtlasRootFilter;
+
+/* Replaces this thread's filter for clang_visitChildren on a translation unit cursor and
+ * writes the one before it to *out_prev (if non-NULL). next == NULL or a NULL classify
+ * clears it. */
+ATLAS_CLANG_API void atlas_clang_set_root_filter(const AtlasRootFilter *next,
+                                                 AtlasRootFilter *out_prev);
+
 #ifdef __cplusplus
 }
 #endif

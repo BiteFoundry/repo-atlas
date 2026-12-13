@@ -21,6 +21,7 @@ EXPECTED_EXPORTS = [
     "atlas_clang_emit_active_ir",
     "atlas_clang_build_pch",
     "atlas_clang_free_string",
+    "atlas_clang_set_root_filter",
 ]
 
 TARGETS = {
