@@ -2,6 +2,31 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.10 (2026-12-14)
+
+번들 단일 패스 `libatlas_clang` 사이드카(LLVM 21.1.8, 6개 플랫폼 자동 설치)와 PCH 루트 필터(`atlas_clang_set_root_filter`)를 도입해, 호스트 LLVM 설치 없이도 C/C++ 콜드 색인을 2× 이상 가속한 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지
+- **묶은 형식(`packed`)**: 판 **4 유지**
+- **번들 `libclang` 사이드카 (`@bitefoundry/repo-atlas-clang-*@0.1.0`)**: `@bitefoundry/repo-atlas`의 `optionalDependencies`로 6개 플랫폼(Linux x64/arm64 `glibc 2.25`·static `libstdc++`/`libgcc`, Windows x64/arm64 static `/MT`, macOS arm64/x64)에 자동 설치됨. 호스트 LLVM/`clang`/`clang++` 없이도 동작하며, 사용자가 `LIBCLANG_PATH`를 명시하거나 사이드카가 없는 환경에서는 기존 호스트 `libclang` 경로로 자동 폴백함
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.10`**으로 동기화
+
+### 주요 변경 사항
+
+- **단일 패스 인메모리 IR 방출 및 인프로세스 PCH (`atlas-clang/`, `crates/atlas-clang-ext`, `crates/atlas-cpp`)**:
+  - `libclang` 드롭인 확장(`atlas_clang_emit_active_ir`)으로 파싱 중 Sema 이벤트를 기록한 뒤 살아있는 `ASTUnit`에서 직접 LLVM IR을 방출해, TU당 외부 `clang`/`clang++` 재파싱 프로세스 생성을 제거 (Linux x64 동일 LLVM 21.1.8 기준 RocksDB IR ON wall `148.55s → 69.95s` **2.12×**, `mono_ir` `1,107s → 65s` **16.97×** 단축, 18,155 함수 100% 동치)
+  - `atlas_clang_build_pch` 및 번들 리소스 헤더(`atlas_clang_resource_dir`)로 외부 컴파일러 프로세스 없이 동일 Clang 버전으로 System/Prefix PCH를 인프로세스 생성
+  - `crates/atlas-cpp`의 `#![forbid(unsafe_code)]`를 유지하고 FFI 경계를 `crates/atlas-clang-ext`(`#![deny(unsafe_code)]`)로 격리
+- **PCH `walk` 역직렬화 및 루트 FFI 필터 (`atlas_clang_set_root_filter`)**:
+  - `ASTUnit::visitAtlasExternalTULexicalDecls`와 `AtlasLoadedPpMode`(`Full` / `SkipSystem` / `SkipAll`)·직전 파일 오프셋 구간 캐시로 PCH 내부의 닫힌 외부 시스템 선언과 매크로 정의·시스템 매크로 확장을 역직렬화 및 FFI 전달 전에 제거
+  - Linux x64 기준 Prefix PCH C `walk` **4.14×**(`0.71s → 0.17s`), Prefix PCH C++ `walk` **1.70×~2.09×**(FFI 콜백 `-99.1%`), RocksDB `column_family.cc` `root_visit` **5.86×**(FFI 콜백 `-93.2%`), 5개 스위트 전량 `atlas.json` 100.000% 바이트 동치
+- **6개 플랫폼 사이드카 CI 및 npm 패키징 (`.github/workflows/build-clang-sidecar.yml`, `scripts/stage-npm-clang.mjs`, `npm/repo-atlas/bin/run.js`)**:
+  - `clang-v*` 태그로 6개 플랫폼 `libatlas_clang` 빌드·검증(AlmaLinux 8 `dlopen()` 스모크 포함)·GitHub Release·npm OIDC 자동 배포 파이프라인 추가
+  - npm 런처(`npm/repo-atlas/bin/run.js`)가 설치된 `@bitefoundry/repo-atlas-clang-*`의 라이브러리 경로를 `ATLAS_BUNDLED_LIBCLANG_PATH`로 자동 연결
+
 ## v0.3.9 (2026-12-13)
 
 C/C++ 콜드 색인에서 PCH 공유 범위 확대(언어/서브디렉터리 정규화, 순수 C PCH, 선두 공통 `#include` Prefix PCH)와 `libclang` AST 횡단 최적화를 적용한 패치 릴리스.
