@@ -1,6 +1,8 @@
 //! B5: `cdb generate` turns a GNU `make -n` log into a compilation database that
 //! `compdb::read` takes, and `cdb audit` counts what a database holds.
-use atlas_cpp::cdb::{GenerateOptions, GenerateReport, audit, generate_from_str};
+use atlas_cpp::cdb::{
+    GenerateOptions, GenerateReport, audit, compile_dir_marker, generate_from_str,
+};
 use atlas_cpp::{compdb, paths, vfs::PathMap};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -47,6 +49,7 @@ fn a_make_log_becomes_a_database_that_compdb_reads() {
     let opts = GenerateOptions {
         root: PathBuf::from("/build/proj"),
         initial_dir: PathBuf::from("/elsewhere"),
+        dir_marker: None,
         path_map: PathMap::parse(&[format!("/build/proj={at}")]).expect("map"),
         extra_args: vec!["-DEXTRA=1".into()],
     };
@@ -59,6 +62,8 @@ fn a_make_log_becomes_a_database_that_compdb_reads() {
             unique_files: 3,
             lines_scanned: 11,
             skipped_non_compile: 4,
+            dir_changes: 5,
+            warnings: vec![],
         }
     );
     let words = |w: &[&str]| -> Vec<String> { w.iter().map(|s| s.replace('@', &at)).collect() };
@@ -95,6 +100,88 @@ fn a_make_log_becomes_a_database_that_compdb_reads() {
     assert_eq!(units[1].outputs, [PathBuf::from("foo.o")]);
     assert!(units.iter().all(|u| u.args.contains(&"-DEXTRA=1".into())));
     fs::remove_dir_all(&dir).expect("remove");
+}
+
+const WRAPPER_LOG: &str = r#"echo "Making proj/lib"
+echo "Making proj/lib/a"
+echo 'g++ a.cc'
+ g++ -I. -I../include -c a.cc -o obj/a.o
+echo "Making proj/lib/b"
+echo 'g++ b.cc'
+ g++ -I. -I../include -c b.cc -o obj/b.o
+"#;
+
+#[test]
+fn markers_are_relative_to_the_initial_directory() {
+    let parent = std::env::temp_dir();
+    let root = parent.join("proj");
+    let at = root.to_string_lossy().replace('\\', "/");
+    for (initial_dir, pattern) in [
+        (root.clone(), r"Making proj/(\S+)"),
+        (parent, r"Making (\S+)"),
+    ] {
+        let opts = GenerateOptions {
+            root: root.clone(),
+            initial_dir,
+            dir_marker: Some(compile_dir_marker(pattern).expect("marker")),
+            ..Default::default()
+        };
+        let (entries, report) = generate_from_str(WRAPPER_LOG, &opts).expect("generate");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].directory, format!("{at}/lib/a"));
+        assert_eq!(entries[1].directory, format!("{at}/lib/b"));
+        assert_eq!(report.dir_changes, 3);
+        assert!(report.warnings.is_empty());
+    }
+}
+
+#[test]
+fn markers_mix_with_make_directories_and_line_local_cd() {
+    let log = "Making lib/a
+make[1]: Entering directory 'sub'
+cd obj && g++ -c a.cc
+g++ -c sub.cc
+make[1]: Leaving directory 'sub'
+g++ -c parent.cc
+Making lib/b
+g++ -c b.cc";
+    // Also match make notes and commands without a participating group 1.
+    let opts = GenerateOptions {
+        root: "/proj".into(),
+        dir_marker: Some(compile_dir_marker(r"(?:Making|directory) (\S+)|g\+\+").expect("marker")),
+        ..Default::default()
+    };
+    let (entries, report) = generate_from_str(log, &opts).expect("generate");
+    let dirs: Vec<_> = entries.iter().map(|e| e.directory.as_str()).collect();
+    assert_eq!(
+        dirs,
+        [
+            "/proj/lib/a/sub/obj",
+            "/proj/lib/a/sub",
+            "/proj/lib/a",
+            "/proj/lib/b"
+        ]
+    );
+    assert_eq!(report.dir_changes, 5);
+    assert!(report.warnings.is_empty());
+}
+
+#[test]
+fn missing_directory_changes_warn_once_only_for_relative_files() {
+    let opts = GenerateOptions::default();
+    let (_, report) = generate_from_str(WRAPPER_LOG, &opts).expect("generate");
+    assert_eq!(report.dir_changes, 0);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("--dir-marker"));
+    let (_, absolute) = generate_from_str("g++ -c /proj/a.cc", &opts).expect("generate");
+    assert!(absolute.warnings.is_empty());
+}
+
+#[test]
+fn a_marker_requires_a_valid_regex_with_a_capture_group() {
+    assert!(compile_dir_marker("(").is_err());
+    let err = compile_dir_marker("Making").expect_err("missing capture");
+    assert!(err.to_string().contains("캡처 그룹"));
 }
 
 #[test]
