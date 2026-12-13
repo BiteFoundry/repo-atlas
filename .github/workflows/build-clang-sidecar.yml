@@ -83,7 +83,7 @@ jobs:
           node scripts/verify-glibc.mjs /tmp/clang-out/dist/lib/libclang.so --max 2.28
       - name: Smoke test dlopen() inside clean AlmaLinux 8 container (zero LLVM/GCC)
         run: |
-          docker run --rm -v /tmp/clang-out/dist:/sidecar:ro almalinux:8 python3 -c '
+          docker run --rm -v /tmp/clang-out/dist:/sidecar:ro almalinux:8 /usr/libexec/platform-python -c '
           import ctypes, os
           lib = ctypes.CDLL("/sidecar/lib/libclang.so")
           lib.atlas_clang_abi_version.restype = ctypes.c_uint32
@@ -269,12 +269,11 @@ jobs:
       - name: Verify PE arch, static /MT CRT, ABI exports, and native smoke
         run: |
           $outDir = Join-Path $env:RUNNER_TEMP 'clang-out\dist'
-          $extra = if ('${{ matrix.cross }}' -eq 'false') { @('--native-smoke') } else { @() }
-          python atlas-clang/scripts/verify.py `
-            --dist-dir $outDir `
-            --target ${{ matrix.id }} `
-            --require-static-crt `
-            @extra
+          $verifyArgs = @('--dist-dir', $outDir, '--target', '${{ matrix.id }}', '--require-static-crt')
+          if ('${{ matrix.cross }}' -eq 'false') {
+            $verifyArgs += '--native-smoke'
+          }
+          python atlas-clang/scripts/verify.py @verifyArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
