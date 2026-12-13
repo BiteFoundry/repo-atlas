@@ -24,6 +24,8 @@ pub struct GenerateOptions {
     pub root: PathBuf,
     /// the folder `make` was started in
     pub initial_dir: PathBuf,
+    /// Capture group 1 sets the current directory relative to `initial_dir`.
+    pub dir_marker: Option<regex::Regex>,
     pub path_map: PathMap,
     /// appended to every command (`--arg`)
     pub extra_args: Vec<String>,
@@ -36,6 +38,9 @@ pub struct GenerateReport {
     pub unique_files: usize,
     pub lines_scanned: usize,
     pub skipped_non_compile: usize,
+    pub dir_changes: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -131,6 +136,14 @@ fn join(base: &str, rel: &str) -> String {
         }
     }
     format!("{head}{}", parts.join("/"))
+}
+
+pub fn compile_dir_marker(pattern: &str) -> anyhow::Result<regex::Regex> {
+    let re = regex::Regex::new(pattern)?;
+    if re.captures_len() < 2 {
+        bail!("--dir-marker 정규식에 디렉터리를 잡는 캡처 그룹 (...)이 필요함");
+    }
+    Ok(re)
 }
 
 /// The folder of `make[1]: Entering directory '/x'` (true) or `Leaving directory` (false), as
@@ -247,6 +260,7 @@ fn scan_commands(
         if program == "cd" {
             if let Some(dir) = words.get(1) {
                 cwd = join(&cwd, dir);
+                report.dir_changes += 1;
             }
             continue;
         }
@@ -276,18 +290,29 @@ pub fn generate_from_str(
     } else {
         opts.root.join(&opts.initial_dir)
     };
-    let mut stack = vec![join(&initial.to_string_lossy(), "")];
+    let base_dir = join(&initial.to_string_lossy(), "");
+    let mut stack = vec![base_dir.clone()];
     let mut entries: Vec<CdbEntry> = Vec::new();
     let mut seen = HashSet::new();
     let mut report = GenerateReport::default();
     for line in log.lines().map(str::trim).filter(|l| !l.is_empty()) {
         report.lines_scanned += 1;
         if let Some((enter, dir)) = directory_note(line) {
+            report.dir_changes += 1;
             if enter {
                 stack.push(join(&stack[stack.len() - 1], dir));
             } else if stack.len() > 1 {
                 stack.pop();
             }
+            continue;
+        }
+        if let Some(re) = &opts.dir_marker
+            && let Some(caps) = re.captures(line)
+            && let Some(m) = caps.get(1)
+        {
+            let dir = m.as_str().trim().trim_matches(['`', '\'', '"']);
+            *stack.last_mut().expect("initial directory") = join(&base_dir, dir);
+            report.dir_changes += 1;
             continue;
         }
 
@@ -307,6 +332,11 @@ pub fn generate_from_str(
         bail!(
             "컴파일 명령을 찾지 못함 (lines_scanned={})",
             report.lines_scanned
+        );
+    }
+    if report.dir_changes == 0 && entries.iter().any(|e| !is_absolute(&e.file)) {
+        report.warnings.push(
+            "디렉터리 이동 표시(Entering directory / cd / --dir-marker)를 찾지 못함 — 서브디렉터리 빌드라면 --dir-marker 또는 make -w를 확인하세요".into(),
         );
     }
     report.entries = entries.len();
