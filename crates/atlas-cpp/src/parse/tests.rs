@@ -260,6 +260,79 @@ fn unit(file: &str, args: &[&str]) -> Unit {
 }
 
 #[test]
+fn external_pch_keeps_calls_macro_expansions_refs_and_missing_includes() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("atlas-external-pch-{}", std::process::id()));
+    fs::create_dir_all(dir.join("repo")).unwrap();
+    let scope = Scope {
+        root: crate::paths::canonical(&dir.join("repo")),
+        ..Scope::default()
+    };
+    let mut u = unit("main.c", &["clang", "-std=c11"]);
+    u.dir = scope.root.clone();
+    u.file = u.dir.join(&u.file);
+    let header = dir.join("external.h");
+    let pch = dir.join("external.pch");
+    fs::write(&header, "#include <stddef.h>\n#define INVOKE() target()\n").unwrap();
+    let built = std::process::Command::new(driver("clang").unwrap())
+        .args(clang_args(&u))
+        .args(["-Xclang", "-detailed-preprocessing-record", "-xc-header"])
+        .arg(header)
+        .arg("-o")
+        .arg(&pch)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    u.args
+        .extend(["-include-pch".into(), pch.display().to_string()]);
+    let _guard = crate::lock();
+    let parser = Parser::new().unwrap();
+    let source = "int count; int target(void) { return count; } int run(void) { return INVOKE(); }";
+    for extra in ["", "#include \"does_not_exist_12345.h\""] {
+        fs::write(&u.file, format!("{source}\n{extra}\n")).unwrap();
+        let full = parser.parse_with_pch(&u, &scope, false);
+        let filtered = parser.parse_with_pch(&u, &scope, true);
+        for tu in [&full, &filtered] {
+            assert_eq!(tu.failed, None);
+            assert_eq!(tu.missing_include, !extra.is_empty());
+            assert_eq!(
+                tu.error_count,
+                usize::from(!extra.is_empty()),
+                "{:?}",
+                tu.errors
+            );
+            let calls = &def(tu, "run").calls;
+            assert_eq!(calls[0].usr, def(tu, "target").usr);
+            assert_eq!(calls[0].macro_name.as_deref(), Some("INVOKE"));
+            assert!(tu.ref_symbols.iter().any(|s| s.name == "count"));
+        }
+        assert_eq!(full.defs, filtered.defs);
+        assert_eq!(full.ref_symbols, filtered.ref_symbols);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repository_isystem_header_keeps_its_function() {
+    let dir = std::env::temp_dir().join(format!("atlas-repo-isystem-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("inc")).unwrap();
+    std::fs::write(dir.join("inc/real.h"), "int secret(void) { return 7; }").unwrap();
+    let scope = Scope {
+        root: crate::paths::canonical(&dir),
+        ..Scope::default()
+    };
+    let mut u = unit("main.c", &["clang", "-isystem", "inc"]);
+    u.dir = scope.root.clone();
+    u.file = u.dir.join(&u.file);
+    std::fs::write(&u.file, "#include <real.h>\n").unwrap();
+    let _guard = crate::lock();
+    let tu = Parser::new().unwrap().parse(&u, &scope);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+    assert_eq!(def(&tu, "secret").file, "inc/real.h");
+}
+
+#[test]
 fn cpp_drivers_only_supply_the_missing_language_of_c_sources() {
     for driver in [
         "g++",
