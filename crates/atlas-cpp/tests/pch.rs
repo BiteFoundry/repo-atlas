@@ -133,6 +133,7 @@ static int chosen(void) { return 0; }
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "1234567".into(),
@@ -340,6 +341,7 @@ fn build_units(
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "1234567".into(),

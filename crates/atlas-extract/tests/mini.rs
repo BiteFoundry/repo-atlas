@@ -399,6 +399,7 @@ fn unmatched_index_paths_fail_early_with_samples() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: atlas_model::schema::BaseCommit {
             sha: "0000000".into(),

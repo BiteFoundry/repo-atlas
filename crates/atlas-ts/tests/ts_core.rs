@@ -14,6 +14,7 @@ fn fixture() -> Built {
             badge: None,
             example: None,
             version: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "fixture".into(),
@@ -145,6 +146,7 @@ window.addEventListener("load", appB);
             badge: None,
             example: None,
             version: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "test".into(),

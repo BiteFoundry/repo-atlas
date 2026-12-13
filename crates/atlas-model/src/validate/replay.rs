@@ -151,12 +151,21 @@ fn check_base_commands<'a>(ck: &mut Checker, base: &'a Value, ids: &Ids<'_>) -> 
         ck.check_cmd(c, ids, "base");
     }
     if cmds.map.is_empty() {
-        ck.err(
-            "cmd_none",
-            "base",
-            Value::Null,
-            "외부 커맨드가 하나도 없음".into(),
-        );
+        if ck.library {
+            ck.warn(
+                "cmd_none",
+                "base",
+                Value::Null,
+                "외부 커맨드가 없음 (library 모드)".into(),
+            );
+        } else {
+            ck.err(
+                "cmd_none",
+                "base",
+                Value::Null,
+                "외부 커맨드가 하나도 없음".into(),
+            );
+        }
     }
     cmds
 }

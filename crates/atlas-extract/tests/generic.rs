@@ -284,6 +284,7 @@ pub fn generic_const<const N: usize>(s: Arr<N>) -> Dst { s.into() }
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -605,6 +606,7 @@ impl Remote { pub fn kind(&self) -> Tag { Tag } }
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

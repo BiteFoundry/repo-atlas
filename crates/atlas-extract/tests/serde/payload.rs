@@ -266,6 +266,7 @@ fn save<T: Serialize>(val: T) { serde_json::to_string(&val); }
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),

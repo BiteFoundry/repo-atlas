@@ -44,6 +44,7 @@ fn candidates(target: Option<&str>) -> impl Fn(&str) -> Vec<String> {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "fixture".into(),

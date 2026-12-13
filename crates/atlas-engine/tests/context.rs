@@ -105,6 +105,7 @@ fn base_atlas(
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         index: None,
         snapshot: None,

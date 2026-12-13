@@ -175,6 +175,7 @@ impl Snapshot<'_> {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit,
             config,

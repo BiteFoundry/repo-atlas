@@ -35,6 +35,7 @@ fn cargo_bin_exe_process_entries_positive_negative_and_diff() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -418,6 +419,7 @@ fn process_entries_follow_all_main_branches_regardless_of_argv() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

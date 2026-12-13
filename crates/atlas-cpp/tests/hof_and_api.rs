@@ -131,6 +131,7 @@ fn run(name: &str, dir: PathBuf, db: PathBuf) -> Built {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

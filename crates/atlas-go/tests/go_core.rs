@@ -14,6 +14,7 @@ fn fixture() -> Built {
             badge: None,
             example: None,
             version: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "fixture".into(),
@@ -284,6 +285,7 @@ func main() {
             badge: None,
             example: None,
             version: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "test".into(),

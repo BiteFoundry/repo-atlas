@@ -231,6 +231,7 @@ fn server_wrapper_and_backoff_loop() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

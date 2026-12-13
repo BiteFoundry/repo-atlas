@@ -45,6 +45,7 @@ fn history(repo: &Path, config: &Config) -> HistoryBuilt {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: String::new(),

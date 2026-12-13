@@ -810,6 +810,7 @@ fn t_open_unknown() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000001".into(),

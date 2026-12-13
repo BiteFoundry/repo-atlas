@@ -52,6 +52,7 @@ fn dyn_dispatch_requires_a_compiled_callback_invocation() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "fixture".into(),

@@ -151,6 +151,7 @@ fn resolves_python_bridges_and_reuses_cached_facts() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

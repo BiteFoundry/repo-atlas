@@ -38,6 +38,7 @@ fn spawned_local_closure_shadows_the_same_named_function() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "fixture".into(),

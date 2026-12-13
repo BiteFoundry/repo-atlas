@@ -36,6 +36,7 @@ pub(super) fn build_script_lang(
         example: None,
         version: config.repo.version,
         lang: Some(language.into()),
+        library: None,
     };
     let (atlas, files) = match lang {
         Lang::Tcl => {

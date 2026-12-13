@@ -55,6 +55,7 @@ fn logger_registration_only_creates_no_write_path() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

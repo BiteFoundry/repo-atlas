@@ -127,6 +127,7 @@ pub(super) fn extract_from(
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: commit_meta(sha, sha),
         config: &cfg,

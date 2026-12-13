@@ -65,6 +65,8 @@ struct Checker {
     hashes: FxHashMap<usize, bool>,
     /// true when root `noCode: true` allows empty `code` with a valid 16-hex `hash` (B8).
     no_code: bool,
+    /// true when `repo.library: true` downgrades `cmd_none` from ERROR to WARN.
+    library: bool,
 }
 
 impl Checker {
@@ -262,6 +264,10 @@ fn check_root_fields(ck: &mut Checker, d: &Value) {
             format!("repo.lang이 {}가 아님: {lang}", LANGS.join(", ")),
         );
     }
+    ck.library = repo
+        .and_then(|r| get(r, "library"))
+        .and_then(Value::as_bool)
+        == Some(true);
 }
 
 /// The `crates` list: duplicate and nameless crates. Returns the set of crate ids.

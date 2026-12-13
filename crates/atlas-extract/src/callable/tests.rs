@@ -381,6 +381,7 @@ fn rayon_core_callbacks_connect_and_unused_closure_stays_unlinked() {
         example: None,
         version: None,
         lang: None,
+        library: None,
     };
     let commit = BaseCommit {
         sha: "0000000".into(),

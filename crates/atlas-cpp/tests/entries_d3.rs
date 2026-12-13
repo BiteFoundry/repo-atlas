@@ -322,6 +322,7 @@ fn entries_and_bridges_resolve_and_reuse_cached_facts() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
