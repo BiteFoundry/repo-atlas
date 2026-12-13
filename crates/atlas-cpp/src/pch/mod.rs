@@ -31,7 +31,6 @@ impl GroupPch<'_> {
             apply_includes(self.dir.as_ref().unwrap(), deps, paths);
         }
     }
-    #[allow(dead_code)]
     pub(crate) fn is_external_only(&self, i: usize) -> bool {
         self.external_only.contains(&i)
     }
