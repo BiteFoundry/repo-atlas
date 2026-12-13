@@ -35,6 +35,7 @@ fn trait_object_origins_flow_through_fields_and_factory_returns() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "fixture".into(),

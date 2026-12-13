@@ -107,6 +107,9 @@ record!(Repo {
     /// data is written as before. Read it with [`Repo::lang`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
+    /// True when this repository is indexed as a library without required external commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<bool>,
 });
 
 /// What `repo.lang` says, for the screens: a C or C++ repository calls its crates targets and

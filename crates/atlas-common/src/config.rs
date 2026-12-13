@@ -152,6 +152,9 @@ pub struct CppConfig {
     pub app_vars: Option<AppVarConfig>,
     /// message emission patterns for external surfaces (C8)
     pub messages: Option<MessageConfig>,
+    /// treat `.c` files without explicit `-x` as C++ even for non-C++ driver names
+    #[serde(default)]
+    pub force_cpp: bool,
 }
 
 /// `[index]`: the cargo feature options for indexing, as on cargo's command line.
@@ -172,6 +175,8 @@ pub struct RepoConfig {
     pub name: Option<String>,
     pub badge: Option<String>,
     pub version: Option<String>,
+    #[serde(default)]
+    pub library: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -316,6 +316,7 @@ fn library_main_and_nested_subcommands() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -469,6 +470,7 @@ fn outside() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

@@ -36,6 +36,7 @@ fn build(name: &str, source: &str) -> Vec<Edge> {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

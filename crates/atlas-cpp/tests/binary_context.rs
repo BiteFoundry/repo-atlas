@@ -45,6 +45,7 @@ fn build_config(dir: &Path, sources: &[(&str, &str)], config: &Config) -> Atlas 
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -606,6 +607,7 @@ fn build_cached(dir: &Path, sources: &[(&str, &str)]) -> (Atlas, Atlas) {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

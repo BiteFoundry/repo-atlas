@@ -779,6 +779,7 @@ fn guarded_spawn_wrappers_apply_spawn_only_to_deferred_task_bodies() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

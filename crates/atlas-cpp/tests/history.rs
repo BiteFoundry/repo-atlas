@@ -71,6 +71,7 @@ fn repo_record() -> Repo {
         example: None,
         version: None,
         lang: None,
+        library: None,
     }
 }
 

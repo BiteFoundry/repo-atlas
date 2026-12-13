@@ -51,6 +51,7 @@ fn build_fixture(dir: &Path, name: &str, files: &[(&str, &str)]) -> atlas_cpp::B
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -532,6 +533,7 @@ fn cpp_precise_fixture_resolves_visit_printer_on_item_without_cmake() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

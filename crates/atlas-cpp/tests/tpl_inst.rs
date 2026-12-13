@@ -60,6 +60,7 @@ fn build(name: &str, header: &str, std: &str, use_sites: &str) -> Base {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

@@ -142,6 +142,7 @@ fn runtime_logger_connects_in_matching_program_without_flush_or_test_leakage() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

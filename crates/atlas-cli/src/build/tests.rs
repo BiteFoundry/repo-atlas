@@ -252,6 +252,7 @@ fn text_report_includes_implicit_drop_mir_summary() {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             index: None,
             snapshot: None,

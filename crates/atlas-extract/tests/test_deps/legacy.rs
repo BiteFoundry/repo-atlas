@@ -16,6 +16,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             index: None,
             snapshot: None,

@@ -153,6 +153,7 @@ dependencies = [
  "flate2",
  "indexmap",
  "pretty_assertions",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

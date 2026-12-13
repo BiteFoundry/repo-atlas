@@ -171,6 +171,7 @@ int template_virtual_diamond() { TVD<int> d; TVA<int>* p = &d; return p->f(); }
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -488,6 +489,7 @@ fn build_cached(dir: &Path, cache: &Cache) -> Built {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),

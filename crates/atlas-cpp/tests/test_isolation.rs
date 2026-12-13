@@ -107,6 +107,7 @@ fn cmake_with(
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -702,6 +703,7 @@ int run_mock() {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),

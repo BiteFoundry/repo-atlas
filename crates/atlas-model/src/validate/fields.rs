@@ -93,6 +93,7 @@ fn root_fields(kind: &str) -> Option<Fields> {
             ("example", Ty::Bool, Optional),
             ("version", STR, Optional),
             ("lang", STR, Optional),
+            ("library", Ty::Bool, Optional),
         ],
         "index" => &[
             ("features", Ty::Arr(&STR), Optional),

@@ -664,6 +664,7 @@ fn run_with(config: &Config, env: &BuildEnv) -> (Atlas, BuildReport) {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),
@@ -962,6 +963,7 @@ mod tests {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),

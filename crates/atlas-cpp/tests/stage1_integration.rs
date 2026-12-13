@@ -62,6 +62,7 @@ fn base_opts<'a>(dir: &Path, cc: &Path, cfg: &'a Config) -> Options<'a> {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

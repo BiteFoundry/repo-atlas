@@ -28,6 +28,7 @@ fn build(dir: &Path, file: &Path, source: &str, std: &str) -> atlas_cpp::Built {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

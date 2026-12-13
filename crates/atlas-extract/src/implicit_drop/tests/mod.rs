@@ -115,6 +115,7 @@ fn dummy_repo() -> (Repo, BaseCommit, Config) {
             version: None,
             example: None,
             lang: None,
+            library: None,
         },
         BaseCommit {
             sha: "0000000".into(),

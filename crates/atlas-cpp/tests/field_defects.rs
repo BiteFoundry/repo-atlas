@@ -76,6 +76,7 @@ fn cmake_header_id_survives_reordered_and_missing_units() {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),

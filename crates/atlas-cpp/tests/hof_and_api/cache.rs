@@ -49,6 +49,7 @@ void start_jthread() { std::jthread t(j_worker, task_b); }
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

@@ -26,6 +26,7 @@ pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
                 example: Some(true),
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),

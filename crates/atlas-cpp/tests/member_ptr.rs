@@ -107,6 +107,7 @@ int omitted(Stats& obj, const Named& row) { return (obj.*row.first)(); }
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -188,6 +189,7 @@ fn build_in(dir: &Path, cache: Option<&Cache>) -> Built {
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),

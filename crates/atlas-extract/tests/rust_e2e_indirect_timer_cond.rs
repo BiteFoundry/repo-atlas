@@ -106,6 +106,7 @@ fn indirect_calls_channel_forwarding_and_timer_roots() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

@@ -49,6 +49,7 @@ fn build_fixture(dir: &Path, files: &[(&str, &str)]) -> atlas_cpp::Built {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -383,6 +384,7 @@ fn cpp_precise_fixture_emits_scoped_guard_dtor_without_cmake() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -533,6 +535,7 @@ int main() { with_local(1); competing(2); }
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -642,6 +645,7 @@ fn build_cached(dir: &Path, files: &[(&str, &str)]) -> atlas_model::Atlas {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

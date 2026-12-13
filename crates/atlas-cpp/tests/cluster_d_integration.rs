@@ -26,6 +26,7 @@ fn build_fixture(root: &Path, cc: &Path, jobs: usize, cache: Option<&Cache>, nam
                 example: None,
                 version: None,
                 lang: None,
+                library: None,
             },
             commit: BaseCommit {
                 sha: "0000000".into(),

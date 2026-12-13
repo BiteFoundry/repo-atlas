@@ -23,6 +23,7 @@ fn extract_at(dir: PathBuf, exclude: Vec<String>) -> Built {
             badge: None,
             example: Some(true),
             version: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "fixture".into(),

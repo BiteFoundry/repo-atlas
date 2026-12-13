@@ -760,6 +760,7 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

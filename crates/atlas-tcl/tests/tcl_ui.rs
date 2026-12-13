@@ -23,6 +23,7 @@ fn extract_at(dir: PathBuf, exclude: &[&str]) -> Built {
             example: Some(true),
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "fixture".into(),

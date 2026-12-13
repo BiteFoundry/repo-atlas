@@ -61,6 +61,7 @@ fn build(name: &str, files: &[(&str, &str)], units: &[(&str, &[&str])]) -> Built
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

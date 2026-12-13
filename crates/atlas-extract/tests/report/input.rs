@@ -552,6 +552,7 @@ pub(super) fn run(with_dev_deps: bool) -> (atlas_model::Atlas, atlas_extract::Bu
             example: None,
             version: None,
             lang: None,
+            library: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
@@ -570,6 +571,7 @@ pub(super) fn empty_repo() -> Repo {
         example: None,
         version: None,
         lang: None,
+        library: None,
     }
 }
 
