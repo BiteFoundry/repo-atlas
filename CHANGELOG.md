@@ -2,6 +2,25 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.7 (2026-12-13)
+
+AlmaLinux 8 / RHEL 8(`glibc 2.28`) 지원을 위한 Linux 릴리스 빌드 타깃 하향 및 자동 검증 파이프라인을 추가한 패치 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지
+- **묶은 형식(`packed`)**: 판 **4 유지**
+- **Linux 최소 glibc**: `2.35` → **`2.28`** (AlmaLinux 8 / RHEL 8 / Rocky Linux 8+ 지원, 호스트 `libclang.so` 동적 로드 유지)
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.7`**으로 동기화
+
+### 주요 변경 사항
+
+- **AlmaLinux 8 / GLIBC 2.28 Linux 프리빌드 지원 (`.github/workflows/release.yml`, `scripts/verify-glibc.mjs`)**:
+  - `x86_64-unknown-linux-gnu`·`aarch64-unknown-linux-gnu` 릴리스 빌드를 `cargo-zigbuild` (`--target *.2.28`)로 전환
+  - 릴리스 파이프라인에 `scripts/verify-glibc.mjs --max 2.28` ELF 심볼 상한 검증과 `almalinux:8` Docker 컨테이너 실행·인덱싱 스모크 테스트 추가
+  - Linux `libclang` 미탐지 안내(`crates/atlas-cpp/src/libclang.rs`) 및 OS 지원 문서에 AlmaLinux/RHEL `dnf install clang-libs` 경로 추가
+
 ## v0.3.6 (2026-12-13)
 
 `v0.3.5` 이후 HTML 뷰어 리디자인(한·영 전환 및 인버트 테마), 전 워크스페이스 기술부채 분해(`atlas-common` 신설, 파일 `< 1,000L` · 함수 `CCN < 15` · `god_function == 0`), 6종 플랫폼 `@bitefoundry/repo-atlas` npm 프리빌드 배포 파이프라인을 묶은 릴리스.
