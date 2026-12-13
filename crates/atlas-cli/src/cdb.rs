@@ -2,7 +2,7 @@
 //! Implemented in Wave 3B Track 3B-2.
 
 use anyhow::Context;
-use atlas_cpp::cdb::{GenerateOptions, audit, generate_from_str};
+use atlas_cpp::cdb::{GenerateOptions, audit, compile_dir_marker, generate_from_str};
 use atlas_cpp::vfs::PathMap;
 use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,9 @@ pub(crate) struct GenerateArgs {
     /// 시작 작업 디렉터리 (기본: 저장소 루트)
     #[arg(long)]
     pub(crate) cwd: Option<PathBuf>,
+    /// 첫 번째 캡처 그룹으로 시작 작업 디렉터리 기준 경로를 지정하는 정규식
+    #[arg(long = "dir-marker")]
+    pub(crate) dir_marker: Option<String>,
 }
 
 #[derive(Args)]
@@ -69,6 +72,11 @@ fn generate(args: GenerateArgs) -> anyhow::Result<ExitCode> {
     let config = crate::load_config(&args.dir, args.config.as_deref())?;
     let mut path_map = config.cpp.map(|c| c.path_map).unwrap_or_default();
     path_map.extend(args.path_map);
+    let dir_marker = args
+        .dir_marker
+        .as_deref()
+        .map(compile_dir_marker)
+        .transpose()?;
     let log = if args.log == Path::new("-") {
         std::io::read_to_string(std::io::stdin()).context("stdin 읽기 실패")?
     } else {
@@ -78,6 +86,7 @@ fn generate(args: GenerateArgs) -> anyhow::Result<ExitCode> {
     let root = std::path::absolute(&args.dir).unwrap_or(args.dir);
     let opts = GenerateOptions {
         initial_dir: args.cwd.unwrap_or_else(|| root.clone()),
+        dir_marker,
         root,
         path_map: PathMap::parse(&path_map)?,
         extra_args: args.extra_args,
@@ -96,6 +105,9 @@ fn generate(args: GenerateArgs) -> anyhow::Result<ExitCode> {
     }
     let json = serde_json::to_string_pretty(&entries)? + "\n";
     std::fs::write(&args.out, json).with_context(|| format!("{} 쓰기 실패", args.out.display()))?;
+    for w in &report.warnings {
+        eprintln!("WARN  {w}");
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(ExitCode::SUCCESS)
 }
