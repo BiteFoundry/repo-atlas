@@ -378,7 +378,9 @@ impl Group<'_> {
                 resource,
                 path: pch,
                 dir: self.dir.to_owned(),
-                external_only: !deps.iter().any(|p| is_in_scope(p, self.scope)),
+                // Only C PCHs use excludeDeclarationsFromPCH: in C++, libclang switches to
+                // ASTUnit::TopLevelDecls, which surfaces implicit template instantiations.
+                external_only: self.c_mode && !deps.iter().any(|p| is_in_scope(p, self.scope)),
                 deps,
             })
         } else {
