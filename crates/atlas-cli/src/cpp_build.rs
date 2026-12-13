@@ -10,11 +10,16 @@ use std::path::{Path, PathBuf};
 /// process cannot set its own environment without unsafe code, and the worker processes inherit
 /// it (docs/OS-SUPPORT.md).
 pub(super) fn rerun_with_found_libclang() -> anyhow::Result<()> {
-    if atlas_cpp::libclang_available().is_ok() {
-        return Ok(());
-    }
-    let Some(found) = atlas_cpp::libclang::extra_dir() else {
-        return Ok(());
+    let found = if let Some(bundled) = atlas_cpp::libclang::bundled_dir() {
+        bundled
+    } else {
+        if atlas_cpp::libclang_available().is_ok() {
+            return Ok(());
+        }
+        let Some(found) = atlas_cpp::libclang::extra_dir() else {
+            return Ok(());
+        };
+        found
     };
     let status = std::process::Command::new(std::env::current_exe().context("실행 파일 경로")?)
         .args(std::env::args_os().skip(1))

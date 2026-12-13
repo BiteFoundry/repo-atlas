@@ -212,10 +212,16 @@ pub fn probe_needs_resource_dir(sample: &Unit, force_cpp: bool) -> bool {
     })
 }
 
-/// What `clang -print-resource-dir` says, for the clang beside libclang; asked once.
+/// What `libatlas_clang` bundles or `clang -print-resource-dir` says; asked once.
 pub fn detect_resource_dir() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
+        if let Some(dir) = atlas_clang_ext::loaded_resource_dir().or_else(|| {
+            crate::libclang::resolved_library_path()
+                .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p)?.resource_dir())
+        }) {
+            return Some(dir);
+        }
         let out = Command::new(driver("clang")?)
             .arg("-print-resource-dir")
             .output()

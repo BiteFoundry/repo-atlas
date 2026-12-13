@@ -177,6 +177,9 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
         deps: BTreeMap::new(),
         external_only: BTreeSet::new(),
     };
+    let atlas_ext = crate::libclang::resolved_library_path()
+        .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
+        .map(Arc::new);
     let cxx = driver("clang++");
     let cc = driver("clang");
     let compiler = |c_mode| {
@@ -190,7 +193,7 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
     for (i, u) in units.iter().enumerate() {
         let args = clang_args_with_tail(u, scope);
         let c_mode = is_c(&u.file, &args);
-        if compiler(c_mode).is_some()
+        if (atlas_ext.is_some() || compiler(c_mode).is_some())
             && let Some(args) = normalize_pch_args(args)
         {
             let cwd = has_relative_path_arg(&args).then_some(u.dir.as_path());
@@ -210,6 +213,7 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
     let Some(dir) = result.dir.as_deref() else {
         return result;
     };
+    let atlas_ext_ref = atlas_ext.as_deref();
     // the groups build at once, a run of them per core
     let per = groups
         .len()
@@ -222,7 +226,8 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
                         dir,
                         cwd: cwd.unwrap_or(&units[indices[0]].dir),
                         args,
-                        compiler: compiler(*c_mode).unwrap(),
+                        compiler: compiler(*c_mode),
+                        atlas_ext: atlas_ext_ref,
                         c_mode: *c_mode,
                         scope,
                     };
@@ -263,7 +268,8 @@ struct Group<'a> {
     dir: &'a Path,
     cwd: &'a Path,
     args: &'a [String],
-    compiler: &'a Path,
+    compiler: Option<&'a Path>,
+    atlas_ext: Option<&'a atlas_clang_ext::AtlasClangExt>,
     c_mode: bool,
     scope: &'a Scope,
 }
@@ -324,8 +330,12 @@ impl Group<'_> {
         fs::write(&hpp, text).ok()?;
         // the templates the headers use are instantiated once, in the PCH, where the compiler can
         const INSTANTIATE: &str = "-fpch-instantiate-templates";
+        if let Some(atlas) = self.atlas_ext {
+            return self.build_pass_in_process(atlas, lang, &hpp, &pch, allow_project, INSTANTIATE);
+        }
+        let compiler = self.compiler?;
         let compile = |instantiate: bool| {
-            Command::new(self.compiler)
+            Command::new(compiler)
                 .current_dir(self.cwd)
                 .args(self.args)
                 .args(instantiate.then_some(INSTANTIATE))
@@ -355,7 +365,7 @@ impl Group<'_> {
             && (allow_project
                 || fs::read_to_string(hpp.with_extension("d"))
                     .is_ok_and(|d| !d.lines().any(|l| l.ends_with(':'))))
-            && let Ok(info) = Command::new(self.compiler)
+            && let Ok(info) = Command::new(compiler)
                 .arg("-module-file-info")
                 .arg(&pch)
                 .output()
@@ -373,29 +383,74 @@ impl Group<'_> {
                 .map(|p| PathBuf::from(p.strip_suffix(" [System]").unwrap_or(p)))
                 .filter(|p| !p.starts_with(self.dir))
                 .collect();
-            if c_system_pch_triggers_msvc_intrin_tax(
-                self.c_mode,
-                allow_project,
-                self.args,
-                self.scope,
-                resource.as_deref(),
-                &deps,
-            ) {
-                return None;
-            }
-
-            Some(Pch {
-                resource,
-                path: pch,
-                dir: self.dir.to_owned(),
-                // Only C PCHs use excludeDeclarationsFromPCH: in C++, libclang switches to
-                // ASTUnit::TopLevelDecls, which surfaces implicit template instantiations.
-                external_only: self.c_mode && !deps.iter().any(|p| is_in_scope(p, self.scope)),
-                deps,
-            })
+            self.finish_pch(pch, resource, deps, allow_project)
         } else {
             None
         }
+    }
+
+    fn build_pass_in_process(
+        &self,
+        atlas: &atlas_clang_ext::AtlasClangExt,
+        lang: &str,
+        hpp: &Path,
+        pch: &Path,
+        allow_project: bool,
+        instantiate: &str,
+    ) -> Option<Pch> {
+        let mut args = Vec::with_capacity(self.args.len() + 10);
+        args.push(if self.c_mode { "clang" } else { "clang++" }.to_owned());
+        args.extend(self.args.iter().cloned());
+        if !self.c_mode {
+            args.push(instantiate.to_owned());
+        }
+        args.extend([
+            "-Xclang".into(),
+            "-detailed-preprocessing-record".into(),
+            "-x".into(),
+            lang.into(),
+            hpp.to_string_lossy().into_owned(),
+            "-Wno-error".into(),
+            "-o".into(),
+            pch.to_string_lossy().into_owned(),
+        ]);
+        let built = atlas
+            .build_pch(&args, self.cwd, allow_project, self.dir)
+            .ok()?;
+        self.finish_pch(
+            pch.to_path_buf(),
+            built.resource,
+            built.deps.into(),
+            allow_project,
+        )
+    }
+
+    fn finish_pch(
+        &self,
+        path: PathBuf,
+        resource: Option<String>,
+        deps: Arc<[PathBuf]>,
+        allow_project: bool,
+    ) -> Option<Pch> {
+        if c_system_pch_triggers_msvc_intrin_tax(
+            self.c_mode,
+            allow_project,
+            self.args,
+            self.scope,
+            resource.as_deref(),
+            &deps,
+        ) {
+            return None;
+        }
+        Some(Pch {
+            resource,
+            path,
+            dir: self.dir.to_owned(),
+            // Only C PCHs use excludeDeclarationsFromPCH: in C++, libclang switches to
+            // ASTUnit::TopLevelDecls, which surfaces implicit template instantiations.
+            external_only: self.c_mode && !deps.iter().any(|p| is_in_scope(p, self.scope)),
+            deps,
+        })
     }
 }
 

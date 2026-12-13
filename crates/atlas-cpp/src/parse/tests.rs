@@ -274,15 +274,32 @@ fn external_pch_keeps_calls_macro_expansions_refs_and_missing_includes() {
     let header = dir.join("external.h");
     let pch = dir.join("external.pch");
     fs::write(&header, "#include <stddef.h>\n#define INVOKE() target()\n").unwrap();
-    let built = std::process::Command::new(driver("clang").unwrap())
-        .args(clang_args(&u))
-        .args(["-Xclang", "-detailed-preprocessing-record", "-xc-header"])
-        .arg(header)
-        .arg("-o")
-        .arg(&pch)
-        .status()
-        .unwrap();
-    assert!(built.success());
+    if let Some(ext) = crate::libclang::resolved_library_path()
+        .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
+    {
+        let mut pch_args = vec!["clang".to_owned()];
+        pch_args.extend(clang_args(&u));
+        pch_args.extend([
+            "-Xclang".into(),
+            "-detailed-preprocessing-record".into(),
+            "-xc-header".into(),
+            header.to_string_lossy().into_owned(),
+            "-o".into(),
+            pch.to_string_lossy().into_owned(),
+        ]);
+        ext.build_pch(&pch_args, &u.dir, true, &dir)
+            .expect("in-process PCH build");
+    } else {
+        let built = std::process::Command::new(driver("clang").unwrap())
+            .args(clang_args(&u))
+            .args(["-Xclang", "-detailed-preprocessing-record", "-xc-header"])
+            .arg(&header)
+            .arg("-o")
+            .arg(&pch)
+            .status()
+            .unwrap();
+        assert!(built.success());
+    }
     u.args
         .extend(["-include-pch".into(), pch.display().to_string()]);
     let _guard = crate::lock();

@@ -162,11 +162,27 @@ fn version(name: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// Bundled `libclang` shipped beside the `repo-atlas` executable, when `LIBCLANG_PATH` is unset.
+pub fn bundled_dir() -> Option<PathBuf> {
+    if std::env::var_os("LIBCLANG_PATH").is_some() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let file = Os::current().file();
+    [dir.to_path_buf(), dir.join("../lib"), dir.join("../bin")]
+        .into_iter()
+        .find(|d| d.join(file).is_file())
+}
+
 /// The first folder of [`candidates`] that has libclang, for this OS. None when `LIBCLANG_PATH`
 /// is set (clang-sys then looks only there) or nothing is found.
 pub fn extra_dir() -> Option<PathBuf> {
     if std::env::var_os("LIBCLANG_PATH").is_some() {
         return None;
+    }
+    if let Some(dir) = bundled_dir() {
+        return Some(dir);
     }
     let os = Os::current();
     let env = |k: &str| std::env::var_os(k);
@@ -182,6 +198,24 @@ pub fn extra_dir() -> Option<PathBuf> {
         .into_iter()
         .map(PathBuf::from)
         .find(|d| d.join(os.file()).is_file())
+}
+
+/// Concrete `libclang` shared library path configured by `LIBCLANG_PATH`, bundled beside the
+/// binary, or found in [`extra_dir`].
+pub fn resolved_library_path() -> Option<PathBuf> {
+    let file = Os::current().file();
+    if let Some(raw) = std::env::var_os("LIBCLANG_PATH") {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+        let candidate = p.join(file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        return None;
+    }
+    extra_dir().map(|d| d.join(file))
 }
 
 /// What to install or set when libclang cannot be loaded, for `os`.

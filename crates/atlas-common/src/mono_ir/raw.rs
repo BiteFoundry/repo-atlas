@@ -193,12 +193,10 @@ fn strip_verbatim(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-fn relative_file(fields: &str, root: &str) -> Option<String> {
-    let file = text(fields, "filename: ")?.replace('\\', "/");
+fn relative_file_parts(filename: &str, directory: &str, root: &str) -> Option<String> {
+    let file = filename.replace('\\', "/");
     let file = strip_verbatim(&file);
-    let directory = text(fields, ", directory: ")
-        .unwrap_or_default()
-        .replace('\\', "/");
+    let directory = directory.replace('\\', "/");
     let directory = strip_verbatim(&directory);
     let absolute = if file.starts_with('/') || file.as_bytes().get(1) == Some(&b':') {
         file.to_owned()
@@ -214,6 +212,12 @@ fn relative_file(fields: &str, root: &str) -> Option<String> {
     #[cfg(not(windows))]
     let under_root = absolute.starts_with(root);
     under_root.then(|| absolute[root.len()..].trim_start_matches("./").into())
+}
+
+fn relative_file(fields: &str, root: &str) -> Option<String> {
+    let filename = text(fields, "filename: ")?;
+    let directory = text(fields, ", directory: ").unwrap_or_default();
+    relative_file_parts(&filename, &directory, root)
 }
 
 // Pending invokes always use the text parser: only a valid UTF-8 line clears pending.
@@ -517,16 +521,165 @@ fn table_args(tables: &mut HashMap<usize, Vec<String>>, line_no: usize, args: &s
     }
 }
 
-/// Reads one LLVM IR stream and stores workspace debug paths relative to root.
-pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Result<UnitIr> {
+fn normalized_root(root: &Path) -> io::Result<String> {
     let root = std::path::absolute(root)?
         .to_string_lossy()
         .replace('\\', "/");
-    let root = format!("{}/", strip_verbatim(&root).trim_end_matches('/'));
+    Ok(format!("{}/", strip_verbatim(&root).trim_end_matches('/')))
+}
+
+/// Reads one LLVM IR stream and stores workspace debug paths relative to root.
+pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Result<UnitIr> {
+    let root = normalized_root(root)?;
     let mut parser = Parser {
         cpp: lang == Lang::Cpp,
         ..Parser::default()
     };
     scan_lines(reader, |bytes| parser.consume(bytes, &root))?;
     Ok(parser.finish())
+}
+
+#[derive(Deserialize)]
+struct RawJsonFile {
+    id: u32,
+    filename: String,
+    directory: String,
+}
+
+#[derive(Deserialize)]
+struct RawJsonMeta {
+    files: Vec<RawJsonFile>,
+    unit: Option<u32>,
+    subprograms: Vec<(u32, Option<u32>, u32, String)>,
+    scopes: HashMap<u32, u32>,
+    #[serde(default)]
+    scope_files: HashMap<u32, u32>,
+    locations: HashMap<u32, Location>,
+}
+
+#[derive(Deserialize)]
+struct RawJsonUnitIr {
+    definitions: Vec<RawDefinition>,
+    #[serde(default)]
+    vtable: HashSet<String>,
+    #[serde(default)]
+    cpp_tables: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    dead_cleanups: HashSet<usize>,
+    metadata: RawJsonMeta,
+    #[serde(default)]
+    ssa: usize,
+}
+
+/// Parses raw C++ `UnitIr` JSON emitted in-memory by `libatlas_clang` and normalizes debug file
+/// paths and C++ short subprogram names using the exact same rules as [`parse_unit_ir`].
+pub fn parse_unit_ir_json(json: &str, root: &Path) -> io::Result<UnitIr> {
+    let root = normalized_root(root)?;
+    let raw: RawJsonUnitIr = serde_json::from_str(json)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("unit ir json: {e}")))?;
+    let mut files = HashMap::with_capacity(raw.metadata.files.len());
+    for f in raw.metadata.files {
+        if let Some(rel) = relative_file_parts(&f.filename, &f.directory, &root) {
+            files.insert(f.id, rel);
+        }
+    }
+    let subprograms = raw
+        .metadata
+        .subprograms
+        .into_iter()
+        .map(|(id, file, line, name)| {
+            let short = cpp_short_name(&name).trim_start_matches("r#").to_owned();
+            (id, file, line, short)
+        })
+        .collect();
+    let mut vtable = raw.vtable;
+    vtable.extend(raw.cpp_tables.values().flatten().cloned());
+    let mut unit = UnitIr {
+        file: PathBuf::new(),
+        definitions: raw.definitions,
+        vtable,
+        cpp_tables: raw.cpp_tables,
+        dead_cleanups: raw.dead_cleanups,
+        rust_tables: HashMap::new(),
+        table_args: HashMap::new(),
+        generic_subprograms: HashMap::new(),
+        metadata: Metadata {
+            files,
+            unit: raw.metadata.unit,
+            subprograms,
+            scopes: raw.metadata.scopes,
+            scope_files: raw.metadata.scope_files,
+            locations: raw.metadata.locations,
+        },
+        ssa: raw.ssa,
+    };
+    if unit
+        .metadata
+        .unit
+        .is_some_and(|u| !unit.metadata.files.contains_key(&u))
+    {
+        return Ok(UnitIr::default());
+    }
+    unit.file = unit
+        .metadata
+        .unit
+        .and_then(|id| unit.metadata.files.get(&id))
+        .map_or_else(PathBuf::new, PathBuf::from);
+    Ok(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unit_ir_json_normalizes_paths_and_cpp_short_names() {
+        let root = std::env::temp_dir().join("atlas-mono-ir-json-test");
+        let root_str = std::path::absolute(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let json = serde_json::json!({
+            "definitions": [{
+                "symbol": "_ZN3app3runEv",
+                "local": false,
+                "debug": 2,
+                "calls": [
+                    {"symbol": "_ZN3app4leafEv", "debug": 4, "line": 1},
+                    {"symbol": null, "debug": 4, "line": 2}
+                ]
+            }],
+            "vtable": [],
+            "cpp_tables": {"_ZTVN3app4ImplE": ["_ZN3app4Impl3runEi"]},
+            "dead_cleanups": [1],
+            "metadata": {
+                "files": [
+                    {"id": 1, "filename": "src/main.cc", "directory": root_str},
+                    {"id": 9, "filename": "/usr/include/vector", "directory": ""}
+                ],
+                "unit": 1,
+                "subprograms": [
+                    [2, 1, 10, "operator()<double>"],
+                    [3, 9, 42, "std::sort"]
+                ],
+                "scopes": {"5": 2},
+                "scope_files": {"5": 1},
+                "locations": {"4": {"scope": 5, "parent": null, "line": 12}}
+            },
+            "ssa": 1
+        })
+        .to_string();
+        let ir = parse_unit_ir_json(&json, &root).unwrap();
+        assert_eq!(ir.file, PathBuf::from("src/main.cc"));
+        assert_eq!(ir.ssa, 1);
+        assert!(ir.vtable.contains("_ZN3app4Impl3runEi"));
+        assert!(ir.dead_cleanups.contains(&1));
+        assert_eq!(
+            ir.metadata.files.get(&1).map(String::as_str),
+            Some("src/main.cc")
+        );
+        assert!(!ir.metadata.files.contains_key(&9));
+        assert_eq!(ir.metadata.subprograms[0].3, "operator()");
+        assert_eq!(ir.metadata.subprograms[1].3, "sort");
+    }
 }
