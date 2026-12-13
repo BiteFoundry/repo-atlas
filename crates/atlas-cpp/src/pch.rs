@@ -10,6 +10,7 @@ pub(crate) struct GroupPch<'a> {
     pub(crate) units: Cow<'a, [Unit]>,
     dir: Option<PathBuf>,
     deps: BTreeMap<usize, Arc<[PathBuf]>>,
+    external_only: BTreeSet<usize>,
 }
 
 impl Drop for GroupPch<'_> {
@@ -25,6 +26,10 @@ impl GroupPch<'_> {
         if let Some(deps) = self.deps.get(&i) {
             apply_includes(self.dir.as_ref().unwrap(), deps, paths);
         }
+    }
+    #[allow(dead_code)]
+    pub(crate) fn is_external_only(&self, i: usize) -> bool {
+        self.external_only.contains(&i)
     }
     fn directory(&mut self) -> Option<&Path> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -48,13 +53,23 @@ pub(crate) fn apply_includes(temp_dir: &Path, deps: &[PathBuf], paths: &mut Vec<
     paths.dedup();
 }
 
-/// A built PCH: its `-resource-dir`, its path, the temporary folder it is in, its system inputs.
-pub(crate) type Pch = (Option<String>, PathBuf, PathBuf, Arc<[PathBuf]>);
+/// A built PCH: its `-resource-dir`, its path, its temporary folder, its inputs, and whether
+/// every input lies strictly outside the repository scope.
+pub(crate) struct Pch {
+    pub(crate) resource: Option<String>,
+    pub(crate) path: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) deps: Arc<[PathBuf]>,
+    pub(crate) external_only: bool,
+}
 
 /// Makes a unit's `args` (compiler first) load the PCH.
-pub(crate) fn use_pch(args: &mut Vec<String>, (resource, pch, ..): &Pch) {
-    args.extend(resource.iter().map(|p| format!("-resource-dir={p}")));
-    args.extend(["-include-pch".into(), pch.to_string_lossy().into_owned()]);
+pub(crate) fn use_pch(args: &mut Vec<String>, pch: &Pch) {
+    args.extend(pch.resource.iter().map(|p| format!("-resource-dir={p}")));
+    args.extend([
+        "-include-pch".into(),
+        pch.path.to_string_lossy().into_owned(),
+    ]);
 }
 
 fn directive_lines(source: &str) -> Option<Vec<&str>> {
@@ -189,7 +204,10 @@ pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
     for (matches, pch) in built.into_inner().unwrap() {
         for i in matches {
             use_pch(&mut result.units.to_mut()[i].args, &pch);
-            result.deps.insert(i, pch.3.clone());
+            result.deps.insert(i, pch.deps.clone());
+            if pch.external_only {
+                result.external_only.insert(i);
+            }
         }
     }
     result
@@ -206,6 +224,7 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
         units: Cow::Borrowed(units),
         dir: None,
         deps: BTreeMap::new(),
+        external_only: BTreeSet::new(),
     };
     let cxx = driver("clang++");
     let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
@@ -376,7 +395,13 @@ impl Group<'_> {
                 .map(PathBuf::from)
                 .collect();
 
-            Some((resource, pch, self.dir.to_owned(), deps))
+            Some(Pch {
+                resource,
+                path: pch,
+                dir: self.dir.to_owned(),
+                deps,
+                external_only: false,
+            })
         } else {
             None
         }
