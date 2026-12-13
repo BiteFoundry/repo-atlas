@@ -260,6 +260,56 @@ fn unit(file: &str, args: &[&str]) -> Unit {
 }
 
 #[test]
+fn cpp_drivers_only_supply_the_missing_language_of_c_sources() {
+    for driver in [
+        "g++",
+        "c++",
+        "/usr/bin/clang++-18.1",
+        r"C:\tools\x86_64-linux-gnu-g++-13.exe",
+        "aarch64-c++",
+        "arm-clang++",
+    ] {
+        let args = clang_args(&unit("a.c", &[driver, "-c", "a.c"]));
+        assert_eq!(&args[..2], ["-x", "c++"], "{driver}");
+        assert!(args.iter().any(|a| a == "-fno-delayed-template-parsing"));
+    }
+    let mode = clang_args(&unit("a.c", &["clang", "--driver-mode=g++", "-c", "a.c"]));
+    assert_eq!(&mode[..2], ["-x", "c++"]);
+    for file in ["b.cpp", "b.cc", "b.cxx", "b.h", "b.i", "b.C"] {
+        let args = clang_args_inner(&unit(file, &["g++", "-c", file]), true);
+        assert!(!args.iter().any(|a| a.starts_with("-x")), "{file}");
+    }
+    for flags in [
+        &["g++", "-x", "c", "-c", "a.c"][..],
+        &["g++", "-xc", "-c", "a.c"],
+    ] {
+        let u = unit("a.c", flags);
+        let args = clang_args_inner(&u, true);
+        assert_eq!(args.iter().filter(|a| a.starts_with("-x")).count(), 1);
+        assert!(is_c(&u.file, &args));
+    }
+    let u = unit("a.c", &["g++", "-xc++", "-x", "c-header"]);
+    assert_eq!(effective_lang(&u.file, &clang_args(&u)), "c-header");
+}
+
+#[test]
+fn force_cpp_makes_gcc_c_sources_eligible_for_overlay_cxx_headers() {
+    let u = unit("a.c", &["gcc", "-c", "a.c"]);
+    assert!(is_c(&u.file, &clang_args(&u)));
+    let scope = Scope {
+        force_cpp: true,
+        vfs_overlay: Some("overlay.yaml".into()),
+        vfs_cxx_tail: vec!["--gcc-toolchain=/host".into()],
+        ..Scope::default()
+    };
+    let args = clang_args_inner(&u, scope.force_cpp);
+    assert_eq!(&args[..2], ["-x", "c++"]);
+    assert!(args.iter().any(|a| a == "-fno-delayed-template-parsing"));
+    assert!(!is_c(&u.file, &args) && uses_default_cxx_stdlib(&args));
+    assert!(clang_args_with_tail(&u, &scope).contains(&scope.vfs_cxx_tail[0]));
+}
+
+#[test]
 fn overlay_cxx_headers_follow_unit_language_and_flags() {
     let scope = Scope {
         vfs_overlay: Some("overlay.yaml".into()),

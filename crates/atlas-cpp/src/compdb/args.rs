@@ -104,6 +104,31 @@ fn compiler_name(w: &str) -> String {
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
 }
 
+/// Keep the compiler at argv[0], following the wrapper rules in cdb::program_words.
+pub(crate) fn strip_wrappers(mut words: Vec<String>) -> Vec<String> {
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let assignment = word.split_once('=').is_some_and(|(key, _)| {
+            !key.is_empty()
+                && !key.starts_with(|c: char| c.is_ascii_digit())
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        match compiler_name(word).as_str() {
+            "libtool" => {
+                at += 1;
+                while words.get(at).is_some_and(|o| o.starts_with("--")) {
+                    at += 1;
+                }
+            }
+            "exec" | "time" | "env" | "ccache" | "sccache" | "distcc" => at += 1,
+            _ if assignment => at += 1,
+            _ => break,
+        }
+    }
+    words.drain(..at);
+    words
+}
+
 /// `cl` or `clang-cl` (`clang-cl-18`): a compiler that takes MSVC options.
 pub(super) fn is_cl(w: &str) -> bool {
     let n = compiler_name(w);

@@ -1,3 +1,4 @@
+use crate::parse::{is_c_source, is_cpp_driver};
 use std::path::Path;
 
 #[derive(Default)]
@@ -55,6 +56,10 @@ pub fn msvc_to_clang(args: &[String], file: &Path) -> Vec<String> {
         out.extend(["-fexceptions".to_string(), "-fcxx-exceptions".into()]);
     }
 
+    // Preserve CL's default when dropping --driver-mode=cl would expose a C++ driver.
+    if language.c_lang.is_none() && is_c_source(file) && is_cpp_driver(args) {
+        out.extend(["-x".into(), "c".into()]);
+    }
     if let Some(s) = language.standard(file) {
         out.push(format!("-std={s}"));
     }
@@ -121,9 +126,7 @@ fn path_or_define<'a>(
 
 impl Language {
     fn standard(self, file: &Path) -> Option<String> {
-        let c = self
-            .c_lang
-            .unwrap_or_else(|| file.extension().is_some_and(|e| e == "c"));
+        let c = self.c_lang.unwrap_or_else(|| is_c_source(file));
         if c { self.c_std } else { self.cxx_std }
     }
 

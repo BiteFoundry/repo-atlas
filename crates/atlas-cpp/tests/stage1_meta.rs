@@ -375,7 +375,7 @@ fn f3_resource_dir_is_added_once() {
     let detected = detect_resource_dir().expect("clang -print-resource-dir");
     assert!(detected.join("include").is_dir(), "{detected:?}");
     assert!(
-        probe_needs_resource_dir(&unit(&["-nostdinc"])),
+        probe_needs_resource_dir(&unit(&["-nostdinc"]), false),
         "probe must report missing stddef.h/stdarg.h under -nostdinc"
     );
 }

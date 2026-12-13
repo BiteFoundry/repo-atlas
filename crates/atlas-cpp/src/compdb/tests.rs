@@ -28,6 +28,39 @@ fn words(v: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn wrappers_stop_at_the_compiler() {
+    let command = "A=B exec time env KEY=1 /bin/ccache sccache.exe distcc libtool --silent --mode=compile g++ -DKEY=1 -c a.c";
+    assert_eq!(
+        args::strip_wrappers(split_command(command)),
+        ["g++", "-DKEY=1", "-c", "a.c"]
+    );
+}
+
+#[test]
+fn cl_mode_preserves_c_unless_overridden() {
+    let file = Path::new("util.c");
+    let converted = |opts: &str| {
+        msvc_to_clang(
+            &split_command(&format!("clang++ --driver-mode=cl /std:c11 /c {opts}")),
+            file,
+        )
+    };
+    assert_eq!(
+        converted("util.c"),
+        ["clang++", "util.c", "-x", "c", "-std=c11"]
+    );
+    for opts in ["/TP util.c", "/Tputil.c"] {
+        assert_eq!(converted(opts), ["clang++", "-x", "c++", "util.c"]);
+    }
+    for opts in ["/TC util.c", "/Tcutil.c"] {
+        assert_eq!(
+            converted(opts),
+            ["clang++", "-x", "c", "util.c", "-std=c11"]
+        );
+    }
+}
+
+#[test]
 fn windows_commands_keep_backslashes() {
     // a command CMake's Ninja generator writes on Windows
     let c = r#"C:\PROGRA~1\MICROS~1\2022\COMMUN~1\VC\Tools\MSVC\1440~1.338\bin\Hostx64\x64\cl.exe  /nologo /TP -DAPP_VERSION=\"1.2\" -IC:\src\my repo\include -I"C:\src\my repo\third party" /DWIN32 /EHsc /O2 -std:c++20 -MD /FoCMakeFiles\app.dir\src\main.cpp.obj /FdCMakeFiles\app.dir\ /FS -c "C:\src\my repo\src\main.cpp""#;

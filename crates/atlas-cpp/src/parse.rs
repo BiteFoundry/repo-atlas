@@ -174,11 +174,17 @@ impl Parser {
         let shown = scope
             .relative(&unit.file)
             .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
+        let args = clang_args_with_tail(unit, scope);
         let mut tu = Tu {
             file: shown,
+            c: is_c(&unit.file, &args),
             ..Tu::default()
         };
-        let args = clang_args_with_tail(unit, scope);
+        let driver = if tu.c {
+            &self.c_driver
+        } else {
+            &self.cpp_driver
+        };
         // relative paths in the arguments and #include are relative to the command's folder;
         // libclang reads them against the process's, so the unit is parsed by absolute paths
         let parsed = index
@@ -192,7 +198,19 @@ impl Parser {
         let parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
-                tu.failed = Some(format!("{e}"));
+                let lang = effective_lang(&unit.file, &args);
+                let drv = unit
+                    .args
+                    .first()
+                    .and_then(|s| s.rsplit(['/', '\\']).next())
+                    .unwrap_or_default();
+                let diag = driver
+                    .as_deref()
+                    .and_then(|d| driver::diagnose_failure(unit, &args, d));
+                tu.failed = Some(match diag {
+                    Some(diag) => format!("{e} (lang={lang}, driver={drv}; {diag})"),
+                    None => format!("{e} (lang={lang}, driver={drv})"),
+                });
                 return tu;
             }
         };
@@ -205,11 +223,6 @@ impl Parser {
             // eligibility is not known to be false when the unit did not compile cleanly
             tu.ir_skipped = tu.missing_include || tu.error_count > 0;
         } else {
-            let driver = if tu.c {
-                &self.c_driver
-            } else {
-                &self.cpp_driver
-            };
             let name = if tu.c { "clang" } else { "clang++" };
             match driver
                 .as_ref()
@@ -312,7 +325,6 @@ fn collect_facts(
         }
         EntityVisitResult::Continue
     });
-    tu.c = is_c(&unit.file, args);
     tu.vendored = crate::vendored::libraries_in(&decls, scope);
     let walker = Walker {
         scope,
