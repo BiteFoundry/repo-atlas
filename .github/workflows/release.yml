@@ -1,6 +1,6 @@
 # Release archives and @bitefoundry/repo-atlas npm packages for 6 platforms:
 # Linux (x64, arm64), Windows (x64, arm64), and macOS (arm64, x64).
-# A pushed tag vX.Y.Z builds them, publishes a GitHub release, and publishes to npm via NPM_TOKEN.
+# A pushed tag vX.Y.Z builds them, publishes a GitHub release, and publishes to npm via OIDC Trusted Publishing.
 # Run by hand (workflow_dispatch) it is a dry run: archives and npm staging/smoke checks run without publishing.
 name: release
 
@@ -156,13 +156,16 @@ jobs:
     needs: [build, publish]
     if: always() && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # npm Trusted Publishing OIDC (no static NPM_TOKEN)
     env:
       TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@v4
         with:
@@ -181,22 +184,29 @@ jobs:
           node dist-npm/repo-atlas/bin/repo-atlas.js --version
           node dist-npm/repo-atlas/bin/atlas-harness.js --help > /dev/null
           rm -rf dist-npm/repo-atlas/node_modules
-      - name: Publish to npm
+      - name: Ensure npm supports Trusted Publishing (>= 11.5.1)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm_version=$(npm --version)
+          echo "npm version: ${npm_version}"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) {
+              console.error(`npm ${process.argv[1]} is below 11.5.1 required for Trusted Publishing`);
+              process.exit(1);
+            }
+          ' "${npm_version}"
+      - name: Publish to npm via OIDC
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "::error::NPM_TOKEN secret is not set"
-            exit 1
-          fi
           for dir in $(node -p "JSON.parse(require('fs').readFileSync('dist-npm/publish-order.json','utf8')).join(' ')"); do
             pkg=$(node -p "const p=require('./dist-npm/$dir/package.json'); p.name + '@' + p.version")
             if npm view "$pkg" version >/dev/null 2>&1; then
               echo "skipping already published $pkg"
             else
               echo "publishing $pkg"
+              # Private GitHub repository: OIDC auth works, --provenance is omitted (requires public repo).
               (cd "dist-npm/$dir" && npm publish --access public)
             fi
           done
