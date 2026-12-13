@@ -55,6 +55,7 @@ jobs:
           wasm-bindgen --version
       - run: bash scripts/check.sh
       - run: node scripts/third-party-notices.mjs --check
+      - run: node scripts/stage-npm.test.mjs
       - run: python3 -B scripts/eval_ab.test.py
 
   windows:

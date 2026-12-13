@@ -6,8 +6,17 @@ Rust와 C/C++ 저장소(Go, Python, TypeScript/JavaScript, Tcl 추출기도 있�
 
 ### 1. 준비
 
+npm으로 프리빌드 바이너리 설치 (Linux x64/arm64, Windows x64/arm64, macOS arm64/x64):
+
 ```
-git clone https://github.com/Shinick-Han/repo-atlas.git && cd repo-atlas
+npm install -g @bitefoundry/repo-atlas        # repo-atlas, atlas-harness 설치
+npx -y @bitefoundry/repo-atlas --help         # 전역 설치 없이 바로 실행
+```
+
+소스에서 직접 빌드하려면:
+
+```
+git clone https://github.com/bitefoundry/repo-atlas.git && cd repo-atlas
 cargo build --release                 # target/release/repo-atlas (뷰어와 글꼴이 실행 파일 안에 들어감), target/release/atlas-harness
 ```
 

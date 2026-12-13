@@ -1,6 +1,7 @@
-# Release archives of repo-atlas and atlas-harness for Linux, Windows and macOS.
-# A pushed tag vX.Y.Z builds them and publishes a GitHub release. Run by hand (workflow_dispatch) it
-# is a dry run: the same archives, named dry-run, kept as workflow artifacts and not published.
+# Release archives and @bitefoundry/repo-atlas npm packages for 6 platforms:
+# Linux (x64, arm64), Windows (x64, arm64), and macOS (arm64, x64).
+# A pushed tag vX.Y.Z builds them, publishes a GitHub release, and publishes to npm via NPM_TOKEN.
+# Run by hand (workflow_dispatch) it is a dry run: archives and npm staging/smoke checks run without publishing.
 name: release
 
 on:
@@ -29,18 +30,34 @@ jobs:
     needs: [check-tag]
     if: always() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
     strategy:
+      fail-fast: false
       matrix:
         include:
-          # ubuntu-22.04: the binaries run on glibc 2.35 and later
+          # ubuntu-22.04: Linux binaries link against glibc 2.35 and run on 2.35+
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
+            cross: none
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            cross: linux-arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
+            cross: none
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            ext: zip
+            cross: win32-arm64
           - os: macos-15
             target: aarch64-apple-darwin
             ext: tar.gz
+            cross: none
+          - os: macos-15
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            cross: darwin-x64
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -51,15 +68,55 @@ jobs:
       EXE: ${{ matrix.ext == 'zip' && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install --no-self-update
+      - name: Configure MSVC ARM64 cross-compiler
+        if: matrix.cross == 'win32-arm64'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.cross == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+      - run: |
+          rustup toolchain install --no-self-update
+          rustup target add "$TARGET"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p atlas-cli --bin repo-atlas -p atlas-harness --bin atlas-harness
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET" -p atlas-cli --bin repo-atlas -p atlas-harness --bin atlas-harness
+      - name: Verify binary architecture
+        run: |
+          bin="target/$TARGET/release/repo-atlas$EXE"
+          if [ "${{ matrix.ext }}" = zip ]; then
+            node -e '
+              const fs = require("node:fs");
+              const data = fs.readFileSync(process.argv[1]);
+              const pe = data.readUInt32LE(0x3c);
+              const machine = data.readUInt16LE(pe + 4);
+              const want = process.argv[2].startsWith("aarch64") ? 0xaa64 : 0x8664;
+              if (machine !== want) {
+                throw new Error(`expected PE machine 0x${want.toString(16)}, got 0x${machine.toString(16)}`);
+              }
+              console.log(`PE machine verified: 0x${machine.toString(16)}`);
+            ' "$bin" "$TARGET"
+          else
+            info=$(file "$bin")
+            echo "$info"
+            case "$TARGET" in
+              x86_64-*) echo "$info" | grep -E 'x86-64|x86_64' ;;
+              aarch64-*) echo "$info" | grep -E 'ARM aarch64|arm64' ;;
+            esac
+          fi
       - name: Archive
         run: |
-          rustc -vV | grep "^host: $TARGET$"
           name="repo-atlas-$TAG-$TARGET"
           mkdir "$name"
-          cp "target/release/repo-atlas$EXE" "target/release/atlas-harness$EXE" THIRD-PARTY-NOTICES.md README.md "$name/"
+          cp "target/$TARGET/release/repo-atlas$EXE" "target/$TARGET/release/atlas-harness$EXE" LICENSE THIRD-PARTY-NOTICES.md README.md "$name/"
           if [ "${{ matrix.ext }}" = zip ]; then
             7z a "$name.zip" "$name"
           else
@@ -99,3 +156,52 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file release-notes.md
           fi
+
+  publish-npm:
+    needs: [build, publish]
+    if: always() && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Stage npm packages
+        run: node scripts/stage-npm.mjs --dist dist --out dist-npm --tag "$TAG"
+      - name: Verify staged packages and Linux x64 shim
+        run: |
+          set -euo pipefail
+          for dir in $(node -p "JSON.parse(require('fs').readFileSync('dist-npm/publish-order.json','utf8')).join(' ')"); do
+            (cd "dist-npm/$dir" && npm pack --dry-run --json > /dev/null)
+          done
+          mkdir -p dist-npm/repo-atlas/node_modules/@bitefoundry
+          cp -r dist-npm/repo-atlas-linux-x64 dist-npm/repo-atlas/node_modules/@bitefoundry/repo-atlas-linux-x64
+          node dist-npm/repo-atlas/bin/repo-atlas.js --version
+          node dist-npm/repo-atlas/bin/atlas-harness.js --help > /dev/null
+          rm -rf dist-npm/repo-atlas/node_modules
+      - name: Publish to npm
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN secret is not set"
+            exit 1
+          fi
+          for dir in $(node -p "JSON.parse(require('fs').readFileSync('dist-npm/publish-order.json','utf8')).join(' ')"); do
+            pkg=$(node -p "const p=require('./dist-npm/$dir/package.json'); p.name + '@' + p.version")
+            if npm view "$pkg" version >/dev/null 2>&1; then
+              echo "skipping already published $pkg"
+            else
+              echo "publishing $pkg"
+              (cd "dist-npm/$dir" && npm publish --access public)
+            fi
+          done
