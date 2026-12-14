@@ -1,6 +1,6 @@
 //! Safe runtime wrapper for optional `libatlas_clang` C ABI extensions.
 //!
-//! When the active `libclang` library exports `atlas_clang_abi_version() == 1`, this crate
+//! When the active `libclang` library exports `atlas_clang_abi_version()` in [`MIN_ABI_VERSION`]..=[`ABI_VERSION`], this crate
 //! exposes single-pass LLVM IR emission (`emit_active_ir`), in-process PCH generation
 //! (`build_pch`), and bundled Clang resource-directory discovery (`resource_dir`).
 //! Standard upstream `libclang` libraries simply return `None` from [`AtlasClangExt::open`] and
@@ -15,8 +15,10 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 
-/// Expected C ABI version exported by `atlas_clang_abi_version`.
-pub const ABI_VERSION: u32 = 1;
+/// Minimum supported C ABI version exported by `atlas_clang_abi_version`.
+pub const MIN_ABI_VERSION: u32 = 1;
+/// Current C ABI version exported by `atlas_clang_abi_version` (v2 fixes PCH `UnitIr` emission).
+pub const ABI_VERSION: u32 = 2;
 
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type ResourceDirFn = unsafe extern "C" fn() -> *const c_char;
@@ -156,6 +158,7 @@ pub struct BuiltPch {
 /// Handle to optional `libatlas_clang` C ABI extensions on a loaded `libclang` shared library.
 pub struct AtlasClangExt {
     _library: libloading::Library,
+    abi_version: u32,
     resource_dir_fn: ResourceDirFn,
     set_record_ir_fn: SetRecordIrFn,
     emit_active_ir_fn: EmitActiveIrFn,
@@ -181,7 +184,8 @@ impl AtlasClangExt {
         unsafe {
             let library = libloading::Library::new(path).ok()?;
             let abi_fn: AbiVersionFn = *library.get(b"atlas_clang_abi_version\0").ok()?;
-            if abi_fn() != ABI_VERSION {
+            let abi_version = abi_fn();
+            if !(MIN_ABI_VERSION..=ABI_VERSION).contains(&abi_version) {
                 return None;
             }
             let resource_dir_fn: ResourceDirFn =
@@ -198,6 +202,7 @@ impl AtlasClangExt {
                 .map(|f| *f);
             Some(Self {
                 _library: library,
+                abi_version,
                 resource_dir_fn,
                 set_record_ir_fn,
                 emit_active_ir_fn,
@@ -206,6 +211,17 @@ impl AtlasClangExt {
                 set_root_filter_fn,
             })
         }
+    }
+
+    /// Reported `atlas_clang_abi_version()` of the loaded sidecar (`1` or `2`).
+    pub fn abi_version(&self) -> u32 {
+        self.abi_version
+    }
+
+    /// Whether the loaded sidecar forwards PCH free/template functions to `CodeGen` during
+    /// single-pass `UnitIr` emission (`abi_version >= 2`).
+    pub fn supports_pch_ir_fix(&self) -> bool {
+        self.abi_version >= 2
     }
 
     /// The library filters the children of a translation unit ([`Self::with_root_filter`]).

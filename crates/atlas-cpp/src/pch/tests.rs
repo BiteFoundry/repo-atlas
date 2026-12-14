@@ -179,7 +179,7 @@ fn prefix_stops_at_context_changes_and_shortens_on_unsafe_headers() {
     let scope = Scope::default();
     let select = || {
         prefix::select_leading_prefix(&units, &[0, 1], std::slice::from_ref(&inc), &scope)
-            .map(|(text, _)| text)
+            .map(|m| m.text)
     };
     let write = |src: &str| {
         for unit in &units {
@@ -295,4 +295,154 @@ fn msvc_intrin_tax_guard_skips_only_libc_only_windows_c_system_pchs() {
         Some("/res"),
         &libc_only
     ));
+}
+
+#[test]
+fn recursive_prefix_matches_wrappers_and_filters_cycles_and_guard_leaks() {
+    let dir = std::env::temp_dir().join(format!("atlas-rec-prefix-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let inc = dir.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+    let files = [
+        (
+            "inc/common.h",
+            "#pragma once\n#ifdef LEAK_GUARD\n#define BAD 1\n#endif\ninline int common_fn() { return 1; }\n",
+        ),
+        (
+            "inc/a.h",
+            "#ifndef A_H\n#define A_H\n#include \"common.h\"\nint a_decl();\n#endif\n",
+        ),
+        (
+            "inc/b.h",
+            "#pragma once\n#include \"common.h\"\nint b_decl();\n",
+        ),
+        (
+            "inc/dirty.h",
+            "#pragma once\nint early_decl;\n#include \"common.h\"\n",
+        ),
+        (
+            "inc/macro.h",
+            "#pragma once\n#define X 1\n#include \"common.h\"\n",
+        ),
+        (
+            "inc/leak.h",
+            "#ifndef LEAK_GUARD\n#define LEAK_GUARD\n#include \"common.h\"\n#endif\n",
+        ),
+        ("a.c", "#include \"a.h\"\nint a() { return common_fn(); }\n"),
+        ("b.c", "#include \"b.h\"\nint b() { return common_fn(); }\n"),
+        (
+            "c.c",
+            "#include \"common.h\"\nint c() { return common_fn(); }\n",
+        ),
+        (
+            "dirty.c",
+            "#include \"dirty.h\"\nint d() { return common_fn(); }\n",
+        ),
+        (
+            "macro.c",
+            "#include \"macro.h\"\nint m() { return common_fn(); }\n",
+        ),
+        (
+            "leak.c",
+            "#include \"leak.h\"\nint l() { return common_fn(); }\n",
+        ),
+    ];
+    for (rel, text) in files {
+        fs::write(dir.join(rel), text).unwrap();
+    }
+    let scope = Scope {
+        root: crate::paths::canonical(&dir),
+        ..Scope::default()
+    };
+    let units: Vec<Unit> = ["a.c", "b.c", "c.c", "dirty.c", "macro.c", "leak.c"]
+        .into_iter()
+        .map(|f| Unit {
+            file: scope.root.join(f),
+            dir: scope.root.clone(),
+            args: vec!["clang".into(), "-I".into(), inc.display().to_string()],
+            outputs: vec![],
+        })
+        .collect();
+    let idx: Vec<usize> = (0..units.len()).collect();
+    let found = prefix::select_leading_prefix(&units, &idx, std::slice::from_ref(&inc), &scope)
+        .expect("recursive prefix matches");
+    assert_eq!(found.text, "#include \"common.h\"\n");
+    // dirty.c (3) and macro.c (4) stop before common.h; a.c (0), b.c (1), c.c (2), leak.c (5) match
+    assert_eq!(found.matches, vec![0, 1, 2, 5]);
+    // Post-PCH wrapper filter drops leak.c (5) because common.h mentions LEAK_GUARD,
+    // and drops a.c (0) if inc/a.h were in PCH deps (cycle back to wrapper).
+    let deps = vec![scope.normalize(&inc.join("common.h"))];
+    let safe = prefix::filter_safe_wrappers(&found.matches, &found.wrappers, &deps, &scope);
+    assert_eq!(safe, vec![0, 1, 2]);
+    let deps_cycle = vec![
+        scope.normalize(&inc.join("common.h")),
+        scope.normalize(&inc.join("a.h")),
+    ];
+    let safe_cycle =
+        prefix::filter_safe_wrappers(&found.matches, &found.wrappers, &deps_cycle, &scope);
+    assert_eq!(safe_cycle, vec![1, 2]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cluster_pch_selects_isolated_headers_and_rejects_macro_leaks_and_undefs() {
+    let dir = std::env::temp_dir().join(format!("atlas-cluster-unit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let inc = dir.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+    let pad = "// ".to_owned() + &"x".repeat(70 * 1024) + "\n";
+    let files = [
+        (
+            "inc/core.hpp",
+            format!("#pragma once\n#include \"priv_helper.inc\"\n{pad}inline int core() {{ return 1; }}\n"),
+        ),
+        ("inc/priv_helper.inc", "inline int helper_priv() { return 2; }\n".into()),
+        (
+            "inc/cfg.hpp",
+            "#pragma once\n#define API_V2 1\n".into(),
+        ),
+        (
+            "inc/api.hpp",
+            format!("#pragma once\n{pad}#ifdef API_V2\ninline int api() {{ return 2; }}\n#else\ninline int api() {{ return 1; }}\n#endif\n"),
+        ),
+        ("inc/a.hpp", "#pragma once\ninline int a_only() { return 1; }\n".into()),
+        ("inc/b.hpp", "#pragma once\ninline int b_only() { return 2; }\n".into()),
+        ("inc/c.hpp", "#pragma once\ninline int c_only() { return 3; }\n".into()),
+        ("a.cc", "#include \"a.hpp\"\n#include \"cfg.hpp\"\n#include \"api.hpp\"\n#include \"core.hpp\"\nint fa() { return core() + api(); }\n".into()),
+        ("b.cc", "#include \"b.hpp\"\n#include \"api.hpp\"\n#include \"core.hpp\"\nint fb() { return core() + api(); }\n".into()),
+        ("c.cc", "#include \"c.hpp\"\n#include \"api.hpp\"\n#include \"core.hpp\"\nint fc() { return core() + api(); }\n".into()),
+        ("undef.cc", "#include \"core.hpp\"\n#undef NDEBUG\nint fu() { return core(); }\n".into()),
+        ("middef.cc", "#include \"a.hpp\"\n#define X 1\n#include \"core.hpp\"\nint fm() { return core(); }\n".into()),
+    ];
+    for (rel, text) in files {
+        fs::write(dir.join(rel), text).unwrap();
+    }
+    let scope = Scope {
+        root: crate::paths::canonical(&dir),
+        fast_pch: true,
+        ..Scope::default()
+    };
+    let args = vec![
+        "-std=c++17".into(),
+        "-DNDEBUG".into(),
+        "-I".into(),
+        inc.display().to_string(),
+    ];
+    let units: Vec<Unit> = ["a.cc", "b.cc", "c.cc", "undef.cc", "middef.cc"]
+        .into_iter()
+        .map(|f| Unit {
+            file: scope.root.join(f),
+            dir: scope.root.clone(),
+            args: args.clone(),
+            outputs: vec![],
+        })
+        .collect();
+    let idx: Vec<usize> = (0..units.len()).collect();
+    let plans = cluster::select_clusters(&units, &idx, std::slice::from_ref(&inc), &args, &scope);
+    assert_eq!(plans.len(), 1);
+    // undef.cc (3) and middef.cc (4) are disqualified; a.cc, b.cc, c.cc cluster on core.hpp only.
+    // api.hpp is rejected because cfg.hpp defines API_V2 tested by api.hpp!
+    assert_eq!(plans[0].matches, vec![0, 1, 2]);
+    assert_eq!(plans[0].text, "#include \"core.hpp\"\n");
+    fs::remove_dir_all(dir).unwrap();
 }

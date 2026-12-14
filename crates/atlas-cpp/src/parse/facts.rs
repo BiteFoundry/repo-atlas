@@ -56,6 +56,9 @@ pub struct Scope {
     /// skip second-pass Clang LLVM IR (`mono_ir`) compilation for faster AST-only indexing
     #[serde(default)]
     pub no_ir: bool,
+    /// opt-in macro-isolated cluster PCH for faster cold C/C++ indexing (`--fast-pch`)
+    #[serde(default)]
+    pub fast_pch: bool,
     /// optional comment labels prioritized for function summaries
     #[serde(default)]
     pub summary_labels: Option<Vec<String>>,

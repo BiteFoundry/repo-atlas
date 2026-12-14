@@ -88,7 +88,7 @@ jobs:
           lib = ctypes.CDLL("/sidecar/lib/libclang.so")
           lib.atlas_clang_abi_version.restype = ctypes.c_uint32
           lib.atlas_clang_resource_dir.restype = ctypes.c_char_p
-          assert lib.atlas_clang_abi_version() == 1
+          assert lib.atlas_clang_abi_version() == 2
           res = lib.atlas_clang_resource_dir().decode("utf-8")
           assert os.path.isfile(os.path.join(res, "include", "stddef.h")), res
           print("AlmaLinux 8 smoke OK:", res)
@@ -374,7 +374,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           LLVM_VER=$(tr -d '[:space:]' < atlas-clang/LLVM_VERSION)
-          NOTES="Bundled single-pass libclang sidecar (${LLVM_VER}, Atlas ABI v1) for 6 platforms."
+          NOTES="Bundled single-pass libclang sidecar (${LLVM_VER}, Atlas ABI v2) for 6 platforms."
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist-clang/* --clobber
           else

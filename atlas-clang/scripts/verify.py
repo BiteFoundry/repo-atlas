@@ -152,8 +152,8 @@ def run_native_smoke(lib_path: Path) -> None:
     lib.atlas_clang_abi_version.restype = ctypes.c_uint32
     lib.atlas_clang_resource_dir.restype = ctypes.c_char_p
     abi = lib.atlas_clang_abi_version()
-    if abi != 1:
-        raise RuntimeError(f"Expected atlas_clang_abi_version() == 1, got {abi}")
+    if abi != 2:
+        raise RuntimeError(f"Expected atlas_clang_abi_version() == 2, got {abi}")
     res = lib.atlas_clang_resource_dir()
     if not res:
         raise RuntimeError("atlas_clang_resource_dir() returned null")

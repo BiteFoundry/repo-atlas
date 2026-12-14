@@ -43,6 +43,13 @@ class AtlasRecorderConsumer final : public clang::ASTConsumer {
   std::vector<SemaEvent> Events;
   bool Finished = false;
 
+  void appendLate(SemaEvent Ev) {
+    std::lock_guard<std::mutex> Lock(g_eventsMutex);
+    auto It = g_unitEvents.find(Unit);
+    if (It != g_unitEvents.end())
+      It->second.push_back(Ev);
+  }
+
 public:
   explicit AtlasRecorderConsumer(const clang::ASTUnit &U) : Unit(&U) {}
 
@@ -53,8 +60,16 @@ public:
   }
 
   void HandleInterestingDecl(clang::DeclGroupRef D) override {
-    if (!Finished)
+    if (!Finished) {
       HandleTopLevelDecl(D);
+      return;
+    }
+    std::lock_guard<std::mutex> Lock(g_eventsMutex);
+    auto It = g_unitEvents.find(Unit);
+    if (It == g_unitEvents.end())
+      return;
+    for (clang::Decl *Decl : D)
+      It->second.push_back(SemaEvent{EventKind::TopLevel, Decl});
   }
 
   bool HandleTopLevelDecl(clang::DeclGroupRef D) override {
@@ -84,7 +99,10 @@ public:
   }
 
   void HandleVTable(clang::CXXRecordDecl *RD) override {
-    Events.push_back(SemaEvent{EventKind::VTable, RD});
+    if (!Finished)
+      Events.push_back(SemaEvent{EventKind::VTable, RD});
+    else
+      appendLate(SemaEvent{EventKind::VTable, RD});
   }
 };
 

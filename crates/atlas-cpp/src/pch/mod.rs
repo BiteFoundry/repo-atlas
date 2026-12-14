@@ -1,4 +1,6 @@
-//! Reuse identical leading includes and common system headers across compatible units.
+//! Reuse identical leading includes, opt-in cluster headers, and common system headers across
+//! compatible units.
+mod cluster;
 mod prefix;
 mod system;
 
@@ -17,6 +19,7 @@ pub(crate) struct GroupPch<'a> {
     deps: BTreeMap<usize, Arc<[PathBuf]>>,
     external_only: BTreeSet<usize>,
     loaded_pp: BTreeMap<usize, LoadedPpMode>,
+    retry_on_error: BTreeSet<usize>,
 }
 
 impl Drop for GroupPch<'_> {
@@ -39,6 +42,10 @@ impl GroupPch<'_> {
     /// [`Pch::loaded_pp_mode`] of the unit's PCH; everything for a unit without one.
     pub(crate) fn loaded_pp_mode(&self, i: usize) -> LoadedPpMode {
         self.loaded_pp.get(&i).copied().unwrap_or_default()
+    }
+    /// Whether parsing errors on unit `i` should trigger a plain non-PCH retry.
+    pub(crate) fn retry_on_error(&self, i: usize) -> bool {
+        self.retry_on_error.contains(&i)
     }
     fn directory(&mut self) -> Option<&Path> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -74,6 +81,8 @@ pub(crate) struct Pch {
     /// adds every input of the PCH, so the inclusion directives of its system headers are only
     /// needed where one of them could reach a file the scope excludes.
     pub(crate) loaded_pp_mode: LoadedPpMode,
+    /// True for opt-in cluster PCHs: if a consumer TU fails or emits errors, retry without PCH.
+    pub(crate) retry_on_error: bool,
 }
 
 /// Makes a unit's `args` (compiler first) load the PCH.
@@ -170,6 +179,9 @@ pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
                 result.external_only.insert(i);
             }
             result.loaded_pp.insert(i, pch.loaded_pp_mode);
+            if pch.retry_on_error {
+                result.retry_on_error.insert(i);
+            }
         }
     }
     result
@@ -188,6 +200,7 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
         deps: BTreeMap::new(),
         external_only: BTreeSet::new(),
         loaded_pp: BTreeMap::new(),
+        retry_on_error: BTreeSet::new(),
     };
     let atlas_ext = crate::libclang::resolved_library_path()
         .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
@@ -287,16 +300,33 @@ struct Group<'a> {
 }
 
 impl Group<'_> {
-    /// A group's passes in order: a pass is built only after the one before it.
+    /// A group's passes in order: exact leading prefix (verbatim or recursive), optional
+    /// `--fast-pch` clusters built in parallel, then common system headers.
     fn prepare_group(&self, units: &[Unit], indices: &[usize], publish: &Publish) {
         let mut rest = indices.to_vec();
         let dirs = search_dirs(self.args, self.cwd);
-        if let Some((text, matches)) =
-            prefix::select_leading_prefix(units, indices, &dirs, self.scope)
-            && let Some(pch) = self.build_pass(indices[0], "p", text, true)
+        if let Some(found) = prefix::select_leading_prefix(units, indices, &dirs, self.scope)
+            && let Some(pch) = self.build_pass(indices[0], "p", found.text, true, false)
         {
-            publish(&matches, Some(Arc::new(pch)));
-            rest.retain(|i| matches.binary_search(i).is_err());
+            let valid = prefix::filter_safe_wrappers(
+                &found.matches,
+                &found.wrappers,
+                &pch.deps,
+                self.scope,
+            );
+            if valid.len() >= 2 {
+                publish(&valid, Some(Arc::new(pch)));
+                rest.retain(|i| valid.binary_search(i).is_err());
+            }
+        }
+        let cluster_ok = self.scope.fast_pch
+            && (self.scope.no_ir || self.atlas_ext.is_none_or(|e| e.supports_pch_ir_fix()));
+        if cluster_ok {
+            let plans = cluster::select_clusters(units, &rest, &dirs, self.args, self.scope);
+            if !plans.is_empty() {
+                let published = self.build_clusters_parallel(indices[0], &plans, publish);
+                rest.retain(|i| !published.contains(i));
+            }
         }
         let mut seen = HashMap::new();
         let mut eligible: Vec<_> = rest
@@ -313,7 +343,8 @@ impl Group<'_> {
                 .into_iter()
                 .map(|h| format!("#include <{h}>\n"))
                 .collect();
-            let Some(pch) = self.build_pass(indices[0], &pass.to_string(), text, false) else {
+            let Some(pch) = self.build_pass(indices[0], &pass.to_string(), text, false, false)
+            else {
                 break;
             };
             eligible.retain(|(i, _)| matches.binary_search(i).is_err());
@@ -324,12 +355,49 @@ impl Group<'_> {
         publish(&rest, None);
     }
 
+    fn build_clusters_parallel(
+        &self,
+        first: usize,
+        plans: &[cluster::ClusterPlan],
+        publish: &Publish,
+    ) -> BTreeSet<usize> {
+        let published = Mutex::new(BTreeSet::new());
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(plans.len())
+            .min(4);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let idx = next.fetch_add(1, Ordering::Relaxed)
+                        && idx < plans.len()
+                    {
+                        let plan = &plans[idx];
+                        let pass = format!("c{idx}");
+                        if let Some(pch) =
+                            self.build_pass(first, &pass, plan.text.clone(), true, true)
+                        {
+                            publish(&plan.matches, Some(Arc::new(pch)));
+                            published
+                                .lock()
+                                .unwrap()
+                                .extend(plan.matches.iter().copied());
+                        }
+                    }
+                });
+            }
+        });
+        published.into_inner().unwrap()
+    }
+
     fn build_pass(
         &self,
         first: usize,
         pass: &str,
         text: String,
         allow_project: bool,
+        retry_on_error: bool,
     ) -> Option<Pch> {
         let (ext, lang) = if self.c_mode {
             ("h", "c-header")
@@ -343,7 +411,15 @@ impl Group<'_> {
         // the templates the headers use are instantiated once, in the PCH, where the compiler can
         const INSTANTIATE: &str = "-fpch-instantiate-templates";
         if let Some(atlas) = self.atlas_ext {
-            return self.build_pass_in_process(atlas, lang, &hpp, &pch, allow_project, INSTANTIATE);
+            return self.build_pass_in_process(
+                atlas,
+                lang,
+                &hpp,
+                &pch,
+                allow_project,
+                retry_on_error,
+                INSTANTIATE,
+            );
         }
         let compiler = self.compiler?;
         let compile = |instantiate: bool| {
@@ -395,12 +471,13 @@ impl Group<'_> {
                 .map(|p| PathBuf::from(p.strip_suffix(" [System]").unwrap_or(p)))
                 .filter(|p| !p.starts_with(self.dir))
                 .collect();
-            self.finish_pch(pch, resource, deps, allow_project)
+            self.finish_pch(pch, resource, deps, allow_project, retry_on_error)
         } else {
             None
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_pass_in_process(
         &self,
         atlas: &atlas_clang_ext::AtlasClangExt,
@@ -408,6 +485,7 @@ impl Group<'_> {
         hpp: &Path,
         pch: &Path,
         allow_project: bool,
+        retry_on_error: bool,
         instantiate: &str,
     ) -> Option<Pch> {
         let mut args = Vec::with_capacity(self.args.len() + 10);
@@ -434,6 +512,7 @@ impl Group<'_> {
             built.resource,
             built.deps.into(),
             allow_project,
+            retry_on_error,
         )
     }
 
@@ -443,6 +522,7 @@ impl Group<'_> {
         resource: Option<String>,
         deps: Arc<[PathBuf]>,
         allow_project: bool,
+        retry_on_error: bool,
     ) -> Option<Pch> {
         if c_system_pch_triggers_msvc_intrin_tax(
             self.c_mode,
@@ -475,6 +555,7 @@ impl Group<'_> {
             // ASTUnit::TopLevelDecls, which surfaces implicit template instantiations.
             external_only: self.c_mode && !any_in_scope,
             loaded_pp_mode,
+            retry_on_error,
             deps,
         })
     }
