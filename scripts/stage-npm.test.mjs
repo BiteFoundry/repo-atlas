@@ -60,7 +60,8 @@ function runNpmPackDryRun(pkgDir) {
         });
   assert.equal(res.status, 0, `npm pack failed in ${pkgDir}: ${res.stderr}`);
   const parsed = JSON.parse(res.stdout);
-  return parsed[0].files.map((f) => f.path);
+  const entry = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
+  return entry.files.map((f) => f.path);
 }
 
 function stripLibclangEnv() {
