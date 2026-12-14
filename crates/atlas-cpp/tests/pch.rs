@@ -676,3 +676,228 @@ fn a_failed_process_stops_the_waiting_ones() {
     assert!(generated.iter().all(|pch| !Path::new(pch).exists()));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn recursive_prefix_pch_preserves_atlas_and_cache_variants() {
+    let files = [
+        (
+            "inc/common.h",
+            "#pragma once\nstatic inline int helper(int x) { return x + 1; }\n".into(),
+        ),
+        (
+            "inc/a.h",
+            "#ifndef A_H\n#define A_H\n#include \"common.h\"\nint fn_a(void);\n#endif\n".into(),
+        ),
+        (
+            "inc/b.h",
+            "#pragma once\n#include \"common.h\"\nint fn_b(void);\n".into(),
+        ),
+        (
+            "inc/dirty.h",
+            "#pragma once\nstatic int prior = 1;\n#include \"common.h\"\n".into(),
+        ),
+        (
+            "a.c",
+            "#include \"a.h\"\nint fn_a(void) { return helper(1); }\n".into(),
+        ),
+        (
+            "b.c",
+            "#include \"b.h\"\nint fn_b(void) { return helper(2); }\n".into(),
+        ),
+        (
+            "c.c",
+            "#include \"common.h\"\nint fn_c(void) { return helper(3); }\n".into(),
+        ),
+        (
+            "dirty.c",
+            "#include \"dirty.h\"\nint fn_d(void) { return helper(prior); }\n".into(),
+        ),
+    ];
+    let dir = project("rec-prefix", &files);
+    let args: &[&str] = &["clang", "-std=c11", "-Iinc"];
+    let units: Vec<_> = files[4..].iter().map(|(f, _)| (*f, args)).collect();
+    let variants = check_shared(&dir, &units, &["a.c", "b.c", "c.c"], "-xc-header", "_p.pch");
+    assert!(variants["a.c"]["deps"].to_string().contains("common.h"));
+}
+
+#[test]
+fn project_pch_preserves_mono_ir_through_inline_and_template_functions() {
+    let files = [
+        (
+            "inc/hdr.hpp",
+            "#pragma once\n\
+            inline int leaf(int x) { return x + 1; }\n\
+            template <class T> inline T id(T x) { return leaf(x); }\n\
+            inline int foo(int x) { return id(x); }\n"
+                .into(),
+        ),
+        (
+            "a.cc",
+            "#include \"hdr.hpp\"\n\
+            template <class F> int indirect_call(F fn, int x) { return fn(x); }\n\
+            int here_a(int x) { return indirect_call([](int v) { return foo(v); }, x); }\n"
+                .into(),
+        ),
+        (
+            "b.cc",
+            "#include \"hdr.hpp\"\n\
+            template <class F> int indirect_call(F fn, int x) { return fn(x); }\n\
+            int here_b(int x) { return indirect_call([](int v) { return foo(v); }, x); }\n"
+                .into(),
+        ),
+    ];
+    let dir = project("pch-ir", &files);
+    let args: &[&str] = &["-Iinc"];
+    let units: Vec<_> = files[1..].iter().map(|(f, _)| (*f, args)).collect();
+    check_shared(&dir, &units, &["a.cc", "b.cc"], "-xc++-header", "_p.pch");
+}
+
+#[test]
+fn fast_pch_cluster_builds_isolates_cache_and_retries_errored_consumer() {
+    let pad = "// ".to_owned() + &"z".repeat(70 * 1024) + "\n";
+    let files = [
+        (
+            "inc/core.hpp",
+            format!("#pragma once\n{pad}struct CoreType {{ int x; }};\ninline int core_val() {{ return 7; }}\n"),
+        ),
+        (
+            "inc/pre.hpp",
+            "#pragma once\n\
+            struct CoreType;\n\
+            template <class T, int = sizeof(T)> constexpr bool is_complete(int) { return true; }\n\
+            template <class T> constexpr bool is_complete(...) { return false; }\n\
+            static_assert(!is_complete<CoreType>(0), \"order check\");\n\
+            inline int only_err() { return 4; }\n"
+                .into(),
+        ),
+        ("inc/a.hpp", "#pragma once\ninline int only_a() { return 1; }\n".into()),
+        ("inc/b.hpp", "#pragma once\ninline int only_b() { return 2; }\n".into()),
+        ("inc/c.hpp", "#pragma once\ninline int only_c() { return 3; }\n".into()),
+        (
+            "a.cc",
+            "#include \"a.hpp\"\n#include \"core.hpp\"\nint fa() { return only_a() + core_val(); }\n"
+                .into(),
+        ),
+        (
+            "b.cc",
+            "#include \"b.hpp\"\n#include \"core.hpp\"\nint fb() { return only_b() + core_val(); }\n"
+                .into(),
+        ),
+        (
+            "c.cc",
+            "#include \"c.hpp\"\n#include \"core.hpp\"\nint fc() { return only_c() + core_val(); }\n"
+                .into(),
+        ),
+        (
+            "err.cc",
+            "#include \"pre.hpp\"\n#include \"core.hpp\"\nint ferr() { return only_err() + core_val(); }\n"
+                .into(),
+        ),
+    ];
+    let dir = project("fast-cluster", &files);
+    let log = dir.join("fast-log");
+    fs::create_dir(&log).unwrap();
+    let cc = dir.join("compile_commands.json");
+    let entries: Vec<_> = ["a.cc", "b.cc", "c.cc", "err.cc"]
+        .into_iter()
+        .map(|f| {
+            json!({
+                "directory": dir.to_str().unwrap(),
+                "file": dir.join(f).to_str().unwrap(),
+                "arguments": [
+                    "clang++", "-std=c++17", "-Iinc",
+                    "-gen-cdb-fragment-path", log.to_str().unwrap(),
+                    "-c", f
+                ]
+            })
+        })
+        .collect();
+    fs::write(&cc, serde_json::to_string(&entries).unwrap()).unwrap();
+    let config = Config::default();
+    let opts = Options {
+        dir: dir.clone(),
+        compile_commands: Some(cc),
+        jobs: 2,
+        worker: Some(&worker),
+        repo: Repo {
+            name: "fast-cluster".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+            library: None,
+        },
+        commit: BaseCommit {
+            sha: "1234567".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &config,
+    };
+    let shared_cache = Cache::open(&dir.join("shared-cache")).unwrap();
+    let plain = atlas_cpp::build_with(
+        &opts,
+        &Extra {
+            cache: Some(&shared_cache),
+            ..Extra::default()
+        },
+    )
+    .unwrap();
+    // Clear log before --fast-pch run so compile fragments reflect only --fast-pch.
+    fs::remove_dir_all(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    let fast = atlas_cpp::build_with(
+        &opts,
+        &Extra {
+            cache: Some(&shared_cache),
+            fast_pch: true,
+            ..Extra::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fast.report.units_with_errors, 0);
+    assert_eq!(json!(fast.atlas), json!(plain.atlas));
+    // Verify cluster PCH (_c0.pch) was built and err.cc retried cleanly without PCH.
+    let (generated, _) = compiles(&log);
+    assert!(
+        generated.iter().any(|p| p.ends_with("_c0.pch")),
+        "expected cluster PCH _c0.pch, got {generated:?}"
+    );
+    let mut err_with_pch = false;
+    let mut err_without_pch = false;
+    for entry in fs::read_dir(&log).unwrap() {
+        let raw = fs::read_to_string(entry.unwrap().path()).unwrap();
+        let rec: Value = serde_json::from_str(raw.trim_end().trim_end_matches(',')).unwrap();
+        let args = rec["arguments"].as_array().unwrap();
+        if rec["file"].as_str().is_some_and(|f| f.ends_with("err.cc"))
+            && !args.iter().any(|a| a == "-emit-llvm")
+        {
+            if args.iter().any(|a| a == "-include-pch") {
+                err_with_pch = true;
+            } else {
+                err_without_pch = true;
+            }
+        }
+    }
+    assert!(
+        err_with_pch && err_without_pch,
+        "expected err.cc to fail under cluster PCH and retry plain: with={err_with_pch}, without={err_without_pch}"
+    );
+    // Cache keys for default and --fast-pch are isolated (0 hits on first --fast-pch run).
+    assert_eq!(fast.report.cache.as_ref().unwrap().hits, 0);
+    assert_eq!(fast.report.cache.as_ref().unwrap().stored, 4);
+    // Second --fast-pch run hits all 4 cached entries.
+    let fast_warm = atlas_cpp::build_with(
+        &opts,
+        &Extra {
+            cache: Some(&shared_cache),
+            fast_pch: true,
+            ..Extra::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fast_warm.report.cache.as_ref().unwrap().hits, 4);
+    assert_eq!(json!(fast_warm.atlas), json!(fast.atlas));
+    fs::remove_dir_all(dir).unwrap();
+}

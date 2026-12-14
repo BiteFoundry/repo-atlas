@@ -8,6 +8,8 @@
 #include "clang/CodeGen/ModuleBuilder.h"
 #include "clang/Frontend/ASTUnit.h"
 #include "clang/Frontend/CompilerInvocation.h"
+#include "clang/Sema/Sema.h"
+#include "clang/Serialization/ASTReader.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Function.h"
@@ -319,9 +321,27 @@ struct RawDefRec {
   std::vector<RawCallRec> Calls;
 };
 
+class ScopedReaderConsumer {
+  llvm::IntrusiveRefCntPtr<clang::ASTReader> Reader;
+  clang::ASTConsumer *Prev = nullptr;
+
+public:
+  ScopedReaderConsumer(clang::ASTUnit &Unit, clang::ASTConsumer *Next)
+      : Reader(Unit.getASTReader()) {
+    if (Reader) {
+      Prev = Unit.hasSema() ? &Unit.getSema().getASTConsumer() : nullptr;
+      Reader->StartTranslationUnit(Next);
+    }
+  }
+
+  ~ScopedReaderConsumer() {
+    if (Reader)
+      Reader->StartTranslationUnit(Prev);
+  }
+};
+
 void replayEvents(clang::CodeGenerator &Gen, clang::ASTContext &Ctx,
                   const std::vector<SemaEvent> &Events) {
-  Gen.Initialize(Ctx);
   for (const auto &Ev : Events) {
     switch (Ev.kind) {
     case EventKind::TopLevel:
@@ -576,7 +596,11 @@ bool emitUnitIrJson(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
     return false;
   }
 
-  replayEvents(*Gen, Ctx, Events);
+  Gen->Initialize(Ctx);
+  {
+    ScopedReaderConsumer ReaderGuard(Unit, Gen.get());
+    replayEvents(*Gen, Ctx, Events);
+  }
   std::unique_ptr<llvm::Module> M(Gen->ReleaseModule());
   if (!M) {
     OutErr = "CodeGenerator::ReleaseModule returned null";

@@ -120,6 +120,7 @@ fn configure(
         clang_resource_dir,
         force_cpp: cpp.force_cpp,
         no_ir: extra.no_ir,
+        fast_pch: extra.fast_pch || cpp.fast_pch,
         summary_labels: cpp.summary_labels.clone(),
         command_registrars: cpp.command_registrars.clone(),
         app_vars: cpp.app_vars.clone(),

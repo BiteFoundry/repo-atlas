@@ -237,6 +237,9 @@ pub(super) struct CppArgs {
     /// Rust, C/C++: LLVM IR 2차 컴파일(mono_ir)을 생략한다 (빠른 색인. 히스토리 빌드에는 못 씀)
     #[arg(long)]
     pub(super) no_ir: bool,
+    /// C/C++: 매크로-격리 클러스터 PCH를 활성화해 대규모 C/C++ 콜드 인덱싱을 가속한다
+    #[arg(long)]
+    pub(super) fast_pch: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

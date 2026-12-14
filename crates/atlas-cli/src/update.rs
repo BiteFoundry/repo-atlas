@@ -164,6 +164,7 @@ fn cpp_head(a: &mut UpdateArgs, base: &atlas_model::Atlas) -> anyhow::Result<atl
             overlay: a.overlay.take(),
             clang_resource_dir: a.clang_resource_dir.take(),
             no_ir: a.no_ir,
+            fast_pch: config.cpp.as_ref().is_some_and(|c| c.fast_pch),
             shard: None,
         },
     )

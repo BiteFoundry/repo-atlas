@@ -314,6 +314,7 @@ fn cpp_extra(
         overlay: cpp.overlay,
         clang_resource_dir: cpp.clang_resource_dir,
         no_ir: cpp.no_ir,
+        fast_pch: cpp.fast_pch,
         shard,
     }
 }

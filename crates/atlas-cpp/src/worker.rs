@@ -30,18 +30,21 @@ pub(super) fn worker_meta_line(line: &str) -> Option<u64> {
 /// Parses `units` in this process and hands each result to `done` in their order.
 fn parse_here(
     scope: &Scope,
-    units: &[Unit],
-    pch_mode: impl Fn(usize) -> (bool, LoadedPpMode),
+    original: &[Unit],
+    pch: &pch::GroupPch<'_>,
     done: cache::Done,
 ) -> anyhow::Result<()> {
     let _guard = lock();
     let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
-    for (i, u) in units.iter().enumerate() {
-        let (exclude_pch, loaded_pp) = pch_mode(i);
-        done(
-            i,
-            parser.parse_with_pch_mode(u, scope, exclude_pch, loaded_pp),
-        );
+    for (i, u) in pch.units.as_ref().iter().enumerate() {
+        let mut tu =
+            parser.parse_with_pch_mode(u, scope, pch.is_external_only(i), pch.loaded_pp_mode(i));
+        if pch.retry_on_error(i) && (tu.failed.is_some() || tu.error_count > 0) {
+            tu = parser.parse_with_pch_mode(&original[i], scope, false, LoadedPpMode::Full);
+        } else {
+            pch.includes(i, &mut tu.includes);
+        }
+        done(i, tu);
     }
     Ok(())
 }
@@ -108,15 +111,7 @@ pub(super) fn parse_all(
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
         let pch = pch::prepare(units, scope);
-        parse_here(
-            scope,
-            pch.units.as_ref(),
-            |i| (pch.is_external_only(i), pch.loaded_pp_mode(i)),
-            &mut |i, mut tu| {
-                pch.includes(i, &mut tu.includes);
-                done(i, tu);
-            },
-        )?;
+        parse_here(scope, units, &pch, done)?;
         return Ok(None);
     };
     let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
@@ -278,6 +273,34 @@ fn run_worker(
     Ok(worker_meta_line(&meta))
 }
 
+fn send_job(
+    stdin: &mut impl std::io::Write,
+    stdout: &mut impl std::io::BufRead,
+    base_unit: &Unit,
+    pch: Option<&pch::Pch>,
+    line: &mut String,
+) -> anyhow::Result<Tu> {
+    let mut unit = std::borrow::Cow::Borrowed(base_unit);
+    if let Some(pch) = pch {
+        pch::use_pch(&mut unit.to_mut().args, pch);
+    }
+    let job = WorkerJob {
+        unit: unit.as_ref(),
+        exclude_pch: pch.is_some_and(|p| p.external_only),
+        loaded_pp: pch.map_or_else(Default::default, |p| p.loaded_pp_mode),
+    };
+    writeln!(stdin, "{}", serde_json::to_string(&job)?).context("작업 쓰기")?;
+    stdin.flush().context("작업 쓰기")?;
+    line.clear();
+    if stdout.read_line(line).context("파싱 프로세스 출력")? == 0 {
+        bail!(
+            "파싱 프로세스가 {}의 결과 없이 끝남",
+            base_unit.file.display()
+        );
+    }
+    serde_json::from_str(line).context("파싱 프로세스 출력 형식")
+}
+
 fn exchange(
     stdin: &mut impl std::io::Write,
     stdout: &mut impl std::io::BufRead,
@@ -289,28 +312,12 @@ fn exchange(
     writeln!(stdin, "{scope_line}").context("작업 쓰기")?;
     let mut line = String::new();
     while let Some((i, patch)) = take() {
-        let mut unit = std::borrow::Cow::Borrowed(&units[i]);
-        if let Some(pch) = &patch {
-            pch::use_pch(&mut unit.to_mut().args, pch);
-        }
-        let job = WorkerJob {
-            unit: unit.as_ref(),
-            exclude_pch: patch.as_ref().is_some_and(|p| p.external_only),
-            loaded_pp: patch
-                .as_ref()
-                .map_or_else(Default::default, |p| p.loaded_pp_mode),
-        };
-        writeln!(stdin, "{}", serde_json::to_string(&job)?).context("작업 쓰기")?;
-        stdin.flush().context("작업 쓰기")?;
-        line.clear();
-        if stdout.read_line(&mut line).context("파싱 프로세스 출력")? == 0 {
-            bail!(
-                "파싱 프로세스가 {}의 결과 없이 끝남",
-                units[i].file.display()
-            );
-        }
-        let mut tu: Tu = serde_json::from_str(&line).context("파싱 프로세스 출력 형식")?;
-        if let Some(pch) = patch.as_deref() {
+        let mut tu = send_job(stdin, stdout, &units[i], patch.as_deref(), &mut line)?;
+        if patch.as_ref().is_some_and(|p| p.retry_on_error)
+            && (tu.failed.is_some() || tu.error_count > 0)
+        {
+            tu = send_job(stdin, stdout, &units[i], None, &mut line)?;
+        } else if let Some(pch) = patch.as_deref() {
             pch::apply_includes(&pch.dir, &pch.deps, &mut tu.includes);
         }
         put(i, tu);

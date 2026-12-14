@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define ATLAS_CLANG_ABI_VERSION 1u
+#define ATLAS_CLANG_ABI_VERSION 2u
 
 /* Returns ATLAS_CLANG_ABI_VERSION so callers can verify symbol compatibility. */
 ATLAS_CLANG_API uint32_t atlas_clang_abi_version(void);

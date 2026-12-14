@@ -118,6 +118,13 @@ pub fn libclang_version() -> Result<String, String> {
     Ok(v)
 }
 
+/// Active `libatlas_clang` ABI version (`0` for standard upstream libclang), for cache isolation.
+pub(crate) fn libclang_abi_version() -> u32 {
+    libclang::resolved_library_path()
+        .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
+        .map_or(0, |ext| ext.abi_version())
+}
+
 /// One libclang per process (the clang crate's rule): parsing in this process takes turns.
 pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -261,6 +268,8 @@ pub struct Extra<'a> {
     pub clang_resource_dir: Option<PathBuf>,
     /// Skip second-pass Clang LLVM IR (`mono_ir`) compilation (`--no-ir`).
     pub no_ir: bool,
+    /// Opt-in macro-isolated cluster PCH for faster cold C/C++ indexing (`--fast-pch`).
+    pub fast_pch: bool,
     /// Optional cache-warming shard `(k, n)` where `0 <= k < n`: parses only units with
     /// `i % n == k` into `cache` and returns an empty atlas without running `assemble` (B4).
     pub shard: Option<(usize, usize)>,

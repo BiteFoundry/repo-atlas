@@ -93,9 +93,10 @@ impl Cache {
         let exe = std::env::current_exe().context("실행 파일 경로")?;
         let program = file_hash(&exe).with_context(|| format!("{} 읽기 실패", exe.display()))?;
         let clang = crate::libclang_version().map_err(|e| anyhow::anyhow!(e))?;
+        let abi = crate::libclang_abi_version();
         Ok(Self {
             dir: dir.to_path_buf(),
-            salt: format!("{FORMAT}\n{program}\n{clang}"),
+            salt: format!("{FORMAT}\n{program}\n{clang}\natlas-abi={abi}"),
             outside: Mutex::new(HashMap::new()),
         })
     }
@@ -225,6 +226,9 @@ impl Session<'_> {
         put(&resource.map(|d| d.to_string_lossy()).unwrap_or_default());
         if self.scope.no_ir {
             put("no_ir");
+        }
+        if self.scope.fast_pch {
+            put("fast_pch");
         }
         if !self.scope.command_registrars.is_empty()
             || self.scope.app_vars.is_some()

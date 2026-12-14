@@ -155,6 +155,9 @@ pub struct CppConfig {
     /// treat `.c` files without explicit `-x` as C++ even for non-C++ driver names
     #[serde(default)]
     pub force_cpp: bool,
+    /// opt-in macro-isolated cluster PCH for faster cold C/C++ indexing (`--fast-pch`)
+    #[serde(default)]
+    pub fast_pch: bool,
 }
 
 /// `[index]`: the cargo feature options for indexing, as on cargo's command line.
