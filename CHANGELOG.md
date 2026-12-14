@@ -2,6 +2,30 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.11 (2026-12-14)
+
+번들 `libatlas_clang` ABI v2(`@bitefoundry/repo-atlas-clang-*@0.2.0`)에서 프로젝트 PCH 환경의 인라인·템플릿 `UnitIr` 누락을 수정하고, 기본 `build`에 무손실 재귀 선두 접두어 PCH를, 대규모 C/C++ 저장소용 opt-in `--fast-pch` 클러스터 PCH를 추가한 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` 유지. 캐시 솔트에 `atlas-abi={abi}`와 `fast_pch` 플래그가 포함되므로 ABI v1 ↔ v2 및 기본 `build` ↔ `--fast-pch` 캐시 엔트리는 서로 격리됨
+- **묶은 형식(`packed`)**: 판 **4 유지**
+- **번들 `libclang` 사이드카 (`@bitefoundry/repo-atlas-clang-*@0.2.0`)**: 6개 플랫폼(`linux-x64`/`arm64` glibc ≤ 2.28, `win32-x64`/`arm64` static `/MT`, `darwin-arm64`/`x64`)에 ABI v2 사이드카가 자동 설치됨. `atlas-clang-ext`는 ABI v1·v2를 모두 로드하되, ABI v1 사이드카에서는 IR ON 상태의 `--fast-pch` 클러스터 PCH를 안전하게 비활성화함
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.11`**으로 동기화
+
+### 주요 변경 사항
+
+- **`libatlas_clang` ABI v2 프로젝트 PCH `UnitIr` 수정 (`atlas-clang/`, `crates/atlas-clang-ext`, `crates/atlas-cpp`)**:
+  - `AtlasRecorderConsumer`가 파싱 종료 직후의 후기 `HandleInterestingDecl`/`HandleVTable`을 보존하고, `UnitIrEmitter`가 `ScopedReaderConsumer`로 `Reader->StartTranslationUnit(Gen.get())`을 연결·복구하도록 수정해 `-fpch-instantiate-templates` 프로젝트 PCH에서도 자유 `inline`/템플릿 함수의 `mono_ir` 엣지가 100% 유지되도록 해결
+- **기본 `build` 무손실 재귀 선두 접두어 PCH (`crates/atlas-cpp/src/pch/prefix.rs`)**:
+  - 무선언·무매크로 가드 래퍼 헤더를 깊이 ≤ 4까지 exact-preorder 추적해 공통 엄브렐라 헤더를 자동 공유하고, PCH 생성 후 `filter_safe_wrappers`로 래퍼 순환·가드 매크로 누출을 차단
+  - Linux x64 기준 `libgit2`(225 C TU, `--jobs 16 --no-cache`) 기본 `build` `parse` `~3.19s → 1.17s` (**2.7×**), `atlas.json` 100.000% 완전 일치
+- **Opt-in `--fast-pch` / `[cpp] fast_pch = true` 클러스터 PCH (`crates/atlas-cpp/src/pch/cluster.rs`, `pch/mod.rs`, `worker.rs`, `crates/atlas-cli`)**:
+  - 비트셋 상향 병합(슬롯 비용 `4 MB`, 최대 8클러스터, 최소 3 TU / 64 KB) + 클러스터별 비공개 언가드 헬퍼(`filter_unguarded_direct`)·매크로 격리(`filter_macro_isolated`) 필터로 공통 프로젝트 헤더 클러스터 PCH를 병렬(최대 4스레드) 생성
+  - 클러스터 PCH 적용 중 컴파일 오류가 발생한 TU는 원본 비-PCH `Unit`으로 1회 자동 재시도(`apply_includes` 미적용)
+  - Linux x64 기준 RocksDB(377 TU, `--jobs 16 --no-cache`) `IR ON` `parse 50.17s → 33.12s` (**1.51×**, `libclang 1.86×`, 18,155 함수·90,893 엣지 중 누락 0건), `--no-ir` `parse 43.57s → 29.64s` (**1.47×**, `libclang 1.75×`, 누락 0건)
+
 ## v0.3.10 (2026-12-14)
 
 번들 단일 패스 `libatlas_clang` 사이드카(LLVM 21.1.8, 6개 플랫폼 자동 설치)와 PCH 루트 필터(`atlas_clang_set_root_filter`)를 도입해, 호스트 LLVM 설치 없이도 C/C++ 콜드 색인을 2× 이상 가속한 릴리스.
