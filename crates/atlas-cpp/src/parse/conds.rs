@@ -100,26 +100,35 @@ fn same(a: Location, b: Location) -> bool {
     (a.file, a.offset) == (b.file, b.offset)
 }
 
+/// Whether `start..end` collapses onto `node`'s own macro invocation (pre-LLVM 19 libclang maps
+/// macro-body statement spelling locations onto the invocation's file location).
+fn spans_macro_node(node: &Entity, start: Location, end: Location) -> bool {
+    let Some(nr) = node.get_range() else {
+        return false;
+    };
+    let n_s = nr.get_start().get_file_location();
+    let n_e = nr.get_end().get_file_location();
+    same(n_s, start) && (node.get_kind() != K::ConditionalOperator || same(n_e, end))
+}
+
 /// The source of `e`, a part of `node`, on one line without comments: as written, inside one
 /// macro argument, or from the name of the macro it opens with (`unlikely(x > 0)`). None when a
 /// macro's body writes it, or it ends inside a macro argument.
 pub(super) fn text_of(node: &Entity, e: &Entity, scope: &Scope) -> Option<String> {
     let r = e.get_range()?;
-    let ((s_sp, s_file, s_ex), (t_sp, _, t_ex)) = (place(r.get_start()), place(r.get_end()));
+    let ((s_sp, s_file, s_ex), (t_sp, t_file, t_ex)) = (place(r.get_start()), place(r.get_end()));
+    if spans_macro_node(node, s_file, t_file) {
+        return None;
+    }
     let (s_plain, t_plain) = (same(s_sp, s_ex), same(t_sp, t_ex));
-    let from =
-        if s_plain && t_plain || !s_plain && !t_plain && same(s_sp, s_file) && same(s_ex, t_ex) {
-            s_sp
-        } else if t_plain && !s_plain {
-            let (n_sp, _, n_ex) = place(node.get_range()?.get_start());
-            // the macro writes `node` too (`#define GUARD if (ready) go();`)
-            if !same(n_sp, n_ex) && same(n_ex, s_ex) {
-                return None;
-            }
-            s_ex
-        } else {
-            return None;
-        };
+    let in_one_arg = !s_plain && !t_plain && same(s_sp, s_file) && same(s_ex, t_ex);
+    let from = if (s_plain && t_plain) || in_one_arg {
+        s_sp
+    } else if t_plain && !s_plain && !spans_macro_node(node, s_ex, t_file) {
+        s_ex
+    } else {
+        return None;
+    };
     let text = text_between(scope, from, t_sp)?;
     (!text.is_empty()).then_some(text)
 }
@@ -135,22 +144,25 @@ fn says_else(scope: &Scope, a: Location, b: Location) -> bool {
 /// A place in a macro's argument: written inside the invocation, expanded in the macro's body.
 fn in_macro_argument(loc: SourceLocation) -> bool {
     let (file, expansion) = (loc.get_file_location(), loc.get_expansion_location());
-    (file.file, file.offset) != (expansion.file, expansion.offset)
+    !same(file, expansion)
 }
 
-/// Whether `next`, the statement after `then`, is the `else` branch. None: a macro's body
-/// can hold the `else` between them.
+/// Whether `next`, the statement after `then`, is the `else` branch. None when a macro hides the
+/// gap between them (including pre-LLVM 19 libclang collapsing both to one invocation location).
 fn else_branch(then: &Entity, next: &Entity, scope: &Scope) -> Option<bool> {
     let (a, b) = (then.get_range()?.get_start(), next.get_range()?.get_start());
     let (af, bf) = (a.get_file_location(), b.get_file_location());
     let (asp, bsp) = (a.get_spelling_location(), b.get_spelling_location());
     // at the invocations, or inside one macro body that wrote both
-    let spelled_apart = (asp.file, asp.offset) != (af.file, af.offset)
-        && (bsp.file, bsp.offset) != (bf.file, bf.offset);
+    let spelled_apart = !same(asp, af) && !same(bsp, bf);
     if says_else(scope, af, bf) || spelled_apart && says_else(scope, asp, bsp) {
         return Some(true);
     }
-    (!in_macro_argument(b)).then_some(false)
+    let ordered =
+        |x: Location, y: Location| x.file.is_some() && x.file == y.file && x.offset < y.offset;
+    let visible = spelled_apart && ordered(asp, bsp)
+        || !in_macro_argument(a) && !in_macro_argument(b) && ordered(af, bf);
+    visible.then_some(false)
 }
 
 /// An `if`'s condition, `then` branch and `else` branch (by child index). clang puts the
