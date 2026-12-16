@@ -136,6 +136,18 @@ impl<'a> View<'a> {
         Some((nodes.into_iter().map(|n| self.graph.id(n)).collect(), edges))
     }
 
+    /// Function ids and edges of a shortest path from `from` to `to` over the edges searches
+    /// follow (call contexts included), or None when `to` is unreachable. `from == to` is the path
+    /// of that one function.
+    pub fn path_between(&self, from: &str, to: &str) -> Option<(Vec<&'a str>, Vec<&'a Edge>)> {
+        let (start, end) = (self.graph.node(from)?, self.graph.node(to)?);
+        let t = self
+            .graph
+            .toward_until(&[end], |layer| layer.contains(&start));
+        let (nodes, edges) = self.graph.walk(start, &t)?;
+        Some((nodes.into_iter().map(|n| self.graph.id(n)).collect(), edges))
+    }
+
     /// Command `c`, whose handler is node `root`, as a [`Kin`] of the target of `t`.
     fn kin(&self, c: &'a Command, root: Node, t: &Toward) -> Kin<'a> {
         let (d, ind) = (t.hops[root as usize] + 1, t.ind[root as usize]);

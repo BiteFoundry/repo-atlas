@@ -1,8 +1,12 @@
 //! Personal-workspace delta patch (`repo-atlas-delta/1`): diff-based overlay computed from a
 //! warm full build against a base atlas, and applied in memory on top of the matching base.
 
-use atlas_model::schema::{Atlas, Command, Crate, Edge, Function, RefIndex, Test};
+use atlas_model::History;
+use atlas_model::schema::{
+    Atlas, Base, BaseCommit, Command, Crate, Edge, Function, RefIndex, Test,
+};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const DELTA_SCHEMA: &str = "repo-atlas-delta/1";
@@ -42,6 +46,13 @@ pub struct AtlasDelta {
     /// Whole replacement of `Atlas.tests` when it changed from base (empty clears `base.tests`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests: Option<Vec<Test>>,
+    /// Whole replacement of `Atlas.fileHashes` when it changed from base (empty clears it).
+    #[serde(
+        rename = "fileHashes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub file_hashes: Option<BTreeMap<String, String>>,
 }
 
 /// Result of attempting to apply an [`AtlasDelta`] onto a base [`Atlas`].
@@ -58,11 +69,37 @@ pub enum DeltaApplyOutcome {
     },
 }
 
-/// The patch that turns `base` into `head`: the functions that are new or differ, the ids that
-/// are gone, the whole outgoing edge list of each kept function whose edges differ, and the
-/// crates and commands when they differ.
+/// The snapshot an atlas serves: its base, or with commits the base with every commit applied,
+/// at the last commit.
+fn tip_base(atlas: &Atlas) -> Cow<'_, Base> {
+    let Some(last) = atlas.commits().last() else {
+        return Cow::Borrowed(&atlas.base);
+    };
+    let h = History::new(atlas);
+    let s = h.snapshot(h.len() - 1);
+    Cow::Owned(Base {
+        test_coverage: s.test_coverage.map(<[_]>::to_vec),
+        commit: BaseCommit {
+            sha: last.sha.clone(),
+            title: last.title.clone(),
+            pr: last.pr,
+            merged_at: last.merged_at.clone(),
+        },
+        functions: s.functions.values().map(|f| (*f).clone()).collect(),
+        edges: s.edges.values().flatten().map(|e| (*e).clone()).collect(),
+        commands: s.commands.iter().map(|c| (*c).clone()).collect(),
+        tests: s
+            .tests
+            .map(|ts| ts.values().map(|t| (*t).clone()).collect()),
+    })
+}
+
+/// The patch that turns `base` into `head`, both at their last commit: the functions that are
+/// new or differ, the ids that are gone, the whole outgoing edge list of each kept function whose
+/// edges differ, and the crates, commands, refs, tests and file hashes when they differ.
 pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> AtlasDelta {
-    let (b, h) = (&base.base, &head.base);
+    let (b, h) = (tip_base(base), tip_base(head));
+    let (b, h) = (b.as_ref(), h.as_ref());
     let was: HashMap<&str, &Function> = b.functions.iter().map(|f| (f.id.as_str(), f)).collect();
     let now: HashSet<&str> = h.functions.iter().map(|f| f.id.as_str()).collect();
     let mut removed: Vec<String> = (b.functions.iter())
@@ -106,27 +143,25 @@ pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> Atlas
             None
         },
         tests: (base.tests != head.tests).then(|| head.tests.clone().unwrap_or_default()),
+        file_hashes: (base.file_hashes != head.file_hashes)
+            .then(|| head.file_hashes.clone().unwrap_or_default()),
     }
 }
 
-/// `base` with `delta` applied, when `delta` was computed against `base`. An edge or a command
-/// of an untouched function that points at a removed one goes with it.
+/// `base` at its last commit with `delta` applied, when `delta` was computed against it. An
+/// edge or a command of an untouched function that points at a removed one goes with it. A base
+/// with commits gives a single snapshot: the patched last one, with no commits.
 pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
     if delta.schema != DELTA_SCHEMA {
         return DeltaApplyOutcome::Mismatch {
             reason: format!("unsupported_schema:{}", delta.schema),
         };
     }
-    let snapshot_id = base.snapshot.as_ref().map(|s| s.id.clone());
-    if delta.base.snapshot_id != snapshot_id
-        || delta.base.functions != base.base.functions.len()
-        || delta.base.edges != base.base.edges.len()
-    {
+    let Some(mut out) = at_tip(base, &delta.base) else {
         return DeltaApplyOutcome::Mismatch {
             reason: "base_changed".into(),
         };
-    }
-    let mut out = base.clone();
+    };
     if let Some(crates) = &delta.crates {
         out.crates = crates.clone();
     }
@@ -160,12 +195,32 @@ pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
     if let Some(ts) = &delta.tests {
         out.tests = (!ts.is_empty()).then(|| ts.clone());
     }
+    if let Some(hashes) = &delta.file_hashes {
+        out.file_hashes = (!hashes.is_empty()).then(|| hashes.clone());
+    }
     DeltaApplyOutcome::Applied {
         atlas: Box::new(out),
         functions_changed: delta.functions.len(),
         functions_removed: delta.removed.len(),
         edge_sources_changed: delta.edges.len(),
     }
+}
+
+/// `base` at its last commit, as a single snapshot, when that is the snapshot `was` describes.
+fn at_tip(base: &Atlas, was: &DeltaBase) -> Option<Atlas> {
+    let tip = tip_base(base);
+    let snapshot_id = base.snapshot.as_ref().map(|s| s.id.clone());
+    if was.snapshot_id != snapshot_id
+        || was.functions != tip.functions.len()
+        || was.edges != tip.edges.len()
+    {
+        return None;
+    }
+    let mut out = base.clone();
+    if let Cow::Owned(tip) = tip {
+        (out.base, out.commits) = (tip, None);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -433,5 +488,88 @@ mod tests {
         let d_clear = compute_delta(&base, &bare, None);
         assert_eq!(d_clear.tests, Some(vec![]));
         assert_eq!(applied(&base, &d_clear).tests, None);
+    }
+    /// `base()` and one later commit `def`: `c` changed, `e` added, called by `d`.
+    fn with_commit() -> Atlas {
+        let mut a = base();
+        let f = |id: &str, code: &str| {
+            json!({"id": id, "crate": "app", "name": id, "file": "src/a.cc", "line": 1,
+                   "code": code, "hash": atlas_model::hash::body_hash(code)})
+        };
+        let commit = json!({
+            "sha": "def", "title": "change c", "pr": 7,
+            "delta": {
+                "functions": {"added": [f("e", "void e() {}")], "modified": [f("c", "void c() { e(); }")]},
+                "edges": {"added": [{"from": "d", "to": "e", "kind": "call"}]},
+            },
+        });
+        a.commits = Some(vec![serde_json::from_value(commit).expect("commit")]);
+        a
+    }
+
+    #[test]
+    fn an_atlas_with_history_is_compared_and_patched_at_its_last_commit() {
+        let base = with_commit();
+        let same = compute_delta(&base, &base, None);
+        assert_eq!(json!(same)["base"], json!({"functions": 6, "edges": 6}));
+        // the head is the tip as one snapshot, without b
+        let mut head = base.clone();
+        (head.base, head.commits) = (tip_base(&base).into_owned(), None);
+        head.base.functions.retain(|f| f.id != "b");
+        head.base.edges.retain(|e| e.from != "b" && e.to != "b");
+        assert_eq!(head.base.commit.sha, "def");
+        let d = compute_delta(&base, &head, None);
+        // c and e are the same at the tip: only b and f's edge to it changed
+        assert_eq!(
+            (
+                d.functions.len(),
+                &d.removed,
+                d.edges.keys().collect::<Vec<_>>()
+            ),
+            (0, &vec!["b".to_string()], vec![&"f".to_string()])
+        );
+        let out = applied(&base, &d);
+        assert_eq!(out.commits, None);
+        let commit = &out.base.commit;
+        assert_eq!(
+            (commit.sha.as_str(), commit.title.as_deref(), commit.pr),
+            ("def", Some("change c"), Some(7))
+        );
+        assert_eq!(sorted(out.clone()), sorted(head));
+        let report = atlas_model::validate(&serde_json::to_value(&out).expect("json"));
+        assert!(report.ok(), "{report:?}");
+        // the base without the commit is another snapshot
+        assert!(matches!(
+            apply_delta(&super::tests::base(), &d),
+            DeltaApplyOutcome::Mismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn file_hashes_are_replaced_whole_or_cleared() {
+        let hashes = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            (pairs.iter())
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut base = base();
+        base.file_hashes = Some(hashes(&[("src/a.cc", "h1")]));
+        let mut head = base.clone();
+        assert_eq!(compute_delta(&base, &head, None).file_hashes, None);
+        head.file_hashes = Some(hashes(&[("src/a.cc", "h2"), ("src/b.cc", "h3")]));
+        let d = compute_delta(&base, &head, None);
+        assert_eq!(
+            json!(d)["fileHashes"],
+            json!({"src/a.cc": "h2", "src/b.cc": "h3"})
+        );
+        assert_eq!(applied(&base, &d), head);
+        head.file_hashes = None;
+        let d = compute_delta(&base, &head, None);
+        assert_eq!(json!(d)["fileHashes"], json!({}));
+        assert_eq!(applied(&base, &d).file_hashes, None);
+        // a delta written before fileHashes leaves the base's
+        let old = json!({"schema": DELTA_SCHEMA, "base": {"functions": 5, "edges": 5}});
+        let old: AtlasDelta = serde_json::from_value(old).expect("delta");
+        assert_eq!(applied(&base, &old).file_hashes, base.file_hashes);
     }
 }

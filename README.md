@@ -78,7 +78,7 @@ repo-atlas build . --no-code --out mycpp.json
 
 - `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함
 - `build --shard K/N --cache-dir <폴더>`: 번역 단위 중 `i % N == K`인 조각만 파싱해 캐시에 넣고 끝남(`0 <= K < N`). 데이터를 쓰지 않고 검사도 하지 않으며, `--report`를 주면 보고서만 씀. 모든 조각이 같은 `--cache-dir`과 같은 빌드 옵션을 써야 하고, 마지막의 평소 `build --cache-dir <폴더>`가 캐시에서 읽어 데이터를 만듦. `--no-cache`, 히스토리 옵션(`--append`, `--commits`, `--last`), C/C++가 아닌 언어와는 함께 쓸 수 없음
-- `build --no-code`: 모든 함수의 `code`를 비우고 선언부(`signature`), 정적 지표(`metrics`), 본문 해시(`hash`)만 남김. 모든 언어에서 되고, 언어 브리지를 합친 뒤에 지움. `validate`, `pack`, `diff`, `mcp`(시그니처와 hotspots 지표 포함)는 그대로 되고, `pack`의 화면과 `tui`는 코드 칸이 비어 보임. 이 데이터를 기준으로 한 `update`는 delta도 본문 없이 만듦. 함수 이름, 선언부, 요약, 파일 경로는 남으므로 접근이 제한된 저장소의 데이터는 파일 권한을 소스와 같은 범위로 두고(예: `chmod 640`), 파싱 캐시 폴더(`--cache-dir`)에는 본문이 그대로 있으니 같은 권한으로 둠. 형식은 `docs/DATA-SCHEMA.md` 18장
+- `build --no-code`: 모든 함수의 `code`를 비우고 선언부(`signature`), 정적 지표(`metrics`), 본문 해시(`hash`)만 남김. 모든 언어에서 되고, 언어 브리지를 합친 뒤에 지움. `validate`, `pack`, `diff`, `mcp`(시그니처와 hotspots 지표 포함)는 그대로 되고, `pack`의 화면과 `tui`는 코드 칸이 비어 보임. 이 데이터를 기준으로 한 `update`는 delta도 본문 없이 만듦. 엣지의 분기 조건(`cond`, `sites[].cond`)은 소스의 조건 글자 그대로 남음. 함수 이름, 선언부, 요약, 파일 경로는 남으므로 접근이 제한된 저장소의 데이터는 파일 권한을 소스와 같은 범위로 두고(예: `chmod 640`), 파싱 캐시 폴더(`--cache-dir`)에는 본문이 그대로 있으니 같은 권한으로 둠. 형식은 `docs/DATA-SCHEMA.md` 18장
 - `build --no-ir` / `update --no-ir`: Rust와 C/C++의 히스토리 없는 빌드에서 LLVM IR 2차 컴파일(Mono-IR)을 건너뛰는 빠른 색인. 히스토리 옵션(`--commits`, `--last`, `--append`)과는 함께 쓸 수 없음. C/C++는 람다·템플릿 간접 호출을 좁히지 않고, 보고서에 `irComplete: false`가 기록되며 캐시 키가 기본 빌드와 분리됨. IR이 있고 없음에 따라 간접 호출 엣지가 달라지므로 `update`에는 기준 데이터를 만든 `build`와 같은 값을 줌
 - `build --fast-pch` / `atlas.toml`의 `[cpp] fast_pch = true`: C/C++ 대규모 저장소에서 공통 프로젝트 헤더 클러스터 PCH를 자동 생성해 콜드 색인을 가속함(기본 `build`는 무손실 재귀 선두 접두어 PCH만 사용). 매크로 격리 검사를 통과한 헤더만 클러스터에 포함하며, PCH 적용 중 오류가 난 TU는 원본 명령으로 1회 자동 재시도함. 캐시 키는 기본 빌드와 분리됨
 
@@ -205,9 +205,10 @@ cargo build --release
 ./target/release/repo-atlas mcp --data main=a.json --data rel=b.json         # 여러 데이터를 이름 붙여 한 서버에
 ```
 
-- stdio MCP 서버(한 줄에 JSON-RPC 메시지 하나). 도구는 읽기 전용 10개: `atlas_search`(함수 찾기), `atlas_trace`(호출자, 피호출자, 커맨드에서의 경로), `atlas_symbol`(함수 레코드), `atlas_graph_diff`(두 데이터의 그래프 차이), `atlas_coverage`(그래프 합계와 풀리지 않은 호출), `atlas_impact`(바꿀 때 닿는 범위와 위험 점수), `atlas_tests_for`(닿는 테스트), `atlas_hotspots`(먼저 리팩터링할 함수 순위), `atlas_refs`(타입, 필드, 전역 변수, 열거자, 매크로를 참조하는 함수), `atlas_smells`(구조적 코드 스멜 여덟 가지: `god_function`, `hub`, `module_cycle`, `duplicate`, `unreached`, `global_state`, `nested_loop`, `loop_hot_op`)
+- stdio MCP 서버(한 줄에 JSON-RPC 메시지 하나). 도구는 읽기 전용 11개: `atlas_search`(함수 찾기), `atlas_trace`(한 함수나 여러 함수의 호출자, 피호출자, 커맨드에서의 경로), `atlas_path`(두 함수 사이의 경로와 그 길의 분기 조건), `atlas_symbol`(함수 레코드), `atlas_graph_diff`(두 데이터의 그래프 차이), `atlas_coverage`(그래프 합계와 풀리지 않은 호출), `atlas_impact`(바꿀 때 닿는 범위와 위험 점수), `atlas_tests_for`(닿는 테스트), `atlas_hotspots`(먼저 리팩터링할 함수 순위), `atlas_refs`(타입, 필드, 전역 변수, 열거자, 매크로를 참조하는 함수), `atlas_smells`(구조적 코드 스멜 여덟 가지: `god_function`, `hub`, `module_cycle`, `duplicate`, `unreached`, `global_state`, `nested_loop`, `loop_hot_op`)
 - 선택 파일: `--report`(빌드 보고서), `--delta`(`update`가 만든 개인 작업 공간), `--coverage`(`ingest-coverage`), `--metrics`(`ingest-profile`, `ingest-history`). 파일이 바뀌면 다음 호출부터 다시 읽음
-- `--data NAME=PATH`를 되풀이하면 데이터마다 슬롯이 생김. 도구의 `snapshot` 인자로 슬롯을 고르고(없으면 첫 슬롯), 답의 `snapshot.name`이 답한 슬롯을 말함. 사이드카 옵션은 첫 슬롯에만 적용되고, `atlas_graph_diff`는 `baseSnapshot`, `headSnapshot`으로 두 슬롯을 비교함
+- `--repo <폴더>`: 지금 체크아웃. 답의 함수마다 그 파일이 색인 때와 같은지(`freshness`: `unchanged`, `modified`, `unknown`)를 호출마다 파일을 읽어 데이터의 `fileHashes`와 비교해 알림
+- `--data NAME=PATH`를 되풀이하면 데이터마다 슬롯이 생김. 도구의 `snapshot` 인자로 슬롯을 고르고(없으면 첫 슬롯), 답의 `snapshot.name`이 답한 슬롯을 말함. 사이드카 옵션과 `--repo`는 첫 슬롯에만 적용되고, `atlas_graph_diff`는 `baseSnapshot`, `headSnapshot`으로 두 슬롯을 비교함
 - 도구별 인자와 답, 사이드카 형식은 `docs/DATA-SCHEMA.md` 12~17장
 
 ### atlas-harness (리팩터링·성능 에이전트 하네스)

@@ -86,8 +86,29 @@ pub(super) struct RecordInput<'a> {
     pub call_sites: &'a [u64],
     pub recovered: &'a HashSet<(&'a str, u32)>,
     pub unresolved_indirect: &'a HashMap<usize, u32>,
+    pub unreached: &'a [crate::direct::Unreached],
     pub unit_bad: &'a [bool],
     pub c2: &'a tests_api::Found,
+}
+
+/// A graph function's `(unindexedCalls, externalCalls)`: what its production units show, less
+/// the places the compiled IR resolved.
+fn outside_calls(
+    m: &Merged,
+    unreached: &crate::direct::Unreached,
+    test: &[bool],
+    recovered: &HashSet<(&str, u32)>,
+) -> (u32, u32) {
+    let file = m.def.file.as_str();
+    let unindexed = (unreached.unindexed.iter())
+        .filter(|(at, _)| !recovered.contains(&(file, at.line)))
+        .count();
+    let external: BTreeSet<parse::At> = (m.external_at.iter())
+        .filter(|&&(_, u)| !test[u])
+        .map(|&(at, _)| at)
+        .chain(unreached.external.iter().copied())
+        .collect();
+    (unindexed as u32, external.len() as u32)
 }
 
 /// The graph functions' records, with their code moved in; summaries, templates, hubs and files
@@ -104,6 +125,7 @@ pub(super) fn function_records(
         call_sites,
         recovered,
         unresolved_indirect,
+        unreached,
         unit_bad,
         c2,
     } = input;
@@ -141,6 +163,8 @@ pub(super) fn function_records(
             .filter(|at| !recovered.contains(&(d.file.as_str(), at.line)))
             .count() as u32;
         let indirect_calls = unresolved_indirect.get(&i).copied().unwrap_or(0);
+        let (unindexed_calls, external_calls) =
+            outside_calls(m, &unreached[i], c2.test_units(), recovered);
         let end_line = (d.end.line >= d.start.line).then_some(d.end.line);
         let meta = extract_meta::meta_of(d);
         let partial = (!m.units.is_empty() && m.units.iter().all(|&u| unit_bad[u])).then_some(true);
@@ -162,6 +186,8 @@ pub(super) fn function_records(
             end_line,
             unresolved_calls: Some(unresolved_calls),
             indirect_calls: Some(indirect_calls),
+            unindexed_calls: Some(unindexed_calls),
+            external_calls: Some(external_calls),
             meta,
             partial,
             sem_hash: None,

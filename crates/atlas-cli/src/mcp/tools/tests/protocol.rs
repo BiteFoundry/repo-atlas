@@ -4,7 +4,7 @@ use super::super::metrics::weights;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn definitions_list_ten_tools_and_annotate_only_2025_03_26() {
+fn definitions_list_eleven_tools_and_annotate_only_2025_03_26() {
     for version in [ProtocolVersion::V2024_11_05, ProtocolVersion::V2025_03_26] {
         let tools = definitions(version);
         let tools = tools.as_array().expect("array");
@@ -14,6 +14,7 @@ fn definitions_list_ten_tools_and_annotate_only_2025_03_26() {
             [
                 "atlas_search",
                 "atlas_trace",
+                "atlas_path",
                 "atlas_symbol",
                 "atlas_graph_diff",
                 "atlas_coverage",
@@ -101,6 +102,30 @@ fn bad_arguments_are_invalid_params() {
             ("atlas_trace", json!({"target": "a", "limit": 1.5})),
             ("atlas_search", json!({"query": "a", "file_prefix": 1})),
             ("atlas_trace", json!({"target": "a", "direct_only": "yes"})),
+            ("atlas_trace", json!({"targets": []})),
+            ("atlas_trace", json!({"targets": "a"})),
+            ("atlas_trace", json!({"targets": ["a", ""]})),
+            ("atlas_trace", json!({"targets": [1]})),
+            ("atlas_trace", json!({"target": "a", "targets": ["a"]})),
+            ("atlas_trace", json!({"target": "a", "direction": "up"})),
+            (
+                "atlas_trace",
+                json!({"target": "a", "command": "bin:a", "direction": "inbound"}),
+            ),
+            ("atlas_trace", json!({"targets": ["a"], "command": "bin:a"})),
+            ("atlas_trace", json!({"target": "a", "file_prefix": 1})),
+            ("atlas_trace", json!({"target": "a", "compact": "yes"})),
+            ("atlas_path", json!({})),
+            ("atlas_path", json!({"from": "a"})),
+            ("atlas_path", json!({"from": "", "to": "a"})),
+            (
+                "atlas_path",
+                json!({"from": "a", "to": "a", "direct_only": 1}),
+            ),
+            (
+                "atlas_path",
+                json!({"from": "a", "to": "a", "compact": "no"}),
+            ),
             ("atlas_symbol", json!({})),
             ("atlas_graph_diff", json!({})),
             (
@@ -147,6 +172,7 @@ fn bad_arguments_are_invalid_params() {
             ("atlas_refs", json!({})),
             ("atlas_refs", json!({"target": "g", "kind": "function"})),
             ("atlas_refs", json!({"target": "g", "access": "rw"})),
+            ("atlas_refs", json!({"target": "g", "file_prefix": 1})),
             ("atlas_refs", json!({"target": "g", "limit": -1})),
             ("atlas_smells", json!({"kind": "god"})),
             ("atlas_smells", json!({"kind": 1})),

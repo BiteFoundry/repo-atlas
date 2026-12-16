@@ -360,6 +360,9 @@ impl Collect<'_> {
                         pending: Vec::new(),
                         macro_name: None,
                         loop_depth: 0,
+                        cond: Vec::new(),
+                        external: false,
+                        generated: false,
                     });
                 }
                 EntityVisitResult::Recurse

@@ -7,11 +7,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 11] = [
     "atlas_coverage",
     "atlas_graph_diff",
     "atlas_hotspots",
     "atlas_impact",
+    "atlas_path",
     "atlas_refs",
     "atlas_search",
     "atlas_smells",
@@ -32,7 +33,7 @@ const SORTS: [&str; 7] = [
 fn func(id: &str, name: &str) -> Value {
     let code = format!("void {name}() {{ if (ready) {{ work(); }} }}");
     json!({"id": id, "crate": "app", "name": name, "file": "src/a.cc", "line": 1, "summary": id,
-           "unresolvedCalls": 0, "indirectCalls": 0,
+           "unresolvedCalls": 0, "indirectCalls": 0, "unindexedCalls": 0,
            "hash": atlas_model::hash::body_hash(&code), "code": code})
 }
 

@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const WRAPPER_OPEN: &str = "precise::Wrapper::Open(const char *)";
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 11] = [
     "atlas_coverage",
     "atlas_graph_diff",
     "atlas_hotspots",
     "atlas_impact",
+    "atlas_path",
     "atlas_refs",
     "atlas_search",
     "atlas_smells",
@@ -382,7 +383,7 @@ fn gate3_stdio_round_trip() {
     assert_eq!(sorted(ids(&s.recv(), "id")), ["b1", "b2"]);
     s.finish();
 
-    // 2024-11-05: the same ten tools without annotations
+    // 2024-11-05: the same eleven tools without annotations
     let mut old = Server::start(&path, None);
     let init = old.request(json!(1), "initialize", init_params("2024-11-05"));
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
@@ -409,6 +410,60 @@ fn gate3_missing_atlas_fails_at_startup() {
     assert!(out.stdout.is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("gate3-missing.json"), "{err}");
+}
+
+#[test]
+fn repo_must_be_a_folder_and_adds_freshness_to_answers() {
+    let atlas = fixture("strata/atlas-data.json");
+    let mcp = |repo: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
+        cmd.arg("mcp").arg(&atlas).arg("--repo").arg(repo);
+        cmd
+    };
+    // a missing path or a file is refused at startup
+    for bad in [tmp("no-such-repo"), atlas.clone()] {
+        let out = mcp(&bad).stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--repo"), "{err}");
+    }
+    // a folder: every function answered says how its file compares; this atlas has no fileHashes
+    let mut child = (mcp(&fixture("strata"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped()))
+    .spawn()
+    .unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "atlas_search", "arguments": {"query": "Put 경로"}}});
+    let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                      "params": init_params("2025-03-26")});
+    let frames = format!("{init}\n{INITIALIZED}\n{call}\n");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(frames.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let last = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .last()
+        .map(str::to_string);
+    let answer: Value = serde_json::from_str(&last.expect("answer")).unwrap();
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text");
+    let hits = serde_json::from_str::<Value>(text).unwrap()["hits"].clone();
+    let fresh: Vec<&Value> = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| &h["freshness"])
+        .collect();
+    assert!(
+        !fresh.is_empty() && fresh.iter().all(|f| *f == "unknown"),
+        "{hits}"
+    );
 }
 
 #[test]

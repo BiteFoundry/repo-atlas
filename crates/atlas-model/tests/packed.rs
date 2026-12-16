@@ -138,10 +138,13 @@ fn bodies_across_chunks() {
 fn strip_unpacked(atlas: &Atlas) -> Atlas {
     let mut a = atlas.clone();
     a.refs = None;
+    a.file_hashes = None;
     let clear_fn = |f: &mut atlas_model::schema::Function| {
         f.end_line = None;
         f.unresolved_calls = None;
         f.indirect_calls = None;
+        f.unindexed_calls = None;
+        f.external_calls = None;
         f.meta = None;
         f.partial = None;
         f.sem_hash = None;
@@ -251,10 +254,14 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
         .into_iter()
         .collect(),
     });
+    atlas.file_hashes = Some([("src/a.cc".into(), "0".repeat(32))].into_iter().collect());
+    atlas.base.functions[0].unindexed_calls = Some(1);
+    atlas.base.functions[0].external_calls = Some(2);
     atlas.base.edges[0].sites = Some(vec![CallSite {
         line: 10,
         col: Some(5),
         loop_depth: Some(1),
+        cond: Some("[x]".into()),
     }]);
     atlas.base.edges[0].candidates = Some(3);
     let (structure, code) = encode(&atlas);

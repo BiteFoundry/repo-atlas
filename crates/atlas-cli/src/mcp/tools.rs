@@ -1,4 +1,4 @@
-//! MCP tool schemas and handlers: `atlas_search`, `atlas_trace`, `atlas_symbol`,
+//! MCP tool schemas and handlers: `atlas_search`, `atlas_trace`, `atlas_path`, `atlas_symbol`,
 //! `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`, `atlas_hotspots`,
 //! `atlas_refs`, `atlas_smells`; and which snapshot of `--data NAME=PATH` a call is for.
 
@@ -22,7 +22,7 @@ use metrics::{hotspots, refs_tool, smells_tool};
 use page::*;
 use report::coverage;
 pub(crate) use trace::resolve;
-use trace::{search, symbol, trace};
+use trace::{path_tool, search, symbol, trace};
 
 use super::{ActiveSlot, ProtocolVersion, Session, ToolCallResult};
 use atlas_engine::{
@@ -33,6 +33,8 @@ use atlas_engine::{
 use atlas_model::Atlas;
 use atlas_model::schema::{Edge, EdgeKind, Function, OverrideRef, RefKind};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 type Out = Result<Value, ToolCallResult>;
@@ -112,6 +114,7 @@ fn run<'a>(
     let out = match name {
         "atlas_search" => search(s, atlas, view, &args),
         "atlas_trace" => trace(s, atlas, view, &args),
+        "atlas_path" => path_tool(s, atlas, view, &args),
         "atlas_symbol" => symbol(s, atlas, view, &args),
         "atlas_graph_diff" => diff(slots, s, atlas, &args),
         "atlas_coverage" => coverage(s, atlas, view, report_path, &args),

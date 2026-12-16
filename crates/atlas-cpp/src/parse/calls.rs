@@ -1,4 +1,5 @@
 use super::arguments::{filter_overloads, operator_callee, scalar_operand};
+use super::conds;
 use super::decls::virtual_like;
 use super::dependent::{Dependent, function_address};
 use super::dtors::{class_members, owned_value_class};
@@ -6,24 +7,23 @@ use super::{At, Call, Receiver, TemplateBinding, Walker, at_of, class_of, is_fun
 use crate::sfinae;
 use clang::{Entity, EntityKind, EntityVisitResult};
 
-type LoopRange = ((u32, u32), (u32, u32));
+/// What is around a call in its function body: how many loops, and the branch guards.
+struct Place {
+    loop_depth: u32,
+    cond: Vec<String>,
+}
 
+#[derive(Default)]
 struct CallExpressions<'tu> {
-    found: Vec<(Entity<'tu>, Option<Entity<'tu>>)>,
-    implicit: Vec<(Entity<'tu>, Entity<'tu>)>,
-    loops: Vec<LoopRange>,
+    found: Vec<(Entity<'tu>, Option<Entity<'tu>>, Place)>,
+    implicit: Vec<(Entity<'tu>, Entity<'tu>, Place)>,
 }
 
 struct CallSite<'a, 'tu> {
     caller: Entity<'tu>,
     expr: Entity<'tu>,
     at: At,
-    loops: &'a [LoopRange],
-}
-
-fn loop_depth(loops: &[LoopRange], at: At) -> u32 {
-    let at = (at.line, at.col);
-    loops.iter().filter(|(s, e)| *s <= at && at <= *e).count() as u32
+    place: &'a Place,
 }
 
 impl<'tu> Walker<'_, 'tu> {
@@ -52,12 +52,9 @@ impl<'tu> Walker<'_, 'tu> {
         out: &mut Vec<Call>,
         template_bindings: &mut Vec<TemplateBinding>,
     ) {
-        let CallExpressions {
-            found,
-            implicit,
-            loops,
-        } = self.call_expressions(e);
-        for (c, class) in implicit {
+        let mut found = CallExpressions::default();
+        self.walk_calls(e, 0, &mut Vec::new(), &mut found);
+        for (c, class, place) in found.implicit {
             for (_, usr) in self.destructors_run(vec![class]).0 {
                 out.push(Call {
                     usr,
@@ -67,14 +64,21 @@ impl<'tu> Walker<'_, 'tu> {
                     recv_slot: None,
                     pending: Vec::new(),
                     macro_name: None,
-                    loop_depth: loop_depth(&loops, at_of(&c)),
+                    loop_depth: place.loop_depth,
+                    cond: place.cond.clone(),
+                    external: false,
+                    generated: false,
                 });
             }
         }
-        for (c, reference) in found {
-            let sites = &mut self.tu.sites;
-            sites.total += 1;
-            let at = at_of(&c);
+        for (c, reference, place) in found.found {
+            self.tu.sites.total += 1;
+            let site = CallSite {
+                caller: e,
+                expr: c,
+                at: at_of(&c),
+                place: &place,
+            };
             // a value a call returns or a subscript reads, called (`get_fn()()`, `v[i]()`): libclang
             // names the inner call's function
             if reference.is_some_and(|r| r.get_kind() != EntityKind::Constructor)
@@ -83,21 +87,15 @@ impl<'tu> Walker<'_, 'tu> {
                         && pointer_callee(first)
                 })
             {
-                sites.indirect += 1;
+                self.indirect_call(&site);
                 continue;
             }
-            let site = CallSite {
-                caller: e,
-                expr: c,
-                at,
-                loops: &loops,
-            };
             let Some(r) = reference else {
                 self.unreferenced_call(&site, out);
                 continue;
             };
             if !is_function(r.get_kind()) {
-                self.tu.sites.indirect += 1;
+                self.indirect_call(&site);
                 continue;
             }
             if r.is_copy_constructor() || r.is_move_constructor() {
@@ -110,60 +108,176 @@ impl<'tu> Walker<'_, 'tu> {
                     .is_some_and(|p| p.get_name().is_none())
             {
                 // a lambda called by name: its body is part of the function around it
-                self.tu.sites.indirect += 1;
+                self.indirect_call(&site);
                 continue;
             }
             self.referenced_call(&site, r, out, template_bindings);
         }
     }
 
-    fn call_expressions(&mut self, e: Entity<'tu>) -> CallExpressions<'tu> {
-        let mut found = Vec::new();
-        // `delete` / `delete[]` of a class without a user-provided destructor: its members' and bases'
-        let mut implicit = Vec::new();
-        // source ranges of the loop statements, to count the ones around each call
-        let mut loops = Vec::new();
-        e.visit_children(|c, _| {
-            if matches!(
-                c.get_kind(),
-                EntityKind::ForStmt
-                    | EntityKind::ForRangeStmt
-                    | EntityKind::WhileStmt
-                    | EntityKind::DoStmt
-            ) && let Some(r) = c.get_range()
-            {
-                let (start, end) = (
-                    r.get_start().get_expansion_location(),
-                    r.get_end().get_expansion_location(),
-                );
-                loops.push(((start.line, start.column), (end.line, end.column)));
+    /// The call expressions under `e` with the loops and branches around each, lambdas and
+    /// local classes included.
+    fn walk_calls(
+        &mut self,
+        e: Entity<'tu>,
+        depth: u32,
+        guards: &mut Vec<String>,
+        found: &mut CallExpressions<'tu>,
+    ) {
+        let kids = e.get_children();
+        if e.get_kind() == EntityKind::SwitchStmt
+            && let Some((&body, head)) = kids.split_last()
+        {
+            for &k in head {
+                self.walk_call(k, depth, guards, found);
             }
-            if !self.tu.c {
-                crate::member_ptr::row(c, &mut self.tu.member_ptr);
-                self.collect_tpl_inst(c);
-            }
-            if c.get_kind() == EntityKind::CallExpr {
-                found.push((c, c.get_reference()));
-            } else if c.get_kind() == EntityKind::DeleteExpr
-                && let Some(class) = c.get_children().iter().find_map(|arg| {
-                    owned_value_class(arg.get_type()?.get_canonical_type().get_pointee_type()?)
-                })
-            {
-                let dtor = class_members(class)
-                    .into_iter()
-                    .find(|m| m.get_kind() == EntityKind::Destructor);
-                if dtor.is_none_or(|d| d.is_defaulted()) {
-                    implicit.push((c, class));
-                }
-                found.extend(dtor.map(|d| (c, Some(d))));
-            }
-            EntityVisitResult::Recurse
-        });
-        CallExpressions {
-            found,
-            implicit,
-            loops,
+            let subject = head.last().and_then(|c| conds::text_of(&e, c, self.scope));
+            return self.walk_cases(body, subject.as_deref(), depth, guards, found);
         }
+        let branch = conds::branch(&e, &kids, self.scope);
+        for (i, k) in kids.into_iter().enumerate() {
+            let n = guards.len();
+            guards.extend(conds::guard_of(&branch, i));
+            self.walk_call(k, depth, guards, found);
+            guards.truncate(n);
+        }
+    }
+
+    /// One node of a body: its call, then what is under it.
+    fn walk_call(
+        &mut self,
+        c: Entity<'tu>,
+        depth: u32,
+        guards: &mut Vec<String>,
+        found: &mut CallExpressions<'tu>,
+    ) {
+        if !self.tu.c {
+            crate::member_ptr::row(c, &mut self.tu.member_ptr);
+            self.collect_tpl_inst(c);
+        }
+        let place = || Place {
+            loop_depth: depth,
+            cond: guards.clone(),
+        };
+        let kind = c.get_kind();
+        if kind == EntityKind::CallExpr {
+            found.found.push((c, c.get_reference(), place()));
+        } else if kind == EntityKind::DeleteExpr
+            && let Some(class) = c.get_children().iter().find_map(|arg| {
+                owned_value_class(arg.get_type()?.get_canonical_type().get_pointee_type()?)
+            })
+        {
+            // `delete` of a class without a user-provided destructor: its members' and bases'
+            let dtor = class_members(class)
+                .into_iter()
+                .find(|m| m.get_kind() == EntityKind::Destructor);
+            if dtor.is_none_or(|d| d.is_defaulted()) {
+                found.implicit.push((c, class, place()));
+            }
+            found.found.extend(dtor.map(|d| (c, Some(d), place())));
+        }
+        let loops = matches!(
+            kind,
+            EntityKind::ForStmt
+                | EntityKind::ForRangeStmt
+                | EntityKind::WhileStmt
+                | EntityKind::DoStmt
+        );
+        self.walk_calls(c, depth + u32::from(loops), guards, found);
+    }
+
+    /// A `switch` body's statements, each guarded by the case labels that lead to it: those of
+    /// its own case, and of the cases before that fall through into it.
+    fn walk_cases(
+        &mut self,
+        body: Entity<'tu>,
+        subject: Option<&str>,
+        depth: u32,
+        guards: &mut Vec<String>,
+        found: &mut CallExpressions<'tu>,
+    ) {
+        let stmts = if body.get_kind() == EntityKind::CompoundStmt {
+            if !self.tu.c {
+                crate::member_ptr::row(body, &mut self.tu.member_ptr);
+                self.collect_tpl_inst(body);
+            }
+            body.get_children()
+        } else {
+            vec![body]
+        };
+        let (mut active, mut exits): (Option<Vec<String>>, bool) = (Some(Vec::new()), true);
+        for stmt in stmts {
+            let (labels, inner) = self.case_labels(stmt, depth, guards, found);
+            if inner != stmt {
+                active = match (exits, active, labels) {
+                    (true, _, labels) => labels,
+                    (false, Some(mut before), Some(labels)) => {
+                        before.extend(labels);
+                        Some(before)
+                    }
+                    _ => None,
+                };
+            }
+            let n = guards.len();
+            guards.extend(conds::case_guard(subject, active.as_deref()));
+            self.walk_call(inner, depth, guards, found);
+            guards.truncate(n);
+            exits = crate::member_ptr::exits(inner);
+        }
+    }
+
+    /// The `case` and `default` labels on `stmt` (stacked ones nest), and the statement under
+    /// them. None: a label without source text.
+    fn case_labels(
+        &mut self,
+        mut stmt: Entity<'tu>,
+        depth: u32,
+        guards: &mut Vec<String>,
+        found: &mut CallExpressions<'tu>,
+    ) -> (Option<Vec<String>>, Entity<'tu>) {
+        let mut labels = Some(Vec::new());
+        while matches!(
+            stmt.get_kind(),
+            EntityKind::CaseStmt | EntityKind::DefaultStmt
+        ) {
+            let kids = stmt.get_children();
+            let Some((&inner, values)) = kids.split_last() else {
+                break;
+            };
+            if !self.tu.c {
+                crate::member_ptr::row(stmt, &mut self.tu.member_ptr);
+                self.collect_tpl_inst(stmt);
+            }
+            for &v in values {
+                self.walk_call(v, depth, guards, found);
+            }
+            let label = conds::label(&stmt, values, self.scope);
+            labels = labels.zip(label).map(|(mut l, one)| {
+                l.push(one);
+                l
+            });
+            stmt = inner;
+        }
+        (labels, stmt)
+    }
+
+    /// A call through a value: the indirect step resolves it.
+    fn indirect_call(&mut self, site: &CallSite<'_, 'tu>) {
+        self.tu.sites.indirect += 1;
+        self.off_graph(site);
+    }
+
+    /// A call this step makes no `Call` of: the guards of its place, for the edges other
+    /// steps find there.
+    fn off_graph(&mut self, site: &CallSite<'_, 'tu>) {
+        self.cond_at.push((site.at, site.place.cond.clone()));
+    }
+
+    /// A call to a function declared outside the repository.
+    fn external_call(&mut self, site: &CallSite<'_, 'tu>) {
+        self.tu.sites.external += 1;
+        self.external_at.push(site.at);
+        self.off_graph(site);
     }
 
     fn unreferenced_call(&mut self, site: &CallSite<'_, 'tu>, out: &mut Vec<Call>) {
@@ -173,7 +287,6 @@ impl<'tu> Walker<'_, 'tu> {
             at,
             ..
         } = *site;
-        let sites = &mut self.tu.sites;
         let children = c.get_children();
         // In operator syntax libclang can put the overload reference after the operand.
         let callee = operator_callee(&children, &c).or_else(|| children.first().copied());
@@ -183,7 +296,7 @@ impl<'tu> Walker<'_, 'tu> {
             .and_then(|op| crate::member_ptr::dispatch(e, c, op, at));
         if dispatch.is_some() || callee.as_ref().is_some_and(pointer_callee) {
             self.tu.member_ptr.extend(dispatch);
-            sites.indirect += 1;
+            self.indirect_call(site);
             return;
         }
         // an operator on pointers and numbers (`vect_ == other.vect_` with `T* vect_`) is
@@ -195,7 +308,7 @@ impl<'tu> Walker<'_, 'tu> {
             && c.get_arguments()
                 .is_some_and(|args| args.iter().all(|arg| scalar_operand(arg, Some(&e))))
         {
-            sites.conversions += 1;
+            self.tu.sites.conversions += 1;
             return;
         }
         self.dependent_call(site, callee, out);
@@ -265,7 +378,7 @@ impl<'tu> Walker<'_, 'tu> {
         if outside {
             // a dependent call whose name only means functions outside (`memcpy`), a
             // member of a class outside (`std::vector<T>::push_back`)
-            self.tu.sites.external += 1;
+            self.external_call(site);
             return;
         }
         self.unresolved_call(site, found);
@@ -281,7 +394,7 @@ impl<'tu> Walker<'_, 'tu> {
             caller: e,
             expr: c,
             at,
-            loops,
+            place,
         } = *site;
         for (candidate, class) in viable {
             let d = origin(candidate);
@@ -301,7 +414,10 @@ impl<'tu> Walker<'_, 'tu> {
                     }),
                     pending: crate::tpl_inst::constraints(e, c, d),
                     macro_name: None,
-                    loop_depth: loop_depth(loops, at),
+                    loop_depth: place.loop_depth,
+                    cond: place.cond.clone(),
+                    external: false,
+                    generated: false,
                 });
             }
         }
@@ -311,6 +427,7 @@ impl<'tu> Walker<'_, 'tu> {
         let CallSite { expr: c, at, .. } = *site;
         self.tu.sites.unresolved += 1;
         self.unresolved.push(at);
+        self.off_graph(site);
         if matches!(found, Dependent::TypeParam) {
             self.tu.sites.type_param += 1;
         }
@@ -337,12 +454,11 @@ impl<'tu> Walker<'_, 'tu> {
             caller: e,
             expr: c,
             at,
-            loops,
+            place,
         } = *site;
         let r = origin(r_spec);
         let dynamic = dynamic_call(c, r_spec, r);
         if !self.in_repo(&r) {
-            self.tu.sites.external += 1;
             if !self.tu.c
                 && let Some(f) = algorithm_callback(&c, r)
                 && let Some(class) = f.get_type().and_then(class_of)
@@ -355,6 +471,8 @@ impl<'tu> Walker<'_, 'tu> {
                 && matches!(r.get_kind(), EntityKind::Method | EntityKind::Destructor)
                 && let Some(usr) = r.get_usr()
             {
+                self.tu.sites.external += 1;
+                self.off_graph(site);
                 out.push(Call {
                     usr: usr.0,
                     dynamic: true,
@@ -363,8 +481,13 @@ impl<'tu> Walker<'_, 'tu> {
                     recv_slot: self.poly.receiver(c, r, e),
                     pending: Vec::new(),
                     macro_name: self.macro_name_at(&c),
-                    loop_depth: loop_depth(loops, at),
+                    loop_depth: place.loop_depth,
+                    cond: place.cond.clone(),
+                    external: true,
+                    generated: false,
                 });
+            } else {
+                self.external_call(site);
             }
             return;
         }
@@ -381,9 +504,22 @@ impl<'tu> Walker<'_, 'tu> {
             recv_slot: dynamic.then(|| self.poly.receiver(c, r, e)).flatten(),
             pending: Vec::new(),
             macro_name: self.macro_name_at(&c),
-            loop_depth: loop_depth(loops, at),
+            loop_depth: place.loop_depth,
+            cond: place.cond.clone(),
+            external: false,
+            generated: r.is_defaulted() || builtin(&r),
         });
     }
+}
+
+/// A function the compiler declares where it is first used (`__builtin_expect`,
+/// `__atomic_load_n`, `__sync_synchronize`).
+fn builtin(r: &Entity) -> bool {
+    (r.get_name()).is_some_and(|n| {
+        ["__builtin_", "__atomic_", "__sync_"]
+            .iter()
+            .any(|p| n.starts_with(p))
+    })
 }
 
 fn dynamic_call(c: Entity, r_spec: Entity, r: Entity) -> bool {

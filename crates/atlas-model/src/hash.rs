@@ -246,15 +246,30 @@ pub fn normalize(code: &str) -> String {
     out.text
 }
 
-/// First 16 lowercase hex digits of SHA-256 over the UTF-8 bytes of [`normalize`]`(code)`.
-pub fn body_hash(code: &str) -> String {
-    let digest = Sha256::digest(normalize(code).as_bytes());
-    let mut hex = String::with_capacity(16);
-    for b in digest.iter().take(8) {
+fn hex_prefix(bytes: &[u8], count: usize) -> String {
+    let mut hex = String::with_capacity(count * 2);
+    for b in bytes.iter().take(count) {
         hex.push(char::from_digit(u32::from(b >> 4), 16).expect("nibble"));
         hex.push(char::from_digit(u32::from(b & 15), 16).expect("nibble"));
     }
     hex
+}
+
+/// First 16 lowercase hex digits of SHA-256 over the UTF-8 bytes of [`normalize`]`(code)`.
+pub fn body_hash(code: &str) -> String {
+    let digest = Sha256::digest(normalize(code).as_bytes());
+    hex_prefix(&digest, 8)
+}
+
+/// First 32 lowercase hex digits (128 bits) of a SHA-256 digest, matching the C++ parse cache.
+pub fn file_hash_digest(digest: &[u8; 32]) -> String {
+    hex_prefix(digest, 16)
+}
+
+/// First 32 lowercase hex digits (128 bits) of the SHA-256 of raw file bytes.
+pub fn file_hash(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    file_hash_digest(&digest)
 }
 
 #[cfg(test)]

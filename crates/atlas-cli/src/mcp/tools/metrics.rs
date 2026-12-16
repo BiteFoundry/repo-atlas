@@ -108,11 +108,9 @@ pub(super) fn smells_tool(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args:
 }
 
 pub(super) const REF_KINDS: [&str; 5] = ["type", "field", "global", "enumerator", "macro"];
-pub(super) const REF_ACCESS: [&str; 3] = ["all", "read", "write"];
+pub(super) const REF_ACCESS: [&str; 4] = ["all", "read", "write", "may_write"];
 
-/// `atlas_refs`: the functions that reference one non-call symbol of `Atlas.refs`.
-pub(super) fn refs_tool(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
-    let target = required(args, "target")?;
+fn refs_options(args: &Args) -> Result<RefsOptions, ToolCallResult> {
     let kind = match text(args, "kind")? {
         None => None,
         Some(k) => Some(
@@ -125,10 +123,22 @@ pub(super) fn refs_tool(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &
         Some(a) => RefAccessFilter::parse(a)
             .ok_or_else(|| invalid(format!("unknown access: {a} ({})", REF_ACCESS.join(" | "))))?,
     };
+    let file_prefix = text(args, "file_prefix")?.map(str::to_string);
+    Ok(RefsOptions {
+        kind,
+        access,
+        file_prefix,
+    })
+}
+
+/// `atlas_refs`: the functions that reference one non-call symbol of `Atlas.refs`.
+pub(super) fn refs_tool(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+    let target = required(args, "target")?;
+    let options = refs_options(args)?;
     let offset = count(args, "offset", 0)?;
     let limit = count(args, "limit", 50)?;
     let index = s.refs_index.get_or_init(|| build_refs_index(atlas));
-    let res = atlas_engine::refs(atlas, view, index, target, &RefsOptions { kind, access });
+    let res = atlas_engine::refs(atlas, view, index, target, &options);
     if !res.ambiguous.is_empty() {
         let lines: Vec<String> = (res.ambiguous.iter())
             .map(|c| {
@@ -159,5 +169,12 @@ pub(super) fn refs_tool(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &
     }
     out["counts"] = json!(res.counts);
     out["total"] = json!(res.rows.len());
-    Ok(page(out, &res.rows, offset, limit, "refs", |r| json!(r)))
+    let render = Render::new(s, atlas, false);
+    Ok(page(out, &res.rows, offset, limit, "refs", |r| {
+        let mut row = json!(r);
+        if let Some(fresh) = render.freshness(&r.file) {
+            row["freshness"] = json!(fresh);
+        }
+        row
+    }))
 }

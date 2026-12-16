@@ -21,7 +21,7 @@ const BASE_RUN: &str = "c:@S@Base@F@run#";
 fn func(id: &str, name: &str) -> Value {
     let code = format!("void {name}() {{}}");
     json!({"id": id, "crate": "app", "name": name, "file": "src/a.cc", "line": 1, "summary": id,
-           "unresolvedCalls": 0, "indirectCalls": 0,
+           "unresolvedCalls": 0, "indirectCalls": 0, "unindexedCalls": 0,
            "hash": atlas_model::hash::body_hash(&code), "code": code})
 }
 
@@ -152,7 +152,7 @@ fn names(tools: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn tools_list_has_ten_tools_with_object_schemas() {
+fn tools_list_has_eleven_tools_with_object_schemas() {
     let path = atlas_file("list");
     for version in ["2025-03-26", "2024-11-05"] {
         let mut s = Server::start(&path, version);
@@ -164,6 +164,7 @@ fn tools_list_has_ten_tools_with_object_schemas() {
                 "atlas_graph_diff",
                 "atlas_hotspots",
                 "atlas_impact",
+                "atlas_path",
                 "atlas_refs",
                 "atlas_search",
                 "atlas_smells",

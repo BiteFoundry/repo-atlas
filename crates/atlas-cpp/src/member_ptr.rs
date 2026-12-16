@@ -249,7 +249,7 @@ fn holding(kids: &[Entity], call: Entity) -> Option<usize> {
 }
 
 /// A statement after which no statement of its switch runs.
-fn exits(stmt: Entity) -> bool {
+pub(crate) fn exits(stmt: Entity) -> bool {
     match strip(stmt).get_kind() {
         K::BreakStmt | K::ReturnStmt | K::ContinueStmt | K::ThrowExpr => true,
         K::CompoundStmt => stmt.get_children().last().is_some_and(|&s| exits(s)),

@@ -197,8 +197,8 @@ void f(S& s) {
         ("g2", 8, 1),
         ("g3", 9, 3),
         ("g4", 10, 3),
-        ("g5", 11, 2),
-        ("g6", 12, 2),
+        ("g5", 11, 4),
+        ("g6", 12, 4),
         ("g7", 13, 1),
         ("g8", 17, 3),
         ("ns::g1", 8, 2),
@@ -245,16 +245,16 @@ struct C {
         .into_iter()
         .filter(|(n, ..)| n != "S")
         .collect();
-    // the pointer g_mptr itself can be overwritten through its address, and a mutable member of
-    // a const object through its own; the object it is a member of is only read
+    // an address passed as `const void*` is only read through, even the pointer g_mptr's and a
+    // mutable member's; the object it is a member of is only read
     let want = [
         ("S::kVal", 18, 1),
-        ("S::m", 17, 2),
+        ("S::m", 17, 1),
         ("arr", 12, 1),
         ("arr", 13, 1),
         ("g_cptr", 14, 1),
         ("g_cptr", 15, 1),
-        ("g_mptr", 16, 2),
+        ("g_mptr", 16, 1),
         ("g_s", 17, 1),
         ("k", 10, 1),
         ("k", 11, 1),

@@ -11,7 +11,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 fn func(name: &str) -> Value {
     let code = format!("void {name}() {{}}");
     json!({"id": format!("a::{name}"), "crate": "app", "name": name, "file": "src/a.cc", "line": 1,
-           "summary": name, "unresolvedCalls": 0, "indirectCalls": 0,
+           "summary": name, "unresolvedCalls": 0, "indirectCalls": 0, "unindexedCalls": 0,
            "hash": atlas_model::hash::body_hash(&code), "code": code})
 }
 
@@ -144,7 +144,7 @@ fn tools_list_has_ten_tools_with_smells_and_snapshot_param() {
         let mut s = Server::start(&[&path], version);
         let tools = s.request("tools/list", json!({}))["result"]["tools"].clone();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 10, "{tools:?}");
+        assert_eq!(tools.len(), 11, "{tools:?}");
         for t in tools {
             let snapshot = &t["inputSchema"]["properties"]["snapshot"];
             assert_eq!(snapshot["type"], "string", "{t}");

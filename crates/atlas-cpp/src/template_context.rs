@@ -199,6 +199,7 @@ impl Bindings {
                         via: Some("template receiver".to_string()),
                         macro_name: None,
                         loop_depth: 0,
+                        cond: Vec::new(),
                     });
                 }
             }
@@ -215,6 +216,7 @@ impl Bindings {
                         via: Some("template receiver".to_string()),
                         macro_name: None,
                         loop_depth: 0,
+                        cond: Vec::new(),
                     });
                 }
             }

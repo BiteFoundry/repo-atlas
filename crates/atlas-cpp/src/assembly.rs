@@ -1,4 +1,4 @@
-use crate::direct::{Site, direct_sites, edge_list, populate_dyn_candidates};
+use crate::direct::{Site, Unreached, direct_sites, edge_list, populate_dyn_candidates};
 use crate::gather::{Gather, production_first};
 use crate::mono::{IrInput, merge_mono_ir};
 use crate::parse::{FnKind, Scope, Sites, Tu, Unit};
@@ -423,6 +423,7 @@ fn build_graph(
         out,
         names,
         call_sites,
+        unreached,
         ..
     } = &scratch;
     // 5. hubs and names
@@ -437,6 +438,7 @@ fn build_graph(
             call_sites,
             recovered: &recovered,
             unresolved_indirect: &ind.unresolved_by_owner,
+            unreached,
             unit_bad,
             c2,
         },
@@ -551,6 +553,7 @@ struct CallScratch {
     edge_ctxs: HashMap<(usize, usize), Vec<EdgeContext>>,
     names: Vec<String>,
     adj: Vec<Vec<usize>>,
+    unreached: Vec<Unreached>,
 }
 
 struct Calls<'a> {
@@ -586,7 +589,7 @@ fn resolve_calls<'a>(
         ..
     } = *placed;
     let mut base_cleanups = Vec::new();
-    let (mut out, call_sites, edge_ctxs) = direct_sites(
+    let (mut out, call_sites, edge_ctxs, unreached) = direct_sites(
         placed,
         linked,
         [bases, prod_bases],
@@ -638,6 +641,7 @@ fn resolve_calls<'a>(
             via: e.via.clone(),
             macro_name: None,
             loop_depth: 0,
+            cond: Vec::new(),
         });
     }
     report_sites(report, sites, unresolved_at, &recovered);
@@ -658,6 +662,7 @@ fn resolve_calls<'a>(
         edge_ctxs,
         names,
         adj,
+        unreached,
     };
     let edges = edge_list(&scratch.out, &scratch.edge_ctxs, placed, c2, report);
     let tests = c2.tests(&scratch.adj, ids, targets);
@@ -762,6 +767,7 @@ fn snapshot_atlas(
         compile_config: compile_config_of(units),
         surfaces: None,
         refs,
+        file_hashes: None,
         no_code: None,
         crates,
         base: Base {

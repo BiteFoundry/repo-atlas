@@ -227,6 +227,10 @@ impl<'tu> Walker<'_, 'tu> {
         }
         self.calls(e, &mut def.calls, &mut def.template_bindings);
         def.unresolved_at = std::mem::take(&mut self.unresolved);
+        def.external_at = std::mem::take(&mut self.external_at);
+        def.external_at.sort();
+        def.external_at.dedup();
+        def.cond_at = super::conds::settle_guards(std::mem::take(&mut self.cond_at));
         if !self.tu.c {
             self.collect_implicit_dtors(e, &mut def.implicit_dtors, &mut def.dead_dtors);
         }
@@ -289,6 +293,8 @@ impl<'tu> Walker<'_, 'tu> {
             decl_site,
             override_refs,
             unresolved_at: Vec::new(),
+            external_at: Vec::new(),
+            cond_at: Vec::new(),
             refs,
             sem_hash: Some(sem_hash),
             sem_lines: Some(sem_lines),

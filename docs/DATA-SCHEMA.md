@@ -12,7 +12,7 @@
 | 스냅샷 비교 | `repo-atlas diff-data <base 파일> <head 파일> [--format text\|json] [--renames <json>] [--expect refactor]` | 두 파일의 호출 그래프 차이: 함수(`added`, `removed`, `bodyChanged`, `semanticOnly`), 엣지, 커맨드 도달. 종료 코드 0, `--expect refactor` 위반이면 1, 못 읽으면 2 |
 | 스냅샷 비교 (delta) | `repo-atlas diff-data <base 파일> --delta <delta.json> [--format text\|json] [--renames <json>] [--expect refactor]` | head 파일 대신 `repo-atlas update`의 delta를 기준에 적용해 같은 비교를 함. 다른 기준으로 만든 delta면 종료 코드 2 |
 | 개인 작업 공간 | `repo-atlas update <기준 파일> <저장소> --out <delta.json>` | Rust와 C/C++ 데이터에서, 기준 데이터와 지금 작업 트리의 차이만 담은 delta (12장). `repo-atlas mcp <기준 파일> --delta <delta.json>`이 기준 위에 얹어 답함 |
-| MCP 서버 | `repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>]`, 여러 데이터는 `repo-atlas mcp --data <이름>=<파일>…` | 에이전트가 쓰는 stdio MCP 서버. 도구 10개 (16장) |
+| MCP 서버 | `repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>] [--repo <폴더>]`, 여러 데이터는 `repo-atlas mcp --data <이름>=<파일>…` | 에이전트가 쓰는 stdio MCP 서버. 도구 11개 (16장) |
 | 테스트 커버리지 | `repo-atlas ingest-coverage <파일> [--test <ID=PATH>]… [--input <파일\|폴더>] -o <coverage.json>` | 커버리지 사이드카 (14장). `mcp --coverage`가 읽음 |
 | 프로파일, 변경 이력 | `repo-atlas ingest-profile <파일> --input <파일> -o <metrics.json>`, `repo-atlas ingest-history <파일> --input <파일> -o <metrics.json>` | 지표 사이드카 (15장). `mcp --metrics`가 읽음 |
 | 품질 기준 | `repo-atlas gate <파일> --report <report.json> [--prev <이전 파일>] [기준 옵션…]` | 검사마다 통과 여부. 종료 코드 0, 기준 미달이면 1, 인자나 파일 문제면 2 |
@@ -34,6 +34,7 @@
 | `surfaces` | 선택 | 저장소 밖에서 이름으로 쓰는 공개 접점(Tcl 커맨드, 앱 변수, 메시지) 목록 (13장). 없으면 전과 같고, 화면은 읽지 않음. 엔진의 영향 분석(`atlas_impact`)이 읽음 |
 | `refs` | 선택 | 호출이 아닌 저장소 심볼(타입, 필드, 전역 변수, 열거자, 매크로)을 어느 함수가 참조하는지의 색인 (17장). C/C++ 추출기가 넣음. 없으면 전과 같고, 화면은 읽지 않음. MCP `atlas_refs`가 읽음 |
 | `noCode` | 선택 | `true`면 `build --no-code`로 만든 본문 없는 데이터: 모든 함수의 `code`가 `""`이고 `signature`와 `metrics`가 대신 있음 (18장). 없으면 전과 같음 |
+| `fileHashes` | 선택 | `{파일 경로: 해시}`. 마지막 스냅샷에서 함수가 있는 저장소 파일마다, 빌드가 읽은 바이트의 해시(SHA-256 앞 16바이트를 소문자 16진수 32자로). C/C++ 빌드가 소스를 읽는 동안 파일이 바뀌지 않았을 때만 넣고, `--include-root`로 붙인 바깥 폴더의 파일은 넣지 않음. 화면과 엔진은 읽지 않고, `repo-atlas mcp --repo`가 지금 파일과 비교함(16장). v0.3.12에서 더함 |
 | `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
 | `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands`, 선택: `tests`(기준 커밋의 테스트 목록), `testCoverage`(테스트 선택을 넓힐 때 쓰는 패키지 목록). 둘 다 7장 |
 | `commits` | 선택 | 기준 이후 머지된 커밋. 오래된 것부터. 없으면 히스토리 띠와 영향 범위 탭이 숨음 |
@@ -75,6 +76,8 @@
 | `endLine` | 선택 | 정의가 끝나는 줄(1부터, 그 줄 포함). C/C++와 Rust 추출기가 넣음 |
 | `unresolvedCalls` | 선택 | 이 함수 안에서 IR 복원 뒤에도 대상을 정하지 못한 호출 지점 수. C/C++ 추출기가 넣음 |
 | `indirectCalls` | 선택 | 이 함수 안의 간접 호출 지점 중 대상이 하나도 없는 것의 수. C/C++ 추출기가 넣음 |
+| `unindexedCalls` | 선택 | 저장소 안에 선언된 함수를 부르는데 그래프 엣지가 하나도 생기지 않은 호출 지점 수(정의가 색인되지 않은 파일에 있는 경우 등). 자기 호출과 IR로 복원한 지점은 빼고, 테스트 번역 단위의 호출은 세지 않음. C/C++ 추출기가 넣음 |
+| `externalCalls` | 선택 | 저장소 밖에 선언된 함수(시스템, 서드파티 라이브러리)를 부르는 호출 지점 수. 저장소 안의 재정의로 풀린 외부 가상 호출은 빼고, 테스트 번역 단위의 호출은 세지 않음. 완전성 판정에는 들지 않음. C/C++ 추출기가 넣음 |
 | `partial` | 선택 | `true`면 이 함수를 정의한 번역 단위가 전부 컴파일 오류나 못 찾은 헤더가 있던 것. 본문의 호출이 빠졌을 수 있음. C/C++ 추출기가 그럴 때만 넣음 |
 | `semHash` | 선택 | 전처리를 거친 뒤의 정규화한 AST 해시. 주석, 공백, 서식만 바뀌면 같음. C/C++ 추출기가 넣음 |
 | `semLines` | 선택 | 전처리를 거친 뒤 함수 본문에서 활성인 AST 노드가 차지하는 서로 다른 줄의 수(매크로는 펼쳐진 줄로 셈). 꺼진 `#if` 분기의 줄은 세지 않음. C/C++ 추출기가 `semHash`와 함께 넣고, 본문 없이 초기화 목록만 있는 생성자는 `0` |
@@ -83,9 +86,9 @@
 | `libTrait` | 선택 | 저장소 밖에 정의된 trait의 구현 메서드이면 그 trait의 경로(`core::fmt::Display`). `#[serde(...)]` 속성이 이름으로 적은 함수이면 `serde::Serialize`나 `serde::Deserialize`. 라이브러리 코드가 부르는 함수라 그래프 엣지가 닿지 않아도 됨 |
 
 - `meta.access`: `public`, `protected`, `private`. `meta.qualifiers`: `virtual`, `const`, `static` 같은 한정어 목록. `meta.declSite`: 선언 위치 `{file, line, col?}`(정의와 다른 헤더의 선언). `meta.overrides`: 이 메서드가 재정의하는 기반 메서드 `[{symbol, name}]`(`symbol`은 Clang USR, `name`은 `Base::predict`). 순수 가상 메서드처럼 본문이 없는 기반 메서드는 함수 목록에 없고 이 목록으로만 나타남(MCP `atlas_symbol`의 `declaredOnly`)
-- `unresolvedCalls`와 `indirectCalls`가 둘 다 0이면 그 함수의 나가는 엣지는 색인한 빌드 설정과 범위 안에서 전부(MCP의 `exact_within_scope`), 하나라도 0이 아니면 하한(`lower_bound`), 필드가 없으면 알 수 없음(`unknown`). 들어오는 엣지는 언제나 하한
-- `partial: true`인 함수는 `unresolvedCalls`와 `indirectCalls`가 0이어도 하한(`lower_bound`): 오류가 난 번역 단위에서는 clang이 호출 지점 자체를 못 봤을 수 있어 그 수를 믿을 수 없음. MCP `atlas_trace`의 `target`과 `atlas_symbol`의 `function`에 `partial: true`로 보이고, `false`나 없는 것은 보이지 않음
-- `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `semLines`, `depHash`, `signature`, `metrics`가 없는 데이터는 전과 똑같이 읽히고 검사됨
+- `unresolvedCalls`, `indirectCalls`, `unindexedCalls`가 모두 0이면 그 함수의 나가는 엣지는 색인한 빌드 설정과 범위 안에서 전부(MCP의 `exact_within_scope`), 하나라도 0보다 크면 하한(`lower_bound`), 그 밖(셋 중 없는 필드가 있음)은 알 수 없음(`unknown`). `externalCalls`는 따로 셈: 저장소 밖 함수는 그래프에 없으므로 그 호출이 있어도 `exact_within_scope`일 수 있음. 들어오는 엣지는 언제나 하한
+- `partial: true`인 함수는 세 수가 0이어도 하한(`lower_bound`): 오류가 난 번역 단위에서는 clang이 호출 지점 자체를 못 봤을 수 있어 그 수를 믿을 수 없음. MCP `atlas_trace`의 `target`과 `atlas_symbol`의 `function`에 `partial: true`로 보이고, `false`나 없는 것은 보이지 않음
+- `endLine`, `unresolvedCalls`, `indirectCalls`, `unindexedCalls`, `externalCalls`, `meta`, `partial`, `semHash`, `semLines`, `depHash`, `signature`, `metrics`가 없는 데이터는 전과 똑같이 읽히고 검사됨
 - `semHash`와 `depHash`는 `hash`(5장, 본문 글자의 해시)와 따로 있음. MCP `atlas_symbol`의 `function`에 있을 때만 보이고, `atlas_graph_diff`가 두 데이터 모두에 있을 때 비교에 씀(16장)
 - 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
 - `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임. 그래도 한 파일 안에서 겹치면(두 함수 안에 따로 둔 `struct Visitor`의 같은 trait 구현 등) 둘째부터 적힌 차례대로 `#2`, `#3`을 붙임
@@ -102,12 +105,12 @@
 
 **엣지 (edge)**: `{from, to, kind, cond?, via?, conf?, ctx?, sites?, candidates?}`
 - `kind`: `call`, `mw`, `dyn`, `chan`, `spawn`, `net`
-- `cond`는 같은 호출자·대상·종류의 모든 지점을 감싸는 공통 조건이다. 중첩된 조건은 바깥쪽부터 `[outer] && [inner]`처럼 표시한다. 공통 조건이 없으면 생략한다. 같은 함수를 직접 호출하고 스레드에서도 실행하면 `call`과 `spawn` 엣지가 각각 기록된다.
+- `cond`는 같은 호출자·대상·종류의 모든 지점을 감싸는 공통 조건이다. 중첩된 조건은 바깥쪽부터 `[outer] && [inner]`처럼 표시한다. 공통 조건이 없으면 생략한다. C/C++에서는 소스에 적힌 `if`, `else`, `switch`/`case`, `?:`의 조건 글자(주석을 빼고 공백을 하나로)이고 값을 계산하지 않으므로, 함께 성립할 수 없는 조건이 붙은 경로도 남는다. 같은 함수를 직접 호출하고 스레드에서도 실행하면 `call`과 `spawn` 엣지가 각각 기록된다.
 - `via`: 연결의 근거를 표시하는 이름. `flush 채널 ⇢`는 채널을 통한 전달을, `implicit Drop`은 해당 함수에서 소유한 값이 정상 종료 또는 언와인드 경로에서 정리될 수 있음을 나타낸다. 소멸 호출은 `kind: "call"`, `conf: "inferred"`로 저장한다. `MIR call`은 stable MIR에서 확인한 직접 호출을 나타낸다.
 - `conf`: 타입으로 확정하지 못한 엣지면 `"inferred"`
 - `ctx`는 공용 함수가 전달받은 채널이나 trait 구현에 따라 다음 호출이 달라질 때 사용한다. 예를 들어 호출자의 엣지에 `[{"to":"c0"}]`가 있으면 도착 함수에 `c0`로 들어간다. 그 함수에서 `[{"from":"c0"}]`인 엣지는 따라갈 수 있고 `[{"from":"c1"}]`인 엣지는 제외된다. 이름은 각 함수 안에서만 의미가 있다.
 - 문맥을 모르는 진입점에서는 가능한 경로를 보수적으로 유지한다. `ctx`가 없는 기존 엣지는 그대로 따라가며 도착 함수는 기본 상태에서 시작한다. 같은 함수를 서로 다른 문맥으로 방문할 수 있으므로 순회를 구현할 때는 함수 ID와 문맥을 함께 기록한다.
-- `sites`: 이 엣지의 호출 지점 `[{line, col?, loopDepth?}]`. `from` 함수의 파일 안 위치이고 줄, 칸 순으로 정렬해 겹친 것을 뺌. 위치를 모르면 필드가 없음. `loopDepth`는 그 지점을 감싼 `from` 함수의 루프 수이고 루프 밖이면 없음(Rust와 C/C++ 추출기가 넣음). C/C++ 추출기와 Rust 추출기(소스에 적힌 참조에서 나온 `call`, `spawn`, `dyn` 엣지)가 넣고, `diff-data`의 `edges.added`/`removed`와 MCP `atlas_trace`가 그대로 보여 줌. 엣지의 같고 다름은 `(from, to, kind)`로만 보므로 `sites`, `via`, `conf`, `ctx`만 바뀐 엣지는 `diff-data`의 `edgeMetadataChanged`에만 세어짐
+- `sites`: 이 엣지의 호출 지점 `[{line, col?, loopDepth?, cond?}]`. `from` 함수의 파일 안 위치이고 줄, 칸 순으로 정렬해 겹친 것을 뺌. 위치를 모르면 필드가 없음. `loopDepth`는 그 지점을 감싼 `from` 함수의 루프 수이고 루프 밖이면 없음(Rust와 C/C++ 추출기가 넣음). `cond`는 그 지점을 감싼 조건 전체(`cond`와 같은 형식)이고 조건 밖이면 없음. 엣지의 `cond`는 모든 지점에 공통인 부분이라, 지점마다 다른 안쪽 조건은 `sites[].cond`에만 있음(C/C++ 추출기가 넣음). C/C++ 추출기와 Rust 추출기(소스에 적힌 참조에서 나온 `call`, `spawn`, `dyn` 엣지)가 넣고, `diff-data`의 `edges.added`/`removed`와 MCP `atlas_trace`가 그대로 보여 줌. 엣지의 같고 다름은 `(from, to, kind)`로만 보므로 `sites`, `via`, `conf`, `ctx`만 바뀐 엣지는 `diff-data`의 `edgeMetadataChanged`에만 세어짐
 - `candidates`: `dyn` 엣지의 호출 지점 하나가 가리키는 동적 디스패치 후보의 수(자신 포함). 1이면 그 지점의 대상이 이것 하나뿐이고, 크면 넓게 추정한 것. 엣지에 지점이 여럿이면 그중 가장 작은 수. C/C++ 추출기가 `sites`가 있는 `dyn` 엣지에만 넣고, 엣지의 같고 다름에는 들지 않음
 - 촌수의 간접 판정은 `chan`, `spawn`, `net`을 건널 때
 
@@ -340,6 +343,9 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `commands` | 선택 | 커맨드 목록이 달라졌을 때 그 전체 |
 | `refs` | 선택 | 참조 색인(17장)이 기준과 달라졌을 때 그 전체. 기준의 `refs`를 통째로 바꾸고, 빈 색인이면 기준의 것을 없앰 |
 | `tests` | 선택 | 최상위 `tests`(7장의 테스트 레코드 목록)가 기준과 달라졌을 때 그 전체. 기준의 `tests`를 통째로 바꾸고, 빈 목록이면 기준의 것을 없앰. 없으면 기준의 `tests` 그대로. v0.3.5에서 더함 |
+| `fileHashes` | 선택 | 최상위 `fileHashes`가 기준과 달라졌을 때 그 전체. 기준의 것을 통째로 바꾸고, 빈 객체면 기준의 것을 없앰. 없으면 기준의 것 그대로. v0.3.12에서 더함 |
+
+기준에 `commits`가 있으면 delta는 마지막 커밋의 스냅샷과 비교한 것이고, `base.functions`와 `base.edges`도 그 스냅샷의 수. 적용한 결과는 그 스냅샷 하나(`commits` 없음, `base.commit`은 마지막 커밋)에 delta를 얹은 것.
 
 모르는 필드가 있으면 읽지 않음. 비어 있는 선택 필드는 쓰지 않음. 그래서 `tests`가 든 delta는 v0.3.5 이상의 repo-atlas만 읽고, v0.3.4 이하는 그 delta를 거부함(`tests`가 없는 delta는 어느 판이든 읽음).
 
@@ -470,12 +476,13 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 ## 16. MCP 서버 (repo-atlas mcp)
 
-`repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>]`은 한 스냅샷의 호출 그래프를 stdio MCP 서버(한 줄에 JSON-RPC 메시지 하나)로 답함. 도구는 모두 읽기 전용이고 프로토콜 `2025-03-26`에서는 `annotations.readOnlyHint: true`가 붙음. atlas 파일과 `--delta`(12장) 파일은 `tools/call`마다, `--coverage`(14장)와 `--metrics`(15장) 파일은 그것을 쓰는 도구를 부를 때마다 수정 시각과 크기를 보고 바뀌었으면 다시 읽음.
+`repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>] [--repo <폴더>]`은 한 스냅샷의 호출 그래프를 stdio MCP 서버(한 줄에 JSON-RPC 메시지 하나)로 답함. 도구는 모두 읽기 전용이고 프로토콜 `2025-03-26`에서는 `annotations.readOnlyHint: true`가 붙음. atlas 파일과 `--delta`(12장) 파일은 `tools/call`마다, `--coverage`(14장)와 `--metrics`(15장) 파일은 그것을 쓰는 도구를 부를 때마다 수정 시각과 크기를 보고 바뀌었으면 다시 읽음.
 
 | 도구 | 답하는 것 |
 |---|---|
 | `atlas_search` | 이름, 요약, 키워드로 찾은 함수(최대 6개) |
-| `atlas_trace` | 한 함수의 호출자와 피호출자(엣지마다 종류, 조건, 호출 지점), 또는 커맨드에서 그 함수까지의 경로 |
+| `atlas_trace` | 한 함수 또는 여러 함수(`targets`)의 호출자와 피호출자(엣지마다 종류, 조건, 호출 지점), 또는 커맨드에서 그 함수까지의 경로 |
+| `atlas_path` | 한 함수에서 다른 함수까지의 가장 짧은 호출 경로와 그 길의 분기 조건 |
 | `atlas_symbol` | 한 함수의 레코드: 시그니처, 위치, 재정의 관계, 풀리지 않은 호출 수 |
 | `atlas_graph_diff` | 다른 atlas 파일과의 호출 그래프 차이 |
 | `atlas_coverage` | 그래프 합계와 빌드 보고서의 풀리지 않은 호출 |
@@ -484,6 +491,27 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `atlas_hotspots` | 먼저 리팩터링할 함수 순위: 정적 복잡도, fan-in, fan-out과 지표 사이드카(15장)의 프로파일, 변경 이력을 가중 합한 점수 |
 | `atlas_refs` | 호출이 아닌 C/C++ 저장소 심볼 하나(타입, 필드, 전역 변수, 열거자, 매크로)를 참조하는 함수 (17장) |
 | `atlas_smells` | 구조에서 드러나는 코드 스멜 여덟 가지: 너무 큰 함수, 허브, 모듈 순환, 중복 본문, 닿지 않는 함수, 전역 상태, 함수를 건너 겹친 루프, 루프 안의 할당·락·파일 I/O |
+
+**`atlas_trace`**
+
+- 인자: `target`(함수 id, USR, 하나뿐인 이름) 또는 `targets`(그런 문자열의 배열) 중 하나, `direction`(`both`(기본), `inbound`, `outbound`), `command`(`target`과만), `direct_only`, `file_prefix`(상대 끝이 이 경로 아래 파일인 엣지만), `compact`, `offset`, `limit`(기본 50). `target`과 `targets`를 함께 주거나 둘 다 없거나, `command`를 `targets`나 `direction`과 함께 주면 JSON-RPC 오류 `-32602`
+- 한 함수: `inbound`와 `outbound`에 `direct`, `inferred`(거르기 전 수), `total`(`direct_only`와 `file_prefix`로 거른 뒤의 수)과 `edges`(그 페이지). `outbound`에는 `completeness`와 `unresolvedCalls`, `indirectCalls`, `unindexedCalls`, `externalCalls`(데이터에 있을 때), `partial: true`가 붙고, `direction: "inbound"`면 같은 것이 `target.outboundCompleteness`에 붙음
+- 여러 함수(`mode: "batch_neighbors"`): `targets`(찾은 함수마다 `outbound`에 위의 완전성), `notFound`(못 찾은 이름, 있을 때만), `hasIncomplete`(완전성이 `lower_bound`인 대상이 있는지), 방향마다 `total`(이웃 수), `edgeTotal`(거른 뒤의 엣지 수)과 `items`. `items`의 행은 이웃 하나 `{neighbor, viaTargets, edges}`이고 `(파일, 줄, id)` 순. 엣지에서는 이웃 쪽 끝(`inbound`는 `from`, `outbound`는 `to`)을 빼고 대상 쪽 끝을 남김. 같은 대상을 두 번 주면 한 번만 셈
+- `compact: true`: 머리글의 `project`, `lang`, `scope`, 함수의 `crate`, 엣지의 `ctx`, `candidates`, 호출 지점의 `col`, `loopDepth`를 뺌. `cond`, `sites[].line`, `sites[].cond`, `via`, `conf`, 완전성과 수, `partial`, `hasIncomplete`, `freshness`는 남김
+- 경로의 함수(`steps`)와 여러 함수의 `neighbor`는 완전성이 `exact_within_scope`가 아니면 `completeness`와 0보다 큰 수, `partial: true`를 함께 보임
+
+**`atlas_path`**
+
+- 인자: `from`, `to`(필수. `atlas_trace`의 `target`과 같은 형식), `direct_only`, `compact`
+- 답: `from`, `to`(함수), `reachable`, `steps`(경로의 함수, `from`과 `to`가 같으면 하나), `edges`, 경로가 있으면 `hops`(엣지 수), `conditionKind: "static_syntax"`, `conditions`. `direct_only`로 경로가 없으면 `reachableWithInferred`. 한쪽을 못 찾으면 `found: false`와 `missingEnd`(`from` 또는 `to`), 이름이 겹치면 `isError: true`로 후보를 적음
+- `conditions`의 행: `{step, from, to, file, line, cond, scope}`. `scope: "all_sites"`는 엣지의 `cond`(`line`은 첫 호출 지점), `scope: "site"`는 그 지점의 `sites[].cond`가 엣지의 `cond`와 다를 때. 조건은 소스의 글자라서 경로가 실제로 지나갈 수 있다는 뜻은 아님. `compact`면 `conditions`는 빼고 엣지의 `cond`와 `sites[].cond`만 남김
+- 호출 문맥(`ctx`)이 있는 그래프에서는 `from`을 문맥 없이 시작하고, 길에서 들어간 문맥을 따름
+
+**`--repo <폴더>`**
+
+- 기본 스냅샷의 지금 소스 폴더. 서버를 띄울 때 그 경로를 정규화하고, 없거나 폴더가 아니면 시작하지 않음
+- `atlas_search`, `atlas_trace`, `atlas_path`, `atlas_symbol`의 함수와 `atlas_refs`의 행에 `freshness`가 붙음: 그 파일의 지금 바이트가 `fileHashes`의 해시와 같으면 `unchanged`, 다르면 `modified`, 해시가 없거나 파일이 없거나 경로가 폴더 밖(`..`, 절대 경로, 밖을 가리키는 링크나 junction)이면 `unknown`
+- 부를 때마다 파일을 다시 읽고(한 번의 호출 안에서는 파일마다 한 번), 호출 사이에 기억하지 않음. `--repo`가 없으면 `freshness`도 없음
 
 **`atlas_hotspots`**
 
@@ -495,9 +523,9 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **`atlas_refs`**
 
-- 인자: `target`(필수. 심볼의 `symbol` 키, 한정된 이름 `Foo::bar`, 또는 그 이름을 가진 심볼이 하나뿐일 때의 끝 이름), `kind`(`type`, `field`, `global`, `enumerator`, `macro` 중 하나만), `access`(`all`(기본), `read`, `write`. 필드와 전역 변수를 읽거나 쓰는 함수만), `offset`, `limit`(기본 50). 모르는 `kind`나 `access`, 빈 `target`, 타입이 틀린 값은 JSON-RPC 오류 `-32602`
-- 답: `hasRefs`(데이터에 `refs`가 있는지), `found`, `target`(찾았으면 심볼 레코드 `{symbol, name, kind, file, line}`, 못 찾았으면 준 문자열), `reason`(못 찾았을 때만: `refs`가 없으면 `no_refs_in_atlas`, 있는데 그 심볼이 없으면 `not_in_index`), `counts`(`{total, reads, writes}`), `total`(행 수), `offset`, `limit`, `hasMore`, `nextOffset`, `refs`
-- `refs`의 행: 참조하는 함수 `{id, name, file, line, crate, access?, sites?}`. `access`는 `read`, `write` 중 해당하는 것의 목록(값이 아닌 심볼이면 없음), `sites`는 함수 안에서 참조가 있는 줄
+- 인자: `target`(필수. 심볼의 `symbol` 키, 한정된 이름 `Foo::bar`, 또는 그 이름을 가진 심볼이 하나뿐일 때의 끝 이름), `kind`(`type`, `field`, `global`, `enumerator`, `macro` 중 하나만), `access`(`all`(기본), `read`, `write`, `may_write`. 필드와 전역 변수를 읽거나, 쓰거나, 쓸 수도 있는 함수만), `file_prefix`(이 경로 아래 파일의 함수만. `counts`도 그 안에서 셈), `offset`, `limit`(기본 50). 모르는 `kind`나 `access`, 빈 `target`, 타입이 틀린 값은 JSON-RPC 오류 `-32602`
+- 답: `hasRefs`(데이터에 `refs`가 있는지), `found`, `target`(찾았으면 심볼 레코드 `{symbol, name, kind, file, line}`, 못 찾았으면 준 문자열), `reason`(못 찾았을 때만: `refs`가 없으면 `no_refs_in_atlas`, 있는데 그 심볼이 없으면 `not_in_index`), `counts`(`{total, reads, writes, mayWrites}`), `total`(행 수), `offset`, `limit`, `hasMore`, `nextOffset`, `refs`
+- `refs`의 행: 참조하는 함수 `{id, name, file, line, crate, access?, sites?}`. `access`는 `read`, `write`, `may_write` 중 해당하는 것의 목록(값이 아닌 심볼이면 없음), `sites`는 함수 안에서 참조가 있는 줄
 - 같은 이름의 심볼이 여럿이면 `isError: true`로 후보마다 `symbol (kind, name, file:line)`을 적어 답함. `symbol`이나 `kind`를 주고 다시 부름
 - `hasRefs: false`는 C/C++가 아니거나 `refs`가 생기기 전에 만든 데이터. 호출자와 같이 행은 하한: 색인 밖이나 다른 빌드 설정의 참조는 보이지 않음
 - 역색인(심볼에서 함수로)은 저장하지 않음. 스냅샷을 읽은 뒤 첫 `atlas_refs`가 한 번 만들고, 스냅샷이나 `--delta`를 다시 읽으면 다시 만듦
@@ -528,7 +556,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 - 모든 도구가 선택 인자 `snapshot`(슬롯 이름)을 받아 그 슬롯에 물음. 없으면 기본 슬롯(첫 `--data`)
 - 답의 `snapshot.name`이 어느 슬롯이 답했는지를 말함
-- 사이드카 옵션(`--report`, `--delta`, `--coverage`, `--metrics`)은 기본 슬롯에만 적용됨. 다른 슬롯은 atlas 파일만으로 답함
+- 사이드카 옵션(`--report`, `--delta`, `--coverage`, `--metrics`)과 `--repo`는 기본 슬롯에만 적용됨. 다른 슬롯은 atlas 파일만으로 답함
 - 다시 읽기와 그 오류는 슬롯마다 따로: 한 슬롯의 파일을 읽지 못해도 그 슬롯을 부른 호출만 `isError: true`이고, 다른 슬롯의 답은 영향이 없음
 - `atlas_graph_diff`: `baseSnapshot`, `headSnapshot`(슬롯 이름)으로 올려 둔 두 데이터를 비교함
 
@@ -564,7 +592,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `symbols[].file`, `line` | 필수 | 정의 위치 |
 | `byFn` | 선택 | `{함수 id: [RefUse]}`. 그 함수가 참조하는 심볼마다 하나 |
 | `byFn[][].sym` | 필수 | `symbols`의 차례 번호(0부터) |
-| `byFn[][].access` | 선택 | 값 심볼(`field`, `global`)의 접근 비트: `1` 읽기, `2` 쓰기, `3` 읽고 씀. `0`(값이 아닌 심볼)이면 쓰지 않음 |
+| `byFn[][].access` | 선택 | 값 심볼(`field`, `global`)의 접근 비트(0~7): `1` 읽기, `2` 쓰기, `4` 쓸 수도 있음(`may_write`: 주소나 non-const 참조를 다른 함수에 넘김). `3`은 읽고 씀. `0`(값이 아닌 심볼)이면 쓰지 않음. `atlas_smells`의 `global_state`는 `2`(확인된 쓰기)만 셈 |
 | `byFn[][].lines` | 선택 | 함수 본문에서 참조가 있는 줄(1부터, 매크로 안이면 펼쳐진 자리의 줄). 정렬하고 겹친 것을 뺌 |
 
 - 비어 있는 `symbols`와 `byFn`은 쓰지 않음. `refs`가 없는 데이터는 전과 똑같이 읽히고 검사됨
@@ -583,6 +611,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `signature` | 본문의 `{` 앞까지를 한 줄로 이은 선언부. Python 파일(`.py`)과 `{`가 없는 본문은 첫 줄만. 추출기가 이미 넣었으면 그 값 |
 | `metrics` | `{cyclomatic, maxNesting, params, loopDepth?}`: 지우기 전 본문에서 `atlas_hotspots`와 같은 방법으로 잰 값. 추출기가 이미 넣었으면 그 값 |
 | `endLine` | 없던 함수는 `line` + 본문 줄 수 - 1. 줄 수 지표가 지우기 전과 같게 남음 |
+| 엣지의 `cond`, `sites[].cond` | 그대로. 소스에 적힌 조건 글자가 남음 |
 
 - `validate`: `noCode: true`이고 `code`가 `""`이면 `hash`의 형식만 봄(5장의 `fn_hash_mismatch`). 그 밖의 검사는 같음
 - MCP: `atlas_symbol`의 `function.signature`와 이름이 겹칠 때의 후보 목록은 저장된 `signature`를, `atlas_hotspots`의 `metrics`는 저장된 `metrics`와 `endLine`을 씀. 본문을 읽지 않는 `atlas_search`, `atlas_trace`, `atlas_impact`, `atlas_tests_for`, `atlas_refs`는 전과 같음. `atlas_smells`의 `loop_hot_op`은 본문을 읽으므로 `counts.loop_hot_op`이 0이고 행이 없음
@@ -612,7 +641,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 |---|---|---|
 | atlas-data와 사이드카의 `schema` | `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1` | 이미 있는 필드의 뜻이나 형식을 바꾸거나 필수 필드를 더할 때만. 지금까지 없음 |
 | 묶은 형식(`atlas_model::packed`)의 머리글 | `RATLAS` + 판 4 | 화면(뷰어 엔진)이 읽는 열을 더하거나 바꿀 때만 |
-| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 20, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
+| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 21, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
 | 실행 파일 | SemVer `vX.Y.Z`(workspace `Cargo.toml`의 `version`) | 아래 "릴리스" |
 
 **`repo-atlas/1`: 더하기만 함 (additive-optional)**

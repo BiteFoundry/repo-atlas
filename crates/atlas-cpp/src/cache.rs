@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/20";
+const FORMAT: &str = "repo-atlas-cpp-cache/21";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
@@ -76,8 +76,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The content hash of a file, none when it cannot be read.
 fn file_hash(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(hex(&Sha256::digest(&bytes)[..16]))
+    Some(atlas_model::hash::file_hash(&std::fs::read(path).ok()?))
 }
 
 impl Cache {

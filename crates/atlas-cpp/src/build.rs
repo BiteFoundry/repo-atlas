@@ -247,6 +247,7 @@ impl Inputs {
                 compile_config: None,
                 surfaces: None,
                 refs: None,
+                file_hashes: None,
                 no_code: None,
                 crates: Vec::new(),
                 base: Base {
@@ -383,7 +384,7 @@ impl Inputs {
             label: extra.snapshot_label.clone(),
             tool_version: Some(env!("CARGO_PKG_VERSION").into()),
         });
-        let (atlas, tcl, py, mut report) = assemble(
+        let (mut atlas, tcl, py, mut report) = assemble(
             o,
             AssemblyInput {
                 scope: &scope,
@@ -397,7 +398,8 @@ impl Inputs {
         );
         drop(overlay_vfs);
         report.compile_commands = cc.display().to_string();
-        let mut src_input = source.finish();
+        let (mut src_input, digests) = source.finish_with_digests();
+        atlas.file_hashes = file_hashes(digests, &atlas, &scope.include_roots);
         src_input.snapshot_id = extra.snapshot_id.clone();
         src_input.snapshot_label = extra.snapshot_label.clone();
         report.source_input = Some(src_input);
@@ -508,4 +510,27 @@ struct Parsed {
     jobs: usize,
     cache_stats: Option<cache::Stats>,
     worker_rss: Option<u64>,
+}
+
+/// `Atlas.fileHashes`: the digests of the files the build read that define its functions, the
+/// include roots' files left out. None when a file changed while it was read.
+fn file_hashes(
+    digests: Option<std::collections::BTreeMap<String, String>>,
+    atlas: &atlas_model::schema::Atlas,
+    include_roots: &[(Option<String>, std::path::PathBuf)],
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let files: std::collections::HashSet<&str> = atlas
+        .base
+        .functions
+        .iter()
+        .map(|f| f.file.as_str())
+        .collect();
+    let roots: Vec<String> = (include_roots.iter())
+        .map(|(label, dir)| format!("{}/", vfs::include_root_prefix(label.as_deref(), dir)))
+        .collect();
+    let mut digests = digests?;
+    digests.retain(|path, _| {
+        files.contains(path.as_str()) && !roots.iter().any(|r| path.starts_with(r.as_str()))
+    });
+    (!digests.is_empty()).then_some(digests)
 }

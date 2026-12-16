@@ -119,6 +119,8 @@ fn a_header_near_no_sources_uses_its_top_folder() {
         decl_site: None,
         override_refs: Vec::new(),
         unresolved_at: Vec::new(),
+        external_at: Vec::new(),
+        cond_at: Vec::new(),
         refs: Vec::new(),
         sem_hash: None,
         sem_lines: None,
@@ -133,6 +135,7 @@ fn a_header_near_no_sources_uses_its_top_folder() {
         refs: BTreeMap::new(),
         clean_sem_hashes: BTreeSet::new(),
         all_sem_hashes: BTreeSet::new(),
+        external_at: BTreeSet::new(),
     }];
     let scope = Scope {
         root: root.clone(),
@@ -200,6 +203,8 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
         decl_site: None,
         override_refs: Vec::new(),
         unresolved_at: Vec::new(),
+        external_at: Vec::new(),
+        cond_at: Vec::new(),
         refs: Vec::new(),
         sem_hash: None,
         sem_lines: None,
@@ -215,6 +220,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             refs: BTreeMap::new(),
             clean_sem_hashes: BTreeSet::new(),
             all_sem_hashes: BTreeSet::new(),
+            external_at: BTreeSet::new(),
         },
         // Multi-variant primary source listed under both `prod_a` and `prod_b`: follows unit.
         Merged {
@@ -226,6 +232,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             refs: BTreeMap::new(),
             clean_sem_hashes: BTreeSet::new(),
             all_sem_hashes: BTreeSet::new(),
+            external_at: BTreeSet::new(),
         },
         Merged {
             def: mk_def("c:@F@run", "src/shared.cpp", "run"),
@@ -236,6 +243,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             refs: BTreeMap::new(),
             clean_sem_hashes: BTreeSet::new(),
             all_sem_hashes: BTreeSet::new(),
+            external_at: BTreeSet::new(),
         },
     ];
     let scope = Scope {
@@ -310,21 +318,26 @@ fn compile_config_is_deterministic_from_args_only() {
 }
 
 #[test]
-fn merge_call_sites_keeps_the_deepest_loop_at_a_position() {
+fn merge_call_sites_keeps_the_deepest_loop_and_shared_guards_at_a_position() {
     let site = |line, col, loop_depth| CallSite {
         line,
         col: Some(col),
         loop_depth,
+        cond: None,
     };
-    let mut v = vec![
-        site(7, 5, Some(1)),
-        site(3, 9, None),
-        site(7, 5, Some(2)),
-        site(7, 5, None),
-        site(3, 9, None),
+    let g = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let v = vec![
+        (site(7, 5, Some(1)), g(&["[a]", "[b]"])),
+        (site(3, 9, None), g(&[])),
+        (site(7, 5, Some(2)), g(&["[a]"])),
+        (site(7, 5, None), g(&["[a]", "[b]"])),
+        (site(3, 9, None), g(&[])),
     ];
-    merge_call_sites(&mut v);
-    assert_eq!(v, vec![site(3, 9, None), site(7, 5, Some(2))]);
+    let guarded = CallSite {
+        cond: Some("[a]".into()),
+        ..site(7, 5, Some(2))
+    };
+    assert_eq!(merge_call_sites(v), vec![site(3, 9, None), guarded]);
 }
 
 #[test]
@@ -344,6 +357,7 @@ fn populate_dyn_candidates_uses_min_across_sites_and_skips_siteless() {
         line,
         col: Some(col),
         loop_depth: None,
+        cond: None,
     };
     let mut edges = vec![
         // site (10, 5) has 2 dyn targets (A, B); site (20, 5) has 3 dyn targets (A, B, C)
@@ -400,6 +414,8 @@ fn gather_merge_keeps_refs_union_and_order_independent_sem_hashes() {
         decl_site: None,
         override_refs: vec![],
         unresolved_at: vec![],
+        external_at: vec![],
+        cond_at: vec![],
         refs,
         sem_hash: Some(sem_hash.into()),
         sem_lines: None,
@@ -500,6 +516,8 @@ fn reference_units() -> Vec<Tu> {
         decl_site: None,
         override_refs: vec![],
         unresolved_at: vec![],
+        external_at: vec![],
+        cond_at: vec![],
         refs: (refs.into_iter())
             .map(|(sym, access, line)| parse::RawRefUse { sym, access, line })
             .collect(),

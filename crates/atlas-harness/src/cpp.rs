@@ -172,26 +172,36 @@ pub fn refs_section(atlas: &Atlas, id: &str) -> String {
     for u in uses {
         let s = &refs.symbols[u.sym as usize];
         let others = index.by_sym[u.sym as usize].iter().filter(|o| o.0 != id);
-        let (mut functions, mut readers, mut writers) = (0, 0, 0);
+        let (mut functions, mut readers, mut writers, mut may_writers) = (0, 0, 0, 0);
         for (_, access, _) in others {
             functions += 1;
             readers += access & 1;
             writers += access >> 1 & 1;
+            may_writers += access >> 2 & 1;
         }
         let access = [
             "",
             ", read here",
             ", written here",
             ", read and written here",
+            ", possibly written here",
+            ", read and possibly written here",
+            ", written here",
+            ", read and written here",
         ];
+        let may = if may_writers > 0 {
+            format!(", {may_writers} may-write")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "- {} `{}` ({}:{}){}; other functions using it: {functions} ({readers} read, {writers} write)",
+            "- {} `{}` ({}:{}){}; other functions using it: {functions} ({readers} read, {writers} write{may})",
             s.kind.as_str(),
             s.name,
             s.file,
             s.line,
-            access[usize::from(u.access & 3)]
+            access[usize::from(u.access & 7)]
         );
     }
     out + "\n"

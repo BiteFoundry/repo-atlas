@@ -7,11 +7,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 11] = [
     "atlas_coverage",
     "atlas_graph_diff",
     "atlas_hotspots",
     "atlas_impact",
+    "atlas_path",
     "atlas_refs",
     "atlas_search",
     "atlas_smells",
@@ -23,7 +24,7 @@ const TOOLS: [&str; 10] = [
 fn func(id: &str, name: &str) -> Value {
     let code = format!("void {name}() {{ g_flag = LIMIT; }}");
     json!({"id": id, "crate": "app", "name": name, "file": "src/a.cc", "line": 1, "summary": id,
-           "unresolvedCalls": 0, "indirectCalls": 0,
+           "unresolvedCalls": 0, "indirectCalls": 0, "unindexedCalls": 0,
            "hash": atlas_model::hash::body_hash(&code), "code": code})
 }
 
@@ -151,7 +152,7 @@ fn keys(v: &Value) -> Vec<&str> {
 
 /// What every `atlas_refs` answer has, whatever the engine found: the counts and one page.
 fn assert_envelope(out: &Value) {
-    for k in ["total", "reads", "writes"] {
+    for k in ["total", "reads", "writes", "mayWrites"] {
         assert!(out["counts"][k].is_u64(), "counts.{k}: {out}");
     }
     let rows = out["refs"].as_array().unwrap_or_else(|| panic!("{out}"));
@@ -168,7 +169,7 @@ fn assert_envelope(out: &Value) {
 }
 
 #[test]
-fn tools_list_has_ten_tools_with_the_refs_schema() {
+fn tools_list_has_eleven_tools_with_the_refs_schema() {
     let path = atlas_file("list", true);
     for version in ["2025-03-26", "2024-11-05"] {
         let mut s = Server::start(&path, version);
@@ -189,7 +190,15 @@ fn tools_list_has_ten_tools_with_the_refs_schema() {
         let properties = &schema["properties"];
         assert_eq!(
             keys(properties),
-            ["access", "kind", "limit", "offset", "snapshot", "target"]
+            [
+                "access",
+                "file_prefix",
+                "kind",
+                "limit",
+                "offset",
+                "snapshot",
+                "target"
+            ]
         );
         assert_eq!(
             properties["kind"]["enum"],
@@ -197,7 +206,7 @@ fn tools_list_has_ten_tools_with_the_refs_schema() {
         );
         assert_eq!(
             properties["access"]["enum"],
-            json!(["all", "read", "write"])
+            json!(["all", "read", "write", "may_write"])
         );
         s.finish();
     }
@@ -238,7 +247,10 @@ fn an_atlas_without_refs_answers_has_refs_false() {
     assert_eq!(out["found"], false, "{out}");
     assert_eq!(out["reason"], "no_refs_in_atlas", "{out}");
     assert_eq!(out["target"], "g_flag", "{out}");
-    assert_eq!(out["counts"], json!({"total": 0, "reads": 0, "writes": 0}));
+    assert_eq!(
+        out["counts"],
+        json!({"total": 0, "reads": 0, "writes": 0, "mayWrites": 0})
+    );
     assert_eq!(out["refs"], json!([]), "{out}");
     assert_envelope(&out);
     // the envelope every tool answers with

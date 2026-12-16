@@ -1,5 +1,5 @@
 use crate::direct::Site;
-use crate::parse::{FnKind, Tu};
+use crate::parse::{FnKind, Tu, guards_at};
 use crate::placement::Placed;
 use crate::report::label_at;
 use crate::{indirect, tests_api};
@@ -69,6 +69,9 @@ pub(super) fn merge_mono_ir<'a>(
             via: e.via.clone(),
             macro_name: None,
             loop_depth: 0,
+            cond: (e.at)
+                .map(|at| guards_at(&p.merged[e.from].def.cond_at, at))
+                .unwrap_or_default(),
         });
     }
     let Some(scan) = scan else {
@@ -314,6 +317,7 @@ fn fill_gaps(
                     via: (!direct).then(|| "mono".to_string()),
                     macro_name: None,
                     loop_depth: 0,
+                    cond: Vec::new(),
                 });
             }
         }

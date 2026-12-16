@@ -260,6 +260,7 @@ fn text_report_includes_implicit_drop_mir_summary() {
             compile_config: None,
             surfaces: None,
             refs: None,
+            file_hashes: None,
             no_code: None,
             crates: Vec::new(),
             base: atlas_model::schema::Base {

@@ -572,6 +572,7 @@ fn finish(input: &Input, sites: &SiteInputs, rows: Rows, report: &mut BuildRepor
         compile_config: None,
         surfaces: None,
         refs: None,
+        file_hashes: None,
         no_code: None,
         crates,
         base: Base {

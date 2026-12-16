@@ -66,7 +66,7 @@ pub(super) enum Command {
         #[arg(long, value_parser = ["refactor"])]
         expect: Option<String>,
     },
-    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_symbol, atlas_graph_diff, atlas_coverage, atlas_impact, atlas_tests_for, atlas_hotspots, atlas_refs, atlas_smells)
+    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_path, atlas_symbol, atlas_graph_diff, atlas_coverage, atlas_impact, atlas_tests_for, atlas_hotspots, atlas_refs, atlas_smells)
     Mcp {
         /// atlas-data JSON 파일. --data와 함께 쓸 수 없음
         file: Option<PathBuf>,
@@ -85,6 +85,9 @@ pub(super) enum Command {
         /// ingest-profile, ingest-history로 만든 지표 사이드카(repo-atlas-metrics/1, 선택). atlas_hotspots가 쓰고, 파일이 바뀌면 다음 호출에서 다시 읽음
         #[arg(long)]
         metrics: Option<PathBuf>,
+        /// 지금의 소스 체크아웃 폴더 (선택). 답에 나온 함수마다 그 파일이 색인 때와 같은지(freshness: unchanged, modified, unknown)를 호출마다 파일을 읽어 fileHashes와 비교해 알림
+        #[arg(long)]
+        repo: Option<PathBuf>,
     },
     /// 테스트 커버리지를 atlas 함수에 맞춰 커버리지 사이드카(repo-atlas-coverage/1)로 쓴다. mcp --coverage가 읽음
     IngestCoverage(crate::ingest::IngestCoverageArgs),

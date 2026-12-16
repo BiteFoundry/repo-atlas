@@ -3,7 +3,7 @@ use super::*;
 use super::impact::IMPACT_SECTIONS;
 use super::metrics::{HOTSPOT_SORTS, REF_ACCESS, REF_KINDS};
 
-fn graph_tools(count: &Value) -> [Value; 5] {
+fn graph_tools(count: &Value) -> [Value; 6] {
     [
         json!({
             "name": "atlas_search",
@@ -16,17 +16,34 @@ fn graph_tools(count: &Value) -> [Value; 5] {
         }),
         json!({
             "name": "atlas_trace",
-            "description": "One function's callers (inbound) and callees (outbound) with every edge's kind, condition, context and call sites, counted as direct and inferred, paged by offset/limit; outbound.completeness says whether the callees are all of them. With command: the shortest call path from that command's handler to the function, or reachable: false. direct_only leaves inferred edges out. target is a function id, a symbol (USR) or a name only one function has; found: false when the snapshot has no such function.",
+            "description": "One function's callers (inbound) and callees (outbound) with every edge's kind, condition, context and call sites, counted as direct and inferred; total counts the edges listed, paged by offset/limit. outbound.completeness says whether the callees are all of them: exact_within_scope when no call is unresolved, indirect or unindexed, lower_bound when some are (calls to functions outside the repository, externalCalls, do not count). direction lists only inbound or outbound (then target.outboundCompleteness). With command: the shortest call path from that command's handler to the function, or reachable: false. targets (instead of target) lists the neighbors of several functions at once (mode: batch_neighbors): one row per neighbor with viaTargets and its edges, items paged by offset/limit, total rows and edgeTotal edges; hasIncomplete says whether some target's callees are a lower bound. direct_only leaves inferred edges out, file_prefix neighbors in files outside that path; compact leaves out project, lang, scope, crate, ctx, candidates and call site col and loopDepth. Under --repo every function has freshness: unchanged, modified or unknown. target is a function id, a symbol (USR) or a name only one function has; found: false when the snapshot has no such function.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string"},
-                    "command": {"type": "string", "description": "command id, such as bin:prod"},
+                    "target": {"type": "string", "description": "exactly one of target and targets is required"},
+                    "targets": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "direction": {"type": "string", "enum": ["both", "inbound", "outbound"], "default": "both"},
+                    "command": {"type": "string", "description": "command id, such as bin:prod; with target only"},
                     "direct_only": {"type": "boolean"},
+                    "file_prefix": {"type": "string"},
+                    "compact": {"type": "boolean"},
                     "offset": count,
                     "limit": count,
                 },
-                "required": ["target"],
+            },
+        }),
+        json!({
+            "name": "atlas_path",
+            "description": "The shortest call path from one function to another: steps (functions, each with completeness when its callees may not all be listed), the edges between them with their call sites, hops, and conditions, the static branch conditions on the path (scope all_sites for an edge's condition common to its call sites, site for one call site's own; conditionKind: static_syntax, the source text, not evaluated). reachable: false when there is none; direct_only leaves inferred edges out and then says reachableWithInferred. compact leaves out conditions, project, lang, scope, crate, ctx, candidates and call site col and loopDepth, keeping each edge's cond and call site lines and conds. from and to as target in atlas_trace; found: false with missingEnd when one is not in the snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": {"type": "string"},
+                    "to": {"type": "string"},
+                    "direct_only": {"type": "boolean"},
+                    "compact": {"type": "boolean"},
+                },
+                "required": ["from", "to"],
             },
         }),
         json!({
@@ -124,13 +141,14 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
         }),
         json!({
             "name": "atlas_refs",
-            "description": "Functions that reference one non-call C/C++ repository symbol: a type, field, global, enumerator or macro. target is the symbol's key (USR or macro key), its qualified name, or a bare name when only one symbol has it. kind keeps one symbol kind; access keeps the functions that read or write a field or global (all by default). counts has the totals; refs is paged by offset/limit, each row a function with its access and the lines of the references. hasRefs: false means the atlas has no reference index (not C/C++, or built before it existed).",
+            "description": "Functions that reference one non-call C/C++ repository symbol: a type, field, global, enumerator or macro. target is the symbol's key (USR or macro key), its qualified name, or a bare name when only one symbol has it. kind keeps one symbol kind; access keeps the functions that read, write or may_write a field or global (all by default; may_write: passes its address to a non-const pointer or reference); file_prefix keeps functions in files under that path. counts has the totals (total, reads, writes, mayWrites); refs is paged by offset/limit, each row a function with its access and the lines of the references. hasRefs: false means the atlas has no reference index (not C/C++, or built before it existed).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {"type": "string"},
                     "kind": {"type": "string", "enum": REF_KINDS},
                     "access": {"type": "string", "enum": REF_ACCESS},
+                    "file_prefix": {"type": "string"},
                     "offset": count,
                     "limit": count,
                 },

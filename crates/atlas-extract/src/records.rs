@@ -122,6 +122,8 @@ pub(super) fn build_functions(
             end_line: Some(d.range.end.line + 1),
             unresolved_calls: None,
             indirect_calls: None,
+            unindexed_calls: None,
+            external_calls: None,
             meta: None,
             partial: None,
             sem_hash: None,
@@ -173,6 +175,7 @@ pub(super) fn build_edges(
                     line,
                     col,
                     loop_depth,
+                    cond: None,
                 });
             let sites: Vec<CallSite> = sites.collect();
             let conf = s.inferred.then_some(Confidence::Inferred);

@@ -181,6 +181,16 @@ pub struct Call {
     /// How many `for` / range-`for` / `while` / `do` statements of the body enclose the call.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub loop_depth: u32,
+    /// the static branch guards around the call, outermost first (`[c]`, `[!(c)]`, `[x == A]`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cond: Vec<String>,
+    /// a virtual call to a method declared outside the repository, for its repository overrides
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+    /// the compiler writes the callee: a defaulted special member or a builtin, with no
+    /// definition to index
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
 }
 
 /// An automatic-storage object's scope-exit destructor candidate.
@@ -266,7 +276,7 @@ pub struct RawRefSymbol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawRefUse {
     pub sym: u32,
-    /// Access bitmask for fields/globals (`0=none, 1=read, 2=write, 3=read|write`).
+    /// Access bitmask for fields/globals: `REF_READ | REF_WRITE | REF_MAY_WRITE` (0 = none).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub access: u8,
     /// 1-based expansion line inside the function body.
@@ -326,6 +336,13 @@ pub struct Def {
     /// unresolved call locations inside this definition (merged across TUs by `At` set-union)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_at: Vec<At>,
+    /// calls to functions declared outside the repository, by place
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_at: Vec<At>,
+    /// the guards of the calls made through values, outside the repository and unresolved, by
+    /// place in order (unguarded ones too: one TU's unguarded place clears another's guard)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cond_at: Vec<(At, Vec<String>)>,
     /// non-call symbol references inside this function body (C1)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<RawRefUse>,
