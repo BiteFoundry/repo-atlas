@@ -2,6 +2,25 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.13 (2026-12-17)
+
+번들 사이드카(`libatlas_clang` LLVM 21.1.8) 대신 호스트 `libclang 17/18`(LLVM 19 이전)을 사용할 때 매크로 본문 안의 C/C++ 분기 조건(`if`/`else`)이 잘못 추출되던 문제를 수정한 패치 릴리스.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 추가·변경된 필드 없음
+- **파싱 캐시**: `repo-atlas-cpp-cache/21` 유지(캐시 키에 실행 파일 해시와 `libclang` 버전이 포함되어 구 버전 항목과 자동 분리됨)
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.3.13` 버전 bump에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.2.0` (ABI v2) 변경 없음
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.13`**으로 동기화
+
+### 주요 변경 사항
+
+- **LLVM 19 이전 `libclang` 매크로 분기 조건 처리 보강 (`crates/atlas-cpp/src/parse/conds.rs`, `tests/agent_investigation.rs`)**:
+  - LLVM 19 이전 `libclang`이 매크로 본문 `Stmt`/`Expr`의 `spelling_location`을 호출 지점의 `file_location`으로 접는 경우를 `spans_macro_node`로 걸러, 매크로 이름이나 잘린 조각(`#define GUARD if (ready) a();`의 `[GUARD]`, `#define IF_AND2(x) if ((x) && ready) a();`)이 `cond`로 기록되지 않도록 수정
+  - `else_branch`가 별도 매크로 본문 `spelling_location`(`spelled_apart`) 또는 매크로 인자 밖의 오름차순 `file_location`을 확인할 수 있을 때만 `Some(false)`를 반환하도록 보강해, 매크로 `if`/`else` 두 분기가 같은 호출 오프셋으로 겹치는 `libclang < 19`에서 `else` 분기가 `then`으로 오분류되는 대신 가드를 생략(`None`)하도록 수정
+  - 단일 매크로 `if`(`IF_ONLY`, 모든 `libclang` 버전에서 조건 유지) 및 `IF_AND2` 회귀 테스트 추가
+
 ## v0.3.12 (2026-12-16)
 
 대규모 부분 색인 C/C++ 저장소에서의 에이전트 조사 흐름을 개선한 릴리스. 두 함수 간 최단 경로와 정적 분기 조건(`atlas_path`), 저장소 내부 미색인·외부 호출 분리 집계, `atlas_refs`의 `write`/`may_write` 구분, `mcp --repo` 파일 단위 `freshness`, `atlas_trace` 일괄 조회·필터·`compact` 모드를 추가했다.
