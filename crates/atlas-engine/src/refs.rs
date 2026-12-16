@@ -2,7 +2,7 @@
 //! Implemented in Wave 3A Track 3A-2.
 
 use crate::View;
-use atlas_model::schema::{Atlas, RefKind, RefSymbol};
+use atlas_model::schema::{Atlas, REF_MAY_WRITE, REF_READ, REF_WRITE, RefKind, RefSymbol};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -13,6 +13,8 @@ pub enum RefAccessFilter {
     All,
     Read,
     Write,
+    #[serde(rename = "may_write")]
+    MayWrite,
 }
 
 impl RefAccessFilter {
@@ -21,6 +23,7 @@ impl RefAccessFilter {
             "all" => Some(Self::All),
             "read" => Some(Self::Read),
             "write" => Some(Self::Write),
+            "may_write" => Some(Self::MayWrite),
             _ => None,
         }
     }
@@ -30,6 +33,7 @@ impl RefAccessFilter {
             Self::All => "all",
             Self::Read => "read",
             Self::Write => "write",
+            Self::MayWrite => "may_write",
         }
     }
 }
@@ -38,17 +42,21 @@ impl RefAccessFilter {
 pub struct RefsOptions {
     pub kind: Option<RefKind>,
     pub access: RefAccessFilter,
+    /// keeps the functions in files under this path, counts included
+    pub file_prefix: Option<String>,
 }
 
-/// `total` counts the rows returned (after the access filter). `reads` and `writes` count the
-/// functions of the snapshot that read or write the symbol whatever the filter, so a filtered
-/// answer still says how many there are of each.
+/// `total` counts the rows returned (after the access filter). `reads`, `writes` and
+/// `may_writes` count the functions of the snapshot (under `file_prefix`) that read, write or
+/// pass the symbol's address to a non-const pointer or reference, whatever the access filter, so
+/// a filtered answer still says how many there are of each.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefCounts {
     pub total: usize,
     pub reads: usize,
     pub writes: usize,
+    pub may_writes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -165,16 +173,25 @@ pub fn refs(
         let Some(f) = view.snapshot.functions.get(id.as_str()) else {
             continue;
         };
-        let (read, write) = (mask & 1 != 0, mask & 2 != 0);
+        if (opts.file_prefix.as_deref()).is_some_and(|p| !f.file.starts_with(p)) {
+            continue;
+        }
+        let (read, write, may_write) = (
+            mask & REF_READ != 0,
+            mask & REF_WRITE != 0,
+            mask & REF_MAY_WRITE != 0,
+        );
         out.counts.reads += usize::from(read);
         out.counts.writes += usize::from(write);
+        out.counts.may_writes += usize::from(may_write);
         let wanted = match opts.access {
             RefAccessFilter::All => true,
             RefAccessFilter::Read => read,
             RefAccessFilter::Write => write,
+            RefAccessFilter::MayWrite => may_write,
         };
         if wanted {
-            let access = [(read, "read"), (write, "write")];
+            let access = [(read, "read"), (write, "write"), (may_write, "may_write")];
             out.rows.push(RefCallerRow {
                 id: f.id.clone(),
                 name: f.name.clone(),

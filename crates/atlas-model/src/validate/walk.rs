@@ -96,6 +96,10 @@ impl Checker {
             self.walk_refs(m, path, w);
             return;
         }
+        if kind == "fileHashes" {
+            self.walk_string_map(m, path, w);
+            return;
+        }
         let table = fields(kind);
         self.check_fields(m, table, path, w);
         for &(name, _, need) in table {
@@ -110,6 +114,20 @@ impl Checker {
             }
         }
         self.walk_children(m, kind, table, path, w);
+    }
+
+    fn walk_string_map(&mut self, m: &Map<String, Value>, path: &Path<'_>, w: &str) {
+        for (k, value) in object_entries(m) {
+            if !value.is_string() {
+                let p = path.field(k);
+                self.err(
+                    "field_type_invalid",
+                    w,
+                    Value::String(p.clone()),
+                    format!("필드 형식 오류 {p}: 문자열이어야 함"),
+                );
+            }
+        }
     }
 
     fn walk_refs(&mut self, m: &Map<String, Value>, path: &Path<'_>, w: &str) {

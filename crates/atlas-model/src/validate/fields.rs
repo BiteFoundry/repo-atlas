@@ -77,6 +77,7 @@ fn root_fields(kind: &str) -> Option<Fields> {
             ("compileConfig", Ty::Obj("compileConfig"), Optional),
             ("surfaces", Ty::Arr(&PUBLIC_SURFACE), Optional),
             ("refs", Ty::Obj("refIndex"), Optional),
+            ("fileHashes", Ty::Obj("fileHashes"), Optional),
             ("noCode", Ty::Bool, Optional),
             ("crates", Ty::Arr(&CRATE), Required),
             ("base", Ty::Obj("base"), Checked),
@@ -131,7 +132,7 @@ fn root_fields(kind: &str) -> Option<Fields> {
         ],
         "refUse" => &[
             ("sym", U32, Required),
-            ("access", Ty::UInt(3), Optional),
+            ("access", Ty::UInt(7), Optional),
             ("lines", Ty::Arr(&U32), Optional),
         ],
         "crate" => &[("id", STR, Required), ("name", STR, Checked)],
@@ -173,6 +174,8 @@ fn graph_fields(kind: &str) -> Option<Fields> {
             ("endLine", U32, Optional),
             ("unresolvedCalls", U32, Optional),
             ("indirectCalls", U32, Optional),
+            ("unindexedCalls", U32, Optional),
+            ("externalCalls", U32, Optional),
             ("meta", Ty::Obj("symbolMeta"), Optional),
             ("partial", Ty::Bool, Optional),
             ("semHash", STR, Optional),
@@ -216,6 +219,7 @@ fn graph_fields(kind: &str) -> Option<Fields> {
             ("line", U32, Required),
             ("col", U32, Optional),
             ("loopDepth", U32, Optional),
+            ("cond", STR, Optional),
         ],
         "command" => &[
             ("id", STR, Checked),

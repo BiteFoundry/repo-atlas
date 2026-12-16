@@ -1,5 +1,7 @@
 mod coverage;
+mod freshness;
 mod graph;
+mod paths;
 mod protocol;
 
 use super::*;
@@ -115,6 +117,7 @@ fn override_atlas() -> Atlas {
     run["endLine"] = json!(5);
     run["unresolvedCalls"] = json!(0);
     run["indirectCalls"] = json!(0);
+    run["unindexedCalls"] = json!(0);
     run["meta"] = json!({"access": "public", "qualifiers": ["virtual", "const"],
                              "overrides": overrides("c:@S@Base@F@run#", "Base::run")});
     let mut mid = record("Mid::run()", "c:@S@Mid@F@run#", "void Mid::run() {}");

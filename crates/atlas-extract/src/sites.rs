@@ -182,6 +182,7 @@ fn reference_location(ctx: &Ctx, di: usize, from: usize, at: Pos) -> CallSite {
         line: at.line + 1,
         col: Some(at.col + 1),
         loop_depth: (depth > 0).then_some(depth),
+        cond: None,
     }
 }
 

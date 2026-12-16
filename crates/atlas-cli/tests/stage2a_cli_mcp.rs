@@ -425,6 +425,7 @@ fn a_partial_function_is_a_lower_bound_whatever_its_counts() {
         let mut f = func(id, name);
         f["unresolvedCalls"] = json!(0);
         f["indirectCalls"] = json!(0);
+        f["unindexedCalls"] = json!(0);
         if let Some(p) = partial {
             f["partial"] = json!(p);
         }

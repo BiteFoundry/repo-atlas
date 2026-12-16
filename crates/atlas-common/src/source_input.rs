@@ -109,27 +109,43 @@ impl<'a> SourceReader<'a> {
     }
 
     pub fn finish(self) -> SourceInput {
+        self.finish_with_digests().0
+    }
+
+    /// Like [`Self::finish`], also returning per-file 32-hex SHA-256 prefixes for the exact bytes
+    /// read, or `None` if any file changed between two reads in the same build.
+    pub fn finish_with_digests(self) -> (SourceInput, Option<BTreeMap<String, String>>) {
         let files = self.files.into_inner();
         let files_read = files.len();
-        let source_sha256 = (!self.changed_during_read.get()).then(|| {
+        let stable = !self.changed_during_read.get();
+        let source_sha256 = stable.then(|| {
             let mut h = Sha256::new();
             h.update(b"repo-atlas/read-source/v1\0");
-            for (path, digest) in files {
+            for (path, digest) in &files {
                 h.update((path.len() as u64).to_le_bytes());
                 h.update(path.as_bytes());
                 h.update(digest);
             }
             h.finalize().iter().map(|b| format!("{b:02x}")).collect()
         });
+        let digests = stable.then(|| {
+            files
+                .into_iter()
+                .map(|(path, digest)| (path, atlas_model::hash::file_hash_digest(&digest)))
+                .collect()
+        });
         let (head, git_state) = git_state(self.root);
-        SourceInput {
-            head,
-            git_state,
-            files_read,
-            source_sha256,
-            snapshot_id: None,
-            snapshot_label: None,
-        }
+        (
+            SourceInput {
+                head,
+                git_state,
+                files_read,
+                source_sha256,
+                snapshot_id: None,
+                snapshot_label: None,
+            },
+            digests,
+        )
     }
 }
 

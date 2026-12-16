@@ -454,6 +454,9 @@ pub fn extend_with_tip_tests(
         });
         prev = next_base;
         last_tests = s.atlas.tests;
+        data.file_hashes = s.atlas.file_hashes;
+        data.refs = s.atlas.refs;
+        data.compile_config = s.atlas.compile_config;
     }
     data.tests = last_tests.map(|ts| {
         ts.into_iter()

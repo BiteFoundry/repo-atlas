@@ -7,13 +7,30 @@
 //! macros a body expands come from the unit's preprocessing record, by line.
 use crate::indirect::{binop_kids, unop_kids, with_file};
 use crate::parse::{RawRefSymbol, RawRefUse, Scope, origin};
-use atlas_model::schema::RefKind;
+use atlas_model::schema::{
+    REF_MAY_WRITE as MAY_WRITE, REF_READ as READ, REF_WRITE as WRITE, RefKind,
+};
 use clang::{Entity, EntityKind as K, Type, TypeKind};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-const READ: u8 = 1;
-const WRITE: u8 = 2;
+/// An argument passed to a `const T*` or `const T&` parameter; never stored.
+const CONST_ARG: u8 = 8;
+/// The overloaded operators that read and write the object they are members of.
+const UPDATE_OPS: &[&str] = &[
+    "operator+=",
+    "operator-=",
+    "operator*=",
+    "operator/=",
+    "operator%=",
+    "operator&=",
+    "operator|=",
+    "operator^=",
+    "operator<<=",
+    "operator>>=",
+    "operator++",
+    "operator--",
+];
 
 /// The references of one translation unit: its symbol table and what finds a symbol again.
 pub(crate) struct Refs<'a, 'tu> {
@@ -146,6 +163,13 @@ fn writes_through(t: Type) -> bool {
             .is_some_and(|p| !p.is_const_qualified())
 }
 
+/// Whether a parameter of type `t` only reads what it is given: `const T&` or `const T*`.
+fn reads_through(t: Type) -> bool {
+    let t = t.get_canonical_type();
+    matches!(t.get_kind(), TypeKind::LValueReference | TypeKind::Pointer)
+        && t.get_pointee_type().is_some_and(|p| p.is_const_qualified())
+}
+
 /// Whether an object of type `t` cannot be written: a const type, or an array of const elements.
 fn is_const_type(mut t: Type) -> bool {
     // libclang keeps the const of `const int m[2][3]` on the array, not on its elements
@@ -175,13 +199,23 @@ fn argument_access<'tu>(call: &Entity<'tu>) -> Vec<(Entity<'tu>, u8)> {
         .and_then(|t| t.get_argument_types())
         .unwrap_or_default();
     // an operator written as a member takes its object as the first argument
-    let skip = usize::from(callee.get_kind() == K::Method && args.len() == params.len() + 1);
-    args.into_iter()
-        .skip(skip)
-        .zip(params)
-        .filter(|(_, p)| writes_through(*p))
-        .map(|(a, _)| (a, WRITE))
-        .collect()
+    let member = callee.get_kind() == K::Method && args.len() == params.len() + 1;
+    let mut out = Vec::new();
+    if member {
+        match callee.get_name().as_deref() {
+            Some("operator=") => out.push((args[0], WRITE)),
+            Some(op) if UPDATE_OPS.contains(&op) => out.push((args[0], READ | WRITE)),
+            _ => {}
+        }
+    }
+    for (a, p) in args.into_iter().skip(usize::from(member)).zip(params) {
+        if writes_through(p) {
+            out.push((a, MAY_WRITE));
+        } else if reads_through(p) {
+            out.push((a, READ | CONST_ARG));
+        }
+    }
+    out
 }
 
 impl<'a, 'tu> Refs<'a, 'tu> {
@@ -422,19 +456,24 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 }
             }
             K::ParenExpr | K::UnexposedExpr => rest = access,
+            // `const_cast<int*>(&k)` may write what a const parameter would not
+            K::ConstCastExpr => {
+                hash_value(n, k, hash);
+                rest = access & !CONST_ARG;
+            }
             K::ArraySubscriptExpr => given.extend(kids.first().map(|b| (*b, access))),
-            K::MemberRefExpr if access != READ => {
+            K::MemberRefExpr if access & !CONST_ARG != READ => {
                 // Writing `s.field = x` also mutates value struct `s`; `p->field = x` only reads `p`.
                 if let Some(&base) = kids.first()
                     && !base
                         .get_type()
                         .is_some_and(|t| t.get_canonical_type().get_kind() == TypeKind::Pointer)
                 {
-                    given.push((base, access));
+                    given.push((base, access & !CONST_ARG));
                 }
             }
             K::BinaryOperator | K::CompoundAssignOperator | K::UnaryOperator => {
-                let target = self.operator_access(n, k, kids, hash);
+                let target = self.operator_access(n, k, access, kids, hash);
                 given.extend(kids.first().map(|lhs| (*lhs, target)));
             }
             K::CallExpr => given = argument_access(&n),
@@ -447,6 +486,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         &mut self,
         n: Entity<'tu>,
         k: K,
+        access: u8,
         kids: &[Entity<'tu>],
         hash: &mut Sha256,
     ) -> u8 {
@@ -460,10 +500,10 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             (K::BinaryOperator, Some("=")) => WRITE,
             (K::UnaryOperator, Some("++" | "--")) => READ | WRITE,
             (K::UnaryOperator, Some("&")) => {
-                if n.get_type().is_some_and(is_const_pointee) {
+                if access & CONST_ARG != 0 || n.get_type().is_some_and(is_const_pointee) {
                     READ
                 } else {
-                    WRITE
+                    MAY_WRITE
                 }
             }
             (K::BinaryOperator | K::UnaryOperator, None) => {
@@ -570,11 +610,13 @@ fn reference_target(n: Entity, k: K) -> Option<Entity> {
 }
 
 fn symbol_access(kind: RefKind, k: K, t: Entity, access: u8) -> u8 {
+    let access = access & !CONST_ARG;
     match kind {
         RefKind::Field | RefKind::Global if k == K::MemberRef => WRITE,
         // a const object is not written by its address or a by-value pass
         RefKind::Field | RefKind::Global
-            if access & WRITE != 0 && origin(t).get_type().is_some_and(is_const_type) =>
+            if access & (WRITE | MAY_WRITE) != 0
+                && origin(t).get_type().is_some_and(is_const_type) =>
         {
             READ
         }

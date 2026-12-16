@@ -271,6 +271,13 @@ mod tests {
             - type `Counter` (include/counter.h:2); other functions using it: 0 (0 read, 0 write)\n\n\
             ## Source of callers and callees\n";
         assert!(p.text.contains(want), "{}", p.text);
+        // a non-const pointer or reference argument may write: told apart from a write
+        let uses = &mut a.refs.as_mut().unwrap().by_fn;
+        uses.get_mut("bump").unwrap()[0].access = 5;
+        uses.get_mut("show").unwrap()[0].access = 4;
+        let p = pack(&a, &dir, &candidate("bump"), None).unwrap().unwrap();
+        let want = "(include/counter.h:4), read and possibly written here; other functions using it: 1 (0 read, 0 write, 1 may-write)\n";
+        assert!(p.text.contains(want), "{}", p.text);
         // a function the index has nothing of gets no list
         a.refs.as_mut().unwrap().by_fn.remove("bump");
         let p = pack(&a, &dir, &candidate("bump"), None).unwrap().unwrap();

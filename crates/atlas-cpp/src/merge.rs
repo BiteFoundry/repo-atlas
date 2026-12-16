@@ -1,6 +1,6 @@
 use crate::gather::{Gather, witness};
 use crate::parse;
-use crate::parse::{Call, Def, ImplicitDtor, TemplateBinding};
+use crate::parse::{At, Call, Def, ImplicitDtor, TemplateBinding};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A function merged from the translation units that define it.
@@ -20,6 +20,8 @@ pub(super) struct Merged {
     pub(super) clean_sem_hashes: BTreeSet<String>,
     /// Distinct `sem_hash` values observed across all TUs (fallback when all defining TUs failed).
     pub(super) all_sem_hashes: BTreeSet<String>,
+    /// (place, unit) of the calls to functions outside
+    pub(super) external_at: BTreeSet<(At, usize)>,
 }
 
 impl Gather {
@@ -34,13 +36,18 @@ impl Gather {
                 .find(|(f, line, v, _)| *f == d.file && *line == d.start.line && *v == variant)
                 .map(|x| x.3)
         });
-        if let Some(i) = found {
+        let external_at = std::mem::take(&mut d.external_at);
+        let i = if let Some(i) = found {
             self.merge_calls(i, ui, std::mem::take(&mut d.calls));
             self.merge_dtors(i, ui, std::mem::take(&mut d.implicit_dtors));
             self.merge_bindings(i, ui, std::mem::take(&mut d.template_bindings));
             self.merged[i].merge_metadata(d, ui, &self.unit_bad);
+            i
         } else {
-            self.insert_definition(d, ui, variant);
+            self.insert_definition(d, ui, variant)
+        };
+        for at in external_at {
+            self.merged[i].external_at.insert((at, ui));
         }
     }
 
@@ -56,8 +63,12 @@ impl Gather {
                     && prev.inferred == c.inferred
                     && prev.recv_slot == c.recv_slot
                     && prev.pending == c.pending
+                    && prev.external == c.external
             }) {
-                Some(&k) => witness(w, groups, (i, 0, k), m.calls[k].1, ui),
+                Some(&k) => {
+                    parse::intersect_guards(&mut m.calls[k].0.cond, &c.cond);
+                    witness(w, groups, (i, 0, k), m.calls[k].1, ui);
+                }
                 None => {
                     kept.push(m.calls.len());
                     m.calls.push((c, ui));
@@ -108,7 +119,7 @@ impl Gather {
         }
     }
 
-    fn insert_definition(&mut self, mut d: Def, ui: usize, variant: Option<usize>) {
+    fn insert_definition(&mut self, mut d: Def, ui: usize, variant: Option<usize>) -> usize {
         let calls = std::mem::take(&mut d.calls);
         let implicit_dtors = std::mem::take(&mut d.implicit_dtors);
         let template_bindings = std::mem::take(&mut d.template_bindings);
@@ -152,7 +163,9 @@ impl Gather {
             refs: merged_refs,
             clean_sem_hashes,
             all_sem_hashes,
+            external_at: BTreeSet::new(),
         });
+        i
     }
 }
 
@@ -204,6 +217,8 @@ impl Merged {
         extend_unique(&mut self.def.qualifiers, d.qualifiers);
         extend_unique(&mut self.def.override_refs, d.override_refs);
         extend_unique(&mut self.def.unresolved_at, d.unresolved_at);
+        self.def.cond_at.extend(d.cond_at);
+        self.def.cond_at = parse::settle_guards(std::mem::take(&mut self.def.cond_at));
         self.merge_refs(refs, sem_hash, incoming_clean);
         self.def.sem_lines = self.def.sem_lines.max(d.sem_lines);
     }

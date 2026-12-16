@@ -110,6 +110,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             compile_config: None,
             surfaces: None,
             refs: None,
+            file_hashes: None,
             no_code: None,
             base: Base {
                 commit: options.commit.clone(),

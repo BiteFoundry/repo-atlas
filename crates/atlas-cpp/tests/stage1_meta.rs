@@ -208,6 +208,7 @@ fn c2_edges_keep_every_call_place() {
         line,
         col: Some(col),
         loop_depth: None,
+        cond: None,
     };
     // two calls of one function: both places, in order
     let twice = edge(&built, "twice", "callee");

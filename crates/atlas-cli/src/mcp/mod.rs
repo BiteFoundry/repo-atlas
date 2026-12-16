@@ -1,9 +1,10 @@
 //! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot, or over several named
 //! ones (`--data NAME=PATH`, picked per call by `snapshot`; the first is the default) (`atlas_search`,
-//! `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`,
+//! `atlas_trace`, `atlas_path`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`,
 //! `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, `atlas_smells`) with mtime+len hot reload, an optional
 //! personal-workspace delta (`--delta`) applied over it in memory, and optional coverage (`--coverage`) and metrics
-//! (`--metrics`) sidecars, read again whenever their files change.
+//! (`--metrics`) sidecars, read again whenever their files change, and with `--repo` each answered
+//! function's file checked against the hash the atlas recorded for it.
 
 pub(crate) mod protocol;
 pub(crate) mod tools;
@@ -17,8 +18,9 @@ use atlas_engine::{
 use atlas_model::{Atlas, validate};
 use serde_json::json;
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +87,8 @@ pub(crate) struct Session<'a> {
     pub(crate) metrics_cache: RefCell<Option<(FileStamp, MetricsSidecar)>>,
     /// the snapshot's name under `--data NAME=PATH`; None when the server has one unnamed file
     pub(crate) slot_name: Option<String>,
+    /// `--repo`, canonical: the checkout whose files `freshness` compares with `Atlas.fileHashes`
+    pub(crate) repo_root: Option<PathBuf>,
 }
 
 /// One atlas file the server is started with: `FILE` (no name) or one `--data NAME=PATH`.
@@ -114,6 +118,25 @@ pub(crate) struct ActiveSlot<'a> {
 }
 
 impl Session<'_> {
+    /// Under `--repo`: `unchanged` or `modified` when the file `rel` of `atlas` lies inside the
+    /// repository and the atlas has its hash, else `unknown`. None without `--repo`. `seen` holds
+    /// the files already read in this call.
+    pub(crate) fn freshness(
+        &self,
+        atlas: &Atlas,
+        rel: &str,
+        seen: &mut HashMap<String, &'static str>,
+    ) -> Option<&'static str> {
+        let root = self.repo_root.as_deref()?;
+        if let Some(&known) = seen.get(rel) {
+            return Some(known);
+        }
+        let expected = atlas.file_hashes.as_ref().and_then(|m| m.get(rel));
+        let fresh = expected.map_or("unknown", |hash| file_freshness(root, rel, hash));
+        seen.insert(rel.to_string(), fresh);
+        Some(fresh)
+    }
+
     /// Brings `coverage_cache` up to date with the `--coverage` file (see [`refresh`]).
     pub(crate) fn ensure_coverage(&self) -> Result<(), String> {
         let path = self.coverage_path.as_deref();
@@ -148,6 +171,37 @@ fn refresh<T>(
     let sidecar = parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     *cache.borrow_mut() = Some((stamp, sidecar));
     Ok(())
+}
+
+/// Whether the file `rel` under `root` hashes to `expected`; `unknown` when `rel` is not a
+/// relative path that stays inside `root`, links included, or names no file there.
+fn file_freshness(root: &Path, rel: &str, expected: &str) -> &'static str {
+    let rel = rel.replace('\\', "/");
+    let mut parts = Path::new(&rel).components();
+    if rel.is_empty() || !parts.all(|c| matches!(c, Component::Normal(_))) {
+        return "unknown";
+    }
+    let Ok(path) = std::fs::canonicalize(root.join(&rel)) else {
+        return "unknown";
+    };
+    if !path.starts_with(root) || !path.is_file() {
+        return "unknown";
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) if atlas_model::hash::file_hash(&bytes) == expected => "unchanged",
+        Ok(_) => "modified",
+        Err(_) => "unknown",
+    }
+}
+
+/// `--repo` as a canonical path, so that `freshness` can tell a file inside it from one a link
+/// leads out of.
+fn repo_root(dir: &Path) -> anyhow::Result<PathBuf> {
+    let root = std::fs::canonicalize(dir).with_context(|| format!("--repo {}", dir.display()))?;
+    if !root.is_dir() {
+        bail!("--repo {}: 폴더가 아님", dir.display());
+    }
+    Ok(root)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,15 +398,18 @@ fn serve_epoch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     specs: Vec<SlotSpec>,
     report: Option<&Path>,
     delta: Option<&Path>,
     coverage: Option<&Path>,
     metrics: Option<&Path>,
+    repo: Option<&Path>,
     mut stdin: impl BufRead,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
+    let repo = repo.map(repo_root).transpose()?;
     let mut slots = Vec::new();
     for (i, spec) in specs.into_iter().enumerate() {
         let (base, stamp) = load_initial(&spec.path)?;
@@ -391,6 +448,7 @@ pub(crate) fn run(
                             coverage_path: own(coverage),
                             metrics_path: own(metrics),
                             slot_name: slot.name.clone(),
+                            repo_root: own(repo.as_deref()),
                             ..Session::default()
                         },
                         report_path: report.filter(|_| i == 0),

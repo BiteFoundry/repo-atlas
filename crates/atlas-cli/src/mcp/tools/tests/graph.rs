@@ -81,7 +81,7 @@ fn symbol_shows_the_record_its_overriders_and_declared_only_methods() {
                 "found": true,
                 "function": {
                     "id": "Impl::run()", "symbol": "c:@S@Impl@F@run#", "crate": "app", "name": "Impl::run",
-                    "file": "src/a.cc", "line": 3, "endLine": 5, "unresolvedCalls": 0, "indirectCalls": 0,
+                    "file": "src/a.cc", "line": 3, "endLine": 5, "unresolvedCalls": 0, "indirectCalls": 0, "unindexedCalls": 0,
                     "meta": {"access": "public", "qualifiers": ["virtual", "const"],
                              "overrides": [{"symbol": "c:@S@Base@F@run#", "name": "Base::run"}]},
                     "signature": "void Impl::run() const override",
@@ -298,7 +298,8 @@ fn command_path_follows_call_contexts() {
         );
         assert_eq!(
             bg["steps"][3],
-            json!({"id": "app::BgImpl::run", "name": "run", "file": "src/lib.rs", "line": 1, "crate": "app"})
+            json!({"id": "app::BgImpl::run", "name": "run", "file": "src/lib.rs", "line": 1, "crate": "app",
+                   "completeness": "unknown"})
         );
         assert_eq!(
             bg["edges"],
@@ -526,7 +527,10 @@ fn refs_build_the_index_once_and_say_when_the_atlas_has_none() {
                 []
             ])
         );
-        assert_eq!(out["counts"], json!({"total": 0, "reads": 0, "writes": 0}));
+        assert_eq!(
+            out["counts"],
+            json!({"total": 0, "reads": 0, "writes": 0, "mayWrites": 0})
+        );
     });
 }
 

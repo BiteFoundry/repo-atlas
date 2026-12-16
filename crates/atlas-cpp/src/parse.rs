@@ -3,6 +3,7 @@
 mod args;
 mod arguments;
 mod calls;
+mod conds;
 mod decls;
 mod dependent;
 mod driver;
@@ -16,6 +17,7 @@ mod templates;
 mod tests;
 
 pub use args::*;
+pub(crate) use conds::{guards_at, intersect_guards, join_guards, settle_guards};
 pub(crate) use decls::{is_container, is_function, origin, visit_decls};
 pub(crate) use dependent::{class_of, is_class, member_base, member_name};
 pub(crate) use driver::driver;
@@ -467,6 +469,8 @@ fn collect_facts(
         poly: crate::poly::Collect::new(scope),
         external_template_cb: false,
         unresolved: Vec::new(),
+        external_at: Vec::new(),
+        cond_at: Vec::new(),
         macro_expansions,
         refs: crate::refs::Refs::new(scope, expansions),
         user_destructors: HashMap::new(),
@@ -504,6 +508,10 @@ struct Walker<'a, 'tu> {
     external_template_cb: bool,
     /// where the calls of the function being read stay unresolved (`Def::unresolved_at`)
     unresolved: Vec<At>,
+    /// where it calls functions declared outside (`Def::external_at`)
+    external_at: Vec<At>,
+    /// the guards of its calls that make no `Call` (`Def::cond_at`)
+    cond_at: Vec<(At, Vec<String>)>,
     /// (file unique ID, line, column) where a macro written in the repository expands → its name (A5)
     macro_expansions: HashMap<(FileId, u32, u32), String>,
     /// the repository symbols the functions name, and their semantic hashes (C1, C5)

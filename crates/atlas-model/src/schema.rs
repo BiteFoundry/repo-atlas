@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -43,6 +44,13 @@ pub struct Atlas {
     /// non-call repository symbol reference index (types, fields, globals, enumerators, macros) (C1)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<RefIndex>,
+    /// raw-file SHA-256 prefixes (32 hex chars) of the tip snapshot for `mcp --repo` drift checks
+    #[serde(
+        rename = "fileHashes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub file_hashes: Option<BTreeMap<String, String>>,
     /// true when `--no-code` stripped `Function.code` bodies (B8)
     #[serde(rename = "noCode", default, skip_serializing_if = "Option::is_none")]
     pub no_code: Option<bool>,
@@ -270,6 +278,11 @@ record!(
     }
 );
 
+/// Access bitmask flags stored on [`RefUse::access`] for fields and globals.
+pub const REF_READ: u8 = 1;
+pub const REF_WRITE: u8 = 2;
+pub const REF_MAY_WRITE: u8 = 4;
+
 record!(
     /// One function's reference to a symbol in [`RefIndex::symbols`] (C1).
     #[derive(Eq)]
@@ -277,7 +290,7 @@ record!(
         /// Index into [`RefIndex::symbols`].
         pub sym: u32,
         /// Access bitmask for value symbols (`field`/`global`): `0` = non-value, `1` = read,
-        /// `2` = write, `3` = read+write.
+        /// `2` = write, `4` = may_write (non-const pointer/ref argument or address-taken).
         #[serde(default, skip_serializing_if = "is_zero_u8")]
         pub access: u8,
         /// Sorted, deduplicated 1-based expansion line numbers inside the function body.
@@ -362,6 +375,12 @@ record!(Function {
     /// indirect call sites in this function with zero resolved targets
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indirect_calls: Option<u32>,
+    /// repo-declared non-inferred call sites with no indexed graph definition
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unindexed_calls: Option<u32>,
+    /// call sites targeting functions declared outside repository scope (excluding repo-overridden virtual calls)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_calls: Option<u32>,
     /// optional language symbol metadata (access, qualifiers, canonical declaration, overrides)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<SymbolMeta>,
@@ -476,6 +495,9 @@ record!(CallSite {
     /// How many loops of the calling function enclose the call; absent outside any loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_depth: Option<u32>,
+    /// Enclosing syntactic branch guards at this call site (`[outer] && [inner]`); absent when unguarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cond: Option<String>,
 });
 
 record!(Edge {

@@ -112,6 +112,8 @@ fn definition(name: &str, usr: String, file: &str, units: &[usize]) -> Merged {
             decl_site: None,
             override_refs: Vec::new(),
             unresolved_at: Vec::new(),
+            external_at: Vec::new(),
+            cond_at: Vec::new(),
             refs: Vec::new(),
             sem_hash: None,
             sem_lines: None,
@@ -123,6 +125,7 @@ fn definition(name: &str, usr: String, file: &str, units: &[usize]) -> Merged {
         refs: BTreeMap::new(),
         clean_sem_hashes: BTreeSet::new(),
         all_sem_hashes: BTreeSet::new(),
+        external_at: Default::default(),
     }
 }
 

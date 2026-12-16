@@ -55,7 +55,7 @@ repo-atlas diff-data base.json head.json --expect refactor
 repo-atlas mcp myrepo.json --delta delta.json --report myrepo.report.json
 ```
 
-Exposes 10 read-only tools over stdio JSON-RPC: `atlas_search`, `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, and `atlas_smells`.
+Exposes 11 read-only tools over stdio JSON-RPC: `atlas_search`, `atlas_trace`, `atlas_path`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, and `atlas_smells`.
 
 An agent usage guide is bundled inside this package at `skills/repo-atlas/SKILL.md`.
 

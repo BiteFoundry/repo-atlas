@@ -244,6 +244,38 @@ fn single_root_reentering_shared_function_in_two_contexts_preserves_both_paths()
         vec!["app::root", "app::branch_b", "app::shared", "app::leaf_b"]
     );
     assert!(view.unreached().nowhere.is_empty());
+
+    // between two functions: the context entered on the way decides which leaf follows
+    assert_eq!(
+        view.path_between("app::branch_a", "app::leaf_a")
+            .map(|(p, _)| p),
+        Some(vec!["app::branch_a", "app::shared", "app::leaf_a"])
+    );
+    assert_eq!(
+        view.path_between("app::branch_a", "app::leaf_b")
+            .map(|(p, _)| p),
+        None
+    );
+    // starting inside, no context is known yet, so either leaf follows
+    let (path, edges) = view
+        .path_between("app::shared", "app::leaf_b")
+        .expect("leaf_b");
+    assert_eq!(path, ["app::shared", "app::leaf_b"]);
+    assert_eq!((edges.len(), edges[0].to.as_str()), (1, "app::leaf_b"));
+    assert_eq!(
+        view.path_between("app::shared", "app::shared"),
+        Some((vec!["app::shared"], vec![]))
+    );
+    assert_eq!(
+        view.path_between("app::leaf_a", "app::root")
+            .map(|(p, _)| p),
+        None
+    );
+    assert_eq!(
+        view.path_between("app::missing", "app::root")
+            .map(|(p, _)| p),
+        None
+    );
 }
 
 #[test]

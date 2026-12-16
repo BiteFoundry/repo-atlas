@@ -1,14 +1,36 @@
-use crate::parse::{Call, Tu};
+use crate::parse::{At, Call, Tu, intersect_guards, join_guards};
 use crate::placement::Placed;
 use crate::template_context::resolve_template_contexts;
 use crate::{BuildReport, Merged, Near, parse, pick_definition, poly, tests_api, tpl_inst};
 use atlas_model::schema::{CallSite, Confidence, Edge, EdgeContext, EdgeKind};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// Orders an edge's call sites by position and keeps one per position: the deepest in loops.
-pub(super) fn merge_call_sites(v: &mut Vec<CallSite>) {
-    v.sort_by_key(|c| (c.line, c.col, std::cmp::Reverse(c.loop_depth)));
-    v.dedup_by_key(|c| (c.line, c.col));
+/// Orders an edge's call sites by position and keeps one per position: the deepest in loops,
+/// guarded by what the calls there share.
+pub(super) fn merge_call_sites(mut v: Vec<(CallSite, Vec<String>)>) -> Vec<CallSite> {
+    v.sort_by_key(|(c, _)| (c.line, c.col, std::cmp::Reverse(c.loop_depth)));
+    v.dedup_by(|(c, g), (kept, kept_g)| {
+        let same = (c.line, c.col) == (kept.line, kept.col);
+        if same {
+            intersect_guards(kept_g, g);
+        }
+        same
+    });
+    (v.into_iter())
+        .map(|(c, g)| CallSite {
+            cond: join_guards(&g),
+            ..c
+        })
+        .collect()
+}
+
+/// A function's calls that make no graph edge, by place.
+#[derive(Default)]
+pub(super) struct Unreached {
+    /// calls to repository functions without a graph definition: (place, callee)
+    pub(super) unindexed: BTreeSet<(At, String)>,
+    /// virtual calls to methods outside that no repository override in the graph takes
+    pub(super) external: BTreeSet<At>,
 }
 
 /// One edge out of a function before the edge list: where it goes and how.
@@ -21,6 +43,8 @@ pub(super) struct Site {
     pub(super) via: Option<String>,
     pub(super) macro_name: Option<String>,
     pub(super) loop_depth: u32,
+    /// the branch guards around the call (`Call::cond`)
+    pub(super) cond: Vec<String>,
 }
 
 /// The edges each function's calls make, per-edge context transition rules for specialized
@@ -38,6 +62,7 @@ pub(super) fn direct_sites(
     Vec<Vec<Site>>,
     Vec<u64>,
     HashMap<(usize, usize), Vec<EdgeContext>>,
+    Vec<Unreached>,
 ) {
     let merged = p.merged;
     let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -79,7 +104,9 @@ pub(super) fn direct_sites(
         pick_definition(by_usr.get(usr)?, &near, linked, file, units, owners)
     };
     let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
+    let mut unreached: Vec<Unreached> = (0..merged.len()).map(|_| Unreached::default()).collect();
     let mut call_sites = vec![0u64; merged.len()];
+    let graph_of = |i: usize| c2.graph(i);
     for (from, m) in merged.iter().enumerate() {
         // a graph function's calls are those production units show; a test's, every one
         let graph = c2.graph(from);
@@ -97,11 +124,12 @@ pub(super) fn direct_sites(
             pick: &pick,
             overrides_of: &overrides_of,
             origins: &origins,
+            graph_of: &graph_of,
         };
         caller.calls(
             m,
             &template_args[usize::from(!graph)],
-            &mut out[from],
+            (&mut out[from], &mut unreached[from]),
             &mut call_sites,
         );
         caller.destructors(m, &mut out[from], base_cleanups);
@@ -109,7 +137,7 @@ pub(super) fn direct_sites(
 
     // Specialized template receiver bindings and per-caller call-context rules (RCA 6).
     let edge_ctxs = resolve_template_contexts(p, &pick, &prod_overrides, c2, &mut out);
-    (out, call_sites, edge_ctxs)
+    (out, call_sites, edge_ctxs, unreached)
 }
 
 /// Base method → the methods overriding it, directly or through others.
@@ -151,6 +179,7 @@ struct Caller<'a> {
     pick: &'a dyn Fn(&str, usize, usize) -> Option<usize>,
     overrides_of: &'a dyn Fn(&str) -> &'a [&'a str],
     origins: &'a poly::Origins<'a>,
+    graph_of: &'a dyn Fn(usize) -> bool,
 }
 
 impl<'a> Caller<'a> {
@@ -158,7 +187,7 @@ impl<'a> Caller<'a> {
         &self,
         m: &'a Merged,
         template_args: &tpl_inst::Observed,
-        out: &mut Vec<Site>,
+        (out, unreached): (&mut Vec<Site>, &mut Unreached),
         call_sites: &mut [u64],
     ) {
         let Self {
@@ -168,6 +197,7 @@ impl<'a> Caller<'a> {
             pick,
             overrides_of,
             origins,
+            ..
         } = *self;
         for (c, unit) in &m.calls {
             if (graph && test[*unit])
@@ -206,6 +236,7 @@ impl<'a> Caller<'a> {
                     via: None,
                     macro_name: c.macro_name.clone(),
                     loop_depth: c.loop_depth,
+                    cond: c.cond.clone(),
                 });
                 // hubs count `call` edges, as Rust's do
                 if !dynamic {
@@ -213,6 +244,27 @@ impl<'a> Caller<'a> {
                 }
             }
             self.overrides(c, *unit, overrides, admits, out);
+            self.unreached(c, *unit, overrides, unreached);
+        }
+    }
+
+    /// Counts a call that reaches no graph function: neither the callee nor, for a virtual
+    /// call, an override is defined in the graph. One RTA or a context pruned is reached.
+    fn unreached(&self, c: &Call, unit: usize, overrides: &[&str], unreached: &mut Unreached) {
+        let Self {
+            from,
+            pick,
+            graph_of,
+            ..
+        } = *self;
+        let picks = |usr: &str| pick(usr, from, unit).is_some_and(|to| to == from || graph_of(to));
+        if c.inferred || c.generated || picks(&c.usr) || overrides.iter().any(|o| picks(o)) {
+            return;
+        }
+        if c.external {
+            unreached.external.insert(c.at);
+        } else {
+            unreached.unindexed.insert((c.at, c.usr.clone()));
         }
     }
 
@@ -241,6 +293,7 @@ impl<'a> Caller<'a> {
                     via: None,
                     macro_name: None,
                     loop_depth: c.loop_depth,
+                    cond: c.cond.clone(),
                 });
             }
         }
@@ -259,6 +312,7 @@ impl<'a> Caller<'a> {
             pick,
             overrides_of,
             origins,
+            ..
         } = *self;
         // Implicit scope-exit destructors for automatic-storage objects whose construction can
         // complete; a polymorphic handle's dispatches on the classes its slot receives.
@@ -294,6 +348,7 @@ impl<'a> Caller<'a> {
                         via: Some("implicit dtor".to_string()),
                         macro_name: None,
                         loop_depth: 0,
+                        cond: Vec::new(),
                     };
                     if dtor.base_cleanup {
                         base_cleanups.push((from, site));
@@ -309,20 +364,31 @@ impl<'a> Caller<'a> {
 struct Positions<'a> {
     sites: HashMap<usize, Vec<CallSite>>,
     macros: HashMap<usize, (u32, u32, &'a str)>,
+    /// the guards every call to a function shares
+    conds: HashMap<usize, Vec<String>>,
 }
 
 fn positions(list: &[Site]) -> Positions<'_> {
-    let mut sites_by_to: HashMap<usize, Vec<CallSite>> = HashMap::new();
+    let mut sites_by_to: HashMap<usize, Vec<(CallSite, Vec<String>)>> = HashMap::new();
     let mut macro_by_to: HashMap<usize, (u32, u32, &str)> = HashMap::new();
+    let mut conds: HashMap<usize, Vec<String>> = HashMap::new();
     for s in list {
+        (conds.entry(s.to))
+            .and_modify(|g| intersect_guards(g, &s.cond))
+            .or_insert_with(|| s.cond.clone());
         if let Some(a) = s.at
             && a.line > 0
         {
-            sites_by_to.entry(s.to).or_default().push(CallSite {
+            let site = CallSite {
                 line: a.line,
                 col: (a.col > 0).then_some(a.col),
                 loop_depth: (s.loop_depth > 0).then_some(s.loop_depth),
-            });
+                cond: None,
+            };
+            sites_by_to
+                .entry(s.to)
+                .or_default()
+                .push((site, s.cond.clone()));
         }
         if s.kind == EdgeKind::Call
             && !s.inferred
@@ -339,12 +405,12 @@ fn positions(list: &[Site]) -> Positions<'_> {
                 .or_insert((pos.0, pos.1, name));
         }
     }
-    for v in sites_by_to.values_mut() {
-        merge_call_sites(v);
-    }
     Positions {
-        sites: sites_by_to,
+        sites: (sites_by_to.into_iter())
+            .map(|(to, v)| (to, merge_call_sites(v)))
+            .collect(),
         macros: macro_by_to,
+        conds,
     }
 }
 
@@ -379,6 +445,7 @@ pub(super) fn edge_list(
         let Positions {
             sites: mut sites_by_to,
             macros: macro_by_to,
+            conds,
         } = positions(list);
         for s in list {
             let s = if matches!(s.kind, EdgeKind::Call | EdgeKind::Dyn) {
@@ -407,7 +474,7 @@ pub(super) fn edge_list(
                 from: ids[from].clone(),
                 to: ids[s.to].clone(),
                 kind: s.kind,
-                cond: None,
+                cond: conds.get(&s.to).and_then(|g| join_guards(g)),
                 via,
                 conf: inferred.then_some(Confidence::Inferred),
                 ctx,

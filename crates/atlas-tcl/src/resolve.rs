@@ -198,6 +198,8 @@ impl Graph {
             end_line: None,
             unresolved_calls: None,
             indirect_calls: None,
+            unindexed_calls: None,
+            external_calls: None,
             meta: None,
             partial: None,
             sem_hash: None,

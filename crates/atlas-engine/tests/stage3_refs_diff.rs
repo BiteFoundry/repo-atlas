@@ -6,7 +6,7 @@ use atlas_engine::{
     graph_diff, refs,
 };
 use atlas_model::Atlas;
-use atlas_model::schema::{RefIndex, RefKind, RefSymbol, RefUse};
+use atlas_model::schema::{REF_MAY_WRITE, REF_READ, RefIndex, RefKind, RefSymbol, RefUse};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
@@ -90,9 +90,17 @@ fn sample() -> Atlas {
 }
 
 fn ask(a: &Atlas, target: &str, kind: Option<RefKind>, access: RefAccessFilter) -> RefsResult {
+    let opts = RefsOptions {
+        kind,
+        access,
+        file_prefix: None,
+    };
+    ask_with(a, target, &opts)
+}
+
+fn ask_with(a: &Atlas, target: &str, opts: &RefsOptions) -> RefsResult {
     let engine = Engine::new(a).expect("engine");
-    let opts = RefsOptions { kind, access };
-    refs(a, &engine.view(0), &build_refs_index(a), target, &opts)
+    refs(a, &engine.view(0), &build_refs_index(a), target, opts)
 }
 
 fn rows(r: &RefsResult) -> Vec<&str> {
@@ -127,7 +135,7 @@ fn a_symbol_key_a_qualified_name_and_a_unique_bare_name_find_the_symbol() {
         json!({
             "hasRefs": true, "found": true,
             "target": {"symbol": "c:@S@Conn@FI@state", "name": "Conn::state", "kind": "field", "file": "inc/s.h", "line": 1},
-            "counts": {"total": 4, "reads": 3, "writes": 2},
+            "counts": {"total": 4, "reads": 3, "writes": 2, "mayWrites": 0},
             "rows": [
                 {"id": "same", "name": "same", "file": "src/a.cc", "line": 10, "crate": "core", "access": ["read", "write"], "sites": [12]},
                 {"id": "top", "name": "top", "file": "src/a.cc", "line": 10, "crate": "core", "access": ["read"], "sites": [11]},
@@ -203,13 +211,69 @@ fn the_access_filter_keeps_readers_or_writers_and_the_counts_stay() {
 }
 
 #[test]
+fn may_write_is_its_own_access_and_no_confirmed_write() {
+    let mut a = sample();
+    // `top` passes `g_flag`'s address on to a non-const pointer; `zed` reads it and does the same
+    let uses = &mut a.refs.as_mut().expect("refs").by_fn;
+    uses.get_mut("top").expect("top")[1].access = REF_MAY_WRITE;
+    uses.get_mut("zed").expect("zed").push(RefUse {
+        sym: 1,
+        access: REF_READ | REF_MAY_WRITE,
+        lines: vec![9],
+    });
+    let all = ask(&a, "g_flag", None, RefAccessFilter::All);
+    assert_eq!(rows(&all), ["top", "zed"]);
+    let access: Vec<&[&str]> = all.rows.iter().map(|r| r.access.as_slice()).collect();
+    assert_eq!(access, [&["may_write"][..], &["read", "may_write"]]);
+    assert_eq!(
+        serde_json::to_value(&all.counts).expect("json"),
+        json!({"total": 2, "reads": 1, "writes": 0, "mayWrites": 2})
+    );
+    let may = ask(&a, "g_flag", None, RefAccessFilter::MayWrite);
+    assert_eq!((rows(&may), may.counts.may_writes), (vec!["top", "zed"], 2));
+    assert!(
+        ask(&a, "g_flag", None, RefAccessFilter::Write)
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        rows(&ask(&a, "g_flag", None, RefAccessFilter::Read)),
+        ["zed"]
+    );
+    assert_eq!(
+        RefAccessFilter::parse("may_write"),
+        Some(RefAccessFilter::MayWrite)
+    );
+    assert_eq!(RefAccessFilter::MayWrite.as_str(), "may_write");
+}
+
+#[test]
+fn file_prefix_keeps_rows_and_counts_under_that_path() {
+    let a = sample();
+    let opts = |access, prefix: &str| RefsOptions {
+        kind: None,
+        access,
+        file_prefix: Some(prefix.into()),
+    };
+    let r = ask_with(&a, "Conn::state", &opts(RefAccessFilter::All, "src/b"));
+    assert_eq!(rows(&r), ["zed"]);
+    assert_eq!((r.counts.total, r.counts.reads, r.counts.writes), (1, 1, 0));
+    // the prefix applies before the access filter: counts are those under the prefix
+    let r = ask_with(&a, "Conn::state", &opts(RefAccessFilter::Write, "src/a"));
+    assert_eq!(rows(&r), ["same", "mid"]);
+    assert_eq!((r.counts.total, r.counts.reads, r.counts.writes), (2, 2, 2));
+    let r = ask_with(&a, "Conn::state", &opts(RefAccessFilter::All, "lib/"));
+    assert_eq!((r.found, r.rows.len(), r.counts.reads), (true, 0, 0));
+}
+
+#[test]
 fn an_atlas_without_refs_says_so() {
     let a = atlas(&[("f", "src/a.cc", 1, "h", None, None)]);
     let r = ask(&a, "anything", None, RefAccessFilter::All);
     assert_eq!(r, RefsResult::default());
     assert_eq!(
         serde_json::to_value(&r).expect("json"),
-        json!({"hasRefs": false, "found": false, "counts": {"total": 0, "reads": 0, "writes": 0}, "rows": []})
+        json!({"hasRefs": false, "found": false, "counts": {"total": 0, "reads": 0, "writes": 0, "mayWrites": 0}, "rows": []})
     );
     assert!(build_refs_index(&a).by_sym.is_empty());
 }
