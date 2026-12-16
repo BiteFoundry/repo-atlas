@@ -105,6 +105,8 @@ fn outside(b: &Built, name: &str) -> (Option<u32>, Option<u32>) {
 
 const MODEL_CPP: &str = r#"#include <stdlib.h>
 #define IF_ON(x) if (x) a(); else b();
+#define IF_ONLY(x) if (x) a();
+#define IF_AND2(x) if ((x) && ready) a();
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #define GUARD if (ready) a();
 void a() {} void b() {} void c() {} void d() {} void e() {} void f() {}
@@ -142,6 +144,8 @@ int get_model_change(bool is_lite, bool has_user_param, bool override_on, bool p
     int v[2] = {k, x};
     if (k == 8) qsort(v, 2, sizeof(int), by_value);
     if (unlikely(x > 5)) b();
+    IF_ONLY(x == 4)
+    IF_AND2(x == 6)
     GUARD
     return r;
 }
@@ -176,16 +180,31 @@ fn vfp_and_model_change_calls_carry_their_branch_guards() {
         None,
         "init statements are unguarded"
     );
+    // pre-LLVM 19 libclang collapses macro-body `Stmt` spelling locations onto the invocation,
+    // so `if`/`else` inside `IF_ON` cannot be separated from `if (init; cond)` and stays unguarded
+    let clang_major: u32 = atlas_cpp::libclang_version()
+        .unwrap()
+        .split_whitespace()
+        .find_map(|w| {
+            w.split('.')
+                .next()?
+                .parse::<u32>()
+                .ok()
+                .filter(|_| w.contains('.'))
+        })
+        .unwrap();
+    let (want_on, want_off) = if clang_major >= 19 {
+        (Some("[x == 3]"), Some("[!(x == 3)]"))
+    } else {
+        (None, None)
+    };
     let a = conds(&b, g, "a");
     assert_eq!(
         a.1,
-        [Some("[x == 3]"), None],
-        "GUARD's own condition is left out"
+        [want_on, Some("[x == 4]"), None, None],
+        "IF_AND2 and GUARD's own conditions are left out"
     );
-    assert_eq!(
-        conds(&b, g, "b").1,
-        [Some("[!(x == 3)]"), Some("[unlikely(x > 5)]")]
-    );
+    assert_eq!(conds(&b, g, "b").1, [want_off, Some("[unlikely(x > 5)]")]);
     assert_eq!(conds(&b, g, "c").0, Some("[k in {1, 2}]"));
     assert_eq!(
         conds(&b, g, "d").0,
