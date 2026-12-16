@@ -2,6 +2,38 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.12 (2026-12-16)
+
+대규모 부분 색인 C/C++ 저장소에서의 에이전트 조사 흐름을 개선한 릴리스. 두 함수 간 최단 경로와 정적 분기 조건(`atlas_path`), 저장소 내부 미색인·외부 호출 분리 집계, `atlas_refs`의 `write`/`may_write` 구분, `mcp --repo` 파일 단위 `freshness`, `atlas_trace` 일괄 조회·필터·`compact` 모드를 추가했다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` 유지. 선택 필드 4개(`Atlas.fileHashes`, `Function.unindexedCalls`, `Function.externalCalls`, `CallSite.cond`)와 `RefUse.access` 비트 `4`(`may_write`, 유효 범위 `0..=7`), `AtlasDelta.fileHashes` 추가. 이 필드가 없는 기존 데이터는 그대로 읽히고, 새 필드가 들어 있는 데이터·delta를 읽으려면 **`v0.3.12` 이상**이 필요함(`viewer/dist/atlas.wasm`도 함께 재빌드됨)
+- **파싱 캐시**: `repo-atlas-cpp-cache/20` → **`repo-atlas-cpp-cache/21`**로 올림(`Call.cond`/`external`/`generated`, `Def.cond_at`/`external_at`, `may_write` 반영). 업그레이드 직후 첫 C/C++ 빌드는 기존 캐시를 다시 파싱함
+- **묶은 형식(`packed`)**: 판 **4 유지**(`fileHashes`, `unindexedCalls`, `externalCalls`는 뷰어 미사용 메타데이터로 패킹 시 제외)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.2.0` (ABI v2) 변경 없음
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.12`**으로 동기화
+
+### 주요 변경 사항
+
+- **`atlas_path` 및 C/C++ 정적 분기 조건 (`crates/atlas-cpp/src/parse/conds.rs`, `atlas-engine`, `atlas-cli`)**:
+  - 11번째 읽기 전용 MCP 도구 `atlas_path(from, to, direct_only?, compact?)` 추가(`View::path_between`으로 호출 문맥 `ctx` 포함 최단 경로 반환, `conditionKind: "static_syntax"`, `conditions[]`에 엣지 공통 조건 `all_sites`와 지점 고유 조건 `site`를 함께 표시)
+  - C/C++ 호출 수집을 AST 재귀 순회로 전환해 `if`/`else`/`else if`(C++17 초기화 문과 조건 `VarDecl` 포함), `switch`/`case`(중첩 레이블·fallthrough·GNU 범위·`default`), `?:`의 가드를 `CallSite.cond`와 `Edge.cond`(지점·TU 순서 독립 교집합)에 기록하고 위치 있는 간접/콜백 호출에도 `cond_at`으로 전파
+  - `--no-code`에서도 기존 Rust 동작과 동일하게 엣지·지점의 `cond` 문자열은 유지
+- **미색인·외부 호출 분리 집계 및 완전성 (`crates/atlas-cpp`, `crates/atlas-cli`)**:
+  - `Function.unindexedCalls`(저장소 내부 선언이지만 그래프 엣지가 없는 호출, 자기 호출·컴파일러 기본/내장 함수·`mono_ir` 복원 지점·테스트 TU 제외)와 `Function.externalCalls`(저장소 밖 선언 호출, 저장소 내 재정의로 풀린 외부 가상 호출·테스트 TU 제외) 추가
+  - `completeness`가 `unresolvedCalls`, `indirectCalls`, `unindexedCalls` 셋을 모두 보도록 갱신(`externalCalls`는 별도 집계). `atlas_trace`의 `outbound`, `direction: "inbound"` 시 `target.outboundCompleteness`, `atlas_path`의 `steps`, 일괄 조회의 `targets`·`neighbor`에 불완전성 정보를 일관되게 노출
+- **`atlas_refs` `write` vs `may_write` 구분 (`crates/atlas-cpp/src/refs.rs`, `atlas-engine`, `atlas-cli`, `atlas-harness`)**:
+  - 직접 대입·복합 대입·증감·오버로드된 멤버 대입/증감 연산자는 `write`(`read|write`)로 유지하고, non-`const` `T*`/`T&` 인자 전달과 `&x`는 `may_write`(비트 `4`)로 분리. `const T*`/`const T&` 인자(`peek(&g)`)는 `read`로 유지하고 `const_cast`를 통과시켜 처리
+  - `atlas_refs`에 `access: "may_write"`, `counts.mayWrites`, `file_prefix` 추가(`atlas_smells`의 `global_state`는 확정 쓰기 `2`만 유지)
+- **`mcp --repo` 파일 단위 `freshness` 및 tip 스냅샷 정렬 (`crates/atlas-common`, `atlas-cpp`, `atlas-engine`, `atlas-cli`)**:
+  - `SourceReader::finish_with_digests`로 C/C++ 빌드가 실제 읽은 바이트의 SHA-256 앞 32자(`fileHashes`)를 기록(읽기 중 변경 시 `None`, `--include-root` 접두어 제외)
+  - `history::extend_with_tip_tests`가 `fileHashes`·`refs`·`compileConfig`를 마지막 커밋 기준으로 갱신하고, `AtlasDelta`의 비교·적용을 tip 스냅샷 기준으로 정렬
+  - `repo-atlas mcp --repo <dir>` 추가: 시작 시 경로를 정규화하고, `atlas_search`·`atlas_trace`·`atlas_path`·`atlas_symbol`·`atlas_refs` 응답에서 호출 단위 중복 제거(`seen`)로 `unchanged` / `modified` / `unknown` 표시(`Component::Normal` + canonical 루트 경계 검사로 `..`·절대경로·symlink/junction 탈출 차단)
+- **`atlas_trace` 일괄 조회·필터·`compact` 모드 (`crates/atlas-cli/src/mcp/tools/trace.rs`, `page.rs`, `docs/`)**:
+  - `targets`(이웃별 그룹화 `mode: "batch_neighbors"`, `viaTargets`, `notFound`, `hasIncomplete`, 엣지에서 이웃 끝만 생략해 대상 끝 유지), `direction`(`both`/`inbound`/`outbound`), `file_prefix`, `compact: true`(완전성·카운트·`freshness`·`cond`·`sites[].line`/`cond`는 항상 보존) 추가
+  - `docs/DATA-SCHEMA.md`, `docs/skills/repo-atlas/SKILL.md`, `README.md`, `npm/repo-atlas/README.md`, MCP `initialize` `instructions` 갱신
+
 ## v0.3.11 (2026-12-14)
 
 번들 `libatlas_clang` ABI v2(`@bitefoundry/repo-atlas-clang-*@0.2.0`)에서 프로젝트 PCH 환경의 인라인·템플릿 `UnitIr` 누락을 수정하고, 기본 `build`에 무손실 재귀 선두 접두어 PCH를, 대규모 C/C++ 저장소용 opt-in `--fast-pch` 클러스터 PCH를 추가한 릴리스.
