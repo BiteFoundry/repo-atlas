@@ -14,6 +14,7 @@ mod tests;
 pub use args::{
     Syntax, command_syntax, expand_response_files, is_msvc, split_command, split_windows,
 };
+pub(crate) use file_api::SharedFileApi;
 pub use file_api::{Target, file_api_targets, file_api_targets_with};
 pub use msvc::msvc_to_clang;
 pub(crate) use read::{extract_output, map_arg_paths};
@@ -90,10 +91,15 @@ pub fn build_dir(dir: &Path, given: Option<&Path>) -> anyhow::Result<PathBuf> {
     if let Some(g) = given {
         return Ok(g.to_path_buf());
     }
+    let h = path_hash(dir)?;
+    Ok(std::env::temp_dir().join(format!("repo-atlas-cmake-{h:016x}")))
+}
+
+fn path_hash(p: &Path) -> std::io::Result<u64> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::path::absolute(dir)?.hash(&mut h);
-    Ok(std::env::temp_dir().join(format!("repo-atlas-cmake-{:016x}", h.finish())))
+    std::path::absolute(p)?.hash(&mut h);
+    Ok(h.finish())
 }
 
 /// Runs `cmake -S dir -B build -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON` (configure only, no
@@ -179,8 +185,9 @@ pub fn cache_options(build: &Path) -> Vec<String> {
 
 /// The CMake targets for compile commands repo-atlas did not make (C3-2): the File API reply
 /// in their folder when CMake wrote one, else a configure-only run of the repository's
-/// `CMakeLists.txt` into a new temporary folder, with the options of the build folder's
-/// `CMakeCache.txt` and `extra` (atlas.toml `[cpp] cmake_args`). The folder is removed after.
+/// `CMakeLists.txt` into a temporary folder of these compile commands next to [`build_dir`]'s, with
+/// the options of the build folder's `CMakeCache.txt` and `extra` (atlas.toml `[cpp] cmake_args`).
+/// The folder stays for the next run's configure.
 /// `Ok(None)`: not a CMake repository. `Err`: the configure failed (why).
 pub fn targets_for(
     root: &Path,
@@ -188,28 +195,41 @@ pub fn targets_for(
     extra: &[String],
 ) -> Result<Option<(Vec<Target>, &'static str)>, String> {
     let build = cc.parent().unwrap_or(Path::new("."));
-    if let Some(list) = file_api_targets(build).map_err(|e| format!("{e:#}"))?
-        && !list.is_empty()
-    {
-        return Ok(Some((list, "cmake")));
+    let api = SharedFileApi::read(build).map_err(|e| format!("{e:#}"))?;
+    targets_for_with_api(root, cc, extra, api.as_ref())
+}
+
+/// [`targets_for`] reusing an already-parsed [`SharedFileApi`] next to `cc`.
+pub(crate) fn targets_for_with_api(
+    root: &Path,
+    cc: &Path,
+    extra: &[String],
+    api: Option<&SharedFileApi>,
+) -> Result<Option<(Vec<Target>, &'static str)>, String> {
+    let build = cc.parent().unwrap_or(Path::new("."));
+    if let Some(api) = api {
+        let list = api.targets(false).map_err(|e| format!("{e:#}"))?;
+        if !list.is_empty() {
+            return Ok(Some((list, "cmake")));
+        }
     }
     if !root.join("CMakeLists.txt").is_file() {
         return Ok(None);
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = std::env::temp_dir().join(format!(
-        "repo-atlas-cmake-targets-{}-{nanos}",
-        std::process::id()
+    let mut dir = build_dir(root, None)
+        .map_err(|e| format!("{e:#}"))?
+        .into_os_string();
+    dir.push(format!(
+        "-targets-{:016x}",
+        path_hash(cc).map_err(|e| e.to_string())?
     ));
+    let dir = PathBuf::from(dir);
     let mut args = cache_options(build);
     args.extend(extra.iter().cloned());
-    let got = cmake_configure(root, &tmp, &args)
-        .and_then(|_| file_api_targets(&tmp))
-        .map_err(|e| format!("{e:#}"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    match got? {
+    let got = cmake_configure(root, &dir, &args)
+        .and_then(|_| file_api_targets(&dir))
+        .map_err(|e| format!("{e:#}"))?;
+    match got {
         Some(list) if !list.is_empty() => Ok(Some((list, "cmake-configure"))),
         _ => Err("cmake configure가 File API 응답을 쓰지 않음".into()),
     }

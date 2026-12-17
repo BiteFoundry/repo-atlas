@@ -63,7 +63,7 @@ fn add_flow(
 ) {
     let mut overrides = Vec::new();
     if let Some((u, i)) = &f.virt {
-        overrides.extend(ix.overrides(u).into_iter().map(|o| format!("p:{o}#{i}")));
+        overrides.extend(ix.overrides(u).iter().map(|o| format!("p:{o}#{i}")));
     }
     let destinations = std::iter::once(&f.to).chain(&overrides);
     for v in &f.from {
@@ -101,7 +101,7 @@ fn sources(ix: &Index, v: &Val) -> Vec<String> {
         Val::Ret { usr, dynamic } => {
             let mut ks = vec![format!("r:{usr}")];
             if *dynamic {
-                ks.extend(ix.overrides(usr).into_iter().map(|o| format!("r:{o}")));
+                ks.extend(ix.overrides(usr).iter().map(|o| format!("r:{o}")));
             }
             ks
         }
@@ -114,7 +114,10 @@ fn sources(ix: &Index, v: &Val) -> Vec<String> {
 pub(super) fn fixpoint(held: &mut HashMap<String, Held>, next: &Next, mut work: Vec<String>) {
     // One source may have acquired many new parameter destinations this round.
     dedup(&mut work);
+    // a slot waiting already takes what it gained since when its turn comes
+    let mut queued: HashSet<String> = work.iter().cloned().collect();
     while let Some(k) = work.pop() {
+        queued.remove(&k);
         let Some(src) = held.get(&k).cloned() else {
             continue;
         };
@@ -122,7 +125,7 @@ pub(super) fn fixpoint(held: &mut HashMap<String, Held>, next: &Next, mut work: 
             let dst = held.entry(t.clone()).or_default();
             let before = dst.len();
             dst.extend(src.iter().cloned());
-            if dst.len() > before {
+            if dst.len() > before && queued.insert(t.clone()) {
                 work.push(t.clone());
             }
         }

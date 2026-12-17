@@ -84,15 +84,23 @@ pub(super) fn direct_sites(
     };
     let template_args = [args(false), args(true)];
     // the definition a call names; a header's is owned by the targets of the units reading it
-    let owners = |i: usize| {
-        let mut t: Vec<usize> = (merged[i].units.iter())
-            .flat_map(|&u| p.unit_owners[u].iter().copied())
-            .collect();
-        if t.is_empty() {
-            t.push(p.target_of[i]);
-        }
-        t
-    };
+    // (only one of several definitions of a USR is picked)
+    let owners_of: HashMap<usize, Vec<usize>> = (by_usr.values())
+        .filter(|list| list.len() > 1)
+        .flatten()
+        .map(|&i| {
+            let mut t: Vec<usize> = (merged[i].units.iter())
+                .flat_map(|&u| p.unit_owners[u].iter().copied())
+                .collect();
+            t.sort_unstable();
+            t.dedup();
+            if t.is_empty() {
+                t.push(p.target_of[i]);
+            }
+            (i, t)
+        })
+        .collect();
+    let owners = |i: usize| owners_of[&i].clone();
     let pick = |usr: &str, from: usize, unit: usize| -> Option<usize> {
         let near = Near {
             file: Some(&merged[from].def.file),

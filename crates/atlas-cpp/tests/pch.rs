@@ -15,11 +15,14 @@ fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
             flate2::read::GzDecoder::new(file)
                 .read_to_string(&mut data)
                 .unwrap();
-            let entry: Value = serde_json::from_str(&data).unwrap();
-            let mut variant = entry["variants"][0].clone();
-            let tu: Value = serde_json::from_str(variant["tu"].as_str().unwrap()).unwrap();
+            // the variants on the first line, then the newest one's unit
+            let mut lines = data.lines();
+            let metas: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            let tu: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
             let unit = tu["file"].as_str().unwrap().to_owned();
-            variant["tu"] = tu;
+            let meta = &metas[0];
+            let variant =
+                json!({"deps": meta["deps"], "excluded_deps": meta["excluded_deps"], "tu": tu});
             variants.insert(unit, variant);
         }
     }

@@ -1,13 +1,16 @@
 use super::{Case, Input, ProjectTarget, Report, Role};
 use crate::parse::FnKind;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-/// The CMake File API's target with the name of target `t`.
-fn project_target<'a>(i: &Input<'a>, t: usize) -> Option<&'a ProjectTarget> {
-    i.project
-        .targets
-        .iter()
-        .find(|p| p.name == i.targets.list[t].name)
+/// The CMake File API's target with the name of each target.
+fn project_targets<'a>(i: &Input<'a>) -> Vec<Option<&'a ProjectTarget>> {
+    let mut by_name: HashMap<&str, &'a ProjectTarget> = HashMap::new();
+    for p in &i.project.targets {
+        by_name.entry(p.name.as_str()).or_insert(p);
+    }
+    (i.targets.list.iter())
+        .map(|t| by_name.get(t.name.as_str()).copied())
+        .collect()
 }
 
 fn test_owners(i: &Input, cases: &[Case]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
@@ -16,15 +19,11 @@ fn test_owners(i: &Input, cases: &[Case]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     for c in cases {
         has_cases[i.target_of[c.starts[0]]] = true;
     }
-    let run_by_ctest = |t: usize| {
-        project_target(i, t).is_some_and(|p| {
-            i.project
-                .ctests
-                .iter()
-                .any(|c| p.artifacts.contains(&c.program))
-        })
-    };
-    let installed = |t: usize| project_target(i, t).is_some_and(|p| p.installed);
+    let project = project_targets(i);
+    let programs: HashSet<_> = i.project.ctests.iter().map(|c| &c.program).collect();
+    let run_by_ctest =
+        |t: usize| project[t].is_some_and(|p| p.artifacts.iter().any(|a| programs.contains(a)));
+    let installed = |t: usize| project[t].is_some_and(|p| p.installed);
     let test_target: Vec<bool> = (0..ntargets)
         .map(|t| {
             i.project.file_api
@@ -107,26 +106,26 @@ pub(super) fn find_roles(
 /// ctest: a test program without framework tests is one test, from its main; a program that
 /// is not a test (installed) run by ctest is one test whose entry is its main.
 pub(super) fn ctest_cases(i: &Input, has_cases: &[bool], roles: &[Role], cases: &mut Vec<Case>) {
-    let m = i.merged;
-    let ntargets = i.targets.list.len();
-    let main_of = |t: usize| {
-        m.iter().enumerate().position(|(k, x)| {
-            x.def.name == "main"
-                && x.def.scope.is_empty()
-                && x.def.kind == FnKind::Function
-                && i.target_of[k] == t
-        })
-    };
+    let mut mains = HashMap::new();
+    for (k, x) in i.merged.iter().enumerate() {
+        if x.def.name == "main" && x.def.scope.is_empty() && x.def.kind == FnKind::Function {
+            mains.entry(i.target_of[k]).or_insert(k);
+        }
+    }
+    let mut made_by = HashMap::new();
+    for (t, p) in project_targets(i).into_iter().enumerate() {
+        for a in p.iter().flat_map(|p| &p.artifacts) {
+            made_by.entry(a).or_insert(t);
+        }
+    }
     for c in &i.project.ctests {
-        let Some(t) = (0..ntargets)
-            .find(|&t| project_target(i, t).is_some_and(|p| p.artifacts.contains(&c.program)))
-        else {
+        let Some(&t) = made_by.get(&c.program) else {
             continue;
         };
         if has_cases[t] {
             continue;
         }
-        let Some(main) = main_of(t) else { continue };
+        let Some(&main) = mains.get(&t) else { continue };
         cases.push(Case {
             name: c.name.clone(),
             framework: "ctest".into(),

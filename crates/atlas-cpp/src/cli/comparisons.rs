@@ -44,10 +44,7 @@ fn short_range<'tu>(e: &Entity<'tu>) -> Option<clang::source::SourceRange<'tu>> 
         r.get_start().get_file_location(),
         r.get_end().get_file_location(),
     );
-    let same = match (a.file, b.file) {
-        (Some(x), Some(y)) => x.get_path() == y.get_path(),
-        _ => false,
-    };
+    let same = a.file.is_some() && a.file == b.file;
     (same && b.offset >= a.offset && b.offset - a.offset <= LONGEST).then_some(r)
 }
 
@@ -67,22 +64,20 @@ fn tokens(e: &Entity) -> Vec<(u32, String)> {
         .collect()
 }
 
-/// The binary operator's spelling: the first operator token after its left side.
+/// The binary operator's spelling, when it is written between its sides in one file (not in a
+/// macro's body).
 pub(super) fn op_of(e: &Entity) -> Option<String> {
-    let kids = e.get_children();
-    let lhs = kids.first()?;
-    let lhs_end = lhs.get_range()?.get_end().get_file_location().offset;
-    let ops = [
+    const OPS: [&str; 19] = [
         "==", "!=", "&&", "||", "<", ">", "<=", ">=", "=", "+", "-", "*", "/", "%", "&", "|", "^",
         "<<", ">>",
     ];
-    // Spell only the tokens after the left side: in a macro the range is lexed from its definition.
-    let toks = short_range(e)?.tokenize();
-    let i = toks.partition_point(|t| t.get_location().get_file_location().offset < lhs_end);
-    toks[i..]
-        .iter()
-        .map(|t| t.get_spelling())
-        .find(|s| ops.contains(&s.as_str()))
+    let kids = e.get_children();
+    let a = kids.first()?.get_range()?.get_end().get_file_location();
+    let b = kids.get(1)?.get_range()?.get_start().get_file_location();
+    if a.file.is_none() || a.file != b.file || a.offset >= b.offset {
+        return None;
+    }
+    crate::indirect::binop_kids(e, &kids).filter(|op| OPS.contains(&op.as_str()))
 }
 
 fn first_token(e: &Entity) -> Option<String> {
@@ -400,35 +395,26 @@ pub(super) fn if_parts<'tu>(
 
 /// A condition that checks how many words there are: `argc >= 1`, `!args.empty()`.
 pub(super) fn is_count_check(cond: &Entity, params: &[Entity]) -> bool {
-    // the names first; the tokens only for a condition that reads a parameter or calls `empty`
-    let mut named = false;
+    let relational = |c: &Entity| {
+        c.get_kind() == EntityKind::BinaryOperator
+            && matches!(op_of(c).as_deref(), Some("<" | ">" | "<=" | ">="))
+    };
+    // under the condition: an `empty` or `size` member, a parameter (or `argc`), a name
+    // `empty` or `size`, a comparison of sizes
+    let (mut member, mut param, mut name, mut compares) = (false, false, false, relational(cond));
     cond.visit_children(|c, _| {
-        let hit = match c.get_kind() {
-            EntityKind::DeclRefExpr => c
-                .get_reference()
-                .is_some_and(|r| params.contains(&r) || r.get_name().as_deref() == Some("argc")),
-            EntityKind::MemberRefExpr => {
-                matches!(c.get_name().as_deref(), Some("empty" | "size"))
+        let count = || matches!(c.get_name().as_deref(), Some("empty" | "size"));
+        match c.get_kind() {
+            EntityKind::MemberRefExpr => member |= count(),
+            EntityKind::DeclRefExpr => {
+                param |= c.get_reference().is_some_and(|r| {
+                    params.contains(&r) || r.get_name().as_deref() == Some("argc")
+                });
+                name |= count();
             }
-            _ => false,
-        };
-        named |= hit;
-        if hit {
-            clang::EntityVisitResult::Break
-        } else {
-            clang::EntityVisitResult::Recurse
+            _ => compares |= relational(&c),
         }
+        clang::EntityVisitResult::Recurse
     });
-    if !named {
-        return false;
-    }
-    let tokens: Vec<String> = tokens(cond).into_iter().map(|(_, s)| s).collect();
-    if tokens.iter().any(|t| t == "empty" || t == "size") {
-        return true;
-    }
-    let relational = tokens
-        .iter()
-        .any(|t| matches!(t.as_str(), "<" | ">" | "<=" | ">="));
-    let names: Vec<String> = params.iter().filter_map(|p| p.get_name()).collect();
-    relational && tokens.iter().any(|t| t == "argc" || names.contains(t))
+    member || param && (name || compares)
 }

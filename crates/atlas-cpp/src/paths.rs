@@ -4,22 +4,22 @@
 //!
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 /// `std::fs::canonicalize`, without the `\\?\` prefix Windows puts on the result when the plain
 /// form means the same file (`\\?\C:\x` is `C:\x`, `\\?\UNC\srv\share\x` is `\\srv\share\x`).
 /// libclang and CMake write the plain form. Unbuilt files still need stable comparison keys.
 pub fn canonical(p: &Path) -> PathBuf {
-    static PATHS: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
-    let mut paths = PATHS.get_or_init(Mutex::default).lock().unwrap();
-    if let Some(path) = paths.get(p) {
+    static PATHS: OnceLock<RwLock<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let paths = PATHS.get_or_init(RwLock::default);
+    if let Some(path) = paths.read().unwrap().get(p) {
         return path.clone();
     }
+    // the file system is asked without the lock, so other threads go on
     match std::fs::canonicalize(p) {
         Ok(c) => {
-            let path = simplify(c);
-            paths.insert(p.to_owned(), path.clone());
-            path
+            let mut paths = paths.write().unwrap();
+            paths.entry(p.to_owned()).or_insert(simplify(c)).clone()
         }
         // not remembered: a file or link made later gets its own answer then
         Err(_) => absolute_lexical(p),

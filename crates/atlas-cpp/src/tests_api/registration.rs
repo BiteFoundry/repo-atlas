@@ -1,6 +1,7 @@
 use super::{Case, Class, MacroVar, Reg, Report};
 use crate::Merged;
-use crate::parse::FnKind;
+use crate::parse::{Def, FnKind};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// Finds merged functions by USR, by the class they are members of, and test bodies.
@@ -8,15 +9,50 @@ pub(super) struct Lookup<'a> {
     m: &'a [Merged],
     pub(super) by_usr: HashMap<&'a str, Vec<usize>>,
     classes: &'a HashMap<&'a str, Class>,
+    /// class USR → its first `TestBody`
+    test_bodies: HashMap<&'a str, usize>,
+    /// file → its `TestBody`s, in order
+    bodies_in: HashMap<&'a str, Vec<usize>>,
+    /// class USR → its set-up and tear-down members, in order
+    setups: HashMap<&'a str, Vec<usize>>,
+    /// body → where the walk of its test starts
+    starts: RefCell<HashMap<usize, Vec<usize>>>,
 }
 
 impl<'a> Lookup<'a> {
     pub(super) fn new(m: &'a [Merged], classes: &'a HashMap<&'a str, Class>) -> Self {
-        let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut l = Self {
+            m,
+            by_usr: HashMap::new(),
+            classes,
+            test_bodies: HashMap::new(),
+            bodies_in: HashMap::new(),
+            setups: HashMap::new(),
+            starts: RefCell::default(),
+        };
         for (k, x) in m.iter().enumerate() {
-            by_usr.entry(x.def.usr.as_str()).or_default().push(k);
+            l.index(k, &x.def);
         }
-        Self { m, by_usr, classes }
+        l
+    }
+
+    fn index(&mut self, k: usize, d: &'a Def) {
+        let u = d.usr.as_str();
+        self.by_usr.entry(u).or_default().push(k);
+        if d.name == "TestBody" {
+            for (p, _) in u.match_indices("@F@TestBody") {
+                self.test_bodies.entry(&u[..p]).or_insert(k);
+            }
+            self.bodies_in.entry(d.file.as_str()).or_default().push(k);
+        }
+        let setup = matches!(d.kind, FnKind::Constructor | FnKind::Destructor)
+            || ["SetUp", "TearDown", "SetUpTestSuite", "TearDownTestSuite"]
+                .contains(&d.name.as_str());
+        if setup {
+            for (p, _) in u.match_indices("@F") {
+                self.setups.entry(&u[..p]).or_default().push(k);
+            }
+        }
     }
 
     /// The definition of USR `u`: the one in `file` if there is one, else the first.
@@ -36,18 +72,13 @@ impl<'a> Lookup<'a> {
 
     /// The `TestBody` member of `class`.
     fn test_body_of(&self, class: &str) -> Option<usize> {
-        self.m.iter().position(|x| {
-            x.def.name == "TestBody"
-                && x.def.usr.starts_with(class)
-                && x.def.usr[class.len()..].starts_with("@F@TestBody")
-        })
+        self.test_bodies.get(class).copied()
     }
 
     /// The `TestBody` in `file` whose scope ends with `scope`.
     fn body_named(&self, file: &str, scope: &[String]) -> Option<usize> {
-        self.m.iter().position(|x| {
-            x.def.name == "TestBody" && x.def.file == file && x.def.scope.ends_with(scope)
-        })
+        let bodies = self.bodies_in.get(file)?;
+        (bodies.iter().copied()).find(|&k| self.m[k].def.scope.ends_with(scope))
     }
 
     /// A fixture's set-up and tear-down: constructors, destructors, SetUp, TearDown of the
@@ -63,16 +94,8 @@ impl<'a> Lookup<'a> {
             if !done.insert(c.clone()) {
                 continue;
             }
-            for (k, x) in self.m.iter().enumerate() {
-                let d = &x.def;
-                let member = d.usr.starts_with(&c) && d.usr[c.len()..].starts_with("@F");
-                let setup = matches!(d.kind, FnKind::Constructor | FnKind::Destructor)
-                    || ["SetUp", "TearDown", "SetUpTestSuite", "TearDownTestSuite"]
-                        .contains(&d.name.as_str());
-                if member && setup && k != body {
-                    out.push(k);
-                }
-            }
+            let members = self.setups.get(c.as_str()).into_iter().flatten();
+            out.extend(members.filter(|&&k| k != body));
             if let Some(cl) = self.classes.get(c.as_str()) {
                 stack.extend(cl.bases.iter().cloned());
             }
@@ -82,9 +105,13 @@ impl<'a> Lookup<'a> {
 
     /// Where the walk of a test with this body starts: the body, then its fixture's.
     fn starts(&self, body: usize) -> Vec<usize> {
-        let mut starts = vec![body];
-        starts.extend(self.fixture(body));
-        starts
+        let mut cache = self.starts.borrow_mut();
+        let starts = cache.entry(body).or_insert_with(|| {
+            let mut starts = vec![body];
+            starts.extend(self.fixture(body));
+            starts
+        });
+        starts.clone()
     }
 }
 
@@ -102,9 +129,10 @@ impl Reg {
 struct Registrations {
     cases: Vec<Case>,
     bodies: HashSet<usize>,
-    // TEST_P patterns (class, suite, name) and TYPED_TEST_P names (suite, name, body)
-    patterns: Vec<(String, String, String, usize)>,
-    typed_p: Vec<(String, String, usize)>,
+    // TEST_P patterns by the suite classes their class derives from: (suite, name, body); and
+    // TYPED_TEST_P names by suite: (name, body)
+    patterns: HashMap<String, Vec<(String, String, usize)>>,
+    typed_p: HashMap<String, Vec<(String, usize)>>,
 }
 
 impl Registrations {
@@ -133,8 +161,14 @@ impl Registrations {
         match r.holder.as_deref().and_then(|h| l.test_body_of(h)) {
             Some(b) => {
                 self.bodies.insert(b);
-                let class = r.holder.clone().unwrap_or_default();
-                self.patterns.push((class, s, n, b));
+                let class = r.holder.as_deref().unwrap_or_default();
+                let bases = l.classes.get(class).map_or(&[][..], |c| &c.bases);
+                for (k, base) in bases.iter().enumerate() {
+                    if !bases[..k].contains(base) {
+                        let found = self.patterns.entry(base.clone()).or_default();
+                        found.push((s.clone(), n.clone(), b));
+                    }
+                }
             }
             None => report.unmatched.push(format!("gtest TEST_P {s}.{n} {at}")),
         }
@@ -147,7 +181,8 @@ impl Registrations {
         match l.body_named(&r.file, &scope) {
             Some(b) => {
                 self.bodies.insert(b);
-                self.typed_p.push((s.clone(), n.clone(), b));
+                let found = self.typed_p.entry(s.clone()).or_default();
+                found.push((n.clone(), b));
             }
             None => report
                 .unmatched
@@ -204,25 +239,18 @@ impl Registrations {
         let Some(suite) = r.targs.first() else {
             return;
         };
-        for (class, s, n, b) in &self.patterns {
-            let derives = l
-                .classes
-                .get(class.as_str())
-                .is_some_and(|c| c.bases.contains(suite));
-            if derives {
-                let starts = l.starts(*b);
-                let p = if prefix.is_empty() {
-                    String::new()
-                } else {
-                    format!("{prefix}/")
-                };
-                self.cases.push(Case {
-                    name: format!("{p}{s}.{n}/*"),
-                    framework: "gtest".into(),
-                    starts,
-                    direct: None,
-                });
-            }
+        let p = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}/")
+        };
+        for (s, n, b) in self.patterns.get(suite).into_iter().flatten() {
+            self.cases.push(Case {
+                name: format!("{p}{s}.{n}/*"),
+                framework: "gtest".into(),
+                starts: l.starts(*b),
+                direct: None,
+            });
         }
     }
 
@@ -231,15 +259,13 @@ impl Registrations {
         let (Some(prefix), Some(suite)) = (f.first(), f.get(1)) else {
             return;
         };
-        for (s, n, b) in &self.typed_p {
-            if s == suite {
-                self.cases.push(Case {
-                    name: format!("{prefix}/{s}/*.{n}"),
-                    framework: "gtest".into(),
-                    starts: l.starts(*b),
-                    direct: None,
-                });
-            }
+        for (n, b) in self.typed_p.get(suite).into_iter().flatten() {
+            self.cases.push(Case {
+                name: format!("{prefix}/{suite}/*.{n}"),
+                framework: "gtest".into(),
+                starts: l.starts(*b),
+                direct: None,
+            });
         }
     }
 }

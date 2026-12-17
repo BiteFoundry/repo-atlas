@@ -162,6 +162,9 @@ fn wakes_and_waits(
 /// Sender → receiver edges of queues a condition variable guards, and how many queues have both.
 pub(super) fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
     let mut q = queue_uses(tus, ix);
+    if q.is_empty() {
+        return (Vec::new(), 0);
+    }
     let callers = callers(tus, ix);
     propagate_takes(&mut q, &callers);
     let [wakes, waits] = wakes_and_waits(&q, &callers);

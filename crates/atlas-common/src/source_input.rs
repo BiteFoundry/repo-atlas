@@ -115,6 +115,15 @@ impl<'a> SourceReader<'a> {
     /// Like [`Self::finish`], also returning per-file 32-hex SHA-256 prefixes for the exact bytes
     /// read, or `None` if any file changed between two reads in the same build.
     pub fn finish_with_digests(self) -> (SourceInput, Option<BTreeMap<String, String>>) {
+        let git = git_state(self.root);
+        self.finish_with_digests_and_git(git)
+    }
+
+    /// Like [`Self::finish_with_digests`], taking a [`git_state`] gathered concurrently.
+    pub fn finish_with_digests_and_git(
+        self,
+        git: (Option<String>, GitState),
+    ) -> (SourceInput, Option<BTreeMap<String, String>>) {
         let files = self.files.into_inner();
         let files_read = files.len();
         let stable = !self.changed_during_read.get();
@@ -134,7 +143,7 @@ impl<'a> SourceReader<'a> {
                 .map(|(path, digest)| (path, atlas_model::hash::file_hash_digest(&digest)))
                 .collect()
         });
-        let (head, git_state) = git_state(self.root);
+        let (head, git_state) = git;
         (
             SourceInput {
                 head,
@@ -149,7 +158,8 @@ impl<'a> SourceReader<'a> {
     }
 }
 
-fn git_state(dir: &Path) -> (Option<String>, GitState) {
+/// Queries `git status --porcelain=v2` for `dir` without taking optional locks.
+pub fn git_state(dir: &Path) -> (Option<String>, GitState) {
     let result = Command::new("git")
         .current_dir(dir)
         .args([

@@ -104,8 +104,8 @@ fn outside_calls(
         .filter(|(at, _)| !recovered.contains(&(file, at.line)))
         .count();
     let external: BTreeSet<parse::At> = (m.external_at.iter())
-        .filter(|&&(_, u)| !test[u])
-        .map(|&(at, _)| at)
+        .filter(|(_, seen)| seen.any(&m.units, |u| !test[u]))
+        .map(|(&at, _)| at)
         .chain(unreached.external.iter().copied())
         .collect();
     (unindexed as u32, external.len() as u32)
@@ -131,10 +131,16 @@ pub(super) fn function_records(
     } = input;
     let mut functions = Vec::with_capacity(p.merged.len());
     let mut files = HashSet::new();
-    for (i, (m, code)) in p.merged.iter().zip(codes).enumerate() {
-        if !c2.graph(i) {
+    let graph: Vec<bool> = (0..codes.len()).map(|i| c2.graph(i)).collect();
+    let hashes = atlas_common::par::map(
+        codes.len(),
+        |i| codes[i].len(),
+        |i| graph[i].then(|| atlas_model::hash::body_hash(&codes[i])),
+    );
+    for (i, ((m, code), hash)) in p.merged.iter().zip(codes).zip(hashes).enumerate() {
+        let Some(hash) = hash else {
             continue;
-        }
+        };
         let d = &m.def;
         files.insert(d.file.as_str());
         let comment = d
@@ -178,7 +184,7 @@ pub(super) fn function_records(
             summary,
             keywords: None,
             doc,
-            hash: atlas_model::hash::body_hash(&code),
+            hash,
             code,
             hub,
             note: None,
@@ -202,10 +208,22 @@ pub(super) fn function_records(
 }
 
 /// 16 hex digits of the SHA-256 of `lines` joined by newlines.
-pub(super) fn hex16(lines: &[String]) -> String {
+pub(super) fn hex16<'s>(lines: impl IntoIterator<Item = &'s str>) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(lines.join("\n").as_bytes());
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut h = Sha256::new();
+    for (k, line) in lines.into_iter().enumerate() {
+        if k > 0 {
+            h.update(b"\n");
+        }
+        h.update(line.as_bytes());
+    }
+    let mut out = [0u8; 16];
+    for (k, b) in h.finalize()[..8].iter().enumerate() {
+        out[2 * k] = HEX[usize::from(b >> 4)];
+        out[2 * k + 1] = HEX[usize::from(b & 15)];
+    }
+    out.iter().map(|&c| char::from(c)).collect()
 }
 
 /// A function's `semHash` (C5): the one its clean units agree on (else all its units), or a hash
@@ -216,10 +234,10 @@ pub(super) fn sem_hash_of(m: &Merged) -> Option<String> {
     } else {
         &m.clean_sem_hashes
     };
-    match chosen.len() {
-        0 => None,
-        1 => chosen.first().cloned(),
-        _ => Some(hex16(&chosen.iter().cloned().collect::<Vec<_>>())),
+    match chosen.sorted().as_slice() {
+        [] => None,
+        [one] => Some(one.to_string()),
+        many => Some(hex16(many.iter().copied())),
     }
 }
 
@@ -233,7 +251,7 @@ pub(super) fn ref_index(
 ) -> Option<RefIndex> {
     let kept = || merged.iter().enumerate().filter(|(i, _)| graph(*i));
     let used: BTreeSet<u32> = kept()
-        .flat_map(|(_, m)| m.refs.keys().map(|k| k.0))
+        .flat_map(|(_, m)| m.refs.iter().map(|r| r.0))
         .filter(|&s| (s as usize) < syms.len())
         .collect();
     let mut used: Vec<u32> = used.into_iter().collect();
@@ -249,7 +267,7 @@ pub(super) fn ref_index(
     for (i, m) in kept() {
         // `m.refs` is in (symbol, line) order: each symbol's lines come sorted and once
         let mut uses: BTreeMap<u32, RefUse> = BTreeMap::new();
-        for (&(s, line), &access) in &m.refs {
+        for &(s, line, access) in &m.refs {
             let Some(sym) = new_of.get(s as usize).copied().flatten() else {
                 continue;
             };
@@ -277,14 +295,16 @@ pub(super) fn ref_index(
     (!by_fn.is_empty()).then_some(RefIndex { symbols, by_fn })
 }
 
-/// Each function's `depHash` (C5): its outgoing edges as (kind, callee USR, name, parameters) and
-/// the non-call symbols it refers to as (kind, symbol, signature), both sorted and once.
+/// Each graph function's `depHash` (C5): its outgoing edges as (kind, callee USR, name,
+/// parameters) and the non-call symbols it refers to as (kind, symbol, signature), both sorted and
+/// once. None for a function not in the graph (`graph`).
 pub(super) fn dep_hashes(
     merged: &[Merged],
     ids: &[String],
     edges: &[Edge],
     syms: &[parse::RawRefSymbol],
-) -> Vec<String> {
+    graph: &[bool],
+) -> Vec<Option<String>> {
     let by_id: HashMap<&str, usize> = (ids.iter().enumerate())
         .map(|(i, id)| (id.as_str(), i))
         .collect();
@@ -302,16 +322,17 @@ pub(super) fn dep_hashes(
             None => format!("{kind}\t{}", e.to),
         });
     }
-    (merged.iter().zip(callees))
-        .map(|(m, callees)| {
-            let refs: BTreeSet<String> = (m.refs.keys())
-                .filter_map(|k| syms.get(k.0 as usize))
-                .map(|r| format!("{}\t{}\t{}", r.kind.as_str(), r.symbol, r.sig))
-                .collect();
-            let mut lines: Vec<String> = callees.into_iter().collect();
-            lines.push("--refs".into());
-            lines.extend(refs);
-            hex16(&lines)
-        })
-        .collect()
+    let hash = |i: usize| {
+        let refs: BTreeSet<String> = (merged[i].refs.iter())
+            .filter_map(|r| syms.get(r.0 as usize))
+            .map(|r| format!("{}\t{}\t{}", r.kind.as_str(), r.symbol, r.sig))
+            .collect();
+        let lines = callees[i].iter().map(String::as_str).chain(["--refs"]);
+        hex16(lines.chain(refs.iter().map(String::as_str)))
+    };
+    atlas_common::par::map(
+        merged.len(),
+        |i| callees[i].len() + merged[i].refs.len(),
+        |i| graph[i].then(|| hash(i)),
+    )
 }

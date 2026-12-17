@@ -171,7 +171,7 @@ pub struct Call {
     /// taken, not what an instantiation picks
     pub inferred: bool,
     pub at: At,
-    #[serde(flatten)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recv_slot: Option<Receiver>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending: Vec<crate::tpl_inst::PendingConstraint>,

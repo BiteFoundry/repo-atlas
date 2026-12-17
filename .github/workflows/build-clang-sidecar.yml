@@ -37,41 +37,70 @@ jobs:
       TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
+      - name: Install host toolchain (clang + lld + ninja)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm ninja-build cmake
+          clang++ --version
+          ld.lld --version
+      - name: Export manylinux_2_28_x86_64 sysroot (glibc 2.28 + gcc-toolset static libstdc++)
+        run: |
+          docker pull quay.io/pypa/manylinux_2_28_x86_64
+          cid=$(docker create quay.io/pypa/manylinux_2_28_x86_64)
+          mkdir -p /tmp/sysroot-x64
+          docker export "$cid" | tar --no-same-owner -xf - -C /tmp/sysroot-x64
+          docker rm "$cid"
+          find /tmp/sysroot-x64 -type d -exec chmod u+w {} +
+          python3 - <<'PY'
+          import os
+          root = "/tmp/sysroot-x64"
+          for dp, dirs, files in os.walk(root):
+              for name in dirs + files:
+                  p = os.path.join(dp, name)
+                  if os.path.islink(p):
+                      t = os.readlink(p)
+                      if t.startswith("/"):
+                          abs_t = os.path.join(root, t.lstrip("/"))
+                          os.unlink(p)
+                          os.symlink(os.path.relpath(abs_t, dp), p)
+          PY
+          CRT_BEGIN=$(find /tmp/sysroot-x64/opt/rh -name crtbegin.o -path '*x86_64*' | sort -V | tail -n 1)
+          test -f "$CRT_BEGIN"
+          GCC_INSTALL=$(dirname "$CRT_BEGIN")
+          echo "GCC_INSTALL=$GCC_INSTALL" >> "$GITHUB_ENV"
+          echo "Found sysroot GCC install: $GCC_INSTALL"
       - name: Sparse checkout LLVM source
         run: |
           LLVM_VER=$(tr -d '[:space:]' < atlas-clang/LLVM_VERSION)
           git clone --depth 1 --branch "$LLVM_VER" --filter=blob:none --sparse \
             https://github.com/llvm/llvm-project.git /tmp/llvm-src
           git -C /tmp/llvm-src sparse-checkout set cmake llvm clang third-party
-      - name: Build libatlas_clang inside manylinux_2_28_x86_64 (AlmaLinux 8 / glibc 2.28)
+      - name: Build native host TableGen tools
+        run: |
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir /tmp/build-native \
+            --tblgen-only \
+            --use-lld \
+            --jobs "$(nproc)"
+      - name: Build libatlas_clang for linux-x64 against the sysroot (glibc 2.28, static libstdc++/libgcc, ThinLTO)
         run: |
           mkdir -p /tmp/clang-out
-          docker run --rm \
-            -e TAG="$TAG" \
-            -e TARGET="$TARGET" \
-            -v "$PWD:/repo" \
-            -v /tmp/llvm-src:/llvm-src \
-            -v /tmp/clang-out:/out \
-            quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
-              git config --global --add safe.directory "*"
-              PY=$(ls -d /opt/python/cp312-cp312/bin/python3 /opt/python/cp31[0-3]*/bin/python3 2>/dev/null | head -n 1)
-              PY_BIN=$(dirname "$PY")
-              "$PY" -m pip install --no-cache-dir ninja
-              export PATH="$PY_BIN:$PATH"
-              "$PY" --version
-              cmake --version
-              ninja --version
-              g++ --version
-              "$PY" -u /repo/atlas-clang/scripts/build.py \
-                --llvm-src /llvm-src \
-                --build-dir /tmp/build-linux-x64 \
-                --out-dir /out/dist \
-                --archive "/out/libatlas-clang-${TAG}-${TARGET}.tar.gz" \
-                --target-triple "$TARGET" \
-                --static-crt \
-                --jobs "$(nproc)"
-              chmod -R a+rX /out
-            '
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir /tmp/build-linux-x64 \
+            --out-dir /tmp/clang-out/dist \
+            --archive "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz" \
+            --target-triple "$TARGET" \
+            --sysroot /tmp/sysroot-x64 \
+            --gcc-install-dir "$GCC_INSTALL" \
+            --native-tool-dir /tmp/build-native/bin \
+            --use-lld \
+            --static-crt \
+            --lto \
+            --skip-patch \
+            --jobs "$(nproc)"
+          ls -lh /tmp/clang-out/dist/lib/libclang.so "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz"
       - name: Verify ELF, glibc <= 2.28, static C++ runtime, ABI exports, and host load
         run: |
           python3 atlas-clang/scripts/verify.py \
@@ -154,7 +183,7 @@ jobs:
             --tblgen-only \
             --use-lld \
             --jobs "$(nproc)"
-      - name: Cross-compile libatlas_clang for linux-arm64 (glibc 2.28, static libstdc++/libgcc)
+      - name: Cross-compile libatlas_clang for linux-arm64 (glibc 2.28, static libstdc++/libgcc, ThinLTO)
         run: |
           mkdir -p /tmp/clang-out
           python3 -u atlas-clang/scripts/build.py \
@@ -168,8 +197,10 @@ jobs:
             --native-tool-dir /tmp/build-native/bin \
             --use-lld \
             --static-crt \
+            --lto \
             --skip-patch \
             --jobs "$(nproc)"
+          ls -lh /tmp/clang-out/dist/lib/libclang.so "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz"
       - name: Verify ELF aarch64, glibc <= 2.28, static C++ runtime, and ABI exports
         run: |
           python3 atlas-clang/scripts/verify.py \
@@ -248,7 +279,7 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.msvc_arch }}
-      - name: Build libatlas_clang (${{ matrix.id }}, static /MT CRT)
+      - name: Build libatlas_clang (${{ matrix.id }}, static /MT CRT, ThinLTO)
         run: |
           $outDir = Join-Path $env:RUNNER_TEMP 'clang-out\dist'
           $archive = Join-Path $env:RUNNER_TEMP "clang-out\libatlas-clang-$env:TAG-$env:TARGET.tar.gz"
@@ -263,9 +294,11 @@ jobs:
             --archive $archive `
             --target-triple $env:TARGET `
             --static-crt `
+            --lto `
             --jobs $env:NUMBER_OF_PROCESSORS `
             @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item (Join-Path $outDir 'bin\libclang.dll'), $archive | Select-Object Name, Length
       - name: Verify PE arch, static /MT CRT, ABI exports, and native smoke
         run: |
           $outDir = Join-Path $env:RUNNER_TEMP 'clang-out\dist'
@@ -326,7 +359,7 @@ jobs:
             --osx-arch arm64 \
             --tblgen-only \
             --jobs "$(sysctl -n hw.ncpu)"
-      - name: Build libatlas_clang (${{ matrix.id }})
+      - name: Build libatlas_clang (${{ matrix.id }}, ThinLTO)
         run: |
           mkdir -p /tmp/clang-out
           EXTRA=()
@@ -341,8 +374,10 @@ jobs:
             --target-triple "${{ matrix.llvm_triple }}" \
             --osx-arch "${{ matrix.osx_arch }}" \
             --osx-deployment-target 11.0 \
+            --lto \
             --jobs "$(sysctl -n hw.ncpu)" \
             ${EXTRA[@]+"${EXTRA[@]}"}
+          ls -lh /tmp/clang-out/dist/lib/libclang.dylib "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz"
       - name: Verify Mach-O arch, system-only deps, ABI exports, and native smoke
         run: |
           EXTRA=()

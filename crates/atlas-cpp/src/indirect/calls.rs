@@ -16,18 +16,17 @@ pub(super) struct NamedCall<'tu> {
 impl Collect<'_> {
     /// A call: its flows wherever it is; its sites, queue uses and call facts in a function.
     pub(super) fn call(&mut self, c: Entity) {
-        let owner = self.fs.as_ref().map(|f| f.owner.clone());
         let at = at_of(&c);
         let r = c.get_reference();
         if let Some(first) = Self::expression_callee(c, r) {
-            if let Some(owner) = owner {
+            if let Some(owner) = self.owner() {
                 self.site(owner, at, SiteKind::Dyn, first, false, &c);
             }
             return;
         }
         let (obj, args) = call_parts(&c);
         let Some(r) = r else {
-            if let Some(owner) = owner {
+            if let Some(owner) = self.owner() {
                 self.dependent_call(c, owner, at);
             }
             return;
@@ -43,7 +42,7 @@ impl Collect<'_> {
             && called_with_parens(&c)
         {
             let callee = c.get_children().into_iter().next();
-            if let (Some(callee), Some(owner)) = (callee, owner) {
+            if let (Some(callee), Some(owner)) = (callee, self.owner()) {
                 self.site(owner, at, SiteKind::Dyn, callee, false, &c);
             }
             return;
@@ -51,6 +50,7 @@ impl Collect<'_> {
         if !is_function(kind) {
             return;
         }
+        let owner = self.owner();
         let o = origin(r);
         let inside = self.in_repo(&o);
         self.mutable_arguments(r, &name, owner.as_ref(), &args, o);
@@ -77,6 +77,11 @@ impl Collect<'_> {
             at,
         };
         self.named_call(k, owner, inside);
+    }
+
+    /// The function being read.
+    fn owner(&self) -> Option<Owner> {
+        self.fs.as_ref().map(|f| f.owner.clone())
     }
 
     // a value a call returns, a subscript reads or a choice gives, called: `get_fn()(x)`,
@@ -348,26 +353,8 @@ impl Collect<'_> {
         let at = at_of(c);
         let a = strip(arg);
         if a.get_kind() == EntityKind::LambdaExpr {
-            let mut moved = Vec::new();
-            a.visit_children(|x, _| {
-                if x.get_kind() == EntityKind::CallExpr {
-                    moved.push(Call {
-                        usr: String::new(),
-                        dynamic: false,
-                        inferred: false,
-                        at: at_of(&x),
-                        recv_slot: None,
-                        pending: Vec::new(),
-                        macro_name: None,
-                        loop_depth: 0,
-                        cond: Vec::new(),
-                        external: false,
-                        generated: false,
-                    });
-                }
-                EntityVisitResult::Recurse
-            });
-            let inline_timer = Self::timer_in(a).is_some();
+            let (moved, loops) = lambda_body(a);
+            let inline_timer = Self::first_timer(loops).is_some();
             self.out.sites.push(Site {
                 owner,
                 at,
@@ -434,17 +421,19 @@ impl Collect<'_> {
     /// the period is not a literal.
     pub(super) fn timer_in(e: Entity) -> Option<Option<u64>> {
         let mut loops = Vec::new();
-        let mut stack: Vec<Entity> = e.get_children();
-        while let Some(x) = stack.pop() {
-            match x.get_kind() {
-                EntityKind::LambdaExpr => {}
-                EntityKind::ForStmt | EntityKind::WhileStmt | EntityKind::DoStmt => {
-                    loops.push(x);
-                    stack.extend(x.get_children());
-                }
-                _ => stack.extend(x.get_children()),
+        e.visit_children(|x, _| match x.get_kind() {
+            EntityKind::LambdaExpr => EntityVisitResult::Continue,
+            EntityKind::ForStmt | EntityKind::WhileStmt | EntityKind::DoStmt => {
+                loops.push(x);
+                EntityVisitResult::Recurse
             }
-        }
+            _ => EntityVisitResult::Recurse,
+        });
+        Self::first_timer(loops)
+    }
+
+    /// The period of the first of `loops` in the source that waits on a sleep ([`Self::timer_in`]).
+    fn first_timer(mut loops: Vec<Entity>) -> Option<Option<u64>> {
         loops.sort_by_key(at_of);
         loops.into_iter().find_map(Self::loop_period)
     }
@@ -510,6 +499,40 @@ impl Collect<'_> {
             .unwrap_or_default();
         Some(period_ms(&name, &arg_toks))
     }
+}
+
+/// The calls of a spawned lambda (to move off its function's calls), and its loops outside the
+/// lambdas in it (what [`Collect::timer_in`] looks for).
+fn lambda_body(a: Entity) -> (Vec<Call>, Vec<Entity>) {
+    let (mut moved, mut loops, mut nested) = (Vec::new(), Vec::new(), HashSet::new());
+    a.visit_children(|x, parent| {
+        let kind = x.get_kind();
+        if kind == EntityKind::LambdaExpr || !nested.is_empty() && nested.contains(&parent) {
+            nested.insert(x);
+        } else if matches!(
+            kind,
+            EntityKind::ForStmt | EntityKind::WhileStmt | EntityKind::DoStmt
+        ) {
+            loops.push(x);
+        }
+        if kind == EntityKind::CallExpr {
+            moved.push(Call {
+                usr: String::new(),
+                dynamic: false,
+                inferred: false,
+                at: at_of(&x),
+                recv_slot: None,
+                pending: Vec::new(),
+                macro_name: None,
+                loop_depth: 0,
+                cond: Vec::new(),
+                external: false,
+                generated: false,
+            });
+        }
+        EntityVisitResult::Recurse
+    });
+    (moved, loops)
 }
 
 fn is_sleep(r: Entity, name: &str) -> bool {
@@ -587,4 +610,52 @@ pub(super) fn period_label(ms: u64) -> String {
         }
     }
     format!("{s}초")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::indirect::tests::resolved_graph;
+
+    const SRC: &str = "#include <chrono>
+#include <thread>
+void tick();
+void nested() {
+  std::thread t([] {
+    auto later = [] { while (true) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); } };
+    later();
+  });
+  t.join();
+}
+void direct() {
+  std::thread t([] { while (true) { tick(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); } });
+  t.join();
+}
+void first() {
+  auto f = [] { while (true) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); } };
+  f();
+  for (int i = 0; i < 3; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(30)); }
+  while (true) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+}
+";
+
+    #[test]
+    fn a_timer_is_a_loop_of_the_function_itself_first_in_the_source() {
+        let (tu, _) = resolved_graph("timer-in", SRC);
+        let usr = |name: &str| format!("c:@F@{name}#");
+        let spawned = |name: &str| {
+            let s = tu
+                .indirect
+                .sites
+                .iter()
+                .find(|s| s.lambda && s.owner.usr == usr(name));
+            s.expect("spawned lambda").inline_timer
+        };
+        // a sleeping loop in a lambda the thread's lambda makes is not the thread's own
+        assert!(!spawned("nested"));
+        assert!(spawned("direct"));
+        let timers: Vec<_> = (tu.indirect.timers.iter())
+            .map(|(o, p)| (o.usr.as_str(), *p))
+            .collect();
+        assert_eq!(timers, [(usr("first").as_str(), Some(30))]);
+    }
 }

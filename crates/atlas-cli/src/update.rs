@@ -3,6 +3,7 @@
 
 use crate::Failure;
 use anyhow::Context;
+use atlas_model::Atlas;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -53,25 +54,14 @@ pub(crate) struct UpdateArgs {
     /// (IR이 있고 없음에 따라 간접 호출의 엣지가 달라져 그 차이가 delta에 들어감)
     #[arg(long)]
     no_ir: bool,
+    /// C/C++: 매크로-격리 클러스터 PCH를 활성화해 대규모 C/C++ 콜드 인덱싱을 가속한다
+    #[arg(long)]
+    fast_pch: bool,
 }
 
 pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let start = std::time::Instant::now();
-    let base = crate::read_checked(&a.base)?;
-    let lang = base.repo.lang();
-    let (mut head, cache) = if lang == atlas_model::schema::Lang::Rust {
-        let head =
-            crate::build::rust_snapshot_for_update(&a.repo, &base, a.config.as_deref(), a.no_ir)?;
-        (head, None)
-    } else if lang.is_c_family() {
-        crate::rerun_with_found_libclang()?;
-        let built = cpp_head(&mut a, &base)?;
-        (built.atlas, built.report.cache)
-    } else {
-        return Err(Failure::Other(anyhow::anyhow!(
-            "update는 Rust와 C/C++ 데이터만 지원합니다"
-        )));
-    };
+    let (base, mut head, cache) = base_and_head(&mut a)?;
     if let Some(list) = &a.changed_files {
         check_changed_files(list, &head)?;
     }
@@ -95,6 +85,46 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
     ));
     stdout.write_all(s.as_bytes()).context("출력 실패")?;
     Ok(())
+}
+
+/// The base and the working tree indexed the way the base was, with what the C/C++ parse cache
+/// did.
+fn base_and_head(
+    a: &mut UpdateArgs,
+) -> Result<(Atlas, Atlas, Option<atlas_cpp::cache::Stats>), Failure> {
+    let repo = base_repo(&a.base)?;
+    let lang = repo.lang();
+    if lang == atlas_model::schema::Lang::Rust {
+        let base = crate::read_checked(&a.base)?;
+        let head =
+            crate::build::rust_snapshot_for_update(&a.repo, &base, a.config.as_deref(), a.no_ir)?;
+        Ok((base, head, None))
+    } else if lang.is_c_family() {
+        crate::rerun_with_found_libclang()?;
+        let built = cpp_head(a, &repo)?;
+        // read after the parse, so that the base and the parse do not hold memory at once
+        let base = crate::read_checked(&a.base)?;
+        Ok((base, built.atlas, built.report.cache))
+    } else {
+        Err(Failure::Other(anyhow::anyhow!(
+            "update는 Rust와 C/C++ 데이터만 지원합니다"
+        )))
+    }
+}
+
+/// The base data's `repo`, without reading the rest into memory: its language decides whether
+/// this command runs again with libclang found before the whole base is loaded.
+fn base_repo(path: &Path) -> anyhow::Result<atlas_model::schema::Repo> {
+    #[derive(serde::Deserialize)]
+    struct BaseHead {
+        repo: atlas_model::schema::Repo,
+    }
+    let file =
+        std::fs::File::open(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
+    let head: BaseHead =
+        serde_json::from_reader(std::io::BufReader::with_capacity(256 * 1024, file))
+            .with_context(|| format!("{} JSON 형식 오류", path.display()))?;
+    Ok(head.repo)
 }
 
 fn check_changed_files(list: &Path, head: &atlas_model::Atlas) -> anyhow::Result<()> {
@@ -122,7 +152,10 @@ fn check_changed_files(list: &Path, head: &atlas_model::Atlas) -> anyhow::Result
 }
 
 /// The C/C++ working tree as one snapshot, through the parse cache.
-fn cpp_head(a: &mut UpdateArgs, base: &atlas_model::Atlas) -> anyhow::Result<atlas_cpp::Built> {
+fn cpp_head(
+    a: &mut UpdateArgs,
+    base: &atlas_model::schema::Repo,
+) -> anyhow::Result<atlas_cpp::Built> {
     let config = crate::load_config(&a.repo, a.config.as_deref())?;
     let exe = std::env::current_exe().context("실행 파일 경로")?;
     let worker = move || {
@@ -143,12 +176,12 @@ fn cpp_head(a: &mut UpdateArgs, base: &atlas_model::Atlas) -> anyhow::Result<atl
             ),
             worker: Some(&worker),
             repo: atlas_model::schema::Repo {
-                name: base.repo.name.clone(),
+                name: base.name.clone(),
                 badge: None,
                 example: None,
                 version: None,
                 lang: None,
-                library: base.repo.library,
+                library: base.library,
             },
             commit: crate::head_commit(&a.repo),
             config: &config,
@@ -164,7 +197,7 @@ fn cpp_head(a: &mut UpdateArgs, base: &atlas_model::Atlas) -> anyhow::Result<atl
             overlay: a.overlay.take(),
             clang_resource_dir: a.clang_resource_dir.take(),
             no_ir: a.no_ir,
-            fast_pch: config.cpp.as_ref().is_some_and(|c| c.fast_pch),
+            fast_pch: a.fast_pch || config.cpp.as_ref().is_some_and(|c| c.fast_pch),
             shard: None,
         },
     )

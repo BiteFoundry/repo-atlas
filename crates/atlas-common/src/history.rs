@@ -181,11 +181,9 @@ pub fn assemble(base: Atlas, steps: Vec<Step>) -> Atlas {
     if steps.is_empty() {
         return base;
     }
-    let mut prev = base.base.clone();
-    if prev.tests.is_none() {
-        prev.tests = Some(base.tests.iter().flatten().map(without_since).collect());
-    }
-    extend(base, prev, steps)
+    let mut out = Append::from_base(base);
+    steps.into_iter().for_each(|s| out.push(s));
+    out.finish()
 }
 
 /// Whether `data` was built before commit-scoped test history / target-scoped test IDs and
@@ -406,26 +404,74 @@ fn previous_tests(
 /// history without fabricating `deps` for earlier commits; observed `deps` from `tip_tests` are
 /// recorded only at the legacy tip commit itself. Ambiguous matches are left un-upgraded.
 pub fn extend_with_tip_tests(
-    mut data: Atlas,
-    mut prev: Base,
+    data: Atlas,
+    prev: Base,
     tip_tests: Option<&[Test]>,
     steps: Vec<Step>,
 ) -> Atlas {
-    if steps.is_empty() {
-        return data;
+    let mut out = Append::new(data, prev, tip_tests);
+    steps.into_iter().for_each(|s| out.push(s));
+    out.finish()
+}
+
+/// [`extend_with_tip_tests`] one step at a time: each snapshot becomes its commit's delta when it
+/// is pushed, so only the last one is held.
+pub struct Append<'t> {
+    data: Atlas,
+    prev: Base,
+    tip_tests: Option<&'t [Test]>,
+    /// from the first step on
+    run: Option<Run>,
+}
+
+struct Run {
+    commits: Vec<Commit>,
+    last_tests: Option<Vec<Test>>,
+    /// each test of the last snapshot: the commit from which it is in every snapshot
+    since: HashMap<String, Option<String>>,
+}
+
+impl Append<'static> {
+    /// [`assemble`]'s start: `base` is the first snapshot.
+    pub fn from_base(base: Atlas) -> Self {
+        let mut prev = base.base.clone();
+        if prev.tests.is_none() {
+            prev.tests = Some(base.tests.iter().flatten().map(without_since).collect());
+        }
+        Self::new(base, prev, None)
     }
-    let mut last_tests = data.tests.take();
-    let mut commits = data.commits.take().unwrap_or_default();
-    let mut test_since = previous_tests(
-        &mut data.base,
-        &mut prev,
-        &mut commits,
-        last_tests.as_deref().unwrap_or_default(),
-        tip_tests,
-        steps[0].atlas.tests.as_deref(),
-    );
-    commits.reserve(steps.len());
-    for s in steps {
+}
+
+impl<'t> Append<'t> {
+    /// See [`extend_with_tip_tests`].
+    pub fn new(data: Atlas, prev: Base, tip_tests: Option<&'t [Test]>) -> Self {
+        Self {
+            data,
+            prev,
+            tip_tests,
+            run: None,
+        }
+    }
+
+    pub fn push(&mut self, s: Step) {
+        let (data, prev) = (&mut self.data, &mut self.prev);
+        let run = self.run.get_or_insert_with(|| {
+            let last_tests = data.tests.take();
+            let mut commits = data.commits.take().unwrap_or_default();
+            let since = previous_tests(
+                &mut data.base,
+                prev,
+                &mut commits,
+                last_tests.as_deref().unwrap_or_default(),
+                self.tip_tests,
+                s.atlas.tests.as_deref(),
+            );
+            Run {
+                commits,
+                last_tests,
+                since,
+            }
+        });
         for c in &s.atlas.crates {
             if !data.crates.iter().any(|k| k.id == c.id) {
                 data.crates.push(c.clone());
@@ -436,39 +482,45 @@ pub fn extend_with_tip_tests(
         for t in s.atlas.tests.iter().flatten() {
             let k = t.identity_key().into_owned();
             next.entry(k)
-                .or_insert_with_key(|key| match test_since.get(key) {
+                .or_insert_with_key(|key| match run.since.get(key) {
                     Some(v) => v.clone(),
                     None => Some(s.commit.sha.clone()),
                 });
         }
-        test_since = next;
+        run.since = next;
         let mut next_base = s.atlas.base;
         next_base.tests = Some(s.atlas.tests.iter().flatten().map(without_since).collect());
-        commits.push(Commit {
-            sha: s.commit.sha.clone(),
-            title: s.commit.title.clone(),
+        run.commits.push(Commit {
+            sha: s.commit.sha,
+            title: s.commit.title,
             pr: s.commit.pr,
-            merged_at: s.commit.merged_at.clone(),
+            merged_at: s.commit.merged_at,
             files: Some(s.files),
-            delta: Some(delta(&prev, &next_base)),
+            delta: Some(delta(prev, &next_base)),
         });
-        prev = next_base;
-        last_tests = s.atlas.tests;
+        *prev = next_base;
+        run.last_tests = s.atlas.tests;
         data.file_hashes = s.atlas.file_hashes;
         data.refs = s.atlas.refs;
         data.compile_config = s.atlas.compile_config;
     }
-    data.tests = last_tests.map(|ts| {
-        ts.into_iter()
-            .map(|mut t| {
-                let k = t.identity_key();
-                t.since = test_since.get(k.as_ref()).cloned().flatten();
-                t
-            })
-            .collect()
-    });
-    data.commits = none_if_empty(commits);
-    data
+
+    /// The data with the steps pushed; unchanged without any.
+    pub fn finish(self) -> Atlas {
+        let mut data = self.data;
+        let Some(run) = self.run else { return data };
+        data.tests = run.last_tests.map(|ts| {
+            ts.into_iter()
+                .map(|mut t| {
+                    let k = t.identity_key();
+                    t.since = run.since.get(k.as_ref()).cloned().flatten();
+                    t
+                })
+                .collect()
+        });
+        data.commits = none_if_empty(run.commits);
+        data
+    }
 }
 
 /// The snapshot at the data's last commit, replayed from its deltas.

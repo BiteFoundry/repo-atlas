@@ -29,50 +29,93 @@ pub fn file_api_targets_with(
     build: &Path,
     symlinks_keep: bool,
 ) -> anyhow::Result<Option<Vec<Target>>> {
-    let reply = build.join(".cmake/api/v1/reply");
-    let Ok(list) = std::fs::read_dir(&reply) else {
-        return Ok(None);
-    };
-    // the newest index file names the current reply
-    let mut index: Vec<PathBuf> = list
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("index-") && n.ends_with(".json"))
-        })
-        .collect();
-    index.sort();
-    let Some(index) = index.pop() else {
-        return Ok(None);
-    };
-    let read = |p: &Path| -> anyhow::Result<serde_json::Value> {
-        let t = std::fs::read_to_string(p).with_context(|| format!("{} 읽기 실패", p.display()))?;
-        serde_json::from_str(&t).with_context(|| format!("{} 형식 오류", p.display()))
-    };
-    let ix = read(&index)?;
-    let Some(cm) = ix["reply"]["codemodel-v2"]["jsonFile"].as_str() else {
-        return Ok(None);
-    };
-    let cm = read(&reply.join(cm))?;
-    let source_root = PathBuf::from(cm["paths"]["source"].as_str().unwrap_or("."));
-    let Some(config) = cm["configurations"].as_array().and_then(|c| c.first()) else {
-        return Ok(None);
-    };
-    let mut out = Vec::new();
-    let mut replies = Vec::new();
-    for t in config["targets"].as_array().into_iter().flatten() {
-        let Some(file) = t["jsonFile"].as_str() else {
-            continue;
+    let api = SharedFileApi::read(build)?;
+    api.map(|api| api.targets(symlinks_keep)).transpose()
+}
+
+/// A build folder's File API reply (`.cmake/api/v1/reply`), read once for its targets
+/// ([`SharedFileApi::targets`]) and for the project's
+/// ([`Project::read_with`](crate::tests_api::Project::read_with)).
+pub(crate) struct SharedFileApi {
+    /// the code model's source and build folders
+    pub(crate) source: PathBuf,
+    pub(crate) build: PathBuf,
+    /// the first configuration's targets: each one's reply, or why it could not be read
+    pub(crate) targets: Vec<Result<Value, String>>,
+    /// its directories' reply files, read when asked for ([`SharedFileApi::directories`])
+    directories: Vec<PathBuf>,
+}
+
+impl SharedFileApi {
+    /// None when there is no reply, or no configuration in its code model.
+    pub(crate) fn read(build: &Path) -> anyhow::Result<Option<Self>> {
+        let reply = build.join(".cmake/api/v1/reply");
+        let Ok(list) = std::fs::read_dir(&reply) else {
+            return Ok(None);
         };
-        let t = read(&reply.join(file))?;
-        if let Some(target) = parse_target(&t, &source_root, symlinks_keep) {
-            out.push(target);
-            replies.push(t);
-        }
+        // the newest index file names the current reply
+        let mut index: Vec<PathBuf> = list
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("index-") && n.ends_with(".json"))
+            })
+            .collect();
+        index.sort();
+        let Some(index) = index.pop() else {
+            return Ok(None);
+        };
+        let ix = read_json(&index)?;
+        let Some(cm) = ix["reply"]["codemodel-v2"]["jsonFile"].as_str() else {
+            return Ok(None);
+        };
+        let cm = read_json(&reply.join(cm))?;
+        let path = |k: &str| PathBuf::from(cm["paths"][k].as_str().unwrap_or("."));
+        let Some(config) = cm["configurations"].as_array().and_then(|c| c.first()) else {
+            return Ok(None);
+        };
+        let files = |k: &str| {
+            let list = config[k].as_array().into_iter().flatten();
+            list.filter_map(|t| t["jsonFile"].as_str())
+                .map(|f| reply.join(f))
+                .collect::<Vec<_>>()
+        };
+        Ok(Some(Self {
+            source: path("source"),
+            build: path("build"),
+            targets: (files("targets").iter())
+                .map(|f| read_json(f).map_err(|e| format!("{e:#}")))
+                .collect(),
+            directories: files("directories"),
+        }))
     }
-    resolve_links(&mut out, &replies);
-    Ok(Some(out))
+
+    /// The directories' replies, those that can be read.
+    pub(crate) fn directories(&self) -> impl Iterator<Item = Value> + '_ {
+        self.directories.iter().filter_map(|f| read_json(f).ok())
+    }
+
+    /// The executables and libraries, in the code model's order. Err: a target's reply could
+    /// not be read.
+    pub(crate) fn targets(&self, symlinks_keep: bool) -> anyhow::Result<Vec<Target>> {
+        let mut out = Vec::new();
+        let mut replies = Vec::new();
+        for t in &self.targets {
+            let t = t.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(target) = parse_target(t, &self.source, symlinks_keep) {
+                out.push(target);
+                replies.push(t);
+            }
+        }
+        resolve_links(&mut out, &replies);
+        Ok(out)
+    }
+}
+
+fn read_json(p: &Path) -> anyhow::Result<Value> {
+    let t = std::fs::read_to_string(p).with_context(|| format!("{} 읽기 실패", p.display()))?;
+    serde_json::from_str(&t).with_context(|| format!("{} 형식 오류", p.display()))
 }
 
 fn parse_target(t: &Value, source_root: &Path, symlinks_keep: bool) -> Option<Target> {
@@ -127,7 +170,7 @@ fn parse_target(t: &Value, source_root: &Path, symlinks_keep: bool) -> Option<Ta
     })
 }
 
-fn resolve_links(out: &mut [Target], replies: &[Value]) {
+fn resolve_links(out: &mut [Target], replies: &[&Value]) {
     let by_id: std::collections::HashMap<_, _> = out.iter().map(|t| (t.id.as_str(), t)).collect();
     let links = replies
         .iter()

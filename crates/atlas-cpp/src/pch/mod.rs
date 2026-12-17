@@ -9,7 +9,7 @@ use atlas_clang_ext::LoadedPpMode;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::{borrow::Cow, fs, process::Command};
 use system::candidates;
 
@@ -123,19 +123,29 @@ fn has_relative_path_arg(args: &[String]) -> bool {
         "-resource-dir",
         "-ivfsoverlay",
     ];
-    args.iter().enumerate().any(|(i, a)| {
-        a.starts_with('@')
-            || flags.into_iter().chain(SEARCH).any(|flag| {
-                let Some(value) = a.strip_prefix(flag) else {
-                    return false;
-                };
-                if value.is_empty() {
-                    args.get(i + 1).is_none_or(|v| Path::new(v).is_relative())
-                } else {
-                    Path::new(value.strip_prefix('=').unwrap_or(value)).is_relative()
-                }
-            })
-    })
+    // linker modes spelled like `-B<path>`
+    let linker_mode = |a: &&String| {
+        matches!(
+            a.as_str(),
+            "-Bstatic" | "-Bdynamic" | "-Bsymbolic" | "-Bsymbolic-functions"
+        )
+    };
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| !linker_mode(a))
+        .any(|(i, a)| {
+            a.starts_with('@')
+                || flags.into_iter().chain(SEARCH).any(|flag| {
+                    let Some(value) = a.strip_prefix(flag) else {
+                        return false;
+                    };
+                    if value.is_empty() {
+                        args.get(i + 1).is_none_or(|v| Path::new(v).is_relative())
+                    } else {
+                        Path::new(value.strip_prefix('=').unwrap_or(value)).is_relative()
+                    }
+                })
+        })
 }
 
 fn is_in_scope(path: &Path, scope: &Scope) -> bool {
@@ -190,10 +200,60 @@ pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
 /// Takes the indices of units and the PCH that serves them, or none.
 pub(crate) type Publish<'a> = dyn Fn(&[usize], Option<Arc<Pch>>) + Sync + 'a;
 
+/// Options controlling [`build_with`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuildOpts {
+    pub jobs: usize,
+}
+
+/// At most so many PCH compiles at once, across every group and cluster. A permit is held only
+/// while one PCH compiles, never while waiting on other builds.
+struct Permits {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Permits {
+    fn new(jobs: usize) -> Self {
+        Self {
+            free: Mutex::new(jobs.max(1)),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> Permit<'_> {
+        let free = self.free.lock().unwrap();
+        let mut free = self.freed.wait_while(free, |n| *n == 0).unwrap();
+        *free -= 1;
+        Permit(self)
+    }
+}
+
+struct Permit<'a>(&'a Permits);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap() += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// [`build_with`] with a PCH compile per core.
+pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> GroupPch<'a> {
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    build_with(units, scope, &BuildOpts { jobs }, publish)
+}
+
 /// Builds PCHs for the groups of `units` with the same command and hands each unit to `publish`
 /// once: first those in no group; then a group's as soon as their PCH is built, its others when it
-/// has built what it can. The result owns the PCHs' folder.
-pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> GroupPch<'a> {
+/// has built what it can. At most `opts.jobs` PCHs compile at once. The result owns the PCHs'
+/// folder.
+pub(crate) fn build_with<'a>(
+    units: &'a [Unit],
+    scope: &Scope,
+    opts: &BuildOpts,
+    publish: &Publish,
+) -> GroupPch<'a> {
     let mut result = GroupPch {
         units: Cow::Borrowed(units),
         dir: None,
@@ -239,10 +299,10 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
         return result;
     };
     let atlas_ext_ref = atlas_ext.as_deref();
-    // the groups build at once, a run of them per core
-    let per = groups
-        .len()
-        .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let permits = Permits::new(opts.jobs);
+    let permits = &permits;
+    // the groups build at once, a run of them per job
+    let per = groups.len().div_ceil(opts.jobs.max(1));
     std::thread::scope(|s| {
         for run in groups.chunks(per) {
             s.spawn(move || {
@@ -255,6 +315,7 @@ pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> 
                         atlas_ext: atlas_ext_ref,
                         c_mode: *c_mode,
                         scope,
+                        permits,
                     };
                     group.prepare_group(units, indices, publish);
                 }
@@ -297,13 +358,25 @@ struct Group<'a> {
     atlas_ext: Option<&'a atlas_clang_ext::AtlasClangExt>,
     c_mode: bool,
     scope: &'a Scope,
+    permits: &'a Permits,
+}
+
+/// Takes those of `matches` still in `rest` out of it and hands them to `publish` with `pch`.
+fn take(rest: &Mutex<BTreeSet<usize>>, matches: &[usize], pch: Pch, publish: &Publish) {
+    let taken: Vec<usize> = {
+        let mut rest = rest.lock().unwrap();
+        matches.iter().copied().filter(|i| rest.remove(i)).collect()
+    };
+    publish(&taken, Some(Arc::new(pch)));
 }
 
 impl Group<'_> {
     /// A group's passes in order: exact leading prefix (verbatim or recursive), optional
     /// `--fast-pch` clusters built in parallel, then common system headers.
+    /// Each unit goes to the first pass that takes it, and so to `publish` once.
     fn prepare_group(&self, units: &[Unit], indices: &[usize], publish: &Publish) {
-        let mut rest = indices.to_vec();
+        let rest = Mutex::new(indices.iter().copied().collect::<BTreeSet<_>>());
+        let left = || rest.lock().unwrap().iter().copied().collect::<Vec<_>>();
         let dirs = search_dirs(self.args, self.cwd);
         if let Some(found) = prefix::select_leading_prefix(units, indices, &dirs, self.scope)
             && let Some(pch) = self.build_pass(indices[0], "p", found.text, true, false)
@@ -315,23 +388,19 @@ impl Group<'_> {
                 self.scope,
             );
             if valid.len() >= 2 {
-                publish(&valid, Some(Arc::new(pch)));
-                rest.retain(|i| valid.binary_search(i).is_err());
+                take(&rest, &valid, pch, publish);
             }
         }
         let cluster_ok = self.scope.fast_pch
             && (self.scope.no_ir || self.atlas_ext.is_none_or(|e| e.supports_pch_ir_fix()));
         if cluster_ok {
-            let plans = cluster::select_clusters(units, &rest, &dirs, self.args, self.scope);
-            if !plans.is_empty() {
-                let published = self.build_clusters_parallel(indices[0], &plans, publish);
-                rest.retain(|i| !published.contains(i));
-            }
+            let plans = cluster::select_clusters(units, &left(), &dirs, self.args, self.scope);
+            self.build_clusters_parallel(indices[0], &plans, &rest, publish);
         }
         let mut seen = HashMap::new();
-        let mut eligible: Vec<_> = rest
-            .iter()
-            .filter_map(|&i| Some((i, candidates(&units[i].file, &dirs, &mut seen, self.scope)?)))
+        let mut eligible: Vec<_> = left()
+            .into_iter()
+            .filter_map(|i| Some((i, candidates(&units[i].file, &dirs, &mut seen, self.scope)?)))
             .collect();
         for pass in 0..2 {
             let (headers, matches) = select_headers(&eligible);
@@ -348,47 +417,30 @@ impl Group<'_> {
                 break;
             };
             eligible.retain(|(i, _)| matches.binary_search(i).is_err());
-            rest.retain(|i| matches.binary_search(i).is_err());
-
-            publish(&matches, Some(Arc::new(pch)));
+            take(&rest, &matches, pch, publish);
         }
-        publish(&rest, None);
+        publish(&left(), None);
     }
 
+    /// Builds the cluster PCHs at once (as permits allow); each takes its units when built.
     fn build_clusters_parallel(
         &self,
         first: usize,
         plans: &[cluster::ClusterPlan],
+        rest: &Mutex<BTreeSet<usize>>,
         publish: &Publish,
-    ) -> BTreeSet<usize> {
-        let published = Mutex::new(BTreeSet::new());
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(plans.len())
-            .min(4);
-        let next = AtomicUsize::new(0);
+    ) {
         std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    while let idx = next.fetch_add(1, Ordering::Relaxed)
-                        && idx < plans.len()
+            for (idx, plan) in plans.iter().enumerate() {
+                s.spawn(move || {
+                    let text = plan.text.clone();
+                    if let Some(pch) = self.build_pass(first, &format!("c{idx}"), text, true, true)
                     {
-                        let plan = &plans[idx];
-                        let pass = format!("c{idx}");
-                        if let Some(pch) =
-                            self.build_pass(first, &pass, plan.text.clone(), true, true)
-                        {
-                            publish(&plan.matches, Some(Arc::new(pch)));
-                            published
-                                .lock()
-                                .unwrap()
-                                .extend(plan.matches.iter().copied());
-                        }
+                        take(rest, &plan.matches, pch, publish);
                     }
                 });
             }
         });
-        published.into_inner().unwrap()
     }
 
     fn build_pass(
@@ -399,6 +451,7 @@ impl Group<'_> {
         allow_project: bool,
         retry_on_error: bool,
     ) -> Option<Pch> {
+        let _permit = self.permits.acquire();
         let (ext, lang) = if self.c_mode {
             ("h", "c-header")
         } else {

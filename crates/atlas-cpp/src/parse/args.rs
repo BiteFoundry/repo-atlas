@@ -1,7 +1,66 @@
 use super::{Scope, Unit, driver};
 use clang::{Clang, Index};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+/// Options whose value is the next argument, which is never read as an option of its own.
+const TAKES_VALUE: [&str; 12] = [
+    "-Xclang",
+    "-Xpreprocessor",
+    "-Xassembler",
+    "-Xlinker",
+    "-mllvm",
+    "-D",
+    "-U",
+    "-x",
+    "-target",
+    "-arch",
+    "-imacros",
+    "-include-pch",
+];
+/// Search folders (and `-include`), given as two arguments with an absolute path.
+const DIR_OPTS: [&str; 5] = ["-I", "-isystem", "-iquote", "-idirafter", "-include"];
+/// Other path options, given apart or attached; their path made absolute.
+const PATH_OPTS: [&str; 6] = [
+    "--sysroot",
+    "-resource-dir",
+    "-isysroot",
+    "-ivfsoverlay",
+    "-B",
+    "-F",
+];
+const PATH_ATTACHED: [&str; 6] = [
+    "--sysroot=",
+    "-resource-dir=",
+    "-isysroot",
+    "-ivfsoverlay",
+    "-B",
+    "-F",
+];
+/// Linker modes spelled like `-B<path>`.
+const LINKER_B: [&str; 4] = [
+    "-Bstatic",
+    "-Bdynamic",
+    "-Bsymbolic",
+    "-Bsymbolic-functions",
+];
+/// Options that change no declaration, macro or diagnostic setting libclang sees.
+const NOISE: [&str; 12] = [
+    "-pipe",
+    "-Qunused-arguments",
+    "-fcolor-diagnostics",
+    "-fno-color-diagnostics",
+    "-fdiagnostics-color",
+    "-fdiagnostics-show-option",
+    "-fno-diagnostics-show-option",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fomit-frame-pointer",
+    "-save-temps",
+    "-ftime-trace",
+];
 
 pub(crate) fn is_cpp_driver(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--driver-mode=g++") {
@@ -68,34 +127,11 @@ pub fn clang_args(unit: &Unit) -> Vec<String> {
 }
 
 pub(crate) fn clang_args_inner(unit: &Unit, force_cpp: bool) -> Vec<String> {
-    let out = frontend_args(unit);
-    // relative include paths are relative to the command's folder
-    let mut fixed = Vec::with_capacity(out.len() + 2);
-    let mut i = 0;
-    while i < out.len() {
-        let a = &out[i];
-        let dir_opt = ["-I", "-isystem", "-iquote", "-idirafter", "-include"];
-        if dir_opt.contains(&a.as_str()) && i + 1 < out.len() {
-            fixed.push(a.clone());
-            fixed.push(absolute(&unit.dir, &out[i + 1]));
-            i += 2;
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("-I")
-            && !rest.is_empty()
-        {
-            fixed.push(format!("-I{}", absolute(&unit.dir, rest)));
-        } else if let Some((flag, rest)) = ["-isystem", "-iquote", "-idirafter"]
-            .into_iter()
-            .find_map(|f| a.strip_prefix(f).filter(|r| !r.is_empty()).map(|r| (f, r)))
-        {
-            fixed.push(flag.into());
-            fixed.push(absolute(&unit.dir, rest));
-        } else {
-            fixed.push(a.clone());
-        }
-        i += 1;
-    }
+    clang_args_keep(unit, force_cpp, false)
+}
+
+fn clang_args_keep(unit: &Unit, force_cpp: bool, symlinks_keep: bool) -> Vec<String> {
+    let mut fixed = absolute_paths(&frontend_args(unit), &unit.dir, symlinks_keep);
     fixed.push("-w".into());
     fixed.push("-fparse-all-comments".into());
     if is_c_source(&unit.file)
@@ -137,6 +173,11 @@ fn frontend_args(unit: &Unit) -> Vec<String> {
             "-o" | "-MF" | "-MT" | "-MQ" => {
                 it.next();
             }
+            f if TAKES_VALUE.contains(&f) || DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) => {
+                out.push(a.clone());
+                out.extend(it.next().cloned());
+            }
+            f if NOISE.contains(&f) || f.starts_with("-fdiagnostics-color=") => {}
             _ if a.starts_with("-o") && a.len() > 2 => {}
             _ if !a.starts_with('-') && same_file(a) => {}
             _ => out.push(a.clone()),
@@ -145,10 +186,42 @@ fn frontend_args(unit: &Unit) -> Vec<String> {
     out
 }
 
+/// `args` with the paths of their path options absolute against `dir`; the search folders as
+/// two arguments each.
+fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<String> {
+    let abs = |p: &str| absolute_in(dir, p, symlinks_keep);
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let f = a.as_str();
+        if let Some((flag, p)) = attached(f, &DIR_OPTS[..4]) {
+            out.extend([flag.to_owned(), abs(p)]);
+            continue;
+        }
+        out.push(match attached(f, &PATH_ATTACHED) {
+            Some((flag, p)) if !LINKER_B.contains(&f) => format!("{flag}{}", abs(p)),
+            _ => a.clone(),
+        });
+        if TAKES_VALUE.contains(&f) {
+            out.extend(it.next().cloned());
+        } else if DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) {
+            out.extend(it.next().map(|p| abs(p)));
+        }
+    }
+    out
+}
+
+/// The first of `flags` that `arg` starts with, and the value after it.
+fn attached<'a>(arg: &'a str, flags: &[&'static str]) -> Option<(&'static str, &'a str)> {
+    flags
+        .iter()
+        .find_map(|f| Some((*f, arg.strip_prefix(f).filter(|p| !p.is_empty())?)))
+}
+
 /// Stable clang arguments for `unit` under `scope` (shared by libclang, IR, PCH, and cache keys).
 /// Excludes transient `-ivfsoverlay` temp paths.
 pub fn clang_args_for_scope(unit: &Unit, scope: &Scope) -> Vec<String> {
-    let mut args = clang_args_inner(unit, scope.force_cpp);
+    let mut args = clang_args_keep(unit, scope.force_cpp, scope.symlinks_keep);
     // F3: the builtin headers of the clang that parses, unless the command names its own
     if !args
         .iter()
@@ -367,10 +440,160 @@ pub(crate) fn probe_vfs_cxx_tail(sample: &Unit, scope: &Scope) -> Vec<String> {
 }
 
 pub(super) fn absolute(dir: &Path, p: &str) -> String {
+    absolute_in(dir, p, true)
+}
+
+/// `p` against `dir`, without `.` folders and, unless `symlinks_keep`, without `name/..` pairs
+/// when no folder before a `..` is a symlink (`link/..` is the parent of the link's target).
+fn absolute_in(dir: &Path, p: &str, symlinks_keep: bool) -> String {
     let path = Path::new(p);
-    if path.is_absolute() {
-        p.to_string()
-    } else {
-        dir.join(path).to_string_lossy().into_owned()
+    if !p.split(['/', '\\']).any(|s| s == "." || s == "..") {
+        return if path.is_absolute() {
+            p.to_string()
+        } else {
+            dir.join(path).to_string_lossy().into_owned()
+        };
+    }
+    let joined = dir.join(path);
+    let parts: Vec<_> = joined.components().collect();
+    let last_up = parts.iter().rposition(|c| *c == Component::ParentDir);
+    let linked = |n: usize| (1..=n).any(|k| is_symlink(&parts[..k].iter().collect::<PathBuf>()));
+    let collapsed = match last_up {
+        Some(n) if symlinks_keep || linked(n) => parts
+            .iter()
+            .filter(|c| **c != Component::CurDir)
+            .collect::<PathBuf>(),
+        _ => crate::paths::lexical(&joined),
+    };
+    collapsed.to_string_lossy().into_owned()
+}
+
+fn is_symlink(p: &Path) -> bool {
+    static SEEN: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(Mutex::default).lock().unwrap();
+    *seen
+        .entry(p.to_owned())
+        .or_insert_with(|| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(dir: &Path, args: &[&str]) -> Unit {
+        Unit {
+            file: dir.join("a.cc"),
+            dir: dir.to_path_buf(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            outputs: vec![],
+        }
+    }
+
+    #[test]
+    fn only_listed_noise_flags_are_dropped() {
+        let dir = std::env::temp_dir();
+        let u = unit(
+            &dir,
+            &[
+                "clang++",
+                "-pipe",
+                "-fdiagnostics-color=always",
+                "-Xclang",
+                "-fcolor-diagnostics",
+                "-Wno-deprecated",
+                "-gmodules",
+                "-O2",
+                "-fPIC",
+                "-ffunction-sections",
+                "-mllvm",
+                "-ftime-trace",
+                "-c",
+                "a.cc",
+            ],
+        );
+        assert_eq!(
+            frontend_args(&u),
+            [
+                "-Xclang",
+                "-fcolor-diagnostics",
+                "-Wno-deprecated",
+                "-gmodules",
+                "-O2",
+                "-fPIC",
+                "-mllvm",
+                "-ftime-trace",
+            ]
+        );
+    }
+
+    #[test]
+    fn path_options_become_absolute() {
+        let dir = crate::paths::canonical(&std::env::temp_dir());
+        let at = |p: &str| dir.join(p).to_string_lossy().into_owned();
+        let abs = at("abs");
+        let attached_abs = format!("-I{abs}");
+        let u = unit(
+            &dir,
+            &[
+                "clang++",
+                "-Iinc",
+                &attached_abs,
+                "-Bstatic",
+                "--sysroot=rel",
+                "-B",
+                "tools",
+                "-Ffw",
+                "-isysroot",
+                "sdk",
+                "-Xclang",
+                "-Irel",
+            ],
+        );
+        assert_eq!(
+            absolute_paths(&frontend_args(&u), &dir, false),
+            [
+                "-I".into(),
+                at("inc"),
+                "-I".into(),
+                abs,
+                "-Bstatic".into(),
+                format!("--sysroot={}", at("rel")),
+                "-B".into(),
+                at("tools"),
+                format!("-F{}", at("fw")),
+                "-isysroot".into(),
+                at("sdk"),
+                "-Xclang".into(),
+                "-Irel".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn dot_dot_collapses_unless_a_symlink_precedes_it() {
+        let root = crate::paths::canonical(&std::env::temp_dir())
+            .join(format!("atlas-args-{}", std::process::id()));
+        let real = root.join("real").join("sub");
+        std::fs::create_dir_all(&real).unwrap();
+        let got = |p: &str, keep: bool| PathBuf::from(absolute_in(&root, p, keep));
+        assert_eq!(
+            got("real/./sub/../inc", false),
+            root.join("real").join("inc")
+        );
+        assert_eq!(
+            got("real/./sub/../inc", true),
+            root.join("real").join("sub").join("..").join("inc")
+        );
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, root.join("link"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&real, root.join("link"));
+        if linked.is_ok() {
+            assert_eq!(
+                got("link/../inc", false),
+                root.join("link").join("..").join("inc")
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -137,10 +137,10 @@ impl<'tu> Walker<'_, 'tu> {
     }
 
     fn collect_cpp_decl(&mut self, e: Entity<'tu>, k: EntityKind, parent: Entity<'tu>) {
-        if !self.tu.c
-            && matches!(k, EntityKind::FieldDecl | EntityKind::VarDecl)
-            && self.in_repo(&e)
-        {
+        if self.tu.c || !self.in_repo(&e) {
+            return;
+        }
+        if matches!(k, EntityKind::FieldDecl | EntityKind::VarDecl) {
             self.poly.variable(e, parent);
             e.visit_children(|child, _| {
                 crate::member_ptr::row(child, &mut self.tu.member_ptr);
@@ -148,22 +148,20 @@ impl<'tu> Walker<'_, 'tu> {
                 EntityVisitResult::Recurse
             });
         }
-        if !self.tu.c && self.in_repo(&e) {
-            if matches!(
-                k,
-                EntityKind::ClassDecl
-                    | EntityKind::StructDecl
-                    | EntityKind::ClassTemplate
-                    | EntityKind::ClassTemplatePartialSpecialization
-            ) && e.is_definition()
-            {
-                self.poly.record(e);
-            }
-            if k == EntityKind::BaseSpecifier {
-                self.collect_base_arguments(e);
-            }
-            self.collect_tpl_inst(e);
+        if matches!(
+            k,
+            EntityKind::ClassDecl
+                | EntityKind::StructDecl
+                | EntityKind::ClassTemplate
+                | EntityKind::ClassTemplatePartialSpecialization
+        ) && e.is_definition()
+        {
+            self.poly.record(e);
         }
+        if k == EntityKind::BaseSpecifier {
+            self.collect_base_arguments(e);
+        }
+        self.collect_tpl_inst(e);
     }
 
     fn collect_base_arguments(&mut self, e: Entity<'tu>) {
@@ -204,9 +202,10 @@ impl<'tu> Walker<'_, 'tu> {
                 self.poly.declaration(e);
             }
             if let Some(usr) = e.get_usr() {
+                let methods = e.get_overridden_methods().unwrap_or_default();
                 self.tu.virtuals.push(Virtual {
                     usr: usr.0,
-                    overrides: overridden(&e),
+                    overrides: overridden(&e, &methods),
                 });
             }
             return;
@@ -261,7 +260,8 @@ impl<'tu> Walker<'_, 'tu> {
             );
         let (access, qualifiers) = method_attributes(&e);
         let decl_site = self.declaration_site(e, &file, s.line);
-        let override_refs = override_references(&e);
+        let methods = e.get_overridden_methods().unwrap_or_default();
+        let override_refs = override_references(&methods);
         let (refs, sem_hash, sem_lines) = self.refs.function(e, s.line, t.line);
         Some(Def {
             usr: usr.0,
@@ -283,7 +283,7 @@ impl<'tu> Walker<'_, 'tu> {
             body_line: function_body(&e).map(|b| at_of(&b).line).filter(|&l| l > 0),
             internal,
             comment: e.get_comment(),
-            overrides: overridden(&e),
+            overrides: overridden(&e, &methods),
             calls: Vec::new(),
             implicit_dtors: Vec::new(),
             dead_dtors: Vec::new(),
@@ -319,9 +319,14 @@ impl<'tu> Walker<'_, 'tu> {
 
     fn collect_cli(&mut self, e: Entity<'tu>, key: crate::cli::FnRef) {
         let libs = self.tu.vendored.clone();
-        let cli = crate::cli::scan(e, key, &mut |x| {
-            self.file_of(x).filter(|_| !crate::vendored::of(x, &libs))
-        });
+        let mut tables = std::mem::take(&mut self.cli_tables);
+        let cli = crate::cli::scan(
+            e,
+            key,
+            &mut |x| self.file_of(x).filter(|_| !crate::vendored::of(x, &libs)),
+            &mut tables,
+        );
+        self.cli_tables = tables;
         self.tu.cli.append(cli);
     }
 }
@@ -388,12 +393,11 @@ fn method_attributes(e: &Entity) -> (Option<String>, Vec<String>) {
     (access, qualifiers)
 }
 
-fn override_references(e: &Entity) -> Vec<(String, String)> {
-    let mut override_refs: Vec<(String, String)> = e
-        .get_overridden_methods()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|m| {
+/// The methods `methods` (those a method overrides) by USR and qualified name.
+fn override_references(methods: &[Entity]) -> Vec<(String, String)> {
+    let mut override_refs: Vec<(String, String)> = methods
+        .iter()
+        .filter_map(|&m| {
             let mut name = scope_of(&m).0;
             name.push(plain_name(&m.get_name()?));
             Some((origin(m).get_usr()?.0, name.join("::")))
@@ -428,12 +432,11 @@ fn arg_types(e: &Entity) -> Vec<String> {
         .collect()
 }
 
-fn overridden(e: &Entity) -> Vec<String> {
-    let mut out: Vec<String> = e
-        .get_overridden_methods()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|m| origin(m).get_usr().map(|u| u.0))
+/// The USRs of what `e` overrides: `methods`, libclang's list of them, or those this finds.
+fn overridden(e: &Entity, methods: &[Entity]) -> Vec<String> {
+    let mut out: Vec<String> = methods
+        .iter()
+        .filter_map(|&m| origin(m).get_usr().map(|u| u.0))
         .collect();
     // A class template's method over a dependent base (`BlockIter<T> : Base<T>`): libclang
     // names nothing it overrides, so the bases' virtual methods of the same slot are looked up.
@@ -454,16 +457,21 @@ fn overridden(e: &Entity) -> Vec<String> {
 /// `virtual`, or `override` / `final` (in a template over a dependent base clang does not know
 /// it is virtual).
 pub(super) fn virtual_like(e: &Entity) -> bool {
-    e.is_virtual_method()
-        || [*e, e.get_canonical_entity()]
-            .into_iter()
-            .flat_map(|d| d.get_children())
-            .any(|a| {
-                matches!(
-                    a.get_kind(),
-                    EntityKind::OverrideAttr | EntityKind::FinalAttr
-                )
-            })
+    if e.get_kind() == EntityKind::FunctionDecl {
+        return false;
+    }
+    let marked = |d: Entity| {
+        d.get_children().iter().any(|a| {
+            matches!(
+                a.get_kind(),
+                EntityKind::OverrideAttr | EntityKind::FinalAttr
+            )
+        })
+    };
+    e.is_virtual_method() || marked(*e) || {
+        let canon = e.get_canonical_entity();
+        canon != *e && marked(canon)
+    }
 }
 
 /// The nearest bases' virtual methods with `e`'s name, arity and constness (any virtual

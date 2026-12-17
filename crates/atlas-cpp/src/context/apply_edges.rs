@@ -1,10 +1,13 @@
 use super::*;
 
 type States<'a> = IndexSet<(Entry<'a>, Option<usize>)>;
-type Queue<'a> = VecDeque<(Entry<'a>, Option<usize>, Option<String>)>;
+type Queue<'a> = VecDeque<(Entry<'a>, Option<usize>, Option<usize>)>;
+
+/// An edge's rule as state ids: `(from, to)` of its `EdgeContext`, `cpp:<id>` once kept.
+type Rule = (Option<usize>, Option<usize>);
 
 pub(super) struct Rules {
-    rules: Vec<Vec<EdgeContext>>,
+    rules: Vec<Vec<Rule>>,
     guarded: Vec<bool>,
     cut: Nodes,
 }
@@ -27,7 +30,7 @@ pub(super) fn trace(graph: &Graph, plan: &Programs, tests: &mut [Test]) -> Rules
     // distinction and to other entries, which then keep it. A receiver applies at the next
     // callee, and template keys follow step_ctx.
     let mut queue: VecDeque<_> = (0..ids.len())
-        .map(|u| ((u, None, None), None, None::<String>))
+        .map(|u| ((u, None, None), None, None::<usize>))
         .collect();
     let mut states = IndexSet::new();
     enter_tests(tests, ids, plan, &mut states, &mut queue);
@@ -54,16 +57,12 @@ pub(super) fn trace(graph: &Graph, plan: &Programs, tests: &mut [Test]) -> Rules
                     .or_else(|| open_pid.filter(|_| lib_roots.contains(&v)));
                 let to = (program.is_some() || recv.is_some() || tpl.is_some()).then(|| {
                     let (id, new) = states.insert_full((entry, program));
-                    let label = format!("cpp:{id}");
                     if new {
-                        queue.push_back((entry, program, Some(label.clone())));
+                        queue.push_back((entry, program, Some(id)));
                     }
-                    label
+                    id
                 });
-                rules[i].push(EdgeContext {
-                    from: from.clone(),
-                    to,
-                });
+                rules[i].push((from, to));
             }
         }
     }
@@ -103,13 +102,12 @@ fn enter_tests<'a>(
                 .or(open_pid.filter(|_| lib_roots.contains(&node)));
             if pid.is_some() {
                 let (state, new) = states.insert_full(((node, None, None), pid));
-                let label = format!("cpp:{state}");
                 if new {
-                    queue.push_back(((node, None, None), pid, Some(label.clone())));
+                    queue.push_back(((node, None, None), pid, Some(state)));
                 }
                 entry_ctx.push(TestEntryCtx {
                     entry: id.clone(),
-                    ctx: vec![label],
+                    ctx: vec![format!("cpp:{state}")],
                 });
             }
         }
@@ -124,17 +122,28 @@ impl Rules {
             guarded,
             cut,
         } = self;
-        let remove: Nodes = cut.into_iter().filter(|&i| rules[i].is_empty()).collect();
-        for (i, (edge, mut rules)) in edges.iter_mut().zip(rules).enumerate() {
-            if guarded[i] && rules.iter().all(|r| r.from.is_none()) {
+        let remove: Nodes = cut.iter().filter(|&i| rules[i].is_empty()).collect();
+        let label = |state: Option<usize>| state.map(|s| format!("cpp:{s}"));
+        for (i, (edge, rules)) in edges.iter_mut().zip(rules).enumerate() {
+            if !guarded[i] && rules.iter().all(|r| r.1.is_none()) {
+                edge.ctx = None;
+                continue;
+            }
+            let mut ctx: Vec<EdgeContext> = (rules.iter())
+                .map(|&(from, to)| EdgeContext {
+                    from: label(from),
+                    to: label(to),
+                })
+                .collect();
+            if guarded[i] && rules.iter().all(|r| r.0.is_none()) {
                 // Base-only rules are wildcards for specialized callers. An unentered source
                 // preserves the base path while requiring an exact match for specialized callers.
-                rules.push(EdgeContext {
+                ctx.push(EdgeContext {
                     from: Some("cpp:open".into()),
                     to: None,
                 });
             }
-            edge.ctx = (guarded[i] || rules.iter().any(|r| r.to.is_some())).then_some(rules);
+            edge.ctx = Some(ctx);
         }
         let mut index = 0;
         edges.retain(|e| {

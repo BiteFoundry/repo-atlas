@@ -1,7 +1,6 @@
 use super::*;
 use crate::parse::{Def, FnKind};
 use crate::{Merged, Targets, compdb, parse};
-use std::collections::BTreeMap;
 
 fn add_program_methods(tus: &mut [Tu], merged: &[Merged]) {
     // both.cpp makes an Impl and other.cpp an Extra at namespace scope; lib.cpp defines
@@ -122,10 +121,11 @@ fn definition(name: &str, usr: String, file: &str, units: &[usize]) -> Merged {
         calls: Vec::new(),
         implicit_dtors: Vec::new(),
         template_bindings: Vec::new(),
-        refs: BTreeMap::new(),
-        clean_sem_hashes: BTreeSet::new(),
-        all_sem_hashes: BTreeSet::new(),
+        refs: Vec::new(),
+        clean_sem_hashes: Default::default(),
+        all_sem_hashes: Default::default(),
         external_at: Default::default(),
+        has_clean: true,
     }
 }
 
@@ -207,6 +207,7 @@ fn programs_follow_the_commands_order_past_an_uncut_one_and_a_shared_closure() {
         &mut edges,
         &sites,
         &mut report,
+        2,
     );
     let got: Vec<String> = edges
         .iter()
@@ -371,6 +372,7 @@ fn solve_tests(
         edges_mut,
         &sites,
         &mut report,
+        2,
     );
     edges
 }
@@ -549,6 +551,49 @@ fn handlers_start_after_their_mains_without_cutting_other_consumers() {
     for root in ["shared_entry", "exported", "dispatch"] {
         assert_eq!(reach(&solved, root, &runs), runs, "{root}");
     }
+}
+
+/// Two FFI roots of one library share one solve, yet only the one that reaches an executable's
+/// code a function below keeps a program: a caller enters the open state at that one, not at the
+/// other.
+#[test]
+fn library_roots_sharing_a_solve_keep_their_own_programs() {
+    use EdgeKind::Call;
+    let solved = solve(
+        &[("app", true, &["core"]), ("core", false, &[])],
+        &[("app.cpp", &[0]), ("core.cpp", &[1])],
+        &[
+            ("main_app", 0),
+            ("exe_fn", 0),
+            ("api_a", 1),
+            ("inner_a", 1),
+            ("api_b", 1),
+            ("core_fn", 1),
+        ],
+        &[Tu::default(), Tu::default()],
+        &[],
+        &[
+            ("main_app", "api_a", Call),
+            ("main_app", "api_b", Call),
+            ("api_a", "inner_a", Call),
+            ("inner_a", "exe_fn", Call),
+            ("api_b", "core_fn", Call),
+        ],
+        &[
+            ("bin:app", "실행 파일", "main_app"),
+            ("FFI api_a", "FFI", "api_a"),
+            ("FFI api_b", "FFI", "api_b"),
+        ],
+    );
+    let entered = |to: &str| {
+        (solved.iter())
+            .find(|e| e.from == "main_app" && e.to == to)
+            .is_some_and(|e| e.ctx.iter().flatten().any(|r| r.to.is_some()))
+    };
+    assert!(entered("api_a"));
+    assert!(!entered("api_b"));
+    assert_eq!(reach(&solved, "api_a", &["exe_fn"]), [""; 0]);
+    assert_eq!(reach(&solved, "api_b", &["core_fn"]), ["core_fn"]);
 }
 
 /// A library's FFI root loses an executable's override only for a search that starts at the

@@ -104,15 +104,15 @@ fn write_script(
         build::strip_code(&mut atlas);
     }
     let data = serde_json::to_value(&atlas).context("데이터 직렬화")?;
+    let b = &atlas.base;
+    let (functions, edges, commands) = (b.functions.len(), b.edges.len(), b.commands.len());
+    drop(atlas);
     let checked = validate(&data);
     write_json_file(out, &data)?;
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let s = format!(
-        "{}\n{display} 파일 {files}개, 함수 {}개, 엣지 {}개, 커맨드 {}개\n{}",
+        "{}\n{display} 파일 {files}개, 함수 {functions}개, 엣지 {edges}개, 커맨드 {commands}개\n{}",
         shown.display(),
-        atlas.base.functions.len(),
-        atlas.base.edges.len(),
-        atlas.base.commands.len(),
         text_report(&checked)
     );
     stdout.write_all(s.as_bytes()).context("출력 실패")?;

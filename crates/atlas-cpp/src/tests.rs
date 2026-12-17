@@ -1,5 +1,6 @@
 use crate::direct::{merge_call_sites, populate_dyn_candidates};
 use crate::gather::Gather;
+use crate::merge::SeenUnits;
 use crate::parse::{Def, FnKind, Scope, Tu, Unit};
 use crate::placement::{function_targets, shared_dirs};
 use crate::records::{dep_hashes, hex16, ref_index, sem_hash_of};
@@ -10,7 +11,7 @@ use crate::{
     Merged, Targets, comment_text, compdb, cut, doc_comment, parse, parse_proc_status_vmhwm,
 };
 use atlas_model::schema::{CallSite, Confidence, Edge, EdgeKind};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 #[test]
@@ -132,10 +133,11 @@ fn a_header_near_no_sources_uses_its_top_folder() {
         calls: Vec::new(),
         implicit_dtors: Vec::new(),
         template_bindings: Vec::new(),
-        refs: BTreeMap::new(),
-        clean_sem_hashes: BTreeSet::new(),
-        all_sem_hashes: BTreeSet::new(),
-        external_at: BTreeSet::new(),
+        refs: Vec::new(),
+        clean_sem_hashes: Default::default(),
+        all_sem_hashes: Default::default(),
+        external_at: BTreeMap::new(),
+        has_clean: true,
     }];
     let scope = Scope {
         root: root.clone(),
@@ -217,10 +219,11 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             calls: Vec::new(),
             implicit_dtors: Vec::new(),
             template_bindings: Vec::new(),
-            refs: BTreeMap::new(),
-            clean_sem_hashes: BTreeSet::new(),
-            all_sem_hashes: BTreeSet::new(),
-            external_at: BTreeSet::new(),
+            refs: Vec::new(),
+            clean_sem_hashes: Default::default(),
+            all_sem_hashes: Default::default(),
+            external_at: BTreeMap::new(),
+            has_clean: true,
         },
         // Multi-variant primary source listed under both `prod_a` and `prod_b`: follows unit.
         Merged {
@@ -229,10 +232,11 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             calls: Vec::new(),
             implicit_dtors: Vec::new(),
             template_bindings: Vec::new(),
-            refs: BTreeMap::new(),
-            clean_sem_hashes: BTreeSet::new(),
-            all_sem_hashes: BTreeSet::new(),
-            external_at: BTreeSet::new(),
+            refs: Vec::new(),
+            clean_sem_hashes: Default::default(),
+            all_sem_hashes: Default::default(),
+            external_at: BTreeMap::new(),
+            has_clean: true,
         },
         Merged {
             def: mk_def("c:@F@run", "src/shared.cpp", "run"),
@@ -240,10 +244,11 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             calls: Vec::new(),
             implicit_dtors: Vec::new(),
             template_bindings: Vec::new(),
-            refs: BTreeMap::new(),
-            clean_sem_hashes: BTreeSet::new(),
-            all_sem_hashes: BTreeSet::new(),
-            external_at: BTreeSet::new(),
+            refs: Vec::new(),
+            clean_sem_hashes: Default::default(),
+            all_sem_hashes: Default::default(),
+            external_at: BTreeMap::new(),
+            has_clean: true,
         },
     ];
     let scope = Scope {
@@ -255,6 +260,76 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
     assert_eq!(targets.list[got[0]].name, "util");
     assert_eq!(targets.list[got[1]].name, "prod_a");
     assert_eq!(targets.list[got[2]].name, "prod_b");
+}
+
+/// A header goes to the target with sources the most directories into its own (`shared_dirs`),
+/// the first by name of those and the last of one name, never an interface library; with none,
+/// to its top folder.
+#[test]
+fn a_header_goes_to_the_nearest_target_by_name_then_index() {
+    let root = std::env::temp_dir();
+    let sources = [
+        ("b_lib", "STATIC_LIBRARY", "src/a/x.cc"),
+        ("a_lib", "STATIC_LIBRARY", "src/a/y.cc"),
+        ("a_lib", "STATIC_LIBRARY", "src/a/z/w.cc"),
+        ("0_api", "INTERFACE_LIBRARY", "src/a/z/q/i.h"),
+        ("c_lib", "STATIC_LIBRARY", "src/b/v.cc"),
+    ];
+    let mut targets = Targets {
+        list: (sources.iter())
+            .map(|&(name, kind, source)| compdb::Target {
+                name: name.into(),
+                kind: kind.into(),
+                sources: vec![root.join(source)],
+                ..Default::default()
+            })
+            .collect(),
+        from_cmake: true,
+        from: "cmake",
+        by_file: Default::default(),
+    };
+    let headers = [
+        "src/a/h.h",
+        "src/a/z/q/h.h",
+        "src/a/z/h.h",
+        "src/b/c/h.h",
+        "src/h.h",
+        "other/h.h",
+        "h.h",
+    ];
+    let base = reference_units().swap_remove(0).defs.swap_remove(1);
+    let merged: Vec<Merged> = (headers.iter())
+        .map(|&h| Merged {
+            def: Def {
+                file: h.into(),
+                ..base.clone()
+            },
+            units: Vec::new(),
+            calls: Vec::new(),
+            implicit_dtors: Vec::new(),
+            template_bindings: Vec::new(),
+            refs: Vec::new(),
+            clean_sem_hashes: Default::default(),
+            all_sem_hashes: Default::default(),
+            external_at: BTreeMap::new(),
+            has_clean: true,
+        })
+        .collect();
+    let scope = Scope {
+        root: root.clone(),
+        ..Scope::default()
+    };
+    let got = function_targets(&mut targets, &scope, &merged, &[], "top");
+    assert_eq!(got, [2, 2, 2, 4, 2, 5, 6]);
+    let names: Vec<&str> = got.iter().map(|&t| targets.list[t].name.as_str()).collect();
+    assert_eq!(names[5..], ["other", "top"]);
+    // the same as every target's sources compared with the header
+    for (h, &t) in headers.iter().zip(&got).take(5) {
+        let near = |t: usize| shared_dirs(sources[t].2, h);
+        let eligible = (0..sources.len()).filter(|&t| sources[t].1 != "INTERFACE_LIBRARY");
+        let best = eligible.max_by_key(|&t| (near(t), std::cmp::Reverse(sources[t].0), t));
+        assert_eq!(best, Some(t), "{h}");
+    }
 }
 
 #[test]
@@ -476,13 +551,54 @@ fn gather_merge_keeps_refs_union_and_order_independent_sem_hashes() {
     assert_eq!(g.merged.len(), 1);
     let m = &g.merged[0];
     // sym_a at line 7 was read (1) in tu1 and written (2) in tu2 -> OR'd to 3
-    assert_eq!(m.refs.get(&(0, 7)), Some(&3));
+    let access = |sym, line| {
+        m.refs
+            .iter()
+            .find(|r| (r.0, r.1) == (sym, line))
+            .map(|r| r.2)
+    };
+    assert_eq!(access(0, 7), Some(3));
     // sym_b at line 8 was remapped from local 0 -> global 1
-    assert_eq!(m.refs.get(&(1, 8)), Some(&1));
+    assert_eq!(access(1, 8), Some(1));
     assert_eq!(
-        m.clean_sem_hashes.iter().cloned().collect::<Vec<_>>(),
+        m.clean_sem_hashes.sorted(),
         vec!["aaaa1111bbbb2222", "cccc3333dddd4444"]
     );
+}
+
+#[test]
+fn outside_places_keep_the_units_that_show_them() {
+    // one header function read by a production unit, a test unit of the same folder group and
+    // another production unit
+    let at = |line| parse::At { line, col: 1 };
+    let base = reference_units().swap_remove(0).defs.swap_remove(1);
+    let unit = |file: &str, external: &[u32], cond: Vec<(u32, Vec<String>)>| Tu {
+        file: file.into(),
+        defs: vec![Def {
+            external_at: external.iter().map(|&l| at(l)).collect(),
+            cond_at: cond.into_iter().map(|(l, g)| (at(l), g)).collect(),
+            ..base.clone()
+        }],
+        ..Tu::default()
+    };
+    let mut g = Gather::new(vec![vec![0]; 3], vec![0; 3], HashSet::new());
+    g.add(unit("src/a.cc", &[5, 6], vec![(5, vec!["DEBUG".into()])]));
+    g.add(unit("test/a_test.cc", &[5, 7], vec![(5, Vec::new())]));
+    g.add(unit("src/b.cc", &[5], Vec::new()));
+    let m = &g.merged[0];
+    let bit = |u: usize| SeenUnits::Subset(vec![1 << u]);
+    let seen: Vec<(u32, SeenUnits)> = (m.external_at.iter())
+        .map(|(at, s)| (at.line, s.clone()))
+        .collect();
+    assert_eq!(seen, vec![(5, SeenUnits::All), (6, bit(0)), (7, bit(1))]);
+    let test = [false, true, false];
+    let production: Vec<u32> = (m.external_at.iter())
+        .filter(|(_, s)| s.any(&m.units, |u| !test[u]))
+        .map(|(at, _)| at.line)
+        .collect();
+    assert_eq!(production, vec![5, 6]);
+    // an unguarded call at a place clears the guards another unit shows there
+    assert_eq!(m.def.cond_at, vec![(at(5), Vec::<String>::new())]);
 }
 
 fn reference_units() -> Vec<Tu> {
@@ -578,9 +694,15 @@ fn refs_sem_hash_and_dep_hash_do_not_depend_on_unit_order() {
             serde_json::from_value(serde_json::json!({"from": "f", "to": "g", "kind": "call"}))
                 .expect("an edge");
         let refs = ref_index(&g.merged, &ids, &|_| true, &g.ref_symbols);
-        let dep = dep_hashes(&g.merged, &ids, &[edge], &g.ref_symbols);
+        let graph = vec![true; g.merged.len()];
+        let dep = dep_hashes(&g.merged, &ids, &[edge], &g.ref_symbols, &graph);
         let hashes: BTreeMap<String, (Option<String>, String)> = (g.merged.iter().zip(dep))
-            .map(|(m, dep)| (m.def.name.clone(), (sem_hash_of(m), dep)))
+            .map(|(m, dep)| {
+                (
+                    m.def.name.clone(),
+                    (sem_hash_of(m), dep.expect("a graph function")),
+                )
+            })
             .collect();
         let lines: BTreeMap<String, Option<u32>> = (g.merged.iter())
             .map(|m| (m.def.name.clone(), m.def.sem_lines))
@@ -608,7 +730,7 @@ fn refs_sem_hash_and_dep_hash_do_not_depend_on_unit_order() {
         })
     );
     // f's units disagree: a hash of both; g's agree: theirs. Every function has a depHash
-    assert_eq!(hashes["f"].0, Some(hex16(&["aaaa".into(), "bbbb".into()])));
+    assert_eq!(hashes["f"].0, Some(hex16(["aaaa", "bbbb"])));
     assert_eq!(hashes["g"].0.as_deref(), Some("gggg"));
     assert!(hashes.values().all(|(_, dep)| dep.len() == 16));
     assert_ne!(hashes["f"].1, hashes["g"].1);

@@ -446,3 +446,255 @@ fn cluster_pch_selects_isolated_headers_and_rejects_macro_leaks_and_undefs() {
     assert_eq!(plans[0].text, "#include \"core.hpp\"\n");
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// `files` written under a fresh temporary folder (the scope's root, `--fast-pch` on), and a unit
+/// for each of `tus` run there with `args`.
+fn fixture(
+    name: &str,
+    files: &[(String, String)],
+    tus: &[String],
+    args: &[&str],
+) -> (Scope, Vec<Unit>) {
+    let dir = std::env::temp_dir().join(format!("atlas-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for (rel, text) in files {
+        fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+        fs::write(dir.join(rel), text).unwrap();
+    }
+    let scope = Scope {
+        root: crate::paths::canonical(&dir),
+        fast_pch: true,
+        no_ir: true,
+        ..Scope::default()
+    };
+    let units = tus
+        .iter()
+        .map(|f| Unit {
+            file: scope.root.join(f),
+            dir: scope.root.clone(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            outputs: vec![],
+        })
+        .collect();
+    (scope, units)
+}
+
+fn pad(kib: usize) -> String {
+    format!("// {}\n", "x".repeat(kib * 1024))
+}
+
+fn file_set(pairs: &[(&str, String)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(p, t)| (p.to_string(), t.clone()))
+        .collect()
+}
+
+#[test]
+fn linker_modes_are_not_relative_paths() {
+    let args = |s: &str| {
+        s.split_ascii_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    assert!(!has_relative_path_arg(&args(
+        "-Bstatic -Bdynamic -Bsymbolic -Bsymbolic-functions"
+    )));
+    assert!(has_relative_path_arg(&args("-Bstatic -Btools")));
+}
+
+#[test]
+fn intersect_weighted_sum_matches_the_built_intersection() {
+    let weights: Vec<usize> = (1..=130).collect();
+    let (mut a, mut b) = (cluster::BitSet::new(130), cluster::BitSet::new(130));
+    for i in [0, 3, 64, 65, 127, 129] {
+        a.set(i);
+    }
+    for i in [3, 5, 65, 100, 129] {
+        b.set(i);
+    }
+    assert_eq!(a.intersect_weighted_sum(&b, &weights), 4 + 66 + 130);
+    assert_eq!(
+        a.intersect_weighted_sum(&b, &weights),
+        a.intersect(&b).weighted_sum(&weights)
+    );
+}
+
+#[test]
+fn macro_isolation_repeats_until_nothing_more_leaves() {
+    // a.hpp tests N, which the units define; dropping it drops d.hpp (unguarded, so never hoisted
+    // itself) from the PCH, and with it the M that b.hpp tests: b.hpp has to go too.
+    let files = file_set(&[
+        (
+            "inc/a.hpp",
+            format!(
+                "#pragma once\n#include \"d.hpp\"\n#ifdef N\n#endif\n{}",
+                pad(70)
+            ),
+        ),
+        ("inc/d.hpp", "#define M 1\n".into()),
+        (
+            "inc/b.hpp",
+            format!("#pragma once\n#ifdef M\n#endif\n{}", pad(70)),
+        ),
+        ("inc/c.hpp", format!("#pragma once\n{}", pad(70))),
+    ]);
+    let tus: Vec<String> = (0..3).map(|i| format!("u{i}.cc")).collect();
+    let tu = "#include \"a.hpp\"\n#include \"b.hpp\"\n#include \"c.hpp\"\n#define N 1\n";
+    let files = [
+        files,
+        tus.iter().map(|t| (t.clone(), tu.to_owned())).collect(),
+    ]
+    .concat();
+    let (scope, units) = fixture("fixed-point", &files, &tus, &["clang++", "-I", "inc"]);
+    let dirs = [scope.root.join("inc")];
+    let plans = cluster::select_clusters(&units, &[0, 1, 2], &dirs, &units[0].args, &scope);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].text, "#include \"c.hpp\"\n");
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn clusters_are_filtered_before_the_cluster_limit() {
+    // nine clusters; the largest one's header tests a macro its units define, so it is dropped and
+    // the eight others all get a PCH
+    let mut files = Vec::new();
+    let mut tus = Vec::new();
+    for k in 0..9 {
+        let test = if k == 8 { "#ifdef BAD\n#endif\n" } else { "" };
+        let header = format!("#pragma once\n{test}{}", pad(70 + k));
+        files.push((format!("inc/h{k}.hpp"), header));
+        for j in 0..3 {
+            let define = if k == 8 { "#define BAD 1\n" } else { "" };
+            tus.push(format!("u{k}_{j}.cc"));
+            files.push((
+                tus.last().unwrap().clone(),
+                format!("#include \"h{k}.hpp\"\n{define}"),
+            ));
+        }
+    }
+    let (scope, units) = fixture("truncate", &files, &tus, &["clang++", "-I", "inc"]);
+    let dirs = [scope.root.join("inc")];
+    let idx: Vec<usize> = (0..units.len()).collect();
+    let plans = cluster::select_clusters(&units, &idx, &dirs, &units[0].args, &scope);
+    assert_eq!(plans.len(), 8);
+    assert!(plans.iter().all(|p| p.matches.iter().all(|&i| i < 24)));
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn cluster_pch_follows_angled_includes_in_include_order() {
+    // <a.hpp> skips the -iquote folder's decoy; a.hpp (through d.hpp) defines the M b.hpp tests,
+    // so the PCH includes it first, as the units do
+    let files = file_set(&[
+        ("q/a.hpp", "int decoy;\n".into()),
+        ("inc/a.hpp", "#pragma once\n#include \"d.hpp\"\n".into()),
+        ("inc/d.hpp", "#pragma once\n#define M 1\n".into()),
+        (
+            "inc/b.hpp",
+            format!("#pragma once\n#ifdef M\n#endif\n{}", pad(70)),
+        ),
+    ]);
+    let tus: Vec<String> = (0..3).map(|i| format!("u{i}.cc")).collect();
+    let tu = "#include <a.hpp>\n#include \"b.hpp\"\n";
+    let files = [
+        files,
+        tus.iter().map(|t| (t.clone(), tu.to_owned())).collect(),
+    ]
+    .concat();
+    let args = ["clang++", "-iquote", "q", "-I", "inc"];
+    let (scope, units) = fixture("angled", &files, &tus, &args);
+    let dirs = [scope.root.join("q"), scope.root.join("inc")];
+    let plans = cluster::select_clusters(&units, &[0, 1, 2], &dirs, &units[0].args, &scope);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].text, "#include <a.hpp>\n#include \"b.hpp\"\n");
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn every_unit_is_published_once_whatever_the_jobs() {
+    let files = file_set(&[
+        (
+            "inc/a.hpp",
+            "#pragma once\ninline int a() { return 1; }\n".into(),
+        ),
+        ("inc/b0.hpp", "#pragma once\n".into()),
+        ("inc/b1.hpp", "#pragma once\n".into()),
+        ("inc/b2.hpp", "#pragma once\n".into()),
+        (
+            "inc/big.hpp",
+            format!(
+                "#pragma once\n{}inline int big() {{ return 2; }}\n",
+                pad(70)
+            ),
+        ),
+        (
+            "p0.cc",
+            "#include \"a.hpp\"\nint p0() { return a(); }\n".into(),
+        ),
+        (
+            "p1.cc",
+            "#include \"a.hpp\"\nint p1() { return a(); }\n".into(),
+        ),
+        (
+            "c0.cc",
+            "#include \"b0.hpp\"\n#include \"big.hpp\"\n".into(),
+        ),
+        (
+            "c1.cc",
+            "#include \"b1.hpp\"\n#include \"big.hpp\"\n".into(),
+        ),
+        (
+            "c2.cc",
+            "#include \"b2.hpp\"\n#include \"big.hpp\"\n".into(),
+        ),
+        ("s0.cc", "#include <stddef.h>\nint s0;\n".into()),
+        ("s1.cc", "#include <stddef.h>\nint s1;\n".into()),
+        ("lone.cc", "int lone;\n".into()),
+    ]);
+    let tus: Vec<String> = ["p0", "p1", "c0", "c1", "c2", "s0", "s1", "lone"]
+        .map(|t| format!("{t}.cc"))
+        .into();
+    let (scope, mut units) = fixture("publish", &files, &tus, &["clang++", "-I", "inc"]);
+    units[7].args.push("-DALONE".into());
+    for jobs in [1, 2] {
+        let lots = Mutex::new(Vec::new());
+        let built = build_with(&units, &scope, &BuildOpts { jobs }, &|lot, pch| {
+            lots.lock().unwrap().push((lot.to_vec(), pch.is_some()));
+        });
+        drop(built);
+        let lots = lots.into_inner().unwrap();
+        let mut seen: Vec<usize> = lots.iter().flat_map(|(lot, _)| lot.clone()).collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            (0..units.len()).collect::<Vec<_>>(),
+            "jobs {jobs}: {lots:?}"
+        );
+        assert!(
+            lots.iter().any(|(lot, pch)| *pch && !lot.is_empty()),
+            "{lots:?}"
+        );
+    }
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn permits_bound_concurrent_pch_builds() {
+    for jobs in [1, 2] {
+        let permits = Permits::new(jobs);
+        let (active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    let _permit = permits.acquire();
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(peak.into_inner(), jobs);
+    }
+}

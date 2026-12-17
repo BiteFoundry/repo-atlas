@@ -20,7 +20,7 @@ use crate::{BuildReport, Built, Extra, Options, compdb};
 use anyhow::{Context, bail};
 use atlas_common::git::{first_parent, is_ancestor, rev_parse, run as git};
 use atlas_common::history::{self, Step};
-use atlas_model::schema::{Atlas, BaseCommit, FileChange};
+use atlas_model::schema::{Atlas, BaseCommit};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -307,12 +307,41 @@ fn summed(times: Vec<(&'static str, f64)>) -> Vec<(&'static str, f64)> {
 
 /// Builds the history of `h.options.dir`.
 pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
-    let o = &h.options;
+    let (root, prev, shas) = match commits(&h.options, &h.range)? {
+        Ok(found) => found,
+        Err(done) => return Ok(done),
+    };
+    let data = match &h.range {
+        Range::Append { data, .. } => Some(Atlas::clone(data)),
+        _ => None,
+    };
+    build_commits(&h.options, h.cache, &root, prev.as_deref(), &shas, data)
+}
+
+/// [`build_history`] taking `Range::Append`'s data instead of a copy of it.
+pub fn build_history_owned(h: HistoryOptions) -> anyhow::Result<Outcome> {
+    let (root, prev, shas) = match commits(&h.options, &h.range)? {
+        Ok(found) => found,
+        Err(done) => return Ok(done),
+    };
+    let data = match h.range {
+        Range::Append { data, .. } => Some(*data),
+        _ => None,
+    };
+    build_commits(&h.options, h.cache, &root, prev.as_deref(), &shas, data)
+}
+
+/// The repository folder, the commit before the first one built and the commits to build; Err:
+/// nothing to build.
+type Found = (PathBuf, Option<String>, Vec<String>);
+type Commits = (Option<String>, Vec<String>);
+
+fn commits(o: &Options, range: &Range) -> anyhow::Result<Result<Found, Outcome>> {
     let root = crate::paths::normalize_path(&o.dir, false);
     if !root.is_dir() {
         bail!("{} 폴더가 없음", o.dir.display());
     }
-    let (prev, shas, data) = match &h.range {
+    let (prev, shas) = match range {
         Range::Commits(r) => {
             let Some((from, to)) = r.split_once("..") else {
                 bail!("--commits는 A..B 형식")
@@ -320,60 +349,68 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
             let base = rev_parse(&root, from)?;
             let mut shas = vec![base.clone()];
             shas.extend(first_parent(&root, &base, to)?);
-            (None, shas, None)
+            (None, shas)
         }
         Range::Last(n) => {
             let base = rev_parse(&root, &format!("HEAD~{n}"))?;
             let mut shas = vec![base.clone()];
             shas.extend(first_parent(&root, &base, "HEAD")?);
-            (None, shas, None)
+            (None, shas)
         }
-        Range::Append { data, to } => {
-            let Some(last) = data.commits().last().map(|c| c.sha.clone()) else {
-                bail!(
-                    "기존 데이터에 커밋 히스토리가 없어 이어 붙일 곳을 모름. 처음 한 번은 --commits A..B 또는 --last N으로 만들 것"
-                );
-            };
-            let end_rev = to.as_deref().unwrap_or("HEAD");
-            let last_full = rev_parse(&root, &last).with_context(|| {
-                format!("기존 데이터의 마지막 커밋 {last}을 저장소에서 찾지 못함")
-            })?;
-            let end = rev_parse(&root, end_rev)?;
-            if last_full == end {
-                return Ok(Outcome::UpToDate { last });
-            }
-            if !is_ancestor(&root, &last_full, &end)? {
-                bail!(
-                    "기존 데이터의 마지막 커밋 {last}이 {end_rev}({})의 조상이 아님. 히스토리를 다시 썼거나(rebase, force push) 다른 브랜치임. --commits로 처음부터 다시 만들 것",
-                    &end[..last.len().min(end.len())]
-                );
-            }
-            let list = first_parent(&root, &last_full, &end)?;
-            let joined = match list.first() {
-                Some(first) => {
-                    git(&root, &["rev-parse", &format!("{first}^1")])?.trim() == last_full
-                }
-                None => false,
-            };
-            if !joined {
-                bail!(
-                    "기존 데이터의 마지막 커밋 {last}이 {end_rev}의 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). --commits로 처음부터 다시 만들 것"
-                );
-            }
-            (Some(last_full), list, Some(data))
-        }
+        Range::Append { data, to } => match after_data(&root, data, to.as_deref())? {
+            Ok(found) => found,
+            Err(done) => return Ok(Err(done)),
+        },
     };
-    build_commits(h, &root, prev.as_deref(), &shas, data.map(Box::as_ref))
+    Ok(Ok((root, prev, shas)))
+}
+
+/// For `Range::Append`: the data's last commit and the first-parent commits after it up to `to`;
+/// Err: there are none.
+fn after_data(
+    root: &Path,
+    data: &Atlas,
+    to: Option<&str>,
+) -> anyhow::Result<Result<Commits, Outcome>> {
+    let Some(last) = data.commits().last().map(|c| c.sha.clone()) else {
+        bail!(
+            "기존 데이터에 커밋 히스토리가 없어 이어 붙일 곳을 모름. 처음 한 번은 --commits A..B 또는 --last N으로 만들 것"
+        );
+    };
+    let end_rev = to.unwrap_or("HEAD");
+    let last_full = rev_parse(root, &last)
+        .with_context(|| format!("기존 데이터의 마지막 커밋 {last}을 저장소에서 찾지 못함"))?;
+    let end = rev_parse(root, end_rev)?;
+    if last_full == end {
+        return Ok(Err(Outcome::UpToDate { last }));
+    }
+    if !is_ancestor(root, &last_full, &end)? {
+        bail!(
+            "기존 데이터의 마지막 커밋 {last}이 {end_rev}({})의 조상이 아님. 히스토리를 다시 썼거나(rebase, force push) 다른 브랜치임. --commits로 처음부터 다시 만들 것",
+            &end[..last.len().min(end.len())]
+        );
+    }
+    let list = first_parent(root, &last_full, &end)?;
+    let joined = match list.first() {
+        Some(first) => git(root, &["rev-parse", &format!("{first}^1")])?.trim() == last_full,
+        None => false,
+    };
+    if !joined {
+        bail!(
+            "기존 데이터의 마지막 커밋 {last}이 {end_rev}의 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). --commits로 처음부터 다시 만들 것"
+        );
+    }
+    Ok(Ok((Some(last_full), list)))
 }
 
 fn build_commits(
-    h: &HistoryOptions,
+    o: &Options,
+    cache: Option<&Cache>,
     root: &Path,
     prev: Option<&str>,
     shas: &[String],
-    data: Option<&Atlas>,
+    data: Option<Atlas>,
 ) -> anyhow::Result<Outcome> {
-    let o = &h.options;
     let cpp = o.config.cpp.clone().unwrap_or_default();
     let given = o
         .compile_commands
@@ -398,7 +435,11 @@ fn build_commits(
         .trim()
         .to_string();
     let checkout = wt.path().join(&prefix);
-    let mut snapshots: Vec<(BaseCommit, Atlas)> = Vec::with_capacity(total);
+    let commits_before = data.is_some();
+    let mut out = data.map(|d| {
+        let prev = history::last_snapshot(&d);
+        history::Append::new(d, prev, None)
+    });
     let mut report = BuildReport::default();
     let mut tcl = crate::tcl_bridge::ResolvedTclBridge::default();
     let mut py = crate::py_bridge::ResolvedPyBridge::default();
@@ -409,7 +450,7 @@ fn build_commits(
         if i > 0 {
             git(wt.path(), &["checkout", "--quiet", "--detach", sha])?;
         }
-        let (commit, how, b) = plan.build_commit(&checkout, h, sha, &mut times)?;
+        let (commit, how, b) = plan.build_commit(&checkout, o, cache, sha, &mut times)?;
         let seconds = t.elapsed().as_secs_f64();
         let stats = b.report.cache.clone();
         eprintln!(
@@ -433,11 +474,13 @@ fn build_commits(
         report = b.report;
         tcl = b.tcl;
         py = b.py;
-        snapshots.push((commit, b.atlas));
+        let before = i.checked_sub(1).map(|j| shas[j].as_str()).or(prev);
+        add_snapshot(&mut out, root, before, sha, commit, b.atlas)?;
     }
     drop(wt);
 
-    let (atlas, commits_total) = assemble_steps(root, prev, shas, data, snapshots)?;
+    let atlas = out.context("기준 스냅샷")?.finish();
+    let commits_total = commits_before.then(|| atlas.commits().len());
     report.cache = sum_stats(&notes);
     Ok(Outcome::Built(Box::new(HistoryBuilt {
         built: Built {
@@ -457,11 +500,11 @@ impl Plan {
     fn build_commit(
         &self,
         checkout: &Path,
-        h: &HistoryOptions,
+        o: &Options,
+        cache: Option<&Cache>,
         sha: &str,
         times: &mut Vec<(&'static str, f64)>,
     ) -> anyhow::Result<(BaseCommit, Commands, Built)> {
-        let o = &h.options;
         let commit = atlas_common::git::commit(&self.root, sha)?;
         let tc = Instant::now();
         let (cc, cmake_build, how) = self
@@ -480,7 +523,7 @@ impl Plan {
         let b = crate::build_with(
             &step,
             &Extra {
-                cache: h.cache,
+                cache,
                 cmake_build,
                 ..Extra::default()
             },
@@ -490,51 +533,28 @@ impl Plan {
     }
 }
 
-fn assemble_steps(
+/// Adds commit `sha`'s snapshot to the history: its first one when nothing is `before` it, else
+/// a step with the files changed since.
+fn add_snapshot(
+    out: &mut Option<history::Append<'static>>,
     root: &Path,
-    prev: Option<&str>,
-    shas: &[String],
-    data: Option<&Atlas>,
-    snapshots: Vec<(BaseCommit, Atlas)>,
-) -> anyhow::Result<(Atlas, Option<usize>)> {
-    let total = shas.len();
-    let mut steps: Vec<Step> = Vec::with_capacity(total);
-    let mut first: Option<Atlas> = None;
-    for (i, (commit, atlas)) in snapshots.into_iter().enumerate() {
-        let before = if i > 0 {
-            Some(shas[i - 1].as_str())
-        } else {
-            prev
-        };
-        let files: Option<Vec<FileChange>> = match before {
-            Some(p) => Some(history::numstat(&git(
-                root,
-                &["diff", "--numstat", "--no-renames", p, &shas[i]],
-            )?)),
-            None => None,
-        };
-        match files {
-            None => first = Some(atlas),
-            Some(files) => steps.push(Step {
-                commit,
-                files,
-                atlas,
-            }),
-        }
-    }
-    let (atlas, commits_total) = match data {
-        Some(d) => {
-            let prev = history::last_snapshot(d);
-            let a = history::extend(d.clone(), prev, steps);
-            let n = a.commits().len();
-            (a, Some(n))
-        }
-        None => (
-            history::assemble(first.context("기준 스냅샷")?, steps),
-            None,
-        ),
+    before: Option<&str>,
+    sha: &str,
+    commit: BaseCommit,
+    atlas: Atlas,
+) -> anyhow::Result<()> {
+    let Some(before) = before else {
+        *out = Some(history::Append::from_base(atlas));
+        return Ok(());
     };
-    Ok((atlas, commits_total))
+    let diff = git(root, &["diff", "--numstat", "--no-renames", before, sha])?;
+    let files = history::numstat(&diff);
+    out.as_mut().context("기준 스냅샷")?.push(Step {
+        commit,
+        files,
+        atlas,
+    });
+    Ok(())
 }
 
 /// The cache numbers of every step together.

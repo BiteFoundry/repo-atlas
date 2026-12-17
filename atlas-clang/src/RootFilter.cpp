@@ -18,6 +18,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/SaveAndRestore.h"
 
+#include <array>
 #include <string>
 
 using namespace clang;
@@ -34,7 +35,7 @@ enum FileState : uint8_t { NoFile = 0, OutsideFile = 1, RepoFile = 2 };
 /* Declaration kinds whose cursor is never a namespace, a linkage specification or an
  * unexposed declaration (getCursorKindForDecl), and is placed at Decl::getLocation(). */
 bool isClosedKind(Decl::Kind K) {
-  static const Decl::Kind Closed[] = {
+  static constexpr Decl::Kind Closed[] = {
       Decl::Function,          Decl::Var,
       Decl::Typedef,           Decl::TypeAlias,
       Decl::TypeAliasTemplate, Decl::Record,
@@ -50,7 +51,13 @@ bool isClosedKind(Decl::Kind K) {
       Decl::Field,             Decl::ParmVar,
       Decl::AccessSpec,        Decl::Import,
   };
-  return llvm::is_contained(Closed, K);
+  static constexpr auto Table = [] {
+    std::array<bool, Decl::lastDecl + 1> IsClosed{};
+    for (Decl::Kind C : Closed)
+      IsClosed[C] = true;
+    return IsClosed;
+  }();
+  return Table[K];
 }
 
 class RootVisit {

@@ -9,7 +9,7 @@
 //! looks there, and the caller runs again with `LIBCLANG_PATH` set to what it found (a process
 //! cannot set its own environment without `unsafe`).
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -162,23 +162,46 @@ fn version(name: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// `LIBCLANG_PATH`, unless unset or empty.
+fn libclang_path() -> Option<OsString> {
+    std::env::var_os("LIBCLANG_PATH").filter(|v| !v.is_empty())
+}
+
+/// Bundled `libclang` shipped beside the `repo-atlas` executable, ignoring `LIBCLANG_PATH`.
+pub fn find_bundled_dir() -> Option<PathBuf> {
+    bundled_beside(&std::env::current_exe().ok()?)
+}
+
+/// The folder next to `exe` (its real location when it is a link) that has libclang: its own,
+/// its `lib` or `bin`, or its parent's `lib` or `bin`.
+fn bundled_beside(exe: &Path) -> Option<PathBuf> {
+    let exe = crate::paths::canonical(exe);
+    let dir = exe.parent()?;
+    let up = dir.parent().unwrap_or(dir);
+    let file = Os::current().file();
+    [
+        dir.to_path_buf(),
+        dir.join("lib"),
+        dir.join("bin"),
+        up.join("lib"),
+        up.join("bin"),
+    ]
+    .into_iter()
+    .find(|d| d.join(file).is_file())
+}
+
 /// Bundled `libclang` shipped beside the `repo-atlas` executable, when `LIBCLANG_PATH` is unset.
 pub fn bundled_dir() -> Option<PathBuf> {
-    if std::env::var_os("LIBCLANG_PATH").is_some() {
+    if libclang_path().is_some() {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let file = Os::current().file();
-    [dir.to_path_buf(), dir.join("../lib"), dir.join("../bin")]
-        .into_iter()
-        .find(|d| d.join(file).is_file())
+    find_bundled_dir()
 }
 
 /// The first folder of [`candidates`] that has libclang, for this OS. None when `LIBCLANG_PATH`
 /// is set (clang-sys then looks only there) or nothing is found.
 pub fn extra_dir() -> Option<PathBuf> {
-    if std::env::var_os("LIBCLANG_PATH").is_some() {
+    if libclang_path().is_some() {
         return None;
     }
     if let Some(dir) = bundled_dir() {
@@ -204,16 +227,18 @@ pub fn extra_dir() -> Option<PathBuf> {
 /// binary, or found in [`extra_dir`].
 pub fn resolved_library_path() -> Option<PathBuf> {
     let file = Os::current().file();
-    if let Some(raw) = std::env::var_os("LIBCLANG_PATH") {
+    if let Some(raw) = libclang_path() {
         let p = PathBuf::from(raw);
         if p.is_file() {
             return Some(p);
         }
-        let candidate = p.join(file);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        return None;
+        // distributions without the development package ship only the versioned name
+        let versioned = (Os::current() == Os::Linux).then_some("libclang.so.1");
+        return [Some(file), versioned]
+            .into_iter()
+            .flatten()
+            .map(|f| p.join(f))
+            .find(|c| c.is_file());
     }
     extra_dir().map(|d| d.join(file))
 }
@@ -301,6 +326,55 @@ mod tests {
             ]
         );
         assert!(candidates(Os::Linux, &env, &list).is_empty());
+    }
+
+    #[test]
+    fn bundled_libclang_is_found_beside_the_real_executable() {
+        let root = crate::paths::canonical(&std::env::temp_dir())
+            .join(format!("atlas-bundled-{}", std::process::id()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        let exe = bin.join("repo-atlas");
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(bundled_beside(&exe), None);
+        std::fs::write(root.join("lib").join(Os::current().file()), "").unwrap();
+        assert_eq!(bundled_beside(&exe), Some(root.join("lib")));
+        std::fs::write(bin.join(Os::current().file()), "").unwrap();
+        assert_eq!(bundled_beside(&exe), Some(bin.clone()));
+        #[cfg(unix)]
+        {
+            let link = root.join("elsewhere");
+            std::fs::create_dir_all(&link).unwrap();
+            std::os::unix::fs::symlink(&exe, link.join("repo-atlas")).unwrap();
+            assert_eq!(bundled_beside(&link.join("repo-atlas")), Some(bin));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Setting a variable in this process needs `unsafe`, so the test runs itself again.
+    #[test]
+    fn empty_libclang_path_counts_as_unset() {
+        const NAME: &str = "libclang::tests::empty_libclang_path_counts_as_unset";
+        if std::env::var_os("ATLAS_TEST_EMPTY_LIBCLANG_PATH").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("LIBCLANG_PATH", "")
+                .env("ATLAS_TEST_EMPTY_LIBCLANG_PATH", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        assert_eq!(std::env::var_os("LIBCLANG_PATH"), Some(OsString::new()));
+        assert_eq!(libclang_path(), None);
+        assert_eq!(bundled_dir(), find_bundled_dir());
+        assert_eq!(
+            resolved_library_path(),
+            extra_dir().map(|d| d.join(Os::current().file()))
+        );
     }
 
     #[test]

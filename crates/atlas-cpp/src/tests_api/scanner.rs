@@ -1,5 +1,7 @@
 use super::{Class, Decl, Facts, MacroVar, Reg, SigAssign, SigCall};
+use crate::indirect::with_file;
 use crate::parse::{Scope, is_class, is_function, origin};
+use clang::source::{Location, SourceLocation};
 use clang::{Accessibility, Entity, EntityKind, EntityVisitResult, Visibility};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,7 +21,6 @@ struct Scanner<'a> {
     scope: &'a Scope,
     c_unit: bool,
     files: HashMap<PathBuf, Option<String>>,
-    texts: HashMap<PathBuf, Option<String>>,
     out: Facts,
 }
 
@@ -28,7 +29,6 @@ pub(crate) fn scan_children(children: &[Entity], scope: &Scope, c_unit: bool) ->
         scope,
         c_unit,
         files: HashMap::new(),
-        texts: HashMap::new(),
         out: Facts::default(),
     };
     s.decls(children);
@@ -64,18 +64,15 @@ impl Scanner<'_> {
     /// its own).
     fn macro_of(&mut self, e: &Entity) -> Option<String> {
         let x = e.get_location()?.get_expansion_location();
-        let path = x.file?.get_path();
-        let text = self
-            .texts
-            .entry(path.clone())
-            .or_insert_with(|| self.scope.read_to_string(&path).ok())
-            .as_deref()?;
-        let line = text.lines().nth(x.line.checked_sub(1)? as usize)?;
-        let rest = line.get(x.column.checked_sub(1)? as usize..)?;
-        let word: String = rest
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
+        let path = self.scope.resolve_disk_path(&x.file?.get_path());
+        let word = with_file(path, |bytes| {
+            let rest = bytes.get(x.offset as usize..)?;
+            let rest = String::from_utf8_lossy(&rest[..rest.len().min(256)]);
+            let word: String = (rest.chars())
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            Some(word)
+        })?;
         (!word.is_empty() && Some(&word) != e.get_name().as_ref()).then_some(word)
     }
 
@@ -370,16 +367,7 @@ impl Scanner<'_> {
                 _ => {}
             }
         }
-        // `class NAME_EXPORT Name`: an export macro (empty in a static build) right before the
-        // unqualified name; `class ALIGN_AS(64) Name` and `struct Outer::Inner` are not exports
-        let name = e.get_name().unwrap_or_default();
-        let t = tokens(&e);
-        let head = t.iter().position(|x| x == "{").unwrap_or(t.len());
-        exported |= t[..head].windows(3).any(|w| {
-            matches!(w[0].as_str(), "class" | "struct" | "union")
-                && export_macro(&w[1])
-                && w[2] == name
-        });
+        exported = exported || self.export_head(&e);
         self.out.classes.push(Class {
             usr: u,
             file,
@@ -389,6 +377,75 @@ impl Scanner<'_> {
             public,
         });
     }
+}
+
+impl Scanner<'_> {
+    /// `class NAME_EXPORT Name`: an export macro (empty in a static build) right before the
+    /// unqualified name; `class ALIGN_AS(64) Name` and `struct Outer::Inner` are not exports. The
+    /// head is read from the file when the class is written there plainly, else by tokens.
+    fn export_head(&self, e: &Entity) -> bool {
+        let name = e.get_name().unwrap_or_default();
+        if let Some(r) = e.get_range()
+            && let (Some(a), Some(b)) = (written(r.get_start()), written(r.get_end()))
+            && a.file == b.file
+            && let Some(head) = self.head_text(a, b)
+        {
+            return exports(head_tokens(&head), &name);
+        }
+        let t = tokens(e);
+        let head = t.iter().position(|x| x == "{").unwrap_or(t.len());
+        exports(t[..head].iter().map(String::as_str), &name)
+    }
+
+    /// The source from `a` to the first `{` before `b`, when no comment or directive is in it.
+    fn head_text(&self, a: Location, b: Location) -> Option<String> {
+        let path = self.scope.resolve_disk_path(&a.file?.get_path());
+        with_file(path, |bytes| {
+            let text = bytes.get(a.offset as usize..b.offset as usize)?;
+            let head = &text[..text.iter().position(|&c| c == b'{')?];
+            let hidden = head.windows(2).any(|w| w == b"//" || w == b"/*") || head.contains(&b'#');
+            (!hidden).then(|| String::from_utf8_lossy(head).into_owned())
+        })
+    }
+}
+
+/// Where `l` is in its file, when no macro writes it.
+fn written(l: SourceLocation) -> Option<Location> {
+    let (s, f, x) = (
+        l.get_spelling_location(),
+        l.get_file_location(),
+        l.get_expansion_location(),
+    );
+    let same = |a: Location, b: Location| (a.file, a.offset) == (b.file, b.offset);
+    (f.file.is_some() && same(s, f) && same(f, x)).then_some(f)
+}
+
+/// The tokens of a class head as written: words, and each other character but whitespace.
+fn head_tokens(text: &str) -> impl Iterator<Item = &str> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        rest = rest.trim_start();
+        let c = rest.chars().next()?;
+        let len = if word(c) {
+            rest.find(|c| !word(c)).unwrap_or(rest.len())
+        } else {
+            c.len_utf8()
+        };
+        let (token, tail) = rest.split_at(len);
+        rest = tail;
+        Some(token)
+    })
+}
+
+/// Whether `class`, `struct` or `union`, an export macro and `name` follow each other.
+fn exports<'s>(mut tokens: impl Iterator<Item = &'s str>, name: &str) -> bool {
+    let (mut a, mut b) = ("", "");
+    tokens.any(|c| {
+        let hit = matches!(a, "class" | "struct" | "union") && export_macro(b) && c == name;
+        (a, b) = (b, c);
+        hit
+    })
 }
 
 /// A macro named as an export marker: `TK_API`, `LEVELDB_EXPORT`, `GTEST_API_`, `EXPORT_API`.
@@ -482,4 +539,34 @@ fn strings(e: &Entity, file_name: &str) -> Vec<String> {
         EntityVisitResult::Recurse
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_export_macro_before_a_brace_in_a_comment() {
+        let src = "#define TK_API
+class TK_API Widget // {
+{
+public:
+  void run();
+};
+class TK_API Gadget {
+public:
+  void run();
+};
+class Plain {
+public:
+  void run();
+};
+";
+        let (tu, _) = crate::indirect::tests::resolved_graph("scanner-head", src);
+        let exported = |usr: &str| {
+            let c = tu.tests_api.classes.iter().find(|c| c.usr == usr);
+            c.expect("class").exported
+        };
+        assert!(exported("c:@S@Widget"));
+        assert!(exported("c:@S@Gadget"));
+        assert!(!exported("c:@S@Plain"));
+    }
 }

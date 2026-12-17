@@ -2,7 +2,10 @@ use super::*;
 
 type Job = (usize, Vec<usize>, bool);
 type Cuts = (usize, Nodes, Nodes);
-type Solution = (usize, Nodes, Nodes, Nodes);
+/// What a program's solution depends on: its root's executables, whether the root is a
+/// library's, and the seeds of what it makes when it knows that (a [`Job`]'s `makes`).
+type Key = (Vec<usize>, bool, Option<Vec<usize>>);
+type Solution = (Nodes, Nodes, Nodes);
 
 pub(super) struct Programs<'a> {
     pub programs: IndexSet<Cuts>,
@@ -18,6 +21,7 @@ impl<'a> Programs<'a> {
         owners: &Owners<'a>,
         commands: &[Command],
         tests: &[Test],
+        jobs: usize,
     ) -> Self {
         let p = graph.p;
         let by_id: HashMap<_, _> = p
@@ -27,33 +31,34 @@ impl<'a> Programs<'a> {
             .enumerate()
             .map(|(i, t)| (&t.id, i))
             .collect();
-        let (jobs, mut lib_roots) = command_jobs(p, &graph.ids, &owners.owners, commands);
-        let program = |job: &Job| solve_program(job, graph, owners, &by_id, &lib_roots);
-        // the programs at once, a run of them per core, taken in the commands' order
-        let solved: Vec<_> = if jobs.len() < 2 {
-            jobs.iter().map(&program).collect()
-        } else {
-            let per = jobs
-                .len()
-                .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()));
-            std::thread::scope(|s| {
-                let runs: Vec<_> = jobs
-                    .chunks(per)
-                    .map(|run| s.spawn(|| run.iter().map(&program).collect::<Vec<_>>()))
+        let (found, mut lib_roots) = command_jobs(p, &graph.ids, &owners.owners, commands);
+        // a job's solution depends on its root only through its key: one solve for each
+        let mut keys = IndexSet::new();
+        let roots: Vec<(usize, usize)> = (found.into_iter())
+            .map(|(root, seeds, makes)| {
+                let exes = (owners.owners[root].iter().copied())
+                    .filter(|&t| p.targets.list[t].executable)
                     .collect();
-                runs.into_iter()
-                    .flat_map(|run| run.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                    .collect()
+                let key = (exes, lib_roots.contains(&root), makes.then_some(seeds));
+                (root, keys.insert_full(key).0)
             })
-        };
+            .collect();
+        let solved = in_runs(keys.len(), jobs, |k| {
+            solve_program(&keys[k], graph, owners, &by_id)
+        });
         let mut closures = IndexSet::new();
         let mut programs = IndexSet::new();
         let mut mains = HashMap::new();
-        for (root, linked, denied, live) in solved {
-            let (lid, _) = closures.insert_full(linked);
+        let mut lids = vec![None; keys.len()];
+        let mut pids = vec![None; keys.len()];
+        for (root, k) in roots {
+            let (linked, denied, live) = &solved[k];
+            let lid = *lids[k].get_or_insert_with(|| closures.insert_full(linked.clone()).0);
             // a library root that reaches no executable's code needs no state
             if !denied.is_empty() && (!lib_roots.contains(&root) || live.contains(&root)) {
-                let (pid, _) = programs.insert_full((lid, denied, live));
+                let pid = *pids[k].get_or_insert_with(|| {
+                    (programs.insert_full((lid, denied.clone(), live.clone()))).0
+                });
                 mains.insert(root, pid);
             }
         }
@@ -76,10 +81,28 @@ impl<'a> Programs<'a> {
     }
 }
 
+/// `f(k)` for each `k` in `0..n`, in order: a run of them on each of `jobs` threads.
+fn in_runs<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if n < 2 || jobs < 2 {
+        return (0..n).map(f).collect();
+    }
+    let per = n.div_ceil(jobs);
+    let f = &f;
+    std::thread::scope(|s| {
+        let runs: Vec<_> = (0..n)
+            .step_by(per)
+            .map(|start| s.spawn(move || (start..n.min(start + per)).map(f).collect::<Vec<_>>()))
+            .collect();
+        runs.into_iter()
+            .flat_map(|run| run.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 fn command_jobs(
     p: &Placed,
     ids: &Ids,
-    owners: &[Nodes],
+    owners: &[Vec<usize>],
     commands: &[Command],
 ) -> (Vec<Job>, HashSet<usize>) {
     let executable = |t: &usize| p.targets.list[*t].executable;
@@ -139,39 +162,36 @@ fn command_jobs(
 // A program's linked targets, the edges it cuts and the live callers of those, each read
 // from the shared graph alone.
 fn solve_program(
-    &(root, ref seeds, makes): &Job,
+    (executables, lib, seeds): &Key,
     graph: &Graph,
     ownership: &Owners,
     by_id: &Ids,
-    lib_roots: &HashSet<usize>,
 ) -> Solution {
     let p = graph.p;
     let owners = &ownership.owners;
     let executable = |t: &usize| p.targets.list[*t].executable;
-    let mut executables = owners[root].iter().copied().filter(executable).peekable();
     let mut linked = Nodes::new();
-    if executables.peek().is_some() {
-        expand(&mut linked, executables, |u, q| {
+    if executables.is_empty() {
+        linked.extend(0..p.targets.list.len());
+    } else {
+        expand(&mut linked, executables.iter().copied(), |u, q| {
             for id in &p.targets.list[u].links {
                 q.push(by_id[id]);
             }
         });
-    } else {
-        linked.extend(0..p.targets.list.len());
     }
-    let lib = lib_roots.contains(&root);
     let foreign = |v: usize| {
         let of = &owners[v];
         !of.is_empty()
-            && if lib {
+            && if *lib {
                 of.iter().all(executable)
             } else {
-                of.is_disjoint(&linked)
+                !of.iter().any(|t| linked.contains(t))
             }
     };
     // Without a main for each executable, what its handler makes is unknown.
     let mut made = BTreeSet::new();
-    if makes {
+    if let Some(seeds) = seeds {
         let queue = initializers(seeds, graph, ownership, &linked, &foreign, &mut made);
         propagate(graph, ownership, &foreign, &mut made, queue);
     }
@@ -184,7 +204,7 @@ fn solve_program(
     let mut denied = Nodes::new();
     let mut sensitive = Vec::new();
     for (i, &(u, v)) in pairs.iter().enumerate() {
-        let unmade = makes && classes[i].is_some_and(|c| !made.contains(c));
+        let unmade = seeds.is_some() && classes[i].is_some_and(|c| !made.contains(c));
         if !foreign(u) && (foreign(v) || unmade) {
             denied.insert(i);
             sensitive.push(u);
@@ -196,7 +216,7 @@ fn solve_program(
             q.extend(incoming[v].iter().copied().filter(|&u| !foreign(u)))
         });
     }
-    (root, linked, denied, live)
+    (linked, denied, live)
 }
 
 fn initializers<'a>(
@@ -281,39 +301,58 @@ fn propagate<'a>(
 // that cut the same edges share one.
 fn test_programs<'a>(
     graph: &Graph<'a>,
-    all_owners: &[Nodes],
+    all_owners: &[Vec<usize>],
     by_id: &Ids,
     tests: &[Test],
     programs: &mut IndexSet<Cuts>,
 ) -> HashMap<&'a str, usize> {
-    let Graph {
-        p, pairs, incoming, ..
-    } = graph;
+    let p = graph.p;
     let mut test_pids = HashMap::new();
-    if p.targets.from_cmake {
-        for (ti, target) in p.targets.list.iter().enumerate() {
-            let name = Some(target.name.as_str());
-            if !tests.iter().any(|t| t.krate.as_deref() == name) {
-                continue;
-            }
-            let mut linked = Nodes::new();
-            expand(&mut linked, [ti], |u, q| {
-                q.extend(p.targets.list[u].links.iter().map(|id| by_id[id]))
-            });
-            let foreign =
-                |v: usize| !all_owners[v].is_empty() && all_owners[v].is_disjoint(&linked);
-            let cuts = |&(_, &(u, v)): &(usize, &(usize, usize))| !foreign(u) && foreign(v);
-            let denied: Nodes = pairs.iter().enumerate().filter(cuts).map(|c| c.0).collect();
-            if denied.is_empty() {
-                continue;
-            }
-            let mut live = Nodes::new();
-            expand(&mut live, denied.iter().map(|&i| pairs[i].0), |v, q| {
-                q.extend(incoming[v].iter().copied().filter(|&u| !foreign(u)))
-            });
-            let (pid, _) = programs.insert_full((usize::MAX - 1, denied, live));
+    if !p.targets.from_cmake {
+        return test_pids;
+    }
+    let tested: HashSet<&str> = tests.iter().filter_map(|t| t.krate.as_deref()).collect();
+    // targets that link the same cut the same
+    let mut by_linked: HashMap<Nodes, Option<usize>> = HashMap::new();
+    for (ti, target) in p.targets.list.iter().enumerate() {
+        if !tested.contains(target.name.as_str()) {
+            continue;
+        }
+        let mut linked = Nodes::new();
+        expand(&mut linked, [ti], |u, q| {
+            q.extend(p.targets.list[u].links.iter().map(|id| by_id[id]))
+        });
+        let pid = *(by_linked.entry(linked))
+            .or_insert_with_key(|linked| test_program(graph, all_owners, linked, programs));
+        if let Some(pid) = pid {
             test_pids.insert(target.name.as_str(), pid);
         }
     }
     test_pids
+}
+
+/// The program of a test target that links `linked`, if it cuts anything.
+fn test_program(
+    graph: &Graph,
+    all_owners: &[Vec<usize>],
+    linked: &Nodes,
+    programs: &mut IndexSet<Cuts>,
+) -> Option<usize> {
+    let Graph {
+        pairs, incoming, ..
+    } = graph;
+    let foreign = |v: usize| {
+        let of = &all_owners[v];
+        !of.is_empty() && !of.iter().any(|t| linked.contains(t))
+    };
+    let cuts = |&(_, &(u, v)): &(usize, &(usize, usize))| !foreign(u) && foreign(v);
+    let denied: Nodes = pairs.iter().enumerate().filter(cuts).map(|c| c.0).collect();
+    if denied.is_empty() {
+        return None;
+    }
+    let mut live = Nodes::new();
+    expand(&mut live, denied.iter().map(|i| pairs[i].0), |v, q| {
+        q.extend(incoming[v].iter().copied().filter(|&u| !foreign(u)))
+    });
+    Some(programs.insert_full((usize::MAX - 1, denied, live)).0)
 }
