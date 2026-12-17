@@ -76,6 +76,17 @@ impl Facts {
     pub(crate) fn is_empty(&self) -> bool {
         self == &Self::default()
     }
+
+    pub(crate) fn shrink(&mut self) {
+        self.flows.shrink_to_fit();
+        self.makers.shrink_to_fit();
+        self.contains.shrink_to_fit();
+        self.bindings.shrink_to_fit();
+        self.bases.shrink_to_fit();
+        self.virtual_bases.shrink_to_fit();
+        self.specs.shrink_to_fit();
+        self.methods.shrink_to_fit();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

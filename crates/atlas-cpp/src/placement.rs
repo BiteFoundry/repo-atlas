@@ -4,6 +4,7 @@ use crate::{Merged, Targets, cut_lines};
 use std::collections::{BTreeSet, HashMap};
 
 /// The directory segments two paths share.
+#[cfg(test)]
 pub(super) fn shared_dirs(a: &str, b: &str) -> usize {
     let a: Vec<&str> = a.split('/').collect();
     let b: Vec<&str> = b.split('/').collect();
@@ -111,6 +112,7 @@ pub(super) fn function_targets(
     } else {
         Vec::new()
     };
+    let near = nearest_targets(targets, &rel_sources[..rel_sources.len().min(cmake_count)]);
     let mut header_owner: HashMap<String, usize> = HashMap::new();
     let mut out = Vec::with_capacity(merged.len());
     for m in merged {
@@ -138,24 +140,41 @@ pub(super) fn function_targets(
             out.push(t);
             continue;
         }
-        let nearest = rel_sources
-            .iter()
-            .enumerate()
-            .take(cmake_count)
-            .filter(|(t, _)| targets.list[*t].kind != "INTERFACE_LIBRARY")
-            .map(|(t, sources)| {
-                let near = sources.iter().map(|s| shared_dirs(s, f)).max().unwrap_or(0);
-                (near, std::cmp::Reverse(targets.list[t].name.as_str()), t)
-            })
-            .max();
+        // the deepest of the header's directories a target has sources under
+        let nearest = (f.rmatch_indices('/')).find_map(|(p, _)| near.get(&f[..p]).copied());
         let owner = match nearest {
-            Some((near, _, t)) if near > 0 => t,
-            _ => targets.ensure_folder_target(top_folder(f, top)),
+            Some(t) => t,
+            None => targets.ensure_folder_target(top_folder(f, top)),
         };
         header_owner.insert(f.clone(), owner);
         out.push(owner);
     }
     out
+}
+
+/// For each directory (a path's text before one of its `/`), the non-interface target with sources
+/// under it that comes first by name, the last of those with one name: the nearest target of a
+/// header there whose directories go no deeper into theirs ([`shared_dirs`]).
+fn nearest_targets<'s>(
+    targets: &Targets,
+    rel_sources: &'s [Vec<String>],
+) -> HashMap<&'s str, usize> {
+    let mut near: HashMap<&str, usize> = HashMap::new();
+    let rank = |t: usize| (std::cmp::Reverse(targets.list[t].name.as_str()), t);
+    for (t, sources) in rel_sources.iter().enumerate() {
+        if targets.list[t].kind == "INTERFACE_LIBRARY" {
+            continue;
+        }
+        for s in sources {
+            for (p, _) in s.match_indices('/') {
+                let best = near.entry(&s[..p]).or_insert(t);
+                if rank(t) > rank(*best) {
+                    *best = t;
+                }
+            }
+        }
+    }
+    near
 }
 
 /// The functions' ids: target::namespace::class::name; overloads get their parameter types,

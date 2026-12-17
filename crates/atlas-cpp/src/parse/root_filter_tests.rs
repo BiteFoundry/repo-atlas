@@ -93,19 +93,31 @@ fn stored(repo: &Repo, unit: &Unit, tu: &Tu, side: &str) -> Vec<serde_json::Valu
         .collect();
     files.sort();
     assert!(!files.is_empty(), "nothing stored");
-    let mut entries: Vec<serde_json::Value> = files
+    // an entry is its variants on the first line and each one's unit as JSON on a line of its
+    // own: the units' maps are compared, not their order
+    files
         .iter()
-        .map(|f| flate2::read::GzDecoder::new(fs::File::open(f).unwrap()))
-        .map(|gz| serde_json::from_reader(gz).unwrap())
-        .collect();
-    // a variant's unit is JSON in a string: its maps are compared, not their order
-    for variant in entries
-        .iter_mut()
-        .flat_map(|e| e["variants"].as_array_mut().unwrap())
-    {
-        variant["tu"] = serde_json::from_str(variant["tu"].as_str().unwrap()).unwrap();
-    }
-    entries
+        .map(|f| {
+            let gz = flate2::read::GzDecoder::new(fs::File::open(f).unwrap());
+            let text = std::io::read_to_string(gz).unwrap();
+            let mut lines = text.lines();
+            let metas: Vec<serde_json::Value> =
+                serde_json::from_str(lines.next().unwrap()).unwrap();
+            let variants: Vec<_> = metas
+                .iter()
+                .zip(lines)
+                .map(|(m, tu)| {
+                    let tu: serde_json::Value = serde_json::from_str(tu).unwrap();
+                    serde_json::json!({
+                        "deps": m["deps"],
+                        "excluded_deps": m["excluded_deps"],
+                        "tu": tu,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "variants": variants })
+        })
+        .collect()
 }
 
 #[test]
@@ -377,4 +389,34 @@ fn filter_guards_nest_recover_from_panics_and_pass_breaks_on() {
         Some(&"classify")
     );
     assert_eq!(count(), all);
+}
+
+#[test]
+fn repo_headers_inside_external_namespace_and_extern_c_wrappers_stay() {
+    let wrap_h = "#pragma once\nnamespace ext_wrap {\n#include \"inner_ns.h\"\n}\n\
+                  extern \"C\" {\n#include \"inner_c.h\"\n}\n";
+    let inner_ns = "#pragma once\ninline int wrapped_ns_fn() { return 11; }\n";
+    let inner_c = "#pragma once\nstatic inline int wrapped_c_fn(void) { return 22; }\n";
+    let main_cc =
+        "#include <wrap.h>\nint caller() { return ext_wrap::wrapped_ns_fn() + wrapped_c_fn(); }\n";
+    let repo = Repo::new(
+        "ext-wrap",
+        &[],
+        &[
+            ("ext/wrap.h", wrap_h),
+            ("repo/inner_ns.h", inner_ns),
+            ("repo/inner_c.h", inner_c),
+            ("repo/main.cc", main_cc),
+        ],
+    );
+    let ext = repo.dir.join("ext").display().to_string();
+    let unit = repo.unit("main.cc", &["-I", &ext]);
+    let _guard = crate::lock();
+    let parser = Parser::new().expect("parser");
+    let [plain, filtered] = repo.both(&parser, &unit, false, LoadedPpMode::Full);
+    assert_eq!((plain.failed.as_deref(), plain.error_count), (None, 0));
+    assert_eq!(filtered, plain);
+    assert_eq!(def(&filtered, "wrapped_ns_fn").scope, ["ext_wrap"]);
+    assert_eq!(def(&filtered, "wrapped_c_fn").file, "inner_c.h");
+    assert_eq!(def(&filtered, "caller").calls.len(), 2);
 }

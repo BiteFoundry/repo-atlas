@@ -232,7 +232,10 @@ impl serde_json::ser::Formatter for DepthFormatter {
     }
 }
 
-pub(super) fn write_json_value(mut writer: impl Write, value: &Value) -> std::io::Result<()> {
+pub(super) fn write_json_value<T: serde::Serialize + ?Sized>(
+    mut writer: impl Write,
+    value: &T,
+) -> std::io::Result<()> {
     serde::Serialize::serialize(
         value,
         &mut serde_json::Serializer::with_formatter(&mut writer, DepthFormatter::new()),
@@ -241,9 +244,14 @@ pub(super) fn write_json_value(mut writer: impl Write, value: &Value) -> std::io
     writer.flush()
 }
 
-pub(super) fn write_json_file(out: &Path, data: &Value) -> anyhow::Result<()> {
+pub(super) fn write_json_file<T: serde::Serialize + ?Sized>(
+    out: &Path,
+    data: &T,
+) -> anyhow::Result<()> {
     std::fs::File::create(out)
-        .and_then(|file| write_json_value(std::io::BufWriter::new(file), data))
+        .and_then(|file| {
+            write_json_value(std::io::BufWriter::with_capacity(256 * 1024, file), data)
+        })
         .with_context(|| format!("{} 쓰기 실패", out.display()))
 }
 

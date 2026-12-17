@@ -29,7 +29,13 @@ impl Facts {
         self.0.is_empty()
     }
 
-    pub fn collect<'tu>(&mut self, e: Entity<'tu>, in_repo: &mut impl FnMut(&Entity<'tu>) -> bool) {
+    /// The concrete arguments of the repository class templates the type of `e` names.
+    /// `usr_of`: the USR of a primary template when it is a repository class template.
+    pub fn collect<'tu>(
+        &mut self,
+        e: Entity<'tu>,
+        usr_of: &mut impl FnMut(Entity<'tu>) -> Option<String>,
+    ) {
         let ty = match e.get_kind() {
             E::TypeAliasDecl | E::TypedefDecl => e.get_typedef_underlying_type(),
             E::ClassDecl
@@ -48,7 +54,7 @@ impl Facts {
         let mut seen = Vec::new();
         while let Some(t) = types.pop() {
             let t = t.get_canonical_type();
-            if seen.contains(&t) {
+            if primitive(t.get_kind()) || seen.contains(&t) {
                 continue;
             }
             seen.push(t);
@@ -56,23 +62,53 @@ impl Facts {
             let Some(args) = t.get_template_argument_types() else {
                 continue;
             };
-            if let Some(primary) = t
+            if let Some(usr) = t
                 .get_declaration()
                 .and_then(|d| d.get_template())
-                .map(origin)
-                && primary.get_kind() == E::ClassTemplate
-                && in_repo(&primary)
-                && let Some(usr) = primary.get_usr()
+                .and_then(|d| usr_of(origin(d)))
             {
                 for (i, arg) in args.iter().enumerate() {
                     if let Some(t) = arg.and_then(concrete_arg) {
-                        self.0.insert((usr.0.clone(), i, t));
+                        self.0.insert((usr.clone(), i, t));
                     }
                 }
             }
             types.extend(args.into_iter().flatten());
         }
     }
+}
+
+/// A builtin arithmetic type, `void` or `nullptr_t`: no pointee, element or template argument.
+fn primitive(kind: K) -> bool {
+    use K::*;
+    matches!(
+        kind,
+        Void | Bool
+            | CharS
+            | CharU
+            | SChar
+            | UChar
+            | WChar
+            | Char16
+            | Char32
+            | Short
+            | UShort
+            | Int
+            | UInt
+            | Long
+            | ULong
+            | LongLong
+            | ULongLong
+            | Int128
+            | UInt128
+            | Half
+            | Float16
+            | Float
+            | Double
+            | LongDouble
+            | Float128
+            | Nullptr
+    )
 }
 
 fn concrete_arg(t: Type<'_>) -> Option<ConcreteArg> {

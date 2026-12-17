@@ -3,8 +3,9 @@ use super::*;
 pub(super) struct Owners<'a> {
     pub tus: &'a [Tu],
     pub test_units: &'a [bool],
-    pub owners: Vec<Nodes>,
-    pub all_owners: Vec<Nodes>,
+    /// each function's targets, sorted, each once
+    pub owners: Vec<Vec<usize>>,
+    pub all_owners: Vec<Vec<usize>>,
     pub makers: Vec<BTreeSet<&'a String>>,
     pub by_usr: HashMap<&'a str, Vec<usize>>,
     pub contents: HashMap<&'a String, BTreeSet<&'a String>>,
@@ -25,14 +26,9 @@ impl<'a> Owners<'a> {
             // A test function keeps its test targets, which no program links.
             let tested = def.units.iter().all(|&unit| !prod(unit));
             let kept = def.units.iter().filter(|&&unit| tested || prod(unit));
-            owners.push(
-                kept.flat_map(|&unit| unit_owners[unit])
-                    .copied()
-                    .collect::<Nodes>(),
-            );
+            owners.push(targets_of(kept.map(|&unit| unit_owners[unit])));
             // A test target also links what its own units compile: a helper it shares with a program.
-            let all = def.units.iter().flat_map(|&unit| unit_owners[unit]);
-            all_owners.push(all.copied().collect::<Nodes>());
+            all_owners.push(targets_of(def.units.iter().map(|&unit| unit_owners[unit])));
             let mut made = BTreeSet::new();
             for &unit in def.units.iter().filter(|&&unit| prod(unit)) {
                 made.extend(tus[unit].poly.made_in(&def.def.usr));
@@ -70,4 +66,12 @@ impl<'a> Owners<'a> {
     pub(super) fn children(&self, u: &'a String, stack: &mut Vec<&'a String>) {
         stack.extend(self.contents.get(u).into_iter().flatten().copied());
     }
+}
+
+/// The targets of units, sorted, each once.
+fn targets_of<'u>(units: impl Iterator<Item = &'u [usize]>) -> Vec<usize> {
+    let mut of: Vec<usize> = units.flatten().copied().collect();
+    of.sort_unstable();
+    of.dedup();
+    of
 }

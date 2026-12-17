@@ -6,7 +6,7 @@ use super::{
 };
 use crate::parse::Unit;
 use anyhow::{Context, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// `args` with `-isysroot sdk` after the compiler when they name no sysroot: on macOS the
@@ -234,14 +234,22 @@ fn configuration(u: &Unit) -> (&Path, Vec<&str>, BTreeMap<&str, &str>) {
 /// One unit per [`configuration`]: the one with the least arguments, with every output.
 pub(super) fn merge_same(mut variants: Vec<Unit>) -> Vec<Unit> {
     variants.sort_by(|a, b| (&a.args, &a.dir, &a.outputs).cmp(&(&b.args, &b.dir, &b.outputs)));
+    // each unit's first one of its configuration
+    let first: Vec<usize> = {
+        let mut seen = HashMap::new();
+        (variants.iter().enumerate())
+            .map(|(k, u)| *seen.entry(configuration(u)).or_insert(k))
+            .collect()
+    };
     let mut out: Vec<Unit> = Vec::new();
-    for u in variants {
-        match out
-            .iter_mut()
-            .find(|o| configuration(o) == configuration(&u))
-        {
-            Some(o) => o.outputs.extend(u.outputs),
-            None => out.push(u),
+    let mut at: HashMap<usize, usize> = HashMap::new();
+    for (u, f) in variants.into_iter().zip(first) {
+        match at.get(&f) {
+            Some(&o) => out[o].outputs.extend(u.outputs),
+            None => {
+                at.insert(f, out.len());
+                out.push(u);
+            }
         }
     }
     for u in &mut out {

@@ -154,6 +154,21 @@ pub struct Facts {
     pub outside: Vec<String>,
 }
 
+impl Facts {
+    pub(crate) fn shrink(&mut self) {
+        self.flows.shrink_to_fit();
+        self.constructors.shrink_to_fit();
+        self.record_writes.shrink_to_fit();
+        self.stores.shrink_to_fit();
+        self.table_defs.shrink_to_fit();
+        self.sites.shrink_to_fit();
+        self.calls.shrink_to_fit();
+        self.queues.shrink_to_fit();
+        self.timers.shrink_to_fit();
+        self.outside.shrink_to_fit();
+    }
+}
+
 /// Numbers for the build report.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -290,6 +305,9 @@ pub(crate) fn collect_children(children: &[Entity], scope: &Scope, defs: &mut [D
     };
     c.decls(children);
     // the calls of spawned lambdas are spawn edges, not call edges
+    if !c.out.sites.iter().any(|s| s.lambda) {
+        return c.out;
+    }
     let mut by_key: HashMap<(&str, &str, u32), usize> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
         by_key.insert((d.usr.as_str(), d.file.as_str(), d.start.line), i);

@@ -43,6 +43,8 @@ pub(crate) struct Refs<'a, 'tu> {
     targets: HashMap<Entity<'tu>, Option<u32>>,
     /// cached canonical key (USR or name) for `semHash` reference hashing
     ref_keys: HashMap<Entity<'tu>, String>,
+    /// what a call of each function called gives its arguments
+    passing: HashMap<Entity<'tu>, Passing>,
     by_symbol: HashMap<String, u32>,
     pub(crate) symbols: Vec<RawRefSymbol>,
     pub(crate) op_unknown: usize,
@@ -155,19 +157,18 @@ fn sig_of(t: &Entity, kind: RefKind) -> String {
     }
 }
 
-/// Whether an argument for a parameter of type `t` can be written through it: `T&` or `T*`.
-fn writes_through(t: Type) -> bool {
+/// The access an argument gets from a parameter of type `t`: `T&` or `T*` may write it,
+/// `const T&` or `const T*` only reads it; 0 for the others.
+fn param_access(t: Type) -> u8 {
     let t = t.get_canonical_type();
-    matches!(t.get_kind(), TypeKind::LValueReference | TypeKind::Pointer)
-        && t.get_pointee_type()
-            .is_some_and(|p| !p.is_const_qualified())
-}
-
-/// Whether a parameter of type `t` only reads what it is given: `const T&` or `const T*`.
-fn reads_through(t: Type) -> bool {
-    let t = t.get_canonical_type();
-    matches!(t.get_kind(), TypeKind::LValueReference | TypeKind::Pointer)
-        && t.get_pointee_type().is_some_and(|p| p.is_const_qualified())
+    if !matches!(t.get_kind(), TypeKind::LValueReference | TypeKind::Pointer) {
+        return 0;
+    }
+    match t.get_pointee_type() {
+        Some(p) if p.is_const_qualified() => READ | CONST_ARG,
+        Some(_) => MAY_WRITE,
+        None => 0,
+    }
 }
 
 /// Whether an object of type `t` cannot be written: a const type, or an array of const elements.
@@ -189,33 +190,36 @@ fn is_const_pointee(t: Type) -> bool {
     t.get_kind() == TypeKind::Pointer && t.get_pointee_type().is_some_and(is_const_type)
 }
 
-/// The access each argument of a call gets from the parameter it is passed to.
-fn argument_access<'tu>(call: &Entity<'tu>) -> Vec<(Entity<'tu>, u8)> {
-    let (Some(args), Some(callee)) = (call.get_arguments(), call.get_reference()) else {
-        return Vec::new();
-    };
-    let params = callee
-        .get_type()
-        .and_then(|t| t.get_argument_types())
-        .unwrap_or_default();
-    // an operator written as a member takes its object as the first argument
-    let member = callee.get_kind() == K::Method && args.len() == params.len() + 1;
-    let mut out = Vec::new();
-    if member {
-        match callee.get_name().as_deref() {
-            Some("operator=") => out.push((args[0], WRITE)),
-            Some(op) if UPDATE_OPS.contains(&op) => out.push((args[0], READ | WRITE)),
-            _ => {}
+/// What a call of one function gives its arguments.
+struct Passing {
+    /// a method: an operator written as one takes its object as the first argument
+    method: bool,
+    /// the access that object gets: `=` writes it, `+=` and the like read and write it
+    object: u8,
+    /// the access of the argument for each parameter ([`param_access`])
+    params: Box<[u8]>,
+}
+
+impl Passing {
+    fn of(callee: &Entity) -> Self {
+        let method = callee.get_kind() == K::Method;
+        let object = match callee.get_name().as_deref() {
+            _ if !method => 0,
+            Some("operator=") => WRITE,
+            Some(op) if UPDATE_OPS.contains(&op) => READ | WRITE,
+            _ => 0,
+        };
+        let params = (callee.get_type().and_then(|t| t.get_argument_types()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(param_access)
+            .collect();
+        Self {
+            method,
+            object,
+            params,
         }
     }
-    for (a, p) in args.into_iter().skip(usize::from(member)).zip(params) {
-        if writes_through(p) {
-            out.push((a, MAY_WRITE));
-        } else if reads_through(p) {
-            out.push((a, READ | CONST_ARG));
-        }
-    }
-    out
 }
 
 impl<'a, 'tu> Refs<'a, 'tu> {
@@ -237,6 +241,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             macros,
             targets: HashMap::new(),
             ref_keys: HashMap::new(),
+            passing: HashMap::new(),
             by_symbol: HashMap::new(),
             symbols: Vec::new(),
             op_unknown: 0,
@@ -325,6 +330,28 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         }))
     }
 
+    /// The access each argument of a call gets from the parameter it is passed to.
+    fn argument_access(&mut self, call: &Entity<'tu>) -> Vec<(Entity<'tu>, u8)> {
+        let Some(callee) = call.get_reference() else {
+            return Vec::new();
+        };
+        let p = (self.passing.entry(callee)).or_insert_with(|| Passing::of(&callee));
+        if p.object == 0 && p.params.iter().all(|&a| a == 0) {
+            return Vec::new();
+        }
+        let Some(args) = call.get_arguments() else {
+            return Vec::new();
+        };
+        let member = p.method && args.len() == p.params.len() + 1;
+        let mut out = Vec::new();
+        if member && p.object != 0 {
+            out.push((args[0], p.object));
+        }
+        let given = args.into_iter().skip(usize::from(member)).zip(&p.params);
+        out.extend(given.filter(|(_, a)| **a != 0).map(|(e, &a)| (e, a)));
+        out
+    }
+
     /// Cached canonical hash key (USR or name) for a non-local referenced entity.
     fn ref_key(&mut self, raw: Entity<'tu>) -> &str {
         self.ref_keys.entry(raw).or_insert_with(|| {
@@ -370,12 +397,13 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 continue;
             };
             let k = n.get_kind();
+            let at = n.get_location().map(|l| l.get_expansion_location().line);
             // a constructor's member initializers are outside the braces: an empty body has 0 lines
             if in_body
                 && k != K::CompoundStmt
-                && let Some(loc) = n.get_location()
+                && let Some(line) = at
             {
-                active_lines.insert(loc.get_expansion_location().line);
+                active_lines.insert(line);
             }
             hash.update(b"(");
             hash.update((k as i32).to_le_bytes());
@@ -387,10 +415,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 && let Some((sym, access)) =
                     self.record_reference(t, k, access, &mut locals, &mut hash)
             {
-                let line = n
-                    .get_location()
-                    .map_or(first, |l| l.get_expansion_location().line);
-                *uses.entry((sym, line)).or_default() |= access;
+                *uses.entry((sym, at.unwrap_or(first))).or_default() |= access;
             }
             for c in kids.into_iter().rev() {
                 let access = given.iter().find(|(g, _)| *g == c).map_or(rest, |g| g.1);
@@ -476,7 +501,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 let target = self.operator_access(n, k, access, kids, hash);
                 given.extend(kids.first().map(|lhs| (*lhs, target)));
             }
-            K::CallExpr => given = argument_access(&n),
+            K::CallExpr => given = self.argument_access(&n),
             _ => hash_value(n, k, hash),
         }
         (given, rest)
@@ -622,5 +647,66 @@ fn symbol_access(kind: RefKind, k: K, t: Entity, access: u8) -> u8 {
         }
         RefKind::Field | RefKind::Global => access,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAY_WRITE, READ, WRITE};
+
+    /// The access `func` makes to each global it names, by name.
+    fn access(source: &str, func: &str) -> Vec<(String, u8)> {
+        let (tu, _) = crate::indirect::tests::resolved_graph("refs-const-arg", source);
+        let d = tu.defs.iter().find(|d| d.name == func).expect("function");
+        let mut out: Vec<(String, u8)> = (d.refs.iter())
+            .map(|u| (tu.ref_symbols[u.sym as usize].name.clone(), u.access))
+            .filter(|(n, _)| n.starts_with("g_") || n.starts_with('s'))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_const_parameter_only_reads_its_argument() {
+        let src = "int g_tpl, g_tpl_w, g_op, g_def, g_var, g_cref, g_cptr, g_mut;
+struct S {
+  bool operator==(const int* p) const { return p != nullptr; }
+  S& operator+=(const S&) { return *this; }
+};
+S s1, s2;
+template <class T> void put(T* p) { (void)p; }
+void def(const int* p, const int* q = nullptr) { (void)p; (void)q; }
+void var(const int* p, ...) { (void)p; }
+void cref(const int& r) { (void)r; }
+void cptr(const int* p) { (void)p; }
+void mut(int* p) { (void)p; }
+void f() {
+  put<const int>(&g_tpl);
+  put(&g_tpl_w);
+  S s;
+  (void)(s == &g_op);
+  def(&g_def);
+  var(&g_var, 1, 2);
+  cref(g_cref);
+  cptr(&g_cptr);
+  mut(&g_mut);
+  s1 += s2;
+}
+";
+        let got = access(src, "f");
+        let want = [
+            ("g_cptr", READ),
+            ("g_cref", READ),
+            ("g_def", READ),
+            ("g_mut", MAY_WRITE),
+            ("g_op", READ),
+            ("g_tpl", READ),
+            ("g_tpl_w", MAY_WRITE),
+            ("g_var", READ),
+            ("s1", READ | WRITE),
+            ("s2", READ),
+        ];
+        let want: Vec<(String, u8)> = want.iter().map(|(n, a)| (n.to_string(), *a)).collect();
+        assert_eq!(got, want);
     }
 }

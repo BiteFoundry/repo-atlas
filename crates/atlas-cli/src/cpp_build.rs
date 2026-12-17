@@ -199,11 +199,12 @@ fn index_cpp(
             (b, t)
         }
         Some(range) => {
-            let outcome = atlas_cpp::history::build_history(&atlas_cpp::history::HistoryOptions {
-                options,
-                range,
-                cache,
-            })?;
+            let outcome =
+                atlas_cpp::history::build_history_owned(atlas_cpp::history::HistoryOptions {
+                    options,
+                    range,
+                    cache,
+                })?;
             match outcome {
                 atlas_cpp::history::Outcome::Built(h) => {
                     let t = atlas_cpp::history::text(&h);

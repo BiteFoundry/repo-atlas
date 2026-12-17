@@ -107,18 +107,12 @@ pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> Atlas
         .map(|f| f.id.clone())
         .collect();
     removed.sort();
-    let outgoing = |edges: &'_ [Edge]| {
-        let mut out: HashMap<String, Vec<Edge>> = HashMap::new();
-        for e in edges {
-            out.entry(e.from.clone()).or_default().push(e.clone());
-        }
-        out
-    };
     let (be, mut he) = (outgoing(&b.edges), outgoing(&h.edges));
     let edges = (h.functions.iter())
         .filter_map(|f| {
-            let new = he.remove(&f.id).unwrap_or_default();
-            (be.get(&f.id).map_or(&[][..], Vec::as_slice) != new).then(|| (f.id.clone(), new))
+            let new = he.remove(f.id.as_str()).unwrap_or_default();
+            (be.get(f.id.as_str()).map_or(&[][..], Vec::as_slice) != new.as_slice())
+                .then(|| (f.id.clone(), new.into_iter().cloned().collect()))
         })
         .collect();
     AtlasDelta {
@@ -146,6 +140,15 @@ pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> Atlas
         file_hashes: (base.file_hashes != head.file_hashes)
             .then(|| head.file_hashes.clone().unwrap_or_default()),
     }
+}
+
+/// The edges by their `from` function.
+fn outgoing(edges: &[Edge]) -> HashMap<&str, Vec<&Edge>> {
+    let mut out: HashMap<&str, Vec<&Edge>> = HashMap::new();
+    for e in edges {
+        out.entry(e.from.as_str()).or_default().push(e);
+    }
+    out
 }
 
 /// `base` at its last commit with `delta` applied, when `delta` was computed against it. An
@@ -208,19 +211,36 @@ pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
 
 /// `base` at its last commit, as a single snapshot, when that is the snapshot `was` describes.
 fn at_tip(base: &Atlas, was: &DeltaBase) -> Option<Atlas> {
-    let tip = tip_base(base);
-    let snapshot_id = base.snapshot.as_ref().map(|s| s.id.clone());
-    if was.snapshot_id != snapshot_id
-        || was.functions != tip.functions.len()
-        || was.edges != tip.edges.len()
-    {
+    // before the commits are replayed: another snapshot id needs no tip
+    if was.snapshot_id.as_deref() != base.snapshot.as_ref().map(|s| s.id.as_str()) {
         return None;
     }
-    let mut out = base.clone();
-    if let Cow::Owned(tip) = tip {
-        (out.base, out.commits) = (tip, None);
+    let tip = tip_base(base);
+    if was.functions != tip.functions.len() || was.edges != tip.edges.len() {
+        return None;
     }
-    Some(out)
+    let Cow::Owned(tip) = tip else {
+        return Some(base.clone());
+    };
+    Some(Atlas {
+        schema: base.schema.clone(),
+        repo: base.repo.clone(),
+        index: base.index.clone(),
+        snapshot: base.snapshot.clone(),
+        compile_config: base.compile_config.clone(),
+        surfaces: base.surfaces.clone(),
+        refs: base.refs.clone(),
+        file_hashes: base.file_hashes.clone(),
+        no_code: base.no_code,
+        crates: base.crates.clone(),
+        base: tip,
+        commits: None,
+        tests: base.tests.clone(),
+        couplings: base.couplings.clone(),
+        policy: base.policy.clone(),
+        ui: base.ui.clone(),
+        statechart: base.statechart.clone(),
+    })
 }
 
 #[cfg(test)]

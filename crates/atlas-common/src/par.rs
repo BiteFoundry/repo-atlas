@@ -1,5 +1,24 @@
 //! Work spread over the machine's threads, with the results in input order.
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+thread_local! {
+    static IN_PAR: Cell<bool> = const { Cell::new(false) };
+}
+
+struct InParGuard(bool);
+
+impl InParGuard {
+    fn enter() -> Self {
+        Self(IN_PAR.replace(true))
+    }
+}
+
+impl Drop for InParGuard {
+    fn drop(&mut self) {
+        IN_PAR.set(self.0);
+    }
+}
 
 /// Stack of a worker thread: syn and the protobuf decoder recurse into nested input, so as much
 /// as the main thread has and more (only the pages used are mapped).
@@ -13,6 +32,13 @@ pub fn map<T: Send>(
     weight: impl Fn(usize) -> usize,
     f: impl Fn(usize) -> T + Sync,
 ) -> Vec<T> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if IN_PAR.get() || n == 1 {
+        let _guard = InParGuard::enter();
+        return (0..n).map(f).collect();
+    }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(weight(i)));
     let threads = std::thread::available_parallelism()
@@ -20,6 +46,7 @@ pub fn map<T: Send>(
         .min(n);
     let next = AtomicUsize::new(0);
     let work = || {
+        let _guard = InParGuard::enter();
         let mut done = Vec::new();
         while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
             done.push((i, f(i)));
@@ -74,5 +101,29 @@ mod tests {
         let got = super::map(1000, |i| i % 7, |i| i * 2);
         assert_eq!(got, (0..1000).map(|i| i * 2).collect::<Vec<_>>());
         assert!(super::map(0, |_| 0, |i| i).is_empty());
+    }
+
+    #[test]
+    fn nested_map_runs_on_calling_worker_and_resets_after_panic() {
+        let got = super::map(
+            8,
+            |_| 1,
+            |i| {
+                let outer = std::thread::current().id();
+                super::map(
+                    4,
+                    |_| 1,
+                    |j| {
+                        assert_eq!(std::thread::current().id(), outer);
+                        i * 10 + j
+                    },
+                )
+            },
+        );
+        assert_eq!(got[3], vec![30, 31, 32, 33]);
+        let _ = std::panic::catch_unwind(|| {
+            super::map(1, |_| 1, |_| panic!("boom"));
+        });
+        assert!(!super::IN_PAR.get());
     }
 }

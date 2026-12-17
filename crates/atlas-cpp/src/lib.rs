@@ -91,22 +91,39 @@ pub struct Options<'a> {
     pub config: &'a Config,
 }
 
-/// Whether libclang can be loaded, with what to do when not on this OS ([`libclang::help`]).
-/// A failed load is remembered: the clang crate takes no second try in the process (it then says
-/// that an instance already exists, which would hide the first reason).
-pub fn libclang_available() -> Result<(), String> {
+/// Active `libclang` library observed when loaded for a build (no cross-call success cache).
+pub(crate) struct LibclangInfo {
+    pub path: Option<String>,
+    pub abi: u32,
+}
+
+/// Loads `libclang` once under [`lock`] and returns its resolved path and `libatlas_clang` ABI
+/// (`0` for standard upstream `libclang`). A failed load is remembered because the clang crate
+/// rejects a second load attempt in the same process.
+pub(crate) fn probe_libclang() -> Result<LibclangInfo, String> {
     static FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let _guard = lock();
     if let Some(e) = FAILED.get() {
         return Err(e.clone());
     }
-    parse::Parser::new().map(drop).map_err(|e| {
+    let parser = parse::Parser::new().map_err(|e| {
         let e = format!(
             "libclang을 불러오지 못함 ({e}). {}",
             libclang::help(libclang::Os::current())
         );
         FAILED.get_or_init(|| e).clone()
-    })
+    })?;
+    let path = atlas_clang_ext::AtlasClangExt::loaded_library_path()
+        .or_else(libclang::resolved_library_path)
+        .map(|p| p.display().to_string());
+    let abi = atlas_clang_ext::AtlasClangExt::from_loaded().map_or(0, |e| e.abi_version());
+    drop(parser);
+    Ok(LibclangInfo { path, abi })
+}
+
+/// Whether libclang can be loaded, with what to do when not on this OS ([`libclang::help`]).
+pub fn libclang_available() -> Result<(), String> {
+    probe_libclang().map(drop)
 }
 
 /// libclang's version (`Ubuntu clang version 18.1.3 (1ubuntu1)`), for the parse cache's key.
@@ -201,40 +218,39 @@ fn cut_lines(lines: &[&str], start: parse::At, end: parse::At) -> Option<String>
     if first > last || last >= lines.len() {
         return None;
     }
-    let mut taken: Vec<String> = Vec::with_capacity(last - first + 1);
-    for (i, l) in lines[first..=last].iter().enumerate() {
-        let mut l = l.to_string();
+    // each line as (spaces before its text, its text): the first one's text before the start
+    // column turns to spaces
+    let mut taken: Vec<(usize, &str)> = Vec::with_capacity(last - first + 1);
+    for (i, &l) in lines[first..=last].iter().enumerate() {
+        let mut l = l;
         if i == last - first {
             let e = (end.col.saturating_sub(1) as usize).min(l.len());
-            if l.is_char_boundary(e) {
-                l.truncate(e);
-            }
+            l = l.get(..e).unwrap_or(l);
         }
-        if i == 0 {
-            let s = (start.col.saturating_sub(1) as usize).min(l.len());
-            if l.is_char_boundary(s) {
-                l = format!("{}{}", " ".repeat(s), &l[s..]);
-            }
+        let s = (start.col.saturating_sub(1) as usize).min(l.len());
+        match l.get(s..) {
+            Some(rest) if i == 0 => taken.push((s, rest)),
+            _ => taken.push((0, l)),
         }
-        taken.push(l);
     }
-    let indent = taken
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
+    let indent = (taken.iter())
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(pad, l)| pad + l.len() - l.trim_start().len())
         .min()
         .unwrap_or(0);
-    let code: Vec<&str> = taken
-        .iter()
-        .map(|l| {
-            if l.len() >= indent && l.is_char_boundary(indent) {
-                &l[indent..]
-            } else {
-                l.trim_start()
-            }
-        })
-        .collect();
-    let code = code.join("\n").trim_end().to_string();
+    let mut code = String::new();
+    for (k, &(pad, l)) in taken.iter().enumerate() {
+        if k > 0 {
+            code.push('\n');
+        }
+        if indent <= pad {
+            code.push_str(&" ".repeat(pad - indent));
+            code.push_str(l);
+        } else {
+            code.push_str(l.get(indent - pad..).unwrap_or_else(|| l.trim_start()));
+        }
+    }
+    code.truncate(code.trim_end().len());
     (!code.is_empty()).then_some(code)
 }
 

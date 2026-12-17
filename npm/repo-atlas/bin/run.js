@@ -86,12 +86,14 @@ function envWithBinDir(binPath) {
   if (current.split(sep)[0] !== binDir) {
     env[pathKey] = current ? `${binDir}${sep}${current}` : binDir;
   }
-  const hasLibclangPath = Object.keys(env).some((k) =>
+  // an empty LIBCLANG_PATH counts as unset, as in repo-atlas itself
+  const libclangKeys = Object.keys(env).filter((k) =>
     process.platform === 'win32' ? k.toLowerCase() === 'libclang_path' : k === 'LIBCLANG_PATH'
   );
-  if (!hasLibclangPath) {
+  if (!libclangKeys.some((k) => Boolean(env[k]))) {
     const clangDir = resolveBundledClang();
     if (clangDir) {
+      for (const k of libclangKeys) delete env[k];
       env.LIBCLANG_PATH = clangDir;
     }
   }

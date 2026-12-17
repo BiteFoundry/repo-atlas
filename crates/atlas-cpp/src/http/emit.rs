@@ -353,6 +353,13 @@ fn net_edges(
 /// Commands, edges and the report from every unit's findings, in unit order (deterministic).
 pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
     let mut report = AdapterReport::default();
+    if tus.iter().all(|t| t.is_empty()) {
+        return Found {
+            commands: Vec::new(),
+            edges: Vec::new(),
+            report,
+        };
+    }
     let refs = Refs::new(ctx);
     let mut cmds: Vec<Cmd> = Vec::new();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();

@@ -93,6 +93,14 @@ function testBundledClangShim(outDir, clangOutDir, hostClang) {
   });
   assert.equal(overrideClang.status, 0, overrideClang.stderr);
   assert.equal(overrideClang.stdout.trim(), customVal);
+
+  // an empty LIBCLANG_PATH counts as unset: the bundled libclang is wired in
+  const emptyClang = spawnSync(process.execPath, runnerArgs, {
+    encoding: 'utf8',
+    env: { ...cleanEnv, LIBCLANG_PATH: '' },
+  });
+  assert.equal(emptyClang.status, 0, emptyClang.stderr);
+  assert.equal(emptyClang.stdout.trim().toLowerCase(), expectedDir.toLowerCase());
 }
 
 function testRuntimeShim(outDir, clangOutDir, version) {

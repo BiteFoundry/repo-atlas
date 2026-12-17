@@ -22,11 +22,13 @@ fn is_app_ref(e: &Entity) -> bool {
         .is_some_and(|t| app_ref_type(&t.get_display_name()))
 }
 
-/// The CLI shapes in the function `e` (a definition with a body), known by `func`.
-pub(crate) fn scan(
-    e: Entity,
+/// The CLI shapes in the function `e` (a definition with a body), known by `func`. `tables`:
+/// the table of each array variable (canonical) the unit's functions have named so far.
+pub(crate) fn scan<'tu>(
+    e: Entity<'tu>,
     func: FnRef,
     file_of: &mut dyn FnMut(&Entity) -> Option<String>,
+    tables: &mut HashMap<Entity<'tu>, Option<tables::Table>>,
 ) -> Facts {
     let params = e.get_arguments().unwrap_or_default();
     let main = e.get_name().as_deref() == Some("main")
@@ -58,7 +60,7 @@ pub(crate) fn scan(
         branch: None,
         guarded: false,
         block: start_of(&body),
-        seen_tables: HashSet::new(),
+        tables,
         row_sources: HashMap::new(),
         returned_tables: HashSet::new(),
         program: None,
@@ -349,20 +351,24 @@ impl<'tu> Scan<'_, 'tu> {
         }) {
             return;
         }
-        let Some(usr) = r.get_canonical_entity().get_usr().map(|u| u.0) else {
-            return;
-        };
-        if !self.seen_tables.contains(&usr) {
-            self.seen_tables.insert(usr.clone());
-            if let Some(t) = tables::table_of(r, &mut *self.file_of) {
-                self.out.tables.push(t);
+        let canon = r.get_canonical_entity();
+        let table =
+            (self.tables.entry(canon)).or_insert_with(|| tables::table_of(r, &mut *self.file_of));
+        let usr = match table {
+            Some(t) => {
+                if !self.out.tables.iter().any(|x| x.usr == t.usr) {
+                    self.out.tables.push(t.clone());
+                }
+                t.usr.clone()
             }
-        }
-        if !self.out.tables.iter().any(|t| t.usr == usr)
-            && !(tables::record_array(r) && r.get_definition().is_none() && self.in_repo(&r))
-        {
-            return;
-        }
+            None => {
+                if !(tables::record_array(r) && r.get_definition().is_none() && self.in_repo(&r)) {
+                    return;
+                }
+                let Some(u) = canon.get_usr() else { return };
+                u.0
+            }
+        };
         let iterates = !self.loops.is_empty();
         if let Some(l) = self.loops.last_mut()
             && !l.contains(&usr)

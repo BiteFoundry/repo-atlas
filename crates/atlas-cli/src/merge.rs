@@ -8,6 +8,9 @@ use std::path::Path;
 /// Assemble external surfaces (`Atlas.surfaces`) from resolved C/C++ Tcl/app-var/message facts
 /// (C8): one entry per `(kind, name)`, with the graph functions behind it.
 pub fn apply_cpp_surfaces(cpp: &mut atlas_cpp::Built) {
+    if cpp.tcl.is_empty() {
+        return;
+    }
     let live = function_ids(&cpp.atlas.base.functions);
     // (kind, name) -> (handlers, registration site, detail)
     let mut found = BTreeMap::<_, (BTreeSet<&str>, &str, Option<&str>)>::new();

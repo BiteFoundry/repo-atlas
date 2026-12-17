@@ -77,7 +77,7 @@ pub(crate) fn strip_code(atlas: &mut Atlas) {
         });
         // the line count was the code's when no end line was recorded
         f.end_line.get_or_insert(f.line + m.lines.max(1) - 1);
-        f.code.clear();
+        f.code = String::new();
     }
     atlas.no_code = Some(true);
 }

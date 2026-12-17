@@ -25,12 +25,10 @@ impl<'tu> Walker<'_, 'tu> {
             .collect();
         // objects handed to a smart pointer's deleter, their exact class known
         let mut handed = Vec::new();
-        // handles `return` gives the caller, and class prvalues with their parents
-        let (mut returned, mut prvalues, mut parents) = (Vec::new(), Vec::new(), HashMap::new());
+        // handles `return` gives the caller, prvalues, and each node with its parent
+        let (mut returned, mut prvalues, mut nodes) = (Vec::new(), Vec::new(), Vec::new());
         body.visit_children(|c, parent| {
-            if c != parent {
-                parents.entry(c).or_insert(parent);
-            }
+            nodes.push((c, parent));
             if is_automatic_var(&c) {
                 vars.push(c);
             } else if c.get_kind() == EntityKind::ReturnStmt {
@@ -49,10 +47,20 @@ impl<'tu> Walker<'_, 'tu> {
             EntityVisitResult::Recurse
         });
         // a temporary destroyed at the end of its full expression here
+        let prvalues: Vec<_> = (prvalues.into_iter())
+            .map(|(t, c)| (owned_class(t), c))
+            .filter(|(classes, _)| !classes.is_empty())
+            .collect();
+        let mut parents = HashMap::new();
+        if !prvalues.is_empty() {
+            for (c, parent) in nodes.into_iter().filter(|(c, p)| c != p) {
+                parents.entry(c).or_insert(parent);
+            }
+        }
         let temporaries = prvalues
             .into_iter()
             .filter(|&(_, c)| temporary(c, &parents))
-            .flat_map(|(t, c)| owned_class(t).into_iter().map(move |class| (class, c)));
+            .flat_map(|(classes, c)| classes.into_iter().map(move |class| (class, c)));
         let owned = (vars.iter()).flat_map(|&var| {
             let classes = var.get_type().map(owned_class).unwrap_or_default();
             classes.into_iter().map(move |class| (class, var))
@@ -123,7 +131,8 @@ impl<'tu> Walker<'_, 'tu> {
         if e.get_kind() == EntityKind::Destructor
             && let Some(class) = e.get_semantic_parent()
         {
-            let (run, mut handles) = self.destructors_run(subobjects(class));
+            let (subs, fields) = self.class_parts(class).clone();
+            let (run, mut handles) = self.destructors_run(subs);
             for (_, usr) in run {
                 out.push(ImplicitDtor {
                     usr,
@@ -133,7 +142,7 @@ impl<'tu> Walker<'_, 'tu> {
                     recv_slot: None,
                 });
             }
-            handles.extend(handle_fields(class));
+            handles.extend(fields);
             for field in handles {
                 out.extend(self.handle_dtor(field, at_of(&e)));
             }
@@ -187,11 +196,20 @@ impl<'tu> Walker<'_, 'tu> {
             if let Some(usr) = self.user_destructor(owner) {
                 found.push((owner, usr));
             } else if self.in_repo(&owner) {
-                stack.extend(subobjects(owner));
-                handles.extend(handle_fields(owner));
+                let (subs, fields) = self.class_parts(owner);
+                stack.extend(subs);
+                handles.extend(fields);
             }
         }
         (found, handles)
+    }
+
+    /// [`subobjects`] and [`handle_fields`] of `class`, read once per class.
+    #[allow(clippy::type_complexity)]
+    fn class_parts(&mut self, class: Entity<'tu>) -> &(Vec<Entity<'tu>>, Vec<Entity<'tu>>) {
+        self.class_parts
+            .entry(class)
+            .or_insert_with(|| (subobjects(class), handle_fields(class).collect()))
     }
 
     /// Finds the user-declared (non-defaulted, non-deleted) destructor declared directly on

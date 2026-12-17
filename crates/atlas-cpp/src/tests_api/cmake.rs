@@ -1,3 +1,4 @@
+use crate::compdb::SharedFileApi;
 use crate::parse::Scope;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -39,44 +40,32 @@ impl Project {
     /// Reads `build`'s File API reply and its ctest tests. Anything missing
     /// leaves its part empty.
     pub fn read(build: Option<&Path>, scope: &Scope) -> Self {
+        let api = build.and_then(|b| SharedFileApi::read(b).ok().flatten());
+        Self::read_with(build, api.as_ref(), scope)
+    }
+
+    /// [`Project::read`] with `build`'s File API reply read already (`api`).
+    pub(crate) fn read_with(
+        build: Option<&Path>,
+        api: Option<&SharedFileApi>,
+        scope: &Scope,
+    ) -> Self {
         let mut p = Self::default();
         let Some(build) = build else { return p };
-        p.read_file_api(build, scope);
+        if let Some(api) = api {
+            p.read_file_api(api, scope);
+        }
         p.read_ctest(build, 0);
         p
     }
 
-    fn read_file_api(&mut self, build: &Path, scope: &Scope) -> Option<()> {
-        let reply = build.join(".cmake/api/v1/reply");
-        let mut index: Vec<PathBuf> = std::fs::read_dir(&reply)
-            .ok()?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("index-") && n.ends_with(".json"))
-            })
-            .collect();
-        index.sort();
-        let read = |p: &Path| -> Option<serde_json::Value> {
-            serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
-        };
-        let ix = read(&index.pop()?)?;
-        let cm = read(&reply.join(ix["reply"]["codemodel-v2"]["jsonFile"].as_str()?))?;
-        let source = PathBuf::from(cm["paths"]["source"].as_str().unwrap_or("."));
-        let build_root = PathBuf::from(cm["paths"]["build"].as_str().unwrap_or("."));
-        let config = cm["configurations"].as_array()?.first()?;
+    fn read_file_api(&mut self, api: &SharedFileApi, scope: &Scope) {
+        let (source, build_root) = (&api.source, &api.build);
         self.file_api = true;
-        for t in config["targets"].as_array().into_iter().flatten() {
-            let Some(t) = t["jsonFile"].as_str().and_then(|f| read(&reply.join(f))) else {
-                continue;
-            };
-            self.add_target(&t, &build_root, scope);
+        for t in api.targets.iter().flatten() {
+            self.add_target(t, build_root, scope);
         }
-        for d in config["directories"].as_array().into_iter().flatten() {
-            let Some(d) = d["jsonFile"].as_str().and_then(|f| read(&reply.join(f))) else {
-                continue;
-            };
+        for d in api.directories() {
             for i in d["installers"].as_array().into_iter().flatten() {
                 self.installs = true;
                 let kind = i["type"].as_str().unwrap_or("");
@@ -85,7 +74,7 @@ impl Project {
                         .as_str()
                         .or_else(|| path["from"].as_str())
                         .unwrap_or("");
-                    let Some(r) = install_path(from, kind, &source, &build_root, scope) else {
+                    let Some(r) = install_path(from, kind, source, build_root, scope) else {
                         continue;
                     };
                     match kind {
@@ -98,7 +87,6 @@ impl Project {
                 }
             }
         }
-        Some(())
     }
 
     fn add_target(&mut self, t: &serde_json::Value, build_root: &Path, scope: &Scope) {

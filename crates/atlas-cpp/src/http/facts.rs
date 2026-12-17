@@ -84,6 +84,16 @@ pub struct TuHttp {
 }
 
 impl TuHttp {
+    pub(crate) fn shrink(&mut self) {
+        self.routes.shrink_to_fit();
+        self.blueprints.shrink_to_fit();
+        self.mounts.shrink_to_fit();
+        self.rpcs.shrink_to_fit();
+        self.requests.shrink_to_fit();
+    }
+}
+
+impl TuHttp {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }

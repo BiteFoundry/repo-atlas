@@ -6,18 +6,37 @@ use std::collections::{HashMap, HashSet};
 
 /// The unit's failure and error lines in the report's counts.
 pub(super) fn count_failures(report: &mut BuildReport, tu: &Tu) {
-    if let Some(f) = &tu.failed {
-        report.failed_units.push(format!("{}: {f}", tu.file));
+    count_failures_fields(
+        report,
+        &tu.file,
+        tu.failed.as_deref(),
+        tu.error_count,
+        &tu.errors,
+        &tu.error_categories,
+    );
+}
+
+/// [`count_failures`] of a unit's fields, for a caller that holds them without the unit.
+pub(super) fn count_failures_fields(
+    report: &mut BuildReport,
+    file: &str,
+    failed: Option<&str>,
+    error_count: usize,
+    errors: &[String],
+    error_categories: &parse::ErrorCategories,
+) {
+    if let Some(f) = failed {
+        report.failed_units.push(format!("{file}: {f}"));
     }
-    if tu.error_count > 0 {
+    if error_count > 0 {
         report.units_with_errors += 1;
-        for e in &tu.errors {
+        for e in errors {
             if report.errors.len() < ERRORS_KEPT {
-                report.errors.push(format!("{}: {e}", tu.file));
+                report.errors.push(format!("{file}: {e}"));
             }
         }
     }
-    report.error_categories.add(&tu.error_categories);
+    report.error_categories.add(error_categories);
 }
 
 /// The units' results as they come, one at a time in the units' order (17-12): what the report
@@ -39,9 +58,9 @@ pub(super) struct Gather {
     pub(super) merged: Vec<Merged>,
     /// USR → (file, start line, primary-file variant unit, merged index)
     pub(super) by_key: atlas_model::fx::FxHashMap<String, Vec<DefEntry>>,
-    /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`). A
-    /// header function read by hundreds of units brings its calls from each; looking them up in
-    /// the kept list was quadratic in a large C++ repository
+    /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`), from a
+    /// function's second definition on. A header function read by hundreds of units brings its
+    /// calls from each; looking them up in the kept list was quadratic in a large C++ repository
     pub(super) kept_calls: atlas_model::fx::FxHashMap<(usize, parse::At), Vec<usize>>,
     /// (merged index, position) → kept implicit destructors there (indices into `implicit_dtors`)
     pub(super) kept_dtors: atlas_model::fx::FxHashMap<(usize, parse::At), Vec<usize>>,
@@ -74,7 +93,23 @@ pub(super) struct Gather {
     /// Deduplicated global repository non-call symbol table across all gathered TUs (C1).
     pub(super) ref_symbols: Vec<parse::RawRefSymbol>,
     /// `symbol` (Clang USR or `macro:<file>:<line>:<name>`) -> index into `ref_symbols`.
-    ref_sym_by_key: HashMap<String, u32>,
+    ref_sym_by_key: atlas_model::fx::FxHashMap<String, u32>,
+}
+
+/// What `assemble` reads of [`Gather`] ([`Gather::into_parts`]); the fields mean the same.
+pub(super) struct Gathered {
+    pub(super) report: BuildReport,
+    pub(super) sites: Sites,
+    pub(super) unresolved_at: IndexMap<String, usize>,
+    pub(super) merged: Vec<Merged>,
+    pub(super) bases: HashMap<String, Vec<String>>,
+    pub(super) tus: Vec<Tu>,
+    pub(super) unit_bad: Vec<bool>,
+    pub(super) unit_owners: Vec<Vec<usize>>,
+    pub(super) groups: Vec<usize>,
+    pub(super) witnesses: Witnesses,
+    pub(super) base_groups: HashMap<String, Vec<u64>>,
+    pub(super) ref_symbols: Vec<parse::RawRefSymbol>,
 }
 
 /// (file, start line, primary-file variant unit, merged index).
@@ -86,14 +121,14 @@ type Seen = atlas_model::fx::FxHashMap<(Option<usize>, u64), Vec<(usize, usize)>
 pub(super) type Witnesses = atlas_model::fx::FxHashMap<(usize, u8, usize), Vec<u64>>;
 
 /// Group `g` in bit set `bits`.
-fn add_group(bits: &mut Vec<u64>, g: usize) {
+pub(crate) fn add_group(bits: &mut Vec<u64>, g: usize) {
     if bits.len() <= g / 64 {
         bits.resize(g / 64 + 1, 0);
     }
     bits[g / 64] |= 1 << (g % 64);
 }
 
-fn has_group(bits: &[u64], g: usize) -> bool {
+pub(crate) fn has_group(bits: &[u64], g: usize) -> bool {
     bits.get(g / 64).is_some_and(|w| w >> (g % 64) & 1 == 1)
 }
 
@@ -184,6 +219,39 @@ impl Gather {
             groups,
             multi_variant_files,
             ..Self::default()
+        }
+    }
+
+    /// The parts `assemble` reads; the lookups only the units' coming used are let go here.
+    pub(super) fn into_parts(self) -> Gathered {
+        let Self {
+            report,
+            sites,
+            unresolved_at,
+            merged,
+            bases,
+            tus,
+            unit_bad,
+            unit_owners,
+            groups,
+            witnesses,
+            base_groups,
+            ref_symbols,
+            ..
+        } = self;
+        Gathered {
+            report,
+            sites,
+            unresolved_at,
+            merged,
+            bases,
+            tus,
+            unit_bad,
+            unit_owners,
+            groups,
+            witnesses,
+            base_groups,
+            ref_symbols,
         }
     }
 

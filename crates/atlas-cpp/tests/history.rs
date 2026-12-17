@@ -6,7 +6,9 @@
 //! Without libclang, cmake or git the test says so and passes.
 use atlas_common::config::Config;
 use atlas_cpp::cache::Cache;
-use atlas_cpp::history::{Commands, HistoryBuilt, HistoryOptions, Outcome, Range, build_history};
+use atlas_cpp::history::{
+    Commands, HistoryBuilt, HistoryOptions, Outcome, Range, build_history, build_history_owned,
+};
 use atlas_engine::Engine;
 use atlas_model::schema::{Atlas, BaseCommit, Repo};
 use pretty_assertions::assert_eq;
@@ -76,7 +78,16 @@ fn repo_record() -> Repo {
 }
 
 fn history(repo: &Path, config: &Config, cache: Option<&Cache>, range: Range) -> HistoryBuilt {
-    let outcome = build_history(&HistoryOptions {
+    built(build_history(&options(repo, config, cache, range)))
+}
+
+fn options<'a>(
+    repo: &Path,
+    config: &'a Config,
+    cache: Option<&'a Cache>,
+    range: Range,
+) -> HistoryOptions<'a> {
+    HistoryOptions {
         options: atlas_cpp::Options {
             dir: repo.to_path_buf(),
             compile_commands: None,
@@ -93,9 +104,11 @@ fn history(repo: &Path, config: &Config, cache: Option<&Cache>, range: Range) ->
         },
         range,
         cache,
-    })
-    .expect("history");
-    match outcome {
+    }
+}
+
+fn built(outcome: anyhow::Result<Outcome>) -> HistoryBuilt {
+    match outcome.expect("history") {
         Outcome::Built(h) => *h,
         Outcome::UpToDate { last } => panic!("새 커밋 없음: {last}"),
     }
@@ -270,17 +283,25 @@ fn history_cache_and_diffs_match_the_answers() {
         Some(&cache),
         Range::Commits(format!("HEAD~{}..HEAD~2", n - 1)),
     );
-    let appended = history(
+    let append = |data: &Atlas| Range::Append {
+        data: Box::new(data.clone()),
+        to: None,
+    };
+    let appended = history(&repo, &config, Some(&cache), append(&head.built.atlas));
+    assert_eq!(appended.snapshots, 2);
+    assert_eq!(value(&appended.built.atlas), data, "이어 붙인 데이터");
+    let owned = built(build_history_owned(options(
         &repo,
         &config,
         Some(&cache),
-        Range::Append {
-            data: Box::new(head.built.atlas),
-            to: None,
-        },
+        append(&head.built.atlas),
+    )));
+    assert_eq!(owned.commits_total, appended.commits_total);
+    assert_eq!(
+        value(&owned.built.atlas),
+        data,
+        "데이터를 넘겨 이어 붙인 데이터"
     );
-    assert_eq!(appended.snapshots, 2);
-    assert_eq!(value(&appended.built.atlas), data, "이어 붙인 데이터");
 
     // 6. the last commit built once from the repository folder, without the cache: the history's
     // last snapshot (the worktree's path does not show)

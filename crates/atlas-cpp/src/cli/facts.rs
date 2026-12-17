@@ -199,6 +199,21 @@ pub struct Facts {
 }
 
 impl Facts {
+    pub(crate) fn shrink(&mut self) {
+        self.branches.shrink_to_fit();
+        self.calls.shrink_to_fit();
+        self.tables.shrink_to_fit();
+        self.uses.shrink_to_fit();
+        self.lookups.shrink_to_fit();
+        self.dispatches.shrink_to_fit();
+        self.cli11.shrink_to_fit();
+        self.fn_calls.shrink_to_fit();
+        self.app_passes.shrink_to_fit();
+        self.app_rets.shrink_to_fit();
+    }
+}
+
+impl Facts {
     pub fn is_empty(&self) -> bool {
         self.branches.is_empty()
             && self.calls.is_empty()

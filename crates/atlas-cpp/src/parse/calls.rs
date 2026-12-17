@@ -7,10 +7,12 @@ use super::{At, Call, Receiver, TemplateBinding, Walker, at_of, class_of, is_fun
 use crate::sfinae;
 use clang::{Entity, EntityKind, EntityVisitResult};
 
-/// What is around a call in its function body: how many loops, and the branch guards.
+/// What is around a call in its function body: how many loops, and the branch frame (see
+/// [`conds::Frames`]) of its guards.
+#[derive(Clone, Copy)]
 struct Place {
     loop_depth: u32,
-    cond: Vec<String>,
+    guard: Option<usize>,
 }
 
 #[derive(Default)]
@@ -53,7 +55,8 @@ impl<'tu> Walker<'_, 'tu> {
         template_bindings: &mut Vec<TemplateBinding>,
     ) {
         let mut found = CallExpressions::default();
-        self.walk_calls(e, 0, &mut Vec::new(), &mut found);
+        self.frames.clear();
+        self.walk_calls(e, e.get_children(), 0, None, &mut found);
         for (c, class, place) in found.implicit {
             for (_, usr) in self.destructors_run(vec![class]).0 {
                 out.push(Call {
@@ -65,7 +68,7 @@ impl<'tu> Walker<'_, 'tu> {
                     pending: Vec::new(),
                     macro_name: None,
                     loop_depth: place.loop_depth,
-                    cond: place.cond.clone(),
+                    cond: self.cond(&place),
                     external: false,
                     generated: false,
                 });
@@ -115,75 +118,114 @@ impl<'tu> Walker<'_, 'tu> {
         }
     }
 
-    /// The call expressions under `e` with the loops and branches around each, lambdas and
-    /// local classes included.
+    /// The guards around a call's place, outermost first.
+    fn cond(&mut self, place: &Place) -> Vec<String> {
+        self.frames.guards(place.guard, self.scope)
+    }
+
+    /// The call expressions under `e` (its children `kids`) with the loops and branches around
+    /// each, lambdas and local classes included; `at` is the branch frame around `e`.
     fn walk_calls(
         &mut self,
         e: Entity<'tu>,
+        kids: Vec<Entity<'tu>>,
         depth: u32,
-        guards: &mut Vec<String>,
+        at: Option<usize>,
         found: &mut CallExpressions<'tu>,
     ) {
-        let kids = e.get_children();
         if e.get_kind() == EntityKind::SwitchStmt
             && let Some((&body, head)) = kids.split_last()
         {
             for &k in head {
-                self.walk_call(k, depth, guards, found);
+                self.walk_call(k, depth, at, found);
             }
             let subject = head.last().and_then(|c| conds::text_of(&e, c, self.scope));
-            return self.walk_cases(body, subject.as_deref(), depth, guards, found);
+            return self.walk_cases(body, subject.as_deref(), depth, at, found);
         }
-        let branch = conds::branch(&e, &kids, self.scope);
+        let branch = conds::branch(&e, &kids, self.scope)
+            .map(|(then, other, cond)| (then, other, self.frames.branch(at, e, cond)));
         for (i, k) in kids.into_iter().enumerate() {
-            let n = guards.len();
-            guards.extend(conds::guard_of(&branch, i));
-            self.walk_call(k, depth, guards, found);
-            guards.truncate(n);
+            let at = match branch {
+                Some((then, _, f)) if i == then => Some(f),
+                Some((_, other, f)) if Some(i) == other => Some(f + 1),
+                _ => at,
+            };
+            self.walk_call(k, depth, at, found);
         }
     }
 
-    /// One node of a body: its call, then what is under it.
+    /// One node of a body, then what is under it.
     fn walk_call(
         &mut self,
         c: Entity<'tu>,
         depth: u32,
-        guards: &mut Vec<String>,
+        at: Option<usize>,
         found: &mut CallExpressions<'tu>,
     ) {
+        if self.walk_node(c, depth, at, found) {
+            return;
+        }
+        // what adds no loop and no guard: one libclang walk
+        c.visit_children(|n, _| {
+            if self.walk_node(n, depth, at, found) {
+                EntityVisitResult::Continue
+            } else {
+                EntityVisitResult::Recurse
+            }
+        });
+    }
+
+    /// The call of node `c`. True when `c` is a loop, a branch or a `delete`, walked here with
+    /// what is under it.
+    fn walk_node(
+        &mut self,
+        c: Entity<'tu>,
+        depth: u32,
+        at: Option<usize>,
+        found: &mut CallExpressions<'tu>,
+    ) -> bool {
         if !self.tu.c {
             crate::member_ptr::row(c, &mut self.tu.member_ptr);
             self.collect_tpl_inst(c);
         }
-        let place = || Place {
+        let place = Place {
             loop_depth: depth,
-            cond: guards.clone(),
+            guard: at,
         };
         let kind = c.get_kind();
-        if kind == EntityKind::CallExpr {
-            found.found.push((c, c.get_reference(), place()));
-        } else if kind == EntityKind::DeleteExpr
-            && let Some(class) = c.get_children().iter().find_map(|arg| {
-                owned_value_class(arg.get_type()?.get_canonical_type().get_pointee_type()?)
-            })
-        {
-            // `delete` of a class without a user-provided destructor: its members' and bases'
+        match kind {
+            EntityKind::CallExpr => found.found.push((c, c.get_reference(), place)),
+            EntityKind::DeleteExpr => self.walk_delete(c, place, found),
+            EntityKind::ForStmt
+            | EntityKind::ForRangeStmt
+            | EntityKind::WhileStmt
+            | EntityKind::DoStmt => self.walk_calls(c, c.get_children(), depth + 1, at, found),
+            EntityKind::SwitchStmt
+            | EntityKind::IfStmt
+            | EntityKind::ConditionalOperator
+            | EntityKind::CaseStmt
+            | EntityKind::DefaultStmt => self.walk_calls(c, c.get_children(), depth, at, found),
+            _ => return false,
+        }
+        kind != EntityKind::CallExpr
+    }
+
+    /// A `delete` and what is under it. Of a class without a user-provided destructor: its
+    /// members' and bases'.
+    fn walk_delete(&mut self, c: Entity<'tu>, place: Place, found: &mut CallExpressions<'tu>) {
+        let kids = c.get_children();
+        if let Some(class) = kids.iter().find_map(|arg| {
+            owned_value_class(arg.get_type()?.get_canonical_type().get_pointee_type()?)
+        }) {
             let dtor = class_members(class)
                 .into_iter()
                 .find(|m| m.get_kind() == EntityKind::Destructor);
             if dtor.is_none_or(|d| d.is_defaulted()) {
-                found.implicit.push((c, class, place()));
+                found.implicit.push((c, class, place));
             }
-            found.found.extend(dtor.map(|d| (c, Some(d), place())));
+            found.found.extend(dtor.map(|d| (c, Some(d), place)));
         }
-        let loops = matches!(
-            kind,
-            EntityKind::ForStmt
-                | EntityKind::ForRangeStmt
-                | EntityKind::WhileStmt
-                | EntityKind::DoStmt
-        );
-        self.walk_calls(c, depth + u32::from(loops), guards, found);
+        self.walk_calls(c, kids, place.loop_depth, place.guard, found);
     }
 
     /// A `switch` body's statements, each guarded by the case labels that lead to it: those of
@@ -193,7 +235,7 @@ impl<'tu> Walker<'_, 'tu> {
         body: Entity<'tu>,
         subject: Option<&str>,
         depth: u32,
-        guards: &mut Vec<String>,
+        at: Option<usize>,
         found: &mut CallExpressions<'tu>,
     ) {
         let stmts = if body.get_kind() == EntityKind::CompoundStmt {
@@ -207,7 +249,7 @@ impl<'tu> Walker<'_, 'tu> {
         };
         let (mut active, mut exits): (Option<Vec<String>>, bool) = (Some(Vec::new()), true);
         for stmt in stmts {
-            let (labels, inner) = self.case_labels(stmt, depth, guards, found);
+            let (labels, inner) = self.case_labels(stmt, depth, at, found);
             if inner != stmt {
                 active = match (exits, active, labels) {
                     (true, _, labels) => labels,
@@ -218,10 +260,9 @@ impl<'tu> Walker<'_, 'tu> {
                     _ => None,
                 };
             }
-            let n = guards.len();
-            guards.extend(conds::case_guard(subject, active.as_deref()));
-            self.walk_call(inner, depth, guards, found);
-            guards.truncate(n);
+            let guard = conds::case_guard(subject, active.as_deref());
+            let at = self.frames.case(at, guard).or(at);
+            self.walk_call(inner, depth, at, found);
             exits = crate::member_ptr::exits(inner);
         }
     }
@@ -232,7 +273,7 @@ impl<'tu> Walker<'_, 'tu> {
         &mut self,
         mut stmt: Entity<'tu>,
         depth: u32,
-        guards: &mut Vec<String>,
+        at: Option<usize>,
         found: &mut CallExpressions<'tu>,
     ) -> (Option<Vec<String>>, Entity<'tu>) {
         let mut labels = Some(Vec::new());
@@ -249,7 +290,7 @@ impl<'tu> Walker<'_, 'tu> {
                 self.collect_tpl_inst(stmt);
             }
             for &v in values {
-                self.walk_call(v, depth, guards, found);
+                self.walk_call(v, depth, at, found);
             }
             let label = conds::label(&stmt, values, self.scope);
             labels = labels.zip(label).map(|(mut l, one)| {
@@ -270,7 +311,8 @@ impl<'tu> Walker<'_, 'tu> {
     /// A call this step makes no `Call` of: the guards of its place, for the edges other
     /// steps find there.
     fn off_graph(&mut self, site: &CallSite<'_, 'tu>) {
-        self.cond_at.push((site.at, site.place.cond.clone()));
+        let cond = self.cond(site.place);
+        self.cond_at.push((site.at, cond));
     }
 
     /// A call to a function declared outside the repository.
@@ -415,7 +457,7 @@ impl<'tu> Walker<'_, 'tu> {
                     pending: crate::tpl_inst::constraints(e, c, d),
                     macro_name: None,
                     loop_depth: place.loop_depth,
-                    cond: place.cond.clone(),
+                    cond: self.cond(place),
                     external: false,
                     generated: false,
                 });
@@ -482,7 +524,7 @@ impl<'tu> Walker<'_, 'tu> {
                     pending: Vec::new(),
                     macro_name: self.macro_name_at(&c),
                     loop_depth: place.loop_depth,
-                    cond: place.cond.clone(),
+                    cond: self.cond(place),
                     external: true,
                     generated: false,
                 });
@@ -505,10 +547,18 @@ impl<'tu> Walker<'_, 'tu> {
             pending: Vec::new(),
             macro_name: self.macro_name_at(&c),
             loop_depth: place.loop_depth,
-            cond: place.cond.clone(),
+            cond: self.cond(place),
             external: false,
-            generated: r.is_defaulted() || builtin(&r),
+            generated: r.is_defaulted() || self.builtin(r),
         });
+    }
+}
+
+impl<'tu> Walker<'_, 'tu> {
+    /// [`builtin`], for a function only, once per function.
+    fn builtin(&mut self, r: Entity<'tu>) -> bool {
+        r.get_kind() == EntityKind::FunctionDecl
+            && *self.builtins.entry(r).or_insert_with(|| builtin(&r))
     }
 }
 

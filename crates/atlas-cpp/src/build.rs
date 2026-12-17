@@ -1,12 +1,12 @@
 use crate::assembly::AssemblyInput;
-use crate::gather::{Gather, count_failures};
+use crate::gather::{Gather, count_failures_fields};
 use crate::parse::{Scope, Tu, Unit};
 use crate::report::{current_peak_rss_bytes, phase};
 use crate::targets::unit_owners_of;
-use crate::worker::parse_all;
+use crate::worker::{Out, ReplyHead};
 use crate::{
-    BuildReport, Built, Extra, Options, PhaseTiming, Targets, assemble, cache, compdb,
-    libclang_available, parse, paths, tests_api, vfs,
+    BuildReport, Built, Extra, LibclangInfo, Options, PhaseTiming, Targets, assemble, cache,
+    compdb, parse, paths, probe_libclang, tests_api, vfs,
 };
 use anyhow::bail;
 use atlas_model::schema::{Atlas, Base, SnapshotMeta};
@@ -64,12 +64,19 @@ pub(super) struct Inputs {
     units: Vec<(String, Unit)>,
     skipped: usize,
     cpp: CppConfig,
+    libclang: LibclangInfo,
 }
 
 fn configure(
     o: &Options,
     extra: &Extra,
-) -> anyhow::Result<(Scope, vfs::OverlayVfs, vfs::PathMap, CppConfig)> {
+) -> anyhow::Result<(
+    Scope,
+    vfs::OverlayVfs,
+    vfs::PathMap,
+    CppConfig,
+    LibclangInfo,
+)> {
     if let Some((k, n)) = extra.shard {
         if k >= n {
             bail!("잘못된 --shard {k}/{n}: 0 <= K < N, N >= 1이어야 함");
@@ -78,7 +85,7 @@ fn configure(
             bail!("--shard는 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)");
         }
     }
-    libclang_available().map_err(|e| anyhow::anyhow!(e))?;
+    let libclang = probe_libclang().map_err(|e| anyhow::anyhow!(e))?;
     let cpp = o.config.cpp.clone().unwrap_or_default();
     let symlinks_keep = extra
         .symlinks_keep
@@ -126,12 +133,12 @@ fn configure(
         app_vars: cpp.app_vars.clone(),
         messages: cpp.messages.clone(),
     };
-    Ok((scope, overlay_vfs, path_map, cpp))
+    Ok((scope, overlay_vfs, path_map, cpp, libclang))
 }
 
 impl Inputs {
     pub(super) fn select(o: &Options, extra: &Extra) -> anyhow::Result<Self> {
-        let (mut scope, overlay_vfs, path_map, cpp) = configure(o, extra)?;
+        let (mut scope, overlay_vfs, path_map, cpp, libclang) = configure(o, extra)?;
         let root = &scope.root;
         let symlinks_keep = scope.symlinks_keep;
         let given = o
@@ -169,7 +176,7 @@ impl Inputs {
         }
         if scope.vfs_overlay.is_some()
             && let Some((_, sample)) = units.iter().find(|(_, u)| {
-                let args = parse::clang_args_inner(u, scope.force_cpp);
+                let args = parse::clang_args_for_scope(u, &scope);
                 !parse::is_c(&u.file, &args) && parse::uses_default_cxx_stdlib(&args)
             })
         {
@@ -184,6 +191,7 @@ impl Inputs {
             units,
             skipped,
             cpp,
+            libclang,
         })
     }
 
@@ -201,6 +209,7 @@ impl Inputs {
             api_dir,
             units,
             skipped,
+            libclang,
             ..
         } = self;
         let mut times = Vec::new();
@@ -226,18 +235,36 @@ impl Inputs {
         };
         let t = Instant::now();
         let mut session = cache.session(&scope, cmake_build.as_deref());
-        let mut count = |_: usize, tu: Tu| count_failures(&mut report, &tu);
-        let mut worker_rss = None;
-        cache::parse(&mut session, &plain, jobs, &mut count, |misses, done| {
-            worker_rss = parse_all(&scope, misses, jobs, o.worker, done)?;
-            Ok(())
-        })?;
+        let mut heads: Vec<Option<ReplyHead>> = (0..plain.len()).map(|_| None).collect();
+        let worker_rss = cache::parse_cached(
+            Some(&mut session),
+            &scope,
+            &plain,
+            jobs,
+            o.worker,
+            Out::Heads(&mut |i, mut h| {
+                h.includes = Vec::new();
+                heads[i] = Some(h);
+            }),
+        )?;
+        for h in heads.into_iter().flatten() {
+            count_failures_fields(
+                &mut report,
+                &h.file,
+                h.failed.as_deref(),
+                h.error_count,
+                &h.errors,
+                &h.error_categories,
+            );
+        }
         phase(&mut timings, "parse", t.elapsed());
         times.push(("파싱", t.elapsed().as_secs_f64()));
         report.cache = Some(session.stats);
         report.timings = timings;
         report.peak_rss_bytes = current_peak_rss_bytes();
         report.worker_peak_rss_bytes = worker_rss;
+        report.libclang_path = libclang.path;
+        report.libclang_abi = Some(libclang.abi);
         Ok(Built {
             atlas: Atlas {
                 schema: atlas_model::SCHEMA.into(),
@@ -272,12 +299,15 @@ impl Inputs {
         })
     }
 
-    fn targets(&self, top: &str) -> anyhow::Result<(Targets, Option<String>)> {
+    fn targets(
+        &self,
+        top: &str,
+        api: Result<Option<&compdb::SharedFileApi>, &anyhow::Error>,
+    ) -> anyhow::Result<(Targets, Option<String>)> {
         let Self {
             scope,
             units,
             cmake_build,
-            api_dir,
             cc,
             cpp,
             ..
@@ -292,19 +322,18 @@ impl Inputs {
         };
         let mut targets_note = None;
         let targets = if cmake_build.is_some() {
-            match api_dir
-                .as_deref()
-                .map(|d| compdb::file_api_targets_with(d, symlinks_keep))
-                .transpose()?
-                .flatten()
-            {
+            let api = api.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            match api.map(|a| a.targets(symlinks_keep)).transpose()? {
                 Some(list) if !list.is_empty() => Targets::from_cmake(list, scope),
                 _ => folders(),
             }
         } else {
             // compile commands made outside: CMake's targets when the repository is a CMake
             // project, else its top folders (C3-2)
-            match compdb::targets_for(root, cc, &cpp.cmake_args) {
+            let got = api
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|a| compdb::targets_for_with_api(root, cc, &cpp.cmake_args, a));
+            match got {
                 Ok(Some((list, from))) => {
                     let mut t = Targets::from_cmake(list, scope);
                     let outside = units
@@ -343,10 +372,19 @@ impl Inputs {
     ) -> anyhow::Result<Built> {
         let mut times = Vec::new();
         let t_targets = Instant::now();
-        let (targets, targets_note) = self.targets(&o.repo.name)?;
+        let api = self
+            .api_dir
+            .as_deref()
+            .map(compdb::SharedFileApi::read)
+            .transpose()
+            .map(Option::flatten);
+        let (targets, targets_note) =
+            self.targets(&o.repo.name, api.as_ref().map(Option::as_ref))?;
         times.push(("컴파일 명령", t.elapsed().as_secs_f64()));
 
-        let project = tests_api::Project::read(self.api_dir.as_deref(), &self.scope);
+        let api_ref = api.as_ref().ok().and_then(Option::as_ref);
+        let project = tests_api::Project::read_with(self.api_dir.as_deref(), api_ref, &self.scope);
+        drop(api);
         // a library in a header the project installs is its own, not vendored (vendored.rs, C3-5)
         self.scope.public = project.public_paths();
         phase(&mut timings, "targets", t_targets.elapsed());
@@ -367,6 +405,7 @@ impl Inputs {
             cmake_build,
             units,
             skipped,
+            libclang,
             ..
         } = self;
         let source = atlas_common::source_input::SourceReader::new(&scope.root);
@@ -384,21 +423,29 @@ impl Inputs {
             label: extra.snapshot_label.clone(),
             tool_version: Some(env!("CARGO_PKG_VERSION").into()),
         });
-        let (mut atlas, tcl, py, mut report) = assemble(
-            o,
-            AssemblyInput {
-                scope: &scope,
-                project: &project,
-                units: &units,
-                read: &read,
-            },
-            targets,
-            gathered,
-            snapshot,
-        );
+        let root_ref = scope.root.as_path();
+        let ((mut atlas, tcl, py, mut report), git) = std::thread::scope(|s| {
+            let git_handle = s.spawn(|| atlas_common::source_input::git_state(root_ref));
+            let built = assemble(
+                o,
+                AssemblyInput {
+                    scope: &scope,
+                    project: &project,
+                    units: &units,
+                    read: &read,
+                },
+                targets,
+                gathered,
+                snapshot,
+            );
+            let git = git_handle
+                .join()
+                .unwrap_or((None, atlas_common::source_input::GitState::Unknown));
+            (built, git)
+        });
         drop(overlay_vfs);
         report.compile_commands = cc.display().to_string();
-        let (mut src_input, digests) = source.finish_with_digests();
+        let (mut src_input, digests) = source.finish_with_digests_and_git(git);
         atlas.file_hashes = file_hashes(digests, &atlas, &scope.include_roots);
         src_input.snapshot_id = extra.snapshot_id.clone();
         src_input.snapshot_label = extra.snapshot_label.clone();
@@ -412,6 +459,8 @@ impl Inputs {
         report.timings = timings;
         report.peak_rss_bytes = current_peak_rss_bytes();
         report.worker_peak_rss_bytes = worker_rss;
+        report.libclang_path = libclang.path;
+        report.libclang_abi = Some(libclang.abi);
         times.push(("합치기", t.elapsed().as_secs_f64()));
         Ok(Built {
             atlas,
@@ -473,26 +522,19 @@ impl Inputs {
             gathered.add(tu);
             gather_time += t.elapsed();
         };
-        let mut worker_rss = None;
-        let cache_stats = match extra.cache {
-            Some(c) => {
-                let mut session = c.session(scope, cmake_build.as_deref());
-                cache::parse(&mut session, &plain, jobs, &mut gather, |misses, done| {
-                    worker_rss = parse_all(scope, misses, jobs, o.worker, done)?;
-                    Ok(())
-                })?;
-                Some(session.stats)
-            }
-            None => {
-                let mut progress = cache::progress(plain.len());
-                let mut order = cache::InOrder::new(&mut gather);
-                worker_rss = parse_all(scope, &plain, jobs, o.worker, &mut |i, tu| {
-                    progress(false);
-                    order.put(i, tu)
-                })?;
-                None
-            }
-        };
+        let mut session = extra
+            .cache
+            .map(|c| c.session(scope, cmake_build.as_deref()));
+        let mut order = cache::InOrder::new(&mut gather);
+        let worker_rss = cache::parse_cached(
+            session.as_mut(),
+            scope,
+            &plain,
+            jobs,
+            o.worker,
+            Out::InOrder(&mut order),
+        )?;
+        let cache_stats = session.map(|s| s.stats);
         drop(plain);
         phase(timings, "parse", t.elapsed().saturating_sub(gather_time));
         phase(timings, "gather", gather_time);

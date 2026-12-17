@@ -139,6 +139,10 @@ impl Tu {
             d.implicit_dtors.shrink_to_fit();
             d.dead_dtors.shrink_to_fit();
             d.template_bindings.shrink_to_fit();
+            d.override_refs.shrink_to_fit();
+            d.unresolved_at.shrink_to_fit();
+            d.external_at.shrink_to_fit();
+            d.cond_at.shrink_to_fit();
             d.refs.shrink_to_fit();
         }
         self.ref_symbols.shrink_to_fit();
@@ -147,13 +151,28 @@ impl Tu {
             v.overrides.shrink_to_fit();
         }
         self.sites.unresolved_at.shrink_to_fit();
+        self.http.shrink();
+        self.cli.shrink();
         self.tcl.shrink();
         self.py.shrink();
+        self.tests_api.shrink();
+        self.indirect.shrink();
+        self.member_ptr.shrink_to_fit();
+        self.poly.shrink();
         self.vendored.shrink_to_fit();
     }
 }
 
 const ERRORS_KEPT: usize = 5;
+
+/// Per-parse options passed to [`Parser::parse_with_opts`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ParseOpts {
+    pub exclude_pch: bool,
+    pub loaded_pp: LoadedPpMode,
+    /// Fast-fail speculative PCH parse: caller discards and retries original args on any error.
+    pub speculative: bool,
+}
 
 /// libclang loaded in this process, kept for every unit it parses.
 pub struct Parser {
@@ -193,7 +212,21 @@ impl Parser {
         exclude_pch: bool,
         loaded_pp: LoadedPpMode,
     ) -> Tu {
-        self.parse_filtered(unit, scope, exclude_pch, Some(loaded_pp))
+        self.parse_with_opts(
+            unit,
+            scope,
+            ParseOpts {
+                exclude_pch,
+                loaded_pp,
+                speculative: false,
+            },
+        )
+    }
+
+    /// Parses one unit using [`ParseOpts`].
+    pub(crate) fn parse_with_opts(&self, unit: &Unit, scope: &Scope, opts: ParseOpts) -> Tu {
+        let filter = Some(opts.loaded_pp);
+        self.parse_filtered(unit, scope, opts.exclude_pch, filter, opts.speculative)
     }
 
     /// The same parse with libclang's own root visit, to compare the filtered one with.
@@ -211,6 +244,7 @@ impl Parser {
             scope,
             exclude_pch,
             use_root_filter.then_some(loaded_pp),
+            false,
         )
     }
 
@@ -220,13 +254,14 @@ impl Parser {
         scope: &Scope,
         exclude_pch: bool,
         loaded_pp: Option<LoadedPpMode>,
+        speculative: bool,
     ) -> Tu {
         let mut prof = Profile::start(unit);
         let index = Index::new(&self.clang, exclude_pch, false);
         let shown = scope
             .relative(&unit.file)
             .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
-        let args = clang_args_with_tail(unit, scope);
+        let args = unit_args(unit, scope, speculative);
         let mut tu = Tu {
             file: shown,
             c: is_c(&unit.file, &args),
@@ -246,31 +281,22 @@ impl Parser {
             .parser(&unit.file)
             .ignore_non_errors_from_included_files(true)
             .arguments(&args)
-            .keep_going(true)
+            .keep_going(!speculative)
             .detailed_preprocessing_record(true)
             .parse();
         prof.lap("libclang");
         let parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
-                let lang = effective_lang(&unit.file, &args);
-                let drv = unit
-                    .args
-                    .first()
-                    .and_then(|s| s.rsplit(['/', '\\']).next())
-                    .unwrap_or_default();
-                let diag = driver
-                    .as_deref()
-                    .and_then(|d| driver::diagnose_failure(unit, &args, d));
-                tu.failed = Some(match diag {
-                    Some(diag) => format!("{e} (lang={lang}, driver={drv}; {diag})"),
-                    None => format!("{e} (lang={lang}, driver={drv})"),
-                });
+                tu.failed = Some(failure(unit, &args, driver.as_deref(), e));
                 return tu;
             }
         };
         collect_diagnostics(&parsed, scope, &mut tu);
         prof.lap("diagnostics");
+        if speculative && tu.error_count > 0 {
+            return tu;
+        }
         let filter = self.atlas_ext.as_ref().zip(loaded_pp);
         let callback = collect_facts(&parsed, unit, scope, &args, filter, &mut tu, &mut prof);
         if !tu.needs_ir(scope, callback) {
@@ -307,6 +333,35 @@ impl Parser {
         prof.finish(&tu);
         tu
     }
+}
+
+/// Why libclang could not parse `unit`: its error, with the language and the driver.
+fn failure(
+    unit: &Unit,
+    args: &[String],
+    driver: Option<&std::path::Path>,
+    e: impl std::fmt::Display,
+) -> String {
+    let lang = effective_lang(&unit.file, args);
+    let drv = unit
+        .args
+        .first()
+        .and_then(|s| s.rsplit(['/', '\\']).next())
+        .unwrap_or_default();
+    match driver.and_then(|d| driver::diagnose_failure(unit, args, d)) {
+        Some(diag) => format!("{e} (lang={lang}, driver={drv}; {diag})"),
+        None => format!("{e} (lang={lang}, driver={drv})"),
+    }
+}
+
+/// The unit's arguments to libclang. A speculative parse stops at its first error: the caller
+/// parses the unit again without the PCH.
+fn unit_args(unit: &Unit, scope: &Scope, speculative: bool) -> Vec<String> {
+    let mut args = clang_args_with_tail(unit, scope);
+    if speculative {
+        args.push("-ferror-limit=1".into());
+    }
+    args
 }
 
 fn collect_diagnostics(parsed: &clang::TranslationUnit, scope: &Scope, tu: &mut Tu) {
@@ -474,12 +529,18 @@ fn collect_facts(
         macro_expansions,
         refs: crate::refs::Refs::new(scope, expansions),
         user_destructors: HashMap::new(),
+        frames: conds::Frames::default(),
+        builtins: HashMap::new(),
+        cli_tables: HashMap::new(),
+        tpl_usrs: HashMap::new(),
+        class_parts: HashMap::new(),
     };
     let callback = walker.walk(root, &decls);
     prof.lap("walk");
     tu.http = crate::http::collect_children(&decls, scope, &tu.vendored);
     prof.lap("http");
     tu.indirect = crate::indirect::collect_children(&decls, scope, &mut tu.defs);
+    keep_site_guards(&mut tu.defs, &tu.indirect.sites);
     prof.lap("indirect");
     tu.tests_api = crate::tests_api::scan_children(&decls, scope, tu.c);
     prof.lap("tests_api");
@@ -490,6 +551,25 @@ fn collect_facts(
     (tu.includes, tu.missing_include) = includes(parsed, unit, args, directives);
     prof.lap("includes");
     callback
+}
+
+/// Keeps of each function's `Def::cond_at` the places of its indirect sites, the only places
+/// `mono` reads guards at. An unguarded place stays: merging units keeps only shared guards.
+fn keep_site_guards(defs: &mut [Def], sites: &[crate::indirect::Site]) {
+    let mut places: HashMap<(&str, &str, u32), Vec<At>> = HashMap::new();
+    for s in sites {
+        let o = &s.owner;
+        places
+            .entry((&o.usr, &o.file, o.line))
+            .or_default()
+            .push(s.at);
+    }
+    for d in defs {
+        match places.get(&(d.usr.as_str(), d.file.as_str(), d.start.line)) {
+            Some(at) => d.cond_at.retain(|(a, _)| at.contains(a)),
+            None => d.cond_at = Vec::new(),
+        }
+    }
 }
 
 /// Unique clang file identity (`clang_getFileUniqueID`).
@@ -518,6 +598,17 @@ struct Walker<'a, 'tu> {
     refs: crate::refs::Refs<'a, 'tu>,
     /// cached user-declared destructor USR per class entity
     user_destructors: HashMap<Entity<'tu>, Option<String>>,
+    /// the branches around the calls of the function being read
+    frames: conds::Frames<'tu>,
+    /// whether a function the units call is a compiler builtin
+    builtins: HashMap<Entity<'tu>, bool>,
+    /// the `{"name", function}` table of each array variable the functions name (canonical)
+    cli_tables: HashMap<Entity<'tu>, Option<crate::tables::Table>>,
+    /// the USR of each repository class template a specialization's type names
+    tpl_usrs: HashMap<Entity<'tu>, Option<String>>,
+    /// a class's base and member subobject classes and its smart pointer fields
+    #[allow(clippy::type_complexity)]
+    class_parts: HashMap<Entity<'tu>, (Vec<Entity<'tu>>, Vec<Entity<'tu>>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,7 +667,16 @@ impl<'tu> Walker<'_, 'tu> {
 
     fn collect_tpl_inst(&mut self, e: Entity<'tu>) {
         let mut facts = std::mem::take(&mut self.tu.tpl_inst);
-        facts.collect(e, &mut |primary| self.in_repo(primary));
+        let mut usrs = std::mem::take(&mut self.tpl_usrs);
+        facts.collect(e, &mut |primary| {
+            let usr = usrs.entry(primary).or_insert_with(|| {
+                let repo =
+                    primary.get_kind() == EntityKind::ClassTemplate && self.in_repo(&primary);
+                repo.then(|| primary.get_usr().map(|u| u.0)).flatten()
+            });
+            usr.clone()
+        });
+        self.tpl_usrs = usrs;
         self.tu.tpl_inst = facts;
     }
 }

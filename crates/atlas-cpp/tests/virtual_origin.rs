@@ -612,8 +612,8 @@ fn receiver_facts_round_trip_on_the_call() {
         json!({"usr": "name", "dynamic": true, "inferred": false, "at": {"line": 1, "col": 1}});
     for fact in [
         json!({}),
-        json!({"recv_slot": "Top"}),
-        json!({"recv_class": "Table"}),
+        json!({"recv_slot": {"recv_slot": "Top"}}),
+        json!({"recv_slot": {"recv_slot": "Top", "recv_class": "Table"}}),
     ] {
         site.as_object_mut()
             .unwrap()

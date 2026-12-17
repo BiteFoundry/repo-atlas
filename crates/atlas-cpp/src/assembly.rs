@@ -1,5 +1,5 @@
 use crate::direct::{Site, Unreached, direct_sites, edge_list, populate_dyn_candidates};
-use crate::gather::{Gather, production_first};
+use crate::gather::{Gather, Gathered, production_first};
 use crate::mono::{IrInput, merge_mono_ir};
 use crate::parse::{FnKind, Scope, Sites, Tu, Unit};
 use crate::placement::{Placed, cut_code, function_ids, function_targets};
@@ -108,6 +108,7 @@ fn program_commands(p: &Placed, c2: &tests_api::Found) -> (Vec<Command>, Vec<(us
 /// What the commands step reads besides [`Placed`].
 struct CommandInput<'a> {
     config: &'a Config,
+    jobs: usize,
     linked: &'a [BTreeSet<usize>],
     tus: &'a [Tu],
     names: &'a [String],
@@ -212,7 +213,7 @@ pub(super) fn assemble(
     o: &Options,
     input: AssemblyInput,
     mut targets: Targets,
-    mut gathered: Gather,
+    gathered: Gather,
     snapshot: Option<SnapshotMeta>,
 ) -> (
     Atlas,
@@ -221,6 +222,7 @@ pub(super) fn assemble(
     BuildReport,
 ) {
     let mut laps = Laps::new("assemble");
+    let mut gathered = gathered.into_parts();
     let Prepared {
         target_of,
         unit_targets,
@@ -229,7 +231,7 @@ pub(super) fn assemble(
         prod_bases,
         codes,
     } = prepare(o, &input, &mut targets, &mut gathered, &mut laps);
-    let Gather {
+    let Gathered {
         merged,
         unit_owners,
         mut tus,
@@ -264,6 +266,7 @@ pub(super) fn assemble(
     let calls = resolve_calls(&placed, &mut tus, &mut c2, inputs, &mut report, &mut laps);
     let records = RecordSources {
         config: o.config,
+        jobs: o.jobs.max(1),
         scope: input.scope,
         linked: &linked,
         tus: &tus,
@@ -310,7 +313,7 @@ fn prepare(
     o: &Options,
     input: &AssemblyInput,
     targets: &mut Targets,
-    gathered: &mut Gather,
+    gathered: &mut Gathered,
     laps: &mut Laps,
 ) -> Prepared {
     let AssemblyInput {
@@ -320,7 +323,7 @@ fn prepare(
         read,
     } = *input;
     // 1. definitions: merged as the units came (`Gather`)
-    let Gather {
+    let Gathered {
         report,
         merged,
         bases,
@@ -375,6 +378,7 @@ fn prepare(
 
 struct RecordSources<'a> {
     config: &'a Config,
+    jobs: usize,
     scope: &'a Scope,
     linked: &'a [BTreeSet<usize>],
     tus: &'a [Tu],
@@ -400,6 +404,7 @@ fn build_graph(
     let RecordSources {
         scope,
         config,
+        jobs,
         linked,
         tus,
         c2,
@@ -453,6 +458,7 @@ fn build_graph(
         placed,
         CommandInput {
             config,
+            jobs,
             linked,
             tus,
             names,
@@ -685,7 +691,7 @@ fn resolve_commands(
     out: &[Vec<Site>],
     report: &mut BuildReport,
 ) -> Vec<Command> {
-    let (tus, c2) = (input.tus, input.c2);
+    let (tus, c2, jobs) = (input.tus, input.c2, input.jobs);
     let commands = build_commands(placed, input, edges, report);
     context::apply(
         placed,
@@ -697,6 +703,7 @@ fn resolve_commands(
         edges,
         out,
         report,
+        jobs,
     );
     populate_dyn_candidates(edges);
     commands
@@ -712,11 +719,12 @@ fn references(
     let Placed { merged, ids, .. } = *placed;
     // C1, C5: the reference index and the hashes, once the edges are final
     let refs = ref_index(merged, ids, &|i| c2.graph(i), ref_symbols);
-    let dep = dep_hashes(merged, ids, edges, ref_symbols);
-    let graph_fns = (0..merged.len()).filter(|&i| c2.graph(i));
+    let graph: Vec<bool> = (0..merged.len()).map(|i| c2.graph(i)).collect();
+    let mut dep = dep_hashes(merged, ids, edges, ref_symbols, &graph);
+    let graph_fns = (0..merged.len()).filter(|&i| graph[i]);
     for (f, i) in functions.iter_mut().zip(graph_fns) {
         f.sem_hash = sem_hash_of(&merged[i]);
-        f.dep_hash = Some(dep[i].clone());
+        f.dep_hash = dep[i].take();
     }
     refs
 }

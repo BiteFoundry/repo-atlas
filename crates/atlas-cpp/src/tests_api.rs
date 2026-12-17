@@ -129,6 +129,17 @@ pub struct Facts {
     pub assigns: Vec<SigAssign>,
 }
 
+impl Facts {
+    pub(crate) fn shrink(&mut self) {
+        self.regs.shrink_to_fit();
+        self.macro_vars.shrink_to_fit();
+        self.classes.shrink_to_fit();
+        self.decls.shrink_to_fit();
+        self.signals.shrink_to_fit();
+        self.assigns.shrink_to_fit();
+    }
+}
+
 /// Registration functions of gtest, Catch2 and doctest, as their macros call them.
 // ---------------------------------------------------------------------------------------------
 // the rules, on the merged functions

@@ -273,18 +273,36 @@ impl<'a> Replay<'a> {
         } = self;
         // Edges whose ends are no longer functions drop out. When every listed edge had both ends
         // before this commit (`stale` is false) and no function went, none can.
-        if *stale || !delta(c, "functions", "removed").is_empty() {
-            edges.retain(|&(from, to)| ids.live(from) && ids.live(to));
-            *stale = false;
+        let clean = *stale || !delta(c, "functions", "removed").is_empty();
+        *stale = false;
+        let removed = delta(c, "edges", "removed");
+        let pairs: Vec<Option<(u32, u32)>> = (removed.iter())
+            .map(|e| Some((ids.keys.find(get(e, "from"))?, ids.keys.find(get(e, "to"))?)))
+            .collect();
+        // each pair asked to go, and whether it took a live edge (in one pass over the edges)
+        let mut took: FxHashMap<(u32, u32), bool> =
+            pairs.iter().flatten().map(|&p| (p, false)).collect();
+        if clean || !took.is_empty() {
+            edges.retain(|&(from, to)| {
+                if clean && !(ids.live(from) && ids.live(to)) {
+                    return false;
+                }
+                match took.get_mut(&(from, to)) {
+                    Some(t) => {
+                        *t = true;
+                        false
+                    }
+                    None => true,
+                }
+            });
         }
-        for e in delta(c, "edges", "removed") {
-            let n = edges.len();
-            if let (Some(from), Some(to)) =
-                (ids.keys.find(get(e, "from")), ids.keys.find(get(e, "to")))
+        // the first request for a pair takes every copy of the edge; a repeat of it in the same
+        // commit finds none left, like a request for an edge that is not there
+        for (e, pair) in removed.iter().zip(pairs) {
+            if !pair
+                .and_then(|p| took.get_mut(&p))
+                .is_some_and(std::mem::take)
             {
-                edges.retain(|&pair| pair != (from, to));
-            }
-            if edges.len() == n {
                 let (from, to) = (string(get(e, "from")), string(get(e, "to")));
                 ck.err(
                     "delta_edge_del_unknown",
@@ -343,5 +361,66 @@ impl<'a> Replay<'a> {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    /// `(where, id)` of each `delta_edge_del_unknown` error, in the order reported.
+    fn unknown_edges(commits: Value) -> Vec<(String, String)> {
+        let f = |id: &str| {
+            let code = format!("void {id}() {{}}");
+            json!({"id": id, "crate": "app", "name": id, "file": "src/a.cc", "line": 1,
+                   "hash": crate::hash::body_hash(&code), "code": code})
+        };
+        let e = |from: &str, to: &str| json!({"from": from, "to": to, "kind": "call"});
+        let d = json!({
+            "schema": crate::SCHEMA, "repo": {"name": "t"}, "crates": [{"id": "app", "name": "app"}],
+            "base": {
+                "commit": {"sha": "abc"},
+                "functions": [f("a"), f("b"), f("c"), f("x")],
+                "edges": [e("a", "b"), e("a", "b"), e("a", "c"), e("b", "c"), e("x", "c")],
+                "commands": [{"id": "bin:a", "group": "bin", "verb": "RUN", "label": "a", "root": "a"}],
+            },
+            "commits": commits,
+        });
+        (crate::validate(&d).errors.into_iter())
+            .filter(|i| i.code == "delta_edge_del_unknown")
+            .map(|i| (i.location, i.id.as_str().unwrap_or_default().to_string()))
+            .collect()
+    }
+
+    fn commit(sha: &str, removed_fns: &[&str], removed_edges: &[(&str, &str)]) -> Value {
+        let edges: Vec<Value> = (removed_edges.iter())
+            .map(|(from, to)| json!({"from": from, "to": to, "kind": "call"}))
+            .collect();
+        json!({"sha": sha, "title": sha,
+               "delta": {"functions": {"removed": removed_fns}, "edges": {"removed": edges}}})
+    }
+
+    #[test]
+    fn one_request_removes_every_copy_and_a_repeat_or_a_stale_edge_is_unknown_in_order() {
+        let at = |sha: &str, from_to: &str| (format!("commit {sha}"), from_to.to_string());
+        // x goes, so x>c is stale before its request; a>b is asked twice and has two copies
+        let c1 = commit(
+            "c1",
+            &["x"],
+            &[("x", "c"), ("a", "b"), ("b", "c"), ("a", "b"), ("q", "a")],
+        );
+        // a>c is still there; both copies of a>b and the single b>c went in c1
+        let c2 = commit("c2", &[], &[("a", "b"), ("a", "c"), ("b", "c")]);
+        assert_eq!(
+            unknown_edges(json!([c1, c2])),
+            [
+                at("c1", "x>c"),
+                at("c1", "a>b"),
+                at("c1", "q>a"),
+                at("c2", "a>b"),
+                at("c2", "b>c"),
+            ]
+        );
+        assert_eq!(unknown_edges(json!([commit("c1", &[], &[("a", "c")])])), []);
     }
 }

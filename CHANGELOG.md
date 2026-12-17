@@ -2,6 +2,25 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.14 (2026-12-17)
+
+C/C++ 콜드·증분·샤드 색인 속도와 메모리 상한을 전반적으로 개선한 릴리스. `atlas-data`·`delta`·`packed` v4와 `libatlas_clang` ABI v2 호환성은 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1` 유지. 추가·변경된 필드 없음(`build --report`가 쓰는 C/C++ 빌드 보고서에는 선택 필드 `libclangPath`, `libclangAbi`가 추가됨)
+- **파싱 캐시**: `repo-atlas-cpp-cache/21` → **`repo-atlas-cpp-cache/22`**로 올림(NDJSON-in-gzip 배치, 변형 SHA-256 `id` 매칭, 64-way 줄무늬 잠금 기반 병렬 저장). 업그레이드 직후 첫 C/C++ 빌드는 기존 캐시를 다시 파싱함
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.3.14` 버전 bump에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.2.1` (ABI v2 유지). 6개 플랫폼 ThinLTO와 `RootFilter` 룩업 테이블을 반영함
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.14`**으로 동기화
+
+### 주요 변경 사항
+
+- **번들 사이드카 및 백엔드 진단**: `clang-v0.2.1`에 6개 플랫폼 ThinLTO와 `RootFilter` `constexpr` 룩업 테이블을 적용하고 `linux-x64` 워크플로를 `manylinux_2_28` sysroot + `clang`/`lld`/`ninja`로 전환. 빌드 보고서와 출력에 `libclangPath`·`libclangAbi`를 표시하고 번들 사이드카가 호스트 `LIBCLANG_PATH`로 가려질 때 경고를 1회 출력. 빈 `LIBCLANG_PATH`를 미설정으로 취급하고 Linux `libclang.so.1` 폴백을 보강
+- **C/C++ 파싱 캐시(`FORMAT 22`)·워커 IPC·스케줄러**: `atlas-cpp` 압축을 `flate2/zlib-rs`로 전환(`atlas-wasm`은 `miniz_oxide` 유지). 워커가 `ReplyHead`와 `includes` 없는 원시 `Tu` 2줄을 쓰도록 바꿔 재직렬화와 `--shard` 워밍 시 부모 프로세스의 `Tu` 역직렬화를 제거. `check_meta` 선행 조회와 지연 `load_variant`, LPT 최대 힙 + 유계 윈도우(캐시 히트·쓰기 `(2 * jobs).max(4)`, 파싱 미스 `(8 * jobs).max(4)`), 유계 병렬 캐시 쓰기 풀, 오류 시 즉시 중단 및 자식 프로세스 종료(`child.kill()` 후 `wait()`)를 적용
+- **PCH·인자 정규화·`update --fast-pch`**: `pch::build_with`에 `jobs` 한도 공유 세마포어를 두고 `cluster.rs` 고정점 매크로 격리 필터와 꺾쇠 포함 순서를 보강. `parse/args.rs`에서 심볼릭 링크를 보존하는 경로 절대화와 `-Xclang`/2-토큰 인자 유지를 적용. `update`에 `--fast-pch`를 추가하고 `libclang` 재실행 전 `BaseHead` 피크와 C/C++ 기준 데이터 지연 로드를 적용
+- **AST 순회·병합·조립·CLI 최적화**: `conds.rs`·`calls.rs`·`refs.rs`의 v0.3.12·v0.3.13 순회 회귀(`else_branch`, `DeleteExpr`, 지연 `text_of`, 빈 가드를 유지한 `cond_at` 정리, `callee` 접근 캐시)와 `tests_api::scanner`·`cli::scan`의 불필요한 `tokenize()`를 정리. `merge.rs` `SeenUnits` 비트셋·지연 `kept_*`·`Gather::into_parts`, `context`/`placement`/`records`/`tests_api` 사전 인덱싱·중복 제거·병렬 해시, `SharedFileApi` 단일 파싱 및 `git_state` 병렬 조회, `history` 스트리밍 `Append`, `delta.rs` 차용 엣지 맵, 256 KiB `BufWriter` 스트리밍 직렬화, `validate/replay.rs` 단일 패스 엣지 배치 삭제를 반영
+
 ## v0.3.13 (2026-12-17)
 
 번들 사이드카(`libatlas_clang` LLVM 21.1.8) 대신 호스트 `libclang 17/18`(LLVM 19 이전)을 사용할 때 매크로 본문 안의 C/C++ 분기 조건(`if`/`else`)이 잘못 추출되던 문제를 수정한 패치 릴리스.

@@ -70,7 +70,8 @@ struct Scan<'a, 'tu> {
     guarded: bool,
     /// the block the statement being walked sits in
     block: At,
-    seen_tables: HashSet<String>,
+    /// the unit's tables by variable ([`scan()`])
+    tables: &'a mut HashMap<Entity<'tu>, Option<crate::tables::Table>>,
     row_sources: HashMap<Entity<'tu>, Entity<'tu>>,
     returned_tables: HashSet<String>,
     // cxxopts
@@ -182,11 +183,12 @@ mod tests {
         let index = clang::Index::new(&clang, false, false);
         let src = "#define SAME(x, y) ((x) == (y))\n#define LT(x, y) x < y\n\
                    int f(int a, int b) { return SAME(a, b) == 0 || LT(a, b) || a + 1 < b; }\n";
-        let tu = index
-            .parser("ops.c")
-            .unsaved(&[clang::Unsaved::new("ops.c", src)])
-            .parse()
-            .unwrap();
+        // the operator is read from the file on disk, as the units' sources are
+        let dir = std::env::temp_dir().join(format!("atlas-cpp-ops-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ops.c");
+        std::fs::write(&path, src).unwrap();
+        let tu = index.parser(&path).parse().unwrap();
         let mut ops = Vec::new();
         tu.get_entity().visit_children(|e, _| {
             if e.get_kind() == EntityKind::BinaryOperator {
@@ -194,6 +196,7 @@ mod tests {
             }
             EntityVisitResult::Recurse
         });
+        let _ = std::fs::remove_dir_all(&dir);
         let some = |s: &str| Some(s.to_string());
         // Inside a macro body the operator is spelled before the left side ends: none.
         assert_eq!(

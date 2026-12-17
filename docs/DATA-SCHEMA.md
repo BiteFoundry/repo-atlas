@@ -628,6 +628,8 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `timings` | `[{phase, wallMs, peakRssBytes?}]`. 빌드 단계마다 걸린 시간(밀리초)과, 잴 수 있으면 최대 상주 메모리(바이트). 비어 있으면 쓰지 않음 |
 | `peakRssBytes` | build 프로세스의 최대 상주 메모리(바이트) |
 | `workerPeakRssBytes` | 번역 단위를 파싱한 worker 프로세스들의 최대 상주 메모리 중 가장 큰 값(바이트) |
+| `libclangPath` | 실제로 로드된 `libclang` 라이브러리 경로 |
+| `libclangAbi` | `libatlas_clang` 확장 ABI 판(번들 사이드카는 `2`, 호스트 `libclang` 2-pass IR 경로는 `0`) |
 
 - 메모리 값은 Linux에서만 있음(`/proc/self/status`의 `VmHWM`). Windows와 macOS에서는 필드가 없음
 - `repo-atlas mcp --report`의 `atlas_coverage`가 `peakRssBytes`, `workerPeakRssBytes`를 있을 때 그대로 보임 (16장)
@@ -641,7 +643,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 |---|---|---|
 | atlas-data와 사이드카의 `schema` | `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1` | 이미 있는 필드의 뜻이나 형식을 바꾸거나 필수 필드를 더할 때만. 지금까지 없음 |
 | 묶은 형식(`atlas_model::packed`)의 머리글 | `RATLAS` + 판 4 | 화면(뷰어 엔진)이 읽는 열을 더하거나 바꿀 때만 |
-| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 21, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
+| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 22, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
 | 실행 파일 | SemVer `vX.Y.Z`(workspace `Cargo.toml`의 `version`) | 아래 "릴리스" |
 
 **`repo-atlas/1`: 더하기만 함 (additive-optional)**

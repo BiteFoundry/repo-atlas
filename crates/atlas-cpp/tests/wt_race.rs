@@ -4,7 +4,9 @@
 //! the other's build folder; both give the same data and leave no worktree behind. Without
 //! libclang, cmake or git the test says so and passes.
 use atlas_common::config::Config;
-use atlas_cpp::history::{HistoryBuilt, HistoryOptions, Outcome, Range, build_history};
+use atlas_cpp::history::{
+    HistoryBuilt, HistoryOptions, Outcome, Range, build_history, build_history_owned,
+};
 use atlas_model::schema::{BaseCommit, Repo};
 use std::path::{Path, PathBuf};
 
@@ -32,8 +34,8 @@ fn skip() -> bool {
     false
 }
 
-fn history(repo: &Path, config: &Config) -> HistoryBuilt {
-    let outcome = build_history(&HistoryOptions {
+fn history(repo: &Path, config: &Config, owned: bool) -> HistoryBuilt {
+    let h = HistoryOptions {
         options: atlas_cpp::Options {
             dir: repo.to_path_buf(),
             compile_commands: None,
@@ -57,9 +59,13 @@ fn history(repo: &Path, config: &Config) -> HistoryBuilt {
         },
         range: Range::Last(2),
         cache: None,
-    })
-    .expect("history");
-    match outcome {
+    };
+    let outcome = if owned {
+        build_history_owned(h)
+    } else {
+        build_history(&h)
+    };
+    match outcome.expect("history") {
         Outcome::Built(h) => *h,
         Outcome::UpToDate { last } => panic!("새 커밋 없음: {last}"),
     }
@@ -88,8 +94,8 @@ fn two_history_builds_at_once_keep_their_own_worktrees() {
     let config = Config::from_toml(&text).expect("config");
 
     let (one, two) = std::thread::scope(|s| {
-        let a = s.spawn(|| history(&repo, &config));
-        let b = s.spawn(|| history(&repo, &config));
+        let a = s.spawn(|| history(&repo, &config, false));
+        let b = s.spawn(|| history(&repo, &config, true));
         (a.join().expect("first"), b.join().expect("second"))
     });
     assert_eq!(one.snapshots, 3);

@@ -176,6 +176,11 @@ impl AtlasClangExt {
         Self::open(lib.path())
     }
 
+    /// Path of the `libclang` shared library currently loaded by `clang-sys`, if any.
+    pub fn loaded_library_path() -> Option<std::path::PathBuf> {
+        Some(clang_sys::get_library()?.path().to_path_buf())
+    }
+
     /// Opens `path` and checks whether it exports compatible `libatlas_clang` symbols.
     #[allow(unsafe_code)]
     pub fn open(path: &Path) -> Option<Self> {

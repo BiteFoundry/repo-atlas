@@ -117,6 +117,12 @@ pub struct BuildReport {
     /// Max worker process peak resident memory in bytes (Linux `/proc/self/status` `VmHWM`) (B4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_peak_rss_bytes: Option<u64>,
+    /// Loaded `libclang` shared library path used for this build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libclang_path: Option<String>,
+    /// Reported `atlas_clang_abi_version()` (`0` for standard host `libclang`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libclang_abi: Option<u32>,
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -278,6 +284,25 @@ pub(super) fn label_at(label: &str) -> Option<(&str, u32)> {
     })
 }
 
+/// The libclang the build loaded, with a warning when a host libclang stood in for the one
+/// shipped beside the executable (`bundled`); nothing when the build did not record it.
+fn backend(r: &BuildReport, bundled: impl FnOnce() -> Option<std::path::PathBuf>) -> String {
+    let (Some(path), Some(abi)) = (&r.libclang_path, r.libclang_abi) else {
+        return String::new();
+    };
+    if abi > 0 {
+        return format!("libclang: libatlas_clang ABI v{abi} ({path})\n");
+    }
+    let mut s = format!("libclang: host libclang (2-pass IR) ({path})\n");
+    if let Some(dir) = bundled() {
+        s.push_str(&format!(
+            "WARN  LIBCLANG_PATH의 libclang이 함께 배포된 libatlas_clang({})을 대신함\n",
+            dir.display()
+        ));
+    }
+    s
+}
+
 /// The report as lines for people.
 pub fn text(b: &Built) -> String {
     let r = &b.report;
@@ -297,6 +322,7 @@ pub fn text(b: &Built) -> String {
         },
         r.compile_commands
     );
+    s.push_str(&backend(r, crate::libclang::find_bundled_dir));
     if r.units_with_ir > 0 || !r.ir_complete {
         s.push_str(&format!(
             "IR 번역 단위 {}/{}, 오류 건너뜀 {}, 타깃 {}, 수집 완료 {}\n",
@@ -389,4 +415,34 @@ pub fn text(b: &Built) -> String {
     s.push_str(&times.join(", "));
     s.push('\n');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BuildReport, backend};
+    use std::path::PathBuf;
+
+    #[test]
+    fn report_names_the_libclang_backend_and_warns_when_libclang_path_overrides_the_bundle() {
+        let r = |path: Option<&str>, abi: Option<u32>| BuildReport {
+            libclang_path: path.map(Into::into),
+            libclang_abi: abi,
+            ..BuildReport::default()
+        };
+        let bundle = || Some(PathBuf::from("bin"));
+        assert_eq!(
+            backend(&r(Some("bin/libclang.dll"), Some(3)), bundle),
+            "libclang: libatlas_clang ABI v3 (bin/libclang.dll)\n"
+        );
+        assert_eq!(
+            backend(&r(Some("/usr/lib/libclang.so"), Some(0)), || None),
+            "libclang: host libclang (2-pass IR) (/usr/lib/libclang.so)\n"
+        );
+        assert_eq!(
+            backend(&r(Some("/usr/lib/libclang.so"), Some(0)), bundle),
+            "libclang: host libclang (2-pass IR) (/usr/lib/libclang.so)\n\
+             WARN  LIBCLANG_PATH의 libclang이 함께 배포된 libatlas_clang(bin)을 대신함\n"
+        );
+        assert_eq!(backend(&r(None, None), bundle), "");
+    }
 }
