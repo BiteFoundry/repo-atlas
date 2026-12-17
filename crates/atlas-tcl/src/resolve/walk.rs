@@ -235,12 +235,11 @@ impl Graph {
     fn seed_var(&self, ns: &str, vars: &mut Vars, name: &str) {
         let key = qualified(ns, name);
         let (_, local) = split_name(name);
-        for (var, value) in &self.ns_vars {
-            if let Some(suffix) = var.strip_prefix(&key)
-                && (suffix.is_empty() || suffix.starts_with('('))
-            {
-                vars.insert(format!("{local}{suffix}"), value.clone());
-            }
+        // The variable and its array elements `key(..)`, which sort from `key(` up to `key)`.
+        let elements = self.ns_vars.range(format!("{key}(")..format!("{key})"));
+        for (var, value) in self.ns_vars.get_key_value(&key).into_iter().chain(elements) {
+            let suffix = &var[key.len()..];
+            vars.insert(format!("{local}{suffix}"), value.clone());
         }
     }
 

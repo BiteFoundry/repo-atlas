@@ -27,7 +27,7 @@ impl Flow<'_, '_> {
                 .collect();
         }
 
-        let via = match (kind(callee), callee["computed"] == true, value.bare()) {
+        let via = match (kind(callee), callee.has(COMPUTED), value.bare()) {
             ("MemberExpression", true, _) if !matches!(receiver.bare(), Module(_)) => "ts dict",
             ("CallExpression", _, _) if member(&callee["callee"]) == "get" => "ts dict",
             _ if matches!(value, Var(_)) => "ts var",

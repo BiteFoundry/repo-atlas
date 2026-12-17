@@ -161,30 +161,9 @@ fn missing_feature(name: &str, pkg: &str, f: &str, p: &serde_json::Value) -> Str
 
 /// Checks the feature names before indexing. rust-analyzer does not stop on a name cargo refuses:
 /// it indexes the workspace without its dependencies (`cargo metadata --no-deps`) and exits 0.
-pub(super) fn check_features(dir: &Path, f: &Features) -> anyhow::Result<()> {
-    if f.list.is_empty() {
-        return Ok(());
-    }
-    let out = std::process::Command::new("cargo")
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--no-deps",
-            "--offline",
-        ])
-        .current_dir(dir)
-        .output()
-        .context("cargo metadata 실행 실패")?;
-    if !out.status.success() {
-        bail!(
-            "cargo metadata 실패: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("cargo metadata 출력 형식")?;
-    let bad = unknown_features(&metadata, &f.list);
+/// `metadata`: the workspace's `cargo metadata --no-deps` output.
+pub(super) fn check_features(metadata: &serde_json::Value, f: &Features) -> anyhow::Result<()> {
+    let bad = unknown_features(metadata, &f.list);
     if !bad.is_empty() {
         bail!("cargo가 받지 않는 feature: {}", bad.join("; "));
     }

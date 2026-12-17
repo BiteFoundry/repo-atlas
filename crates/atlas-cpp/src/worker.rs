@@ -697,14 +697,19 @@ fn run_worker(
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     let mut stdout = std::io::BufReader::with_capacity(256 * 1024, stdout);
-    let worked = exchange(&mut stdin, &mut stdout, scope_line, c, &ends);
+    let worked = c.stopping(exchange(&mut stdin, &mut stdout, scope_line, c, &ends));
     drop(stdin);
     let mut meta = String::new();
-    if worked.is_ok() {
-        let _ = stdout.read_line(&mut meta);
-    } else {
+    if worked.is_err() {
         // cut off mid-reply, it may write on or hang: `wait` would wait for it
         let _ = child.kill();
+    } else if c.queue.lock().unwrap().stop {
+        // a sibling aborted the parse before this worker read a reply: kill without masking its error
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(None);
+    } else {
+        let _ = stdout.read_line(&mut meta);
     }
     let status = child.wait().context("파싱 프로세스")?;
     let log = log

@@ -79,6 +79,13 @@ pub fn map<T: Send>(
         .collect()
 }
 
+/// `f()` with every `map` inside it running on this thread, as inside a `map` worker: for a job
+/// that already runs beside others.
+pub fn run_sequential<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = InParGuard::enter();
+    f()
+}
+
 /// `a` on another thread while `b` runs on this one. A panic in either goes on in this thread.
 pub fn both<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
     std::thread::scope(|scope| {

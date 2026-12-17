@@ -81,6 +81,12 @@ fn rel(root: &Path, p: &Path) -> String {
 impl Workspace {
     /// Runs `cargo metadata --no-deps` in `root`.
     pub fn load(root: &Path) -> Result<Self, WorkspaceError> {
+        Ok(Self::load_with_metadata(root)?.0)
+    }
+
+    /// [`Workspace::load`] and the whole `cargo metadata` output, for what else the build reads from
+    /// it (the target folders, the feature names cargo takes) without running cargo again.
+    pub fn load_with_metadata(root: &Path) -> Result<(Self, serde_json::Value), WorkspaceError> {
         let out = std::process::Command::new("cargo")
             .args([
                 "metadata",
@@ -97,11 +103,15 @@ impl Workspace {
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
             ));
         }
-        Self::from_metadata(&String::from_utf8_lossy(&out.stdout))
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        Ok((Self::from_raw(RawMetadata::deserialize(&value)?), value))
     }
 
     pub fn from_metadata(json: &str) -> Result<Self, WorkspaceError> {
-        let m: RawMetadata = serde_json::from_str(json)?;
+        Ok(Self::from_raw(serde_json::from_str(json)?))
+    }
+
+    fn from_raw(m: RawMetadata) -> Self {
         let root = &m.workspace_root;
         let members: std::collections::HashSet<String> =
             m.packages.iter().map(|p| p.name.clone()).collect();
@@ -190,6 +200,6 @@ impl Workspace {
             })
             .collect();
         packages.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Self { packages })
+        Self { packages }
     }
 }

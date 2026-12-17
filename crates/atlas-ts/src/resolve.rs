@@ -1,4 +1,5 @@
 use crate::{
+    ast::{COMPUTED, EXPRESSION, GET, INSTANCEOF, SET, STATIC},
     entries::Entries,
     parse::{Module, Node, Project, children, items, kind, name, start},
 };
@@ -142,7 +143,7 @@ struct Flow<'g, 'a> {
 
 pub(crate) fn member(node: &Node) -> &str {
     let property = &node["property"];
-    if node["computed"] == true && kind(property) != "Literal" {
+    if node.has(COMPUTED) && kind(property) != "Literal" {
         ""
     } else {
         name(property)

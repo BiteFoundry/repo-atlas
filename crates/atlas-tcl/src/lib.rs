@@ -71,8 +71,9 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
         exclude: options.exclude.clone(),
         ..Config::default()
     };
-    let mut files = BTreeMap::new();
-    read_scripts(&options.dir, Path::new(""), &config, &mut files)?;
+    let mut paths = Vec::new();
+    list_scripts(&options.dir, Path::new(""), &config, &mut paths)?;
+    let files = read_scripts(paths);
     let graph = resolve::extract(&files, &options.test_globs);
     let krate = Crate {
         id: "tcl".into(),
@@ -116,11 +117,11 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
 
 pub use resolve::extract_snippet_commands;
 
-fn read_scripts(
+fn list_scripts(
     root: &Path,
     dir: &Path,
     config: &Config,
-    files: &mut Scripts,
+    paths: &mut Vec<(PathBuf, String)>,
 ) -> anyhow::Result<()> {
     let path = root.join(dir);
     for entry in fs::read_dir(&path).with_context(|| format!("reading {}", path.display()))? {
@@ -144,21 +145,36 @@ fn read_scripts(
             }
         };
         if kind.is_dir() {
-            if let Err(err) = read_scripts(root, &file, config, files) {
+            if let Err(err) = list_scripts(root, &file, config, paths) {
                 eprintln!("WARN: {rel} 건너뜀: {err:#}");
             }
         } else if kind.is_file() && (rel.ends_with(".tcl") || rel.ends_with(".tk")) {
-            read_script(&entry.path(), rel, files);
+            paths.push((entry.path(), rel));
         }
     }
     Ok(())
 }
 
-fn read_script(path: &Path, rel: String, files: &mut Scripts) {
-    match fs::read(path) {
-        Ok(bytes) => {
-            files.insert(rel, String::from_utf8_lossy(&bytes).into_owned());
+/// The scripts read on the machine's threads, warning (in listing order) about the unreadable.
+fn read_scripts(paths: Vec<(PathBuf, String)>) -> Scripts {
+    let read = atlas_common::par::map(
+        paths.len(),
+        |_| 1,
+        |i| {
+            fs::read(&paths[i].0).map(|bytes| {
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+            })
+        },
+    );
+    let mut files = Scripts::new();
+    for ((_, rel), text) in paths.into_iter().zip(read) {
+        match text {
+            Ok(text) => {
+                files.insert(rel, text);
+            }
+            Err(err) => eprintln!("WARN: {rel} 읽기 건너뜀: {err}"),
         }
-        Err(err) => eprintln!("WARN: {rel} 읽기 건너뜀: {err}"),
     }
+    files
 }

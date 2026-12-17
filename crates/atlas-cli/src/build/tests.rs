@@ -201,6 +201,7 @@ fn probes_rustc_host_and_cargo_config_target() {
         jobs: 1,
         features: None,
         no_ir: false,
+        cache_dir: None,
     };
     let indexed = IndexedScip {
         bytes: Vec::new(),

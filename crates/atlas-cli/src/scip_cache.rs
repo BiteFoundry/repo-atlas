@@ -43,7 +43,7 @@ pub struct Source {
     dir: PathBuf,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -221,6 +221,15 @@ impl Source {
 }
 
 impl Cache {
+    /// The cache folder of this run: `--cache-dir`, else `REPO_ATLAS_SCIP_CACHE`'s; none when
+    /// neither is given.
+    pub fn new(dir: Option<&Path>) -> Option<Self> {
+        dir.map(|dir| Self {
+            dir: dir.to_path_buf(),
+        })
+        .or_else(Self::from_env)
+    }
+
     /// The cache folder of this run, none unless turned on.
     pub fn from_env() -> Option<Self> {
         let v = std::env::var_os(ENV)?;
@@ -230,13 +239,6 @@ impl Cache {
             _ => PathBuf::from(v),
         };
         Some(Self { dir })
-    }
-
-    #[cfg(test)]
-    fn at(dir: &Path) -> Self {
-        Self {
-            dir: dir.to_path_buf(),
-        }
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -325,7 +327,7 @@ mod tests {
         // Run Source::read in each real environment without mutating process-global env.
         const CHILD: &str = "ATLAS_SCOUT_KEY_CHILD";
         if let Some(path) = std::env::var_os(CHILD) {
-            assert!(Cache::from_env().is_none());
+            assert!(Cache::new(None).is_none());
             let source = Source::read(Path::new("."), &["scout"]).unwrap();
             let key = source.key("rust-analyzer", "test-version", "").unwrap();
             fs::write(path, key).unwrap();
@@ -431,7 +433,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("repo-atlas-scip-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cache = Cache::at(&dir);
+        let cache = Cache::new(Some(&dir)).unwrap();
         assert_eq!(cache.get("k"), None);
         let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         cache.put("k", &bytes);

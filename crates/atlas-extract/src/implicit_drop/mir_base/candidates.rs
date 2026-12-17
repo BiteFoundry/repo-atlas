@@ -16,21 +16,22 @@ fn crate_reexports(ctx: &Ctx) -> HashSet<(Target, Target)> {
         if deps.is_empty() || root.src_path != doc.path {
             continue;
         }
-        let Some(file) = ctx.texts[di]
-            .as_deref()
-            .and_then(|text| syn::parse_file(text).ok())
-        else {
+        // only a file with an `extern crate` item has one to re-export
+        let Some(text) = ctx.texts[di].as_deref().filter(|t| t.contains("extern")) else {
             continue;
         };
-        for item in file.items {
-            let syn::Item::ExternCrate(export) = item else {
-                continue;
-            };
-            if !matches!(export.vis, syn::Visibility::Public(_)) {
-                continue;
+        if let Ok(file) = syn::parse_file(text) {
+            for item in file.items {
+                let syn::Item::ExternCrate(export) = item else {
+                    continue;
+                };
+                if !matches!(export.vis, syn::Visibility::Public(_)) {
+                    continue;
+                }
+                add_reexports(ctx, facade, deps, &export, &mut routes);
             }
-            add_reexports(ctx, facade, deps, &export, &mut routes);
         }
+        proc_macro2::extra::invalidate_current_thread_spans();
     }
     routes
 }

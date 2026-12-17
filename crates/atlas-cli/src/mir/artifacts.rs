@@ -8,6 +8,28 @@ pub(super) struct CargoArtifact {
     pub(super) target: ArtifactTarget,
     pub(super) filenames: Vec<PathBuf>,
     pub(super) executable: Option<PathBuf>,
+    pub(super) fresh: bool,
+}
+
+/// The `compiler-artifact` messages of cargo's `--message-format=json` output.
+pub(super) fn records(stdout: &[u8]) -> Vec<CargoArtifact> {
+    stdout
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
+}
+
+/// The metadata-only check unit of `target`: a library that is also a build dependency has a
+/// host unit too, with an rlib.
+pub(super) fn check_record<'a>(
+    records: &'a [CargoArtifact],
+    target: &MirTarget,
+    source: &Path,
+) -> Option<&'a CargoArtifact> {
+    records.iter().find(|r| {
+        r.target.matches(target, source)
+            && matches!(&r.filenames[..], [file] if file.extension() == Some(OsStr::new("rmeta")))
+    })
 }
 
 impl CargoArtifact {
@@ -132,34 +154,18 @@ fn matching_binary(linked: &Path, same_size: Vec<PathBuf>) -> Option<Option<Path
     Some(matched)
 }
 
-pub(super) fn cargo_build_dirs(
-    (cargo, prefix): &(String, Vec<String>),
-    dir: &Path,
+/// The target and build folders cargo uses, from the `cargo metadata` output of the workspace
+/// (`Workspace::load_with_metadata`). `target_dir` replaces the target folder, and the build
+/// folder too unless the cargo configuration sets that apart.
+pub(super) fn build_dirs(
+    metadata: &serde_json::Value,
     target_dir: Option<&Path>,
 ) -> Option<(PathBuf, PathBuf)> {
-    #[derive(serde::Deserialize)]
-    struct Meta {
-        target_directory: PathBuf,
-        build_directory: Option<PathBuf>,
-    }
-    let mut cmd = Command::new(cargo);
-    if let Some(td) = target_dir {
-        cmd.env("CARGO_TARGET_DIR", td);
-    }
-    let out = cmd
-        .args(prefix)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(dir)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let meta: Meta = serde_json::from_slice(&out.stdout).ok()?;
-    let build_dir = meta
-        .build_directory
-        .unwrap_or_else(|| meta.target_directory.clone());
-    Some((meta.target_directory, build_dir))
+    let dir = |key: &str| metadata.get(key)?.as_str().map(PathBuf::from);
+    let configured = dir("target_directory")?;
+    let build = dir("build_directory").filter(|b| *b != configured);
+    let target = target_dir.map_or(configured, Path::to_path_buf);
+    Some((target.clone(), build.unwrap_or(target)))
 }
 
 impl ArtifactTarget {

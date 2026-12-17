@@ -54,6 +54,9 @@ struct RawType<'a> {
 pub(crate) struct TestDepIndex<'a> {
     /// Disambiguated `(id, hash)` for each `Def` index with `Role::TestOnly`.
     helpers: HashMap<usize, (String, String)>,
+    /// The consts and serde types each `Role::TestOnly` def refers to directly, scanned once for
+    /// all the tests that reach it.
+    helper_refs: HashMap<usize, (Vec<usize>, Vec<usize>)>,
     consts: Vec<ConstEntry<'a>>,
     const_by_symbol: HashMap<&'a str, Vec<usize>>,
     /// Direct `const -> const` references.
@@ -135,6 +138,13 @@ fn attrs_derive_serde(attrs: &[syn::Attribute]) -> bool {
 }
 
 fn is_serde_item(code: &str) -> bool {
+    // every form below names one of these, and most types name none: they skip the parse
+    if !["serde", "Serialize", "Deserialize"]
+        .iter()
+        .any(|word| code.contains(word))
+    {
+        return false;
+    }
     let parsed = syn::parse_str::<syn::Item>(code);
     let result = match parsed {
         Ok(syn::Item::Struct(s)) => {
@@ -199,27 +209,44 @@ impl PendingDeps {
     }
 }
 
+/// Constants/statics and serde-serializable types across workspace documents, in document order.
 fn collect_items<'a>(
     ctx: &Ctx<'a>,
     defs: &[Def],
     members: &HashSet<&str>,
     skip_doc: &[bool],
 ) -> (Vec<RawConst<'a>>, Vec<RawType<'a>>) {
-    let ix = ctx.ix;
-    // Constants/statics and serde-serializable types across workspace documents
+    let documents = &ctx.ix.documents;
+    let per_doc = atlas_common::par::map(
+        documents.len(),
+        |di| documents[di].defs.len(),
+        |di| doc_items(ctx, defs, members, skip_doc, di),
+    );
     let mut raw_consts: Vec<RawConst<'a>> = Vec::new();
     let mut raw_types: Vec<RawType<'a>> = Vec::new();
+    for (consts, types) in per_doc {
+        raw_consts.extend(consts);
+        raw_types.extend(types);
+    }
+    (raw_consts, raw_types)
+}
 
-    for (di, d) in ix.documents.iter().enumerate() {
-        if skip_doc[di] {
-            continue;
-        }
-        let Some(text) = ctx.text(di) else {
-            continue;
-        };
+fn doc_items<'a>(
+    ctx: &Ctx<'a>,
+    defs: &[Def],
+    members: &HashSet<&str>,
+    skip_doc: &[bool],
+    di: usize,
+) -> (Vec<RawConst<'a>>, Vec<RawType<'a>>) {
+    let ix = ctx.ix;
+    let mut raw_consts: Vec<RawConst<'a>> = Vec::new();
+    let mut raw_types: Vec<RawType<'a>> = Vec::new();
+    if !skip_doc[di]
+        && let Some(text) = ctx.text(di)
+    {
         let lines: Vec<&str> = text.lines().collect();
 
-        for def in &d.defs {
+        for def in &ix.documents[di].defs {
             let kind = ix.kind(&def.symbol);
             let Some(sym) = Symbol::parse(&def.symbol) else {
                 continue;
@@ -360,6 +387,7 @@ impl<'a> TestDepIndex<'a> {
 
         let mut index = Self {
             helpers,
+            helper_refs: HashMap::new(),
             consts,
             const_by_symbol,
             const_to_const: Vec::new(),
@@ -373,6 +401,18 @@ impl<'a> TestDepIndex<'a> {
         // Transitive const -> const / serde type and serde type -> serde type / const edges
         index.link_constants(ctx);
         index.link_types(ctx);
+        let helper_list: Vec<usize> = index.helpers.keys().copied().collect();
+        let refs = atlas_common::par::map(
+            helper_list.len(),
+            |k| defs[helper_list[k]].item.code.len(),
+            |k| {
+                let mut pending = PendingDeps::default();
+                let h = helper_list[k];
+                index.scan_refs(ctx, &defs[h], h, true, &mut pending);
+                (pending.const_queue.into(), pending.type_queue.into())
+            },
+        );
+        index.helper_refs = helper_list.into_iter().zip(refs).collect();
         index
     }
 
@@ -594,7 +634,16 @@ impl<'a> TestDepIndex<'a> {
 
         let mut pending = PendingDeps::default();
         for &f in seen_defs {
-            self.scan_refs(ctx, &defs[f], f, true, &mut pending);
+            let Some((consts, types)) = self.helper_refs.get(&f) else {
+                self.scan_refs(ctx, &defs[f], f, true, &mut pending);
+                continue;
+            };
+            for &ci in consts {
+                pending.add_const(self, ci);
+            }
+            for &ti in types {
+                pending.add_type(ti);
+            }
         }
         for &f in entry_defs {
             self.scan_refs(ctx, &defs[f], f, false, &mut pending);

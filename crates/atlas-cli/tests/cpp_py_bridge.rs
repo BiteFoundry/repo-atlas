@@ -353,3 +353,40 @@ int main() { return exported(); }"#,
     assert_eq!(before, after);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ctypes_only_export_is_reached_through_an_aliased_loader_in_another_file() {
+    if atlas_cpp::libclang_available().is_err() {
+        eprintln!("SKIP: libclang unavailable");
+        return;
+    }
+    let dir = temp_dir("cpp-py-ctypes-alias");
+    let src = "src/native.cpp";
+    write(
+        &dir,
+        src,
+        r#"extern "C" int exported() { return 1; }
+int main() { return exported(); }"#,
+    );
+    write(&dir, "pkg/__init__.py", "");
+    write(
+        &dir,
+        "pkg/loader.py",
+        "from ctypes import CDLL as Loader\nlib = Loader('native')\n",
+    );
+    // the caller names no ctypes itself
+    write(
+        &dir,
+        "app.py",
+        "from pkg.loader import lib\n\ndef run():\n    return lib.exported()\n",
+    );
+    let (atlas, _) = build_cpp(&dir, src);
+    assert!(
+        atlas.base.edges.iter().any(|e| e.from == "app::run"
+            && e.to.contains("exported")
+            && e.via.as_deref() == Some("ctypes")),
+        "{:#?}",
+        atlas.base.edges
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

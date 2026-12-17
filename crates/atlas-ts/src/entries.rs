@@ -51,7 +51,7 @@ impl Entries {
             attr,
             receiver: name(&callee["object"]),
             method: http_method(attr),
-            literal: call["arguments"][0]["value"].as_str().unwrap_or(""),
+            literal: call["arguments"][0].string().unwrap_or(""),
         };
         self.register_command(m, from, &site, args);
         self.http_call(m, from, call, &site, target);
@@ -138,7 +138,7 @@ impl Entries {
             let first = &call["arguments"][0];
             let path = if kind(first) == "TemplateLiteral" {
                 items(&first["quasis"])
-                    .filter_map(|q| q["value"]["cooked"].as_str())
+                    .filter_map(|q| q.cooked())
                     .collect::<Vec<_>>()
                     .join("*")
             } else {
@@ -148,7 +148,7 @@ impl Entries {
                 let method = if site.ident == "fetch" {
                     items(&call["arguments"][1]["properties"])
                         .find(|p| name(&p["key"]) == "method")
-                        .and_then(|p| p["value"]["value"].as_str())
+                        .and_then(|p| p["value"].string())
                         .unwrap_or("GET")
                 } else {
                     site.method

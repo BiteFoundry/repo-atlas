@@ -425,14 +425,23 @@ pub(crate) fn build_and_merge_ts(
     if !can_bridge_ts(backend) {
         return Ok(());
     }
-    let ts = atlas_ts::build(&atlas_ts::Options {
+    let ts = build_ts(backend, dir, exclude)?;
+    merge_ts(backend, ts);
+    Ok(())
+}
+
+/// The TS/JS graph of `dir`, for `merge_ts` into `backend`.
+pub(crate) fn build_ts(
+    backend: &Atlas,
+    dir: &Path,
+    exclude: &[String],
+) -> anyhow::Result<atlas_ts::Built> {
+    atlas_ts::build(&atlas_ts::Options {
         dir: dir.to_path_buf(),
         repo: backend.repo.clone(),
         commit: backend.base.commit.clone(),
         exclude: exclude.to_vec(),
-    })?;
-    merge_ts(backend, ts);
-    Ok(())
+    })
 }
 
 fn normalized_route(path: &str) -> String {
@@ -606,20 +615,10 @@ pub fn merge_ts(backend: &mut Atlas, ts: atlas_ts::Built) {
         }
     }
     if backend.repo.lang() == Lang::Rust {
-        for invoke in &ts.export.tauri_invokes {
-            let targets: Vec<_> = backend
-                .base
-                .functions
-                .iter()
-                .filter(|f| f.id.rsplit("::").next() == Some(invoke.command.as_str()))
-                .take(5)
-                .collect();
-            if targets.len() <= 4 {
-                bridges.extend(targets.iter().map(|f| {
-                    inferred_bridge(&invoke.from_id, &f.id, EdgeKind::Call, "tauri invoke")
-                }));
-            }
-        }
+        bridges.extend(tauri_bridges(
+            &backend.base.functions,
+            &ts.export.tauri_invokes,
+        ));
     }
     if bridges.is_empty() {
         return;
@@ -639,6 +638,32 @@ pub fn merge_ts(backend: &mut Atlas, ts: atlas_ts::Built) {
         let dest = backend.tests.get_or_insert_with(Vec::new);
         extend_unique(dest, tests, |t| t.identity_key().into_owned());
     }
+}
+
+/// Tauri `invoke` calls to the Rust functions of the command's name, when there are at most 4.
+fn tauri_bridges(functions: &[Function], invokes: &[atlas_ts::TauriInvoke]) -> Vec<Edge> {
+    if invokes.is_empty() {
+        return Vec::new();
+    }
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for f in functions {
+        let name = f.id.rsplit("::").next().unwrap_or_default();
+        by_name.entry(name).or_default().push(&f.id);
+    }
+    let mut bridges = Vec::new();
+    for invoke in invokes {
+        let targets = by_name
+            .get(invoke.command.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        if targets.len() <= 4 {
+            bridges.extend(
+                targets
+                    .iter()
+                    .map(|to| inferred_bridge(&invoke.from_id, to, EdgeKind::Call, "tauri invoke")),
+            );
+        }
+    }
+    bridges
 }
 
 /// Merges a Python graph into a C/C++ build and resolves bidirectional C/C++ <-> Python edges.

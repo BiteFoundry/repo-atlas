@@ -71,38 +71,42 @@ pub(crate) fn discover(root: &Path, config: &Config) -> anyhow::Result<Vec<Modul
             .is_some_and(|(_, tail)| tail == "__init__.py")
     });
     let src_prefix = if src_layout { "src/" } else { "" };
-    Ok(files
+    let modules = atlas_common::par::map(files.len(), |_| 1, |i| load(root, &files[i], src_prefix));
+    // The warnings in path order, as one thread reading them would print them.
+    Ok(modules
         .into_iter()
-        .filter_map(|file| {
-            let path = file.strip_prefix(src_prefix).unwrap_or(&file);
-            let is_package = path == "__init__.py" || path.ends_with("/__init__.py");
-            let stem = path.strip_suffix(".py").expect("Python path");
-            let name = stem
-                .strip_suffix("/__init__")
-                .unwrap_or(stem)
-                .replace('/', ".");
-            let bytes = fs::read(root.join(&file))
-                .inspect_err(|err| eprintln!("WARN: {file} 읽기 건너뜀: {err}"))
-                .ok()?;
-            let source = String::from_utf8_lossy(&bytes).into_owned();
-            let ast = ruff_python_parser::parse_module(&source)
-                .inspect_err(|err| eprintln!("WARN: {file} 파싱 건너뜀: {err}"))
-                .ok()?
-                .into_syntax();
-            let lines = source
-                .match_indices('\n')
-                .map(|(offset, _)| offset + 1)
-                .collect();
-            Some(Module {
-                name,
-                file,
-                source,
-                ast,
-                is_package,
-                lines,
-            })
-        })
+        .filter_map(|module| module.map_err(|warn| eprintln!("{warn}")).ok())
         .collect())
+}
+
+/// Read and parse one file; the error is the warning to print when it is left out.
+fn load(root: &Path, file: &str, src_prefix: &str) -> Result<Module, String> {
+    let path = file.strip_prefix(src_prefix).unwrap_or(file);
+    let is_package = path == "__init__.py" || path.ends_with("/__init__.py");
+    let stem = path.strip_suffix(".py").expect("Python path");
+    let name = stem
+        .strip_suffix("/__init__")
+        .unwrap_or(stem)
+        .replace('/', ".");
+    let bytes =
+        fs::read(root.join(file)).map_err(|err| format!("WARN: {file} 읽기 건너뜀: {err}"))?;
+    let source = String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    let ast = ruff_python_parser::parse_module(&source)
+        .map_err(|err| format!("WARN: {file} 파싱 건너뜀: {err}"))?
+        .into_syntax();
+    let lines = source
+        .match_indices('\n')
+        .map(|(offset, _)| offset + 1)
+        .collect();
+    Ok(Module {
+        name,
+        file: file.to_owned(),
+        source,
+        ast,
+        is_package,
+        lines,
+    })
 }
 
 impl Module {
