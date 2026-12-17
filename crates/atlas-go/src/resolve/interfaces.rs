@@ -62,22 +62,36 @@ pub(super) fn compute_interface_impls(graph: &mut Graph) {
     let type_method_sets = concrete_method_sets(graph);
 
     // Match non-empty interfaces against concrete types in deterministic order.
-    let mut sorted_concrete: Vec<_> = type_method_sets.keys().cloned().collect();
-    sorted_concrete.sort();
+    let mut sorted_concrete: Vec<_> = type_method_sets.into_iter().collect();
+    sorted_concrete.sort_by(|a, b| a.0.cmp(&b.0));
+    // Method name -> the types that have it, in `sorted_concrete` order.
+    let mut by_method: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, (_, has)) in sorted_concrete.iter().enumerate() {
+        for name in has.keys() {
+            by_method.entry(name).or_default().push(i);
+        }
+    }
     for (iface_id, req) in &graph.iface_methods {
-        if req.is_empty() {
+        // Only types with the interface's rarest method can match; an empty interface has none
+        // and matches nothing here.
+        let Some(candidates) = req
+            .keys()
+            .map(|name| by_method.get(name.as_str()).map_or(&[][..], Vec::as_slice))
+            .min_by_key(|types| types.len())
+        else {
             continue;
-        }
-        let mut impls = Vec::new();
-        for typ in &sorted_concrete {
-            let has = &type_method_sets[typ];
-            if req.iter().all(|(name, want)| {
-                has.get(name)
-                    .is_some_and(|got| want.zip(*got).is_none_or(|(a, b)| a == b))
-            }) {
-                impls.push(typ.clone());
-            }
-        }
+        };
+        let impls: Vec<String> = candidates
+            .iter()
+            .map(|&i| &sorted_concrete[i])
+            .filter(|(_, has)| {
+                req.iter().all(|(name, want)| {
+                    has.get(name)
+                        .is_some_and(|got| want.zip(*got).is_none_or(|(a, b)| a == b))
+                })
+            })
+            .map(|(typ, _)| typ.clone())
+            .collect();
         if !impls.is_empty() {
             graph.iface_impls.insert(iface_id.clone(), impls);
         }

@@ -1,5 +1,6 @@
 use super::{BuildArgs, build, chart, format::*, head_commit, load_config, merge, run_build};
 use anyhow::Context;
+use atlas_common::par;
 use atlas_model::validate;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ pub(super) fn rerun_with_found_libclang() -> anyhow::Result<()> {
 }
 
 /// One C/C++ snapshot with its Tcl, Python and TS bridges merged in: what `build` writes and
-/// `update` compares.
+/// `update` compares. The bridges that apply are built side by side and merged in a fixed order.
 pub(super) fn cpp_snapshot(
     options: &atlas_cpp::Options,
     extra: &atlas_cpp::Extra,
@@ -38,40 +39,141 @@ pub(super) fn cpp_snapshot(
     let (dir, exclude) = (&options.dir, &options.config.exclude);
     let mut b = atlas_cpp::build_with(options, extra)?;
     let bridge_start = std::time::Instant::now();
-    let tcl_test_globs = options
-        .config
-        .tcl
-        .as_ref()
-        .map(|t| t.test_globs.clone())
-        .unwrap_or_default();
     let ran_bridge = !b.tcl.is_empty() || !b.py.is_empty() || merge::can_bridge_ts(&b.atlas);
-    if !b.tcl.is_empty() {
-        let tcl = atlas_tcl::build(&atlas_tcl::Options {
-            dir: dir.clone(),
-            repo: options.repo.clone(),
-            commit: options.commit.clone(),
-            exclude: exclude.clone(),
-            test_globs: tcl_test_globs,
-        })?;
+    let ((tcl, py), ts) = build_bridges(options, &b);
+    if let Some(tcl) = tcl {
+        let tcl = tcl?;
         merge::merge_tcl(&mut b, &tcl);
         merge::ensure_cpp_tcl_commands(&mut b, &tcl.export);
     }
     merge::apply_cpp_surfaces(&mut b);
-    if !b.py.is_empty() {
-        let py = atlas_py::build(&atlas_py::Options {
-            dir: dir.clone(),
-            repo: options.repo.clone(),
-            commit: options.commit.clone(),
-            exclude: exclude.clone(),
-        })?;
-        merge::merge_py(&mut b, py);
+    if let Some(py) = py {
+        merge::merge_py(&mut b, py?);
     }
-    merge::build_and_merge_ts(&mut b.atlas, dir, exclude)?;
+    match ts {
+        Some(ts) => merge::merge_ts(&mut b.atlas, ts?),
+        // a Python HTTP API merged above can still let the TS bridge apply
+        None => merge::build_and_merge_ts(&mut b.atlas, dir, exclude)?,
+    }
     if ran_bridge {
         b.times
             .push(("브리지", bridge_start.elapsed().as_secs_f64()));
     }
     Ok(b)
+}
+
+type Bridges = (
+    (
+        Option<anyhow::Result<atlas_tcl::Built>>,
+        Option<anyhow::Result<atlas_py::Built>>,
+    ),
+    Option<anyhow::Result<atlas_ts::Built>>,
+);
+
+/// The Tcl, Python and TS graphs that can connect to `b`, each on its own thread.
+fn build_bridges(options: &atlas_cpp::Options, b: &atlas_cpp::Built) -> Bridges {
+    let (dir, exclude) = (&options.dir, &options.config.exclude);
+    let test_globs = options
+        .config
+        .tcl
+        .as_ref()
+        .map(|t| t.test_globs.clone())
+        .unwrap_or_default();
+    let tcl = tcl_can_bridge(&b.tcl, &test_globs).then(|| atlas_tcl::Options {
+        dir: dir.clone(),
+        repo: options.repo.clone(),
+        commit: options.commit.clone(),
+        exclude: exclude.clone(),
+        test_globs,
+    });
+    let py = python_can_bridge(&b.py, dir, options.config).then(|| atlas_py::Options {
+        dir: dir.clone(),
+        repo: options.repo.clone(),
+        commit: options.commit.clone(),
+        exclude: exclude.clone(),
+    });
+    let ts = merge::can_bridge_ts(&b.atlas);
+    // Only one active bridge needs no cross-bridge wrapper threads and keeps its own `par::map`.
+    if usize::from(tcl.is_some()) + usize::from(py.is_some()) + usize::from(ts) <= 1 {
+        return (
+            (
+                tcl.map(|o| atlas_tcl::build(&o)),
+                py.map(|o| atlas_py::build(&o)),
+            ),
+            ts.then(|| merge::build_ts(&b.atlas, dir, exclude)),
+        );
+    }
+    par::both(
+        || {
+            par::both(
+                || tcl.map(|o| par::run_sequential(|| atlas_tcl::build(&o))),
+                || py.map(|o| par::run_sequential(|| atlas_py::build(&o))),
+            )
+        },
+        || ts.then(|| par::run_sequential(|| merge::build_ts(&b.atlas, dir, exclude))),
+    )
+}
+
+/// Whether a Tcl graph can join the C/C++ one: through a command, an eval or a test script. The
+/// app_var and message surfaces need none of it, they come from the C/C++ facts alone.
+fn tcl_can_bridge(tcl: &atlas_cpp::tcl_bridge::ResolvedTclBridge, test_globs: &[String]) -> bool {
+    !tcl.commands.is_empty() || !tcl.evals.is_empty() || (!test_globs.is_empty() && !tcl.is_empty())
+}
+
+/// What a Python file must name for ctypes to load a library (any of them will do).
+const CTYPES: [&str; 7] = [
+    "ctypes", "CDLL", "WinDLL", "OleDLL", "PyDLL", "cdll", "windll",
+];
+
+/// Whether a Python graph can join the C/C++ one: C exports alone are reached only through
+/// ctypes, so then only when a Python file names it.
+fn python_can_bridge(
+    py: &atlas_cpp::py_bridge::ResolvedPyBridge,
+    dir: &Path,
+    config: &atlas_common::config::Config,
+) -> bool {
+    !py.bindings.is_empty()
+        || !py.embeds.is_empty()
+        || (!py.c_exports.is_empty() && names_ctypes(dir, "", config))
+}
+
+/// Whether a `.py` file that `atlas_py` reads under `root`/`rel` names ctypes; what cannot be
+/// read counts as naming it.
+fn names_ctypes(root: &Path, rel: &str, config: &atlas_common::config::Config) -> bool {
+    // the folders atlas_py::parse::discover skips
+    const SKIPPED: [&str; 7] = [
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "node_modules",
+    ];
+    let Ok(entries) = std::fs::read_dir(root.join(rel)) else {
+        return true;
+    };
+    entries.into_iter().any(|entry| {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = format!("{rel}{name}");
+        if config.excluded(&path) || SKIPPED.contains(&name.as_ref()) {
+            return false;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => names_ctypes(root, &format!("{path}/"), config),
+            Ok(kind) if kind.is_file() && path.ends_with(".py") => std::fs::read(entry.path())
+                .map_or(true, |text| {
+                    let text = String::from_utf8_lossy(&text);
+                    CTYPES.iter().any(|n| text.contains(n))
+                }),
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    })
 }
 
 fn history_range(

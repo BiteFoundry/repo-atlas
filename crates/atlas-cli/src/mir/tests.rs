@@ -1,3 +1,4 @@
+use super::artifacts::build_dirs;
 use super::wrapper::direct_rustc;
 use super::*;
 use atlas_extract::workspace::{DepEdge, DepKind, Package, Target};
@@ -78,6 +79,7 @@ fn bin_ir_follows_the_promoted_binary_across_build_dirs() {
         },
         filenames: vec![linked.clone()],
         executable: Some(linked.clone()),
+        fresh: false,
     };
     let resolve = || record.llvm_ir(Some(&dirs));
     let legacy = deps.join("dash_probe.ll");
@@ -135,6 +137,7 @@ fn promoted_rlib_selects_the_product_in_either_record_order() {
             format!("build/triple/debug/deps/libsample-{stem}.rmeta").into(),
         ],
         executable: None,
+        fresh: false,
     };
     let product = || record("target/triple/debug/libsample.rlib", "product");
     let host = || record("build/triple/debug/deps/libsample-host.rlib", "host");
@@ -297,21 +300,16 @@ fn check_llvm(root: &Path, files: &[PathBuf], expected_ir: Vec<Vec<u8>>) {
     }
 }
 
+type MonoIr = (atlas_common::mono_ir::Input, Vec<Option<String>>);
+
 fn check_sidecars(
-    compiler: &Compiler<'_>,
-    targets: &[MirTarget],
-    cargo: &(String, Vec<String>),
+    mono_ir: &impl Fn(Option<&UnitPlan>) -> MonoIr,
     plan: &UnitPlan,
     files: &[PathBuf],
     expected: &[String],
     collect: &impl Fn(bool) -> Collected,
 ) {
-    let warm = || {
-        compiler
-            .collect_mono_ir(targets, cargo, Some(plan))
-            .unwrap()
-            .1
-    };
+    let warm = || mono_ir(Some(plan)).1;
     assert_eq!(
         warm(),
         expected.iter().cloned().map(Some).collect::<Vec<_>>()
@@ -359,7 +357,7 @@ fn check_sidecars(
     fs::rename(root_ir, root_ir.with_extension("saved")).unwrap();
     assert!(host_ir.is_file());
     for mode in [Some(plan), None] {
-        let (ir, _) = compiler.collect_mono_ir(targets, cargo, mode).unwrap();
+        let (ir, _) = mono_ir(mode);
         assert!(!ir.complete);
         assert_eq!(ir.files.len(), 1);
         assert!(!ir.files.contains(&host_ir));
@@ -387,12 +385,64 @@ fn mir(col: &Collected) -> Vec<String> {
     col.mir.0.iter().map(|u| u.text.clone()).collect()
 }
 
+/// `--no-ir` on a warm target folder: cargo keeps the check units fresh, their MIR comes from
+/// `atlas-mir`, and a deleted or stale sidecar is emitted again for its target alone.
+fn check_mir_sidecars(target: &Path, expected: &[String], no_ir: &impl Fn() -> Collected) {
+    let store = target.join("atlas-mir");
+    let rmeta = || {
+        let mut files: Vec<_> = fs::read_dir(target.join("debug/deps"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension() == Some(OsStr::new("rmeta")))
+            .map(|p| (fs::metadata(&p).unwrap().modified().unwrap(), p))
+            .collect();
+        files.sort();
+        files
+    };
+    let sidecars = |ext: &str| {
+        let mut files: Vec<PathBuf> = fs::read_dir(&store)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension() == Some(OsStr::new(ext)))
+            .collect();
+        files.sort();
+        files
+    };
+    let complete = |col: &Collected| {
+        assert_eq!(col.mir.1.status, MirCollectionStatus::Complete);
+        assert_eq!(mir(col), expected);
+    };
+    complete(&no_ir());
+    let warm = rmeta();
+    let mirs = sidecars("mir");
+    assert_eq!(mirs.len(), 2);
+    assert_eq!(sidecars("meta").len(), 2);
+    complete(&no_ir());
+    assert_eq!(rmeta(), warm, "a fresh workspace is not checked again");
+
+    fs::remove_file(&mirs[0]).unwrap();
+    complete(&no_ir());
+    assert!(mirs[0].is_file(), "the deleted sidecar is emitted again");
+    fs::write(&mirs[1], "stale").unwrap();
+    fs::write(mirs[1].with_extension("meta"), "{}").unwrap();
+    complete(&no_ir());
+    assert_ne!(fs::read_to_string(&mirs[1]).unwrap(), "stale");
+    fs::remove_dir_all(&store).unwrap();
+    complete(&no_ir());
+    assert_eq!(sidecars("mir"), mirs);
+    let after = rmeta();
+    complete(&no_ir());
+    assert_eq!(rmeta(), after);
+}
+
 #[test]
 fn single_pass_matches_separate_and_recovers_missing_mir() {
     let temp = TempDirGuard::new("atlas-compiler-test").unwrap();
     let root = temp.path();
     let manifest = sample_workspace(root);
-    let workspace = Workspace::load(root).unwrap();
+    let (workspace, metadata) = Workspace::load_with_metadata(root).unwrap();
     let config = Config::default();
     let features = Features::default();
     let target = root.join("custom-target");
@@ -414,7 +464,8 @@ fn single_pass_matches_separate_and_recovers_missing_mir() {
         target_triple: Some(host),
         ..Default::default()
     };
-    let collect = |combined| compiler.collect(&env, Some("rust-analyzer"), combined, false);
+    let collect =
+        |combined| compiler.collect(&env, Some("rust-analyzer"), combined, false, &metadata);
     let separate = collect(false);
     let llvm = |col: &Collected| {
         col.ir
@@ -433,9 +484,17 @@ fn single_pass_matches_separate_and_recovers_missing_mir() {
     assert!(llvm(&warm_separate) == expected_ir);
     assert_eq!(expected.len(), 2);
     assert_eq!(expected_ir.len(), 2);
+    let no_ir = || compiler.collect(&env, Some("rust-analyzer"), false, true, &metadata);
+    check_mir_sidecars(&target, &expected, &no_ir);
     fs::remove_dir_all(&target).unwrap();
     let cargo = cargo_for_ra("rust-analyzer").unwrap();
     let targets = select_product_targets(&workspace, &config, None);
+    let dirs = build_dirs(&metadata, Some(&target));
+    let mono_ir = |plan: Option<&UnitPlan>| {
+        compiler
+            .collect_mono_ir(&targets, &cargo, plan, dirs.as_ref())
+            .unwrap()
+    };
     let plan = compiler.plan(&cargo, &targets, &env).unwrap();
     assert_eq!(
         plan.units
@@ -446,9 +505,7 @@ fn single_pass_matches_separate_and_recovers_missing_mir() {
     );
     check_unit_graph(root, &cargo);
     let cold_start = std::time::Instant::now();
-    let (cold_ir, cold_mir) = compiler
-        .collect_mono_ir(&targets, &cargo, Some(&plan))
-        .unwrap();
+    let (cold_ir, cold_mir) = mono_ir(Some(&plan));
     assert!(cold_ir.complete);
     let cold_time = cold_start.elapsed();
     assert_eq!(
@@ -467,9 +524,7 @@ fn single_pass_matches_separate_and_recovers_missing_mir() {
     assert_eq!(files, &cold_ir.files);
     assert_eq!(files.len(), 2);
     check_llvm(root, files, expected_ir);
-    check_sidecars(
-        &compiler, &targets, &cargo, &plan, files, &expected, &collect,
-    );
+    check_sidecars(&mono_ir, &plan, files, &expected, &collect);
     fs::write(
         root.join("Cargo.toml"),
         format!("{manifest}\n[profile.dev.package.sample]\nopt-level=3\n"),
@@ -591,7 +646,8 @@ fn unavailable_status_for_external_scip_custom_ra_and_multi_target() {
         index_source: IndexSource::ExternalScip,
         ..BuildEnv::default()
     };
-    let (units, rep) = compiler.collect(&scip_env, None, true, false).mir;
+    let none = serde_json::Value::Null;
+    let (units, rep) = compiler.collect(&scip_env, None, true, false, &none).mir;
     assert!(units.is_empty());
     assert_eq!(rep.status, MirCollectionStatus::Unavailable);
     assert!(
@@ -605,7 +661,7 @@ fn unavailable_status_for_external_scip_custom_ra_and_multi_target() {
         ..BuildEnv::default()
     };
     let (_, rep_custom) = compiler
-        .collect(&custom_env, Some("cmd /C fake-ra.cmd"), true, false)
+        .collect(&custom_env, Some("cmd /C fake-ra.cmd"), true, false, &none)
         .mir;
     assert_eq!(rep_custom.status, MirCollectionStatus::Unavailable);
     assert!(
@@ -621,7 +677,7 @@ fn unavailable_status_for_external_scip_custom_ra_and_multi_target() {
         ..BuildEnv::default()
     };
     let (_, rep_multi) = compiler
-        .collect(&multi_env, Some("rust-analyzer"), true, false)
+        .collect(&multi_env, Some("rust-analyzer"), true, false, &none)
         .mir;
     assert_eq!(rep_multi.status, MirCollectionStatus::Unavailable);
     assert!(
@@ -682,7 +738,7 @@ fn line_tables_and_dep_opt_level_keep_single_pass_and_build_dir_finds_bin_ir() {
         ),
     )
     .unwrap();
-    let workspace = Workspace::load(root).unwrap();
+    let (workspace, metadata) = Workspace::load_with_metadata(root).unwrap();
     let config = Config::default();
     let features = Features::default();
     let compiler = Compiler {
@@ -703,7 +759,7 @@ fn line_tables_and_dep_opt_level_keep_single_pass_and_build_dir_finds_bin_ir() {
         target_triple: Some(host),
         ..Default::default()
     };
-    let collected = compiler.collect(&env, Some("rust-analyzer"), true, false);
+    let collected = compiler.collect(&env, Some("rust-analyzer"), true, false, &metadata);
     assert_eq!(collected.times[0].0, "MIR + LLVM IR");
     assert_eq!(collected.mir.0.len(), 2);
     let ir = collected.ir.expect("LLVM IR collected under build-dir");

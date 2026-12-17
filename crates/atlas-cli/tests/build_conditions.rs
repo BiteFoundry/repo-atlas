@@ -266,7 +266,7 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
         "cargo unified tree should enable sim:\n{dev_tree_txt}"
     );
 
-    // 1. Default options (first run populates SCIP cache, second run hits SCIP cache).
+    // 1. Default options (first run populates the --cache-dir SCIP cache, second run hits it).
     let (def_out, def_rep) = (tmp("def-atlas.json"), tmp("def-report.json"));
     let o = run_atlas(
         &[
@@ -278,8 +278,10 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
             def_out.to_str().unwrap(),
             "--report",
             def_rep.to_str().unwrap(),
+            "--cache-dir",
+            &cache_str,
         ],
-        &[("REPO_ATLAS_SCIP_CACHE", &cache_str)],
+        &[],
     );
     assert_eq!(
         o.status.code(),
@@ -313,9 +315,15 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
         std::fs::read(serial_out).unwrap(),
         std::fs::read(&def_out).unwrap()
     );
+    let serial_report = read_json(&serial_rep);
     assert_eq!(
-        read_json(&serial_rep)["implicitDropMir"],
+        serial_report["implicitDropMir"],
         def_report["implicitDropMir"]
+    );
+    // Without --cache-dir (and REPO_ATLAS_SCIP_CACHE) there is no cache, so no hit.
+    assert_eq!(
+        serial_report["buildConditions"]["rustAnalyzer"]["cacheHit"],
+        false
     );
 
     let check_mono = |report: &Value| {
@@ -415,8 +423,10 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
             cached_out.to_str().unwrap(),
             "--report",
             cached_rep.to_str().unwrap(),
+            "--cache-dir",
+            &cache_str,
         ],
-        &[("REPO_ATLAS_SCIP_CACHE", &cache_str)],
+        &[],
     );
     assert_eq!(
         o_cached.status.code(),

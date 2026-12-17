@@ -2,6 +2,36 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.3.15 (2026-12-17)
+
+번들 `libclang` 사이드카(`clang-v0.2.2`)의 `UnitIrEmitter` 정리·Linux x64 2단계 PGO와 Go/Python/Tcl/TypeScript/Rust 추출기 및 크로스 랭귀지 브리지 색인 속도를 개선한 릴리스. `atlas-data`·`delta`·`packed` v4, C/C++ 파싱 캐시 `FORMAT 22`, `libatlas_clang` ABI v2 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1` 유지. 추가·변경된 필드 없음
+- **파싱 캐시**: `repo-atlas-cpp-cache/22` 유지(C/C++ 캐시 키에 실행 파일 해시와 `libclang` 버전이 포함되어 새 버전 항목과 자동 분리됨)
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.3.15` 버전 bump에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.2.2` (ABI v2 유지). `UnitIrEmitter` 정리와 Linux x64 2단계 IR PGO를 반영함
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.3.15`**으로 동기화
+
+### 주요 변경 사항
+
+- **번들 `libclang` 사이드카 (`clang-v0.2.2`)**:
+  - `UnitIrEmitter.cpp`에서 중복 `"vtable"` JSON 배열을 제거하고(`atlas-common`이 `cpp_tables`에서 복원), `llvm::DenseMap`·`llvm::StringRef`·`DILexicalBlockBase`·정렬된 `cpp_tables` 벡터로 전환. `ProfileNone`·`CoverageMapping = 0`·`DebugColumnInfo = 0`·`RelaxedAliasing = 1`을 설정해 `-fprofile-instr-generate -fcoverage-mapping`으로 컴파일된 TU 색인 시 null `CoverageSourceInfo` 역참조로 발생하던 SIGSEGV를 함께 수정
+  - `atlas-clang/scripts/build.py`에 Linux 전용 `--pgo-gen` / `--pgo-use` 2단계 IR PGO 옵션을 추가하고, `atlas-clang/pgo/` 자체 C++17 학습 코퍼스·`ctypes` 드라이버를 `.github/workflows/build-clang-sidecar.yml`에 연결(Linux `x64` 2단계 PGO + ThinLTO; `linux-arm64`·`macos`·`windows` 기존 유지). `atlas-clang/scripts/verify.py --native-smoke`에 Windows `FreeLibrary` 후 프로세스 정상 종료 검증을 추가(참고: LLVM 21.1.8의 `LLVM_ENABLE_RPMALLOC`은 정적 `LLVMSupport`에서 `BUILD_DYNAMIC_LINK` 없이 FLS 소멸자를 등록해 `libclang.dll` `FreeLibrary` 후 종료 시 `0xC0000005`를 일으켜 제외)
+- **TypeScript/JavaScript (`atlas-ts`)**: `to_estree_json` → `serde_json::Value` 왕복을 제거하고 파일별 `oxc_allocator::Allocator` 스코프 안에서 `Send` 소유 ESTree 형태 `Node`(`crates/atlas-ts/src/ast.rs`)로 직접 lowering한 뒤 `par::map`(파일 크기 가중)으로 병렬 파싱. `read_dir`에서 `package.json`이 있을 때만 읽고, `oxc_ast`의 `serialize` feature(`oxc_estree`)와 `serde_json` `unbounded_depth`를 제거. JSONC `tsconfig.json`·별칭·JSDoc·단독 서로게이트(`U+FFFD`)·깊은 AST 안전성을 유지하며, 기존 `serde_json` 왕복에서 `number out of range`로 실패하던 무한대 숫자 리터럴(`1e999`)도 정상 처리
+- **Go / Python / Tcl (`atlas-go`, `atlas-py`, `atlas-tcl`)**:
+  - **Go**: 기존 symlink `is_dir`/`is_file` 및 정렬 순서를 유지한 `par::map` 병렬 파싱, `fs::canonicalize(root)` 1회 끌어올림, 인터페이스 매칭에 메서드 → 타입 역인덱스 적용
+  - **Python**: `par::map` 병렬 읽기·파싱(경고 경로 순서 보존), `String::from_utf8` 우선 변환 + lossy 폴백, `<module>` 정의를 `!collect && executed`로 제한
+  - **Tcl**: `.git` 전용 제외 목록을 유지한 `par::map` 병렬 읽기·파싱, `braced_value()` `Cow<'a, str>` 무할당, `ns_vars` `BTreeMap` 범위 스캔(`key(`..`key)`), `lookup_qualified` 조기 반환으로 `seen` 할당 지연, `matches_glob` 메모이제이션
+- **Rust 추출기·MIR 캐시 (`atlas-cli`, `atlas-extract`)**:
+  - 체크아웃 내부 `target_dir`에 한해 `fixed_wrapper`와 `<target_dir>/atlas-mir/<unit>.{mir,meta}`(`rmeta` SHA-256·`rustc -vV`·`MIR_FORMAT`) 영구 사이드카를 유지해 `--no-ir` 실행 시 Cargo 캐시 무효화를 방지(사이드카 누락·손상 시 temp wrapper로 자동 재방출, `history --jobs` 등 외부 공유 `target_dir`은 기존 temp wrapper 유지)
+  - `Workspace::load_with_metadata`로 `cargo metadata` 결과를 `check_features`·`mir::artifacts::build_dirs`가 공유하고, `ra`·버전·`!cache_hit` 일치 시 speculative `probe_build_env`를 재사용
+  - Rust 빌드에 옵트인 `--cache-dir`를 허용(기본 OFF·클린 트리 전용 정책 유지, `--no-cache`는 계속 거부)
+  - `test_deps.rs` `is_serde_item` 문자열 게이트·`par::map` 병렬 수집·`TestOnly` `helper_refs` 메모이제이션과 `candidates.rs` `extern` 게이트·`invalidate_current_thread_spans()` 추가
+- **크로스 랭귀지 브리지 (`atlas-cli`, `atlas-common`)**: `par::run_sequential` 추가. Tcl 브리지를 `commands`/`evals`/`test_globs && !tcl.is_empty()`로 게이트하되 `apply_cpp_surfaces`는 항상 실행해 `app_var`/`message` surface를 유지. `ctypes` 전용 Python 브리지에 `.py` 사전 스캔 게이트(읽기 오류 시 전체 파싱)를 추가. 2개 이상 활성화된 브리지는 `par::both`로 동시 빌드 후 `tcl → surfaces → py → ts` 고정 순서로 병합(0~1개 활성 시 내부 `par::map` 병렬성 유지). `merge_ts`의 `tauri_bridges`를 이름 → ID 목록 `HashMap` 인덱스로 전환
+- **C/C++ 워커 중단 수정 (`atlas-cpp`)**: `run_worker`에서 한 워커가 실패해 큐를 중단(`stop`)했을 때 아직 오류를 만나지 않은 형제 워커가 `child.kill()`을 건너뛰고 `child.wait()`에서 대기하던 경합을 수정(실패 워커의 오류를 가리지 않도록 즉시 종료 후 `Ok(None)` 반환)
+
 ## v0.3.14 (2026-12-17)
 
 C/C++ 콜드·증분·샤드 색인 속도와 메모리 상한을 전반적으로 개선한 릴리스. `atlas-data`·`delta`·`packed` v4와 `libatlas_clang` ABI v2 호환성은 유지한다.

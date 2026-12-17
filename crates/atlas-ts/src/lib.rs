@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod ast;
 mod entries;
 mod parse;
 mod resolve;

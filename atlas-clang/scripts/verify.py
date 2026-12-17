@@ -160,6 +160,18 @@ def run_native_smoke(lib_path: Path) -> None:
     res_dir = Path(res.decode("utf-8"))
     if not (res_dir / "include" / "stddef.h").is_file():
         raise RuntimeError(f"atlas_clang_resource_dir() missing include/stddef.h: {res_dir}")
+    if sys.platform == "win32":
+        probe = (
+            "import ctypes, _ctypes, sys; "
+            "lib = ctypes.CDLL(sys.argv[1]); "
+            "assert lib.atlas_clang_abi_version() == 2; "
+            "_ctypes.FreeLibrary(lib._handle)"
+        )
+        proc = subprocess.run([sys.executable, "-c", probe, str(lib_path)], check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Windows FreeLibrary + exit smoke failed (rc={proc.returncode & 0xFFFFFFFF:#x}): {lib_path}"
+            )
     print(f"[verify] native smoke OK: abi={abi} resource_dir={res_dir}")
 
 

@@ -123,9 +123,9 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
             "--compile-commands는 C/C++ 빌드(--lang cpp)에만 씀"
         )));
     }
-    if cache_dir.is_some() || no_cache {
+    if no_cache {
         return Err(Failure::Other(anyhow::anyhow!(
-            "--cache-dir, --no-cache는 C/C++ 빌드(--lang cpp)에만 씀"
+            "--no-cache는 C/C++ 빌드(--lang cpp)에만 씀"
         )));
     }
     let out = out
@@ -146,6 +146,7 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
         features: (!features.is_empty() || all_features || no_default_features)
             .then(|| build::Features::new(&features, all_features, no_default_features)),
         no_ir,
+        cache_dir,
     })?;
     let built = match outcome {
         build::Outcome::Built(b) => b,

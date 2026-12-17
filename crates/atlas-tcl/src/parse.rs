@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 #[derive(Clone, Copy)]
 pub(crate) struct At {
     pub line: u32,
@@ -11,7 +13,7 @@ pub(crate) struct Text<'a> {
 
 pub(crate) struct Word<'a> {
     pub text: Text<'a>,
-    pub value: Option<String>,
+    pub value: Option<Cow<'a, str>>,
     pub var: Option<&'a str>,
     pub subs: Vec<Call<'a>>,
     pub bracket: bool,
@@ -178,42 +180,50 @@ impl<'a> Text<'a> {
         word.value = if braced {
             Some(self.braced_value())
         } else {
-            self.word_value(&mut word, end, list)
+            self.word_value(&mut word, end, list).map(Cow::Owned)
         };
         word.text = self.since(start);
         delimiter.map(|_| self.bump());
         word
     }
 
-    fn braced_value(&mut self) -> String {
-        let mut value = String::new();
+    /// The text up to the closing brace as written, but for backslash-newlines, which become one
+    /// space; borrowed when there are none.
+    fn braced_value(&mut self) -> Cow<'a, str> {
+        let start = *self;
+        let mut value: Option<String> = None;
+        let mut copied = start;
         let mut depth = 1;
         while let Some(ch) = self.peek() {
             match ch {
-                '{' => {
-                    depth += 1;
-                    value.extend(self.bump());
-                }
+                '{' => depth += 1,
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
-                    value.extend(self.bump());
                 }
-                '\\' if !self.continuation() => {
-                    value.extend(self.bump());
-                    value.extend(self.bump());
+                '\\' if self.continuation() => {
+                    let value = value.get_or_insert_default();
+                    value.push_str(self.since(copied).raw);
+                    value.push(self.escape());
+                    copied = *self;
+                    continue;
                 }
-                '\\' => value.push(self.escape()),
-                _ => {
+                '\\' => {
                     self.bump();
-                    value.push(ch);
                 }
+                _ => {}
+            }
+            self.bump();
+        }
+        match value {
+            None => Cow::Borrowed(self.since(start).raw),
+            Some(mut value) => {
+                value.push_str(self.since(copied).raw);
+                Cow::Owned(value)
             }
         }
-
-        value
     }
 
     fn word_value(&mut self, word: &mut Word<'a>, end: Option<char>, list: bool) -> Option<String> {

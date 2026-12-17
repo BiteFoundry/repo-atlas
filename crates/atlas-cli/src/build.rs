@@ -47,6 +47,9 @@ pub struct Options {
     pub features: Option<Features>,
     /// MIR alone, without the LLVM IR compile (`--no-ir`)
     pub no_ir: bool,
+    /// the SCIP cache folder (`--cache-dir`), for a checkout the same as its commit; none: no
+    /// cache unless `REPO_ATLAS_SCIP_CACHE` names one
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// `--no-code` (B8): every function body goes, and what the tools read from it stays as
@@ -207,6 +210,7 @@ pub(crate) fn rust_snapshot_for_update(
         jobs: 1,
         features: Some(Features::from_settings(base.index.as_ref())),
         no_ir,
+        cache_dir: None,
     })?;
     match outcome {
         Outcome::Built(mut b) => {

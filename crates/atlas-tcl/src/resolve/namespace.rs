@@ -18,14 +18,20 @@ impl Graph {
         sub: Option<&str>,
         seen: &mut HashSet<Invocation>,
     ) -> Option<String> {
+        if let Some(id) = self.export.procs.get(full) {
+            return Some(id.clone());
+        }
+        let (ns, name) = split_name(full);
+        let ensemble = self.ensembles.get(full);
+        if ensemble.is_none() && !self.namespaces.contains_key(ns) {
+            return None;
+        }
+        // `seen` stops the ensembles and imports that lead back to themselves.
         let key = (full.to_owned(), sub.map(str::to_owned));
         if !seen.insert(key.clone()) {
             return None;
         }
-        let (ns, name) = split_name(full);
-        let target = if let Some(id) = self.export.procs.get(full) {
-            Some(id.clone())
-        } else if let Some(ensemble) = self.ensembles.get(full) {
+        let target = if let Some(ensemble) = ensemble {
             sub.and_then(|sub| match &ensemble.map {
                 Some(map) => {
                     let (head, arg) = map.get(sub)?;

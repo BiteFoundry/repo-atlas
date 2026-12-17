@@ -10,6 +10,9 @@
 #include "clang/Frontend/CompilerInvocation.h"
 #include "clang/Sema/Sema.h"
 #include "clang/Serialization/ASTReader.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Function.h"
@@ -22,13 +25,10 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace atlas_clang {
@@ -42,19 +42,19 @@ bool isCppVtableMethod(llvm::StringRef Sym) {
 }
 
 void collectConstantFunctions(const llvm::Constant *C,
-                              std::vector<std::string> &Slots) {
+                              std::vector<llvm::StringRef> &Slots) {
   if (!C)
     return;
   if (const auto *F = llvm::dyn_cast<llvm::Function>(C)) {
     llvm::StringRef Name = F->getName();
     if (isCppVtableMethod(Name))
-      Slots.push_back(Name.str());
+      Slots.push_back(Name);
     return;
   }
   if (const auto *GA = llvm::dyn_cast<llvm::GlobalAlias>(C)) {
     llvm::StringRef Name = GA->getName();
     if (isCppVtableMethod(Name))
-      Slots.push_back(Name.str());
+      Slots.push_back(Name);
     return;
   }
   if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(C)) {
@@ -197,18 +197,18 @@ const llvm::CallBase *findDeadNrvoCleanup(const llvm::Function &F) {
 
 struct MetaTable {
   uint32_t NextId = 1;
-  std::unordered_map<const llvm::MDNode *, uint32_t> Ids;
+  llvm::DenseMap<const llvm::MDNode *, uint32_t> Ids;
 
   struct RawFile {
     uint32_t Id;
-    std::string Filename;
-    std::string Directory;
+    llvm::StringRef Filename;
+    llvm::StringRef Directory;
   };
   struct RawSubprogram {
     uint32_t Id;
     std::optional<uint32_t> File;
     uint32_t Line;
-    std::string Name;
+    llvm::StringRef Name;
   };
   struct RawLocation {
     uint32_t Id;
@@ -224,31 +224,36 @@ struct MetaTable {
   std::vector<std::pair<uint32_t, uint32_t>> ScopeFiles;
   std::vector<RawLocation> Locations;
 
+  // Id of N; the next free one (and New) when N is first seen.
+  uint32_t intern(const llvm::MDNode *N, bool &New) {
+    auto [It, Inserted] = Ids.try_emplace(N, NextId);
+    New = Inserted;
+    if (Inserted)
+      ++NextId;
+    return It->second;
+  }
+
   uint32_t internFile(const llvm::DIFile *F) {
     if (!F)
       return 0;
-    auto It = Ids.find(F);
-    if (It != Ids.end())
-      return It->second;
-    uint32_t Id = NextId++;
-    Ids.emplace(F, Id);
-    Files.push_back(RawFile{Id, F->getFilename().str(), F->getDirectory().str()});
+    bool New;
+    uint32_t Id = intern(F, New);
+    if (New)
+      Files.push_back(RawFile{Id, F->getFilename(), F->getDirectory()});
     return Id;
   }
 
   uint32_t internSubprogram(const llvm::DISubprogram *SP) {
     if (!SP)
       return 0;
-    auto It = Ids.find(SP);
-    if (It != Ids.end())
-      return It->second;
-    uint32_t Id = NextId++;
-    Ids.emplace(SP, Id);
+    bool New;
+    uint32_t Id = intern(SP, New);
+    if (!New)
+      return Id;
     std::optional<uint32_t> FileId;
     if (const llvm::DIFile *F = SP->getFile())
       FileId = internFile(F);
-    Subprograms.push_back(
-        RawSubprogram{Id, FileId, SP->getLine(), SP->getName().str()});
+    Subprograms.push_back(RawSubprogram{Id, FileId, SP->getLine(), SP->getName()});
     return Id;
   }
 
@@ -257,27 +262,14 @@ struct MetaTable {
       return 0;
     if (const auto *SP = llvm::dyn_cast<llvm::DISubprogram>(S))
       return internSubprogram(SP);
-    if (const auto *LB = llvm::dyn_cast<llvm::DILexicalBlock>(S)) {
-      auto It = Ids.find(LB);
-      if (It != Ids.end())
-        return It->second;
-      uint32_t Id = NextId++;
-      Ids.emplace(LB, Id);
+    if (const auto *LB = llvm::dyn_cast<llvm::DILexicalBlockBase>(S)) {
+      bool New;
+      uint32_t Id = intern(LB, New);
+      if (!New)
+        return Id;
       if (uint32_t Parent = internScope(LB->getScope()))
         Scopes.emplace_back(Id, Parent);
       if (const llvm::DIFile *F = LB->getFile())
-        ScopeFiles.emplace_back(Id, internFile(F));
-      return Id;
-    }
-    if (const auto *LBF = llvm::dyn_cast<llvm::DILexicalBlockFile>(S)) {
-      auto It = Ids.find(LBF);
-      if (It != Ids.end())
-        return It->second;
-      uint32_t Id = NextId++;
-      Ids.emplace(LBF, Id);
-      if (uint32_t Parent = internScope(LBF->getScope()))
-        Scopes.emplace_back(Id, Parent);
-      if (const llvm::DIFile *F = LBF->getFile())
         ScopeFiles.emplace_back(Id, internFile(F));
       return Id;
     }
@@ -291,11 +283,10 @@ struct MetaTable {
   uint32_t internLocation(const llvm::DILocation *Loc) {
     if (!Loc)
       return 0;
-    auto It = Ids.find(Loc);
-    if (It != Ids.end())
-      return It->second;
-    uint32_t Id = NextId++;
-    Ids.emplace(Loc, Id);
+    bool New;
+    uint32_t Id = intern(Loc, New);
+    if (!New)
+      return Id;
     uint32_t ScopeId = internScope(Loc->getScope());
     std::optional<uint32_t> Parent;
     if (const llvm::DILocation *Inlined = Loc->getInlinedAt()) {
@@ -309,13 +300,13 @@ struct MetaTable {
 };
 
 struct RawCallRec {
-  std::optional<std::string> Symbol;
+  std::optional<llvm::StringRef> Symbol;
   std::optional<uint32_t> Debug;
   size_t Line;
 };
 
 struct RawDefRec {
-  std::string Symbol;
+  llvm::StringRef Symbol;
   bool Local;
   std::optional<uint32_t> Debug;
   std::vector<RawCallRec> Calls;
@@ -372,22 +363,21 @@ void replayEvents(clang::CodeGenerator &Gen, clang::ASTContext &Ctx,
   Gen.HandleTranslationUnit(Ctx);
 }
 
-void collectVtables(const llvm::Module &M,
-                    std::map<std::string, std::vector<std::string>> &CppTables,
-                    std::set<std::string> &VtableSet) {
-  std::unordered_map<const llvm::GlobalValue *, std::vector<std::string>> Storage;
+// Vtable symbol to its method slots, sorted by symbol. Names point into the module.
+using CppTableList =
+    std::vector<std::pair<llvm::StringRef, std::vector<llvm::StringRef>>>;
+
+void collectVtables(const llvm::Module &M, CppTableList &CppTables) {
+  llvm::DenseMap<const llvm::GlobalValue *, std::vector<llvm::StringRef>> Storage;
   for (const llvm::GlobalVariable &GV : M.globals()) {
     if (!GV.hasInitializer())
       continue;
     llvm::StringRef Name = GV.getName();
     if (Name.starts_with("??_7") || Name.starts_with("_ZTV")) {
-      std::vector<std::string> Slots;
-      collectConstantFunctions(GV.getInitializer(), Slots);
-      CppTables[Name.str()] = std::move(Slots);
+      CppTables.emplace_back(Name, std::vector<llvm::StringRef>());
+      collectConstantFunctions(GV.getInitializer(), CppTables.back().second);
     } else if (containsMsvcRttiLocator(GV.getInitializer())) {
-      std::vector<std::string> Slots;
-      collectConstantFunctions(GV.getInitializer(), Slots);
-      Storage[&GV] = std::move(Slots);
+      collectConstantFunctions(GV.getInitializer(), Storage[&GV]);
     }
   }
   for (const llvm::GlobalAlias &GA : M.aliases()) {
@@ -401,12 +391,11 @@ void collectVtables(const llvm::Module &M,
     if (const auto *GV = llvm::dyn_cast<llvm::GlobalValue>(Base)) {
       auto It = Storage.find(GV);
       if (It != Storage.end())
-        CppTables[Name.str()] = It->second;
+        CppTables.emplace_back(Name, It->second);
     }
   }
-  for (const auto &KV : CppTables)
-    for (const auto &Slot : KV.second)
-      VtableSet.insert(Slot);
+  // Module symbol names are unique, so sorting reproduces std::map order.
+  llvm::sort(CppTables, llvm::less_first());
 }
 
 void writeOptU32(llvm::json::OStream &J, llvm::StringRef Key,
@@ -418,7 +407,7 @@ void writeOptU32(llvm::json::OStream &J, llvm::StringRef Key,
 }
 
 void writeOptStr(llvm::json::OStream &J, llvm::StringRef Key,
-                 const std::optional<std::string> &Val) {
+                 const std::optional<llvm::StringRef> &Val) {
   if (Val)
     J.attribute(Key, *Val);
   else
@@ -493,8 +482,7 @@ void serializeMetadata(llvm::json::OStream &J, const MetaTable &Meta) {
 }
 
 void serializeRawUnitIr(const std::vector<RawDefRec> &Defs,
-                        const std::set<std::string> &VtableSet,
-                        const std::map<std::string, std::vector<std::string>> &CppTables,
+                        const CppTableList &CppTables,
                         const std::vector<size_t> &DeadCleanups,
                         const MetaTable &Meta, size_t SsaCount,
                         std::string &OutJson) {
@@ -502,14 +490,11 @@ void serializeRawUnitIr(const std::vector<RawDefRec> &Defs,
   llvm::json::OStream J(OS);
   J.object([&] {
     serializeDefinitions(J, Defs);
-    J.attributeArray("vtable", [&] {
-      for (const auto &S : VtableSet)
-        J.value(S);
-    });
+    // atlas-common derives the vtable target set from cpp_tables.
     J.attributeObject("cpp_tables", [&] {
       for (const auto &KV : CppTables) {
         J.attributeArray(KV.first, [&] {
-          for (const auto &S : KV.second)
+          for (llvm::StringRef S : KV.second)
             J.value(S);
         });
       }
@@ -541,7 +526,7 @@ void recordCallInst(const llvm::CallBase &CB, const llvm::CallBase *DeadCB,
   size_t LineId = NextCallLine++;
   RawCallRec Call;
   if (CalleeGV)
-    Call.Symbol = CalleeGV->getName().str();
+    Call.Symbol = CalleeGV->getName();
   else
     SsaCount++;
   if (const llvm::DILocation *DL = CB.getDebugLoc().get()) {
@@ -558,7 +543,7 @@ RawDefRec extractFunctionDef(const llvm::Function &F, MetaTable &Meta,
                              size_t &NextCallLine, size_t &SsaCount,
                              std::vector<size_t> &DeadCleanups) {
   RawDefRec Def;
-  Def.Symbol = F.getName().str();
+  Def.Symbol = F.getName();
   Def.Local = F.hasLocalLinkage();
   if (const llvm::DISubprogram *SP = F.getSubprogram()) {
     if (uint32_t Id = Meta.internSubprogram(SP))
@@ -585,6 +570,11 @@ bool emitUnitIrJson(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
   CGOpts.DisableLLVMPasses = 1;
   CGOpts.DisableLifetimeMarkers = 1;
   CGOpts.CXXCtorDtorAliases = 0;
+  // The JSON reads no profile counters, coverage regions, columns or TBAA.
+  CGOpts.setProfileInstr(llvm::driver::ProfileInstrKind::ProfileNone);
+  CGOpts.CoverageMapping = 0;
+  CGOpts.DebugColumnInfo = 0;
+  CGOpts.RelaxedAliasing = 1;
 
   llvm::LLVMContext VM;
   std::unique_ptr<clang::CodeGenerator> Gen(clang::CreateLLVMCodeGen(
@@ -625,12 +615,10 @@ bool emitUnitIrJson(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
           extractFunctionDef(F, Meta, NextCallLine, SsaCount, DeadCleanups));
   }
 
-  std::map<std::string, std::vector<std::string>> CppTables;
-  std::set<std::string> VtableSet;
-  collectVtables(*M, CppTables, VtableSet);
+  CppTableList CppTables;
+  collectVtables(*M, CppTables);
 
-  serializeRawUnitIr(Defs, VtableSet, CppTables, DeadCleanups, Meta, SsaCount,
-                     OutJson);
+  serializeRawUnitIr(Defs, CppTables, DeadCleanups, Meta, SsaCount, OutJson);
   return true;
 }
 

@@ -1,12 +1,15 @@
-use atlas_common::config::Config;
+pub(crate) use crate::ast::{Node, children, items, kind, name, start};
+use atlas_common::{config::Config, par};
 use atlas_model::{hash::body_hash, schema::Function};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use serde::Deserialize;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
-pub(crate) type Node = serde_json::Value;
 const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 pub(crate) struct Module {
@@ -29,14 +32,29 @@ pub(crate) struct Project {
     aliases: Vec<(String, Vec<String>)>,
 }
 
+/// A source file the walk found, read and parsed later on a worker thread.
+struct Source {
+    path: PathBuf,
+    id: String,
+    file: String,
+    package: String,
+    size: usize,
+}
+
 impl Project {
     pub fn load(root: &Path, repo: &str, config: &Config) -> anyhow::Result<Self> {
         let mut project = Self::default();
-        project.walk(root, "", repo, None, config)?;
+        let mut sources = Vec::new();
+        let walked = project.walk(root, "", repo, None, config, &mut sources);
+        // The first file that fails in walk order wins, then a failure of the walk itself, which
+        // stopped after every file it found.
+        let modules = par::map(sources.len(), |i| sources[i].size, |i| sources[i].load());
+        project.modules = modules.into_iter().collect::<anyhow::Result<_>>()?;
+        walked?;
         project.modules.sort_by(|a, b| a.file.cmp(&b.file));
         if let Ok(source) = fs::read_to_string(root.join("tsconfig.json")) {
             // An object expression accepts JSONC comments and trailing commas.
-            let ast = parse(&format!("({source}\n)"), SourceType::mjs())?.0;
+            let ast = parse(&format!("({source}\n)"), SourceType::mjs()).0;
             let compiler = property(
                 &ast["body"][0]["expression"]["expression"],
                 "compilerOptions",
@@ -71,22 +89,27 @@ impl Project {
         repo: &str,
         package: Option<&str>,
         config: &Config,
+        sources: &mut Vec<Source>,
     ) -> anyhow::Result<()> {
-        let manifest: Node = fs::read_to_string(root.join(dir).join("package.json"))
-            .ok()
+        let entries: Vec<_> = fs::read_dir(root.join(dir))?.collect();
+        let manifest: serde_json::Value = entries
+            .iter()
+            .flatten()
+            .any(|e| e.file_name().eq_ignore_ascii_case("package.json"))
+            .then(|| fs::read_to_string(root.join(dir).join("package.json")).ok())
+            .flatten()
             .and_then(|source| serde_json::from_str(&source).ok())
             .unwrap_or_default();
         let package = manifest["name"].as_str().or(package);
         let bin = &manifest["bin"];
-        for entry in [&manifest["main"], bin]
-            .into_iter()
-            .chain(children_values(bin))
-        {
-            if let Some(path) = entry.as_str() {
-                self.entries.push(format!("{dir}{path}"));
-            }
-        }
-        for entry in fs::read_dir(root.join(dir))? {
+        let bins = bin.as_object().into_iter().flat_map(|o| o.values());
+        let paths = [&manifest["main"], bin].into_iter().chain(bins);
+        self.entries.extend(
+            paths
+                .filter_map(|p| p.as_str())
+                .map(|p| format!("{dir}{p}")),
+        );
+        for entry in entries {
             let entry = entry?;
             let filename = entry.file_name();
             let filename = filename.to_string_lossy();
@@ -106,28 +129,23 @@ impl Project {
             }
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                self.walk(root, &format!("{file}/"), repo, package, config)?;
+                self.walk(root, &format!("{file}/"), repo, package, config, sources)?;
             } else if kind.is_file()
                 && EXTENSIONS.contains(&extension(&file))
                 && ![".d.ts", ".d.mts", ".d.cts", ".min.js"]
                     .iter()
                     .any(|s| file.ends_with(s))
             {
-                let source = fs::read_to_string(entry.path())?;
-                let (ast, docs) = parse(&source, SourceType::from_path(&file)?)?;
                 let id = file.rsplit_once('.').unwrap().0.to_owned();
                 let package = package.unwrap_or(dir.split_once('/').map_or(repo, |(top, _)| top));
-                let lines = source.match_indices('\n').map(|(i, _)| i + 1).collect();
                 self.typescript |= EXTENSIONS[..4].contains(&extension(&file));
                 self.files.insert(file.clone(), id.clone());
-                self.modules.push(Module {
+                sources.push(Source {
+                    path: entry.path(),
                     id,
                     file,
                     package: package.into(),
-                    ast,
-                    source,
-                    docs,
-                    lines,
+                    size: entry.metadata().map_or(0, |m| m.len() as usize),
                 });
             }
         }
@@ -194,7 +212,26 @@ impl Project {
     }
 }
 
-fn parse(source: &str, kind: SourceType) -> anyhow::Result<(Node, BTreeMap<usize, String>)> {
+impl Source {
+    fn load(&self) -> anyhow::Result<Module> {
+        let source = fs::read_to_string(&self.path)?;
+        let (ast, docs) = parse(&source, SourceType::from_path(&self.file)?);
+        let lines = source.match_indices('\n').map(|(i, _)| i + 1).collect();
+        Ok(Module {
+            id: self.id.clone(),
+            file: self.file.clone(),
+            package: self.package.clone(),
+            ast,
+            source,
+            docs,
+            lines,
+        })
+    }
+}
+
+/// The lowered tree and the JSDoc summaries by the start of the node each is attached to. The
+/// allocator, and every oxc node with it, is dropped on return.
+fn parse(source: &str, kind: SourceType) -> (Node, BTreeMap<usize, String>) {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, kind).parse();
     let mut docs = BTreeMap::new();
@@ -210,62 +247,7 @@ fn parse(source: &str, kind: SourceType) -> anyhow::Result<(Node, BTreeMap<usize
             docs.insert(c.attached_to as usize, first.into());
         }
     }
-    let json = parsed.program.to_estree_json(true, false);
-    let node =
-        deserialize_estree(&json).or_else(|_| deserialize_estree(&sanitize_surrogates(&json)))?;
-    Ok((node, docs))
-}
-
-fn deserialize_estree(json: &str) -> Result<Node, serde_json::Error> {
-    let mut deserializer = serde_json::Deserializer::from_str(json);
-    deserializer.disable_recursion_limit();
-    Node::deserialize(&mut deserializer)
-}
-
-/// Replace unpaired UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) emitted from JS string literals
-/// with `\uFFFD` so `serde_json` accepts valid ESTree JSON.
-fn sanitize_surrogates(input: &str) -> String {
-    let b = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let hex4 = |p: usize| -> Option<u16> {
-        let s = input.get(p..p + 4)?;
-        u16::from_str_radix(s, 16).ok()
-    };
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            if b[i + 1] == b'u'
-                && let Some(code) = hex4(i + 2)
-            {
-                if (0xD800..=0xDBFF).contains(&code) {
-                    if b.get(i + 6..i + 8) == Some(b"\\u")
-                        && let Some(low) = hex4(i + 8)
-                        && (0xDC00..=0xDFFF).contains(&low)
-                    {
-                        out.push_str(&input[i..i + 12]);
-                        i += 12;
-                        continue;
-                    }
-                    out.push_str("\\uFFFD");
-                    i += 6;
-                    continue;
-                }
-                if (0xDC00..=0xDFFF).contains(&code) {
-                    out.push_str("\\uFFFD");
-                    i += 6;
-                    continue;
-                }
-            }
-            let ch_len = input[i + 1..].chars().next().map_or(0, char::len_utf8);
-            out.push_str(&input[i..i + 1 + ch_len]);
-            i += 1 + ch_len;
-            continue;
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+    (crate::ast::program(&parsed.program), docs)
 }
 
 impl Module {
@@ -275,7 +257,7 @@ impl Module {
 
     pub fn function(&self, id: &str, node: &Node, doc: usize) -> Function {
         let pos = start(node);
-        let end = node["end"].as_u64().unwrap_or_default() as usize;
+        let end = node.end as usize;
         let code = &self.source[pos..end];
         let summary = self.docs.get(&doc).or(self.docs.get(&pos)).cloned();
         Function {
@@ -309,33 +291,11 @@ impl Module {
     }
 }
 
-pub(crate) fn start(n: &Node) -> usize {
-    n["start"].as_u64().unwrap_or_default() as usize
-}
-pub(crate) fn kind(n: &Node) -> &str {
-    n["type"].as_str().unwrap_or("")
-}
-pub(crate) fn name(n: &Node) -> &str {
-    n["name"].as_str().or(n["value"].as_str()).unwrap_or("")
-}
-pub(crate) fn items(n: &Node) -> impl Iterator<Item = &Node> + Clone {
-    n.as_array().into_iter().flatten()
-}
-fn children_values(n: &Node) -> impl Iterator<Item = &Node> {
-    n.as_object().into_iter().flat_map(|o| o.values())
-}
-
-pub(crate) fn children(n: &Node) -> impl Iterator<Item = &Node> {
-    children_values(n)
-        .flat_map(|n| n.as_array().map_or(std::slice::from_ref(n), Vec::as_slice))
-        .filter(|n| !kind(n).is_empty())
-}
-
 fn extension(file: &str) -> &str {
     file.rsplit_once('.').map_or("", |(_, ext)| ext)
 }
 fn property<'a>(n: &'a Node, key: &str) -> &'a Node {
     items(&n["properties"])
         .find(|p| name(&p["key"]) == key)
-        .map_or(&Node::Null, |p| &p["value"])
+        .map_or(&crate::ast::NULL, |p| &p["value"])
 }

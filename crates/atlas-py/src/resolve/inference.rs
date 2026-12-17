@@ -13,7 +13,8 @@ pub(super) fn walk<'a>(
         flow.visit_body(&module.ast.body);
         let executed = flow.executed;
         index.globals.insert(&module.name, flow.vars);
-        if executed {
+        // The first walk's functions are thrown away (`resolve::extract`), so only the second defines.
+        if !collect && executed {
             graph.define(module.function("<module>", 0, module.source.len(), &module.ast.body));
         }
     }

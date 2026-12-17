@@ -273,7 +273,7 @@ pub(super) fn is_standard_ra_cmd(ra: &str) -> bool {
 
 /// [`index_with_rust_analyzer`] through the SCIP cache ([`crate::scip_cache`]) when it can be
 /// used for the checkout at `dir` (the workspace of `members`): the same SCIP and command, and on
-/// a miss the same run of rust-analyzer and the same errors.
+/// a miss the same run of rust-analyzer and the same errors. `cache_dir`: `--cache-dir`.
 pub(super) fn index_cached(
     dir: &Path,
     explicit_ra: Option<&str>,
@@ -281,8 +281,9 @@ pub(super) fn index_cached(
     features: &Features,
     members: &[&str],
     resolved: Option<&(String, String)>,
+    cache_dir: Option<&Path>,
 ) -> anyhow::Result<IndexedScip> {
-    let cached = crate::scip_cache::Cache::from_env().and_then(|cache| {
+    let cached = crate::scip_cache::Cache::new(cache_dir).and_then(|cache| {
         let source = crate::scip_cache::Source::read(dir, members)?;
         let (ra, version) = resolved.cloned().or_else(|| resolve_ra(dir, explicit_ra))?;
         let settings = if features.is_default() {

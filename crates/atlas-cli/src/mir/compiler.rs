@@ -1,7 +1,7 @@
 use super::*;
 
 use super::{
-    artifacts::cargo_build_dirs,
+    artifacts::{build_dirs, records},
     targets::product_args,
     wrapper::{cli_exe, fixed_wrapper},
 };
@@ -103,13 +103,15 @@ impl Compiler<'_> {
         Some(UnitPlan { triple, units })
     }
 
-    /// `no_ir`: MIR alone, no LLVM IR compile (`build --no-ir`).
+    /// `no_ir`: MIR alone, no LLVM IR compile (`build --no-ir`). `metadata`: the workspace's
+    /// `cargo metadata` output, for the target and build folders.
     pub fn collect(
         &self,
         env: &BuildEnv,
         ra: Option<&str>,
         default_flags: bool,
         no_ir: bool,
+        metadata: &serde_json::Value,
     ) -> Collected {
         use std::time::Instant;
         let start = Instant::now();
@@ -136,9 +138,19 @@ impl Compiler<'_> {
             env.target_triple.as_deref(),
         );
         let targets = select_product_targets(self.workspace, self.config, resolved.as_ref());
+        let dirs = build_dirs(metadata, self.target_dir);
+        // Checkouts of one repository give their units the same hashes, so in a shared target
+        // folder cargo can take another checkout's units for fresh: the MIR of units is kept
+        // between runs only in a target folder inside this checkout.
+        let own_target = dirs
+            .as_ref()
+            .map(|(target, _)| target.as_path())
+            .filter(|target| {
+                std::path::absolute(self.dir).is_ok_and(|root| target.starts_with(root))
+            });
         let mut times = Vec::new();
         if no_ir {
-            let mir = self.collect_mir(&targets, &cargo, vec![None; targets.len()]);
+            let mir = self.collect_mir(&targets, &cargo, vec![None; targets.len()], own_target);
             times.push(("MIR", start.elapsed().as_secs_f64()));
             return Collected {
                 mir,
@@ -150,9 +162,10 @@ impl Compiler<'_> {
             && env.index_source == IndexSource::RustAnalyzer
             && !targets.is_empty()
             && let Some(plan) = self.plan(&cargo, &targets, env)
-            && let Ok((ir, verified)) = self.collect_mono_ir(&targets, &cargo, Some(&plan))
+            && let Ok((ir, verified)) =
+                self.collect_mono_ir(&targets, &cargo, Some(&plan), dirs.as_ref())
         {
-            let mir = self.collect_mir(&targets, &cargo, verified);
+            let mir = self.collect_mir(&targets, &cargo, verified, own_target);
             times.push(("MIR + LLVM IR", start.elapsed().as_secs_f64()));
             return Collected {
                 mir,
@@ -161,14 +174,14 @@ impl Compiler<'_> {
             };
         }
 
-        let mir = self.collect_mir(&targets, &cargo, vec![None; targets.len()]);
+        let mir = self.collect_mir(&targets, &cargo, vec![None; targets.len()], own_target);
         times.push(("MIR", start.elapsed().as_secs_f64()));
         let start = Instant::now();
         let ir = if targets.is_empty() {
             empty_ir()
         } else {
             let ir = self
-                .collect_mono_ir(&targets, &cargo, None)
+                .collect_mono_ir(&targets, &cargo, None, dirs.as_ref())
                 .inspect_err(|err| eprintln!("LLVM IR: {err}"))
                 .ok()
                 .map(|(ir, _)| ir);
@@ -185,6 +198,7 @@ impl Compiler<'_> {
         targets: &[MirTarget],
         cargo: &(String, Vec<String>),
         plan: Option<&UnitPlan>,
+        build_dirs: Option<&(PathBuf, PathBuf)>,
     ) -> anyhow::Result<(atlas_common::mono_ir::Input, Vec<Option<String>>)> {
         let mut ir = atlas_common::mono_ir::Input {
             workspace: std::path::absolute(self.dir)?,
@@ -214,18 +228,13 @@ impl Compiler<'_> {
             .env("RUSTC_WORKSPACE_WRAPPER", exe)
             .env(MONO_WRAPPER, "1")
             .output()?;
-        let records: Vec<_> = out
-            .stdout
-            .split(|&b| b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<CargoArtifact>(line).ok())
-            .collect();
-        let build_dirs = cargo_build_dirs(cargo, self.dir, self.target_dir);
+        let records: Vec<CargoArtifact> = records(&out.stdout);
         let mut verified = Vec::with_capacity(targets.len());
         for target in targets {
             let source = ir.workspace.join(&target.root_file);
             let mut text = None;
-            if let Some(record) = root_record(&records, target, &source, build_dirs.as_ref())
-                && let Some(file) = record.llvm_ir(build_dirs.as_ref()).filter(|p| p.is_file())
+            if let Some(record) = root_record(&records, target, &source, build_dirs)
+                && let Some(file) = record.llvm_ir(build_dirs).filter(|p| p.is_file())
             {
                 text = plan.and_then(|plan| record.verified_mir(plan, &file));
                 ir.files.push(file);
@@ -274,21 +283,27 @@ fn collection_cargo(env: &BuildEnv, ra: Option<&str>) -> Result<(String, Vec<Str
 }
 
 impl Compiler<'_> {
+    /// `own_target`: this checkout's own target folder, where the MIR of cargo's check units is
+    /// kept between runs (`atlas-mir`).
     fn collect_mir(
         &self,
         targets: &[MirTarget],
-        (cargo, prefix): &(String, Vec<String>),
+        cargo: &(String, Vec<String>),
         mut verified: Vec<Option<String>>,
+        own_target: Option<&Path>,
     ) -> (Vec<MirUnit>, ImplicitDropMirReport) {
         let mut run_dir = None;
         let mut batch_error = None;
         if verified.iter().any(Option::is_none) {
             match TempDirGuard::new("repo-atlas-mir") {
                 Ok(dir) => {
-                    let mut cmd = Command::new(cargo);
-                    cmd.args(prefix);
-                    batch_error = match self.emit_workspace_mir(cmd, targets, dir.path(), &verified)
-                    {
+                    batch_error = match self.emit_mir(
+                        cargo,
+                        targets,
+                        dir.path(),
+                        &mut verified,
+                        own_target,
+                    ) {
                         Ok(out) if out.status.success() => None,
                         Ok(out) => Some(concise_error(&String::from_utf8_lossy(&out.stderr))),
                         Err(err) => Some(format!("cargo check 실행 실패: {err}")),

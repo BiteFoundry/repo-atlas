@@ -185,3 +185,80 @@ int main() {
     assert_valid(&data);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn app_vars_and_messages_without_tcl_commands_are_surfaces() {
+    if atlas_cpp::libclang_available().is_err() {
+        eprintln!("SKIP: libclang unavailable");
+        return;
+    }
+    let dir = temp_dir("stage2-surfaces-no-tcl");
+    write(
+        &dir,
+        "atlas.toml",
+        r#"[cpp.app_vars]
+define_fns = ["define_var"]
+read_fns = ["read_var"]
+
+[cpp.messages]
+emit_fns = ["emit_msg"]
+"#,
+    );
+    write(
+        &dir,
+        "src/app.cpp",
+        r#"void define_var(const char* name, int initial);
+int read_var(const char* name);
+void emit_msg(const char* id);
+
+static int report() {
+    emit_msg("MSG_DONE");
+    return read_var("depth");
+}
+
+int main() {
+    define_var("depth", 3);
+    return report();
+}
+"#,
+    );
+    // a Tcl script with nothing registered to reach it stays out of the graph
+    write(
+        &dir,
+        "scripts/show.tcl",
+        "proc show {} { puts depth }\nshow\n",
+    );
+    let (atlas, _, data) = build(&dir);
+    let id = |name: &str| {
+        let found = atlas.base.functions.iter().find(|f| f.name == name);
+        found
+            .unwrap_or_else(|| panic!("no function {name}"))
+            .id
+            .clone()
+    };
+    let shown: Vec<_> = atlas
+        .surfaces
+        .as_deref()
+        .expect("surfaces")
+        .iter()
+        .map(|s| (&*s.kind, &*s.name, s.handlers.clone()))
+        .collect();
+    let mut var_handlers = vec![id("main"), id("report")];
+    var_handlers.sort();
+    assert_eq!(
+        shown,
+        [
+            ("app_var", "depth", var_handlers),
+            ("message", "MSG_DONE", vec![id("report")]),
+        ]
+    );
+    assert!(
+        !atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.file.ends_with(".tcl"))
+    );
+    assert_valid(&data);
+    let _ = std::fs::remove_dir_all(&dir);
+}

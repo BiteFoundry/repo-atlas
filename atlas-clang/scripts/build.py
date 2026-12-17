@@ -343,6 +343,9 @@ def append_windows_flags(cmake_args: list[str], args: argparse.Namespace) -> Non
         "-DLLVM_USE_CRT_RELEASE=MT",
     ]
     if args.static_crt:
+        # Keep the default /MT CRT allocator: LLVM 21.1.8's LLVM_ENABLE_RPMALLOC compiles
+        # LLVMSupport with ENABLE_OVERRIDE/ENABLE_PRELOAD and no BUILD_DYNAMIC_LINK, so
+        # FlsAlloc(&_rpmalloc_thread_destructor) outlives FreeLibrary(libclang.dll) -> 0xC0000005.
         cmake_args.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded")
     if args.target_triple.startswith("aarch64") and platform.machine().lower() not in ("arm64", "aarch64"):
         cmake_args += [
@@ -365,14 +368,19 @@ def append_linux_flags(cmake_args: list[str], args: argparse.Namespace) -> None:
         cmake_args.append("-DLLVM_USE_LINKER=lld")
         exe_link_flags.append("-fuse-ld=lld")
         shared_link_flags.append("-fuse-ld=lld")
+    if args.pgo_gen:
+        # HandleLLVMOptions adds -fprofile-generate to compile and link flags: the profile runtime goes into libclang.so
+        cmake_args += ["-DLLVM_BUILD_INSTRUMENTED=IR", f"-DLLVM_PROFILE_DATA_DIR={args.pgo_gen.resolve()}"]
+    if args.pgo_use:
+        cmake_args.append(f"-DLLVM_PROFDATA_FILE={args.pgo_use.resolve()}")
+    if args.sysroot or args.use_lld or args.pgo_gen or args.pgo_use:
+        cmake_args += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++"]
     if args.sysroot:
         sysroot = str(args.sysroot.resolve())
         proc = "aarch64" if args.target_triple.startswith("aarch64") else "x86_64"
         cmake_args += [
             "-DCMAKE_SYSTEM_NAME=Linux",
             f"-DCMAKE_SYSTEM_PROCESSOR={proc}",
-            "-DCMAKE_C_COMPILER=clang",
-            "-DCMAKE_CXX_COMPILER=clang++",
             f"-DCMAKE_SYSROOT={sysroot}",
             f"-DCMAKE_C_COMPILER_TARGET={args.target_triple}",
             f"-DCMAKE_CXX_COMPILER_TARGET={args.target_triple}",
@@ -458,6 +466,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--target-triple", default=default_target_triple())
     ap.add_argument("--static-crt", action="store_true")
+    ap.add_argument("--pgo-gen", type=Path, metavar="PROFRAW_DIR", help="Linux only: IR-instrumented build")
+    ap.add_argument("--pgo-use", type=Path, metavar="PROFDATA", help="Linux only: build with a merged .profdata")
     ap.add_argument("--lto", action="store_true")
     ap.add_argument("--use-lld", action="store_true")
     ap.add_argument("--sysroot", type=Path)
@@ -472,12 +482,24 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
+def check_options(args: argparse.Namespace, sys_name: str) -> None:
+    if args.pgo_gen and args.pgo_use:
+        raise SystemExit("--pgo-gen and --pgo-use are two separate builds: pass one of them")
+    if (args.pgo_gen or args.pgo_use) and (sys_name != "Linux" or args.tblgen_only):
+        raise SystemExit("--pgo-gen / --pgo-use are Linux-only libclang builds (not with --tblgen-only)")
+    if args.pgo_use and not (args.pgo_use.is_file() and args.pgo_use.stat().st_size > 0):
+        raise SystemExit(f"--pgo-use {args.pgo_use}: no such non-empty .profdata file")
+
+
 def main() -> None:
     args = parse_args()
     if not args.tblgen_only and not args.configure_only and not args.out_dir:
         raise SystemExit("--out-dir is required unless --tblgen-only or --configure-only is set")
 
     sys_name = platform.system()
+    check_options(args, sys_name)
+    if args.pgo_gen:
+        args.pgo_gen.mkdir(parents=True, exist_ok=True)
     if not args.skip_patch:
         print("Applying minimal AtlasExt patches to llvm-project ...", flush=True)
         apply_patches(args.llvm_src)

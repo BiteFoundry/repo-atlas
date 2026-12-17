@@ -102,6 +102,14 @@ fn same_compiler(probe: &BuildEnv, actual: &BuildEnv) -> bool {
         && probe.index_source == actual.index_source
 }
 
+/// Whether the speculative probe, which asked about `ra` and `ver` with no cache hit, asked what
+/// the probe of `indexed` would: an index without a version has the probe ask that rust-analyzer.
+fn probed((ra, ver): &(String, String), indexed: &IndexedScip) -> bool {
+    *ra == indexed.ra
+        && indexed.version.as_deref().is_none_or(|v| v == ver.trim())
+        && !indexed.cache_hit
+}
+
 pub(super) fn finish_compiler<T>(
     speculative: Option<(BuildEnv, T)>,
     actual: &BuildEnv,
@@ -138,10 +146,10 @@ impl Snapshot<'_> {
             ..
         } = *self;
         let t = Instant::now();
-        let workspace = Workspace::load(dir)
+        let (workspace, metadata) = Workspace::load_with_metadata(dir)
             .with_context(|| format!("{} 의 cargo workspace", dir.display()))?;
         let features = Features::of(config);
-        check_features(dir, &features)?;
+        check_features(&metadata, &features)?;
         let compiler = crate::mir::Compiler {
             dir,
             workspace: &workspace,
@@ -151,10 +159,10 @@ impl Snapshot<'_> {
         };
         let (bytes, build_env, collected) = if let Some(bytes) = scip {
             let env = probe_build_env(dir, o, config, None);
-            let collected = compiler.collect(&env, None, false, o.no_ir);
+            let collected = compiler.collect(&env, None, false, o.no_ir, &metadata);
             (bytes, env, collected)
         } else {
-            self.index(&compiler, t, times)?
+            self.index(&compiler, &metadata, t, times)?
         };
         let used_ra = build_env.rust_analyzer_command.clone();
         let (mir_units, mir_report) = collected.mir;
@@ -205,6 +213,7 @@ impl Snapshot<'_> {
     fn index(
         &self,
         compiler: &crate::mir::Compiler<'_>,
+        metadata: &serde_json::Value,
         t: Instant,
         times: &mut Vec<(&'static str, f64)>,
     ) -> anyhow::Result<(Vec<u8>, BuildEnv, crate::mir::Collected)> {
@@ -254,7 +263,8 @@ impl Snapshot<'_> {
                             cache_hit: false,
                         }),
                     );
-                    let output = compiler.collect(&probe, Some(ra), default_flags, o.no_ir);
+                    let output =
+                        compiler.collect(&probe, Some(ra), default_flags, o.no_ir, metadata);
                     (probe, output)
                 })
             });
@@ -265,14 +275,21 @@ impl Snapshot<'_> {
                 compiler.features,
                 &members,
                 resolved.as_ref(),
+                o.cache_dir.as_deref(),
             )?;
             times.push(("색인", t.elapsed().as_secs_f64()));
             let speculative = worker.map(|w| w.join().expect("compiler collector"));
-            let env = probe_build_env(dir, o, config, Some(&indexed));
+            let env = speculative
+                .as_ref()
+                .filter(|_| candidate.is_some_and(|c| probed(c, &indexed)))
+                .map_or_else(
+                    || probe_build_env(dir, o, config, Some(&indexed)),
+                    |(probe, _)| probe.clone(),
+                );
             let collected = finish_compiler(speculative, &env, || {
                 let flags =
                     default_flags && resolved.as_ref().is_some_and(|(ra, _)| ra == &indexed.ra);
-                compiler.collect(&env, Some(&indexed.ra), flags, o.no_ir)
+                compiler.collect(&env, Some(&indexed.ra), flags, o.no_ir, metadata)
             });
             Ok((indexed.bytes, env, collected))
         })

@@ -120,16 +120,16 @@ impl<'a> Index<'_, 'a> {
 
     fn method(&mut self, n: &'a Node, owner: &str) {
         let mut key = name(&n["key"]).to_owned();
-        if n["kind"] == "set" {
+        if n.has(SET) {
             key.push_str(".set");
         }
         let id = format!("{owner}.{key}");
-        if n["kind"] == "get" {
+        if n.has(GET) {
             self.graph.getters.insert(id.clone());
         }
         self.graph
             .methods
-            .insert((owner.into(), key, n["static"] == true), id.clone());
+            .insert((owner.into(), key, n.has(STATIC)), id.clone());
         self.graph.owners.insert(id.clone(), owner.into());
         self.function(&n["value"], &id, start(n), n);
     }
@@ -141,7 +141,7 @@ impl<'a> Index<'_, 'a> {
             .insert((&self.module.file, start(n)), id.clone());
         let scope = self.graph.scopes.entry(parent.into()).or_default();
         scope.insert(key.into(), Known(id.clone()));
-        if !declared.is_empty() && n["type"] != "FunctionExpression" {
+        if !declared.is_empty() && kind(n) != "FunctionExpression" {
             scope.insert(declared.into(), Known(id.clone()));
         }
         id

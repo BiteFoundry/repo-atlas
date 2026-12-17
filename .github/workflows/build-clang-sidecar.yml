@@ -1,5 +1,5 @@
 # Build, verify, and publish @bitefoundry/repo-atlas-clang-* (bundled single-pass libclang + resource headers)
-# for all 6 platforms: Linux (x64, arm64 — glibc <= 2.28, static libstdc++/libgcc),
+# for all 6 platforms: Linux (x64, arm64 — glibc <= 2.28, static libstdc++/libgcc; x64 two-stage PGO),
 # Windows (x64, arm64 — static /MT CRT), and macOS (arm64, x64 — macOS 11.0+).
 #
 # - Tag push `clang-vX.Y.Z`: builds all 6 targets, publishes GitHub release, and publishes to npm via OIDC.
@@ -37,12 +37,17 @@ jobs:
       TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
-      - name: Install host toolchain (clang + lld + ninja)
+      - name: Install host toolchain (clang + lld + ninja + compiler-rt profile runtime + llvm-profdata)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld llvm ninja-build cmake
+          CLANG_MAJOR=$(clang -dumpversion | cut -d. -f1)
+          sudo apt-get install -y --no-install-recommends "libclang-rt-${CLANG_MAJOR}-dev"
           clang++ --version
           ld.lld --version
+          llvm-profdata --version
+          test "$(llvm-profdata --version | sed -nE 's/.*LLVM version ([0-9]+).*/\1/p')" = "$CLANG_MAJOR"
+          echo 'int main(void) { return 0; }' | clang -x c - -fprofile-generate -fuse-ld=lld -o /tmp/pgo-probe
       - name: Export manylinux_2_28_x86_64 sysroot (glibc 2.28 + gcc-toolset static libstdc++)
         run: |
           docker pull quay.io/pypa/manylinux_2_28_x86_64
@@ -83,12 +88,35 @@ jobs:
             --tblgen-only \
             --use-lld \
             --jobs "$(nproc)"
-      - name: Build libatlas_clang for linux-x64 against the sysroot (glibc 2.28, static libstdc++/libgcc, ThinLTO)
+      - name: PGO stage 1 - instrumented native libclang (IR PGO, no LTO, no sysroot)
+        run: |
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir /tmp/build-linux-x64-pgo-gen \
+            --out-dir /tmp/clang-pgo-dist \
+            --native-tool-dir /tmp/build-native/bin \
+            --use-lld \
+            --pgo-gen /tmp/pgo-raw \
+            --skip-patch \
+            --jobs "$(nproc)"
+      - name: PGO training - run the corpus through the instrumented libclang and merge the profile
+        run: |
+          LLVM_PROFILE_FILE="/tmp/pgo-raw/atlas-%p-%m.profraw" python3 -u atlas-clang/pgo/train.py --dist-dir /tmp/clang-pgo-dist --iterations 16
+          # atlas-* only: a profile written by an instrumented build-time tool must not count as training
+          test "$(find /tmp/pgo-raw -name 'atlas-*.profraw' -size +0c | wc -l)" -gt 0
+          llvm-profdata merge -output=/tmp/atlas.profdata /tmp/pgo-raw/atlas-*.profraw
+          test -s /tmp/atlas.profdata
+          ls -lh /tmp/atlas.profdata
+      - name: Reclaim stage 1 disk
+        run: |
+          rm -rf /tmp/build-linux-x64-pgo-gen /tmp/clang-pgo-dist /tmp/clang-pgo-dist.tar.gz /tmp/pgo-raw
+          df -h /tmp
+      - name: PGO stage 2 - libatlas_clang for linux-x64 against the sysroot (glibc 2.28, static libstdc++/libgcc, ThinLTO + PGO)
         run: |
           mkdir -p /tmp/clang-out
           python3 -u atlas-clang/scripts/build.py \
             --llvm-src /tmp/llvm-src \
-            --build-dir /tmp/build-linux-x64 \
+            --build-dir /tmp/build-linux-x64-pgo-use \
             --out-dir /tmp/clang-out/dist \
             --archive "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz" \
             --target-triple "$TARGET" \
@@ -98,6 +126,7 @@ jobs:
             --use-lld \
             --static-crt \
             --lto \
+            --pgo-use /tmp/atlas.profdata \
             --skip-patch \
             --jobs "$(nproc)"
           ls -lh /tmp/clang-out/dist/lib/libclang.so "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz"

@@ -5,7 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Language, Node, Parser, Tree};
 
 const IGNORED_DIRS: &[&str] = &[".git", "vendor", "testdata", "node_modules", "target"];
 
@@ -43,9 +43,10 @@ impl Project {
         go_paths.sort();
         mod_paths.sort();
 
+        let canon_root = fs::canonicalize(root).ok();
         let mut modules = Vec::new();
         for mp in &mod_paths {
-            if let Some(m) = parse_go_mod(root, mp) {
+            if let Some(m) = parse_go_mod(root, canon_root.as_deref(), mp) {
                 modules.push(m);
             }
         }
@@ -57,21 +58,24 @@ impl Project {
                 .then_with(|| a.dir.cmp(&b.dir))
         });
 
-        let mut parser = Parser::new();
-        parser.set_language(&tree_sitter_go::LANGUAGE.into())?;
+        let language: Language = tree_sitter_go::LANGUAGE.into();
+        Parser::new().set_language(&language)?;
+        // `Parser` is not `Sync`, so each file gets its own; the grammar was checked just above.
+        let parsed = atlas_common::par::map(
+            go_paths.len(),
+            |_| 1,
+            |i| parse_file(&go_paths[i], &language),
+        );
 
         let mut files = Vec::new();
         let mut pkg_names = HashMap::new();
         let mut dir_pkgs = HashMap::new();
 
-        for path in go_paths {
-            let Ok(source) = fs::read_to_string(&path) else {
+        for (path, parsed) in go_paths.iter().zip(parsed) {
+            let Some((source, tree)) = parsed else {
                 continue;
             };
-            let Some(tree) = parser.parse(&source, None) else {
-                continue;
-            };
-            let rel = rel_slash(root, &path);
+            let rel = rel_slash(root, path);
             let dir = rel
                 .rsplit_once('/')
                 .map_or_else(String::new, |(d, _)| d.to_owned());
@@ -161,6 +165,14 @@ impl Project {
     }
 }
 
+fn parse_file(path: &Path, language: &Language) -> Option<(String, Tree)> {
+    let source = fs::read_to_string(path).ok()?;
+    let mut parser = Parser::new();
+    parser.set_language(language).ok()?;
+    let tree = parser.parse(&source, None)?;
+    Some((source, tree))
+}
+
 fn strip_pkg_prefix<'a>(import_path: &'a str, prefix: &str) -> Option<&'a str> {
     if import_path == prefix {
         Some("")
@@ -224,7 +236,7 @@ fn collect_files(
     Ok(())
 }
 
-fn parse_go_mod(root: &Path, path: &Path) -> Option<GoModule> {
+fn parse_go_mod(root: &Path, canon_root: Option<&Path>, path: &Path) -> Option<GoModule> {
     let content = fs::read_to_string(path).ok()?;
     let mod_dir = path
         .parent()
@@ -261,9 +273,9 @@ fn parse_go_mod(root: &Path, path: &Path) -> Option<GoModule> {
                 .trim_matches('"');
             if !old.is_empty() && (new.starts_with('.') || new.starts_with('/')) {
                 let target = path.parent().unwrap_or(root).join(new);
-                if let Ok(canon_root) = fs::canonicalize(root)
+                if let Some(canon_root) = canon_root
                     && let Ok(canon_target) = fs::canonicalize(&target)
-                    && let Ok(rel) = canon_target.strip_prefix(&canon_root)
+                    && let Ok(rel) = canon_target.strip_prefix(canon_root)
                 {
                     replaces.insert(old.to_owned(), rel.to_string_lossy().replace('\\', "/"));
                 } else {

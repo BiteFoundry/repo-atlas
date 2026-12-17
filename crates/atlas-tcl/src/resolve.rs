@@ -7,7 +7,7 @@ use atlas_model::{
     schema::{Command, Confidence, Edge, EdgeKind, Function},
 };
 use indexmap::{IndexMap, IndexSet};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod bodies;
 mod names;
@@ -28,7 +28,8 @@ pub(crate) struct Graph {
     namespaces: HashMap<String, Namespace>,
     ensembles: HashMap<String, Ensemble>,
     classes: HashSet<String>,
-    ns_vars: Vars,
+    /// Sorted, so that an array's elements `name(..)` sit together (`Graph::seed_var`).
+    ns_vars: BTreeMap<String, Value>,
 }
 
 type Invocation = (String, Option<String>);
@@ -84,22 +85,43 @@ struct Scope<'a> {
 
 /// `**` crosses folders, `*` and `?` stay inside one; both sides use `/`.
 fn matches_glob(pattern: &str, path: &str) -> bool {
-    fn glob(pattern: &[u8], path: &[u8]) -> bool {
-        match pattern {
-            [] => path.is_empty(),
-            [b'*', b'*', b'/', rest @ ..] => {
-                glob(rest, path)
-                    || (0..path.len()).any(|i| path[i] == b'/' && glob(rest, &path[i + 1..]))
-            }
-            [b'*', b'*', rest @ ..] => (0..=path.len()).any(|i| glob(rest, &path[i..])),
-            [b'*', rest @ ..] => (0..=path.len())
-                .take_while(|&i| i == 0 || path[i - 1] != b'/')
-                .any(|i| glob(rest, &path[i..])),
-            [b'?', rest @ ..] => path.first().is_some_and(|c| *c != b'/') && glob(rest, &path[1..]),
-            [c, rest @ ..] => path.first() == Some(c) && glob(rest, &path[1..]),
+    /// Whether `pattern[p..]` matches `path[s..]`, each answer kept in `memo` so that stars
+    /// cost `pattern.len() * path.len()` steps at most rather than one per way of splitting.
+    fn glob(pattern: &[u8], path: &[u8], p: usize, s: usize, memo: &mut [Option<bool>]) -> bool {
+        let slot = p * (path.len() + 1) + s;
+        if let Some(hit) = memo[slot] {
+            return hit;
         }
+        let mut rest = |skip: usize, s: usize| glob(pattern, path, p + skip, s, memo);
+        let hit = match &pattern[p..] {
+            [] => s == path.len(),
+            [b'*', b'*', b'/', ..] => {
+                rest(3, s) || (s..path.len()).any(|i| path[i] == b'/' && rest(3, i + 1))
+            }
+            [b'*', b'*', ..] => (s..=path.len()).any(|i| rest(2, i)),
+            [b'*', ..] => (s..=path.len())
+                .take_while(|&i| i == s || path[i - 1] != b'/')
+                .any(|i| rest(1, i)),
+            [b'?', ..] => path.get(s).is_some_and(|c| *c != b'/') && rest(1, s + 1),
+            [c, ..] => path.get(s) == Some(c) && rest(1, s + 1),
+        };
+        memo[slot] = Some(hit);
+        hit
     }
-    glob(pattern.as_bytes(), path.as_bytes())
+    let (pattern, path) = (pattern.as_bytes(), path.as_bytes());
+    let mut memo = vec![None; (pattern.len() + 1) * (path.len() + 1)];
+    glob(pattern, path, 0, 0, &mut memo)
+}
+
+#[test]
+fn globs_with_many_stars_finish() {
+    let name = "a".repeat(64);
+    assert!(!matches_glob(&format!("{}b", "*a".repeat(20)), &name));
+    assert!(matches_glob(&format!("{}a", "**a".repeat(20)), &name));
+    assert!(!matches_glob(
+        &format!("{}x", "**/".repeat(12)),
+        &"a/".repeat(40)
+    ));
 }
 
 /// The commands a test script invokes, through the bodies of control flow, procs and tests.
@@ -141,8 +163,13 @@ fn test_commands(calls: &[Call<'_>], out: &mut IndexSet<Invocation>) {
 pub(crate) fn extract(files: &Scripts, test_globs: &[String]) -> Graph {
     let mut graph = Graph::default();
     let mut programs = Vec::new();
-    for (file, text) in files {
-        let calls = parse::parse(text);
+    let files: Vec<_> = files.iter().collect();
+    let parsed = atlas_common::par::map(
+        files.len(),
+        |i| files[i].1.len(),
+        |i| parse::parse(files[i].1),
+    );
+    for ((file, text), calls) in files.into_iter().zip(parsed) {
         if test_globs.iter().any(|glob| matches_glob(glob, file)) {
             let mut commands = IndexSet::new();
             test_commands(&calls, &mut commands);

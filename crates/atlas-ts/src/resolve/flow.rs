@@ -94,7 +94,7 @@ impl Flow<'_, '_> {
         };
         let body = &node["body"];
         flow.visit(body, &mut scope);
-        if !self.emit && node["expression"] == true {
+        if !self.emit && node.has(EXPRESSION) {
             let result = self.value(&scope, body).strip_param();
             record(&mut self.graph.returns, id.clone(), result);
         }
@@ -130,10 +130,7 @@ impl Flow<'_, '_> {
         if let Some(class) = self.definition(node).map(str::to_owned) {
             for member in items(&node["body"]["body"]) {
                 let value = &member["value"];
-                if kind(member) != "PropertyDefinition"
-                    || routine(value)
-                    || member["static"] == true
-                {
+                if kind(member) != "PropertyDefinition" || routine(value) || member.has(STATIC) {
                     self.visit(member, env);
                 } else if !self.emit {
                     let key = name(&member["key"]).into();
@@ -153,7 +150,7 @@ impl Flow<'_, '_> {
         let test = &node["test"];
         self.visit(test, env);
         let mut yes = env.clone();
-        if test["operator"] == "instanceof"
+        if test.has(INSTANCEOF)
             && kind(&test["left"]) == "Identifier"
             && let Known(class) = self.value(env, &test["right"])
         {
