@@ -93,30 +93,11 @@ fn stored(repo: &Repo, unit: &Unit, tu: &Tu, side: &str) -> Vec<serde_json::Valu
         .collect();
     files.sort();
     assert!(!files.is_empty(), "nothing stored");
-    // an entry is its variants on the first line and each one's unit as JSON on a line of its
-    // own: the units' maps are compared, not their order
+    // an entry is its variants' list and each one's unit: the units' maps are compared, not
+    // their order
     files
         .iter()
-        .map(|f| {
-            let gz = flate2::read::GzDecoder::new(fs::File::open(f).unwrap());
-            let text = std::io::read_to_string(gz).unwrap();
-            let mut lines = text.lines();
-            let metas: Vec<serde_json::Value> =
-                serde_json::from_str(lines.next().unwrap()).unwrap();
-            let variants: Vec<_> = metas
-                .iter()
-                .zip(lines)
-                .map(|(m, tu)| {
-                    let tu: serde_json::Value = serde_json::from_str(tu).unwrap();
-                    serde_json::json!({
-                        "deps": m["deps"],
-                        "excluded_deps": m["excluded_deps"],
-                        "tu": tu,
-                    })
-                })
-                .collect();
-            serde_json::json!({ "variants": variants })
-        })
+        .map(|f| serde_json::json!({ "variants": crate::cache::stored_variants(f) }))
         .collect()
 }
 
@@ -419,4 +400,292 @@ fn repo_headers_inside_external_namespace_and_extern_c_wrappers_stay() {
     assert_eq!(def(&filtered, "wrapped_ns_fn").scope, ["ext_wrap"]);
     assert_eq!(def(&filtered, "wrapped_c_fn").file, "inner_c.h");
     assert_eq!(def(&filtered, "caller").calls.len(), 2);
+}
+
+#[test]
+fn pinned_library_and_nested_namespaces_stay() {
+    // a vendored library's class in a system header, its marker defined in a repository file
+    let cli_h = "#pragma once\nnamespace CLI { struct App { void add_subcommand(); }; }\n\
+                 namespace outer { namespace inner { inline int deep() { return 1; } } }\n";
+    let nested_h = "#pragma once\n#include <cli.h>\n\
+                    namespace outer { namespace inner { inline int reopened() { return deep(); } } }\n\
+                    namespace outer::inner { inline int again() { return reopened(); } }\n";
+    let main_cc = "#include \"nested.h\"\nvoid CLI::App::add_subcommand() {}\n\
+                   int caller() { CLI::App a; a.add_subcommand(); return outer::inner::again(); }\n";
+    let repo = Repo::new(
+        "pinned",
+        &[],
+        &[
+            ("sys/cli.h", cli_h),
+            ("repo/nested.h", nested_h),
+            ("repo/main.cc", main_cc),
+        ],
+    );
+    let unit = repo.unit("main.cc", &[]);
+    let _guard = crate::lock();
+    let parser = Parser::new().expect("parser");
+    let [plain, filtered] = repo.both(&parser, &unit, false, LoadedPpMode::Full);
+    assert_eq!(
+        (plain.failed.as_deref(), plain.error_count),
+        (None, 0),
+        "{:?}",
+        plain.errors
+    );
+    assert_eq!(filtered, plain);
+    assert_eq!(filtered.vendored, ["CLI"]);
+    assert_eq!(def(&filtered, "again").scope, ["outer", "inner"]);
+    assert!(filtered.defs.iter().all(|d| d.name != "add_subcommand"));
+}
+
+/// What S1 is checked on: the header every unit reads first, which their group PCH holds, the
+/// files it includes, the two units' text after it, and whether each unit is walked again
+/// whole beside the PCH's bundle.
+struct Fixture {
+    name: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    bodies: [&'static str; 2],
+    again: [bool; 2],
+}
+
+/// The units of `f` on their group PCH come out the same beside its bundle as without it, and
+/// when the bundle cannot be read.
+fn beside_bundle(f: &Fixture) {
+    let sources = ["a.cpp", "b.cpp"].map(|n| format!("repo/{n}"));
+    let texts = f.bodies.map(|b| format!("#include \"common.h\"\n{b}"));
+    let mut files = f.files.to_vec();
+    files.extend(
+        sources
+            .iter()
+            .map(String::as_str)
+            .zip(texts.iter().map(String::as_str)),
+    );
+    let repo = Repo::new(f.name, &[], &files);
+    let units = ["a.cpp", "b.cpp"].map(|n| repo.unit(n, &[]));
+    let prepared = crate::pch::prepare(&units, &repo.scope);
+    let _guard = crate::lock();
+    let parser = Parser::new().unwrap();
+    let v3 = parser
+        .atlas_ext
+        .as_ref()
+        .is_some_and(|e| e.abi_version() >= 3);
+    let walked_again = || crate::pch_bundle::WALKED_AGAIN.with(std::cell::Cell::get);
+    let parse = |i: usize, bundle: bool| {
+        let opts = ParseOpts {
+            exclude_pch: prepared.is_external_only(i),
+            loaded_pp: prepared.loaded_pp_mode(i),
+            bundle,
+            ..ParseOpts::default()
+        };
+        parser.parse_with_opts(&prepared.units[i], &repo.scope, opts)
+    };
+    for i in 0..2 {
+        assert!(prepared.units[i].args.iter().any(|a| a == "-include-pch"));
+        let plain = parse(i, false);
+        let shown = (plain.failed.as_deref(), plain.error_count);
+        assert_eq!(shown, (None, 0), "{}: {:?}", f.name, plain.errors);
+        let before = walked_again();
+        pretty_assertions::assert_eq!(parse(i, true), plain, "{}", f.name);
+        let again = walked_again() > before;
+        assert_eq!(again, f.again[i] && v3, "{}: unit {i} walked again", f.name);
+    }
+    let read: Vec<_> = parser.bundles.borrow_mut().drain().collect();
+    assert_eq!(read.iter().any(|(_, b)| b.is_some()), v3, "{}", f.name);
+    // a PCH whose bundle is not read: its units are walked whole
+    parser
+        .bundles
+        .borrow_mut()
+        .extend(read.into_iter().map(|(pch, _)| (pch, None)));
+    for i in 0..2 {
+        assert_eq!(parse(i, true), parse(i, false), "{}: no bundle", f.name);
+    }
+}
+
+const FIXTURES: [Fixture; 12] = [
+    Fixture {
+        name: "s1-forward",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nstruct Fwd;\nstruct Plain;\n\
+             struct Holder { Fwd* p = nullptr; Plain* q = nullptr; int use(); };\n\
+             inline int with(Holder& h) { return h.use(); }\n",
+        )],
+        bodies: [
+            "struct Fwd { virtual int run() { return 1; } };\n\
+             int Holder::use() { return p->run(); }\nint call_a() { Holder h; return with(h); }\n",
+            "struct Plain { int v = 0; };\n\
+             int call_b() { Holder h; return with(h) + (h.q ? h.q->v : 0); }\n",
+        ],
+        again: [true, false],
+    },
+    Fixture {
+        name: "s1-base-arguments",
+        files: &[
+            (
+                "repo/a/base.hpp",
+                "#pragma once\ntemplate <class T> struct BaseA {\n\
+                 void go() {}\nvoid later();\n};\n",
+            ),
+            (
+                "repo/b/base.hpp",
+                "#pragma once\ntemplate <class T> struct BaseB {\n\
+                 void go() { auto f = [](T& self) { self.hook(); }; (void)f; }\nvoid later();\n};\n",
+            ),
+            (
+                "repo/common.h",
+                "#pragma once\n#include \"a/base.hpp\"\n#include \"b/base.hpp\"\n\
+                 struct InPch : BaseB<InPch> { void hook() {} };\n",
+            ),
+        ],
+        bodies: [
+            "struct ImplA : BaseA<ImplA> { void hook() {} };\nvoid call_a() { ImplA x; x.go(); }\n",
+            "template <class T> void BaseB<T>::later() { auto f = [](T& self) { self.hook(); }; (void)f; }\n\
+             void call_b() { InPch x; x.go(); x.later(); }\n",
+        ],
+        again: [false, true],
+    },
+    Fixture {
+        name: "s1-vendored",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nnamespace CLI { struct App { void add_subcommand() {} int run() { return 1; } }; }\n\
+             inline int use_cli() { CLI::App a; return a.run(); }\n",
+        )],
+        bodies: [
+            "int call_a() { CLI::App a; a.add_subcommand(); return use_cli(); }\n",
+            "int call_b() { return use_cli(); }\n",
+        ],
+        again: [false, false],
+    },
+    Fixture {
+        name: "s1-vendored-cc",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nnamespace CLI { struct App { void add_subcommand(); }; }\n\
+             inline void use_cli() { CLI::App a; a.add_subcommand(); }\n",
+        )],
+        bodies: [
+            "void CLI::App::add_subcommand() {}\n",
+            "void call_b() { use_cli(); }\n",
+        ],
+        again: [true, false],
+    },
+    Fixture {
+        name: "s1-anon",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nnamespace { inline int hidden() { return 1; }\n\
+             struct Local { int v() { return hidden(); } }; }\nstatic int file_static() { return 2; }\n",
+        )],
+        bodies: [
+            "int call_a() { Local l; return l.v() + file_static(); }\n",
+            "int call_b() { return hidden(); }\n",
+        ],
+        again: [false, false],
+    },
+    Fixture {
+        name: "s1-adl",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nnamespace adl { struct S {}; inline void touch(S) {}\n\
+             template <class T> void poke(T t) { touch(t); } }\n",
+        )],
+        bodies: [
+            "void call_a() { adl::S s; touch(s); adl::poke(s); }\n",
+            "namespace adl { void touch(int) {} }\nvoid call_b() { adl::S s; poke(s); }\n",
+        ],
+        again: [false, false],
+    },
+    Fixture {
+        name: "s1-friend",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nstruct F { int v = 0;\n\
+             friend bool operator==(const F& a, const F& b) { return a.v == b.v; }\n\
+             friend int peek(const F& f) { return f.v; } };\n",
+        )],
+        bodies: [
+            "bool call_a() { F a, b; return a == b; }\n",
+            "int call_b() { F f; return peek(f); }\n",
+        ],
+        again: [false, false],
+    },
+    Fixture {
+        name: "s1-using",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nnamespace u { inline int one() { return 1; }\n\
+             namespace deeper { inline int two() { return 2; } } }\n\
+             using u::one;\nusing namespace u::deeper;\nnamespace alias = u;\n",
+        )],
+        bodies: [
+            "int call_a() { return one() + two() + alias::one(); }\n",
+            "using u::deeper::two;\nint call_b() { return two(); }\n",
+        ],
+        again: [false, false],
+    },
+    Fixture {
+        name: "s1-partial",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\ntemplate <class T> struct P { int v() { return 1; } };\n\
+             template <class T> struct P<T*> { int v() { return 2; } };\n\
+             template <> struct P<int> { int v() { return 3; } };\n",
+        )],
+        bodies: [
+            "int call_a() { P<int*> p; P<int> q; return p.v() + q.v(); }\n",
+            "template <class T> struct P<T&> { int v() { return 4; } };\n\
+             int call_b() { P<char&> r; return r.v(); }\n",
+        ],
+        again: [false, false],
+    },
+    Fixture {
+        name: "s1-macro",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nint helper();\n#define CALL_IT(f) f()\n\
+             #define TWICE(x) (CALL_IT(x) + CALL_IT(x))\ninline int via_macro() { return TWICE(helper); }\n",
+        )],
+        bodies: [
+            "int helper() { return 1; }\nint call_a() { return CALL_IT(via_macro); }\n",
+            "int call_b() { return TWICE(helper); }\n",
+        ],
+        again: [false, false],
+    },
+    Fixture {
+        name: "s1-test-group",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nnamespace Catch { struct AutoReg { AutoReg(void (*)(), const char*) {} }; }\n\
+             #define TEST_CASE(n) static void n##_fn(); \\\n\
+             static Catch::AutoReg n##_reg(&n##_fn, #n); static void n##_fn()\nint helper();\n",
+        )],
+        bodies: [
+            "int helper() { return 1; }\nTEST_CASE(first) { helper(); }\n",
+            "TEST_CASE(second) { helper(); }\n",
+        ],
+        again: [false, false],
+    },
+    Fixture {
+        name: "s1-virtual",
+        files: &[(
+            "repo/common.h",
+            "#pragma once\nstruct VBase { virtual ~VBase() = default; virtual int run() = 0; };\n\
+             struct VImpl : VBase { int run() override { return 1; } };\n\
+             struct M { int a = 0; int get() { return a; } };\ninline int M::*const member = &M::a;\n\
+             using Getter = int (M::*)();\ninline int call_member(M& m, Getter g) { return (m.*g)(); }\n",
+        )],
+        bodies: [
+            "int call_a(VBase& b) { M m; return b.run() + m.*member + call_member(m, &M::get); }\n",
+            "struct VMore : VImpl { int run() override { return 2; } };\n\
+             int call_b() { VMore v; return v.run(); }\n",
+        ],
+        again: [false, false],
+    },
+];
+
+#[test]
+fn units_beside_a_pch_bundle_are_the_same() {
+    for f in &FIXTURES {
+        beside_bundle(f);
+    }
 }

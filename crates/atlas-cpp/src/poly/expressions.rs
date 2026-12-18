@@ -3,7 +3,7 @@ use super::{
     collect::{Shape, children, named, unwrap_implicit, usr},
     facts::Flow,
 };
-use crate::indirect::{binop, call_parts, std_class, std_name, tokens};
+use crate::indirect::{binop, call_parts, std_class, tokens};
 use crate::parse::{Receiver, origin};
 use clang::{
     Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, StorageClass, Type,
@@ -255,7 +255,7 @@ impl<'tu> Collect<'_, 'tu> {
         let Some(ty) = e.get_type() else {
             return Origin::Top;
         };
-        if let Some(name) = std_name(&r) {
+        if let Some(name) = self.names.std_name(r).map(str::to_owned) {
             return self.std_value(e, owner, r, ty, &name);
         }
         if let Some((Shape::Value, class)) = r.get_result_type().and_then(|t| self.typed(t)) {
@@ -501,7 +501,7 @@ impl<'tu> Collect<'_, 'tu> {
     fn call(&mut self, c: Entity<'tu>, owner: Entity<'tu>) {
         let Some(r) = c.get_reference() else { return };
         let (obj, mut args) = call_parts(&c);
-        if let Some(name) = std_name(&r) {
+        if let Some(name) = self.names.std_name(r).map(str::to_owned) {
             // A defaulted argument is not written at the call: `p.reset()` stores null.
             args.retain(|a| a.get_range().is_some());
             match (obj, name.as_str(), args.as_slice()) {

@@ -1,7 +1,7 @@
 use super::{BuildArgs, build, chart, format::*, head_commit, load_config, merge, run_build};
 use anyhow::Context;
 use atlas_common::par;
-use atlas_model::validate;
+use atlas_model::validate::validate_atlas;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,7 @@ pub(super) fn cpp_snapshot(
     let (dir, exclude) = (&options.dir, &options.config.exclude);
     let mut b = atlas_cpp::build_with(options, extra)?;
     let bridge_start = std::time::Instant::now();
+    let mut laps = atlas_cpp::Laps::new("cpp_build");
     let ran_bridge = !b.tcl.is_empty() || !b.py.is_empty() || merge::can_bridge_ts(&b.atlas);
     let ((tcl, py), ts) = build_bridges(options, &b);
     if let Some(tcl) = tcl {
@@ -55,6 +56,7 @@ pub(super) fn cpp_snapshot(
         // a Python HTTP API merged above can still let the TS bridge apply
         None => merge::build_and_merge_ts(&mut b.atlas, dir, exclude)?,
     }
+    laps.lap("bridges");
     if ran_bridge {
         b.times
             .push(("브리지", bridge_start.elapsed().as_secs_f64()));
@@ -240,12 +242,7 @@ pub(super) fn build_cpp(
         || std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
         usize::from,
     );
-    let exe = std::env::current_exe().context("실행 파일 경로")?;
-    let worker = move || {
-        let mut c = std::process::Command::new(&exe);
-        c.arg("cpp-worker");
-        c
-    };
+    let worker = spawn_worker()?;
     let options = atlas_cpp::Options {
         dir: dir.to_path_buf(),
         compile_commands: args.compile_commands.take(),
@@ -292,9 +289,20 @@ fn index_cpp(
     let statechart = args.statechart.as_deref();
     let (built, summary) = match range {
         None => {
-            let extra = cpp_extra(args.cpp, cache, shard);
+            let extra = atlas_cpp::Extra {
+                shard_by: match args.shard_by.as_deref() {
+                    Some("group") => atlas_cpp::ShardBy::Group,
+                    _ => atlas_cpp::ShardBy::Mod,
+                },
+                pch_warm: args.pch_warm,
+                ..cpp_extra(args.cpp, cache, shard)
+            };
             if let (Some((k, n)), Some(cache)) = (shard, cache) {
-                return build_shard(&options, &extra, (k, n), cache, report, stdout);
+                let what = format!("shard {k}/{n}");
+                return build_shard(&options, &extra, &what, cache, report, stdout);
+            }
+            if let (true, Some(cache)) = (extra.pch_warm, cache) {
+                return build_shard(&options, &extra, "pch-warm", cache, report, stdout);
             }
             let b = cpp_snapshot(&options, &extra)?;
             let t = atlas_cpp::text(&b);
@@ -353,19 +361,16 @@ fn write_cpp(
         build::strip_code(&mut built.atlas);
     }
     let chart_report = chart::report(&built.atlas)?;
-    let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
-    // 17-2: only the value is written from here, so the data goes before its text is made
-    let build_report = built.report;
-    drop(built.atlas);
-    let checked = validate(&data);
-    write_json_file(out, &data)?;
+    let mut laps = atlas_cpp::Laps::new("cpp_build");
+    // checked while it is written; the write ends first, and its failure goes before the check's
+    let (checked, written) = par::both(
+        || validate_atlas(&built.atlas),
+        || write_json_file(out, &built.atlas),
+    );
+    written?;
+    laps.lap("validate_write");
     if let Some(path) = report {
-        let mut v = serde_json::to_value(&build_report).context("보고서 직렬화")?;
-        if let Some(c) = &chart_report {
-            v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
-        }
-        let r = serde_json::to_string_pretty(&v).context("보고서 직렬화")?;
-        std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))?;
+        write_cpp_report(path, &built.report, chart_report.as_ref())?;
     }
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let mut s = format!("{}\n{summary}", shown.display());
@@ -379,6 +384,32 @@ fn write_cpp(
     } else {
         Err(Failure::Data)
     }
+}
+
+fn write_cpp_report(
+    path: &Path,
+    report: &atlas_cpp::BuildReport,
+    chart_report: Option<&atlas_engine::ChartReport>,
+) -> anyhow::Result<()> {
+    let mut v = serde_json::to_value(report).context("보고서 직렬화")?;
+    if let Some(c) = chart_report {
+        v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
+    }
+    let r = serde_json::to_string_pretty(&v).context("보고서 직렬화")?;
+    std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))
+}
+
+/// Factory for `cpp-worker` subprocesses: single-threaded libclang inside each worker (the worker
+/// runs on its own 16 MiB stack) with background priority disabled, shared by `build` and `update`.
+pub(super) fn spawn_worker() -> anyhow::Result<impl Fn() -> std::process::Command + Sync> {
+    let exe = std::env::current_exe().context("실행 파일 경로")?;
+    Ok(move || {
+        let mut c = std::process::Command::new(&exe);
+        c.arg("cpp-worker")
+            .env("LIBCLANG_NOTHREADS", "1")
+            .env("LIBCLANG_BGPRIO_DISABLE", "1");
+        c
+    })
 }
 
 fn check_cpp_options(args: &BuildArgs) -> Result<(), Failure> {
@@ -419,13 +450,15 @@ fn cpp_extra(
         no_ir: cpp.no_ir,
         fast_pch: cpp.fast_pch,
         shard,
+        shard_by: atlas_cpp::ShardBy::Mod,
+        pch_warm: false,
     }
 }
 
 fn build_shard(
     options: &atlas_cpp::Options,
     extra: &atlas_cpp::Extra,
-    (k, n): (usize, usize),
+    what: &str,
     cache: &atlas_cpp::cache::Cache,
     report: Option<&Path>,
     stdout: &mut impl Write,
@@ -438,7 +471,7 @@ fn build_shard(
     }
     writeln!(
         stdout,
-        "[cpp] shard {k}/{n}: translationUnits={}, cache={}",
+        "[cpp] {what}: translationUnits={}, cache={}",
         shard_report.translation_units,
         cache.dir().display()
     )

@@ -29,7 +29,7 @@ pub struct Route {
     /// the function that registers it, to leave out the routes test programs build
     pub from: Option<FnRef>,
     /// a Crow blueprint (its variable's USR) the path is relative to
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub blueprint: Option<String>,
 }
 
@@ -71,15 +71,15 @@ pub struct Request {
 /// What one translation unit shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuHttp {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub routes: Vec<Route>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub blueprints: Vec<Blueprint>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub mounts: Vec<Mount>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub rpcs: Vec<Rpc>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub requests: Vec<Request>,
 }
 

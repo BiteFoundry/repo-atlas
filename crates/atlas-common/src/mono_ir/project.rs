@@ -1,3 +1,4 @@
+use super::debug::DebugKeyRef;
 use super::raw::{Location, Metadata, RawCall, RawDefinition, drop_glue};
 use super::{DebugIndex, Lang, UnitIr};
 use std::collections::{HashMap, HashSet};
@@ -117,11 +118,11 @@ struct Source<'a> {
 impl Source<'_> {
     fn match_ids<'a>(&self, index: &'a DebugIndex, cpp: bool) -> Option<&'a [usize]> {
         let keys = index.files.get(self.file?)?;
-        keys.get(&(self.line, self.name.into()))
+        keys.get(&(self.line, self.name) as &dyn DebugKeyRef)
             .or_else(|| {
                 // C debug names can retain the source spelling after macro renaming.
                 let symbol = self.symbol.filter(|_| cpp)?;
-                keys.get(&(self.line, symbol.into()))
+                keys.get(&(self.line, symbol) as &dyn DebugKeyRef)
             })
             .map(Vec::as_slice)
     }

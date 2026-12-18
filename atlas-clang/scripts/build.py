@@ -6,9 +6,13 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import subprocess
+import sys
 import tarfile
+import tempfile
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,20 +28,18 @@ COPIED_SOURCES = [
 ]
 
 
-# ASTReader::FindExternalLexicalDecls for the translation unit, one declaration at a time:
-# ASTUnit is a friend of ASTReader, so the reader itself stays unpatched.
-ATLAS_TU_LEXICAL_DECLS = """\
-bool ASTUnit::visitAtlasExternalTULexicalDecls(
-    llvm::function_ref<bool(Decl::Kind)> IsClosedKind,
-    llvm::function_ref<int(SourceLocation)> FilterLoc,
+# ASTReader::FindExternalLexicalDecls for one declaration context, one declaration at a time:
+# ASTUnit is a friend of ASTReader, so the reader itself stays unpatched. Skip sees each
+# declaration's kind and ID before anything is deserialized.
+ATLAS_LEXICAL_DECLS = """\
+bool ASTUnit::visitAtlasExternalLexicalDecls(
+    const DeclContext *DC,
+    llvm::function_ref<int(Decl::Kind, GlobalDeclID)> Skip,
     llvm::function_ref<bool(Decl *)> OnDecl) const {
   if (!Reader)
     return false;
-  const TranslationUnitDecl *TUDecl = getASTContext().getTranslationUnitDecl();
   bool PredefsVisited[NUM_PREDEF_DECL_IDS] = {};
-  for (const auto &Lexical : Reader->TULexicalDecls) {
-    auto *M = Lexical.first;
-    auto Contents = Lexical.second;
+  auto Visit = [&](auto *M, auto Contents) {
     for (size_t I = 0, N = Contents.size(); I + 1 < N; I += 2) {
       auto K = (Decl::Kind)+Contents[I];
       auto RawID = (uint64_t)+Contents[I + 1];
@@ -48,20 +50,26 @@ bool ASTUnit::visitAtlasExternalTULexicalDecls(
       }
       GlobalDeclID GID =
           Reader->getGlobalDeclID(*M, LocalDeclID::get(*Reader, *M, RawID));
-      if (IsClosedKind(K)) {
-        // the location is in the declaration offset table: nothing is deserialized
-        int Decision = FilterLoc(Reader->getSourceLocationForDeclID(GID));
-        if (Decision < 0)
-          return true;
-        if (Decision > 0)
-          continue;
-      }
+      int Decision = Skip(K, GID);
+      if (Decision < 0)
+        return true;
+      if (Decision > 0)
+        continue;
       Decl *D = Reader->GetDecl(GID);
-      if (D && !TUDecl->isDeclInLexicalTraversal(D) && OnDecl(D))
+      if (D && !DC->isDeclInLexicalTraversal(D) && OnDecl(D))
         return true;
     }
+    return false;
+  };
+  if (isa<TranslationUnitDecl>(DC)) {
+    for (const auto &Lexical : Reader->TULexicalDecls)
+      if (Visit(Lexical.first, Lexical.second))
+        return true;
+    return false;
   }
-  return false;
+  auto It = Reader->LexicalDecls.find(DC);
+  return It != Reader->LexicalDecls.end() &&
+         Visit(It->second.first, It->second.second);
 }
 
 """
@@ -106,9 +114,13 @@ def patch_ast_unit(llvm_src: Path) -> None:
         "  static void setAtlasConsumerHook(AtlasConsumerHook Hook);\n"
         "  static std::unique_ptr<ASTConsumer> createAtlasHookConsumer(ASTUnit &Unit);\n"
         "  const CodeGenOptions &getCodeGenOpts() const;\n"
-        "  bool visitAtlasExternalTULexicalDecls(\n"
-        "      llvm::function_ref<bool(Decl::Kind)> IsClosedKind,\n"
-        "      llvm::function_ref<int(SourceLocation)> FilterLoc,\n"
+        "  const HeaderSearchOptions &getAtlasHeaderSearchOpts() const;\n"
+        "  const PreprocessorOptions &getAtlasPreprocessorOpts() const;\n"
+        "  static bool setAtlasSkipFileDecls(bool Skip);\n"
+        "  static bool getAtlasSkipFileDecls();\n"
+        "  bool visitAtlasExternalLexicalDecls(\n"
+        "      const DeclContext *DC,\n"
+        "      llvm::function_ref<int(Decl::Kind, GlobalDeclID)> Skip,\n"
         "      llvm::function_ref<bool(Decl *)> OnDecl) const;\n\n"
         "  const PreprocessorOptions &getPreprocessorOpts() const {",
     )
@@ -125,10 +137,39 @@ def patch_ast_unit(llvm_src: Path) -> None:
     text = patch_text(
         text,
         llvm_src / rel,
+        "  unsigned &Hash;\n\n"
+        "public:\n"
+        "  TopLevelDeclTrackerConsumer(ASTUnit &_Unit, unsigned &Hash)\n"
+        "      : Unit(_Unit), Hash(Hash) {",
+        "  unsigned &Hash;\n"
+        "  bool SkipFileDecls;\n\n"
+        "public:\n"
+        "  TopLevelDeclTrackerConsumer(ASTUnit &_Unit, unsigned &Hash,\n"
+        "                              bool SkipFileDecls = false)\n"
+        "      : Unit(_Unit), Hash(Hash), SkipFileDecls(SkipFileDecls) {",
+    )
+    text = patch_text(
+        text,
+        llvm_src / rel,
+        "    Unit.addTopLevelDecl(D);\n\n    handleFileLevelDecl(D);",
+        "    Unit.addTopLevelDecl(D);\n\n    if (!SkipFileDecls)\n      handleFileLevelDecl(D);",
+    )
+    # skip_file_decls is read once, when the parse creates its consumer.
+    text = patch_text(
+        text,
+        llvm_src / rel,
+        "    CI.getPreprocessor().addPPCallbacks(\n"
+        "        std::make_unique<MacroDefinitionTrackerPPCallbacks>(\n"
+        "                                           Unit.getCurrentTopLevelHashValue()));\n"
         "    return std::make_unique<TopLevelDeclTrackerConsumer>(\n"
         "        Unit, Unit.getCurrentTopLevelHashValue());",
+        "    bool SkipFileDecls = ASTUnit::getAtlasSkipFileDecls();\n"
+        "    if (!SkipFileDecls)\n"
+        "      CI.getPreprocessor().addPPCallbacks(\n"
+        "          std::make_unique<MacroDefinitionTrackerPPCallbacks>(\n"
+        "              Unit.getCurrentTopLevelHashValue()));\n"
         "    auto Tracker = std::make_unique<TopLevelDeclTrackerConsumer>(\n"
-        "        Unit, Unit.getCurrentTopLevelHashValue());\n"
+        "        Unit, Unit.getCurrentTopLevelHashValue(), SkipFileDecls);\n"
         "    if (auto Extra = ASTUnit::createAtlasHookConsumer(Unit)) {\n"
         "      std::vector<std::unique_ptr<ASTConsumer>> Consumers;\n"
         "      Consumers.push_back(std::move(Tracker));\n"
@@ -141,7 +182,14 @@ def patch_ast_unit(llvm_src: Path) -> None:
         text,
         llvm_src / rel,
         "StringRef ASTUnit::getMainFileName() const {",
-        "static std::atomic<ASTUnit::AtlasConsumerHook> AtlasHook{nullptr};\n\n"
+        "static std::atomic<ASTUnit::AtlasConsumerHook> AtlasHook{nullptr};\n"
+        "static std::atomic<bool> AtlasSkipFileDecls{false};\n\n"
+        "bool ASTUnit::setAtlasSkipFileDecls(bool Skip) {\n"
+        "  return AtlasSkipFileDecls.exchange(Skip, std::memory_order_acq_rel);\n"
+        "}\n\n"
+        "bool ASTUnit::getAtlasSkipFileDecls() {\n"
+        "  return AtlasSkipFileDecls.load(std::memory_order_acquire);\n"
+        "}\n\n"
         "void ASTUnit::setAtlasConsumerHook(AtlasConsumerHook Hook) {\n"
         "  AtlasHook.store(Hook, std::memory_order_release);\n"
         "}\n\n"
@@ -153,7 +201,13 @@ def patch_ast_unit(llvm_src: Path) -> None:
         "const CodeGenOptions &ASTUnit::getCodeGenOpts() const {\n"
         "  return Invocation->getCodeGenOpts();\n"
         "}\n\n"
-        + ATLAS_TU_LEXICAL_DECLS
+        "const HeaderSearchOptions &ASTUnit::getAtlasHeaderSearchOpts() const {\n"
+        "  return HSOpts ? *HSOpts : Invocation->getHeaderSearchOpts();\n"
+        "}\n\n"
+        "const PreprocessorOptions &ASTUnit::getAtlasPreprocessorOpts() const {\n"
+        "  return PPOpts ? *PPOpts : Invocation->getPreprocessorOpts();\n"
+        "}\n\n"
+        + ATLAS_LEXICAL_DECLS
         + "StringRef ASTUnit::getMainFileName() const {",
     )
     write_if_changed(llvm_src / rel, text)
@@ -218,6 +272,19 @@ def patch_libclang(llvm_src: Path) -> None:
         "          [this](const Decl *D) { return handleDeclForVisitation(D); });\n\n"
         + visit_order,
     )
+    # Before decls_begin(): a PCH context's declarations are read one at a time.
+    text = patch_text(
+        text,
+        llvm_src / rel,
+        "bool CursorVisitor::VisitDeclContext(DeclContext *DC) {\n",
+        "bool CursorVisitor::VisitDeclContext(DeclContext *DC) {\n"
+        "  if (RegionOfInterest.isInvalid()) {\n"
+        "    SaveAndRestore<DeclContext::decl_iterator *> DI_cleared(DI_current, nullptr);\n"
+        "    if (std::optional<bool> V = atlas_clang::visitFilteredDeclContext(\n"
+        "            *AU, DC, [this](const Decl *D) { return handleDeclForVisitation(D); }))\n"
+        "      return *V;\n"
+        "  }\n",
+    )
     write_if_changed(llvm_src / rel, text)
 
     rel = "clang/tools/libclang/libclang.map"
@@ -233,6 +300,12 @@ def patch_libclang(llvm_src: Path) -> None:
             "    atlas_clang_build_pch;\n"
             "    atlas_clang_free_string;\n"
             "    atlas_clang_set_root_filter;\n"
+            "};\n"
+            "\nATLAS_3 {\n"
+            "  global:\n"
+            "    atlas_clang_set_parse_opts;\n"
+            "    atlas_clang_set_decl_filter;\n"
+            "    atlas_clang_emit_active_ir_bin;\n"
             "};\n"
         )
     write_if_changed(llvm_src / rel, map_text)
@@ -257,9 +330,9 @@ def apply_patches(llvm_src: Path) -> None:
     patch_libclang(llvm_src)
 
 
-def postprocess_unix_binary(main_bin: Path, dst_name: str) -> None:
+def postprocess_unix_binary(main_bin: Path, dst_name: str, strip_bin: Path | None = None) -> None:
     if dst_name == "libclang.so":
-        strip_tool = shutil.which("llvm-strip") or shutil.which("strip")
+        strip_tool = strip_bin or shutil.which("llvm-strip") or shutil.which("strip")
         if strip_tool:
             subprocess.run([strip_tool, "--strip-unneeded", str(main_bin)], check=False)
         return
@@ -294,11 +367,40 @@ def stage_binary(build_dir: Path, out_dir: Path, is_windows: bool) -> Path:
     (out_dir / "lib").mkdir(parents=True, exist_ok=True)
     main_bin = out_dir / "lib" / dst_name
     shutil.copy2(src_lib, main_bin)
-    postprocess_unix_binary(main_bin, dst_name)
     return main_bin
 
 
-def stage_output(llvm_src: Path, build_dir: Path, out_dir: Path, is_windows: bool, archive: Path | None) -> None:
+def bolt_step(what: str, cmd: list[str]) -> None:
+    start = time.monotonic()
+    subprocess.run(cmd, check=True)
+    print(f"[bolt] {what} in {time.monotonic() - start:.1f} s", flush=True)
+
+
+def bolt_libclang(main_bin: Path, out_dir: Path, args: argparse.Namespace) -> None:
+    """Instruments the staged, unstripped libclang.so, trains it with pgo/train.py over the staged sidecar, and
+    replaces it with llvm-bolt's optimized rewrite of the original."""
+    bolt, before = str(args.bolt_bin), main_bin.stat().st_size
+    with tempfile.TemporaryDirectory(prefix="atlas-bolt-") as tmp_name:
+        tmp = Path(tmp_name)
+        unstripped, fdata, bolted = tmp / "libclang.unstripped.so", tmp / "atlas.fdata", tmp / "libclang.bolted.so"
+        shutil.move(main_bin, unstripped)
+        bolt_step("instrumented", [bolt, str(unstripped), "-instrument", "-o", str(main_bin),
+                                   f"--instrumentation-file={fdata}", f"--runtime-instrumentation-lib={args.bolt_rt_lib}"])
+        bolt_step("trained", [sys.executable, "-u", str(ATLAS_CLANG_DIR / "pgo" / "train.py"), "--dist-dir", str(out_dir),
+                              "--llvm-src", str(args.llvm_src), "--iterations", str(args.bolt_iterations)])
+        if not (fdata.is_file() and fdata.stat().st_size > 0):
+            raise RuntimeError(f"The instrumented libclang.so wrote no profile to {fdata}")
+        bolt_step("optimized", [bolt, str(unstripped), "-o", str(bolted), f"-data={fdata}", "-reorder-blocks=ext-tsp",
+                                "-reorder-functions=cdsort", "-split-functions", "-split-all-cold", "-split-eh", "-dyno-stats"])
+        shutil.move(bolted, main_bin)
+        print(f"[bolt] unstripped libclang.so {before / (1024 * 1024):.2f} -> {main_bin.stat().st_size / (1024 * 1024):.2f} MB, "
+              f"profile {fdata.stat().st_size / 1024:.0f} KB", flush=True)
+
+
+def stage_output(
+    llvm_src: Path, build_dir: Path, out_dir: Path, is_windows: bool, archive: Path | None,
+    bolt: argparse.Namespace | None = None,
+) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -315,6 +417,9 @@ def stage_output(llvm_src: Path, build_dir: Path, out_dir: Path, is_windows: boo
     if llvm_license.is_file():
         shutil.copy2(llvm_license, out_dir / "LLVM-LICENSE.txt")
 
+    if bolt:
+        bolt_libclang(main_bin, out_dir, bolt)
+    postprocess_unix_binary(main_bin, main_bin.name, bolt.bolt_strip_bin if bolt else None)
     size_mb = main_bin.stat().st_size / (1024 * 1024)
     tar_path = archive if archive is not None else out_dir.parent / f"{out_dir.name}.tar.gz"
     tar_path.parent.mkdir(parents=True, exist_ok=True)
@@ -346,6 +451,9 @@ def append_windows_flags(cmake_args: list[str], args: argparse.Namespace) -> Non
         # Keep the default /MT CRT allocator: LLVM 21.1.8's LLVM_ENABLE_RPMALLOC compiles
         # LLVMSupport with ENABLE_OVERRIDE/ENABLE_PRELOAD and no BUILD_DYNAMIC_LINK, so
         # FlsAlloc(&_rpmalloc_thread_destructor) outlives FreeLibrary(libclang.dll) -> 0xC0000005.
+        # Its LLVM_INTEGRATED_CRT_ALLOC=snmalloc compiles only snmalloc's override/new.cc (new/delete,
+        # not malloc), which 0.7.6 fails there: no src/ include dir, no SNMALLOC_USE_WAIT_ON_ADDRESS,
+        # and throw/try under LLVMSupport's -D_HAS_EXCEPTIONS=0.
         cmake_args.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded")
     if args.target_triple.startswith("aarch64") and platform.machine().lower() not in ("arm64", "aarch64"):
         cmake_args += [
@@ -362,17 +470,17 @@ def append_linux_flags(cmake_args: list[str], args: argparse.Namespace) -> None:
     c_flags = ["-ffunction-sections", "-fdata-sections"]
     exe_link_flags: list[str] = []
     shared_link_flags = ["-Wl,--gc-sections"]
+    if args.emit_relocs:
+        # the static relocations let llvm-bolt move functions (relocation mode)
+        shared_link_flags.append("-Wl,--emit-relocs")
     if args.static_crt:
         shared_link_flags += ["-static-libstdc++", "-static-libgcc", "-Wl,--exclude-libs,ALL"]
     if args.use_lld:
         cmake_args.append("-DLLVM_USE_LINKER=lld")
         exe_link_flags.append("-fuse-ld=lld")
-        shared_link_flags.append("-fuse-ld=lld")
-    if args.pgo_gen:
-        # HandleLLVMOptions adds -fprofile-generate to compile and link flags: the profile runtime goes into libclang.so
-        cmake_args += ["-DLLVM_BUILD_INSTRUMENTED=IR", f"-DLLVM_PROFILE_DATA_DIR={args.pgo_gen.resolve()}"]
-    if args.pgo_use:
-        cmake_args.append(f"-DLLVM_PROFDATA_FILE={args.pgo_use.resolve()}")
+        shared_link_flags += ["-fuse-ld=lld", "-Wl,--icf=safe"]
+    # libclang.map and CINDEX_LINKAGE / ATLAS_CLANG_API mark the exports visibility("default")
+    cmake_args += ["-DCMAKE_C_VISIBILITY_PRESET=hidden", "-DCMAKE_CXX_VISIBILITY_PRESET=hidden"]
     if args.sysroot or args.use_lld or args.pgo_gen or args.pgo_use:
         cmake_args += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++"]
     if args.sysroot:
@@ -440,6 +548,12 @@ def build_cmake_args(args: argparse.Namespace, sys_name: str) -> list[str]:
     ]
     if args.lto:
         cmake_args.append("-DLLVM_ENABLE_LTO=Thin")
+    if args.pgo_gen:
+        # HandleLLVMOptions adds -fprofile-generate to the compile flags and, unless lld-link links (it then adds
+        # clang-cl's runtime /libpath), to the link flags: the profile runtime goes into libclang
+        cmake_args += ["-DLLVM_BUILD_INSTRUMENTED=IR", f"-DLLVM_PROFILE_DATA_DIR={args.pgo_gen.resolve().as_posix()}"]
+    if args.pgo_use:
+        cmake_args.append(f"-DLLVM_PROFDATA_FILE={args.pgo_use.resolve().as_posix()}")
     if args.native_tool_dir:
         exe = ".exe" if sys_name == "Windows" else ""
         ndir = args.native_tool_dir.resolve()
@@ -466,10 +580,18 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--target-triple", default=default_target_triple())
     ap.add_argument("--static-crt", action="store_true")
-    ap.add_argument("--pgo-gen", type=Path, metavar="PROFRAW_DIR", help="Linux only: IR-instrumented build")
-    ap.add_argument("--pgo-use", type=Path, metavar="PROFDATA", help="Linux only: build with a merged .profdata")
+    ap.add_argument("--pgo-gen", type=Path, metavar="PROFRAW_DIR", help="IR-instrumented build (clang, clang-cl)")
+    ap.add_argument("--pgo-use", type=Path, metavar="PROFDATA", help="build with a merged .profdata (clang, clang-cl)")
     ap.add_argument("--lto", action="store_true")
     ap.add_argument("--use-lld", action="store_true")
+    ap.add_argument("--emit-relocs", action="store_true", help="link libclang.so with -Wl,--emit-relocs (Linux)")
+    ap.add_argument("--bolt", action="store_true", help="llvm-bolt -instrument the staged libclang.so, train it with "
+                    "pgo/train.py, then optimize it before stripping (Linux x86_64; implies --emit-relocs)")
+    ap.add_argument("--bolt-bin", type=Path, help="llvm-bolt (default: llvm-bolt on PATH)")
+    ap.add_argument("--bolt-rt-lib", type=Path, help="libbolt_rt_instr.a (default: lib/ next to llvm-bolt's bin/)")
+    ap.add_argument("--bolt-strip-bin", type=Path, help="llvm-strip 19+ for the optimized libclang.so (default: "
+                    "llvm-strip on PATH)")
+    ap.add_argument("--bolt-iterations", type=int, default=1, help="train.py iterations on the instrumented libclang.so")
     ap.add_argument("--sysroot", type=Path)
     ap.add_argument("--gcc-install-dir", type=Path)
     ap.add_argument("--osx-arch", choices=["arm64", "x86_64"])
@@ -482,13 +604,41 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
-def check_options(args: argparse.Namespace, sys_name: str) -> None:
+def check_options(args: argparse.Namespace) -> None:
     if args.pgo_gen and args.pgo_use:
         raise SystemExit("--pgo-gen and --pgo-use are two separate builds: pass one of them")
-    if (args.pgo_gen or args.pgo_use) and (sys_name != "Linux" or args.tblgen_only):
-        raise SystemExit("--pgo-gen / --pgo-use are Linux-only libclang builds (not with --tblgen-only)")
+    if (args.pgo_gen or args.pgo_use) and args.tblgen_only:
+        raise SystemExit("--pgo-gen / --pgo-use are libclang builds (not with --tblgen-only)")
     if args.pgo_use and not (args.pgo_use.is_file() and args.pgo_use.stat().st_size > 0):
         raise SystemExit(f"--pgo-use {args.pgo_use}: no such non-empty .profdata file")
+    if args.bolt:
+        resolve_bolt(args)
+
+
+def resolve_bolt(args: argparse.Namespace) -> None:
+    """Checks what --bolt applies to and resolves llvm-bolt, its instrumentation runtime and llvm-strip."""
+    if platform.system() != "Linux" or not args.target_triple.startswith("x86_64"):
+        raise SystemExit("--bolt instruments a Linux x86_64 libclang.so")
+    if args.pgo_gen or args.tblgen_only or args.configure_only:
+        raise SystemExit("--bolt rewrites the staged libclang.so (not with --pgo-gen, --tblgen-only or --configure-only)")
+    bolt_bin = args.bolt_bin or shutil.which("llvm-bolt")
+    if not bolt_bin:
+        raise SystemExit("--bolt: no llvm-bolt on PATH (pass --bolt-bin)")
+    # llvm-bolt 18 and 19 append --runtime-instrumentation-lib, even an absolute path, to the lib/ next to the bin/
+    # they were started from (/usr/bin/llvm-bolt-18 -> /usr/lib); 20+ take an existing path as is. So run llvm-bolt by
+    # its real path and give the runtime relative to that lib/.
+    args.bolt_bin = Path(bolt_bin).resolve()
+    bolt_lib = args.bolt_bin.parent.parent / "lib"
+    args.bolt_rt_lib = os.path.relpath((args.bolt_rt_lib or bolt_lib / "libbolt_rt_instr.a").resolve(), bolt_lib)
+    # llvm-strip 18 and GNU strip 2.42 move llvm-bolt's new PT_LOAD, which shares its offset with the moved
+    # PT_PHDR, off its page alignment and the stripped libclang.so no longer loads (fixed in llvm-objcopy 19)
+    strip = args.bolt_strip_bin or shutil.which("llvm-strip")
+    version = subprocess.run([strip, "--version"], capture_output=True, text=True).stdout if strip else ""
+    major = re.search(r"LLVM version (\d+)", version)
+    if not major or int(major.group(1)) < 19:
+        raise SystemExit(f"--bolt strips with llvm-strip 19+, not {strip} (pass --bolt-strip-bin)")
+    args.bolt_strip_bin = Path(strip)
+    args.emit_relocs = True
 
 
 def main() -> None:
@@ -497,7 +647,7 @@ def main() -> None:
         raise SystemExit("--out-dir is required unless --tblgen-only or --configure-only is set")
 
     sys_name = platform.system()
-    check_options(args, sys_name)
+    check_options(args)
     if args.pgo_gen:
         args.pgo_gen.mkdir(parents=True, exist_ok=True)
     if not args.skip_patch:
@@ -518,7 +668,8 @@ def main() -> None:
         check=True,
     )
     if not args.tblgen_only:
-        stage_output(args.llvm_src, args.build_dir, args.out_dir, sys_name == "Windows", args.archive)
+        stage_output(args.llvm_src, args.build_dir, args.out_dir, sys_name == "Windows", args.archive,
+                     args if args.bolt else None)
 
 
 if __name__ == "__main__":

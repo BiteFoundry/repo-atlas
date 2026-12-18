@@ -57,10 +57,11 @@ pub(crate) fn pick_definition<'f>(
 /// Sorts the merged functions by file and start and gives each its code; functions whose text
 /// cannot be cut are left out. The functions of a file are next to each other then, so each file
 /// is read and split into lines once (17-2: splitting it again for each of its functions was
-/// most of this step). Returns the codes and each function's index before.
+/// most of this step), the files on the machine's threads. Returns the codes and each function's
+/// index before.
 pub(super) fn cut_code(
     merged: &mut Vec<Merged>,
-    read: &dyn Fn(&str) -> Option<String>,
+    read: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> (Vec<String>, Vec<usize>) {
     let mut order: Vec<usize> = (0..merged.len()).collect();
     order.sort_by(|&a, &b| {
@@ -71,19 +72,28 @@ pub(super) fn cut_code(
             &bm.units,
         ))
     });
+    let all: &[Merged] = merged;
+    let runs: Vec<&[usize]> =
+        (order.chunk_by(|&a, &b| all[a].def.file == all[b].def.file)).collect();
+    let cut = atlas_common::par::map(
+        runs.len(),
+        |r| runs[r].len(),
+        |r| {
+            let run = runs[r];
+            let Some(text) = read(&all[run[0]].def.file) else {
+                return Vec::new();
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            (run.iter())
+                .filter_map(|&k| Some((cut_lines(&lines, all[k].def.start, all[k].def.end)?, k)))
+                .collect::<Vec<_>>()
+        },
+    );
     let mut codes: Vec<String> = Vec::with_capacity(merged.len());
     let mut kept = Vec::with_capacity(merged.len());
-    for run in order.chunk_by(|&a, &b| merged[a].def.file == merged[b].def.file) {
-        let Some(text) = read(&merged[run[0]].def.file) else {
-            continue;
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        for &k in run {
-            if let Some(c) = cut_lines(&lines, merged[k].def.start, merged[k].def.end) {
-                codes.push(c);
-                kept.push(k);
-            }
-        }
+    for (c, k) in cut.into_iter().flatten() {
+        codes.push(c);
+        kept.push(k);
     }
     let mut slots: Vec<Option<Merged>> = std::mem::take(merged).into_iter().map(Some).collect();
     merged.extend(kept.iter().filter_map(|&k| slots[k].take()));

@@ -319,6 +319,29 @@ int runBuildPch(int argc, const char *const *argv, const char *cwd,
 
 } // namespace
 
+/* The recorded events of this thread's live ASTUnit, copied when Keep (0 on success). */
+int activeEvents(bool Keep, clang::ASTUnit *&Unit, std::vector<SemaEvent> &Events,
+                 char **OutErr) {
+  Unit = g_activeUnit;
+  if (!Unit) {
+    setOutErr(OutErr, "no active ASTUnit on thread");
+    return 1;
+  }
+  std::lock_guard<std::mutex> Lock(g_eventsMutex);
+  auto It = g_unitEvents.find(Unit);
+  if (It == g_unitEvents.end()) {
+    setOutErr(OutErr, "IR recording was not enabled for active ASTUnit");
+    return 2;
+  }
+  if (Keep) {
+    Events = It->second;
+    return 0;
+  }
+  Events = std::move(It->second);
+  g_unitEvents.erase(It);
+  return 0;
+}
+
 void onTuCreated(clang::ASTUnit *Unit) { g_activeUnit = Unit; }
 
 void onTuDisposed(clang::ASTUnit *Unit) {
@@ -356,24 +379,10 @@ int atlas_clang_emit_active_ir(char **out_json, size_t *out_len,
   if (out_err)
     *out_err = nullptr;
 
-  clang::ASTUnit *Unit = atlas_clang::g_activeUnit;
-  if (!Unit) {
-    atlas_clang::setOutErr(out_err, "no active ASTUnit on thread");
-    return 1;
-  }
-
+  clang::ASTUnit *Unit = nullptr;
   std::vector<atlas_clang::SemaEvent> Events;
-  {
-    std::lock_guard<std::mutex> Lock(atlas_clang::g_eventsMutex);
-    auto It = atlas_clang::g_unitEvents.find(Unit);
-    if (It == atlas_clang::g_unitEvents.end()) {
-      atlas_clang::setOutErr(out_err,
-                             "IR recording was not enabled for active ASTUnit");
-      return 2;
-    }
-    Events = std::move(It->second);
-    atlas_clang::g_unitEvents.erase(It);
-  }
+  if (int Rc = atlas_clang::activeEvents(false, Unit, Events, out_err))
+    return Rc;
 
   std::string Json;
   std::string Err;
@@ -416,5 +425,41 @@ int atlas_clang_build_pch(int argc, const char *const *argv, const char *cwd,
 }
 
 void atlas_clang_free_string(char *ptr) { std::free(ptr); }
+
+void atlas_clang_set_parse_opts(const AtlasParseOpts *next, AtlasParseOpts *out_prev) {
+  bool Prev = clang::ASTUnit::setAtlasSkipFileDecls(next && next->skip_file_decls != 0);
+  if (out_prev)
+    out_prev->skip_file_decls = Prev ? 1 : 0;
+}
+
+int atlas_clang_emit_active_ir_bin(const AtlasIrEmitOpts *opts, AtlasBytesCallback cb,
+                                   void *user_data, char **out_err) {
+  if (out_err)
+    *out_err = nullptr;
+  int Engine = opts ? opts->engine : ATLAS_IR_ENGINE_CODEGEN;
+  if (Engine != ATLAS_IR_ENGINE_CODEGEN) {
+    atlas_clang::setOutErr(out_err, Engine == ATLAS_IR_ENGINE_DIRECT_AST
+                                        ? "direct-ast engine not implemented"
+                                        : "unknown IR engine");
+    return 5;
+  }
+  clang::ASTUnit *Unit = nullptr;
+  std::vector<atlas_clang::SemaEvent> Events;
+  bool Keep = opts && opts->keep_events != 0;
+  if (int Rc = atlas_clang::activeEvents(Keep, Unit, Events, out_err))
+    return Rc;
+
+  std::string Bytes;
+  std::string Err;
+  if (!atlas_clang::emitUnitIrAir1(*Unit, Events, Bytes, Err)) {
+    atlas_clang::setOutErr(out_err, Err.empty() ? "IR emission failed" : Err);
+    return 3;
+  }
+  if (cb(reinterpret_cast<const uint8_t *>(Bytes.data()), Bytes.size(), user_data) != 0) {
+    atlas_clang::setOutErr(out_err, "AIR1 callback failed");
+    return 4;
+  }
+  return 0;
+}
 
 } // extern "C"

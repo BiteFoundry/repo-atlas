@@ -1,8 +1,11 @@
 //! Opt-in agglomerative macro-isolated cluster PCH selection (`--fast-pch` / `[cpp] fast_pch`).
-use super::prefix::{directive, guard_macro, include_literal, lines, valid_header};
+use super::prefix::{directive, guard_macro, include_literal, valid_header};
 use super::{BTreeMap, BTreeSet, HashMap, Path, PathBuf, Scope, Unit};
+use std::cell::OnceCell;
 use std::collections::{BinaryHeap, HashSet};
 
+/// At least so many cluster PCHs may build for a group; a larger group may have more
+/// ([`max_clusters`]).
 const MAX_CLUSTERS: usize = 8;
 const MIN_CLUSTER_UNITS: usize = 3;
 const MIN_CLUSTER_BYTES: usize = 64 * 1024;
@@ -27,6 +30,100 @@ struct FileScan {
     tested: BTreeSet<String>,
     has_macro_before_include: bool,
     has_computed_include: bool,
+    /// what the standard headers it includes, found in no search folder, add to its size
+    stl: usize,
+}
+
+/// At most so many cluster PCHs for a group of `units`: one per 32 units, and no fewer than
+/// [`MAX_CLUSTERS`].
+fn max_clusters(units: usize) -> usize {
+    MAX_CLUSTERS.max(units / 32)
+}
+
+/// Roughly what a standard header no search folder holds preprocesses to: no file gives its size.
+fn builtin_weight(lit: &str) -> usize {
+    const K: usize = 1024;
+    match &lit[1..lit.len() - 1] {
+        "cassert" | "assert.h" => 0,
+        "regex" | "iostream" | "filesystem" | "format" | "ranges" | "future" | "random" => 1024 * K,
+        "string" | "map" | "set" | "unordered_map" | "unordered_set" | "functional" | "memory"
+        | "algorithm" | "sstream" | "fstream" | "thread" | "mutex" | "chrono" | "variant" => {
+            512 * K
+        }
+        name if !name.contains('.') => 128 * K,
+        _ => 0,
+    }
+}
+
+/// The directive lines of `source` in one pass over its bytes: a comment is a space (a line it
+/// spans goes on after it), a backslash-newline joins two lines, a string or character literal is
+/// kept whole.
+fn directive_lines(source: &str) -> Vec<String> {
+    let b = source.as_bytes();
+    let (mut out, mut line, mut i) = (Vec::new(), Vec::new(), 0);
+    while i < b.len() {
+        let rest = &b[i..];
+        i += match rest {
+            [b'\\', b'\n', ..] => 2,
+            [b'\\', b'\r', b'\n', ..] => 3,
+            [b'/', b'/', ..] => comment_end(rest),
+            [b'/', b'*', ..] => {
+                line.push(b' ');
+                let close = rest.windows(2).skip(2).position(|w| w == b"*/");
+                close.map_or(rest.len(), |p| p + 4)
+            }
+            [q @ (b'"' | b'\''), ..] => {
+                let end = literal_end(rest, *q);
+                line.extend_from_slice(&rest[..end]);
+                end
+            }
+            [b'\n', ..] => {
+                directive_line(&mut line, &mut out);
+                1
+            }
+            _ => {
+                line.push(rest[0]);
+                1
+            }
+        };
+    }
+    directive_line(&mut line, &mut out);
+    out
+}
+
+/// Where the line comment that starts `rest` ends: at a newline no backslash joins on.
+fn comment_end(rest: &[u8]) -> usize {
+    let mut end = 2;
+    while let Some(n) = rest[end..].iter().position(|&c| c == b'\n') {
+        let at = end + n;
+        if !rest[..at].ends_with(b"\\") && !rest[..at].ends_with(b"\\\r") {
+            return at;
+        }
+        end = at + 1;
+    }
+    rest.len()
+}
+
+/// The length of the literal quoted by `q` that starts `rest`: to its closing quote, or to the
+/// end of the line without one.
+fn literal_end(rest: &[u8], q: u8) -> usize {
+    let mut j = 1;
+    while j < rest.len() {
+        match rest[j] {
+            b'\\' => j += 2,
+            b'\n' => return j,
+            c if c == q => return j + 1,
+            _ => j += 1,
+        }
+    }
+    rest.len()
+}
+
+fn directive_line(line: &mut Vec<u8>, out: &mut Vec<String>) {
+    if line.trim_ascii_start().starts_with(b"#") {
+        out.push(String::from_utf8_lossy(line).into_owned());
+    }
+    line.clear();
 }
 
 fn is_skip_ident(ident: &str) -> bool {
@@ -110,7 +207,6 @@ impl Nesting {
 }
 
 fn scan_directives(source: &str, is_unit: bool, guard: &Option<Option<String>>) -> FileScan {
-    let joined = source.replace("\\\r\n", "").replace("\\\n", "");
     let mut scan = FileScan {
         size: source.len(),
         guard: guard.clone(),
@@ -124,7 +220,7 @@ fn scan_directives(source: &str, is_unit: bool, guard: &Option<Option<String>>) 
         (false, Some(None)) => 1,
         _ => 0,
     };
-    for line in lines(&joined).skip(skip_lines) {
+    for line in directive_lines(source).into_iter().skip(skip_lines) {
         let Some(d) = directive(&line) else { continue };
         let name = d.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap();
         let arg = d[name.len()..].trim_ascii();
@@ -242,7 +338,7 @@ impl GroupGraph {
         if self.uncond_deps.contains_key(h) {
             return;
         }
-        let scan = match scan_file(h, false, scope) {
+        let mut scan = match scan_file(h, false, scope) {
             Some(s) => s,
             None => {
                 self.uncond_deps.insert(h.to_path_buf(), Vec::new());
@@ -250,6 +346,10 @@ impl GroupGraph {
                 return;
             }
         };
+        scan.stl = (scan.uncond_local.iter())
+            .filter(|l| l.starts_with('<') && resolve_local(h, l, dirs, scope).is_none())
+            .map(|l| builtin_weight(l))
+            .sum();
         let u_deps = self.resolve_all(h, &scan.uncond_local, dirs, scope);
         let a_deps = self.resolve_all(h, &scan.all_local, dirs, scope);
         let next = a_deps.clone();
@@ -317,6 +417,11 @@ impl GroupGraph {
             }
         }
         vis
+    }
+
+    /// What `h` weighs in a PCH: its size and that of the standard headers it includes.
+    fn weight(&self, h: &Path) -> usize {
+        self.scans.get(h).map_or(0, |s| s.size + s.stl)
     }
 
     fn best_spelling(&self, h: &Path) -> Option<String> {
@@ -472,19 +577,44 @@ fn filter_unguarded_direct(
     pool
 }
 
-/// `pool` without the headers whose macros a file of the cluster outside the PCH defines,
-/// `#undef`s or tests; again until nothing more goes, as each header gone takes what only it
-/// included out of the PCH.
-fn filter_macro_isolated(
+/// Each unit's files, itself first, at the place it first reads them.
+fn unit_orders(
+    units: &[Unit],
+    matches: &[usize],
+    g: &GroupGraph,
+    dirs: &Dirs,
+    scope: &Scope,
+) -> Vec<HashMap<PathBuf, usize>> {
+    let order = |ui: usize| {
+        let p = scope.normalize(&units[ui].file);
+        let (mut seen, mut files) = (HashSet::from([p.clone()]), vec![p.clone()]);
+        let scan = g.scans.get(&p);
+        for inc in scan.into_iter().flat_map(|s| &s.all_local) {
+            if let Some(r) = resolve_local(&p, inc, dirs, scope) {
+                g.preorder(&r, &mut seen, &mut files);
+            }
+        }
+        files.into_iter().zip(0..).collect()
+    };
+    matches.iter().map(|&ui| order(ui)).collect()
+}
+
+/// `pool` without the headers whose macros a file of the cluster outside the PCH (and the base
+/// PCH's files `base`) defines, `#undef`s or tests before them; again until nothing more goes,
+/// as each header gone takes what only it included out of the PCH.
+fn filter_macro_isolated<'o>(
     mut pool: BTreeSet<PathBuf>,
+    base: &BTreeSet<PathBuf>,
     cluster_files: &HashSet<PathBuf>,
     g: &GroupGraph,
     macros: &MacroIndex,
+    order: &dyn Fn() -> &'o [HashMap<PathBuf, usize>],
 ) -> BTreeSet<PathBuf> {
     loop {
         let before = pool.len();
-        let cl = g.closure(&pool, true);
-        pool.retain(|h| macro_isolated(h, &cl, cluster_files, g, macros));
+        let mut cl = g.closure(&pool, true);
+        cl.extend(base.iter().cloned());
+        pool.retain(|h| macro_isolated(h, &cl, cluster_files, g, macros, order));
         if pool.len() == before {
             return pool;
         }
@@ -492,29 +622,31 @@ fn filter_macro_isolated(
 }
 
 /// Whether the macros `h` (with what it includes) tests are defined, and those it defines are
-/// tested, only inside `cl` or outside the cluster; command-line macros count when a cluster
-/// file `#undef`s or redefines them.
-fn macro_isolated(
+/// tested, only inside `cl`, outside the cluster, or in a header each unit reads after the file
+/// that tests or defines them (`order`), which sees them as before; command-line macros count when
+/// a cluster file `#undef`s or redefines them.
+fn macro_isolated<'o>(
     h: &Path,
     cl: &BTreeSet<PathBuf>,
     cluster_files: &HashSet<PathBuf>,
     g: &GroupGraph,
     macros: &MacroIndex,
+    order: &dyn Fn() -> &'o [HashMap<PathBuf, usize>],
 ) -> bool {
-    let inside = |files: &HashSet<PathBuf>| {
-        files
-            .iter()
-            .all(|f| !cluster_files.contains(f) || cl.contains(f))
+    // a unit reads itself first, so a unit file is never after
+    let after = |f: &PathBuf, x: &Path| {
+        (order().iter()).all(|o| o.get(f).is_none_or(|pf| o.get(x).is_some_and(|px| pf > px)))
+    };
+    let inside = |files: &HashSet<PathBuf>, x: &Path| {
+        (files.iter()).all(|f| !cluster_files.contains(f) || cl.contains(f) || after(f, x))
     };
     let h_cl = g.closure(&BTreeSet::from([h.to_path_buf()]), true);
-    h_cl.iter().filter_map(|x| g.scans.get(x)).all(|s| {
-        s.tested
-            .iter()
-            .all(|m| macros.definers.get(m).is_none_or(inside))
-            && s.defines
-                .iter()
-                .all(|m| macros.testers.get(m).is_none_or(inside))
-    })
+    h_cl.iter()
+        .filter_map(|x| Some((x, g.scans.get(x)?)))
+        .all(|(x, s)| {
+            (s.tested.iter()).all(|m| macros.definers.get(m).is_none_or(|fs| inside(fs, x)))
+                && (s.defines.iter()).all(|m| macros.testers.get(m).is_none_or(|fs| inside(fs, x)))
+        })
 }
 
 #[derive(Clone)]
@@ -683,12 +815,14 @@ fn agglomerate(
     out
 }
 
+/// The cluster PCHs for the units `indices`, on the PCH of the files `base` when there is one.
 pub(super) fn select_clusters(
     units: &[Unit],
     indices: &[usize],
     dirs: &[PathBuf],
     args: &[String],
     scope: &Scope,
+    base: &BTreeSet<PathBuf>,
 ) -> Vec<ClusterPlan> {
     if indices.len() < MIN_CLUSTER_UNITS {
         return Vec::new();
@@ -708,17 +842,14 @@ pub(super) fn select_clusters(
     let structural: BTreeSet<PathBuf> = g
         .all_headers
         .iter()
-        .filter(|h| is_header_structurally_safe(h, &g, dirs, scope))
+        .filter(|h| !base.contains(*h) && is_header_structurally_safe(h, &g, dirs, scope))
         .cloned()
         .collect();
     if structural.is_empty() {
         return Vec::new();
     }
     let headers: Vec<PathBuf> = structural.iter().cloned().collect();
-    let weights: Vec<usize> = headers
-        .iter()
-        .map(|h| g.scans.get(h).map_or(0, |s| s.size))
-        .collect();
+    let weights: Vec<usize> = headers.iter().map(|h| g.weight(h)).collect();
     let raw_clusters = agglomerate(&g.eligible_tus, &headers, &weights);
     let mut plans = Vec::new();
     for (_, matches, h_idxs) in raw_clusters {
@@ -726,11 +857,14 @@ pub(super) fn select_clusters(
         let (c_direct, c_order) = cluster_scope(units, &matches, &g, dirs, scope);
         let c_files: HashSet<PathBuf> = c_order.iter().cloned().collect();
         let priv_ok = filter_unguarded_direct(cluster_set, &c_direct, &g);
-        let isolated = filter_macro_isolated(priv_ok, &c_files, &g, &macros);
-        let kept_bytes: usize = isolated
-            .iter()
-            .map(|h| g.scans.get(h).map_or(0, |s| s.size))
-            .sum();
+        let orders = OnceCell::new();
+        let order = || {
+            orders
+                .get_or_init(|| unit_orders(units, &matches, &g, dirs, scope))
+                .as_slice()
+        };
+        let isolated = filter_macro_isolated(priv_ok, base, &c_files, &g, &macros, &order);
+        let kept_bytes: usize = isolated.iter().map(|h| g.weight(h)).sum();
         if kept_bytes < MIN_CLUSTER_BYTES {
             continue;
         }
@@ -738,7 +872,7 @@ pub(super) fn select_clusters(
             continue;
         };
         plans.push(ClusterPlan { text, matches });
-        if plans.len() == MAX_CLUSTERS {
+        if plans.len() == max_clusters(indices.len()) {
             break;
         }
     }

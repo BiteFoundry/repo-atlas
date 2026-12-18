@@ -2,6 +2,7 @@
 //! and Clang `-ivfsoverlay` support (`--overlay`) — owned by Track S2.
 use anyhow::{Context, bail};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -196,18 +197,21 @@ impl Drop for OverlayVfs {
 
 /// Resolves `path` through `overlay` when `path` lies under `root` and an overlaid file exists.
 pub fn resolve_disk_path(root: &Path, overlay: Option<&Path>, path: &Path) -> PathBuf {
-    let Some(ov) = overlay else {
-        return path.to_path_buf();
-    };
-    if let Some(rel) = crate::paths::relative_to(root, path)
+    disk_path(root, overlay, path).into_owned()
+}
+
+/// The same, `path` itself not copied when the overlay has no file for it.
+pub(crate) fn disk_path<'p>(root: &Path, overlay: Option<&Path>, path: &'p Path) -> Cow<'p, Path> {
+    if let Some(ov) = overlay
+        && let Some(rel) = crate::paths::relative_to(root, path)
         && !rel.is_empty()
     {
         let cand = ov.join(&rel);
         if cand.is_file() {
-            return cand;
+            return Cow::Owned(cand);
         }
     }
-    path.to_path_buf()
+    Cow::Borrowed(path)
 }
 
 /// Resolves a repo-relative (or `@label/...` external include-root) path to its disk file.

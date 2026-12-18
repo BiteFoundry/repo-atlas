@@ -44,8 +44,9 @@ fn callers<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Callers<'t> {
     for (unit, tu) in ix.units(tus) {
         let target = ix.g.unit_targets.get(unit).copied().flatten();
         for c in &tu.indirect.calls {
+            let owner = tu.indirect.owner(c.owner);
             if !seen.insert((
-                &c.owner,
+                owner,
                 c.usr.as_str(),
                 [c.dynamic, c.fwd],
                 [c.obj.as_deref(), c.obj_t.as_deref()],
@@ -53,7 +54,7 @@ fn callers<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Callers<'t> {
             )) {
                 continue;
             }
-            let Some(from) = ix.owner(&c.owner, unit) else {
+            let Some(from) = ix.owner(owner, unit) else {
                 continue;
             };
             for t in ix.targets(&c.usr, c.dynamic, Some(from), unit) {
@@ -175,17 +176,22 @@ pub(super) fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usi
     keys.sort_unstable();
     for i in keys {
         let u = &q[&i];
-        for p in &u.push {
-            for c in wakes.get(&i).into_iter().flatten() {
-                for s in lift(&callers, i, p.t.clone(), p.params, 3) {
-                    send.entry((p.q.clone(), c.clone())).or_default().push(s);
+        // what a use is lifted to is the same for each condition variable
+        if let Some(cs) = wakes.get(&i).filter(|cs| !cs.is_empty()) {
+            for p in &u.push {
+                let senders = lift(&callers, i, p.t.clone(), p.params, 3);
+                for c in cs {
+                    let to = send.entry((p.q.clone(), c.clone())).or_default();
+                    to.extend(senders.iter().cloned());
                 }
             }
         }
-        for p in &u.pop {
-            for c in waits.get(&i).into_iter().flatten() {
-                for r in lift(&callers, i, p.t.clone(), u.returns, 1) {
-                    recv.entry((p.q.clone(), c.clone())).or_default().push(r);
+        if let Some(cs) = waits.get(&i).filter(|cs| !cs.is_empty()) {
+            for p in &u.pop {
+                let receivers = lift(&callers, i, p.t.clone(), u.returns, 1);
+                for c in cs {
+                    let to = recv.entry((p.q.clone(), c.clone())).or_default();
+                    to.extend(receivers.iter().cloned());
                 }
             }
         }

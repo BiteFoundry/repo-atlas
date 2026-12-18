@@ -1,11 +1,12 @@
 use super::{
     Entry, Syntax, Target,
-    args::{compiler_syntax, strip_wrappers},
+    args::{Output, compiler_syntax, output_option, strip_wrappers},
     command_syntax, expand_response_files, file_api_targets, is_msvc, msvc_to_clang, split_command,
     split_windows,
 };
 use crate::parse::Unit;
 use anyhow::{Context, bail};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -202,19 +203,16 @@ pub fn read_with_options(
 
 /// What decides the code a command compiles: its folder, its options other than the output files,
 /// and the macros its `-D` and `-U` options leave defined, read in order.
-fn configuration(u: &Unit) -> (&Path, Vec<&str>, BTreeMap<&str, &str>) {
+fn configuration(u: &Unit) -> (&Path, Vec<Cow<'_, str>>, BTreeMap<&str, &str>) {
     let (mut options, mut macros) = (Vec::new(), BTreeMap::new());
     let mut it = u.args.iter().map(String::as_str);
     while let Some(a) = it.next() {
-        if matches!(a, "-o" | "-MF" | "-MT" | "-MQ") {
-            it.next();
-            continue;
-        }
-        if matches!(a, "-MD" | "-MMD") || a.starts_with("-o") {
-            continue;
-        }
         let Some(flag @ ("-D" | "-U")) = a.get(..2) else {
-            options.push(a);
+            match output_option(a) {
+                Output::No(a) => options.push(a),
+                Output::Alone => {}
+                Output::WithNext => drop(it.next()),
+            }
             continue;
         };
         let name = match &a[2..] {
@@ -292,11 +290,11 @@ pub(super) fn export_pair(s: &Unit, d: &Unit, targets: &[Target]) -> bool {
         (configuration(s), configuration(d));
     let same_options = s_options
         .iter()
-        .copied()
+        .map(|a| &**a)
         .filter(|&a| !matches!(a, "-fPIC" | "-fpic"))
         .eq(d_options
             .iter()
-            .copied()
+            .map(|a| &**a)
             .filter(|&a| !matches!(a, "-fPIC" | "-fpic")));
     if s_dir != d_dir || !same_options {
         return false;

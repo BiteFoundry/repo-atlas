@@ -1,12 +1,12 @@
 use super::{Facts, Slot, THIS, facts::Method};
 use crate::indirect::{std_class, std_name};
+use crate::parse::file_cache::{FileCache, TuCache};
 use crate::parse::{Scope, origin};
 use clang::{
     Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, TemplateArgument, Type,
     TypeKind as T,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shape {
@@ -25,7 +25,8 @@ pub(crate) struct Collect<'a, 'tu> {
     pub(super) closed: HashSet<String>,
     built: HashMap<Entity<'tu>, u64>,
     // A file's path relative to the repository; None outside it.
-    files: HashMap<PathBuf, Option<String>>,
+    files: FileCache,
+    pub(super) names: TuCache<'tu>,
 }
 
 impl<'a, 'tu> Collect<'a, 'tu> {
@@ -36,7 +37,8 @@ impl<'a, 'tu> Collect<'a, 'tu> {
             classes: HashMap::new(),
             closed: HashSet::new(),
             built: HashMap::new(),
-            files: HashMap::new(),
+            files: FileCache::default(),
+            names: TuCache::default(),
         }
     }
 }
@@ -102,11 +104,11 @@ impl<'tu> Collect<'_, 'tu> {
     fn relative(&mut self, d: Entity) -> Option<Option<String>> {
         let file = d.get_location()?.get_file_location().file?;
         let scope = self.scope;
-        let rel = self
-            .files
-            .entry(file.get_path())
-            .or_insert_with_key(|p| scope.relative(p));
-        Some(rel.clone())
+        Some(
+            self.files
+                .get(file, |p| scope.relative(p))
+                .map(str::to_owned),
+        )
     }
 
     pub(super) fn public_api(&mut self, e: Entity) -> bool {
@@ -338,19 +340,20 @@ impl<'tu> Collect<'_, 'tu> {
             E::VarDecl if e.is_definition() => e.get_type(),
             E::NewExpr => e.get_type().and_then(|t| t.get_pointee_type()),
             E::CallExpr => e.get_reference().and_then(|r| {
-                let std = std_name(&r);
+                let std = self.names.std_name(r);
+                let named = std.is_some();
+                let make = std.is_some_and(|s| {
+                    matches!(s, "make_unique" | "make_shared" | "allocate_shared")
+                });
                 if r.get_kind() == E::Constructor {
                     e.get_type()
-                } else if std
-                    .as_deref()
-                    .is_some_and(|s| matches!(s, "make_unique" | "make_shared" | "allocate_shared"))
-                {
+                } else if make {
                     e.get_type()?
                         .get_template_argument_types()?
                         .into_iter()
                         .next()?
                 } else {
-                    self.factory_types(e, r, std.is_none(), &mut factory);
+                    self.factory_types(e, r, !named, &mut factory);
                     None
                 }
             }),
@@ -467,7 +470,7 @@ impl<'tu> Collect<'_, 'tu> {
         if let Some(class) = self.class(decl) {
             return Some((Shape::Value, class));
         }
-        let shape = match std_class(t)?.as_str() {
+        let shape = match self.names.std_class(t)? {
             "unique_ptr" | "shared_ptr" | "weak_ptr" => Shape::Handle,
             "vector" => Shape::Vector,
             _ => return None,

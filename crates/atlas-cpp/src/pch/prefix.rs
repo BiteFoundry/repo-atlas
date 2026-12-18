@@ -221,19 +221,31 @@ fn preorder_chain(
     out
 }
 
+/// Whether `<x.h>` names a header of the project through the `-I` folders `angled`.
+fn angled_project(name: &str, angled: &[PathBuf], scope: &Scope) -> bool {
+    let inner = &name[1..name.len() - 1];
+    (angled.iter().map(|d| d.join(inner)))
+        .find(|p| scope.exists(p))
+        .is_some_and(|p| super::is_in_scope(&p, scope))
+}
+
+/// A run of leading includes shared by enough units, up to a project header: one spelled
+/// `"x.h"`, or `<x.h>` found in a `-I` folder of the project (`angled`).
 fn select_verbatim(
     units: &[Unit],
     indices: &[usize],
     dirs: &[PathBuf],
+    angled: &[PathBuf],
     scope: &Scope,
 ) -> Option<PrefixMatch> {
+    let project = |h: &Header| h.0 || angled_project(&h.1, angled, scope);
     let sequences: Vec<_> = indices
         .iter()
         .map(|&i| leading_includes(&units[i].file, scope))
         .collect();
     let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     for (&i, seq) in indices.iter().zip(&sequences) {
-        if let Some(first) = seq.iter().position(|h| h.0) {
+        if let Some(first) = seq.iter().position(project) {
             for len in first + 1..=seq.len() {
                 groups.entry(&seq[..len]).or_default().push(i);
             }
@@ -246,8 +258,10 @@ fn select_verbatim(
         .collect();
     prefixes.sort_by_key(|(seq, m)| std::cmp::Reverse((seq.len(), m.len())));
     let (seq, matches) = prefixes.into_iter().find(|(seq, matches)| {
-        seq.iter()
-            .all(|(quoted, h)| !quoted || valid_header(h, units, matches, dirs, scope))
+        seq.iter().all(|h| {
+            let searched = if h.0 { dirs } else { angled };
+            !project(h) || valid_header(&h.1, units, matches, searched, scope)
+        })
     })?;
     let text = seq.iter().map(|(_, h)| format!("#include {h}\n")).collect();
     Some(PrefixMatch {
@@ -255,6 +269,25 @@ fn select_verbatim(
         matches,
         wrappers: HashMap::new(),
     })
+}
+
+/// Whether unit `i`'s leading includes start with those of `text` (a stored prefix PCH's), each
+/// `"x.h"` the header the unit reads.
+pub(super) fn leads_with(
+    units: &[Unit],
+    i: usize,
+    text: &str,
+    dirs: &[PathBuf],
+    scope: &Scope,
+) -> bool {
+    let seq = leading_includes(&units[i].file, scope);
+    let want: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("#include "))
+        .collect();
+    want.len() <= seq.len()
+        && (seq.iter().zip(&want))
+            .all(|(h, w)| h.1 == *w && (!h.0 || valid_header(&h.1, units, &[i], dirs, scope)))
 }
 
 fn select_recursive(
@@ -339,8 +372,9 @@ pub(super) fn select_leading_prefix(
     units: &[Unit],
     indices: &[usize],
     dirs: &[PathBuf],
+    angled: &[PathBuf],
     scope: &Scope,
 ) -> Option<PrefixMatch> {
-    select_verbatim(units, indices, dirs, scope)
+    select_verbatim(units, indices, dirs, angled, scope)
         .or_else(|| select_recursive(units, indices, dirs, scope))
 }

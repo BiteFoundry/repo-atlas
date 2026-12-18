@@ -172,7 +172,7 @@ pub(super) struct BuildArgs {
     #[arg(long)]
     pub(super) statechart: Option<PathBuf>,
     /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
-    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard"])]
+    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard", "shard_by", "pch_warm"])]
     pub(super) data: Option<PathBuf>,
     /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 16까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -195,9 +195,15 @@ pub(super) struct BuildArgs {
     /// 함수 본문 `code`를 제거하고 `signature`·`metrics`·`hash`만 저장한다
     #[arg(long)]
     pub(super) no_code: bool,
-    /// C/C++ 번역 단위 중 `i % N == K` 조각만 `--cache-dir`에 파싱·저장하고 종료한다
+    /// C/C++ 번역 단위 중 K번째 조각(기본 `i % N == K`, --shard-by)만 `--cache-dir`에 파싱·저장하고 종료한다
     #[arg(long, value_name = "K/N")]
     pub(super) shard: Option<String>,
+    /// --shard의 조각 나누기: mod(기본, `i % N == K`), group(같은 타깃들이 컴파일하는 번역 단위를 한 조각에. 큰 그룹부터 단위가 가장 적은 조각에, 한 조각 몫보다 큰 그룹은 잘라서)
+    #[arg(long, value_parser = ["mod", "group"], requires = "shard")]
+    pub(super) shard_by: Option<String>,
+    /// C/C++: 번역 단위는 파싱하지 않고 전체 빌드가 만들 영구 PCH만 `--cache-dir` 옆(<cache-dir>-pch)에 빌드·저장하고 종료한다. 같은 캐시의 --shard 빌드는 이 PCH를 다시 쓰고, 샤드의 단위들이 전체와 다른 헤더 조합을 고를 때만 그 PCH를 새로 빌드한다
+    #[arg(long, conflicts_with = "shard")]
+    pub(super) pch_warm: bool,
     #[command(flatten)]
     pub(super) cpp: CppArgs,
 }

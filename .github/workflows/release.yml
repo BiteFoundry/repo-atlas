@@ -97,6 +97,18 @@ jobs:
         run: |
           node scripts/verify-glibc.mjs "target/$TARGET/release/repo-atlas" --max 2.28
           node scripts/verify-glibc.mjs "target/$TARGET/release/atlas-harness" --max 2.28
+      - name: Verify repo-atlas exports malloc and free (mimalloc override)
+        if: matrix.zigbuild
+        run: |
+          # defined dynamic symbols; readelf reads the ELF of either architecture
+          bin="target/$TARGET/release/repo-atlas"
+          syms=$(readelf -W --dyn-syms "$bin" | awk '$7 != "UND" { sub(/@.*/, "", $8); print $8 }')
+          for sym in malloc free; do
+            if ! grep -qx "$sym" <<<"$syms"; then
+              echo "::error::$bin does not export $sym, so libclang would not allocate through mimalloc"
+              exit 1
+            fi
+          done
       - name: Smoke test binaries on AlmaLinux 8 container
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
@@ -110,6 +122,14 @@ jobs:
               /work/atlas-harness --help >/dev/null
               /work/repo-atlas build /fixture --out /tmp/go-core.json
               /work/repo-atlas validate /tmp/go-core.json
+              # dlopen of the distribution libclang under the mimalloc override, in cpp-worker
+              dnf -q install -y --setopt=install_weak_deps=False --setopt=tsflags=nodocs clang-libs
+              export LIBCLANG_PATH=$(ls /usr/lib64/libclang.so.* | head -n 1)
+              mkdir /tmp/c
+              printf "static int add(int a, int b) { return a + b; }\nint main(void) { return add(1, 2); }\n" > /tmp/c/main.c
+              printf "[{\"directory\": \"/tmp/c\", \"file\": \"main.c\", \"arguments\": [\"cc\", \"-c\", \"main.c\"]}]\n" > /tmp/c/compile_commands.json
+              /work/repo-atlas build /tmp/c --lang c --out /tmp/c.json
+              /work/repo-atlas validate /tmp/c.json
             '
       - name: Verify binary architecture
         run: |

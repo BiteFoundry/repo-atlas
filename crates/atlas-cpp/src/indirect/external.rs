@@ -219,6 +219,7 @@ impl Collect<'_> {
             self.out.outside.push(line);
             return;
         }
+        let owner = self.intern_owner(owner);
         self.out.sites.push(Site {
             owner,
             at,

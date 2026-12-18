@@ -433,11 +433,13 @@ fn bind_dispatches(tu: &mut Tu, u: usize, rows: &Rows, origins: &Origins) {
             Fact::Row { .. } => None,
         })
         .collect();
+    let owners = &tu.indirect.owners;
     for (site_idx, site) in tu.indirect.sites.iter_mut().enumerate() {
         if site.kind != SiteKind::Dyn {
             continue;
         }
-        let Some((field, via, guard)) = dispatches.get(&(site.owner.usr.as_str(), site.at)) else {
+        let owner_usr = owners[site.owner as usize].usr.as_str();
+        let Some((field, via, guard)) = dispatches.get(&(owner_usr, site.at)) else {
             continue;
         };
         let Some(entries) = rows.get(field) else {

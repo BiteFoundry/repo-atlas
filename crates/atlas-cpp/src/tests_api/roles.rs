@@ -1,33 +1,47 @@
-use super::{Case, Input, ProjectTarget, Report, Role};
+use super::{Case, Input, Project, ProjectTarget, Report, Role};
+use crate::Targets;
 use crate::parse::FnKind;
 use std::collections::{HashMap, HashSet};
 
 /// The CMake File API's target with the name of each target.
-fn project_targets<'a>(i: &Input<'a>) -> Vec<Option<&'a ProjectTarget>> {
+fn project_targets<'a>(project: &'a Project, targets: &Targets) -> Vec<Option<&'a ProjectTarget>> {
     let mut by_name: HashMap<&str, &'a ProjectTarget> = HashMap::new();
-    for p in &i.project.targets {
+    for p in &project.targets {
         by_name.entry(p.name.as_str()).or_insert(p);
     }
-    (i.targets.list.iter())
+    (targets.list.iter())
         .map(|t| by_name.get(t.name.as_str()).copied())
         .collect()
 }
 
-fn test_owners(i: &Input, cases: &[Case]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
-    let ntargets = i.targets.list.len();
-    let mut has_cases = vec![false; ntargets];
+fn case_owners(i: &Input, cases: &[Case]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    let mut has_cases = vec![false; i.targets.list.len()];
     for c in cases {
         has_cases[i.target_of[c.starts[0]]] = true;
     }
-    let project = project_targets(i);
-    let programs: HashSet<_> = i.project.ctests.iter().map(|c| &c.program).collect();
+    let (test_target, test_owner) = test_owners(i.project, i.targets, &has_cases, false);
+    (has_cases, test_target, test_owner)
+}
+
+/// The test programs, and the targets only tests compile, of the targets `has_cases` says have
+/// framework tests. With `installed_only`, before the parse finds them: a library counts as the
+/// tests' only when a target is installed, so that what the parse finds then takes in all of it.
+fn test_owners(
+    project: &Project,
+    targets: &Targets,
+    has_cases: &[bool],
+    installed_only: bool,
+) -> (Vec<bool>, Vec<bool>) {
+    let ntargets = targets.list.len();
+    let by_target = project_targets(project, targets);
+    let programs: HashSet<_> = project.ctests.iter().map(|c| &c.program).collect();
     let run_by_ctest =
-        |t: usize| project[t].is_some_and(|p| p.artifacts.iter().any(|a| programs.contains(a)));
-    let installed = |t: usize| project[t].is_some_and(|p| p.installed);
+        |t: usize| by_target[t].is_some_and(|p| p.artifacts.iter().any(|a| programs.contains(a)));
+    let installed = |t: usize| by_target[t].is_some_and(|p| p.installed);
     let test_target: Vec<bool> = (0..ntargets)
         .map(|t| {
-            i.project.file_api
-                && i.targets.list[t].executable
+            project.file_api
+                && targets.list[t].executable
                 && !installed(t)
                 && (has_cases[t] || run_by_ctest(t))
         })
@@ -35,22 +49,38 @@ fn test_owners(i: &Input, cases: &[Case]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     // A library only tests link (C-1): not installed, in a test program's link closure and in no
     // installed target's or other program's. With neither of those, the library is what the
     // repository makes, unless its own files hold tests.
-    let linked = i.targets.linked();
+    let linked = targets.linked();
     let links = |from: usize, t: usize| linked.get(from).is_some_and(|l| l.contains(&t));
-    let product = |t: usize| installed(t) || (i.targets.list[t].executable && !test_target[t]);
-    let has_product = (0..ntargets).any(product);
+    let product = |t: usize| installed(t) || (targets.list[t].executable && !test_target[t]);
+    let has_product = if installed_only {
+        (0..ntargets).any(installed)
+    } else {
+        (0..ntargets).any(product)
+    };
     let test_owner: Vec<bool> = (0..ntargets)
         .map(|t| {
             test_target[t]
-                || (i.project.file_api
-                    && !i.targets.list[t].executable
+                || (project.file_api
+                    && !targets.list[t].executable
                     && !installed(t)
                     && (has_cases[t] || has_product)
                     && (0..ntargets).any(|e| test_target[e] && links(e, t))
                     && !(0..ntargets).any(|p| product(p) && links(p, t)))
         })
         .collect();
-    (has_cases, test_target, test_owner)
+    (test_target, test_owner)
+}
+
+impl Project {
+    /// The units whose IR no build keeps, known before the parse: those only the programs ctest
+    /// runs, and the libraries only they link, compile. [`find_roles`] finds each a test unit.
+    pub(crate) fn ir_skip_units(&self, targets: &Targets, unit_owners: &[Vec<usize>]) -> Vec<bool> {
+        let none = vec![false; targets.list.len()];
+        let (_, test_owner) = test_owners(self, targets, &none, true);
+        (unit_owners.iter())
+            .map(|owners| !owners.is_empty() && owners.iter().all(|&o| test_owner[o]))
+            .collect()
+    }
 }
 
 /// Test programs (executables not installed that have tests or that ctest runs; without the
@@ -65,7 +95,7 @@ pub(super) fn find_roles(
 ) -> (Vec<Role>, Vec<bool>, Vec<bool>) {
     let m = i.merged;
     let ntargets = i.targets.list.len();
-    let (has_cases, test_target, test_owner) = test_owners(i, cases);
+    let (has_cases, test_target, test_owner) = case_owners(i, cases);
     let body_units: HashSet<usize> = bodies
         .iter()
         .flat_map(|&b| m[b].units.iter().copied())
@@ -113,7 +143,10 @@ pub(super) fn ctest_cases(i: &Input, has_cases: &[bool], roles: &[Role], cases: 
         }
     }
     let mut made_by = HashMap::new();
-    for (t, p) in project_targets(i).into_iter().enumerate() {
+    for (t, p) in project_targets(i.project, i.targets)
+        .into_iter()
+        .enumerate()
+    {
         for a in p.iter().flat_map(|p| &p.artifacts) {
             made_by.entry(a).or_insert(t);
         }
@@ -132,5 +165,64 @@ pub(super) fn ctest_cases(i: &Input, has_cases: &[bool], roles: &[Role], cases: 
             starts: vec![main],
             direct: (roles[main] == Role::Graph).then_some(main),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compdb;
+    use crate::tests_api::CTest;
+
+    #[test]
+    fn ir_skipped_before_the_parse_is_what_the_parse_finds_test_units() {
+        let target = |name: &str, executable, links: &[&str]| compdb::Target {
+            name: name.into(),
+            executable,
+            id: name.into(),
+            links: links.iter().map(|l| l.to_string()).collect(),
+            ..Default::default()
+        };
+        let list = vec![
+            target("t", true, &["lib"]),
+            target("lib", false, &[]),
+            target("app", true, &[]),
+        ];
+        let by_file = HashMap::new();
+        let (from_cmake, from) = (true, "cmake");
+        let targets = Targets {
+            list,
+            from_cmake,
+            from,
+            by_file,
+        };
+        let made = |name: &str| ProjectTarget {
+            name: name.into(),
+            executable: name != "lib",
+            installed: false,
+            artifacts: vec![format!("/b/{name}").into()],
+        };
+        let ctests = vec![CTest {
+            name: "t".into(),
+            program: "/b/t".into(),
+        }];
+        let mut project = Project {
+            file_api: true,
+            targets: ["t", "lib", "app"].map(made).into(),
+            ctests,
+            ..Project::default()
+        };
+        let owners = [vec![0], vec![1], vec![2], vec![0, 2]];
+        // nothing installed: the library may be what the repository makes
+        assert_eq!(
+            project.ir_skip_units(&targets, &owners),
+            [true, false, false, false]
+        );
+        project.targets[2].installed = true;
+        let skip = project.ir_skip_units(&targets, &owners);
+        assert_eq!(skip, [true, true, false, false]);
+        let (_, after) = test_owners(&project, &targets, &[false; 3], false);
+        let found = |u: usize| owners[u].iter().all(|&o| after[o]);
+        assert!((0..owners.len()).all(|u| !skip[u] || found(u)));
     }
 }

@@ -50,20 +50,7 @@ impl SharedFileApi {
     /// None when there is no reply, or no configuration in its code model.
     pub(crate) fn read(build: &Path) -> anyhow::Result<Option<Self>> {
         let reply = build.join(".cmake/api/v1/reply");
-        let Ok(list) = std::fs::read_dir(&reply) else {
-            return Ok(None);
-        };
-        // the newest index file names the current reply
-        let mut index: Vec<PathBuf> = list
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("index-") && n.ends_with(".json"))
-            })
-            .collect();
-        index.sort();
-        let Some(index) = index.pop() else {
+        let Some(index) = newest_index(&reply) else {
             return Ok(None);
         };
         let ix = read_json(&index)?;
@@ -113,7 +100,19 @@ impl SharedFileApi {
     }
 }
 
-fn read_json(p: &Path) -> anyhow::Result<Value> {
+/// The newest index file of a reply folder, which names the current reply.
+pub(super) fn newest_index(reply: &Path) -> Option<PathBuf> {
+    let list = std::fs::read_dir(reply).ok()?;
+    (list.filter_map(|e| e.ok().map(|e| e.path())))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("index-") && n.ends_with(".json"))
+        })
+        .max()
+}
+
+pub(super) fn read_json(p: &Path) -> anyhow::Result<Value> {
     let t = std::fs::read_to_string(p).with_context(|| format!("{} 읽기 실패", p.display()))?;
     serde_json::from_str(&t).with_context(|| format!("{} 형식 오류", p.display()))
 }

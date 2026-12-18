@@ -1,11 +1,11 @@
 //! CPython registrations, pybind11 bindings, C exports and embedded Python calls.
+use crate::parse::file_cache::FileCache;
 use crate::parse::{Scope, Tu, is_container, is_function, member_base, origin, visit_decls};
 use crate::tables::{string_value, strip, table_of};
 use atlas_model::schema::Function;
 use clang::{Entity, EntityKind as K, EntityVisitResult as Visit, Linkage, Type, Visibility};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Facts {
@@ -13,9 +13,9 @@ pub struct Facts {
     pub pybind_defs: Vec<RawPybindDef>,
     pub c_exports: Vec<RawCExport>,
     pub embeds: Vec<RawPyEmbed>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub extern_methods: Vec<RawExternMethods>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub module_passes: Vec<RawModulePass>,
 }
 
@@ -60,7 +60,7 @@ pub struct RawPybindDef {
     pub line: u32,
     /// made on the module parameter of this helper (`void bind_sub(py::module_& m)`), whose
     /// modules are the ones `pybind11_init_*` functions pass down to it; `module` is empty
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub helper: Option<String>,
 }
 
@@ -137,7 +137,7 @@ pub struct PyEmbed {
 pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
     let mut reader = Reader {
         scope,
-        files: HashMap::new(),
+        files: FileCache::default(),
         facts: Facts::default(),
         modules: Vec::new(),
         types: Vec::new(),
@@ -154,7 +154,7 @@ pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
 
 struct Reader<'scope, 'tu> {
     scope: &'scope Scope,
-    files: HashMap<PathBuf, Option<String>>,
+    files: FileCache,
     facts: Facts,
     modules: Vec<Entity<'tu>>,
     types: Vec<Entity<'tu>>,
@@ -203,11 +203,7 @@ impl<'tu> Reader<'_, 'tu> {
     }
 
     fn file_ref(&mut self, e: Entity) -> Option<&str> {
-        let path = e.get_location()?.get_expansion_location().file?.get_path();
-        self.files
-            .entry(path)
-            .or_insert_with_key(|p| self.scope.shown(p))
-            .as_deref()
+        self.files.shown(self.scope, &e)
     }
 
     fn methods(&mut self, module: &str, class: Option<&str>, methods: Entity) {

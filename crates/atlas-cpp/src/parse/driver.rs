@@ -158,9 +158,14 @@ pub(super) fn includes(
     let mut roots = vec![unit.file.clone()];
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if (a == "-include" || a == "-imacros")
-            && let Some(f) = it.next()
-        {
+        let file = match a.as_str() {
+            "-include" | "-imacros" => it.next().map(String::as_str),
+            _ if a.starts_with("-include-pch") => None,
+            _ => a
+                .strip_prefix("-include")
+                .or_else(|| a.strip_prefix("-imacros")),
+        };
+        if let Some(f) = file {
             roots.push(absolute(&unit.dir, f).into());
         }
     }

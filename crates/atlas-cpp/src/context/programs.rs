@@ -1,4 +1,5 @@
 use super::*;
+use atlas_model::fx::FxIndexSet;
 
 type Job = (usize, Vec<usize>, bool);
 type Cuts = (usize, Nodes, Nodes);
@@ -70,7 +71,7 @@ impl<'a> Programs<'a> {
                 .insert_full((usize::MAX, Nodes::new(), Nodes::new()))
                 .0
         });
-        let test_pids = test_programs(graph, &owners.all_owners, &by_id, tests, &mut programs);
+        let test_pids = test_programs(graph, owners, &by_id, tests, (&mut programs, jobs));
         Self {
             programs,
             mains,
@@ -180,17 +181,16 @@ fn solve_program(
             }
         });
     }
-    let foreign = |v: usize| {
-        let of = &owners[v];
-        !of.is_empty()
-            && if *lib {
-                of.iter().all(executable)
-            } else {
-                !of.iter().any(|t| linked.contains(t))
-            }
+    let outside = if *lib {
+        (owners.iter())
+            .map(|of| !of.is_empty() && of.iter().all(executable))
+            .collect()
+    } else {
+        ownership.outside(&linked, false)
     };
+    let foreign = |v: usize| outside[v];
     // Without a main for each executable, what its handler makes is unknown.
-    let mut made = BTreeSet::new();
+    let mut made = Nodes::new();
     if let Some(seeds) = seeds {
         let queue = initializers(seeds, graph, ownership, &linked, &foreign, &mut made);
         propagate(graph, ownership, &foreign, &mut made, queue);
@@ -204,7 +204,7 @@ fn solve_program(
     let mut denied = Nodes::new();
     let mut sensitive = Vec::new();
     for (i, &(u, v)) in pairs.iter().enumerate() {
-        let unmade = seeds.is_some() && classes[i].is_some_and(|c| !made.contains(c));
+        let unmade = seeds.is_some() && classes[i].is_some_and(|c| !made.contains(&c));
         if !foreign(u) && (foreign(v) || unmade) {
             denied.insert(i);
             sensitive.push(u);
@@ -225,7 +225,7 @@ fn initializers<'a>(
     ownership: &Owners<'a>,
     linked: &Nodes,
     foreign: &impl Fn(usize) -> bool,
-    made: &mut BTreeSet<&'a String>,
+    made: &mut Nodes,
 ) -> Vec<Entry<'a>> {
     let Owners {
         tus,
@@ -239,7 +239,8 @@ fn initializers<'a>(
     for (i, tu) in tus.iter().enumerate() {
         let owners = &graph.p.unit_owners[i];
         if prod(i) && (owners.is_empty() || owners.iter().any(|t| linked.contains(t))) {
-            expand(made, tu.poly.made_in(""), |u, q| ownership.children(u, q));
+            let first = ownership.made_first[i].iter().copied();
+            expand(made, first, |u, q| ownership.children(u, q));
             // what namespace-scope initializers and constructor attributes run first
             let init = tu
                 .poly
@@ -261,7 +262,7 @@ fn propagate<'a>(
     graph: &Graph<'a>,
     ownership: &Owners<'a>,
     foreign: &impl Fn(usize) -> bool,
-    made: &mut BTreeSet<&'a String>,
+    made: &mut Nodes,
     mut queue: Vec<Entry<'a>>,
 ) {
     let Graph {
@@ -279,7 +280,7 @@ fn propagate<'a>(
         }
         expand(made, makers[u].iter().copied(), |c, stack| {
             ownership.children(c, stack);
-            if let Some(ready) = waiting.remove(c) {
+            if let Some(ready) = waiting.remove(&c) {
                 queue.extend(ready);
             }
         });
@@ -287,12 +288,11 @@ fn propagate<'a>(
             if foreign(pairs[i].1) {
                 continue;
             }
-            let dest = graph.entries(i, recv, tpl);
-            if let Some(c) = classes[i].filter(|c| !made.contains(c)) {
-                waiting.entry(c).or_default().extend(dest);
-            } else {
-                queue.extend(dest);
-            }
+            let dest = match classes[i].filter(|c| !made.contains(c)) {
+                Some(c) => waiting.entry(c).or_default(),
+                None => &mut queue,
+            };
+            graph.visit_entries(i, recv, tpl, |e| dest.push(e));
         }
     }
 }
@@ -301,10 +301,10 @@ fn propagate<'a>(
 // that cut the same edges share one.
 fn test_programs<'a>(
     graph: &Graph<'a>,
-    all_owners: &[Vec<usize>],
+    owners: &Owners,
     by_id: &Ids,
     tests: &[Test],
-    programs: &mut IndexSet<Cuts>,
+    (programs, jobs): (&mut IndexSet<Cuts>, usize),
 ) -> HashMap<&'a str, usize> {
     let p = graph.p;
     let mut test_pids = HashMap::new();
@@ -312,8 +312,9 @@ fn test_programs<'a>(
         return test_pids;
     }
     let tested: HashSet<&str> = tests.iter().filter_map(|t| t.krate.as_deref()).collect();
-    // targets that link the same cut the same
-    let mut by_linked: HashMap<Nodes, Option<usize>> = HashMap::new();
+    // targets that link the same cut the same: one solve for each set, on `jobs` threads
+    let mut linked_sets = FxIndexSet::default();
+    let mut of_target = Vec::new();
     for (ti, target) in p.targets.list.iter().enumerate() {
         if !tested.contains(target.name.as_str()) {
             continue;
@@ -322,29 +323,29 @@ fn test_programs<'a>(
         expand(&mut linked, [ti], |u, q| {
             q.extend(p.targets.list[u].links.iter().map(|id| by_id[id]))
         });
-        let pid = *(by_linked.entry(linked))
-            .or_insert_with_key(|linked| test_program(graph, all_owners, linked, programs));
-        if let Some(pid) = pid {
-            test_pids.insert(target.name.as_str(), pid);
+        of_target.push((target.name.as_str(), linked_sets.insert_full(linked).0));
+    }
+    let cuts = in_runs(linked_sets.len(), jobs, |k| {
+        test_cuts(graph, owners, &linked_sets[k])
+    });
+    let pids: Vec<Option<usize>> = (cuts.into_iter())
+        .map(|c| c.map(|(denied, live)| programs.insert_full((usize::MAX - 1, denied, live)).0))
+        .collect();
+    for (name, k) in of_target {
+        if let Some(pid) = pids[k] {
+            test_pids.insert(name, pid);
         }
     }
     test_pids
 }
 
-/// The program of a test target that links `linked`, if it cuts anything.
-fn test_program(
-    graph: &Graph,
-    all_owners: &[Vec<usize>],
-    linked: &Nodes,
-    programs: &mut IndexSet<Cuts>,
-) -> Option<usize> {
+/// What a test target that links `linked` cuts and the live callers of that, if it cuts anything.
+fn test_cuts(graph: &Graph, owners: &Owners, linked: &Nodes) -> Option<(Nodes, Nodes)> {
     let Graph {
         pairs, incoming, ..
     } = graph;
-    let foreign = |v: usize| {
-        let of = &all_owners[v];
-        !of.is_empty() && !of.iter().any(|t| linked.contains(t))
-    };
+    let outside = owners.outside(linked, true);
+    let foreign = |v: usize| outside[v];
     let cuts = |&(_, &(u, v)): &(usize, &(usize, usize))| !foreign(u) && foreign(v);
     let denied: Nodes = pairs.iter().enumerate().filter(cuts).map(|c| c.0).collect();
     if denied.is_empty() {
@@ -354,5 +355,5 @@ fn test_program(
     expand(&mut live, denied.iter().map(|i| pairs[i].0), |v, q| {
         q.extend(incoming[v].iter().copied().filter(|&u| !foreign(u)))
     });
-    Some(programs.insert_full((usize::MAX - 1, denied, live)).0)
+    Some((denied, live))
 }

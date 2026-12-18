@@ -12,7 +12,7 @@ pub struct Unit {
     /// the whole command line, compiler first
     pub args: Vec<String>,
     /// object output path(s) from the compilation database before flag normalization
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub outputs: Vec<PathBuf>,
 }
 
@@ -156,7 +156,7 @@ pub struct At {
 pub struct Receiver {
     #[serde(rename = "recv_slot")]
     pub origin: crate::poly::Origin,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub recv_class: Option<String>,
 }
 
@@ -171,38 +171,38 @@ pub struct Call {
     /// taken, not what an instantiation picks
     pub inferred: bool,
     pub at: At,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub recv_slot: Option<Receiver>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub(crate) pending: Vec<crate::tpl_inst::PendingConstraint>,
     /// Name of the top-level macro whose expansion produced this call (A5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub macro_name: Option<String>,
     /// How many `for` / range-`for` / `while` / `do` statements of the body enclose the call.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub loop_depth: u32,
     /// the static branch guards around the call, outermost first (`[c]`, `[!(c)]`, `[x == A]`)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub cond: Vec<String>,
     /// a virtual call to a method declared outside the repository, for its repository overrides
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub external: bool,
     /// the compiler writes the callee: a defaulted special member or a builtin, with no
     /// definition to index
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub generated: bool,
 }
 
 /// An automatic-storage object's scope-exit destructor candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplicitDtor {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub(crate) base_cleanup: bool,
     /// a virtual destructor dispatch on a polymorphic handle (e.g. `unique_ptr<Base>`)
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub dynamic: bool,
     /// static receiver and slot origin for polymorphic handle destruction
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub recv_slot: Option<Receiver>,
     /// the destructor's USR (normalized via `origin`)
     pub usr: String,
@@ -215,7 +215,7 @@ pub struct TemplateTarget {
     /// resolved method USR (normalized via `origin`)
     pub usr: String,
     /// whether the call is a virtual dispatch on a reference/pointer receiver
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub dynamic: bool,
 }
 
@@ -226,7 +226,7 @@ pub struct TemplateStep {
     pub from_key: String,
     pub to_usr: String,
     pub to_key: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub targets: Vec<TemplateTarget>,
 }
 
@@ -239,24 +239,12 @@ pub struct TemplateBinding {
     /// deterministic key identifying the concrete receiver binding(s) (e.g. class USRs)
     pub binding_key: String,
     /// concrete repository method targets resolved directly inside `callee_usr` for this binding
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub targets: Vec<TemplateTarget>,
     /// transitive template forwarding steps induced by this specialization
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub steps: Vec<TemplateStep>,
     pub at: At,
-}
-
-pub(super) fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-fn is_zero_u8(v: &u8) -> bool {
-    *v == 0
 }
 
 /// One repository non-call symbol observed while parsing a TU (C1, C5).
@@ -268,7 +256,7 @@ pub struct RawRefSymbol {
     pub file: String,
     pub line: u32,
     /// Stable signature fingerprint for `depHash` (type spelling, enum value, macro token hash).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub sig: String,
 }
 
@@ -277,7 +265,7 @@ pub struct RawRefSymbol {
 pub struct RawRefUse {
     pub sym: u32,
     /// Access bitmask for fields/globals: `REF_READ | REF_WRITE | REF_MAY_WRITE` (0 = none).
-    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    #[serde(default)]
     pub access: u8,
     /// 1-based expansion line inside the function body.
     pub line: u32,
@@ -302,7 +290,7 @@ pub struct Def {
     pub start: At,
     pub end: At,
     /// 1-based line where the AST body (`CompoundStmt` / `TryStmt`) begins
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub body_line: Option<u32>,
     /// internal linkage: `static`, or in an anonymous namespace
     pub internal: bool,
@@ -312,45 +300,45 @@ pub struct Def {
     pub overrides: Vec<String>,
     pub calls: Vec<Call>,
     /// implicit scope-exit destructors for automatic-storage objects in this body
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub implicit_dtors: Vec<ImplicitDtor>,
     /// destructors of automatic locals whose construction provably always throws, so `-O0` IR
     /// cleanup does not resurrect dead destructors
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub dead_dtors: Vec<String>,
     /// specialized template receiver bindings observed at call sites in this body
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub template_bindings: Vec<TemplateBinding>,
     /// C++ qualifiers (`virtual`, `pure`, `static`, `const`, `noexcept`; excludes `override`)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub qualifiers: Vec<String>,
     /// member accessibility (`public` | `protected` | `private`)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub access: Option<String>,
     /// canonical declaration location `(rel_file, line, col)` when distinct from this definition
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub decl_site: Option<(String, u32, u32)>,
     /// directly overridden base methods as `(usr, qualified_name)`
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub override_refs: Vec<(String, String)>,
     /// unresolved call locations inside this definition (merged across TUs by `At` set-union)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub unresolved_at: Vec<At>,
     /// calls to functions declared outside the repository, by place
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub external_at: Vec<At>,
     /// the guards of the calls made through values, outside the repository and unresolved, by
     /// place in order (unguarded ones too: one TU's unguarded place clears another's guard)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub cond_at: Vec<(At, Vec<String>)>,
     /// non-call symbol references inside this function body (C1)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub refs: Vec<RawRefUse>,
     /// post-preprocessing normalized AST hash of this definition body (C5)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub sem_hash: Option<String>,
     /// distinct active source lines in the post-preprocessing function body (C10)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub sem_lines: Option<u32>,
 }
 

@@ -1,8 +1,12 @@
-use crate::parse::{Sites, Tu};
+use crate::merge::Firsts;
+use crate::parse::{Def, Sites, Tu};
 use crate::report::ERRORS_KEPT;
+use crate::tcl_bridge::RawWrapper;
 use crate::{BuildReport, Merged, parse};
+use atlas_model::fx::FxHashMap;
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 /// The unit's failure and error lines in the report's counts.
 pub(super) fn count_failures(report: &mut BuildReport, tu: &Tu) {
@@ -57,15 +61,15 @@ pub(super) struct Gather {
     /// two programs' functions of the same name (each `main`) stay two
     pub(super) merged: Vec<Merged>,
     /// USR → (file, start line, primary-file variant unit, merged index)
-    pub(super) by_key: atlas_model::fx::FxHashMap<String, Vec<DefEntry>>,
+    pub(super) by_key: FxHashMap<String, OneOrMany<DefEntry>>,
     /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`), from a
     /// function's second definition on. A header function read by hundreds of units brings its
     /// calls from each; looking them up in the kept list was quadratic in a large C++ repository
-    pub(super) kept_calls: atlas_model::fx::FxHashMap<(usize, parse::At), Vec<usize>>,
+    pub(super) kept_calls: FxHashMap<(usize, parse::At), OneOrMany<usize>>,
     /// (merged index, position) → kept implicit destructors there (indices into `implicit_dtors`)
-    pub(super) kept_dtors: atlas_model::fx::FxHashMap<(usize, parse::At), Vec<usize>>,
+    pub(super) kept_dtors: FxHashMap<(usize, parse::At), OneOrMany<usize>>,
     /// (merged index, position) → kept template bindings there (indices into `template_bindings`)
-    pub(super) kept_bindings: atlas_model::fx::FxHashMap<(usize, parse::At), Vec<usize>>,
+    pub(super) kept_bindings: FxHashMap<(usize, parse::At), OneOrMany<usize>>,
     /// virtual method → the methods it overrides directly
     pub(super) bases: HashMap<String, Vec<String>>,
     /// each unit's result without its definitions, virtual methods, error lines, unresolved
@@ -85,15 +89,28 @@ pub(super) struct Gather {
     /// first showed it: a test unit may come first (`production_first`)
     pub(super) witnesses: Witnesses,
     /// virtual method → the groups of the units that declare or define it
-    pub(super) base_groups: HashMap<String, Vec<u64>>,
+    pub(super) base_groups: FxHashMap<String, Vec<u64>>,
     /// the facts kept so far that `Gather::add` drops repeats of
     seen_word_calls: Seen,
     seen_call_facts: Seen,
     seen_classes: Seen,
+    seen_regs: Seen,
+    seen_macro_vars: Seen,
+    seen_signals: Seen,
+    seen_assigns: Seen,
+    seen_wrappers: Seen,
+    seen_wrapper_calls: Seen,
+    /// the definitions merged into one kept before, to be freed
+    pub(super) drops: Drops,
     /// Deduplicated global repository non-call symbol table across all gathered TUs (C1).
     pub(super) ref_symbols: Vec<parse::RawRefSymbol>,
     /// `symbol` (Clang USR or `macro:<file>:<line>:<name>`) -> index into `ref_symbols`.
     ref_sym_by_key: atlas_model::fx::FxHashMap<String, u32>,
+    /// each merged definition's [`Firsts`]: what its `decl_site` and `access` need besides their
+    /// values for runs of units to merge (M3-D)
+    pub(super) firsts: Vec<Firsts>,
+    /// the first unit's index: the units from there on are gathered here ([`Gather::starting_at`])
+    first: usize,
 }
 
 /// What `assemble` reads of [`Gather`] ([`Gather::into_parts`]); the fields mean the same.
@@ -108,7 +125,7 @@ pub(super) struct Gathered {
     pub(super) unit_owners: Vec<Vec<usize>>,
     pub(super) groups: Vec<usize>,
     pub(super) witnesses: Witnesses,
-    pub(super) base_groups: HashMap<String, Vec<u64>>,
+    pub(super) base_groups: FxHashMap<String, Vec<u64>>,
     pub(super) ref_symbols: Vec<parse::RawRefSymbol>,
 }
 
@@ -116,7 +133,85 @@ pub(super) struct Gathered {
 type DefEntry = (String, u32, Option<usize>, usize);
 
 /// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
-type Seen = atlas_model::fx::FxHashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
+type Seen = FxHashMap<(Option<usize>, u64), OneOrMany<(usize, usize)>>;
+
+/// The values under one key, mostly one: that one is held without a list.
+#[derive(Debug)]
+pub(super) enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> Default for OneOrMany<T> {
+    fn default() -> Self {
+        Self::Many(Vec::new())
+    }
+}
+
+impl<T> OneOrMany<T> {
+    pub(super) fn push(&mut self, x: T) {
+        *self = match std::mem::take(self) {
+            Self::Many(v) if v.is_empty() => Self::One(x),
+            Self::One(first) => Self::Many(vec![first, x]),
+            Self::Many(mut v) => {
+                v.push(x);
+                Self::Many(v)
+            }
+        };
+    }
+}
+
+impl<T> std::ops::Deref for OneOrMany<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::One(x) => std::slice::from_ref(x),
+            Self::Many(v) => v,
+        }
+    }
+}
+
+/// Definitions merged into one kept before, freed on another thread so that the units' merge
+/// does not wait on it: a batch at a time, at most two waiting, so what waits stays small.
+#[derive(Default)]
+pub(super) struct Drops {
+    batch: Vec<Def>,
+    freeing: Option<(
+        std::sync::mpsc::SyncSender<Vec<Def>>,
+        std::thread::JoinHandle<()>,
+    )>,
+}
+
+impl Drops {
+    const BATCH: usize = 1024;
+
+    pub(super) fn push(&mut self, d: Def) {
+        self.batch.push(d);
+        if self.batch.len() >= Self::BATCH {
+            let (to, _) = self.freeing.get_or_insert_with(|| {
+                let (to, from) = std::sync::mpsc::sync_channel::<Vec<Def>>(2);
+                (
+                    to,
+                    std::thread::spawn(move || from.into_iter().for_each(drop)),
+                )
+            });
+            // a thread gone frees the batch here
+            let _ = to.send(std::mem::take(&mut self.batch));
+        }
+    }
+
+    /// Frees the rest and waits until all is freed.
+    fn finish(mut self) {
+        self.batch = Vec::new();
+        if let Some((to, freeing)) = self.freeing.take() {
+            drop(to);
+            freeing
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+        }
+    }
+}
 
 pub(super) type Witnesses = atlas_model::fx::FxHashMap<(usize, u8, usize), Vec<u64>>;
 
@@ -130,6 +225,16 @@ pub(crate) fn add_group(bits: &mut Vec<u64>, g: usize) {
 
 pub(crate) fn has_group(bits: &[u64], g: usize) -> bool {
     bits.get(g / 64).is_some_and(|w| w >> (g % 64) & 1 == 1)
+}
+
+/// The groups of bit set `more` in bit set `bits`.
+pub(crate) fn or_bits(bits: &mut Vec<u64>, more: &[u64]) {
+    if bits.len() < more.len() {
+        bits.resize(more.len(), 0);
+    }
+    for (w, m) in bits.iter_mut().zip(more) {
+        *w |= m;
+    }
 }
 
 /// Unit `ui` showed again the fact at `key`, which unit `first` showed first.
@@ -166,14 +271,25 @@ fn keep_new<'a, T: PartialEq + 'a>(
     hash: impl Fn(&T) -> u64,
     kept: impl Fn(usize) -> &'a [T],
 ) -> Vec<T> {
+    keep_new_by(list, (ui, group), seen, hash, |_, a, b| a == b, kept)
+}
+
+fn keep_new_by<'a, T: 'a>(
+    list: Vec<T>,
+    (ui, group): (usize, Option<usize>),
+    seen: &mut Seen,
+    hash: impl Fn(&T) -> u64,
+    same: impl Fn(usize, &T, &T) -> bool,
+    kept: impl Fn(usize) -> &'a [T],
+) -> Vec<T> {
     let mut out: Vec<T> = Vec::new();
     for x in list {
         let places = seen.entry((group, hash(&x))).or_default();
         let repeat = places.iter().any(|&(u, p)| {
             if u == ui {
-                out[p] == x
+                same(u, &out[p], &x)
             } else {
-                kept(u)[p] == x
+                same(u, &kept(u)[p], &x)
             }
         });
         if !repeat {
@@ -207,6 +323,83 @@ fn add_bases(bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[S
     }
 }
 
+/// The call sites' counts of `s` added to `sites`.
+fn add_sites(sites: &mut Sites, s: &Sites) {
+    sites.total += s.total;
+    sites.repo += s.repo;
+    sites.external += s.external;
+    sites.indirect += s.indirect;
+    sites.dependent += s.dependent;
+    sites.unresolved += s.unresolved;
+    sites.copies += s.copies;
+    sites.conversions += s.conversions;
+    sites.type_param += s.type_param;
+}
+
+/// What `Gather` counts in the report of `r`, units after those of `report`, added to `report`:
+/// the error lines the first [`ERRORS_KEPT`] of them all.
+fn merge_report(report: &mut BuildReport, r: BuildReport) {
+    report.failed_units.extend(r.failed_units);
+    report.units_with_errors += r.units_with_errors;
+    let room = ERRORS_KEPT.saturating_sub(report.errors.len());
+    report.errors.extend(r.errors.into_iter().take(room));
+    report.error_categories.add(&r.error_categories);
+    report.refs_op_unknown += r.refs_op_unknown;
+}
+
+/// The units' results gathered as `parse` hands each to the function it is given, in the units'
+/// order, on this thread; with the time that took.
+pub(super) fn one_run<T>(
+    mut g: Gather,
+    parse: impl FnOnce(&mut dyn FnMut(usize, Tu)) -> anyhow::Result<T>,
+) -> anyhow::Result<(Gather, T, Duration)> {
+    let mut took = Duration::ZERO;
+    let ran = parse(&mut |_, tu| {
+        let t = Instant::now();
+        g.add(tu);
+        took += t.elapsed();
+    })?;
+    Ok((g, ran, took))
+}
+
+/// [`one_run`] of `n` units in `k` runs of consecutive units (M3-D): each run is gathered on a
+/// thread of its own as its units come, while the next ones are parsed, and the runs are merged
+/// in order when `parse` ends ([`Gather::merge_from`]); `new` makes a run's gather. The time is
+/// what the gathering took after `parse` ended.
+pub(super) fn in_runs<T>(
+    k: usize,
+    n: usize,
+    new: impl Fn() -> Gather,
+    parse: impl FnOnce(&mut dyn FnMut(usize, Tu)) -> anyhow::Result<T>,
+) -> anyhow::Result<(Gather, T, Duration)> {
+    let size = n.div_ceil(k);
+    std::thread::scope(|s| {
+        let (runs, threads): (Vec<_>, Vec<_>) = (0..k)
+            .map(|r| {
+                let (to, from) = std::sync::mpsc::channel::<Tu>();
+                let mut g = new().starting_at(r * size);
+                let thread = s.spawn(move || {
+                    from.into_iter().for_each(|tu| g.add(tu));
+                    g
+                });
+                (to, thread)
+            })
+            .collect();
+        // a run's thread takes its units until its sender goes; one that panicked is joined below
+        let ran = parse(&mut |i, tu| drop(runs[i / size].send(tu)))?;
+        drop(runs);
+        let t = Instant::now();
+        let gathered = (threads.into_iter())
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .reduce(|mut all, run| {
+                all.merge_from(run);
+                all
+            })
+            .expect("at least one run");
+        Ok((gathered, ran, t.elapsed()))
+    })
+}
+
 impl Gather {
     /// Gathers the units whose owners are `unit_owners` and groups are `groups`.
     pub(super) fn new(
@@ -222,13 +415,71 @@ impl Gather {
         }
     }
 
+    /// Gathers the units from `first` on, to be merged after those before ([`Self::merge_from`]).
+    pub(super) fn starting_at(mut self, first: usize) -> Self {
+        self.first = first;
+        self.unit_bad = vec![false; first];
+        self
+    }
+
+    /// Takes `r`, the gather of the units right after these (M3-D): the result is what these
+    /// would be had `r`'s units come here one at a time.
+    pub(super) fn merge_from(&mut self, r: Gather) {
+        let Gather {
+            report,
+            sites,
+            unresolved_at,
+            merged,
+            bases,
+            tus,
+            unit_bad,
+            witnesses,
+            base_groups,
+            drops,
+            ref_symbols,
+            firsts,
+            first,
+            ..
+        } = r;
+        drops.finish();
+        merge_report(&mut self.report, report);
+        add_sites(&mut self.sites, &sites);
+        for (at, n) in unresolved_at {
+            *self.unresolved_at.entry(at).or_default() += n;
+        }
+        for (usr, overrides) in bases {
+            add_bases(&mut self.bases, &usr, &overrides);
+        }
+        for (usr, bits) in base_groups {
+            or_bits(self.base_groups.entry(usr).or_default(), &bits);
+        }
+        let syms = self.intern_ref_symbols(ref_symbols);
+        // a definition's key has the unit of its primary-file variant (`Gather::merge`)
+        let variants: Vec<Option<usize>> = (merged.iter())
+            .map(|m| {
+                let u = m.units[0];
+                (tus[u - first].file == m.def.file
+                    && self.multi_variant_files.contains(&m.def.file))
+                .then_some(u)
+            })
+            .collect();
+        let merged = merged.into_iter().zip(firsts).zip(variants);
+        self.merge_definitions(merged, witnesses, &syms);
+        self.unit_bad.extend_from_slice(&unit_bad[first..]);
+        for mut tu in tus {
+            let ui = self.first + self.tus.len();
+            self.drop_repeats(ui, &mut tu);
+            self.tus.push(tu);
+        }
+    }
+
     /// The parts `assemble` reads; the lookups only the units' coming used are let go here.
     pub(super) fn into_parts(self) -> Gathered {
         let Self {
             report,
             sites,
             unresolved_at,
-            merged,
+            mut merged,
             bases,
             tus,
             unit_bad,
@@ -237,8 +488,14 @@ impl Gather {
             witnesses,
             base_groups,
             ref_symbols,
+            drops,
+            firsts,
             ..
         } = self;
+        drops.finish();
+        for (m, f) in merged.iter_mut().zip(firsts) {
+            f.settle(&mut m.def);
+        }
         Gathered {
             report,
             sites,
@@ -259,10 +516,11 @@ impl Gather {
     pub(super) fn add_bases(&mut self, ui: usize, usr: &str, overrides: &[String]) {
         if !overrides.is_empty() {
             add_bases(&mut self.bases, usr, overrides);
-            add_group(
-                self.base_groups.entry(usr.into()).or_default(),
-                self.groups[ui],
-            );
+            let bits = match self.base_groups.get_mut(usr) {
+                Some(bits) => bits,
+                None => self.base_groups.entry(usr.into()).or_default(),
+            };
+            add_group(bits, self.groups[ui]);
         }
     }
 
@@ -309,7 +567,7 @@ impl Gather {
 
     /// Takes the next unit's result.
     pub(super) fn add(&mut self, mut tu: Tu) {
-        let ui = self.tus.len();
+        let ui = self.first + self.tus.len();
         let bad = tu.failed.is_some() || tu.error_count > 0 || tu.missing_include;
         self.unit_bad.push(bad);
         self.count(&mut tu);
@@ -344,25 +602,62 @@ impl Gather {
     ///   target, so only one from a unit of the same group (the targets compiling it) is dropped
     /// - classes: `tests_api::Found::new` adds a class's public members to the first of its USR;
     ///   an equal one adds none
+    /// - registrations, macro variables and signal calls and assignments: `tests_api` keeps the
+    ///   first one at each place
+    /// - Tcl wrappers: `wrapper_signatures` reads them as a set; wrapper calls give the commands of
+    ///   their unit's target, sorted and each once, so only one from a unit of the same group
     fn drop_repeats(&mut self, ui: usize, tu: &mut Tu) {
-        let tus = &self.tus;
+        let (tus, first) = (&self.tus, self.first);
         let target = self.groups.get(ui).copied();
-        tu.cli.calls = keep_new(
+        let cli_owners = &tu.cli.owners;
+        tu.cli.calls = keep_new_by(
             std::mem::take(&mut tu.cli.calls),
-            ui,
-            target,
+            (ui, target),
             &mut self.seen_word_calls,
-            |c| hash_of(&(&c.func, &c.callee, c.arg, &c.word, c.branch)),
-            |u| &tus[u].cli.calls,
+            |c| {
+                hash_of(&(
+                    &cli_owners[c.func as usize],
+                    &c.callee,
+                    c.arg,
+                    &c.word,
+                    c.branch,
+                ))
+            },
+            |u, a, b| {
+                let ao = if u == ui {
+                    &cli_owners[a.func as usize]
+                } else {
+                    tus[u - first].cli.owner(a.func)
+                };
+                ao == &cli_owners[b.func as usize] && a.same_fields(b)
+            },
+            |u| &tus[u - first].cli.calls,
         );
         // a unit of the same group: a test unit's fact does not stand for a production one
-        tu.indirect.calls = keep_new(
+        let ind_owners = &tu.indirect.owners;
+        tu.indirect.calls = keep_new_by(
             std::mem::take(&mut tu.indirect.calls),
-            ui,
-            target,
+            (ui, target),
             &mut self.seen_call_facts,
-            |c| hash_of(&(&c.owner, &c.usr, c.dynamic, c.fwd, &c.obj, &c.obj_t)),
-            |u| &tus[u].indirect.calls,
+            |c| {
+                hash_of(&(
+                    &ind_owners[c.owner as usize],
+                    &c.usr,
+                    c.dynamic,
+                    c.fwd,
+                    &c.obj,
+                    &c.obj_t,
+                ))
+            },
+            |u, a, b| {
+                let ao = if u == ui {
+                    &ind_owners[a.owner as usize]
+                } else {
+                    tus[u - first].indirect.owner(a.owner)
+                };
+                ao == &ind_owners[b.owner as usize] && a.same_fields(b)
+            },
+            |u| &tus[u - first].indirect.calls,
         );
         tu.tests_api.classes = keep_new(
             std::mem::take(&mut tu.tests_api.classes),
@@ -370,7 +665,64 @@ impl Gather {
             None,
             &mut self.seen_classes,
             |c| hash_of(&(&c.usr, c.line, c.exported, &c.public)),
-            |u| &tus[u].tests_api.classes,
+            |u| &tus[u - first].tests_api.classes,
+        );
+        tu.tcl.wrappers = keep_new(
+            std::mem::take(&mut tu.tcl.wrappers),
+            ui,
+            None,
+            &mut self.seen_wrappers,
+            |w| match w {
+                RawWrapper::Direct { usr, .. } | RawWrapper::Forward { usr, .. } => hash_of(usr),
+            },
+            |u| &tus[u - first].tcl.wrappers,
+        );
+        tu.tcl.wrapper_calls = keep_new(
+            std::mem::take(&mut tu.tcl.wrapper_calls),
+            ui,
+            target,
+            &mut self.seen_wrapper_calls,
+            |c| hash_of(&(&c.callee_usr, &c.registrar_usr, &c.file, c.line)),
+            |u| &tus[u - first].tcl.wrapper_calls,
+        );
+        self.drop_test_repeats(ui, tu);
+    }
+
+    /// [`Self::drop_repeats`] of the test framework's facts, which `tests_api` reads of every
+    /// unit together.
+    fn drop_test_repeats(&mut self, ui: usize, tu: &mut Tu) {
+        let (tus, first, f) = (&self.tus, self.first, &mut tu.tests_api);
+        f.regs = keep_new(
+            std::mem::take(&mut f.regs),
+            ui,
+            None,
+            &mut self.seen_regs,
+            |r| hash_of(&(&r.file, r.line, &r.name)),
+            |u| &tus[u - first].tests_api.regs,
+        );
+        f.macro_vars = keep_new(
+            std::mem::take(&mut f.macro_vars),
+            ui,
+            None,
+            &mut self.seen_macro_vars,
+            |v| hash_of(&(&v.file, v.line, &v.macro_name)),
+            |u| &tus[u - first].tests_api.macro_vars,
+        );
+        f.signals = keep_new(
+            std::mem::take(&mut f.signals),
+            ui,
+            None,
+            &mut self.seen_signals,
+            |s| hash_of(&(&s.file, s.line, &s.func, &s.caller)),
+            |u| &tus[u - first].tests_api.signals,
+        );
+        f.assigns = keep_new(
+            std::mem::take(&mut f.assigns),
+            ui,
+            None,
+            &mut self.seen_assigns,
+            |a| hash_of(&(&a.file, a.line, &a.var, &a.caller)),
+            |u| &tus[u - first].tests_api.assigns,
         );
     }
 
@@ -379,19 +731,10 @@ impl Gather {
     fn count(&mut self, tu: &mut Tu) {
         count_failures(&mut self.report, tu);
         tu.errors = Vec::new();
-        let (s, sites) = (&mut tu.sites, &mut self.sites);
-        sites.total += s.total;
-        sites.repo += s.repo;
-        sites.external += s.external;
-        sites.indirect += s.indirect;
-        sites.dependent += s.dependent;
-        sites.unresolved += s.unresolved;
-        sites.copies += s.copies;
-        sites.conversions += s.conversions;
-        sites.type_param += s.type_param;
+        add_sites(&mut self.sites, &tu.sites);
         // C3-3: a set that keeps the order, so that a large repository's tens of thousands of
         // unresolved calls are not compared with each other
-        for u in std::mem::take(&mut s.unresolved_at) {
+        for u in std::mem::take(&mut tu.sites.unresolved_at) {
             *self.unresolved_at.entry(u).or_default() += 1;
         }
     }
@@ -407,7 +750,7 @@ pub(super) fn production_first(
     groups: &[usize],
     test: &[bool],
     bases: &HashMap<String, Vec<String>>,
-    base_groups: &HashMap<String, Vec<u64>>,
+    base_groups: &FxHashMap<String, Vec<u64>>,
 ) -> HashMap<String, Vec<String>> {
     let mut now = vec![None; kept.iter().max().map_or(0, |&k| k + 1)];
     for (i, &k) in kept.iter().enumerate() {
@@ -448,4 +791,386 @@ pub(super) fn production_first(
         })
         .map(|(usr, b)| (usr.clone(), b.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    //! M3-D: runs of units gathered apart and merged in order give what one run gives.
+    use super::*;
+    use crate::cli::{FnRef, WordCall};
+    use crate::parse::{At, Call, FnKind, ImplicitDtor, RawRefSymbol, RawRefUse, TemplateBinding};
+    use crate::parse::{ErrorCategories, Virtual};
+    use atlas_model::schema::RefKind;
+
+    fn at(line: u32) -> At {
+        At { line, col: 1 }
+    }
+
+    fn def(usr: &str, file: &str) -> Def {
+        Def {
+            usr: usr.into(),
+            kind: FnKind::Function,
+            template: false,
+            scope: Vec::new(),
+            namespaces: 0,
+            name: usr.into(),
+            params: "()".into(),
+            file: file.into(),
+            start: at(1),
+            end: at(20),
+            body_line: None,
+            internal: false,
+            comment: None,
+            overrides: Vec::new(),
+            calls: Vec::new(),
+            implicit_dtors: Vec::new(),
+            dead_dtors: Vec::new(),
+            template_bindings: Vec::new(),
+            qualifiers: Vec::new(),
+            access: None,
+            decl_site: None,
+            override_refs: Vec::new(),
+            unresolved_at: Vec::new(),
+            external_at: Vec::new(),
+            cond_at: Vec::new(),
+            refs: Vec::new(),
+            sem_hash: None,
+            sem_lines: None,
+        }
+    }
+
+    fn call(usr: &str, line: u32, cond: &[&str]) -> Call {
+        Call {
+            usr: usr.into(),
+            dynamic: false,
+            inferred: false,
+            at: at(line),
+            recv_slot: None,
+            pending: Vec::new(),
+            macro_name: None,
+            loop_depth: 0,
+            cond: cond.iter().map(|c| c.to_string()).collect(),
+            external: false,
+            generated: false,
+        }
+    }
+
+    /// A unit of `file` defining `defs`; `bad`: with errors.
+    fn unit(file: &str, bad: bool, defs: Vec<Def>) -> Tu {
+        let errors: Vec<String> = (0..if bad { 15 } else { 0 })
+            .map(|e| format!("e{e}"))
+            .collect();
+        Tu {
+            file: file.into(),
+            error_count: errors.len(),
+            errors,
+            defs,
+            ..Tu::default()
+        }
+    }
+
+    /// A unit's definition of `f` with its declaration at line `decl` and access `a<decl>`.
+    fn declared(i: usize, bad: bool, decl: Option<u32>) -> Tu {
+        let mut d = def("c:@F@f#", "h.h");
+        d.decl_site = decl.map(|l| ("h.h".to_string(), l, 1));
+        d.access = decl.map(|l| format!("a{l}"));
+        unit(&format!("u{i}.cc"), bad, vec![d])
+    }
+
+    fn new(n: usize, groups: &[usize], variants: &[&str]) -> Gather {
+        let variants = variants.iter().map(|f| f.to_string()).collect();
+        Gather::new(vec![vec![0]; n], groups.to_vec(), variants)
+    }
+
+    /// All of a gather, maps sorted.
+    fn dump(g: Gather) -> String {
+        let p = g.into_parts();
+        let mut out = format!("{:?}\n{:?}\n{:?}\n", p.report, p.sites, p.unresolved_at);
+        for m in &p.merged {
+            out += &format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {}\n",
+                m.def,
+                m.units,
+                m.calls,
+                m.implicit_dtors,
+                m.template_bindings,
+                m.refs,
+                m.clean_sem_hashes,
+                m.all_sem_hashes,
+                m.external_at,
+                m.has_clean
+            );
+        }
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let bases = sorted(p.bases.iter().map(|b| format!("{b:?}")).collect());
+        let witnesses = sorted(p.witnesses.iter().map(|w| format!("{w:?}")).collect());
+        let base_groups = sorted(p.base_groups.iter().map(|b| format!("{b:?}")).collect());
+        out += &format!("{bases:?}\n{witnesses:?}\n{base_groups:?}\n");
+        out += &format!("{:?}\n{:?}\n{:?}\n", p.unit_bad, p.ref_symbols, p.tus);
+        out
+    }
+
+    /// The units gathered in runs that start at `cuts`, merged in order.
+    fn gathered(tus: &[Tu], groups: &[usize], variants: &[&str], cuts: &[usize]) -> String {
+        let bounds: Vec<usize> = (std::iter::once(0).chain(cuts.iter().copied()))
+            .chain([tus.len()])
+            .collect();
+        let runs = bounds.windows(2).map(|w| {
+            let mut g = new(tus.len(), groups, variants).starting_at(w[0]);
+            tus[w[0]..w[1]].iter().for_each(|tu| g.add(tu.clone()));
+            g
+        });
+        dump(
+            runs.reduce(|mut all, run| {
+                all.merge_from(run);
+                all
+            })
+            .expect("a run"),
+        )
+    }
+
+    /// Asserts that each cut of the units into 2 and into 4 runs (some empty) gives what one run
+    /// gives.
+    fn same_in_runs(tus: &[Tu], groups: &[usize], variants: &[&str]) {
+        let n = tus.len();
+        let one = gathered(tus, groups, variants, &[]);
+        let mut cuts: Vec<Vec<usize>> = (0..=n).map(|c| vec![c]).collect();
+        for a in 0..=n {
+            for b in a..=n {
+                cuts.extend((b..=n).map(|c| vec![a, b, c]));
+            }
+        }
+        for cut in cuts {
+            assert_eq!(
+                gathered(tus, groups, variants, &cut),
+                one,
+                "runs cut at {cut:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decl_site_and_access_are_the_first_clean_units_else_the_first_given() {
+        type Units<'a> = &'a [(bool, Option<u32>)];
+        let cases: [(Units, Option<u32>); 6] = [
+            (&[(true, Some(1)), (true, Some(2)), (false, None)], Some(1)),
+            (
+                &[
+                    (true, None),
+                    (true, Some(1)),
+                    (true, Some(2)),
+                    (false, None),
+                ],
+                Some(1),
+            ),
+            (&[(false, None), (true, Some(1)), (false, Some(2))], Some(1)),
+            (
+                &[(true, Some(1)), (false, Some(2)), (true, Some(3))],
+                Some(2),
+            ),
+            (&[(true, None), (true, Some(2))], Some(2)),
+            (&[(false, None), (false, None), (true, Some(3))], Some(3)),
+        ];
+        for (units, want) in cases {
+            let tus: Vec<Tu> = (units.iter().enumerate())
+                .map(|(i, &(bad, decl))| declared(i, bad, decl))
+                .collect();
+            let groups = vec![0; tus.len()];
+            same_in_runs(&tus, &groups, &[]);
+            let mut g = new(tus.len(), &groups, &[]);
+            tus.into_iter().for_each(|tu| g.add(tu));
+            let d = &g.into_parts().merged[0].def;
+            assert_eq!(d.decl_site, want.map(|l| ("h.h".to_string(), l, 1)));
+            assert_eq!(d.access, want.map(|l| format!("a{l}")));
+        }
+    }
+
+    /// Six units of four groups: a header function each defines with calls, guards, places
+    /// outside, references and hashes; a two-variant file's function; owners interned in other
+    /// orders; more error lines than are kept.
+    fn units() -> Vec<Tu> {
+        let sym = |s: &str, line| RawRefSymbol {
+            symbol: format!("c:@{s}"),
+            name: s.into(),
+            kind: RefKind::Global,
+            file: "h.h".into(),
+            line,
+            sig: String::new(),
+        };
+        let fn_ref = |usr: &str| FnRef {
+            usr: usr.into(),
+            file: "inc/h.h".into(),
+            line: 1,
+        };
+        let word_call = |func, callee: &str| WordCall {
+            func,
+            callee: callee.into(),
+            arg: 0,
+            word: crate::cli::Word::Argv,
+            branch: None,
+        };
+        let header = |calls: Vec<Call>, external: &[u32], refs: &[(u32, u32, u8)], hash: &str| {
+            let mut d = def("c:@F@h#", "inc/h.h");
+            d.calls = calls;
+            d.external_at = external.iter().map(|&l| at(l)).collect();
+            d.cond_at = vec![(at(5), vec![hash.to_string()]), (at(6), Vec::new())];
+            d.refs = (refs.iter())
+                .map(|&(sym, line, access)| RawRefUse { sym, access, line })
+                .collect();
+            d.sem_hash = Some(hash.into());
+            d.unresolved_at = vec![at(9), at(u32::from(hash.len() as u8))];
+            d.qualifiers = vec![hash.into()];
+            d
+        };
+        let dtor = |line| ImplicitDtor {
+            base_cleanup: false,
+            dynamic: false,
+            recv_slot: None,
+            usr: "c:@S@D@F@~D#".into(),
+            at: at(line),
+        };
+        let binding = |key: &str| TemplateBinding {
+            callee_usr: "c:@FT@t".into(),
+            binding_key: key.into(),
+            targets: Vec::new(),
+            steps: Vec::new(),
+            at: at(8),
+        };
+        let mut u0 = header(
+            vec![
+                call("g", 5, &["A", "B"]),
+                call("k", 6, &[]),
+                call("g", 5, &["B"]),
+            ],
+            &[5, 6],
+            &[(0, 3, 1), (1, 4, 2)],
+            "h1",
+        );
+        u0.implicit_dtors = vec![dtor(7)];
+        u0.template_bindings = vec![binding("x")];
+        u0.overrides = vec!["c:@base".into()];
+        let mut u1 = header(
+            vec![call("g", 5, &["B", "C"]), call("n", 10, &[])],
+            &[5],
+            &[(0, 4, 1)],
+            "h2",
+        );
+        u1.implicit_dtors = vec![dtor(7), dtor(11)];
+        let mut u2 = header(
+            vec![call("g", 5, &[]), call("n", 10, &["D"])],
+            &[5, 7],
+            &[],
+            "h1",
+        );
+        u2.template_bindings = vec![binding("y"), binding("x")];
+        let u3 = header(vec![call("k", 6, &["E"])], &[5], &[(0, 4, 4)], "h3");
+        let mut tus = vec![
+            unit("src/a.cc", false, vec![u0, def("c:@F@a#", "src/a.cc")]),
+            unit("src/m.cc", true, vec![def("c:@F@m#", "src/m.cc"), u1]),
+            unit("src/b.cc", false, vec![u2]),
+            unit("test/t.cc", false, vec![u3, def("c:@F@t#", "test/t.cc")]),
+            unit("src/m.cc", false, vec![def("c:@F@m#", "src/m.cc")]),
+            unit("src/c.cc", true, vec![def("c:@F@a#", "src/a.cc")]),
+        ];
+        tus[0].ref_symbols = vec![sym("s1", 4), sym("s2", 2)];
+        tus[1].ref_symbols = vec![sym("s2", 1)];
+        tus[3].ref_symbols = vec![sym("s3", 1)];
+        tus[2].virtuals = vec![Virtual {
+            usr: "c:@v".into(),
+            overrides: vec!["c:@base".into(), "c:@other".into()],
+        }];
+        tus[5].failed = Some("boom".into());
+        tus[5].missing_include = true;
+        let owners = [
+            vec![fn_ref("c:@F@h#"), fn_ref("c:@F@a#")],
+            vec![fn_ref("c:@F@a#")],
+            vec![fn_ref("c:@F@a#"), fn_ref("c:@F@h#")],
+            vec![fn_ref("c:@F@h#")],
+            vec![fn_ref("c:@F@h#"), fn_ref("c:@F@a#")],
+            vec![fn_ref("c:@F@a#"), fn_ref("c:@F@h#")],
+        ];
+        // the same calls by owner in each unit, whatever its owner's index there
+        for (i, (tu, owners)) in tus.iter_mut().zip(owners).enumerate() {
+            let callee = |o: &FnRef| {
+                if o.usr == "c:@F@h#" {
+                    "strcmp"
+                } else {
+                    "strncmp"
+                }
+            };
+            tu.cli.calls = (0..)
+                .zip(&owners)
+                .map(|(k, o)| word_call(k, callee(o)))
+                .collect();
+            tu.cli.owners = owners.clone();
+            tu.indirect.calls = (0..owners.len())
+                .map(|owner| {
+                    serde_json::from_value(serde_json::json!({
+                        "owner": owner, "usr": "c:@F@q#", "dynamic": false, "fwd": false,
+                        "obj": null, "obj_t": null,
+                    }))
+                    .expect("a call fact")
+                })
+                .collect();
+            tu.indirect.owners = owners;
+            tu.sites.total = i + 1;
+            tu.sites.unresolved_at = vec![format!("u{}", i % 3), "u".into()];
+            tu.refs_op_unknown = i;
+            tu.error_categories = ErrorCategories::default();
+        }
+        tus
+    }
+
+    #[test]
+    fn runs_merge_to_what_one_run_gives() {
+        let groups = [0, 1, 0, 2, 3, 0];
+        let tus = units();
+        same_in_runs(&tus, &groups, &["src/m.cc"]);
+        // what the merge is checked on: a test unit's group witnesses, a guard cleared, two
+        // variants of one file, interned owners dropped as repeats, the error lines cut
+        let mut g = new(tus.len(), &groups, &["src/m.cc"]);
+        tus.into_iter().for_each(|tu| g.add(tu));
+        let p = g.into_parts();
+        let h = (p.merged.iter())
+            .find(|m| m.def.usr == "c:@F@h#")
+            .expect("h");
+        assert!(h.calls[0].0.cond.is_empty(), "{:?}", h.calls);
+        assert!(p.witnesses.keys().any(|&(_, list, _)| list == 0));
+        assert_eq!(
+            p.merged.iter().filter(|m| m.def.usr == "c:@F@m#").count(),
+            2
+        );
+        assert_eq!(
+            (p.tus[2].cli.calls.len(), p.tus[2].indirect.calls.len()),
+            (0, 0)
+        );
+        assert_eq!(p.tus[4].cli.calls.len(), 2);
+        assert_eq!(p.report.errors.len(), ERRORS_KEPT);
+    }
+
+    #[test]
+    fn units_gathered_in_runs_on_threads_merge_to_one_run() {
+        let groups = [0, 1, 0, 2, 3, 0];
+        let tus = units();
+        let one = gathered(&tus, &groups, &["src/m.cc"], &[]);
+        for k in 2..=4 {
+            let (g, (), _) = in_runs(
+                k,
+                tus.len(),
+                || new(tus.len(), &groups, &["src/m.cc"]),
+                |take| {
+                    tus.iter()
+                        .cloned()
+                        .enumerate()
+                        .for_each(|(i, tu)| take(i, tu));
+                    Ok(())
+                },
+            )
+            .expect("gathered");
+            assert_eq!(dump(g), one, "{k} runs");
+        }
+    }
 }

@@ -2,12 +2,13 @@
 //! warm full build against a base atlas, and applied in memory on top of the matching base.
 
 use atlas_model::History;
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, Command, Crate, Edge, Function, RefIndex, Test,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 pub const DELTA_SCHEMA: &str = "repo-atlas-delta/1";
 
@@ -100,8 +101,8 @@ fn tip_base(atlas: &Atlas) -> Cow<'_, Base> {
 pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> AtlasDelta {
     let (b, h) = (tip_base(base), tip_base(head));
     let (b, h) = (b.as_ref(), h.as_ref());
-    let was: HashMap<&str, &Function> = b.functions.iter().map(|f| (f.id.as_str(), f)).collect();
-    let now: HashSet<&str> = h.functions.iter().map(|f| f.id.as_str()).collect();
+    let was: FxHashMap<&str, &Function> = b.functions.iter().map(|f| (f.id.as_str(), f)).collect();
+    let now: FxHashSet<&str> = h.functions.iter().map(|f| f.id.as_str()).collect();
     let mut removed: Vec<String> = (b.functions.iter())
         .filter(|f| !now.contains(f.id.as_str()))
         .map(|f| f.id.clone())
@@ -143,8 +144,8 @@ pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> Atlas
 }
 
 /// The edges by their `from` function.
-fn outgoing(edges: &[Edge]) -> HashMap<&str, Vec<&Edge>> {
-    let mut out: HashMap<&str, Vec<&Edge>> = HashMap::new();
+fn outgoing(edges: &[Edge]) -> FxHashMap<&str, Vec<&Edge>> {
+    let mut out: FxHashMap<&str, Vec<&Edge>> = FxHashMap::default();
     for e in edges {
         out.entry(e.from.as_str()).or_default().push(e);
     }
@@ -168,8 +169,8 @@ pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
     if let Some(crates) = &delta.crates {
         out.crates = crates.clone();
     }
-    let removed: HashSet<&str> = delta.removed.iter().map(String::as_str).collect();
-    let mut updated: HashMap<&str, &Function> =
+    let removed: FxHashSet<&str> = delta.removed.iter().map(String::as_str).collect();
+    let mut updated: FxHashMap<&str, &Function> =
         (delta.functions.iter().map(|f| (f.id.as_str(), f))).collect();
     let b = &mut out.base;
     b.functions.retain(|f| !removed.contains(f.id.as_str()));
@@ -180,7 +181,7 @@ pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
     }
     let added = (delta.functions.iter()).filter(|f| updated.contains_key(f.id.as_str()));
     b.functions.extend(added.cloned());
-    let live: HashSet<&str> = b.functions.iter().map(|f| f.id.as_str()).collect();
+    let live: FxHashSet<&str> = b.functions.iter().map(|f| f.id.as_str()).collect();
     b.edges.retain(|e| !delta.edges.contains_key(&e.from));
     b.edges.extend(delta.edges.values().flatten().cloned());
     (b.edges).retain(|e| live.contains(e.from.as_str()) && live.contains(e.to.as_str()));

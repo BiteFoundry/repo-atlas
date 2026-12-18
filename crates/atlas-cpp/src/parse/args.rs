@@ -1,9 +1,10 @@
 use super::{Scope, Unit, driver};
+use crate::compdb::Output;
 use clang::{Clang, Index};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 /// Options whose value is the next argument, which is never read as an option of its own.
 const TAKES_VALUE: [&str; 12] = [
@@ -169,18 +170,18 @@ fn frontend_args(unit: &Unit) -> Vec<String> {
     };
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-c" | "-MD" | "-MMD" | "-MP" | "--" => {}
-            "-o" | "-MF" | "-MT" | "-MQ" => {
-                it.next();
-            }
+            "-c" | "--" => {}
             f if TAKES_VALUE.contains(&f) || DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) => {
                 out.push(a.clone());
                 out.extend(it.next().cloned());
             }
             f if NOISE.contains(&f) || f.starts_with("-fdiagnostics-color=") => {}
-            _ if a.starts_with("-o") && a.len() > 2 => {}
             _ if !a.starts_with('-') && same_file(a) => {}
-            _ => out.push(a.clone()),
+            f => match crate::compdb::output_option(f) {
+                Output::No(f) => out.push(f.into_owned()),
+                Output::Alone => {}
+                Output::WithNext => drop(it.next()),
+            },
         }
     }
     out
@@ -194,7 +195,9 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let f = a.as_str();
-        if let Some((flag, p)) = attached(f, &DIR_OPTS[..4]) {
+        if !f.starts_with("-include-pch")
+            && let Some((flag, p)) = attached(f, &DIR_OPTS)
+        {
             out.extend([flag.to_owned(), abs(p)]);
             continue;
         }
@@ -238,9 +241,11 @@ pub fn clang_args_for_scope(unit: &Unit, scope: &Scope) -> Vec<String> {
 /// without injecting `-resource-dir`. Returns `true` when those builtin headers are missing.
 pub fn probe_needs_resource_dir(sample: &Unit, force_cpp: bool) -> bool {
     let _guard = crate::lock();
-    let Ok(clang) = Clang::new() else {
-        return true;
-    };
+    Clang::new().map_or(true, |clang| needs_resource_dir(&clang, sample, force_cpp))
+}
+
+/// [`probe_needs_resource_dir`] with libclang loaded.
+pub(crate) fn needs_resource_dir(clang: &Clang, sample: &Unit, force_cpp: bool) -> bool {
     let raw = clang_args_inner(sample, force_cpp);
     let mut args = Vec::with_capacity(raw.len());
     let mut it = raw.into_iter();
@@ -262,7 +267,7 @@ pub fn probe_needs_resource_dir(sample: &Unit, force_cpp: bool) -> bool {
     if std::fs::write(&probe, "#include <stddef.h>\n#include <stdarg.h>\n").is_err() {
         return true;
     }
-    let index = Index::new(&clang, false, false);
+    let index = Index::new(clang, false, false);
     let parsed = index
         .parser(&probe)
         .arguments(&args)
@@ -364,12 +369,8 @@ pub(crate) fn uses_default_cxx_stdlib(args: &[String]) -> bool {
     })
 }
 
-pub(crate) fn probe_vfs_cxx_tail(sample: &Unit, scope: &Scope) -> Vec<String> {
-    let _guard = crate::lock();
-    let Ok(clang) = Clang::new() else {
-        return Vec::new();
-    };
-    let index = Index::new(&clang, false, false);
+pub(crate) fn probe_vfs_cxx_tail(clang: &Clang, sample: &Unit, scope: &Scope) -> Vec<String> {
+    let index = Index::new(clang, false, false);
     let file = sample.dir.join("atlas-vfs-probe.cpp");
     let probe = |args: &[String]| {
         let unsaved = clang::Unsaved::new(&file, "#include <cstddef>\n");
@@ -469,11 +470,14 @@ fn absolute_in(dir: &Path, p: &str, symlinks_keep: bool) -> String {
 }
 
 fn is_symlink(p: &Path) -> bool {
-    static SEEN: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
-    let mut seen = SEEN.get_or_init(Mutex::default).lock().unwrap();
-    *seen
-        .entry(p.to_owned())
-        .or_insert_with(|| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+    static SEEN: OnceLock<RwLock<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(RwLock::default);
+    if let Some(&link) = seen.read().unwrap().get(p) {
+        return link;
+    }
+    let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    seen.write().unwrap().insert(p.to_owned(), link);
+    link
 }
 
 #[cfg(test)]
@@ -595,5 +599,38 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn output_options_are_dropped_from_the_frontend_args() {
+        let dir = std::env::temp_dir();
+        let u = unit(
+            &dir,
+            &[
+                "cc",
+                "-Wp,-MD,obj/a.d,-D_FORTIFY_SOURCE=2",
+                "-MFobj/a.d",
+                "-MT",
+                "a.o",
+                "-fparse-all-comments",
+                "-c",
+                "a.cc",
+            ],
+        );
+        assert_eq!(
+            frontend_args(&u),
+            ["-Wp,-D_FORTIFY_SOURCE=2", "-fparse-all-comments"]
+        );
+    }
+
+    #[test]
+    fn root_and_unc_search_folders_stay_as_written() {
+        let root = if cfg!(windows) {
+            r"\\server\share\include"
+        } else {
+            "/"
+        };
+        let args = absolute_paths(&[format!("-I{root}")], &std::env::temp_dir(), false);
+        assert_eq!(args, ["-I", root]);
     }
 }

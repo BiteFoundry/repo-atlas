@@ -1,0 +1,226 @@
+//! The PCHs a cache keeps between builds (`pch-cache/1`), in the folder beside the cache's named
+//! `<cache folder>-pch`. Each PCH is `<generation>.pch`, never written again with other content;
+//! the manifest `<group>-<lookup>.json` names it, with the digests of its inputs, and the PCH's
+//! main file `<group>-<lookup>.h[pp]` stays beside it, where the PCH reads it from.
+use super::{Built, Path, PathBuf, Pch, fs};
+use crate::cache::{file_hash, hex};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(crate) struct Store {
+    dir: PathBuf,
+    salt: String,
+    /// the manifests there when a unit alone in its group first looks
+    names: OnceLock<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    kind: char,
+    text: String,
+    parent: Option<String>,
+    generation: String,
+    resource: Option<String>,
+    /// each input and its content's digest
+    deps: Vec<(PathBuf, String)>,
+}
+
+/// A stored PCH whose inputs still have their content.
+pub(super) struct Hit {
+    pub(super) built: Built,
+    pub(super) kind: char,
+    pub(super) generation: [u8; 32],
+    pub(super) parent: Option<[u8; 32]>,
+    pub(super) manifest: PathBuf,
+}
+
+/// A pass's place in the store: its manifest's name, `<group>-<lookup>`, from its group, its
+/// kind, its text and the PCH it builds on.
+pub(super) struct Entry<'s> {
+    store: &'s Store,
+    name: String,
+    kind: char,
+    text: String,
+    parent: Option<[u8; 32]>,
+}
+
+impl Store {
+    /// The store of the cache in `cache_dir` whose keys start with `salt` (its format, the
+    /// program and the libclang it loads).
+    pub(crate) fn new(cache_dir: &Path, salt: &str) -> Self {
+        let mut dir = cache_dir.as_os_str().to_owned();
+        dir.push("-pch");
+        Self {
+            dir: dir.into(),
+            salt: format!("pch-cache/1\n{salt}"),
+            names: OnceLock::new(),
+        }
+    }
+
+    /// The key of a group's command: its language, folder and arguments, and the header search
+    /// environment ([`super::search_env`]).
+    pub(super) fn group(&self, c_mode: bool, cwd: &Path, args: &[String]) -> String {
+        let mut parts = vec![
+            self.salt.clone(),
+            if c_mode { "c" } else { "c++" }.into(),
+            cwd.to_string_lossy().into_owned(),
+        ];
+        parts.extend(args.iter().cloned());
+        for (name, value) in super::search_env(args) {
+            parts.extend([name, value]);
+        }
+        hex(&digest(&parts)[..16])
+    }
+
+    pub(super) fn entry(
+        &self,
+        group: &str,
+        kind: char,
+        text: String,
+        parent: Option<[u8; 32]>,
+    ) -> Entry<'_> {
+        let parent_hex = parent.map(|p| hex(&p)).unwrap_or_default();
+        let lookup = digest(&[kind.to_string(), text.clone(), parent_hex]);
+        Entry {
+            store: self,
+            name: format!("{group}-{}", hex(&lookup[..16])),
+            kind,
+            text,
+            parent,
+        }
+    }
+
+    pub(super) fn pch_path(&self, generation: &[u8; 32]) -> PathBuf {
+        self.dir.join(format!("{}.pch", hex(generation)))
+    }
+
+    /// The stored PCH of `group`, built on no other, whose kind and text `fits`: the longest text
+    /// first.
+    pub(super) fn find(&self, group: &str, fits: impl Fn(char, &str) -> bool) -> Option<Hit> {
+        let names = self.names.get_or_init(|| {
+            let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+            let names = entries.filter_map(|e| e.file_name().into_string().ok());
+            names.filter(|n| n.ends_with(".json")).collect()
+        });
+        let ours = format!("{group}-");
+        let mut found: Vec<(Manifest, PathBuf)> = (names.iter())
+            .filter(|n| n.starts_with(&ours))
+            .filter_map(|n| {
+                let path = self.dir.join(n);
+                let m = read_manifest(&path)?;
+                (m.parent.is_none() && fits(m.kind, &m.text)).then_some((m, path))
+            })
+            .collect();
+        found.sort_by(|a, b| (b.0.text.len().cmp(&a.0.text.len())).then_with(|| a.1.cmp(&b.1)));
+        found.into_iter().find_map(|(m, path)| self.hit(m, path))
+    }
+
+    /// `m`'s PCH when it is there and every input still has its content.
+    fn hit(&self, m: Manifest, manifest: PathBuf) -> Option<Hit> {
+        let generation = unhex(&m.generation)?;
+        let path = self.pch_path(&generation);
+        let fresh = (m.deps.iter()).all(|(p, d)| file_hash(p).is_some_and(|h| hex(&h) == *d));
+        (fresh && path.exists()).then(|| Hit {
+            built: Built {
+                path,
+                dir: self.dir.clone(),
+                resource: m.resource,
+                deps: m.deps.into_iter().map(|(p, _)| p).collect(),
+            },
+            kind: m.kind,
+            generation,
+            parent: m.parent.as_deref().and_then(unhex),
+            manifest,
+        })
+    }
+}
+
+impl Entry<'_> {
+    fn manifest(&self) -> PathBuf {
+        self.store.dir.join(format!("{}.json", self.name))
+    }
+
+    pub(super) fn load(&self) -> Option<Hit> {
+        let path = self.manifest();
+        self.store.hit(read_manifest(&path)?, path)
+    }
+
+    /// The PCH's main file: the text, written once beside the manifest.
+    pub(super) fn header(&self, ext: &str) -> Option<PathBuf> {
+        let path = self.store.dir.join(format!("{}.{ext}", self.name));
+        if !path.exists() {
+            fs::create_dir_all(&self.store.dir).ok()?;
+            write_new(&path, |tmp| fs::write(tmp, &self.text))?;
+        }
+        Some(path)
+    }
+
+    /// Keeps the PCH built at `pch.path` under its generation, then names it in the manifest,
+    /// and gives `pch` its generation. Not kept when an input cannot be read.
+    pub(super) fn save(&self, pch: &mut Pch) -> Option<()> {
+        let mut deps: Vec<(PathBuf, String)> = (pch.deps.iter())
+            .map(|p| Some((p.clone(), hex(&file_hash(p)?))))
+            .collect::<Option<_>>()?;
+        deps.sort();
+        let listed = serde_json::to_string(&deps).ok()?;
+        let generation = digest(&[self.store.salt.clone(), self.name.clone(), listed]);
+        let path = self.store.pch_path(&generation);
+        let size = |p: &Path| fs::metadata(p).map(|m| m.len()).ok();
+        // the same generation has the same content: one there is rewritten only when it is not
+        // whole (its size differs)
+        if size(&path) != size(&pch.path) {
+            write_new(&path, |tmp| fs::copy(&pch.path, tmp).map(drop))?;
+        }
+        let m = Manifest {
+            kind: self.kind,
+            text: self.text.clone(),
+            parent: self.parent.map(|p| hex(&p)),
+            generation: hex(&generation),
+            resource: pch.resource.clone(),
+            deps,
+        };
+        let manifest = self.manifest();
+        let json = serde_json::to_vec(&m).ok()?;
+        write_new(&manifest, |tmp| fs::write(tmp, json))?;
+        pch.generation_id = Some(generation);
+        pch.parent_generation_id = self.parent;
+        pch.manifest = Some(manifest);
+        Some(())
+    }
+}
+
+fn read_manifest(path: &Path) -> Option<Manifest> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// Writes `path` through a file of its own beside it, renamed into place: a reader sees the old
+/// file or the new one, whole.
+fn write_new(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Option<()> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let done = write(&tmp).and_then(|()| fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done.ok()
+}
+
+fn digest(parts: &[String]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update([0u8]);
+    }
+    h.finalize().into()
+}
+
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    (s.len() == 64).then_some(out)
+}

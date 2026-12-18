@@ -49,9 +49,10 @@ impl Nodes {
 
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         (self.0.iter().enumerate()).flat_map(|(w, &bits)| {
-            (0..64)
-                .filter(move |b| bits >> b & 1 == 1)
-                .map(move |b| w * 64 + b)
+            // each set bit, lowest first, then cleared
+            std::iter::successors(Some(bits), |&b| Some(b & b.wrapping_sub(1)))
+                .take_while(|&b| b != 0)
+                .map(move |b| w * 64 + b.trailing_zeros() as usize)
         })
     }
 }
@@ -107,7 +108,7 @@ pub(super) fn apply(
     p: &Placed,
     tus: &[Tu],
     test_units: &[bool],
-    bases: &HashMap<String, Vec<String>>,
+    receivers: poly::ReceiverPlan,
     commands: &[Command],
     tests: &mut [Test],
     edges: &mut Vec<Edge>,
@@ -116,7 +117,7 @@ pub(super) fn apply(
     jobs: usize,
 ) {
     let owners = Owners::new(p, tus, test_units);
-    let graph = Graph::new(p, &owners, bases, edges, sites);
+    let graph = Graph::new(p, &owners, receivers, edges, sites);
     let programs = Programs::solve(&graph, &owners, commands, tests, jobs);
     if programs.programs.is_empty() && graph.receivers.is_empty() {
         return;
@@ -134,7 +135,7 @@ struct Graph<'a> {
     incoming: Vec<Vec<usize>>,
     receivers: poly::ReceiverPlan,
     ordinary: Vec<bool>,
-    classes: Vec<Option<&'a String>>,
+    classes: Vec<Option<usize>>,
     edges: &'a [Edge],
 }
 
@@ -142,7 +143,7 @@ impl<'a> Graph<'a> {
     fn new(
         p: &'a Placed,
         owners: &Owners<'a>,
-        bases: &HashMap<String, Vec<String>>,
+        receivers: poly::ReceiverPlan,
         edges: &'a [Edge],
         sites: &[Vec<Site>],
     ) -> Self {
@@ -159,6 +160,7 @@ impl<'a> Graph<'a> {
             test_units,
             methods,
             universe,
+            class_ids,
             ..
         } = owners;
         let mut direct = HashSet::new();
@@ -175,7 +177,6 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let receivers = poly::ReceiverPlan::new(tus, test_units, p.merged, bases);
         // A concrete subclass no unit constructs is outside the universe, yet still never made.
         let concrete = poly::concrete(tus, test_units);
         let mut classes = Vec::new();
@@ -191,10 +192,11 @@ impl<'a> Graph<'a> {
             let class = methods.get(&p.merged[v].def.usr).map(|m| &m.class);
             // A callback may bind a root's method on an outside object (`std::bind(&C::f, get())`);
             // a concrete subclass's method still runs only on an object the program makes.
-            classes.push(class.filter(|c| {
+            let class = class.filter(|c| {
                 (virtual_edge && universe.contains(c))
                     || (dispatch && concrete.contains(c.as_str()))
-            }));
+            });
+            classes.push(class.and_then(|c| class_ids.get_index_of(c)));
         }
         Self {
             p,
@@ -210,27 +212,19 @@ impl<'a> Graph<'a> {
     }
 
     // Both the maker fixed point and the final traversal must follow the same receiver paths.
-    fn entries(
+    fn visit_entries(
         &self,
         i: usize,
         recv: Option<poly::RecvStateId>,
         template: Option<&str>,
-    ) -> impl Iterator<Item = Entry<'a>> + use<'a> {
-        let Self {
-            pairs,
-            ordinary,
-            receivers,
-            p,
-            edges,
-            ..
-        } = self;
-        let (u, v) = pairs[i];
-        let blocked = ordinary[i] && receivers.blocks(recv, &p.merged[v].def.usr);
-        let next = receivers.enter(recv, u, v);
-        edges[i]
-            .step_ctx(template)
-            .into_iter()
-            .filter(move |_| !blocked)
-            .map(move |tpl| (v, next, tpl))
+        mut visit: impl FnMut(Entry<'a>),
+    ) {
+        let (u, v) = self.pairs[i];
+        if self.ordinary[i] && self.receivers.blocks(recv, &self.p.merged[v].def.usr) {
+            return;
+        }
+        let next = self.receivers.enter(recv, u, v);
+        let edges: &'a [Edge] = self.edges;
+        edges[i].visit_step_ctx(template, |tpl| visit((v, next, tpl)));
     }
 }

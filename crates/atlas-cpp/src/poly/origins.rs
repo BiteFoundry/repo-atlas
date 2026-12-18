@@ -1,10 +1,11 @@
 use super::{Origin, SET_MAX, Slot, THIS, facts::Method};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
 pub(crate) struct Origins<'a> {
-    pub(super) values: HashMap<Cow<'a, Slot>, Val<'a>>,
+    pub(super) values: HashMap<Key<'a>, Val<'a>>,
     pub(super) bases: HashMap<&'a str, &'a [String]>,
     pub(super) virtual_bases: HashMap<&'a str, &'a [String]>,
     pub(super) specs: HashMap<&'a str, &'a str>,
@@ -18,6 +19,88 @@ pub(crate) struct Origins<'a> {
     pub(super) below: HashMap<&'a str, Val<'a>>,
     // Class templates a specialization declaring methods of its own replaces for some arguments.
     pub(super) respecialized: HashSet<&'a str>,
+}
+
+/// A slot by borrowed parts: a call's method is a slot without building a [`Slot`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum SlotRef<'s> {
+    Local(&'s str),
+    Field(&'s str),
+    Param(&'s str, usize),
+    Return(&'s str),
+    Written(&'s str, usize),
+}
+
+impl SlotRef<'_> {
+    pub(super) fn to_slot(self) -> Slot {
+        match self {
+            Self::Local(u) => Slot::Local(u.into()),
+            Self::Field(u) => Slot::Field(u.into()),
+            Self::Param(m, i) => Slot::Param(m.into(), i),
+            Self::Return(m) => Slot::Return(m.into()),
+            Self::Written(m, i) => Slot::Written(m.into(), i),
+        }
+    }
+}
+
+/// What [`Origins::values`] is looked up by: a [`Slot`] or a [`SlotRef`].
+pub(super) trait SlotKey {
+    fn key(&self) -> SlotRef<'_>;
+}
+
+impl SlotKey for Slot {
+    fn key(&self) -> SlotRef<'_> {
+        match self {
+            Self::Local(u) => SlotRef::Local(u),
+            Self::Field(u) => SlotRef::Field(u),
+            Self::Param(m, i) => SlotRef::Param(m, *i),
+            Self::Return(m) => SlotRef::Return(m),
+            Self::Written(m, i) => SlotRef::Written(m, *i),
+        }
+    }
+}
+
+impl SlotKey for SlotRef<'_> {
+    fn key(&self) -> SlotRef<'_> {
+        *self
+    }
+}
+
+impl Hash for dyn SlotKey + '_ {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.key().hash(h);
+    }
+}
+
+impl PartialEq for dyn SlotKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn SlotKey + '_ {}
+
+/// A key of [`Origins::values`], hashed as its [`SlotRef`].
+pub(super) struct Key<'a>(pub(super) Cow<'a, Slot>);
+
+impl Hash for Key<'_> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.key().hash(h);
+    }
+}
+
+impl PartialEq for Key<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+
+impl Eq for Key<'_> {}
+
+impl<'a: 'b, 'b> Borrow<dyn SlotKey + 'b> for Key<'a> {
+    fn borrow(&self) -> &(dyn SlotKey + 'b) {
+        self.0.as_ref()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -55,13 +138,13 @@ impl<'a> Origins<'a> {
             .filter(move |m| !(dynamic && self.methods.get(m).is_some_and(|m| m.pure)))
     }
 
-    fn value(&self, slot: &Slot) -> Val<'a> {
-        if let Some(value) = self.values.get(slot) {
+    fn value(&self, slot: SlotRef) -> Val<'a> {
+        if let Some(value) = self.values.get(&slot as &dyn SlotKey) {
             return value.clone();
         }
         match slot {
             // Only dispatch calls a virtual method code outside may not call.
-            Slot::Param(m, THIS) => (self.methods.get(m.as_str()))
+            SlotRef::Param(m, THIS) => (self.methods.get(m))
                 .and_then(|m| self.below.get(m.class.as_str()))
                 .cloned()
                 .unwrap_or(Val::Top),
@@ -78,7 +161,7 @@ impl<'a> Origins<'a> {
             Origin::Top | Origin::OpenEntry => Val::Top,
             Origin::Empty => Val::Set(BTreeSet::new()),
             Origin::Concrete(class) => Val::Set(BTreeSet::from([class.as_str()])),
-            Origin::Slot(slot) => self.value(slot),
+            Origin::Slot(slot) => self.value(slot.key()),
             Origin::Out { usr, dynamic, .. } | Origin::Written { usr, dynamic, .. }
                 if (self.runs(usr, *dynamic, overrides(usr)))
                     .any(|m| !self.defined.contains(m)) =>
@@ -91,7 +174,9 @@ impl<'a> Origins<'a> {
             }
             Origin::Either(a, b) => {
                 let mut value = self.eval(a, overrides);
-                value.extend(self.eval(b, overrides));
+                if value != Val::Top {
+                    value.extend(self.eval(b, overrides));
+                }
                 value
             }
             Origin::Cast(value, class) => match self.eval(value, overrides) {
@@ -109,7 +194,9 @@ impl<'a> Origins<'a> {
             _ => {
                 let mut value = Val::Set(BTreeSet::new());
                 self.source_slots(from, overrides, &mut |slot| {
-                    value.extend(self.value(slot));
+                    if value != Val::Top {
+                        value.extend(self.value(slot));
+                    }
                 });
                 // Keep the call's subclasses and those that may hide their bases (`Mixin<T> : T`).
                 if let (Origin::Ret { class: Some(c), .. }, Val::Set(set)) = (from, &mut value)
@@ -157,6 +244,9 @@ impl<'a> Origins<'a> {
         children: &[&'a str],
         overrides: &impl Fn(&str) -> &'o [&'o str],
     ) -> Option<BTreeSet<&'a str>> {
+        if children.is_empty() {
+            return None;
+        }
         self.class_targets(self.eval(recv, overrides), method, children, overrides)
     }
 

@@ -19,6 +19,21 @@ const MARKERS: [(&str, &str, &str); 4] = [
     ("httplib", "Server", "set_mount_point"),
 ];
 
+/// The namespaces of the libraries: the decl filter keeps each of their redeclarations, so that
+/// [`libraries_in`] finds a library wherever it is declared.
+pub(crate) fn marker_namespaces() -> &'static [&'static str] {
+    const NAMES: [&str; MARKERS.len()] = {
+        let mut names = [""; MARKERS.len()];
+        let mut i = 0;
+        while i < MARKERS.len() {
+            names[i] = MARKERS[i].0;
+            i += 1;
+        }
+        names
+    };
+    &NAMES
+}
+
 /// Whether `e` has a body written in a repository file that is not a public header.
 fn defined_in_repo(e: &Entity, scope: &Scope) -> bool {
     let Some(d) = e.get_definition() else {

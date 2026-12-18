@@ -29,7 +29,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 
 "들어가는 곳"의 글자:
 
-- R: repo-atlas, 203개
+- R: repo-atlas, 210개
 - D: repo-atlas-desktop, 355개
 - W: pack HTML의 WebAssembly 엔진 (viewer/dist/atlas.wasm, engine.js), 33개
 
@@ -37,8 +37,8 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 
 | 라이선스 | crate 수 |
 |---|---|
-| MIT OR Apache-2.0 | 208 |
-| MIT | 122 |
+| MIT OR Apache-2.0 | 212 |
+| MIT | 125 |
 | Apache-2.0 OR MIT | 29 |
 | Unicode-3.0 | 22 |
 | Zlib OR Apache-2.0 OR MIT | 17 |
@@ -112,6 +112,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | clap | 4.6.7 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
 | clap_builder | 4.6.7 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
 | clap_lex | 1.1.1 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
+| cobs | 0.3.0 | MIT OR Apache-2.0 | R | https://github.com/jamesmunns/cobs.rs |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 | R | https://github.com/rust-cli/anstyle.git |
 | combine | 4.6.9 | MIT | D | https://github.com/Marwes/combine |
 | compact_str | 0.9.1 | MIT | R | https://github.com/ParkMyCar/compact_str |
@@ -157,6 +158,8 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | dyn-clone | 1.0.20 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/dyn-clone |
 | either | 1.19.0 | MIT OR Apache-2.0 | R | https://github.com/rayon-rs/either |
 | embed_plist | 1.2.2 | MIT OR Apache-2.0 | D | https://github.com/nvzqz/embed-plist-rs |
+| embedded-io | 0.4.0 | MIT OR Apache-2.0 | R | https://github.com/embassy-rs/embedded-io |
+| embedded-io | 0.6.1 | MIT OR Apache-2.0 | R | https://github.com/rust-embedded/embedded-hal |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | R D W | https://github.com/indexmap-rs/equivalent |
 | erased-serde | 0.4.11 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/erased-serde |
 | errno | 0.3.14 | MIT OR Apache-2.0 | R | https://github.com/lambda-fairy/rust-errno |
@@ -253,6 +256,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | libloading | 0.7.4 | ISC | D | https://github.com/nagisa/rust_libloading/ |
 | libloading | 0.8.9 | ISC | R | https://github.com/nagisa/rust_libloading/ |
 | libm | 0.2.16 | MIT | R | https://github.com/rust-lang/compiler-builtins |
+| libmimalloc-sys | 0.1.49 | MIT | R | https://github.com/purpleprotocol/mimalloc_rust/tree/master/libmimalloc-sys |
 | libredox | 0.1.25 | MIT | D | https://gitlab.redox-os.org/redox-os/libredox.git |
 | line-clipping | 0.3.8 | MIT OR Apache-2.0 | R | https://github.com/ratatui/line-clipping |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | R | https://github.com/sunfishcode/linux-raw-sys |
@@ -261,10 +265,12 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | R D | https://github.com/Amanieu/parking_lot |
 | log | 0.4.35 | MIT OR Apache-2.0 | R D | https://github.com/rust-lang/log |
 | lru | 0.18.5 | MIT | R | https://github.com/jeromefroe/lru-rs.git |
+| lz4_flex | 0.14.2 | MIT | R | https://github.com/pseitz/lz4_flex |
 | markup5ever | 0.39.0 | MIT OR Apache-2.0 | D | https://github.com/servo/html5ever |
 | markup5ever | 0.40.0 | MIT OR Apache-2.0 | D | https://github.com/servo/html5ever |
 | memchr | 2.8.3 | Unlicense OR MIT | R D W | https://github.com/BurntSushi/memchr |
 | memoffset | 0.9.1 | MIT | D | https://github.com/Gilnaa/memoffset |
+| mimalloc | 0.1.52 | MIT | R | https://github.com/purpleprotocol/mimalloc_rust |
 | mime | 0.3.18 | MIT OR Apache-2.0 | D | https://github.com/hyperium/mime |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | D | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | R D W | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
@@ -332,6 +338,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | png | 0.18.1 | MIT OR Apache-2.0 | D | https://github.com/image-rs/image-png |
 | portable-atomic | 1.15.0 | Apache-2.0 OR MIT | R D | https://github.com/taiki-e/portable-atomic |
 | portable-atomic-util | 0.2.8 | Apache-2.0 OR MIT | D | https://github.com/taiki-e/portable-atomic-util |
+| postcard | 1.2.0 | MIT OR Apache-2.0 | R | https://github.com/jamesmunns/postcard |
 | potential_utf | 0.1.6 | Unicode-3.0 | R D | https://github.com/unicode-org/icu4x |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 | R D | https://github.com/jhpratt/powerfmt |
 | precomputed-hash | 0.1.1 | MIT | D | https://github.com/emilio/precomputed-hash |

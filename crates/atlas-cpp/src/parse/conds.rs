@@ -1,8 +1,8 @@
 //! The static branch guards around a call, as the source writes them: `[c]` in an `if`'s or a
 //! `?:`'s first branch, `[!(c)]` in its second, `[x == A]` in a `switch` case. A call's
 //! guards run from the outermost to the innermost.
+use super::file_cache::with_unit_file;
 use super::{At, Scope};
-use crate::indirect::with_file;
 use clang::source::{Location, SourceLocation};
 use clang::{Entity, EntityKind as K};
 
@@ -97,8 +97,7 @@ fn text_between(scope: &Scope, a: Location, b: Location) -> Option<String> {
     if b.file? != file || a.offset > b.offset {
         return None;
     }
-    let path = scope.resolve_disk_path(&file.get_path());
-    with_file(path, |bytes| {
+    with_unit_file(scope, file, |bytes| {
         let raw = bytes.get(a.offset as usize..b.offset as usize)?;
         Some(one_line(&String::from_utf8_lossy(raw)))
     })
@@ -164,7 +163,7 @@ fn says_else(scope: &Scope, from: Location, a: Location, b: Location) -> bool {
     else {
         return false;
     };
-    with_file(scope.resolve_disk_path(&file.get_path()), |bytes| {
+    with_unit_file(scope, file, |bytes| {
         let gap = bytes.get(a.offset as usize..b.offset as usize)?;
         Some(ends_with_else(&String::from_utf8_lossy(gap)))
     })

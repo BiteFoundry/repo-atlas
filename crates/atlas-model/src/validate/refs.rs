@@ -11,19 +11,22 @@ use std::sync::LazyLock;
 /// inline flags.
 static REGEX_UNSUPPORTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(\?[=!<]|\\[1-9]|\\k<|\(\?[a-z]").expect("static pattern"));
-static NUMERIC_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(0|[1-9][0-9]*)$").expect("static pattern"));
 
-fn numeric_id(v: Option<&Value>) -> bool {
-    v.and_then(Value::as_str)
-        .is_some_and(|s| NUMERIC_ID.is_match(s))
+/// An id of digits alone, written as a number would be: `0`, or no leading zero.
+pub(super) fn numeric_text(s: &str) -> bool {
+    match s.as_bytes() {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
 }
 
-fn policy_regex_ok(s: &Value) -> bool {
-    match s.as_str() {
-        Some(s) => !REGEX_UNSUPPORTED.is_match(s) && Regex::new(s).is_ok(),
-        None => false,
-    }
+fn numeric_id(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(numeric_text)
+}
+
+pub(super) fn policy_regex_ok(s: &str) -> bool {
+    !REGEX_UNSUPPORTED.is_match(s) && Regex::new(s).is_ok()
 }
 
 impl Checker {
@@ -312,7 +315,7 @@ pub(super) fn check_couplings(ck: &mut Checker, d: &Value, ids: &Ids<'_>) {
 pub(super) fn check_policy(ck: &mut Checker, d: &Value) {
     let policy = get(d, "policy").filter(|p| truthy(Some(p)));
     for s in policy.map(|p| items(p, "fullRunPaths")).unwrap_or(&[]) {
-        if !policy_regex_ok(s) {
+        if !s.as_str().is_some_and(policy_regex_ok) {
             ck.err(
                 "policy_regex_invalid",
                 "policy",

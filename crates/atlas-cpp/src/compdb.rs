@@ -8,9 +8,11 @@ mod args;
 mod file_api;
 mod msvc;
 mod read;
+mod stamp;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use args::{Output, output_option, program_start};
 pub use args::{
     Syntax, command_syntax, expand_response_files, is_msvc, split_command, split_windows,
 };
@@ -103,12 +105,19 @@ fn path_hash(p: &Path) -> std::io::Result<u64> {
 }
 
 /// Runs `cmake -S dir -B build -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON` (configure only, no
-/// build) with a File API query for the code model. Returns the compile commands file.
+/// build) with File API queries for the code model and CMake's inputs, unless the last configure
+/// of `build` was the same and nothing it read has changed. Returns the compile commands file.
 pub fn cmake_configure(dir: &Path, build: &Path, extra: &[String]) -> anyhow::Result<PathBuf> {
+    if let Some(cc) = stamp::fresh(dir, build, extra) {
+        return Ok(cc);
+    }
+    stamp::forget(build);
     let query = build.join(".cmake/api/v1/query");
     std::fs::create_dir_all(&query).with_context(|| format!("{} 만들기 실패", query.display()))?;
-    std::fs::write(query.join("codemodel-v2"), "")
-        .with_context(|| format!("{} 쓰기 실패", query.display()))?;
+    for kind in ["codemodel-v2", "cmakeFiles-v1"] {
+        std::fs::write(query.join(kind), "")
+            .with_context(|| format!("{} 쓰기 실패", query.display()))?;
+    }
     let mut cmd = std::process::Command::new("cmake");
     cmd.arg("-S").arg(dir).arg("-B").arg(build);
     // a build folder configured before keeps its generator
@@ -142,6 +151,7 @@ pub fn cmake_configure(dir: &Path, build: &Path, extra: &[String]) -> anyhow::Re
             build.display()
         );
     }
+    stamp::record(dir, build, extra);
     Ok(cc)
 }
 

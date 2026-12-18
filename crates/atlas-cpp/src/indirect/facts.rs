@@ -10,7 +10,7 @@ pub enum Val {
     Fn {
         usr: String,
         def: Option<(String, u32)>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default)]
         dynamic: bool,
     },
     /// a slot: `v:{usr}` a variable or a field, `p:{function usr}#{index}` a parameter,
@@ -32,7 +32,7 @@ pub struct Flow {
     #[serde(default)]
     pub local: bool,
     /// A local assigned `field ? field : fallback`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub(crate) field_default: bool,
     pub to: String,
     pub from: Vec<Val>,
@@ -54,8 +54,9 @@ pub enum SiteKind {
 
 /// A place in a body where a value is called or started.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Index into [`Facts::owners`].
 pub struct Site {
-    pub owner: Owner,
+    pub owner: u32,
     pub at: At,
     pub kind: SiteKind,
     pub from: Vec<Val>,
@@ -65,7 +66,7 @@ pub struct Site {
     pub(super) in_lambda: bool,
     /// a lambda a thread starts
     pub lambda: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(super) constructor: Option<String>,
     /// the lambda's own loop waits on a sleep
     pub inline_timer: bool,
@@ -76,7 +77,7 @@ pub struct Site {
     /// a `std::function` or bind object, not a function pointer
     pub callback: bool,
     /// A function pointer call's arguments by position, for the parameters of what it calls.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub(super) args: Vec<(usize, Vec<Val>)>,
     /// the call as written, for the report
     pub what: String,
@@ -85,13 +86,14 @@ pub struct Site {
 /// A call of a repository function, for the callers of a queue's functions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallFact {
-    pub owner: Owner,
+    /// Index into [`Facts::owners`].
+    pub owner: u32,
     pub usr: String,
     pub dynamic: bool,
     /// every argument is a parameter of the caller
     pub fwd: bool,
     /// Callable and record arguments, paired at this particular call.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub(super) actuals: Vec<(usize, Option<String>, Vec<Val>)>,
     #[serde(default)]
     pub(super) in_lambda: bool,
@@ -145,6 +147,8 @@ pub struct Facts {
     pub(super) stores: Vec<(Owner, String, String, Vec<Val>)>,
     #[serde(default)]
     pub(crate) table_defs: Vec<crate::tables::Table>,
+    #[serde(default)]
+    pub(crate) owners: Vec<Owner>,
     pub sites: Vec<Site>,
     pub calls: Vec<CallFact>,
     pub queues: Vec<(Owner, Queues)>,
@@ -154,8 +158,25 @@ pub struct Facts {
     pub outside: Vec<String>,
 }
 
+impl CallFact {
+    pub(crate) fn same_fields(&self, o: &Self) -> bool {
+        self.usr == o.usr
+            && self.dynamic == o.dynamic
+            && self.fwd == o.fwd
+            && self.actuals == o.actuals
+            && self.in_lambda == o.in_lambda
+            && self.obj == o.obj
+            && self.obj_t == o.obj_t
+    }
+}
+
 impl Facts {
+    pub(crate) fn owner(&self, id: u32) -> &Owner {
+        &self.owners[id as usize]
+    }
+
     pub(crate) fn shrink(&mut self) {
+        self.owners.shrink_to_fit();
         self.flows.shrink_to_fit();
         self.constructors.shrink_to_fit();
         self.record_writes.shrink_to_fit();
@@ -300,6 +321,7 @@ pub(crate) fn collect_children(children: &[Entity], scope: &Scope, defs: &mut [D
     let mut c = Collect {
         scope,
         files: HashMap::new(),
+        owner_ids: atlas_model::fx::FxHashMap::default(),
         out: Facts::default(),
         fs: None,
     };
@@ -319,7 +341,8 @@ pub(crate) fn collect_children(children: &[Entity], scope: &Scope, defs: &mut [D
     for s in c.out.sites.iter_mut().filter(|s| s.lambda) {
         let ats: HashSet<At> = s.moved.iter().map(|m| m.at).collect();
         s.moved.clear();
-        let key = (s.owner.usr.clone(), s.owner.file.clone(), s.owner.line);
+        let owner = &c.out.owners[s.owner as usize];
+        let key = (owner.usr.clone(), owner.file.clone(), owner.line);
         if let Some(&i) = by_key.get(&key) {
             if s.constructor.is_some() {
                 // The launcher may be defined in another TU. Keep ordinary calls until merge.
@@ -389,8 +412,24 @@ impl Fs {
 pub(super) struct Collect<'a> {
     pub(super) scope: &'a Scope,
     pub(super) files: HashMap<(u64, u64, u64), Option<String>>,
+    pub(super) owner_ids: atlas_model::fx::FxHashMap<Owner, u32>,
     pub(super) out: Facts,
     pub(super) fs: Option<Fs>,
+}
+
+impl Collect<'_> {
+    pub(super) fn intern_owner(&mut self, owner: Owner) -> u32 {
+        if self.out.owners.last() == Some(&owner) {
+            return (self.out.owners.len() - 1) as u32;
+        }
+        if let Some(&id) = self.owner_ids.get(&owner) {
+            return id;
+        }
+        let id = u32::try_from(self.out.owners.len()).expect("fewer than 2^32 owners");
+        self.owner_ids.insert(owner.clone(), id);
+        self.out.owners.push(owner);
+        id
+    }
 }
 
 pub(super) fn is_container(k: EntityKind) -> bool {
@@ -596,27 +635,25 @@ pub(super) fn is_expr(e: &Entity) -> bool {
 
 /// The outermost named namespace is `std` (inline and `__` namespaces skipped): the entity's name.
 pub(crate) fn std_name(e: &Entity) -> Option<String> {
+    // innermost first; only the outer ones are asked their names
+    let mut spaces = Vec::new();
     let mut p = e.get_semantic_parent();
-    let mut top = None;
     while let Some(x) = p {
         match x.get_kind() {
             EntityKind::TranslationUnit => break,
-            EntityKind::Namespace => {
-                if let Some(n) = x.get_name() {
-                    top = Some(n);
-                }
-            }
+            EntityKind::Namespace => spaces.push(x),
             _ => {}
         }
         p = x.get_semantic_parent();
     }
+    let top = spaces.iter().rev().find_map(Entity::get_name);
     (top.as_deref() == Some("std"))
         .then(|| e.get_name())
         .flatten()
 }
 
 /// The class declaration of a type, through references, pointers and typedefs.
-pub(super) fn record_of<'tu>(t: Type<'tu>) -> Option<Entity<'tu>> {
+pub(crate) fn record_of<'tu>(t: Type<'tu>) -> Option<Entity<'tu>> {
     let mut t = t.get_canonical_type();
     for _ in 0..4 {
         match t.get_kind() {
@@ -631,7 +668,11 @@ pub(super) fn record_of<'tu>(t: Type<'tu>) -> Option<Entity<'tu>> {
 
 /// The standard class a type is (`vector`, `function`, `thread`), through references.
 pub(crate) fn std_class(t: Type) -> Option<String> {
-    let d = record_of(t)?;
+    std_record(record_of(t)?)
+}
+
+/// The standard class a class declaration is ([`std_class`]).
+pub(crate) fn std_record(d: Entity) -> Option<String> {
     std_name(&origin(d)).or_else(|| std_name(&d))
 }
 

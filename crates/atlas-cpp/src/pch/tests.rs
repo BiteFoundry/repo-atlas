@@ -67,7 +67,7 @@ fn group_cache_finds_what_each_walk_found() {
         fs::write(root.join(path), text).unwrap();
     }
     let args = ["-isystem", "sys", "-Iinc"].map(String::from);
-    let dirs = search_dirs(&args, &root);
+    let dirs = search_dirs(&args, &root, &SEARCH);
     let expected: [(&str, &[&str]); 6] = [
         ("cycle_a.cc", &["map", "vector"]),
         ("cycle_b.cc", &["map", "vector"]),
@@ -112,7 +112,8 @@ fn repo_isystem_header_not_marked_external_only() {
     let prepared = prepare(&units, &scope);
     for i in 0..2 {
         assert!(
-            prepared.deps[&i]
+            prepared.pchs[&i]
+                .deps
                 .iter()
                 .any(|p| scope.normalize(p) == scope.normalize(&header))
         );
@@ -137,11 +138,13 @@ fn language_normalization_preserves_other_options() {
         "-x c++-cpp-output",
         "-x objective-c",
         "-include-pch a",
-        "-includea",
-        "-imacros a",
+        "-include-pcha",
     ] {
         assert!(normalize_pch_args(args(bad)).is_none(), "{bad}");
     }
+    // forced includes go into the PCH
+    let forced = args("-includea -include b -imacros c");
+    assert_eq!(normalize_pch_args(forced.clone()), Some(forced));
     for flag in SEARCH.into_iter().chain([
         "-F",
         "-isysroot",
@@ -149,6 +152,8 @@ fn language_normalization_preserves_other_options() {
         "-ivfsoverlay",
         "-B",
         "-resource-dir",
+        "-include",
+        "-imacros",
     ]) {
         assert!(has_relative_path_arg(&args(&format!("{flag} inc"))));
         assert!(!has_relative_path_arg(&[
@@ -178,7 +183,7 @@ fn prefix_stops_at_context_changes_and_shortens_on_unsafe_headers() {
     });
     let scope = Scope::default();
     let select = || {
-        prefix::select_leading_prefix(&units, &[0, 1], std::slice::from_ref(&inc), &scope)
+        prefix::select_leading_prefix(&units, &[0, 1], std::slice::from_ref(&inc), &[], &scope)
             .map(|m| m.text)
     };
     let write = |src: &str| {
@@ -364,8 +369,9 @@ fn recursive_prefix_matches_wrappers_and_filters_cycles_and_guard_leaks() {
         })
         .collect();
     let idx: Vec<usize> = (0..units.len()).collect();
-    let found = prefix::select_leading_prefix(&units, &idx, std::slice::from_ref(&inc), &scope)
-        .expect("recursive prefix matches");
+    let found =
+        prefix::select_leading_prefix(&units, &idx, std::slice::from_ref(&inc), &[], &scope)
+            .expect("recursive prefix matches");
     assert_eq!(found.text, "#include \"common.h\"\n");
     // dirty.c (3) and macro.c (4) stop before common.h; a.c (0), b.c (1), c.c (2), leak.c (5) match
     assert_eq!(found.matches, vec![0, 1, 2, 5]);
@@ -438,7 +444,14 @@ fn cluster_pch_selects_isolated_headers_and_rejects_macro_leaks_and_undefs() {
         })
         .collect();
     let idx: Vec<usize> = (0..units.len()).collect();
-    let plans = cluster::select_clusters(&units, &idx, std::slice::from_ref(&inc), &args, &scope);
+    let plans = cluster::select_clusters(
+        &units,
+        &idx,
+        std::slice::from_ref(&inc),
+        &args,
+        &scope,
+        &BTreeSet::new(),
+    );
     assert_eq!(plans.len(), 1);
     // undef.cc (3) and middef.cc (4) are disqualified; a.cc, b.cc, c.cc cluster on core.hpp only.
     // api.hpp is rejected because cfg.hpp defines API_V2 tested by api.hpp!
@@ -548,7 +561,14 @@ fn macro_isolation_repeats_until_nothing_more_leaves() {
     .concat();
     let (scope, units) = fixture("fixed-point", &files, &tus, &["clang++", "-I", "inc"]);
     let dirs = [scope.root.join("inc")];
-    let plans = cluster::select_clusters(&units, &[0, 1, 2], &dirs, &units[0].args, &scope);
+    let plans = cluster::select_clusters(
+        &units,
+        &[0, 1, 2],
+        &dirs,
+        &units[0].args,
+        &scope,
+        &BTreeSet::new(),
+    );
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].text, "#include \"c.hpp\"\n");
     fs::remove_dir_all(&scope.root).unwrap();
@@ -576,7 +596,14 @@ fn clusters_are_filtered_before_the_cluster_limit() {
     let (scope, units) = fixture("truncate", &files, &tus, &["clang++", "-I", "inc"]);
     let dirs = [scope.root.join("inc")];
     let idx: Vec<usize> = (0..units.len()).collect();
-    let plans = cluster::select_clusters(&units, &idx, &dirs, &units[0].args, &scope);
+    let plans = cluster::select_clusters(
+        &units,
+        &idx,
+        &dirs,
+        &units[0].args,
+        &scope,
+        &BTreeSet::new(),
+    );
     assert_eq!(plans.len(), 8);
     assert!(plans.iter().all(|p| p.matches.iter().all(|&i| i < 24)));
     fs::remove_dir_all(&scope.root).unwrap();
@@ -605,7 +632,14 @@ fn cluster_pch_follows_angled_includes_in_include_order() {
     let args = ["clang++", "-iquote", "q", "-I", "inc"];
     let (scope, units) = fixture("angled", &files, &tus, &args);
     let dirs = [scope.root.join("q"), scope.root.join("inc")];
-    let plans = cluster::select_clusters(&units, &[0, 1, 2], &dirs, &units[0].args, &scope);
+    let plans = cluster::select_clusters(
+        &units,
+        &[0, 1, 2],
+        &dirs,
+        &units[0].args,
+        &scope,
+        &BTreeSet::new(),
+    );
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].text, "#include <a.hpp>\n#include \"b.hpp\"\n");
     fs::remove_dir_all(&scope.root).unwrap();
@@ -659,9 +693,17 @@ fn every_unit_is_published_once_whatever_the_jobs() {
     units[7].args.push("-DALONE".into());
     for jobs in [1, 2] {
         let lots = Mutex::new(Vec::new());
-        let built = build_with(&units, &scope, &BuildOpts { jobs }, &|lot, pch| {
-            lots.lock().unwrap().push((lot.to_vec(), pch.is_some()));
-        });
+        let built = build_with(
+            &units,
+            &scope,
+            &BuildOpts {
+                permits: &Permits::new(jobs),
+                store: None,
+            },
+            &|lot, pch| {
+                lots.lock().unwrap().push((lot.to_vec(), pch.is_some()));
+            },
+        );
         drop(built);
         let lots = lots.into_inner().unwrap();
         let mut seen: Vec<usize> = lots.iter().flat_map(|(lot, _)| lot.clone()).collect();
@@ -697,4 +739,263 @@ fn permits_bound_concurrent_pch_builds() {
         });
         assert_eq!(peak.into_inner(), jobs);
     }
+}
+
+/// Builds `units` against `store`: the PCHs published, by the units they serve.
+fn stored_build(units: &[Unit], scope: &Scope, store: &Store) -> Vec<(Vec<usize>, Arc<Pch>)> {
+    let got = Mutex::new(Vec::new());
+    let opts = BuildOpts {
+        permits: &Permits::new(2),
+        store: Some(store),
+    };
+    let built = build_with(units, scope, &opts, &|lot, pch| {
+        let lot = lot.to_vec();
+        got.lock().unwrap().extend(pch.map(|p| (lot, p)));
+    });
+    drop(built);
+    let mut got = got.into_inner().unwrap();
+    got.sort_by_key(|(lot, _)| lot.clone());
+    got
+}
+
+#[test]
+fn stored_pchs_serve_later_builds_until_an_input_changes() {
+    let files = file_set(&[
+        (
+            "inc/common.h",
+            "#pragma once\nint common() { return 0; }\n".into(),
+        ),
+        (
+            "a.cc",
+            "#include \"common.h\"\nint a() { return 1; }\n".into(),
+        ),
+        (
+            "b.cc",
+            "#include \"common.h\"\nint b() { return 2; }\n".into(),
+        ),
+    ]);
+    let tus = ["a.cc", "b.cc"].map(String::from);
+    let (scope, units) = fixture("store", &files, &tus, &["clang++", "-I", "inc"]);
+    let store = Store::new(&scope.root.join("cache"), "test");
+    let first = stored_build(&units, &scope, &store);
+    assert_eq!(first.len(), 1, "one prefix PCH");
+    let generation = first[0].1.generation_id.expect("stored");
+    let stored = store.pch_path(&generation);
+    assert!(
+        stored.is_file() && first[0].1.path != stored,
+        "built apart, then kept"
+    );
+    let hit = stored_build(&units, &scope, &store);
+    assert_eq!(
+        (hit[0].1.generation_id, &hit[0].1.path),
+        (Some(generation), &stored)
+    );
+    // a unit alone builds none: it takes the stored PCH, and retries without it on an error
+    let alone = stored_build(&units[..1], &scope, &store);
+    assert_eq!(alone[0].1.generation_id, Some(generation));
+    assert!(alone[0].1.retry_on_error);
+    let mut pch_unit = units[0].clone();
+    use_pch(&mut pch_unit.args, &alone[0].1);
+    let _guard = crate::lock();
+    let parser = crate::parse::Parser::new().unwrap();
+    let tu = parser.parse_with_opts(&pch_unit, &scope, parse_opts(Some(&alone[0].1), false));
+    assert_eq!((tu.failed, tu.error_count), (None, 0), "{:?}", tu.errors);
+    fs::write(
+        scope.root.join("inc/common.h"),
+        "#pragma once\nint changed;\n",
+    )
+    .unwrap();
+    let rebuilt = stored_build(&units, &scope, &store);
+    assert_ne!(rebuilt[0].1.generation_id, Some(generation));
+    assert!(stored.is_file(), "a generation is never written again");
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn clusters_chain_on_the_prefix_and_follow_its_generation() {
+    let mut files = vec![("inc/pre.h", "#pragma once\nint pre;\n".to_owned())];
+    let mut tus = Vec::new();
+    for (k, big) in ["big1", "big2"].iter().enumerate() {
+        let header = format!("#pragma once\nint {big}();\n{}", pad(70));
+        files.push((["inc/", big, ".hpp"].concat().leak(), header));
+        for j in 0..3 {
+            tus.push(format!("u{k}{j}.cc"));
+            let text = format!("#include \"pre.h\"\nint u{k}{j}();\n#include \"{big}.hpp\"\n");
+            files.push((tus.last().unwrap().clone().leak(), text));
+        }
+    }
+    let files = file_set(
+        &files
+            .iter()
+            .map(|(p, t)| (*p, t.clone()))
+            .collect::<Vec<_>>(),
+    );
+    let (scope, units) = fixture("chain", &files, &tus, &["clang++", "-I", "inc"]);
+    let store = Store::new(&scope.root.join("cache"), "test");
+    let chained = |got: &[(Vec<usize>, Arc<Pch>)]| {
+        let children: Vec<_> = got
+            .iter()
+            .filter(|(_, p)| p.parent_generation_id.is_some())
+            .collect();
+        assert_eq!(children.len(), 2, "a cluster on the prefix per header");
+        children
+            .iter()
+            .map(|(_, p)| p.parent_generation_id)
+            .collect::<Vec<_>>()
+    };
+    let parents = chained(&stored_build(&units, &scope, &store));
+    fs::write(scope.root.join("inc/pre.h"), "#pragma once\nint pre2;\n").unwrap();
+    let again = chained(&stored_build(&units, &scope, &store));
+    assert_ne!(again, parents, "a new base, new children");
+    let hit = stored_build(&units, &scope, &store);
+    assert_eq!(chained(&hit), again);
+    let (lot, pch) = hit
+        .iter()
+        .find(|(_, p)| p.parent_generation_id.is_some())
+        .unwrap();
+    let mut unit = units[lot[0]].clone();
+    use_pch(&mut unit.args, pch);
+    let _guard = crate::lock();
+    let parser = crate::parse::Parser::new().unwrap();
+    let tu = parser.parse_with_opts(&unit, &scope, parse_opts(Some(pch), false));
+    assert_eq!((tu.failed, tu.error_count), (None, 0), "{:?}", tu.errors);
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn forced_includes_fold_into_the_pch_and_stay_roots() {
+    // twice.h has no guard: forced twice, it reads both halves
+    let twice = "#ifdef SEEN\nint second() { return 2; }\n#else\n#define SEEN\nint first() { return 1; }\n#endif\n";
+    let files = file_set(&[
+        (
+            "inc/common.h",
+            "#pragma once\nint common() { return 0; }\n".into(),
+        ),
+        ("inc/a.h", "int fa() { return 3; }\n".into()),
+        ("inc/twice.h", twice.into()),
+        (
+            "u0.cc",
+            "#include \"common.h\"\nint u0() { return first(); }\n".into(),
+        ),
+        (
+            "u1.cc",
+            "#include \"common.h\"\nint u1() { return second(); }\n".into(),
+        ),
+    ]);
+    let tus = ["u0.cc", "u1.cc"].map(String::from);
+    let args = [
+        "clang++",
+        "-I",
+        "inc",
+        "-include",
+        "inc/a.h",
+        "-includeinc/twice.h",
+    ];
+    let args = [&args[..], &["-include", "inc/twice.h"]].concat();
+    let (scope, units) = fixture("fold", &files, &tus, &args);
+    let prepared = prepare(&units, &scope);
+    let _guard = crate::lock();
+    let parser = crate::parse::Parser::new().unwrap();
+    for (i, unit) in units.iter().enumerate() {
+        assert!(
+            prepared.pch(i).is_some(),
+            "the forced includes are in the PCH"
+        );
+        let opts = parse_opts(prepared.pch(i), false);
+        let mut on = parser.parse_with_opts(&prepared.units[i], &scope, opts);
+        let mut off = parser.parse_with_opts(unit, &scope, ParseOpts::default());
+        prepared.includes(i, &mut on.includes);
+        prepared.includes(i, &mut off.includes);
+        assert_eq!(off, on);
+        let names: Vec<&str> = on.defs.iter().map(|d| d.name.as_str()).collect();
+        for name in ["fa", "first", "second", "common"] {
+            assert!(names.contains(&name), "{name}: {names:?}");
+        }
+    }
+    let off = parser.parse_with_opts(&units[0], &scope, ParseOpts::default());
+    for root in ["a.h", "twice.h"] {
+        assert!(
+            off.includes.iter().any(|p| p.ends_with(root)),
+            "{root}: {:?}",
+            off.includes
+        );
+    }
+    drop(prepared);
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn a_pch_with_an_excluded_input_makes_the_unit_want_ir_unless_its_ir_is_skipped() {
+    let files = file_set(&[("a.cc", "int a() { return 1; }\n".into())]);
+    let tus = ["a.cc".to_owned()];
+    let (mut scope, units) = fixture("excluded-ir", &files, &tus, &["clang++"]);
+    scope.no_ir = false;
+    let _guard = crate::lock();
+    let parser = crate::parse::Parser::new().unwrap();
+    let parse = |pch_has_excluded, skip_ir| {
+        let opts = ParseOpts {
+            pch_has_excluded,
+            skip_ir,
+            ..ParseOpts::default()
+        };
+        let tu = parser.parse_with_opts(&units[0], &scope, opts);
+        (tu.ir.is_some() || tu.ir_error.is_some(), tu.ir_skipped)
+    };
+    assert_eq!(parse(false, false), (false, false));
+    assert_eq!(parse(true, false), (true, false));
+    // a unit only tests compile: no IR, and none missed
+    assert_eq!(parse(true, true), (false, false));
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn the_search_environment_follows_the_platform() {
+    let env = |n: &str| (n != "C_INCLUDE_PATH").then(|| format!("{n}=x"));
+    let args = |s: &str| {
+        s.split_ascii_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let names = |a: &str, windows, macos| {
+        let set = search_env_with(&args(a), windows, macos, env);
+        set.into_iter().map(|(n, _)| n).collect::<Vec<_>>()
+    };
+    let common = [
+        "CPATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH",
+    ];
+    assert_eq!(names("-Ia", false, false), common);
+    let msvc = names("/external:env:VCPKG", true, false);
+    assert_eq!(msvc[4..], ["INCLUDE", "EXTERNAL_INCLUDE", "VCPKG"]);
+    assert_eq!(names("-Ia", false, true).last().unwrap(), "SDKROOT");
+    assert_eq!(names("-isysroot /sdk", false, true), common);
+}
+
+#[test]
+fn a_macro_defined_only_after_the_header_that_tests_it_leaves_the_header_in_the_cluster() {
+    let api = format!(
+        "#pragma once\n{}#ifdef API_V2\nint api();\n#endif\n",
+        pad(70)
+    );
+    let files = file_set(&[
+        ("inc/api.hpp", api),
+        ("inc/cfg.hpp", "#pragma once\n#define API_V2 1\n".into()),
+        (
+            "a.cc",
+            "#include \"api.hpp\"\n#include \"cfg.hpp\"\nint fa();\n".into(),
+        ),
+        ("b.cc", "#include \"api.hpp\"\nint fb();\n".into()),
+        ("c.cc", "#include \"api.hpp\"\nint fc();\n".into()),
+    ]);
+    let tus = ["a.cc", "b.cc", "c.cc"].map(String::from);
+    let (scope, units) = fixture("late-define", &files, &tus, &["clang++", "-I", "inc"]);
+    let inc = [scope.root.join("inc")];
+    let none = BTreeSet::new();
+    let plans = cluster::select_clusters(&units, &[0, 1, 2], &inc, &units[0].args, &scope, &none);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].matches, [0, 1, 2]);
+    assert_eq!(plans[0].text, "#include \"api.hpp\"\n");
+    fs::remove_dir_all(&scope.root).unwrap();
 }

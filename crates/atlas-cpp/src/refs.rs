@@ -5,7 +5,8 @@
 //! the repository its body names (with whether a field or global is read or written), and a hash
 //! of the body's AST that a comment, a layout change or a local's new name leaves alone. The
 //! macros a body expands come from the unit's preprocessing record, by line.
-use crate::indirect::{binop_kids, unop_kids, with_file};
+use crate::indirect::{binop_kids, unop_kids};
+use crate::parse::file_cache::with_file_id;
 use crate::parse::{RawRefSymbol, RawRefUse, Scope, origin};
 use atlas_model::schema::{
     REF_MAY_WRITE as MAY_WRITE, REF_READ as READ, REF_WRITE as WRITE, RefKind,
@@ -292,7 +293,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 r.get_start().get_file_location(),
                 r.get_end().get_file_location(),
             );
-            let sig = with_file(a.file?.get_path(), |bytes| {
+            let sig = with_file_id(a.file?, |bytes| {
                 let text = bytes.get(a.offset as usize..b.offset as usize)?;
                 Some(hex16(Sha256::new_with_prefix(text)))
             })

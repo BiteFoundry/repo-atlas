@@ -28,10 +28,33 @@ fn lib_trait(f: &Value) -> Option<&str> {
 
 /// What the reachability walk found among the base functions that no command reaches.
 pub(super) struct Unreached<'a> {
-    orphan: Vec<Option<&'a Value>>,
+    /// how many plain functions nothing reaches, and the ids of the first 8 as the warning shows
+    /// them
+    orphans: usize,
+    shown: Vec<String>,
     library: usize,
     under: usize,
     traits: IndexMap<&'a str, usize>,
+}
+
+/// Where a walk goes on from: a node with the call context it is entered in.
+pub(super) type Queue<'a> = Vec<(u32, Option<&'a str>)>;
+
+/// What a walk does on taking base edge `i` in context `cur`: pushes node `to` with each
+/// context the edge's rules lead to.
+pub(super) type Step<'a, 'g> = &'g dyn Fn(usize, Option<&'a str>, u32, &mut Queue<'a>);
+
+/// The base call graph, raw or typed, its nodes numbered from 0.
+pub(super) struct Graph<'a, 'g> {
+    pub(super) nodes: usize,
+    /// (from, to) of each base edge, in order
+    pub(super) arcs: Vec<(u32, u32)>,
+    /// the node of each base function, in order
+    pub(super) fn_nodes: Vec<u32>,
+    /// the nodes the base commands start from
+    pub(super) roots: Vec<u32>,
+    /// `None` when no edge has context rules
+    pub(super) step: Option<Step<'a, 'g>>,
 }
 
 fn base_nodes<'a>(
@@ -113,111 +136,147 @@ pub(super) fn find_unreached<'a>(
 ) -> Unreached<'a> {
     let mut nodes: FxHashMap<Cow<str>, u32> = FxHashMap::default();
     let (arcs, fn_nodes) = base_nodes(base, ids, base_edges, base_fns, &mut nodes);
-    let edge_items = items(base, "edges");
-    let has_ctx = edge_items
+    let roots = (items(base, "commands").iter())
+        .filter_map(|c| nodes.get(prop(get(c, "root")).as_ref()).copied())
+        .collect();
+    let edges = items(base, "edges");
+    let has_ctx = edges
         .iter()
         .any(|e| get(e, "ctx").is_some_and(Value::is_array));
-    // Each adjacency slot points to the original edge so its context rules remain available.
-    let mut start = vec![0usize; nodes.len() + 1];
-    for &(from, _) in &arcs {
+    let step: Step<'a, '_> = &|i, cur, to, queue| push_contexts(&edges[i], cur, to, queue);
+    let functions = items(base, "functions");
+    let graph = Graph {
+        nodes: nodes.len(),
+        arcs,
+        fn_nodes,
+        roots,
+        step: has_ctx.then_some(step),
+    };
+    sort_unreached(
+        &graph,
+        |i| lib_trait(&functions[i]),
+        |i| join_item(get(&functions[i], "id")),
+    )
+}
+
+/// The functions of `graph` no command reaches: `lib_trait` and `shown` read base function `i`.
+pub(super) fn sort_unreached<'a>(
+    graph: &Graph<'a, '_>,
+    lib_trait: impl Fn(usize) -> Option<&'a str>,
+    shown: impl Fn(usize) -> String,
+) -> Unreached<'a> {
+    let adjacency = adjacency(graph);
+    let seen = reach(graph, &adjacency, graph.roots.clone());
+    let fn_nodes = &graph.fn_nodes;
+    let by_lib = reach(
+        graph,
+        &adjacency,
+        (fn_nodes.iter().enumerate())
+            .filter(|&(i, &u)| !seen[u as usize] && lib_trait(i).is_some())
+            .map(|(_, &u)| u)
+            .collect(),
+    );
+    let mut found = Unreached {
+        orphans: 0,
+        shown: Vec::new(),
+        library: 0,
+        under: 0,
+        traits: IndexMap::new(),
+    };
+    for (i, &u) in fn_nodes.iter().enumerate() {
+        if seen[u as usize] {
+            continue;
+        }
+        match (lib_trait(i), by_lib[u as usize]) {
+            (Some(t), _) => {
+                found.library += 1;
+                *found.traits.entry(t).or_default() += 1;
+            }
+            (None, true) => found.under += 1,
+            (None, false) => {
+                if found.orphans < 8 {
+                    found.shown.push(shown(i));
+                }
+                found.orphans += 1;
+            }
+        }
+    }
+    found
+}
+
+/// Each node's outgoing arcs: those of node `u` are `outgoing[start[u]..start[u + 1]]`, each the
+/// index of its edge so that its context rules stay at hand.
+struct Adjacency {
+    start: Vec<usize>,
+    outgoing: Vec<u32>,
+}
+
+fn adjacency(graph: &Graph<'_, '_>) -> Adjacency {
+    let mut start = vec![0usize; graph.nodes + 1];
+    for &(from, _) in &graph.arcs {
         start[from as usize + 1] += 1;
     }
-    for u in 0..nodes.len() {
+    for u in 0..graph.nodes {
         start[u + 1] += start[u];
     }
     let mut fill = start.clone();
-    let mut outgoing = vec![0u32; arcs.len()];
-    for (i, &(from, _)) in arcs.iter().enumerate() {
+    let mut outgoing = vec![0u32; graph.arcs.len()];
+    for (i, &(from, _)) in graph.arcs.iter().enumerate() {
         let slot = &mut fill[from as usize];
         outgoing[*slot] = i as u32;
         *slot += 1;
     }
-    let walk = |roots: Vec<u32>| {
-        let mut seen = vec![false; nodes.len()];
-        let successors = |u: u32| &outgoing[start[u as usize]..start[u as usize + 1]];
-        if has_ctx {
-            let mut visited = crate::fx::FxHashSet::default();
-            let mut queue: Vec<_> = roots.into_iter().map(|u| (u, None)).collect();
-            while let Some((u, cur)) = queue.pop() {
-                if !visited.insert((u, cur)) {
-                    continue;
-                }
-                seen[u as usize] = true;
-                for &index in successors(u) {
-                    let index = index as usize;
-                    let to = arcs[index].1;
-                    push_contexts(&edge_items[index], cur, to, &mut queue);
-                }
+    Adjacency { start, outgoing }
+}
+
+/// The nodes a walk from `roots` reaches, following the context rules when there are any.
+fn reach<'a>(graph: &Graph<'a, '_>, adj: &Adjacency, roots: Vec<u32>) -> Vec<bool> {
+    let mut seen = vec![false; graph.nodes];
+    let successors = |u: u32| &adj.outgoing[adj.start[u as usize]..adj.start[u as usize + 1]];
+    if let Some(step) = graph.step {
+        let mut visited = crate::fx::FxHashSet::default();
+        let mut queue: Queue<'a> = roots.into_iter().map(|u| (u, None)).collect();
+        while let Some((u, cur)) = queue.pop() {
+            if !visited.insert((u, cur)) {
+                continue;
             }
-        } else {
-            let mut queue = roots;
-            while let Some(u) = queue.pop() {
-                if std::mem::replace(&mut seen[u as usize], true) {
-                    continue;
-                }
-                queue.extend(successors(u).iter().map(|&i| arcs[i as usize].1));
+            seen[u as usize] = true;
+            for &index in successors(u) {
+                let index = index as usize;
+                step(index, cur, graph.arcs[index].1, &mut queue);
             }
         }
-        seen
-    };
-    let seen = walk(
-        items(base, "commands")
-            .iter()
-            .filter_map(|c| nodes.get(prop(get(c, "root")).as_ref()).copied())
-            .collect(),
-    );
-    let by_lib = walk(
-        items(base, "functions")
-            .iter()
-            .zip(&fn_nodes)
-            .filter(|&(f, &u)| !seen[u as usize] && lib_trait(f).is_some())
-            .map(|(_, &u)| u)
-            .collect(),
-    );
-    let mut orphan: Vec<Option<&Value>> = Vec::new();
-    let (mut library, mut under) = (0usize, 0usize);
-    let mut traits: IndexMap<&str, usize> = IndexMap::new();
-    for (f, &u) in items(base, "functions").iter().zip(&fn_nodes) {
-        if seen[u as usize] {
-            continue;
-        }
-        match (lib_trait(f), by_lib[u as usize]) {
-            (Some(t), _) => {
-                library += 1;
-                *traits.entry(t).or_default() += 1;
+    } else {
+        let mut queue = roots;
+        while let Some(u) = queue.pop() {
+            if std::mem::replace(&mut seen[u as usize], true) {
+                continue;
             }
-            (None, true) => under += 1,
-            (None, false) => orphan.push(get(f, "id")),
+            queue.extend(successors(u).iter().map(|&i| graph.arcs[i as usize].1));
         }
     }
-    Unreached {
-        orphan,
-        library,
-        under,
-        traits,
-    }
+    seen
 }
 
 /// Reports the unreachable functions (`fn_unreachable`) and the library-called ones
 /// (`fn_library_called`).
 pub(super) fn report_unreached(ck: &mut Checker, u: Unreached<'_>) {
     let Unreached {
-        orphan,
+        orphans,
+        shown,
         library,
         under,
         traits,
     } = u;
-    if !orphan.is_empty() {
-        let shown: Vec<String> = orphan.iter().take(8).map(|v| join_item(*v)).collect();
+    if orphans > 0 {
         ck.warn(
             "fn_unreachable",
             "base",
             Value::Null,
             format!(
-                "어느 커맨드에서도 닿지 않는 함수 {}개 ({}{}){}",
-                orphan.len(),
+                "어느 커맨드에서도 닿지 않는 함수 {orphans}개 ({}{}){}",
                 shown.join(", "),
-                if orphan.len() > 8 { ", …" } else { "" },
+                if orphans > 8 { ", …" } else { "" },
                 if library > 0 {
                     ". 라이브러리가 부르는 구현과 그 아래 함수는 따로 셈 (fn_library_called)"
                 } else {

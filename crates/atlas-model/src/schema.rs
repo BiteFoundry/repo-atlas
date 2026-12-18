@@ -538,6 +538,28 @@ impl Edge {
         });
         out
     }
+
+    /// [`Self::step_ctx`]'s contexts, in its order and each once, handed to `visit` without a
+    /// list: for a walk that takes an edge many times.
+    pub fn visit_step_ctx<'a>(&'a self, cur: Option<&str>, mut visit: impl FnMut(Option<&'a str>)) {
+        let Some(rules) = self.ctx.as_deref() else {
+            return visit(None);
+        };
+        let any = cur.is_some() && rules.iter().all(|r| r.from.is_none());
+        let hit = |r: &EdgeContext| any || r.from.as_deref() == cur;
+        let mut matched = false;
+        for (i, r) in rules.iter().enumerate() {
+            if hit(r) {
+                matched = true;
+                if !rules[..i].iter().any(|p| p.to == r.to && hit(p)) {
+                    visit(r.to.as_deref());
+                }
+            }
+        }
+        if cur.is_none() && !matched {
+            visit(None);
+        }
+    }
 }
 
 /// Apply the same transition rules to typed edges and to raw JSON during validation.

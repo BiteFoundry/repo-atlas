@@ -49,9 +49,9 @@ pub(super) fn trace(graph: &Graph, plan: &Programs, tests: &mut [Test]) -> Rules
                 }
                 continue;
             }
-            let mut dest = graph.entries(i, recv, tpl).peekable();
-            guarded[i] |= dest.peek().is_none();
-            for entry @ (v, recv, tpl) in dest {
+            let mut entered = false;
+            graph.visit_entries(i, recv, tpl, |entry @ (v, recv, tpl)| {
+                entered = true;
                 let program = pid
                     .filter(|&p| programs[p].2.contains(&v) || mains.contains_key(&v))
                     .or_else(|| open_pid.filter(|_| lib_roots.contains(&v)));
@@ -63,7 +63,8 @@ pub(super) fn trace(graph: &Graph, plan: &Programs, tests: &mut [Test]) -> Rules
                     id
                 });
                 rules[i].push((from, to));
-            }
+            });
+            guarded[i] |= !entered;
         }
     }
     Rules {

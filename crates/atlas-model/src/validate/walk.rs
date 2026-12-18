@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// Whether `v` has type `ty` at the top level (array items are checked one by one).
-fn shape_ok(v: &Value, ty: Ty) -> bool {
+pub(super) fn shape_ok(v: &Value, ty: Ty) -> bool {
     match ty {
         Ty::Str => v.is_string(),
         Ty::Bool => v.is_boolean(),
@@ -88,6 +88,12 @@ pub(super) fn walk_fields(d: &Value) -> Checker {
 }
 
 impl Checker {
+    /// `field_type_invalid` of the field at path `p`, which must hold `ty`.
+    pub(super) fn type_invalid(&mut self, w: &str, p: String, ty: Ty) {
+        let message = format!("필드 형식 오류 {p}: {}이어야 함", expected(ty));
+        self.err("field_type_invalid", w, Value::String(p), message);
+    }
+
     /// One record: unknown fields, then wrong types, then missing required fields, then the
     /// children in table order.
     fn walk(&mut self, v: &Value, kind: &'static str, path: &Path<'_>, w: &str) {
@@ -119,13 +125,7 @@ impl Checker {
     fn walk_string_map(&mut self, m: &Map<String, Value>, path: &Path<'_>, w: &str) {
         for (k, value) in object_entries(m) {
             if !value.is_string() {
-                let p = path.field(k);
-                self.err(
-                    "field_type_invalid",
-                    w,
-                    Value::String(p.clone()),
-                    format!("필드 형식 오류 {p}: 문자열이어야 함"),
-                );
+                self.type_invalid(w, path.field(k), Ty::Str);
             }
         }
     }
@@ -133,24 +133,12 @@ impl Checker {
     fn walk_refs(&mut self, m: &Map<String, Value>, path: &Path<'_>, w: &str) {
         for (fn_id, value) in object_entries(m) {
             if !value.is_array() {
-                let p = path.field(fn_id);
-                self.err(
-                    "field_type_invalid",
-                    w,
-                    Value::String(p.clone()),
-                    format!("필드 형식 오류 {p}: 배열이어야 함"),
-                );
+                self.type_invalid(w, path.field(fn_id), Ty::Arr(&Ty::Any));
                 continue;
             }
             for (i, item) in value.as_array().into_iter().flatten().enumerate() {
                 if !item.is_object() {
-                    let pi = Path::Item(path, fn_id, i).text();
-                    self.err(
-                        "field_type_invalid",
-                        w,
-                        Value::String(pi.clone()),
-                        format!("필드 형식 오류 {pi}: 객체이어야 함"),
-                    );
+                    self.type_invalid(w, Path::Item(path, fn_id, i).text(), Ty::Obj("refUse"));
                     continue;
                 }
                 self.walk(item, "refUse", &Path::Item(path, fn_id, i), w);
@@ -174,23 +162,11 @@ impl Checker {
                 continue;
             }
             if !shape_ok(value, ty) {
-                let p = path.field(k);
-                self.err(
-                    "field_type_invalid",
-                    w,
-                    Value::String(p.clone()),
-                    format!("필드 형식 오류 {p}: {}이어야 함", expected(ty)),
-                );
+                self.type_invalid(w, path.field(k), ty);
             } else if let Ty::Arr(item) = ty {
                 for (i, x) in value.as_array().into_iter().flatten().enumerate() {
                     if !shape_ok(x, *item) {
-                        let pi = Path::Item(path, k, i).text();
-                        self.err(
-                            "field_type_invalid",
-                            w,
-                            Value::String(pi.clone()),
-                            format!("필드 형식 오류 {pi}: {}이어야 함", expected(*item)),
-                        );
+                        self.type_invalid(w, Path::Item(path, k, i).text(), *item);
                     }
                 }
             }

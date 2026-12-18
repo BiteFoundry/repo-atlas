@@ -31,6 +31,7 @@ mod member_ptr;
 pub mod parse;
 pub mod paths;
 mod pch;
+mod pch_bundle;
 pub mod poly;
 pub mod py_bridge;
 mod refs;
@@ -101,12 +102,19 @@ pub(crate) struct LibclangInfo {
 /// (`0` for standard upstream `libclang`). A failed load is remembered because the clang crate
 /// rejects a second load attempt in the same process.
 pub(crate) fn probe_libclang() -> Result<LibclangInfo, String> {
+    probe_libclang_then(|_| ()).map(|(info, ())| info)
+}
+
+/// [`probe_libclang`], then `f` with that load of libclang.
+pub(crate) fn probe_libclang_then<T>(
+    f: impl FnOnce(&clang::Clang) -> T,
+) -> Result<(LibclangInfo, T), String> {
     static FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let _guard = lock();
     if let Some(e) = FAILED.get() {
         return Err(e.clone());
     }
-    let parser = parse::Parser::new().map_err(|e| {
+    let clang = clang::Clang::new().map_err(|e| {
         let e = format!(
             "libclang을 불러오지 못함 ({e}). {}",
             libclang::help(libclang::Os::current())
@@ -117,8 +125,9 @@ pub(crate) fn probe_libclang() -> Result<LibclangInfo, String> {
         .or_else(libclang::resolved_library_path)
         .map(|p| p.display().to_string());
     let abi = atlas_clang_ext::AtlasClangExt::from_loaded().map_or(0, |e| e.abi_version());
-    drop(parser);
-    Ok(LibclangInfo { path, abi })
+    let out = f(&clang);
+    drop(clang);
+    Ok((LibclangInfo { path, abi }, out))
 }
 
 /// Whether libclang can be loaded, with what to do when not on this OS ([`libclang::help`]).
@@ -129,17 +138,10 @@ pub fn libclang_available() -> Result<(), String> {
 /// libclang's version (`Ubuntu clang version 18.1.3 (1ubuntu1)`), for the parse cache's key.
 pub fn libclang_version() -> Result<String, String> {
     let _guard = lock();
-    let parser = parse::Parser::new()?;
+    let clang = clang::Clang::new()?;
     let v = clang::get_version();
-    drop(parser);
+    drop(clang);
     Ok(v)
-}
-
-/// Active `libatlas_clang` ABI version (`0` for standard upstream libclang), for cache isolation.
-pub(crate) fn libclang_abi_version() -> u32 {
-    libclang::resolved_library_path()
-        .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
-        .map_or(0, |ext| ext.abi_version())
 }
 
 /// One libclang per process (the clang crate's rule): parsing in this process takes turns.
@@ -238,7 +240,7 @@ fn cut_lines(lines: &[&str], start: parse::At, end: parse::At) -> Option<String>
         .map(|(pad, l)| pad + l.len() - l.trim_start().len())
         .min()
         .unwrap_or(0);
-    let mut code = String::new();
+    let mut code = String::with_capacity(taken.iter().map(|(pad, l)| pad + l.len() + 1).sum());
     for (k, &(pad, l)) in taken.iter().enumerate() {
         if k > 0 {
             code.push('\n');
@@ -286,9 +288,27 @@ pub struct Extra<'a> {
     pub no_ir: bool,
     /// Opt-in macro-isolated cluster PCH for faster cold C/C++ indexing (`--fast-pch`).
     pub fast_pch: bool,
-    /// Optional cache-warming shard `(k, n)` where `0 <= k < n`: parses only units with
-    /// `i % n == k` into `cache` and returns an empty atlas without running `assemble` (B4).
+    /// Optional cache-warming shard `(k, n)` where `0 <= k < n`: parses only the units
+    /// `shard_by` gives shard `k` into `cache` and returns an empty atlas without running
+    /// `assemble` (B4).
     pub shard: Option<(usize, usize)>,
+    /// How `shard` picks its units (`--shard-by`, M3-D).
+    pub shard_by: ShardBy,
+    /// Builds the persistent PCHs a build of all the units would beside `cache` and returns an
+    /// empty atlas without parsing the units (`--pch-warm`, M3-D). A shard of the same cache takes
+    /// them; one whose units pick another header set than all the units did builds that PCH.
+    pub pch_warm: bool,
+}
+
+/// How a shard of `--shard K/N` picks its units (`--shard-by`, M3-D).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShardBy {
+    /// unit `i` goes to shard `i % N`
+    #[default]
+    Mod,
+    /// the units the same targets compile go together: the largest groups first, each to the
+    /// shard with the fewest units, a group larger than a shard's share cut into runs of units
+    Group,
 }
 
 /// [`build()`] with a parse cache: units whose result is in the cache are not parsed. The data is
@@ -299,7 +319,10 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let inputs = build::Inputs::select(o, extra)?;
     phase(&mut timings, "compdb", t.elapsed());
     if let (Some((k, n)), Some(cache)) = (extra.shard, extra.cache) {
-        return inputs.warm(o, (k, n), cache, timings);
+        return inputs.warm(o, (k, n, extra.shard_by), cache, timings);
+    }
+    if let (true, Some(cache)) = (extra.pch_warm, extra.cache) {
+        return inputs.pch_warm(o, cache, timings);
     }
     inputs.finish(o, extra, t, timings)
 }

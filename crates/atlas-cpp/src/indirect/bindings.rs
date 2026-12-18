@@ -41,7 +41,7 @@ impl<'a> Bindings<'a> {
                 b.note_flow(flow, held);
             }
             for call in &tu.indirect.calls {
-                let Some(caller) = ix.owner(&call.owner, unit) else {
+                let Some(caller) = ix.owner(tu.indirect.owner(call.owner), unit) else {
                     continue;
                 };
                 for target in ix.targets(&call.usr, call.dynamic, Some(caller), unit) {

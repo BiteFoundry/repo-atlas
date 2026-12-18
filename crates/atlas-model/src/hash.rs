@@ -38,19 +38,37 @@ fn is_js_space(c: char) -> bool {
     )
 }
 
-struct Out {
-    text: String,
+/// Where normalized text goes: a `String` for [`normalize`], straight into SHA-256 for
+/// [`body_hash`].
+trait Sink {
+    fn put(&mut self, s: &str);
+}
+
+impl Sink for String {
+    fn put(&mut self, s: &str) {
+        self.push_str(s);
+    }
+}
+
+impl Sink for Sha256 {
+    fn put(&mut self, s: &str) {
+        self.update(s.as_bytes());
+    }
+}
+
+struct Out<S> {
+    sink: S,
     last: Option<char>,
     gap: bool,
 }
 
-impl Out {
+impl<S: Sink> Out<S> {
     fn emit(&mut self, piece: &str) {
         if self.gap && is_word(self.last) && is_word(piece.chars().next()) {
-            self.text.push(' ');
+            self.sink.put(" ");
         }
         self.gap = false;
-        self.text.push_str(piece);
+        self.sink.put(piece);
         if let Some(c) = piece.chars().next_back() {
             self.last = Some(c);
         }
@@ -219,10 +237,15 @@ fn piece_end(code: &str, i: usize, c: char) -> usize {
 /// places as stepping over characters would. Characters are read whole only where the rules care
 /// about one: whitespace, the character before a raw string, and the one inside `'x'`.
 pub fn normalize(code: &str) -> String {
+    normalize_into(code, String::with_capacity(code.len()))
+}
+
+/// [`normalize`], each piece given to `sink` as it is found.
+fn normalize_into<S: Sink>(code: &str, sink: S) -> S {
     let s = code.as_bytes();
     let n = s.len();
     let mut out = Out {
-        text: String::with_capacity(code.len()),
+        sink,
         last: None,
         gap: false,
     };
@@ -243,21 +266,24 @@ pub fn normalize(code: &str) -> String {
         out.emit(&code[i..end]);
         i = end;
     }
-    out.text
+    out.sink
 }
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 fn hex_prefix(bytes: &[u8], count: usize) -> String {
     let mut hex = String::with_capacity(count * 2);
-    for b in bytes.iter().take(count) {
-        hex.push(char::from_digit(u32::from(b >> 4), 16).expect("nibble"));
-        hex.push(char::from_digit(u32::from(b & 15), 16).expect("nibble"));
+    for &b in bytes.iter().take(count) {
+        hex.push(char::from(HEX[usize::from(b >> 4)]));
+        hex.push(char::from(HEX[usize::from(b & 15)]));
     }
     hex
 }
 
-/// First 16 lowercase hex digits of SHA-256 over the UTF-8 bytes of [`normalize`]`(code)`.
+/// First 16 lowercase hex digits of SHA-256 over the UTF-8 bytes of [`normalize`]`(code)`. The
+/// normalized text goes into the hash as it is made, never held whole.
 pub fn body_hash(code: &str) -> String {
-    let digest = Sha256::digest(normalize(code).as_bytes());
+    let digest = normalize_into(code, Sha256::new()).finalize();
     hex_prefix(&digest, 8)
 }
 

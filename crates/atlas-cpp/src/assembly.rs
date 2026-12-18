@@ -10,7 +10,7 @@ use crate::report::{ERRORS_KEPT, ratio, report_sites};
 use crate::targets::compile_config_of;
 use crate::{
     BuildReport, IrSkipped, Laps, Options, Targets, cli, context, doc_comment, http, indirect,
-    member_ptr, parse, py_bridge, tcl_bridge, tests_api,
+    member_ptr, parse, poly, py_bridge, tcl_bridge, tests_api,
 };
 use atlas_common::config::Config;
 use atlas_model::schema::{
@@ -108,7 +108,6 @@ fn program_commands(p: &Placed, c2: &tests_api::Found) -> (Vec<Command>, Vec<(us
 /// What the commands step reads besides [`Placed`].
 struct CommandInput<'a> {
     config: &'a Config,
-    jobs: usize,
     linked: &'a [BTreeSet<usize>],
     tus: &'a [Tu],
     names: &'a [String],
@@ -205,7 +204,7 @@ pub(super) struct AssemblyInput<'a> {
     pub scope: &'a Scope,
     pub project: &'a tests_api::Project,
     pub units: &'a [(String, Unit)],
-    pub read: &'a dyn Fn(&str) -> Option<String>,
+    pub read: &'a (dyn Fn(&str) -> Option<String> + Sync),
 }
 
 /// The data from the gathered units. `read` gives a repository file by its relative path.
@@ -271,14 +270,13 @@ pub(super) fn assemble(
         linked: &linked,
         tus: &tus,
         c2: &c2,
-        prod_bases: &prod_bases,
         unit_bad: &unit_bad,
         ref_symbols: &ref_symbols,
     };
     let (graph, tcl, py, scratch) =
         build_graph(&placed, calls, codes, records, &mut report, &mut laps);
     let atlas = snapshot_atlas(o, input.units, targets, snapshot, graph, &mut report);
-    laps.lap("commands");
+    laps.lap("snapshot");
     let history = atlas_model::History::new(&atlas);
     let u = atlas_engine::View::new(history.snapshot(0)).unreached();
     report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
@@ -383,7 +381,6 @@ struct RecordSources<'a> {
     linked: &'a [BTreeSet<usize>],
     tus: &'a [Tu],
     c2: &'a tests_api::Found,
-    prod_bases: &'a Bases,
     unit_bad: &'a [bool],
     ref_symbols: &'a [parse::RawRefSymbol],
 }
@@ -408,7 +405,6 @@ fn build_graph(
         linked,
         tus,
         c2,
-        prod_bases,
         unit_bad,
         ref_symbols,
     } = sources;
@@ -423,6 +419,7 @@ fn build_graph(
         recovered,
         mut edges,
         mut tests,
+        receivers,
     } = calls;
     let CallScratch {
         out,
@@ -454,25 +451,34 @@ fn build_graph(
     let tcl = tcl_bridge::resolve(tus, &functions, unit_target);
     let py = py_bridge::resolve(tus, &functions, unit_target);
     laps.lap("records");
-    let commands = resolve_commands(
+    let cmd_input = CommandInput {
+        config,
+        linked,
+        tus,
+        names,
+        functions: &functions,
+        c2,
+        ind,
+    };
+    let commands = build_commands(placed, cmd_input, &mut edges, report);
+    laps.lap("build_commands");
+    context::apply(
         placed,
-        CommandInput {
-            config,
-            jobs,
-            linked,
-            tus,
-            names,
-            functions: &functions,
-            c2,
-            ind,
-        },
-        prod_bases,
+        tus,
+        c2.test_units(),
+        receivers,
+        &commands,
         &mut tests,
         &mut edges,
         out,
         report,
+        jobs,
     );
+    laps.lap("context");
+    populate_dyn_candidates(&mut edges);
+    laps.lap("dyn_candidates");
     let refs = references(placed, c2, ref_symbols, &edges, &mut functions);
+    laps.lap("references");
     let graph = Graph {
         functions,
         edges,
@@ -568,6 +574,7 @@ struct Calls<'a> {
     recovered: HashSet<(&'a str, u32)>,
     edges: Vec<Edge>,
     tests: Vec<Test>,
+    receivers: poly::ReceiverPlan,
 }
 
 fn resolve_calls<'a>(
@@ -595,7 +602,7 @@ fn resolve_calls<'a>(
         ..
     } = *placed;
     let mut base_cleanups = Vec::new();
-    let (mut out, call_sites, edge_ctxs, unreached) = direct_sites(
+    let (mut out, call_sites, edge_ctxs, unreached, receivers) = direct_sites(
         placed,
         linked,
         [bases, prod_bases],
@@ -679,34 +686,8 @@ fn resolve_calls<'a>(
         recovered,
         edges,
         tests,
+        receivers,
     }
-}
-
-fn resolve_commands(
-    placed: &Placed,
-    input: CommandInput,
-    prod_bases: &Bases,
-    tests: &mut [Test],
-    edges: &mut Vec<Edge>,
-    out: &[Vec<Site>],
-    report: &mut BuildReport,
-) -> Vec<Command> {
-    let (tus, c2, jobs) = (input.tus, input.c2, input.jobs);
-    let commands = build_commands(placed, input, edges, report);
-    context::apply(
-        placed,
-        tus,
-        c2.test_units(),
-        prod_bases,
-        &commands,
-        tests,
-        edges,
-        out,
-        report,
-        jobs,
-    );
-    populate_dyn_candidates(edges);
-    commands
 }
 
 fn references(

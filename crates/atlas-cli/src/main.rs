@@ -29,14 +29,21 @@ use format::*;
 use run_build::{head_commit, load_config, run_build};
 use std::process::ExitCode;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn run(cli: Cli) -> Result<ExitCode, Failure> {
+    if matches!(cli.command, Command::CppWorker) {
+        on_worker_stack(|| {
+            let mut stdout = std::io::stdout().lock();
+            atlas_cpp::worker_lines(std::io::stdin().lock(), &mut stdout)
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut stdout = std::io::stdout().lock();
     let done: Result<(), Failure> = match cli.command {
         Command::Cdb { cmd } => return Ok(cdb::run(cmd)?),
-        Command::CppWorker => {
-            atlas_cpp::worker_lines(std::io::stdin().lock(), &mut stdout)?;
-            Ok(())
-        }
         Command::Mcp {
             file,
             data,
@@ -58,6 +65,22 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
         command => run_data(command, &mut stdout),
     };
     done.map(|()| ExitCode::SUCCESS)
+}
+
+/// Runs `work` on a thread with a 16 MiB stack: libclang recurses deeply into some sources, past
+/// the 1 MiB (Windows) or 8 MiB (Linux) of the main thread. A panic in it goes on in the caller.
+fn on_worker_stack<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    use anyhow::Context;
+    let thread = std::thread::Builder::new()
+        .name("cpp-worker".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(work)
+        .context("cpp-worker 스레드 시작 실패")?;
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn run_data(command: Command, stdout: &mut impl std::io::Write) -> Result<(), Failure> {
@@ -113,5 +136,30 @@ fn main() -> ExitCode {
             eprintln!("repo-atlas: {e:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_stack_tests {
+    use super::on_worker_stack;
+
+    #[test]
+    fn worker_thread_holds_12_mib_on_its_stack() {
+        let sum = on_worker_stack(|| {
+            assert_eq!(std::thread::current().name(), Some("cpp-worker"));
+            let mut frame = [1u8; 12 << 20];
+            std::hint::black_box(&mut frame);
+            Ok(frame.iter().map(|&b| usize::from(b)).sum::<usize>())
+        })
+        .unwrap();
+        assert_eq!(sum, 12 << 20);
+    }
+
+    #[test]
+    fn worker_panic_reaches_the_caller() {
+        let caught = std::panic::catch_unwind(|| {
+            on_worker_stack(|| -> anyhow::Result<()> { panic!("worker") })
+        });
+        assert!(caught.is_err());
     }
 }

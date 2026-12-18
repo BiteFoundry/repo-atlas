@@ -2,6 +2,7 @@ use super::*;
 use super::{
     args::is_cl,
     read::{export_pair, merge_same},
+    stamp::fresh,
 };
 use crate::parse::Unit;
 
@@ -474,4 +475,121 @@ fn visual_studio_build_folders_are_found() {
         Some(dir.join("compile_commands.json"))
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrapper_options_stay_with_their_wrapper() {
+    let command = "env -u CCACHE_DISABLE -i A=1 timeout -k 5 -s KILL 300 time -f %e exec -a cc ccache g++ -c a.c";
+    assert_eq!(
+        args::strip_wrappers(split_command(command)),
+        ["g++", "-c", "a.c"]
+    );
+}
+
+#[test]
+fn output_options_leave_the_others() {
+    let kept = |a: &str| match output_option(a) {
+        Output::No(k) => Some(k.into_owned()),
+        _ => None,
+    };
+    let fortify = "-Wp,-D_FORTIFY_SOURCE=2";
+    assert_eq!(
+        kept("-Wp,-MD,obj/a.d,-D_FORTIFY_SOURCE=2").as_deref(),
+        Some(fortify)
+    );
+    assert_eq!(kept(fortify).as_deref(), Some(fortify));
+    for a in [
+        "-Wp,-MMD,obj/a.d",
+        "-MFobj/a.d",
+        "-MTa.o",
+        "-MQa.o",
+        "-MD",
+        "-oa.o",
+    ] {
+        assert_eq!(kept(a), None, "{a}");
+    }
+    assert!(matches!(output_option("-MF"), Output::WithNext));
+    assert_eq!(
+        kept("-fparse-all-comments").as_deref(),
+        Some("-fparse-all-comments")
+    );
+    // one configuration whatever the dependency file
+    let unit = |d: &str| Unit {
+        file: PathBuf::from("/r/a.c"),
+        dir: PathBuf::from("/r"),
+        args: words(&[
+            "cc",
+            &format!("-Wp,-MD,{d},-DX"),
+            &format!("-MF{d}"),
+            "-c",
+            "a.c",
+        ]),
+        outputs: vec![],
+    };
+    assert_eq!(merge_same(vec![unit("a.d"), unit("b.d")]).len(), 1);
+}
+
+fn cmake_found() -> bool {
+    let found = std::process::Command::new("cmake")
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !found {
+        eprintln!("SKIP: cmake가 없어 configure 기록 사례를 건너뜀");
+    }
+    found
+}
+
+/// A C project in `src` with this `CMakeLists.txt`, and its build folder.
+fn project(name: &str, lists: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("atlas-stamp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let lists = format!("cmake_minimum_required(VERSION 3.16)\nproject(p C)\n{lists}\n");
+    std::fs::write(dir.join("src/CMakeLists.txt"), lists).unwrap();
+    std::fs::write(dir.join("src/a.c"), "int a(void) { return 0; }\n").unwrap();
+    (dir.join("src"), dir.join("build"))
+}
+
+#[test]
+fn a_configure_is_skipped_while_nothing_it_read_changed() {
+    if !cmake_found() {
+        return;
+    }
+    let (src, build) = project("fresh", "add_library(a a.c)");
+    let args = words(&["-DX=1"]);
+    let cc = cmake_configure(&src, &build, &args).unwrap();
+    assert_eq!(fresh(&src, &build, &args), Some(cc.clone()));
+    assert_eq!(fresh(&src, &build, &[]), None, "other arguments");
+    std::fs::rename(&cc, build.join("cc.json")).unwrap();
+    assert_eq!(fresh(&src, &build, &args), None, "no compile commands");
+    std::fs::rename(build.join("cc.json"), &cc).unwrap();
+    assert_eq!(fresh(&src, &build, &args), Some(cc.clone()));
+    let lists = src.join("CMakeLists.txt");
+    let text = std::fs::read_to_string(&lists).unwrap();
+    std::fs::write(&lists, format!("{text}# changed\n")).unwrap();
+    assert_eq!(fresh(&src, &build, &args), None, "an input changed");
+    std::fs::write(&lists, format!("{text}message(FATAL_ERROR broken)\n")).unwrap();
+    assert!(cmake_configure(&src, &build, &args).is_err());
+    assert!(
+        !build.join("atlas-configure.json").exists(),
+        "a failed configure"
+    );
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
+}
+
+#[test]
+fn a_configure_that_globs_is_not_recorded() {
+    if !cmake_found() {
+        return;
+    }
+    for (name, glob) in [
+        ("depends", "file(GLOB s CONFIGURE_DEPENDS *.c)"),
+        ("plain", "file(GLOB s *.c)"),
+    ] {
+        let (src, build) = project(name, &format!("{glob}\nadd_library(a ${{s}})"));
+        cmake_configure(&src, &build, &[]).unwrap();
+        assert_eq!(fresh(&src, &build, &[]), None, "{name}");
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
+    }
 }

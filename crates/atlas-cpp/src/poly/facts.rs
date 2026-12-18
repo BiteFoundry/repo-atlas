@@ -18,19 +18,19 @@ pub enum Origin {
         usr: String,
         dynamic: bool,
         // The call's static class, when no code outside the repository derives from it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         class: Option<String>,
     },
     Out {
         usr: String,
         index: usize,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default)]
         dynamic: bool,
     },
     Written {
         usr: String,
         index: usize,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default)]
         dynamic: bool,
     },
     Either(Box<Origin>, Box<Origin>),
@@ -63,7 +63,7 @@ pub struct Facts {
     pub(super) virtual_bases: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub(super) specs: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default)]
     pub(super) static_locals: BTreeSet<String>,
     pub(crate) methods: HashMap<String, Method>,
 }
@@ -71,10 +71,6 @@ pub struct Facts {
 impl Facts {
     pub(crate) fn made_in(&self, owner: &str) -> impl Iterator<Item = &String> {
         self.makers.get(owner).into_iter().flatten()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self == &Self::default()
     }
 
     pub(crate) fn shrink(&mut self) {

@@ -1,4 +1,5 @@
-use super::{Origin, Origins, Slot, THIS, facts::Flow, origins::Val};
+use super::origins::{Key, SlotKey, SlotRef, Val};
+use super::{Origin, Origins, Slot, THIS, facts::Flow};
 use crate::parse::Tu;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -102,13 +103,14 @@ impl<'a> Origins<'a> {
 
     fn propagate<'o>(&mut self, flows: Flows<'a>, overrides: &impl Fn(&str) -> &'o [&'o str]) {
         for (to, _) in &flows {
-            self.values.insert(to.clone(), Val::Set(BTreeSet::new()));
+            self.values
+                .insert(Key(to.clone()), Val::Set(BTreeSet::new()));
         }
         let flows: Vec<_> = flows.into_iter().collect();
         let mut readers: HashMap<Slot, Vec<usize>> = HashMap::new();
         for (i, (_, from)) in flows.iter().enumerate() {
             self.source_slots(from, overrides, &mut |slot| {
-                readers.entry(slot.clone()).or_default().push(i)
+                readers.entry(slot.to_slot()).or_default().push(i)
             });
         }
         let mut queue: VecDeque<_> = (0..flows.len()).collect();
@@ -116,10 +118,15 @@ impl<'a> Origins<'a> {
         while let Some(i) = queue.pop_front() {
             queued[i] = false;
             let (to, from) = &flows[i];
+            let key: &dyn SlotKey = to.as_ref();
+            // a destination that may hold any class stays so
+            if self.values[key] == Val::Top {
+                continue;
+            }
             let value = self.eval(from, overrides);
             if self
                 .values
-                .get_mut(to.as_ref())
+                .get_mut(key)
                 .expect("flow destination")
                 .extend(value)
             {
@@ -137,19 +144,18 @@ impl<'a> Origins<'a> {
         &self,
         from: &Origin,
         overrides: &impl Fn(&str) -> &'o [&'o str],
-        visit: &mut impl FnMut(&Slot),
+        visit: &mut impl FnMut(SlotRef),
     ) {
         match from {
-            Origin::Slot(slot) => visit(slot),
+            Origin::Slot(slot) => visit(slot.key()),
             Origin::Ret { usr, dynamic, .. }
             | Origin::Out { usr, dynamic, .. }
             | Origin::Written { usr, dynamic, .. } => {
                 for method in self.runs(usr, *dynamic, overrides(usr)) {
-                    let method = method.to_owned();
-                    visit(&match from {
-                        Origin::Out { index, .. } => Slot::Param(method, *index),
-                        Origin::Written { index, .. } => Slot::Written(method, *index),
-                        _ => Slot::Return(method),
+                    visit(match from {
+                        Origin::Out { index, .. } => SlotRef::Param(method, *index),
+                        Origin::Written { index, .. } => SlotRef::Written(method, *index),
+                        _ => SlotRef::Return(method),
                     });
                 }
             }

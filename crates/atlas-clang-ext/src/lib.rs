@@ -1,8 +1,9 @@
 //! Safe runtime wrapper for optional `libatlas_clang` C ABI extensions.
 //!
 //! When the active `libclang` library exports `atlas_clang_abi_version()` in [`MIN_ABI_VERSION`]..=[`ABI_VERSION`], this crate
-//! exposes single-pass LLVM IR emission (`emit_active_ir`), in-process PCH generation
-//! (`build_pch`), and bundled Clang resource-directory discovery (`resource_dir`).
+//! exposes single-pass LLVM IR emission (`emit_active_ir`, and from ABI v3 the binary
+//! `emit_active_ir_bin`), in-process PCH generation (`build_pch`), and bundled Clang
+//! resource-directory discovery (`resource_dir`).
 //! Standard upstream `libclang` libraries simply return `None` from [`AtlasClangExt::open`] and
 //! [`AtlasClangExt::from_loaded`], keeping the existing fallback path intact.
 
@@ -17,8 +18,9 @@ use std::path::{Path, PathBuf};
 
 /// Minimum supported C ABI version exported by `atlas_clang_abi_version`.
 pub const MIN_ABI_VERSION: u32 = 1;
-/// Current C ABI version exported by `atlas_clang_abi_version` (v2 fixes PCH `UnitIr` emission).
-pub const ABI_VERSION: u32 = 2;
+/// Current C ABI version exported by `atlas_clang_abi_version` (v2 fixes PCH `UnitIr` emission;
+/// v3 adds parse options, the decl filter and `AIR1` emission).
+pub const ABI_VERSION: u32 = 3;
 
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type ResourceDirFn = unsafe extern "C" fn() -> *const c_char;
@@ -37,6 +39,15 @@ type BuildPchFn = unsafe extern "C" fn(
 type FreeStringFn = unsafe extern "C" fn(*mut c_char);
 type ClassifyFn = unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int;
 type SetRootFilterFn = unsafe extern "C" fn(*const RawRootFilter, *mut RawRootFilter);
+type SetParseOptsFn = unsafe extern "C" fn(*const RawParseOpts, *mut RawParseOpts);
+type SetDeclFilterFn = unsafe extern "C" fn(*const RawDeclFilter, *mut RawDeclFilter);
+type BytesCallback = unsafe extern "C" fn(*const u8, usize, *mut c_void) -> c_int;
+type EmitActiveIrBinFn = unsafe extern "C" fn(
+    *const RawIrEmitOpts,
+    Option<BytesCallback>,
+    *mut c_void,
+    *mut *mut c_char,
+) -> c_int;
 
 /// `AtlasRootFilter` of `AtlasExt.h`.
 #[repr(C)]
@@ -45,6 +56,98 @@ struct RawRootFilter {
     classify: Option<ClassifyFn>,
     user_data: *mut c_void,
     loaded_pp_mode: c_int,
+}
+
+/// `AtlasParseOpts` of `AtlasExt.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawParseOpts {
+    skip_file_decls: c_int,
+}
+
+/// `AtlasDeclFilter` of `AtlasExt.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawDeclFilter {
+    classify: Option<ClassifyFn>,
+    user_data: *mut c_void,
+    loaded_pp_mode: c_int,
+    flags: u32,
+    pinned_namespaces: *const *const c_char,
+    pinned_namespace_count: usize,
+}
+
+/// `AtlasIrEmitOpts` of `AtlasExt.h`.
+#[repr(C)]
+struct RawIrEmitOpts {
+    engine: c_int,
+    keep_events: c_int,
+}
+
+/// The ABI v3 functions, all exported from `abi_version >= 3`.
+#[derive(Clone, Copy)]
+struct V3Fns {
+    set_parse_opts: SetParseOptsFn,
+    set_decl_filter: SetDeclFilterFn,
+    emit_active_ir_bin: EmitActiveIrBinFn,
+}
+
+/// Options read once when a parse starts, for every thread (`AtlasParseOpts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ParseOpts {
+    /// No `ASTUnit` file-level declaration index and no macro definition tracking.
+    pub skip_file_decls: bool,
+}
+
+/// What a decl filter's `classify` says about a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum FileClass {
+    Outside = 0,
+    Repo = 1,
+    /// A repository file whose declarations read from a PCH are left out (with
+    /// [`DeclFilter::skip_pch_files`]).
+    SkipPch = 2,
+}
+
+impl From<FileClass> for c_int {
+    fn from(class: FileClass) -> Self {
+        class as c_int
+    }
+}
+
+/// The decl filter of [`AtlasClangExt::with_decl_filter`] (`AtlasDeclFilter`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeclFilter<'a> {
+    pub loaded_pp_mode: LoadedPpMode,
+    /// Top-level system namespaces and linkage specifications outside the repository are
+    /// left out unless a repository file is included from their file.
+    pub skip_non_ancestor_sys_ns: bool,
+    /// A PCH's macro definitions and outside macro expansions are passed over unread.
+    pub peek_pp_detail: bool,
+    /// Declarations read from a PCH in [`FileClass::SkipPch`] files are left out, in every
+    /// declaration context.
+    pub skip_pch_files: bool,
+    /// Top-level namespaces kept in every redeclaration.
+    pub pinned_namespaces: &'a [&'a str],
+}
+
+impl DeclFilter<'_> {
+    fn flags(&self) -> u32 {
+        u32::from(self.skip_non_ancestor_sys_ns)
+            | u32::from(self.peek_pp_detail) << 1
+            | u32::from(self.skip_pch_files) << 2
+    }
+}
+
+/// How `atlas_clang_emit_active_ir_bin` builds the `UnitIr` (`AtlasIrEngine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i32)]
+pub enum IrEngine {
+    #[default]
+    CodeGen = 0,
+    /// Not implemented by the library yet: the call fails.
+    DirectAst = 1,
 }
 
 /// What the root visit of a translation unit does with the preprocessing record loaded from a
@@ -75,10 +178,10 @@ struct FilterContext<'a, F> {
     panic: Cell<Option<Box<dyn Any + Send + 'static>>>,
 }
 
-/// Runs `classify` for libatlas_clang: 1 in the repository, 0 outside, -1 (stop the visit) when
-/// it panicked. A panic must not leave through an `extern "C"` function.
+/// Runs `classify` for libatlas_clang: its answer, or -1 (stop the visit) when it panicked.
+/// A panic must not leave through an `extern "C"` function.
 #[allow(unsafe_code)]
-unsafe extern "C" fn classify_trampoline<F: Fn(&Path) -> bool>(
+unsafe extern "C" fn classify_trampoline<T: Into<c_int>, F: Fn(&Path) -> T>(
     path: *const c_char,
     user_data: *mut c_void,
 ) -> c_int {
@@ -91,7 +194,7 @@ unsafe extern "C" fn classify_trampoline<F: Fn(&Path) -> bool>(
         (ctx.classify)(Path::new(raw.as_ref()))
     }));
     match answer {
-        Ok(in_repo) => c_int::from(in_repo),
+        Ok(answer) => answer.into(),
         Err(payload) => {
             let first = ctx.panic.take().unwrap_or(payload);
             ctx.panic.set(Some(first));
@@ -100,50 +203,105 @@ unsafe extern "C" fn classify_trampoline<F: Fn(&Path) -> bool>(
     }
 }
 
-/// Puts the filter before it back, however the visit ends.
-struct RestoreFilter {
-    set: SetRootFilterFn,
-    prev: RawRootFilter,
+/// Puts the setting before it back, however the call ends.
+struct Restore<T: Copy> {
+    set: unsafe extern "C" fn(*const T, *mut T),
+    prev: T,
 }
 
-impl Drop for RestoreFilter {
+impl<T: Copy> Drop for Restore<T> {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: `prev` is what `set` wrote when this guard's filter was installed.
+        // SAFETY: `prev` is what `set` wrote when this guard's setting was installed.
         unsafe { (self.set)(&self.prev, std::ptr::null_mut()) };
     }
 }
 
+/// Runs `f` with `next` set; the setting before it is back afterwards.
 #[allow(unsafe_code)]
+fn with_set<T: Copy, R>(
+    set: unsafe extern "C" fn(*const T, *mut T),
+    next: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    let mut prev = next;
+    // SAFETY: both pointers are valid for the call; what `next` points to outlives the guard.
+    unsafe { set(&next, &mut prev) };
+    let _guard = Restore { set, prev };
+    f()
+}
+
+/// Runs `f` with the C callback and context of `classify`; a panic in `classify` is raised
+/// again once `f` has returned.
+fn with_classify<R, T: Into<c_int>, F: Fn(&Path) -> T>(
+    classify: F,
+    f: impl FnOnce(ClassifyFn, *mut c_void) -> R,
+) -> R {
+    let ctx = FilterContext {
+        classify: &classify,
+        panic: Cell::new(None),
+    };
+    let out = f(
+        classify_trampoline::<T, F>,
+        (&raw const ctx).cast_mut().cast(),
+    );
+    if let Some(payload) = ctx.panic.take() {
+        resume_unwind(payload);
+    }
+    out
+}
+
 fn with_filter<R, F: Fn(&Path) -> bool>(
     set: SetRootFilterFn,
     loaded_pp_mode: LoadedPpMode,
     classify: F,
     f: impl FnOnce() -> R,
 ) -> R {
-    let ctx = FilterContext {
-        classify: &classify,
-        panic: Cell::new(None),
-    };
-    let next = RawRootFilter {
-        classify: Some(classify_trampoline::<F>),
-        user_data: (&raw const ctx).cast_mut().cast(),
-        loaded_pp_mode: loaded_pp_mode as c_int,
-    };
-    let mut prev = RawRootFilter {
-        classify: None,
-        user_data: std::ptr::null_mut(),
-        loaded_pp_mode: 0,
-    };
-    // SAFETY: both pointers are valid for the call; `ctx` outlives the guard that removes it.
-    unsafe { set(&next, &mut prev) };
-    let guard = RestoreFilter { set, prev };
-    let out = f();
-    drop(guard);
-    if let Some(payload) = ctx.panic.take() {
-        resume_unwind(payload);
+    with_classify(classify, |classify, user_data| {
+        let next = RawRootFilter {
+            classify: Some(classify),
+            user_data,
+            loaded_pp_mode: loaded_pp_mode as c_int,
+        };
+        with_set(set, next, f)
+    })
+}
+
+fn with_decl_filter<R, F: Fn(&Path) -> FileClass>(
+    set: SetDeclFilterFn,
+    filter: &DeclFilter<'_>,
+    classify: F,
+    f: impl FnOnce() -> R,
+) -> R {
+    // a name with a NUL names no namespace
+    let names: Vec<CString> = filter
+        .pinned_namespaces
+        .iter()
+        .filter_map(|name| CString::new(*name).ok())
+        .collect();
+    let pinned: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+    with_classify(classify, |classify, user_data| {
+        let next = RawDeclFilter {
+            classify: Some(classify),
+            user_data,
+            loaded_pp_mode: filter.loaded_pp_mode as c_int,
+            flags: filter.flags(),
+            pinned_namespaces: pinned.as_ptr(),
+            pinned_namespace_count: pinned.len(),
+        };
+        with_set(set, next, f)
+    })
+}
+
+/// Appends the payload of `atlas_clang_emit_active_ir_bin` to the `Vec<u8>` at `user_data`.
+#[allow(unsafe_code)]
+unsafe extern "C" fn extend_bytes(data: *const u8, len: usize, user_data: *mut c_void) -> c_int {
+    // SAFETY: `user_data` is the `Vec<u8>` of the running `emit_bin` call and `data` holds
+    // `len` bytes for this call.
+    unsafe {
+        (*user_data.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(data, len));
     }
-    out
+    0
 }
 
 /// Result of compiling a PCH in-process via `atlas_clang_build_pch`.
@@ -166,6 +324,8 @@ pub struct AtlasClangExt {
     free_string_fn: FreeStringFn,
     /// absent in a library built before the root filter: the visit is then libclang's own
     set_root_filter_fn: Option<SetRootFilterFn>,
+    /// present from ABI v3
+    v3: Option<V3Fns>,
 }
 
 impl AtlasClangExt {
@@ -205,6 +365,15 @@ impl AtlasClangExt {
                 .get::<SetRootFilterFn>(b"atlas_clang_set_root_filter\0")
                 .ok()
                 .map(|f| *f);
+            let v3 = if abi_version >= 3 {
+                Some(V3Fns {
+                    set_parse_opts: *library.get(b"atlas_clang_set_parse_opts\0").ok()?,
+                    set_decl_filter: *library.get(b"atlas_clang_set_decl_filter\0").ok()?,
+                    emit_active_ir_bin: *library.get(b"atlas_clang_emit_active_ir_bin\0").ok()?,
+                })
+            } else {
+                None
+            };
             Some(Self {
                 _library: library,
                 abi_version,
@@ -214,11 +383,12 @@ impl AtlasClangExt {
                 build_pch_fn,
                 free_string_fn,
                 set_root_filter_fn,
+                v3,
             })
         }
     }
 
-    /// Reported `atlas_clang_abi_version()` of the loaded sidecar (`1` or `2`).
+    /// Reported `atlas_clang_abi_version()` of the loaded sidecar (`1` to `3`).
     pub fn abi_version(&self) -> u32 {
         self.abi_version
     }
@@ -249,6 +419,76 @@ impl AtlasClangExt {
         match self.set_root_filter_fn {
             Some(set) => with_filter(set, loaded_pp_mode, classify, f),
             None => f(),
+        }
+    }
+
+    /// Runs `f` with `opts` set for the parses that start meanwhile on any thread; the options
+    /// before them are back afterwards, also after a panic. `None` before ABI v3, without
+    /// running `f`.
+    pub fn with_parse_opts<R>(&self, opts: ParseOpts, f: impl FnOnce() -> R) -> Option<R> {
+        let next = RawParseOpts {
+            skip_file_decls: c_int::from(opts.skip_file_decls),
+        };
+        Some(with_set(self.v3?.set_parse_opts, next, f))
+    }
+
+    /// Runs `f` with this thread's visits filtered by `filter` in place of the root filter
+    /// ([`Self::with_root_filter`]): `classify` is asked once per file of a visit, and a
+    /// panic in it stops the visit and is raised again here, after the filter before this one
+    /// is back. `None` before ABI v3, without running `f`.
+    pub fn with_decl_filter<R>(
+        &self,
+        filter: &DeclFilter<'_>,
+        classify: impl Fn(&Path) -> FileClass,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        Some(with_decl_filter(
+            self.v3?.set_decl_filter,
+            filter,
+            classify,
+            f,
+        ))
+    }
+
+    /// Emits the `UnitIr` of the currently live `ASTUnit` on this thread as one `AIR1`
+    /// payload; `keep_events` keeps the recorded events for another emission. `None` before
+    /// ABI v3.
+    pub fn emit_active_ir_bin(
+        &self,
+        engine: IrEngine,
+        keep_events: bool,
+    ) -> Option<Result<Vec<u8>, String>> {
+        Some(self.emit_bin(self.v3?.emit_active_ir_bin, engine, keep_events))
+    }
+
+    #[allow(unsafe_code)]
+    fn emit_bin(
+        &self,
+        emit: EmitActiveIrBinFn,
+        engine: IrEngine,
+        keep_events: bool,
+    ) -> Result<Vec<u8>, String> {
+        let opts = RawIrEmitOpts {
+            engine: engine as c_int,
+            keep_events: c_int::from(keep_events),
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `opts`, `bytes` and `err_ptr` are valid for the call; `extend_bytes` reads
+        // `bytes` through the context pointer; the error string is freed.
+        let rc = unsafe {
+            emit(
+                &opts,
+                Some(extend_bytes),
+                (&raw mut bytes).cast(),
+                &mut err_ptr,
+            )
+        };
+        let err = self.take_c_string(err_ptr, None);
+        if rc == 0 {
+            Ok(bytes)
+        } else {
+            Err(err.unwrap_or_else(|| format!("atlas_clang_emit_active_ir_bin failed ({rc})")))
         }
     }
 
@@ -450,6 +690,255 @@ mod tests {
             Some("classify first")
         );
         assert!(SLOT.get().classify.is_none());
+    }
+
+    const NO_DECL_FILTER: RawDeclFilter = RawDeclFilter {
+        classify: None,
+        user_data: std::ptr::null_mut(),
+        loaded_pp_mode: 0,
+        flags: 0,
+        pinned_namespaces: std::ptr::null(),
+        pinned_namespace_count: 0,
+    };
+
+    thread_local! {
+        static PARSE: Cell<c_int> = const { Cell::new(0) };
+        static DECL: Cell<RawDeclFilter> = const { Cell::new(NO_DECL_FILTER) };
+    }
+
+    /// `atlas_clang_set_parse_opts` without the library.
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn fake_parse_opts(next: *const RawParseOpts, out_prev: *mut RawParseOpts) {
+        // SAFETY: the callers pass a valid `next` and a valid or null `out_prev`.
+        unsafe {
+            if !out_prev.is_null() {
+                (*out_prev).skip_file_decls = PARSE.get();
+            }
+            PARSE.set((*next).skip_file_decls);
+        }
+    }
+
+    /// `atlas_clang_set_decl_filter` without the library.
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn fake_decl_filter(
+        next: *const RawDeclFilter,
+        out_prev: *mut RawDeclFilter,
+    ) {
+        // SAFETY: the callers pass a valid `next` and a valid or null `out_prev`.
+        unsafe {
+            if !out_prev.is_null() {
+                *out_prev = DECL.get();
+            }
+            DECL.set(*next);
+        }
+    }
+
+    /// `atlas_clang_emit_active_ir_bin` without the library: a payload of the magic and
+    /// `keep_events`.
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn fake_emit_bin(
+        opts: *const RawIrEmitOpts,
+        cb: Option<BytesCallback>,
+        user_data: *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> c_int {
+        // SAFETY: the callers pass valid options, callback and error pointer.
+        unsafe {
+            if (*opts).engine != 0 {
+                *out_err = c"direct-ast engine not implemented".as_ptr().cast_mut();
+                return 5;
+            }
+            let payload = [b'A', b'I', b'R', b'1', (*opts).keep_events as u8];
+            (cb.unwrap())(payload.as_ptr(), payload.len(), user_data)
+        }
+    }
+
+    /// An extension over this process with the given ABI v3 functions; its strings are static.
+    #[allow(unsafe_code)]
+    fn fake_ext(v3: Option<V3Fns>) -> AtlasClangExt {
+        unsafe extern "C" fn no_dir() -> *const c_char {
+            std::ptr::null()
+        }
+        unsafe extern "C" fn no_record(_: c_int) -> c_int {
+            0
+        }
+        unsafe extern "C" fn no_ir(
+            _: *mut *mut c_char,
+            _: *mut usize,
+            _: *mut *mut c_char,
+        ) -> c_int {
+            1
+        }
+        #[allow(clippy::too_many_arguments)]
+        unsafe extern "C" fn no_pch(
+            _: c_int,
+            _: *const *const c_char,
+            _: *const c_char,
+            _: c_int,
+            _: *const c_char,
+            _: *mut *mut c_char,
+            _: *mut usize,
+            _: *mut *mut c_char,
+        ) -> c_int {
+            1
+        }
+        unsafe extern "C" fn static_string(_: *mut c_char) {}
+        #[cfg(unix)]
+        let library = libloading::Library::from(libloading::os::unix::Library::this());
+        #[cfg(windows)]
+        let library = libloading::Library::from(libloading::os::windows::Library::this().unwrap());
+        AtlasClangExt {
+            _library: library,
+            abi_version: if v3.is_some() { 3 } else { 2 },
+            resource_dir_fn: no_dir,
+            set_record_ir_fn: no_record,
+            emit_active_ir_fn: no_ir,
+            build_pch_fn: no_pch,
+            free_string_fn: static_string,
+            set_root_filter_fn: None,
+            v3,
+        }
+    }
+
+    fn fake_v3() -> Option<V3Fns> {
+        Some(V3Fns {
+            set_parse_opts: fake_parse_opts,
+            set_decl_filter: fake_decl_filter,
+            emit_active_ir_bin: fake_emit_bin,
+        })
+    }
+
+    /// The installed decl filter's answer for `path` and its pinned namespaces.
+    #[allow(unsafe_code)]
+    fn ask_decl(path: &str) -> (c_int, Vec<String>) {
+        let filter = DECL.get();
+        let path = CString::new(path).unwrap();
+        // SAFETY: the callback, its context and the names belong to a running `with_decl_filter`.
+        unsafe {
+            let names = (0..filter.pinned_namespace_count)
+                .map(|i| {
+                    CStr::from_ptr(*filter.pinned_namespaces.add(i))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            (
+                (filter.classify.unwrap())(path.as_ptr(), filter.user_data),
+                names,
+            )
+        }
+    }
+
+    #[test]
+    fn v3_calls_are_none_before_abi_3() {
+        let ext = fake_ext(None);
+        let ran = Cell::new(false);
+        assert!(
+            ext.with_parse_opts(ParseOpts::default(), || ran.set(true))
+                .is_none()
+        );
+        let filter = DeclFilter::default();
+        assert!(
+            ext.with_decl_filter(&filter, |_| FileClass::Repo, || ran.set(true))
+                .is_none()
+        );
+        assert!(ext.emit_active_ir_bin(IrEngine::CodeGen, true).is_none());
+        assert!(!ran.get());
+    }
+
+    #[test]
+    fn decl_filter_passes_flags_pins_and_file_classes_then_restores() {
+        let ext = fake_ext(fake_v3());
+        let pins = ["CLI", "bad\0name", "crow"];
+        let filter = DeclFilter {
+            loaded_pp_mode: LoadedPpMode::SkipAll,
+            peek_pp_detail: true,
+            skip_pch_files: true,
+            pinned_namespaces: &pins,
+            ..DeclFilter::default()
+        };
+        let classify = |p: &Path| match p.to_str() {
+            Some("repo/pch.h") => FileClass::SkipPch,
+            Some("repo/a.h") => FileClass::Repo,
+            _ => FileClass::Outside,
+        };
+        let out = ext.with_decl_filter(&filter, classify, || {
+            let inner = DeclFilter {
+                skip_non_ancestor_sys_ns: true,
+                ..DeclFilter::default()
+            };
+            ext.with_decl_filter(
+                &inner,
+                |_| FileClass::Repo,
+                || {
+                    assert_eq!((DECL.get().flags, DECL.get().loaded_pp_mode), (1, 0));
+                },
+            );
+            assert_eq!((DECL.get().flags, DECL.get().loaded_pp_mode), (0b110, 2));
+            let pinned = ask_decl("repo/pch.h").1;
+            (
+                ask_decl("repo/pch.h").0,
+                ask_decl("repo/a.h").0,
+                ask_decl("usr/a.h").0,
+                pinned,
+            )
+        });
+        assert_eq!(
+            out,
+            Some((2, 1, 0, vec!["CLI".to_owned(), "crow".to_owned()]))
+        );
+        assert!(DECL.get().classify.is_none());
+    }
+
+    #[test]
+    fn a_panic_restores_the_decl_filter_and_the_parse_opts() {
+        let ext = fake_ext(fake_v3());
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            ext.with_parse_opts(
+                ParseOpts {
+                    skip_file_decls: true,
+                },
+                || {
+                    ext.with_decl_filter(
+                        &DeclFilter::default(),
+                        |_| FileClass::Repo,
+                        || {
+                            assert_eq!((PARSE.get(), ask_decl("a.h").0), (1, 1));
+                            panic!("visit")
+                        },
+                    )
+                },
+            )
+        }));
+        assert!(caught.is_err());
+        assert_eq!(PARSE.get(), 0);
+        assert!(DECL.get().classify.is_none());
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            ext.with_decl_filter(
+                &DeclFilter::default(),
+                |p: &Path| -> FileClass { panic!("classify {}", p.display()) },
+                || ask_decl("first").0,
+            )
+        }));
+        let payload = caught.expect_err("the panic of classify");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some("classify first")
+        );
+        assert!(DECL.get().classify.is_none());
+    }
+
+    #[test]
+    fn emit_active_ir_bin_returns_the_payload_or_the_error() {
+        let ext = fake_ext(fake_v3());
+        assert_eq!(
+            ext.emit_active_ir_bin(IrEngine::CodeGen, true),
+            Some(Ok(b"AIR1\x01".to_vec()))
+        );
+        assert_eq!(
+            ext.emit_active_ir_bin(IrEngine::DirectAst, false),
+            Some(Err("direct-ast engine not implemented".to_owned()))
+        );
     }
 
     #[test]

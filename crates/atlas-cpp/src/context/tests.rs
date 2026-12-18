@@ -201,7 +201,7 @@ fn programs_follow_the_commands_order_past_an_uncut_one_and_a_shared_closure() {
         &p,
         &tus,
         &[],
-        &HashMap::new(),
+        receivers(&tus, &[], &merged),
         &commands,
         &mut [],
         &mut edges,
@@ -360,13 +360,12 @@ fn solve_tests(
         targets: &targets,
     };
     let sites: Vec<Vec<Site>> = functions.iter().map(|_| Vec::new()).collect();
-    let bases = HashMap::new();
     let (tus, edges_mut) = (tus, &mut edges);
     apply(
         &p,
         tus,
         test_units,
-        &bases,
+        receivers(tus, test_units, &merged),
         &commands,
         tests,
         edges_mut,
@@ -375,6 +374,14 @@ fn solve_tests(
         2,
     );
     edges
+}
+
+/// The receivers' plan of a repository without overrides.
+fn receivers(tus: &[Tu], test_units: &[bool], merged: &[Merged]) -> poly::ReceiverPlan {
+    fn none<'o>(_: &str) -> &'o [&'o str] {
+        &[]
+    }
+    poly::ReceiverPlan::new(tus, test_units, merged, &none, None)
 }
 
 /// The functions `root` reaches from its base state, through each edge's contexts.
@@ -827,5 +834,53 @@ fn test_units_neither_make_objects_nor_run_initializers() {
             &[("bin:app", "실행 파일", "main_app")],
         );
         assert_eq!(reach(&edges, "main_app", &runs), kept, "{test_units:?}");
+    }
+}
+
+#[test]
+fn visit_step_ctx_takes_the_contexts_step_ctx_lists_in_order() {
+    use atlas_model::schema::{Edge, EdgeContext, EdgeKind};
+    let rule = |from: Option<&str>, to: Option<&str>| EdgeContext {
+        from: from.map(Into::into),
+        to: to.map(Into::into),
+    };
+    let lists = [
+        None,
+        Some(vec![]),
+        Some(vec![
+            rule(None, Some("a")),
+            rule(None, Some("a")),
+            rule(None, None),
+        ]),
+        Some(vec![
+            rule(Some("x"), Some("a")),
+            rule(None, Some("b")),
+            rule(Some("x"), Some("a")),
+            rule(Some("y"), None),
+            rule(None, Some("a")),
+        ]),
+        Some(vec![
+            rule(Some("x"), None),
+            rule(Some("x"), Some("b")),
+            rule(Some("x"), None),
+        ]),
+    ];
+    for ctx in lists {
+        let edge = Edge {
+            from: "f".into(),
+            to: "g".into(),
+            kind: EdgeKind::Call,
+            cond: None,
+            via: None,
+            conf: None,
+            ctx,
+            sites: None,
+            candidates: None,
+        };
+        for cur in [None, Some("x"), Some("y"), Some("z")] {
+            let mut got = Vec::new();
+            edge.visit_step_ctx(cur, |c| got.push(c));
+            assert_eq!(got, edge.step_ctx(cur), "{:?} from {cur:?}", edge.ctx);
+        }
     }
 }

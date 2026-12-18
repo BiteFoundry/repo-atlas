@@ -1,9 +1,8 @@
 use super::Facts;
+use crate::parse::file_cache::FileCache;
 use crate::parse::{Scope, is_container, is_function, origin, visit_decls};
 use crate::tables::{string_value, strip};
 use clang::{Entity, EntityKind as K, EvaluationResult, TypeKind};
-use std::collections::HashMap;
-use std::path::PathBuf;
 
 /// Read the AST of the already parsed unit, keeping facts in repository files.
 pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
@@ -12,7 +11,7 @@ pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
         configured: !scope.command_registrars.is_empty()
             || scope.app_vars.is_some()
             || scope.messages.is_some(),
-        files: HashMap::new(),
+        files: FileCache::default(),
         facts: Facts::default(),
     };
     visit_decls(children, scope, |e| {
@@ -27,7 +26,7 @@ pub(super) struct Reader<'a> {
     pub(super) scope: &'a Scope,
     /// the scope names registrars, app variables or messages (C8)
     pub(super) configured: bool,
-    files: HashMap<PathBuf, Option<String>>,
+    files: FileCache,
     pub(super) facts: Facts,
 }
 
@@ -37,11 +36,7 @@ impl Reader<'_> {
     }
 
     fn file_ref(&mut self, e: &Entity) -> Option<&str> {
-        let path = e.get_location()?.get_expansion_location().file?.get_path();
-        self.files
-            .entry(path)
-            .or_insert_with_key(|path| self.scope.shown(path))
-            .as_deref()
+        self.files.shown(self.scope, e)
     }
 
     pub(super) fn target(&mut self, e: Entity) -> Option<String> {

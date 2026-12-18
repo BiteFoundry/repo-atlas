@@ -610,15 +610,24 @@ fn public_declarations_stay_open_and_internal_receivers_narrow() {
 fn receiver_facts_round_trip_on_the_call() {
     let mut site =
         json!({"usr": "name", "dynamic": true, "inferred": false, "at": {"line": 1, "col": 1}});
-    for fact in [
-        json!({}),
-        json!({"recv_slot": {"recv_slot": "Top"}}),
-        json!({"recv_slot": {"recv_slot": "Top", "recv_class": "Table"}}),
+    for (fact, expected_recv) in [
+        (json!({}), json!(null)),
+        (
+            json!({"recv_slot": {"recv_slot": "Top"}}),
+            json!({"recv_slot": "Top", "recv_class": null}),
+        ),
+        (
+            json!({"recv_slot": {"recv_slot": "Top", "recv_class": "Table"}}),
+            json!({"recv_slot": "Top", "recv_class": "Table"}),
+        ),
     ] {
         site.as_object_mut()
             .unwrap()
             .extend(fact.as_object().unwrap().clone());
         let call: atlas_cpp::parse::Call = serde_json::from_value(site.clone()).unwrap();
-        assert_eq!(serde_json::to_value(call).unwrap(), site);
+        let encoded = serde_json::to_value(&call).unwrap();
+        assert_eq!(encoded["recv_slot"], expected_recv);
+        let decoded: atlas_cpp::parse::Call = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, call);
     }
 }

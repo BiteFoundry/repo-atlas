@@ -85,19 +85,29 @@ pub struct Branch {
     /// inside an `if` that checks how many words there are (`if (argc >= 1)`, `!args.empty()`)
     pub guarded: bool,
     /// for `argv[n]`: the words compared at `argv[1]` … `argv[n-1]` around it or in the same `&&`
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub prefix: Vec<String>,
 }
 
 /// A call of a repository function with a word as an argument.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WordCall {
-    pub func: FnRef,
+    /// Index into [`Facts::owners`].
+    pub func: u32,
     pub callee: String,
     pub arg: u32,
     pub word: Word,
     /// the word branch the call is in (its `if`)
     pub branch: Option<At>,
+}
+
+impl WordCall {
+    pub(crate) fn same_fields(&self, o: &Self) -> bool {
+        self.callee == o.callee
+            && self.arg == o.arg
+            && self.word == o.word
+            && self.branch == o.branch
+    }
 }
 
 /// A loop over a table that compares an element's string with a word.
@@ -176,30 +186,37 @@ pub struct FnCalls {
 /// What one translation unit gives for the CLI.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub branches: Vec<Branch>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
+    pub(crate) owners: Vec<FnRef>,
+    #[serde(default)]
     pub calls: Vec<WordCall>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub tables: Vec<Table>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub uses: Vec<Use>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub lookups: Vec<Lookup>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub(super) dispatches: Vec<(FnRef, String)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub cli11: Vec<Cli11>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub fn_calls: Vec<FnCalls>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub app_passes: Vec<AppPass>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub app_rets: Vec<AppRet>,
 }
 
 impl Facts {
+    pub(crate) fn owner(&self, id: u32) -> &FnRef {
+        &self.owners[id as usize]
+    }
+
     pub(crate) fn shrink(&mut self) {
+        self.owners.shrink_to_fit();
         self.branches.shrink_to_fit();
         self.calls.shrink_to_fit();
         self.tables.shrink_to_fit();
@@ -215,7 +232,8 @@ impl Facts {
 
 impl Facts {
     pub fn is_empty(&self) -> bool {
-        self.branches.is_empty()
+        self.owners.is_empty()
+            && self.branches.is_empty()
             && self.calls.is_empty()
             && self.tables.is_empty()
             && self.uses.is_empty()
@@ -228,6 +246,13 @@ impl Facts {
 
     pub fn append(&mut self, mut o: Facts) {
         self.branches.append(&mut o.branches);
+        let base = u32::try_from(self.owners.len()).expect("fewer than 2^32 owners");
+        self.owners.append(&mut o.owners);
+        if base != 0 {
+            for c in &mut o.calls {
+                c.func += base;
+            }
+        }
         self.calls.append(&mut o.calls);
         for t in o.tables {
             if !self.tables.iter().any(|x| x.usr == t.usr) {

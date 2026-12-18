@@ -162,15 +162,12 @@ impl<'a> Frame<'a, '_> {
         d: &'a crate::Merged,
         origins: &Origins<'a>,
         overrides: &impl Fn(&str) -> &'a [&'a str],
-        by_usr: &HashMap<&str, Vec<usize>>,
+        (by_usr, bases): (&HashMap<&str, Vec<usize>>, &[Targets<'a>]),
     ) -> BTreeSet<String> {
         let mut excluded = BTreeSet::new();
         let mut admitted = BTreeSet::new();
-        for (usr, dynamic, recv) in dispatched(d) {
+        for ((usr, dynamic, recv), base) in dispatched(d).zip(bases) {
             let children = overrides(usr);
-            let base = recv
-                .filter(|_| dynamic)
-                .and_then(|r| origins.targets(&r.origin, usr, children, overrides));
             let narrowed = recv
                 .filter(|r| dynamic && uses_own(self.usr, &r.origin, self.static_locals))
                 .and_then(|r| {
@@ -192,6 +189,27 @@ impl<'a> Frame<'a, '_> {
 
         excluded.into_iter().map(str::to_owned).collect()
     }
+}
+
+/// The destinations a dispatch may reach, when [`Origins`] narrow them.
+type Targets<'a> = Option<BTreeSet<&'a str>>;
+
+/// Each dispatch's destinations [`Origins`] narrow its receiver to in every calling context,
+/// in [`dispatched`] order: found once per function `v`, whatever its states.
+fn base_targets<'m, 'a>(
+    found: &'m mut HashMap<usize, Vec<Targets<'a>>>,
+    (v, d): (usize, &'a crate::Merged),
+    origins: &Origins<'a>,
+    overrides: &impl Fn(&str) -> &'a [&'a str],
+) -> &'m [Targets<'a>] {
+    found.entry(v).or_insert_with(|| {
+        dispatched(d)
+            .map(|(usr, dynamic, recv)| {
+                recv.filter(|_| dynamic)
+                    .and_then(|r| origins.targets(&r.origin, usr, overrides(usr), overrides))
+            })
+            .collect()
+    })
 }
 
 /// Formals by index, each with the classes it receives.
@@ -226,22 +244,6 @@ fn incoming<'a>(
     out
 }
 
-fn descendants(bases: &HashMap<String, Vec<String>>) -> HashMap<&str, Vec<&str>> {
-    let mut descendants: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (method, parents) in bases {
-        let mut pending = parents.iter().collect::<Vec<_>>();
-        let mut seen = HashSet::new();
-        while let Some(base) = pending.pop() {
-            if seen.insert(base) {
-                descendants.entry(base).or_default().push(method);
-                pending.extend(bases.get(base).into_iter().flatten());
-            }
-        }
-    }
-
-    descendants
-}
-
 struct DirectCalls<'a> {
     calls: Vec<Vec<(usize, usize, &'a Origin)>>,
     writes: HashMap<&'a Slot, Vec<&'a Origin>>,
@@ -256,21 +258,25 @@ fn direct_sites<'a>(
     // Every write of a slot. A function's calls of itself write its formals too: the
     // recursive entry joins the incoming one (`direct_sites` keeps no self edge).
     let mut flows: HashSet<&Flow> = HashSet::new();
-    // each function's direct calls: (callee, formal, actual), sorted by callee then formal
-    let mut calls = Vec::with_capacity(defs.len());
-    for (i, t) in tus.iter().enumerate() {
-        if prod(i) {
-            flows.extend(&t.poly.flows);
+    let mut defined: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (u, d) in defs.iter().enumerate() {
+        defined.entry(&d.def.usr).or_default().push(u);
+    }
+    // each function's bindings in its production units, from the units' side (`units` is sorted)
+    let mut bound: Vec<HashSet<&Flow>> = defs.iter().map(|_| HashSet::new()).collect();
+    for (unit, t) in tus.iter().enumerate().filter(|&(i, _)| prod(i)) {
+        flows.extend(&t.poly.flows);
+        for (caller, sites) in &t.poly.bindings {
+            for &u in defined.get(caller.as_str()).into_iter().flatten() {
+                if defs[u].units.binary_search(&unit).is_ok() {
+                    bound[u].extend(sites);
+                }
+            }
         }
     }
-    for (u, d) in defs.iter().enumerate() {
-        let sites: HashSet<&Flow> = d
-            .units
-            .iter()
-            .filter(|&&unit| prod(unit))
-            .flat_map(|&unit| tus[unit].poly.bindings.get(&d.def.usr))
-            .flatten()
-            .collect();
+    // each function's direct calls: (callee, formal, actual), sorted by callee then formal
+    let mut calls = Vec::with_capacity(defs.len());
+    for ((u, d), sites) in defs.iter().enumerate().zip(bound) {
         let mut out = Vec::new();
         for flow in sites {
             let Flow(Slot::Param(callee, i), from) = flow else {
@@ -298,17 +304,34 @@ fn direct_sites<'a>(
     DirectCalls { calls, writes }
 }
 
+/// A definition production units show, or one no unit shows.
+fn prod_def(d: &crate::Merged, test_units: &[bool]) -> bool {
+    d.units.is_empty() || (d.units.iter()).any(|&u| !test_units.get(u).copied().unwrap_or(false))
+}
+
 impl ReceiverPlan {
-    pub(crate) fn new<'a>(
+    /// Whether `graph` (`Role::Graph`) keeps exactly the production definitions: then
+    /// [`Origins::solve`] over the graph's definitions solves what [`Self::new`] would.
+    pub(crate) fn same_defined(
+        defs: &[crate::Merged],
+        test_units: &[bool],
+        graph: impl Fn(usize) -> bool,
+    ) -> bool {
+        (defs.iter().enumerate()).all(|(k, d)| graph(k) == prod_def(d, test_units))
+    }
+
+    /// The plan for the production calls; `overrides` gives each method's overrides
+    /// (`direct::descendants`), `solved` the [`Origins`] of the production definitions when
+    /// already solved with them.
+    pub(crate) fn new<'o, 'a: 'o>(
         tus: &'a [Tu],
         test_units: &[bool],
         defs: &'a [crate::Merged],
-        bases: &'a HashMap<String, Vec<String>>,
+        overrides: &impl Fn(&str) -> &'o [&'o str],
+        solved: Option<&Origins<'o>>,
     ) -> Self {
-        let descendants = descendants(bases);
-        let overrides = |u: &str| descendants.get(u).map_or(&[][..], Vec::as_slice);
         let prod = |unit: usize| !test_units.get(unit).copied().unwrap_or(false);
-        let prod_def = |d: &crate::Merged| d.units.is_empty() || d.units.iter().any(|&u| prod(u));
+        let prod_def = |d: &crate::Merged| prod_def(d, test_units);
         let static_locals: HashSet<&str> = tus
             .iter()
             .enumerate()
@@ -346,21 +369,23 @@ impl ReceiverPlan {
                     .any(|&(v, _, from)| dispatches[v] && own(&d.def.usr, from))
             })
             .collect();
-        let origins = Origins::solve(
-            tus,
-            test_units,
-            defs.iter()
-                .filter(|d| prod_def(d))
-                .map(|d| d.def.usr.as_str()),
-            &overrides,
-        );
+        let solving = solved.is_none().then_some(defs).map(|defs| {
+            let defined = defs.iter().filter(|d| prod_def(d));
+            Origins::solve(
+                tus,
+                test_units,
+                defined.map(|d| d.def.usr.as_str()),
+                overrides,
+            )
+        });
+        let origins = solved.or(solving.as_ref()).expect("given or solved");
 
         // One id per (callee, formals) however many callers pass the same classes.
         let mut states = indexmap::IndexSet::new();
         let mut transitions = Vec::new();
         for (u, sites) in calls.iter().enumerate() {
             let keep = |v: usize| dispatches[v] || forwards[v];
-            for state in incoming(sites, keep, |from| origins.eval(from, &overrides)) {
+            for state in incoming(sites, keep, |from| origins.eval(from, overrides)) {
                 let v = state.0;
                 let (id, _) = states.insert_full(state);
                 transitions.push((None, u, v, id));
@@ -368,6 +393,7 @@ impl ReceiverPlan {
         }
         let first_hop = states.len();
         let mut blocked = Vec::new();
+        let mut bases = HashMap::new();
         let mut k = 0;
         while let Some((v, formals)) = states.get_index(k) {
             let (v, formals) = (*v, formals.clone());
@@ -384,12 +410,13 @@ impl ReceiverPlan {
             });
             let forwarded = calls[v].iter().map(|&(_, _, from)| from);
             let forwarded = forwarded.filter(|_| k < first_hop);
-            frame.solve(&origins, &overrides, &writes, receivers.chain(forwarded));
+            frame.solve(origins, overrides, &writes, receivers.chain(forwarded));
 
-            blocked.push(frame.blocked(d, &origins, &overrides, &by_usr));
+            let base = base_targets(&mut bases, (v, d), origins, overrides);
+            blocked.push(frame.blocked(d, origins, overrides, (&by_usr, base)));
             if k < first_hop {
                 let keep = |w: usize| dispatches[w];
-                let eval = |from| frame.eval(&origins, &overrides, from);
+                let eval = |from| frame.eval(origins, overrides, from);
                 for state in incoming(&calls[v], keep, eval) {
                     let w = state.0;
                     let (id, _) = states.insert_full(state);

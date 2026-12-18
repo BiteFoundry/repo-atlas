@@ -63,6 +63,7 @@ pub(super) fn direct_sites(
     Vec<u64>,
     HashMap<(usize, usize), Vec<EdgeContext>>,
     Vec<Unreached>,
+    poly::ReceiverPlan,
 ) {
     let merged = p.merged;
     let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -111,11 +112,10 @@ pub(super) fn direct_sites(
         let units = |i: usize| merged[i].units.as_slice();
         pick_definition(by_usr.get(usr)?, &near, linked, file, units, owners)
     };
-    let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
-    let mut unreached: Vec<Unreached> = (0..merged.len()).map(|_| Unreached::default()).collect();
-    let mut call_sites = vec![0u64; merged.len()];
     let graph_of = |i: usize| c2.graph(i);
-    for (from, m) in merged.iter().enumerate() {
+    // each function's calls on the machine's threads, in function order
+    let weight = |from: usize| merged[from].calls.len() + merged[from].implicit_dtors.len();
+    let per = atlas_common::par::map(merged.len(), weight, |from| {
         // a graph function's calls are those production units show; a test's, every one
         let graph = c2.graph(from);
         let overrides_of = |usr: &str| {
@@ -134,18 +134,32 @@ pub(super) fn direct_sites(
             origins: &origins,
             graph_of: &graph_of,
         };
-        caller.calls(
-            m,
-            &template_args[usize::from(!graph)],
-            (&mut out[from], &mut unreached[from]),
-            &mut call_sites,
-        );
-        caller.destructors(m, &mut out[from], base_cleanups);
+        let (mut sites, mut unreached, mut called, mut cleanups) = Default::default();
+        let m = &merged[from];
+        let args = &template_args[usize::from(!graph)];
+        caller.calls(m, args, (&mut sites, &mut unreached), &mut called);
+        caller.destructors(m, &mut sites, &mut cleanups);
+        (sites, unreached, called, cleanups)
+    });
+    let mut out: Vec<Vec<Site>> = Vec::with_capacity(merged.len());
+    let mut unreached: Vec<Unreached> = Vec::with_capacity(merged.len());
+    let mut call_sites = vec![0u64; merged.len()];
+    for (sites, u, called, cleanups) in per {
+        out.push(sites);
+        unreached.push(u);
+        for to in called {
+            call_sites[to] += 1;
+        }
+        base_cleanups.extend(cleanups);
     }
+    // the receivers' plan solves these `Origins` again unless tests keep other definitions
+    let same = poly::ReceiverPlan::same_defined(merged, test, graph_of);
+    let solved = same.then_some(&origins);
+    let receivers = poly::ReceiverPlan::new(tus, test, merged, &prod_overrides, solved);
 
     // Specialized template receiver bindings and per-caller call-context rules (RCA 6).
     let edge_ctxs = resolve_template_contexts(p, &pick, &prod_overrides, c2, &mut out);
-    (out, call_sites, edge_ctxs, unreached)
+    (out, call_sites, edge_ctxs, unreached, receivers)
 }
 
 /// Base method → the methods overriding it, directly or through others.
@@ -196,7 +210,7 @@ impl<'a> Caller<'a> {
         m: &'a Merged,
         template_args: &tpl_inst::Observed,
         (out, unreached): (&mut Vec<Site>, &mut Unreached),
-        call_sites: &mut [u64],
+        called: &mut Vec<usize>,
     ) {
         let Self {
             from,
@@ -246,9 +260,9 @@ impl<'a> Caller<'a> {
                     loop_depth: c.loop_depth,
                     cond: c.cond.clone(),
                 });
-                // hubs count `call` edges, as Rust's do
+                // hubs count a graph function's `call` edges, as Rust's do
                 if !dynamic {
-                    call_sites[to] += usize::from(graph) as u64;
+                    called.extend(graph.then_some(to));
                 }
             }
             self.overrides(c, *unit, overrides, admits, out);
@@ -430,12 +444,41 @@ pub(super) fn edge_list(
     c2: &tests_api::Found,
     report: &mut BuildReport,
 ) -> Vec<Edge> {
+    // each function's edges on the machine's threads, in function order
+    let per = atlas_common::par::map(
+        out.len(),
+        |from| out[from].len(),
+        |from| edges_from(from, &out[from], edge_ctxs, p, c2),
+    );
+    let edges: Vec<Edge> = per.into_iter().flatten().collect();
+    // the kinds counted in the order they first come, as edge by edge
+    let mut count = [0usize; 6];
+    let mut first = Vec::new();
+    for e in &edges {
+        let k = e.kind as usize;
+        if count[k] == 0 {
+            first.push(e.kind);
+        }
+        count[k] += 1;
+    }
+    report.inferred_edges += edges.iter().filter(|e| e.conf.is_some()).count();
+    for kind in first {
+        *report.edges.entry(kind.as_str().to_string()).or_default() += count[kind as usize];
+    }
+    edges
+}
+
+/// The edges out of function `from` with its sites `list`, each graph pair once.
+fn edges_from(
+    from: usize,
+    list: &[Site],
+    edge_ctxs: &HashMap<(usize, usize), Vec<EdgeContext>>,
+    p: &Placed,
+    c2: &tests_api::Found,
+) -> Vec<Edge> {
     let ids = p.ids;
     let mut edges = Vec::new();
-    for (from, list) in out.iter().enumerate() {
-        if !c2.graph(from) {
-            continue;
-        }
+    if c2.graph(from) {
         let mut done = HashSet::new();
         // a `call` written plainly somewhere is certain even when a template's dependent call to
         // the same function comes first (C3-2)
@@ -476,8 +519,6 @@ pub(super) fn edge_list(
             }
             let ctx = edge_ctxs.get(&(from, s.to)).cloned();
             let call_sites = sites_by_to.remove(&s.to).filter(|v| !v.is_empty());
-            report.inferred_edges += usize::from(inferred);
-            *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
             edges.push(Edge {
                 from: ids[from].clone(),
                 to: ids[s.to].clone(),

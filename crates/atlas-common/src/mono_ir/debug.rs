@@ -1,7 +1,47 @@
 use super::{CallLine, Lang};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 type DebugKey = (u32, String);
+
+/// A [`DebugKey`] by a borrowed name: `(u32, &str)` finds one without allocating (a tuple hashes
+/// its fields in order and a `String` as its `str`).
+pub(super) trait DebugKeyRef {
+    fn key(&self) -> (u32, &str);
+}
+
+impl DebugKeyRef for DebugKey {
+    fn key(&self) -> (u32, &str) {
+        (self.0, &self.1)
+    }
+}
+
+impl DebugKeyRef for (u32, &str) {
+    fn key(&self) -> (u32, &str) {
+        *self
+    }
+}
+
+impl Hash for dyn DebugKeyRef + '_ {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.key().hash(h);
+    }
+}
+
+impl PartialEq for dyn DebugKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn DebugKeyRef + '_ {}
+
+impl<'a> Borrow<dyn DebugKeyRef + 'a> for DebugKey {
+    fn borrow(&self) -> &(dyn DebugKeyRef + 'a) {
+        self
+    }
+}
 
 /// Exact Atlas source keys. Keep all IDs at a shared key so projection can detect ambiguity.
 pub struct DebugIndex {

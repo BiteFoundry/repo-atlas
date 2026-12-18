@@ -375,6 +375,9 @@ impl Collect<'_> {
             return;
         }
         let c = t.get_canonical_type();
+        if numbers(c) {
+            return;
+        }
         let kids: Vec<Entity> = list.get_children().into_iter().filter(is_expr).collect();
         match c.get_kind() {
             TypeKind::ConstantArray | TypeKind::IncompleteArray | TypeKind::VariableArray => {
@@ -504,5 +507,18 @@ impl Collect<'_> {
                 self.flow(fkey, from, table.map(str::to_string), None);
             }
         }
+    }
+}
+
+/// A number, an enumerator, or an array of them at every level: what no element of a table of
+/// functions or objects is.
+fn numbers(t: Type) -> bool {
+    let t = t.get_canonical_type();
+    match t.get_kind() {
+        TypeKind::ConstantArray | TypeKind::IncompleteArray | TypeKind::VariableArray => {
+            t.get_element_type().is_some_and(numbers)
+        }
+        TypeKind::Float | TypeKind::Double | TypeKind::LongDouble | TypeKind::Enum => true,
+        _ => t.is_integer(),
     }
 }

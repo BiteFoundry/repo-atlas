@@ -1,6 +1,7 @@
 use super::wrapper::{expand, wrapper_signatures};
 use super::{
-    AppVarSurface, Facts, MessageSurface, ResolvedTclBridge, TclCommand, TclEval, TclSubcommand,
+    AppVarSurface, Facts, MessageSurface, RawWrapper, ResolvedTclBridge, TclCommand, TclEval,
+    TclSubcommand,
 };
 use crate::parse::Tu;
 use atlas_model::schema::Function;
@@ -107,7 +108,14 @@ pub(crate) fn resolve<'a>(
     for (unit, tu) in tus.iter().enumerate() {
         dispatch.add_unit(&tu.tcl, unit_target(unit), &find);
     }
-    let signatures = wrapper_signatures(tus);
+    // a forwarding wrapper registers only through a direct one
+    let direct = (tus.iter().flat_map(|tu| &tu.tcl.wrappers))
+        .any(|w| matches!(w, RawWrapper::Direct { .. }));
+    let signatures = if direct {
+        wrapper_signatures(tus)
+    } else {
+        HashMap::new()
+    };
     let mut out = ResolvedTclBridge {
         non_literal_registrations: tus.iter().map(|tu| tu.tcl.non_literal_registrations).sum(),
         ..Default::default()
