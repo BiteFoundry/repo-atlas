@@ -1,34 +1,45 @@
+use crate::cache::{self, Placeholders};
 use crate::parse::{ParseOpts, Scope, Tu, Unit};
 use crate::report::current_peak_rss_bytes;
-use crate::{WorkerCommand, cache, lock, parse, pch};
+use crate::{WorkerCommand, lock, parse, pch};
 use anyhow::{Context, bail};
 use atlas_clang_ext::LoadedPpMode;
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
+};
+use serde::ser::{self, Serializer};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Condvar, Mutex};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct WorkerJob<U = Unit> {
-    #[serde(flatten)]
     unit: U,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     exclude_pch: bool,
-    #[serde(default, skip_serializing_if = "LoadedPpMode::is_full")]
+    #[serde(default)]
     loaded_pp: LoadedPpMode,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     speculative: bool,
+    #[serde(default)]
+    skip_ir: bool,
+    #[serde(default)]
+    pch_has_excluded: bool,
+    #[serde(default)]
+    bundle: bool,
 }
 
-/// The first of the two lines a worker process writes for a unit: what a build counts and the
-/// cache decides on. The second is the [`Tu`] without `includes`, as the cache stores it, so a
-/// shard that only warms the cache hands it on without decoding it.
-#[derive(Serialize, Deserialize, Debug)]
+/// The head of a worker process's reply for a unit: what a build counts and the cache decides
+/// on. The rest of the reply is the [`Tu`] without `includes`, as the cache stores it, so a shard
+/// that only warms the cache hands it on without decoding it.
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub(crate) struct ReplyHead {
     pub(crate) file: String,
     pub(crate) includes: Vec<PathBuf>,
@@ -41,7 +52,7 @@ pub(crate) struct ReplyHead {
 
 impl ReplyHead {
     /// The head of `tu`, which hands it its `includes`: the result is written without them.
-    fn take(tu: &mut Tu) -> Self {
+    pub(crate) fn take(tu: &mut Tu) -> Self {
         Self {
             file: tu.file.clone(),
             includes: std::mem::take(&mut tu.includes),
@@ -59,55 +70,108 @@ impl ReplyHead {
     }
 }
 
-/// The last line of a worker process that knows its peak memory (Linux), after its results.
+/// The last frame of a worker process that knows its peak memory (Linux), after its results.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct WorkerMeta {
     pub(super) worker_peak_rss_bytes: u64,
 }
 
-pub(super) fn worker_meta_line(line: &str) -> Option<u64> {
-    let meta: WorkerMeta = serde_json::from_str(line).ok()?;
+/// The first byte of a worker process's frames: a reply, and its peak memory at the end.
+const REPLY: u8 = 1;
+const META: u8 = 2;
+
+/// The peak memory in a worker process's last frame, `[u8 2][u32 len][postcard WorkerMeta]`;
+/// none when its output ends without one.
+pub(super) fn worker_meta(mut output: impl Read) -> Option<u64> {
+    let mut head = [0u8; 5];
+    output.read_exact(&mut head).ok()?;
+    let [tag, len @ ..] = head;
+    if tag != META {
+        return None;
+    }
+    let mut meta = Vec::new();
+    let len = u64::from(u32::from_le_bytes(len));
+    output.take(len).read_to_end(&mut meta).ok()?;
+    let meta: WorkerMeta = postcard::from_bytes(&meta).ok()?;
     Some(meta.worker_peak_rss_bytes)
 }
 
-/// The work of one parsing process, a unit at a time (C3-3): the first line of `input` is the
-/// [`Scope`] as JSON, every next line a [`Unit`] with optional `exclude_pch`, `loaded_pp` and
-/// `speculative`. Writes two lines for each unit as soon as it is parsed: its [`ReplyHead`], then
-/// the [`Tu`] without `includes`. Where peak memory is known (Linux), writes one last line at
-/// the end of `input`: `{"workerPeakRssBytes": bytes}` (B4).
-pub fn worker_lines(input: impl BufRead, mut output: impl Write) -> anyhow::Result<()> {
+/// The work of one parsing process, a unit at a time (C3-3). Its input is frames of
+/// `[u32 len][postcard]` (little-endian): the first the [`Scope`] and the normalized build folder,
+/// each next a job (a [`Unit`] with `exclude_pch`, `loaded_pp` and `speculative`), `[u32 0]` the end.
+/// Writes a reply for each unit as soon as it is parsed, `[u8 1][u32][ReplyHead][u32][Tu]`: the
+/// [`Tu`] without `includes`, the checkout and the build folder written as placeholders, as the
+/// cache stores it. Where peak memory is known (Linux), ends with `[u8 2][u32][WorkerMeta]` (B4).
+pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::Result<()> {
     let _guard = lock();
-    let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
-    // a result is written whole with one write, not in the pieces the JSON writer makes
-    let mut buf: Vec<u8> = Vec::new();
-    let mut lines = input.lines();
-    let scope: Scope = match lines.next() {
-        Some(l) => serde_json::from_str(&l.context("작업 읽기")?).context("작업 형식")?,
-        None => return Ok(()),
-    };
-    for line in lines {
-        let line = line.context("작업 읽기")?;
-        if line.is_empty() {
-            continue;
-        }
-        let job: WorkerJob = serde_json::from_str(&line).context("작업 형식")?;
+    let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    let session = parse::ParseSession::new(&clang);
+    let mut frame = Vec::new();
+    if !read_frame(&mut input, &mut frame)? {
+        return Ok(());
+    }
+    let (scope, build): (Scope, Option<PathBuf>) =
+        postcard::from_bytes(&frame).context("작업 형식")?;
+    let places = Placeholders::new(&scope.root, build.as_deref());
+    // a reply is written whole with one write, from a buffer kept for the next
+    let mut buf = Vec::new();
+    while read_frame(&mut input, &mut frame)? {
+        let job: WorkerJob = postcard::from_bytes(&frame).context("작업 형식")?;
         let opts = ParseOpts {
             exclude_pch: job.exclude_pch,
             loaded_pp: job.loaded_pp,
             speculative: job.speculative,
+            skip_ir: job.skip_ir,
+            pch_has_excluded: job.pch_has_excluded,
+            bundle: job.bundle,
         };
-        let mut tu = parser.parse_with_opts(&job.unit, &scope, opts);
-        buf.clear();
-        serde_json::to_writer(&mut buf, &ReplyHead::take(&mut tu))?;
-        buf.push(b'\n');
-        serde_json::to_writer(&mut buf, &tu)?;
+        let mut tu = session.parse_with_opts(&job.unit, &scope, opts);
+        let head = ReplyHead::take(&mut tu);
+        buf.push(REPLY);
+        put_block(&mut buf, |b| postcard::to_extend(&head, b))?;
+        put_block(&mut buf, |b| encode(&tu, &places, b))?;
         drop(tu);
-        buf.push(b'\n');
-        output.write_all(&buf)?;
+        output.write_all(&buf).context("결과 쓰기")?;
         output.flush().context("결과 쓰기")?;
+        cache::trim(&mut buf);
     }
     write_worker_meta(output)
+}
+
+/// The next frame of a worker process's input, `[u32 len][len bytes]`, into `frame`: false at
+/// `[u32 0]`, the end.
+fn read_frame(input: &mut impl Read, frame: &mut Vec<u8>) -> anyhow::Result<bool> {
+    let mut len = [0u8; 4];
+    input.read_exact(&mut len).context("작업 읽기")?;
+    let len = u32::from_le_bytes(len);
+    frame.clear();
+    let read = input.by_ref().take(u64::from(len)).read_to_end(frame);
+    read.context("작업 읽기")?;
+    if frame.len() != len as usize {
+        bail!("작업 읽기: {len}바이트 중 {}바이트에서 끝남", frame.len());
+    }
+    Ok(len > 0)
+}
+
+/// A frame of a worker process's input, `[u32 len][bytes]`.
+fn write_frame(input: &mut impl Write, bytes: &[u8]) -> anyhow::Result<()> {
+    input.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+    input.write_all(bytes)?;
+    Ok(())
+}
+
+/// Appends `[u32 len]` to `buf`, then the `len` bytes `put` appends.
+fn put_block(
+    buf: &mut Vec<u8>,
+    put: impl FnOnce(Vec<u8>) -> postcard::Result<Vec<u8>>,
+) -> anyhow::Result<()> {
+    let at = buf.len();
+    buf.extend_from_slice(&[0; 4]);
+    *buf = put(std::mem::take(buf))?;
+    let len = u32::try_from(buf.len() - at - 4)?;
+    buf[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    Ok(())
 }
 
 fn write_worker_meta(mut output: impl Write) -> anyhow::Result<()> {
@@ -115,10 +179,532 @@ fn write_worker_meta(mut output: impl Write) -> anyhow::Result<()> {
         let meta = WorkerMeta {
             worker_peak_rss_bytes,
         };
-        writeln!(output, "{}", serde_json::to_string(&meta)?).context("결과 쓰기")?;
+        let mut frame = vec![META];
+        put_block(&mut frame, |b| postcard::to_extend(&meta, b))?;
+        output.write_all(&frame).context("결과 쓰기")?;
         output.flush().context("결과 쓰기")?;
     }
     Ok(())
+}
+
+/// `value` as postcard after `buf`, every string with the checkout and the build folder written as
+/// placeholders ([`PathRewriteSerializer`]): the same bytes for every checkout of a commit.
+pub(crate) fn encode<T: Serialize + ?Sized>(
+    value: &T,
+    places: &Placeholders,
+    buf: Vec<u8>,
+) -> postcard::Result<Vec<u8>> {
+    postcard::to_extend(&Rewritten { value, places }, buf)
+}
+
+/// What [`encode`] wrote, with the placeholders back in this checkout ([`PathRestoreDeserializer`]).
+pub(crate) fn decode<T: DeserializeOwned>(
+    bytes: &[u8],
+    places: &Placeholders,
+) -> postcard::Result<T> {
+    let inner = &mut postcard::Deserializer::from_bytes(bytes);
+    T::deserialize(PathRestoreDeserializer { inner, places })
+}
+
+/// A serializer that writes every string, at any depth (fields, variants, sequences, map keys and
+/// values, options, newtypes, paths), with [`Placeholders::generic`], and the rest as `inner` does.
+pub(crate) struct PathRewriteSerializer<'p, S> {
+    inner: S,
+    places: &'p Placeholders,
+}
+
+/// `value` serialized through [`PathRewriteSerializer`].
+struct Rewritten<'p, 'v, T: ?Sized> {
+    value: &'v T,
+    places: &'p Placeholders,
+}
+
+impl<T: Serialize + ?Sized> Serialize for Rewritten<'_, '_, T> {
+    fn serialize<S: Serializer>(&self, inner: S) -> Result<S::Ok, S::Error> {
+        let places = self.places;
+        self.value
+            .serialize(PathRewriteSerializer { inner, places })
+    }
+}
+
+/// The parts of a sequence, a tuple, a map or a struct of [`PathRewriteSerializer`]: each one
+/// through it too.
+pub(crate) struct RewriteParts<'p, C> {
+    inner: C,
+    places: &'p Placeholders,
+}
+
+impl<'p, C> RewriteParts<'p, C> {
+    fn of<'v, T: ?Sized>(&self, value: &'v T) -> Rewritten<'p, 'v, T> {
+        Rewritten {
+            value,
+            places: self.places,
+        }
+    }
+}
+
+macro_rules! forward_ser {
+    ($($f:ident($t:ty)),* $(,)?) => {$(
+        fn $f(self, v: $t) -> Result<S::Ok, S::Error> {
+            self.inner.$f(v)
+        }
+    )*};
+}
+
+macro_rules! rewrite_compound {
+    ($($f:ident($($arg:ident: $t:ty),* $(,)?) -> $kind:ident),* $(,)?) => {$(
+        fn $f(self, $($arg: $t),*) -> Result<Self::$kind, S::Error> {
+            let inner = self.inner.$f($($arg),*)?;
+            Ok(RewriteParts { inner, places: self.places })
+        }
+    )*};
+}
+
+impl<'p, S: Serializer> Serializer for PathRewriteSerializer<'p, S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    type SerializeSeq = RewriteParts<'p, S::SerializeSeq>;
+    type SerializeTuple = RewriteParts<'p, S::SerializeTuple>;
+    type SerializeTupleStruct = RewriteParts<'p, S::SerializeTupleStruct>;
+    type SerializeTupleVariant = RewriteParts<'p, S::SerializeTupleVariant>;
+    type SerializeMap = RewriteParts<'p, S::SerializeMap>;
+    type SerializeStruct = RewriteParts<'p, S::SerializeStruct>;
+    type SerializeStructVariant = RewriteParts<'p, S::SerializeStructVariant>;
+
+    forward_ser!(
+        serialize_bool(bool),
+        serialize_i8(i8),
+        serialize_i16(i16),
+        serialize_i32(i32),
+        serialize_i64(i64),
+        serialize_i128(i128),
+        serialize_u8(u8),
+        serialize_u16(u16),
+        serialize_u32(u32),
+        serialize_u64(u64),
+        serialize_u128(u128),
+        serialize_f32(f32),
+        serialize_f64(f64),
+        serialize_char(char),
+        serialize_bytes(&[u8]),
+        serialize_unit_struct(&'static str),
+    );
+
+    rewrite_compound!(
+        serialize_seq(len: Option<usize>) -> SerializeSeq,
+        serialize_tuple(len: usize) -> SerializeTuple,
+        serialize_tuple_struct(name: &'static str, len: usize) -> SerializeTupleStruct,
+        serialize_tuple_variant(
+            name: &'static str,
+            index: u32,
+            variant: &'static str,
+            len: usize,
+        ) -> SerializeTupleVariant,
+        serialize_map(len: Option<usize>) -> SerializeMap,
+        serialize_struct(name: &'static str, len: usize) -> SerializeStruct,
+        serialize_struct_variant(
+            name: &'static str,
+            index: u32,
+            variant: &'static str,
+            len: usize,
+        ) -> SerializeStructVariant,
+    );
+
+    /// postcard is not: without this, serde's default (true) would make `tcl_bridge::Facts`
+    /// leave out its empty fields, which a positional format cannot read back
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+
+    fn serialize_str(self, v: &str) -> Result<S::Ok, S::Error> {
+        self.inner.serialize_str(&self.places.generic(v))
+    }
+
+    fn serialize_none(self) -> Result<S::Ok, S::Error> {
+        self.inner.serialize_none()
+    }
+
+    fn serialize_unit(self) -> Result<S::Ok, S::Error> {
+        self.inner.serialize_unit()
+    }
+
+    fn serialize_unit_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+    ) -> Result<S::Ok, S::Error> {
+        self.inner.serialize_unit_variant(name, index, variant)
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<S::Ok, S::Error> {
+        let places = self.places;
+        self.inner.serialize_some(&Rewritten { value, places })
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        value: &T,
+    ) -> Result<S::Ok, S::Error> {
+        let places = self.places;
+        self.inner
+            .serialize_newtype_struct(name, &Rewritten { value, places })
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<S::Ok, S::Error> {
+        let places = self.places;
+        let value = &Rewritten { value, places };
+        self.inner
+            .serialize_newtype_variant(name, index, variant, value)
+    }
+}
+
+macro_rules! rewrite_parts {
+    ($($tr:ident::$f:ident),* $(,)?) => {$(
+        impl<C: ser::$tr> ser::$tr for RewriteParts<'_, C> {
+            type Ok = C::Ok;
+            type Error = C::Error;
+
+            fn $f<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), C::Error> {
+                let value = self.of(value);
+                self.inner.$f(&value)
+            }
+
+            fn end(self) -> Result<C::Ok, C::Error> {
+                self.inner.end()
+            }
+        }
+    )*};
+}
+
+rewrite_parts!(
+    SerializeSeq::serialize_element,
+    SerializeTuple::serialize_element,
+    SerializeTupleStruct::serialize_field,
+    SerializeTupleVariant::serialize_field,
+);
+
+impl<C: ser::SerializeMap> ser::SerializeMap for RewriteParts<'_, C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), C::Error> {
+        let key = self.of(key);
+        self.inner.serialize_key(&key)
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), C::Error> {
+        let value = self.of(value);
+        self.inner.serialize_value(&value)
+    }
+
+    fn end(self) -> Result<C::Ok, C::Error> {
+        self.inner.end()
+    }
+}
+
+macro_rules! rewrite_fields {
+    ($($tr:ident),* $(,)?) => {$(
+        impl<C: ser::$tr> ser::$tr for RewriteParts<'_, C> {
+            type Ok = C::Ok;
+            type Error = C::Error;
+
+            fn serialize_field<T: Serialize + ?Sized>(
+                &mut self,
+                key: &'static str,
+                value: &T,
+            ) -> Result<(), C::Error> {
+                let value = self.of(value);
+                self.inner.serialize_field(key, &value)
+            }
+
+            fn skip_field(&mut self, key: &'static str) -> Result<(), C::Error> {
+                self.inner.skip_field(key)
+            }
+
+            fn end(self) -> Result<C::Ok, C::Error> {
+                self.inner.end()
+            }
+        }
+    )*};
+}
+
+rewrite_fields!(SerializeStruct, SerializeStructVariant);
+
+/// A deserializer that reads every string, at any depth, with [`Placeholders::concrete`]: what
+/// [`PathRewriteSerializer`] wrote, back in this checkout.
+pub(crate) struct PathRestoreDeserializer<'p, D> {
+    inner: D,
+    places: &'p Placeholders,
+}
+
+/// A visitor, a seed or an access of [`PathRestoreDeserializer`]: what it hands on goes through
+/// it too.
+pub(crate) struct Restore<'p, T> {
+    inner: T,
+    places: &'p Placeholders,
+}
+
+impl<'p, D> PathRestoreDeserializer<'p, D> {
+    fn restore<T>(&self, inner: T) -> Restore<'p, T> {
+        Restore {
+            inner,
+            places: self.places,
+        }
+    }
+}
+
+impl<'p, T> Restore<'p, T> {
+    fn restore<U>(&self, inner: U) -> Restore<'p, U> {
+        Restore {
+            inner,
+            places: self.places,
+        }
+    }
+
+    fn deserializer<D>(&self, inner: D) -> PathRestoreDeserializer<'p, D> {
+        PathRestoreDeserializer {
+            inner,
+            places: self.places,
+        }
+    }
+}
+
+macro_rules! restore_de {
+    ($($f:ident($($arg:ident: $t:ty),*)),* $(,)?) => {$(
+        fn $f<V: Visitor<'de>>(self, $($arg: $t,)* visitor: V) -> Result<V::Value, D::Error> {
+            let visitor = self.restore(visitor);
+            self.inner.$f($($arg,)* visitor)
+        }
+    )*};
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for PathRestoreDeserializer<'_, D> {
+    type Error = D::Error;
+
+    restore_de!(
+        deserialize_any(),
+        deserialize_bool(),
+        deserialize_i8(),
+        deserialize_i16(),
+        deserialize_i32(),
+        deserialize_i64(),
+        deserialize_i128(),
+        deserialize_u8(),
+        deserialize_u16(),
+        deserialize_u32(),
+        deserialize_u64(),
+        deserialize_u128(),
+        deserialize_f32(),
+        deserialize_f64(),
+        deserialize_char(),
+        deserialize_str(),
+        deserialize_string(),
+        deserialize_bytes(),
+        deserialize_byte_buf(),
+        deserialize_option(),
+        deserialize_unit(),
+        deserialize_unit_struct(name: &'static str),
+        deserialize_newtype_struct(name: &'static str),
+        deserialize_seq(),
+        deserialize_tuple(len: usize),
+        deserialize_tuple_struct(name: &'static str, len: usize),
+        deserialize_map(),
+        deserialize_struct(name: &'static str, fields: &'static [&'static str]),
+        deserialize_enum(name: &'static str, variants: &'static [&'static str]),
+        deserialize_identifier(),
+        deserialize_ignored_any(),
+    );
+
+    /// as [`PathRewriteSerializer::is_human_readable`]
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+}
+
+macro_rules! forward_visit {
+    ($($f:ident($t:ty)),* $(,)?) => {$(
+        fn $f<E: de::Error>(self, v: $t) -> Result<V::Value, E> {
+            self.inner.$f(v)
+        }
+    )*};
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for Restore<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.inner.expecting(f)
+    }
+
+    forward_visit!(
+        visit_bool(bool),
+        visit_i8(i8),
+        visit_i16(i16),
+        visit_i32(i32),
+        visit_i64(i64),
+        visit_i128(i128),
+        visit_u8(u8),
+        visit_u16(u16),
+        visit_u32(u32),
+        visit_u64(u64),
+        visit_u128(u128),
+        visit_f32(f32),
+        visit_f64(f64),
+        visit_char(char),
+        visit_bytes(&[u8]),
+        visit_borrowed_bytes(&'de [u8]),
+        visit_byte_buf(Vec<u8>),
+    );
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<V::Value, E> {
+        match self.places.concrete(v) {
+            Cow::Borrowed(v) => self.inner.visit_str(v),
+            Cow::Owned(v) => self.inner.visit_string(v),
+        }
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<V::Value, E> {
+        match self.places.concrete(v) {
+            Cow::Borrowed(v) => self.inner.visit_borrowed_str(v),
+            Cow::Owned(v) => self.inner.visit_string(v),
+        }
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<V::Value, E> {
+        let restored = match self.places.concrete(&v) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(r) => Some(r),
+        };
+        self.inner.visit_string(restored.unwrap_or(v))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<V::Value, E> {
+        self.inner.visit_none()
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<V::Value, E> {
+        self.inner.visit_unit()
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<V::Value, D::Error> {
+        let d = self.deserializer(d);
+        self.inner.visit_some(d)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<V::Value, D::Error> {
+        let d = self.deserializer(d);
+        self.inner.visit_newtype_struct(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<V::Value, A::Error> {
+        let seq = self.restore(seq);
+        self.inner.visit_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
+        let map = self.restore(map);
+        self.inner.visit_map(map)
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<V::Value, A::Error> {
+        let data = self.restore(data);
+        self.inner.visit_enum(data)
+    }
+}
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Restore<'_, S> {
+    type Value = S::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<S::Value, D::Error> {
+        let d = self.deserializer(d);
+        self.inner.deserialize(d)
+    }
+}
+
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Restore<'_, A> {
+    type Error = A::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, A::Error> {
+        let seed = self.restore(seed);
+        self.inner.next_element_seed(seed)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for Restore<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        let seed = self.restore(seed);
+        self.inner.next_key_seed(seed)
+    }
+
+    fn next_value_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<T::Value, A::Error> {
+        let seed = self.restore(seed);
+        self.inner.next_value_seed(seed)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+impl<'de, 'p, A: EnumAccess<'de>> EnumAccess<'de> for Restore<'p, A> {
+    type Error = A::Error;
+    type Variant = Restore<'p, A::Variant>;
+
+    fn variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<(T::Value, Self::Variant), A::Error> {
+        let places = self.places;
+        let (value, inner) = self.inner.variant_seed(seed)?;
+        Ok((value, Restore { inner, places }))
+    }
+}
+
+impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Restore<'_, A> {
+    type Error = A::Error;
+
+    fn unit_variant(self) -> Result<(), A::Error> {
+        self.inner.unit_variant()
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, A::Error> {
+        let seed = self.restore(seed);
+        self.inner.newtype_variant_seed(seed)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, A::Error> {
+        let visitor = self.restore(visitor);
+        self.inner.tuple_variant(len, visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, A::Error> {
+        let visitor = self.restore(visitor);
+        self.inner.struct_variant(fields, visitor)
+    }
 }
 
 /// Where a parse hands its results, on the thread that called it.
@@ -154,6 +740,20 @@ enum Reply {
     Head(ReplyHead),
 }
 
+impl Reply {
+    /// A decoded result without what it holds beyond its items ([`Tu::shrink`]): what waits for
+    /// those before it is let go of on the thread that made it, not on the one that takes them.
+    fn shrunk(self) -> Self {
+        match self {
+            Reply::Tu(mut tu) => {
+                tu.shrink();
+                Reply::Tu(tu)
+            }
+            head => head,
+        }
+    }
+}
+
 /// Where a result comes from: the cache, a worker process, or a parse on a thread here (whether
 /// it was stored).
 #[derive(PartialEq)]
@@ -182,7 +782,7 @@ fn window(jobs: usize) -> usize {
 /// Larger than [`window`] so async PCH builds and slow TUs do not starve parallel workers while
 /// still bounding `InOrder::early` on multi-thousand-TU repositories.
 fn miss_window(jobs: usize) -> usize {
-    (jobs * 8).max(4)
+    (jobs * 4).max(4)
 }
 
 /// Parses `units` (those `cached` lacks) and reads the others from it, handing each result to
@@ -193,10 +793,12 @@ fn miss_window(jobs: usize) -> usize {
 /// window of results that wait or are being parsed, only the unit they wait for is given out and
 /// read (17-12); parsed misses allow a wider [`miss_window`] and fall back to draining the
 /// earliest ready units inside `[next_needed, next_needed + miss_window)` when full. Without, the
-/// units are parsed here in their order.
+/// units are parsed here in their order. A unit `skip_ir` marks parses without IR.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     scope: &Scope,
     units: &[Unit],
+    skip_ir: &[bool],
     jobs: usize,
     worker: Option<&WorkerCommand>,
     cached: Option<&cache::Cached>,
@@ -205,10 +807,14 @@ pub(crate) fn run(
 ) -> anyhow::Result<Ran> {
     let jobs = jobs.clamp(1, units.len().max(1));
     let need_tu = matches!(out, Out::InOrder(_));
+    let build = cached.and_then(|c| c.build());
     let c = Ctx {
         scope,
         units,
+        skip_ir,
         cached,
+        build,
+        places: Placeholders::new(&scope.root, build),
         misses: (0..units.len())
             .filter(|&i| cached.is_none_or(|c| !c.hit(i)))
             .collect(),
@@ -229,6 +835,7 @@ pub(crate) fn run(
             },
         }),
         cv: Condvar::new(),
+        permits: pch::Permits::new(jobs),
     };
     match worker.filter(|_| jobs > 1) {
         Some(start) => run_workers(&c, start, jobs, out, progress),
@@ -240,16 +847,31 @@ pub(crate) fn run(
 struct Ctx<'c> {
     scope: &'c Scope,
     units: &'c [Unit],
+    skip_ir: &'c [bool],
     cached: Option<&'c cache::Cached<'c>>,
+    /// the session's build folder, and what the results' paths are written as in the cache and
+    /// by the worker processes
+    build: Option<&'c Path>,
+    places: Placeholders,
     /// the units the cache lacks, in their order
     misses: Vec<usize>,
     need_tu: bool,
     hit_window: usize,
     queue: Mutex<Queue>,
     cv: Condvar,
+    /// the PCH compiles and the worker processes' parses at once
+    permits: pch::Permits,
 }
 
 impl Ctx<'_> {
+    fn skip_ir(&self, i: usize) -> bool {
+        self.skip_ir.get(i) == Some(&true)
+    }
+
+    fn store(&self) -> Option<&pch::Store> {
+        self.cached.and_then(cache::Cached::pch_store)
+    }
+
     fn miss_units(&self) -> Cow<'_, [Unit]> {
         if self.misses.len() == self.units.len() {
             Cow::Borrowed(self.units)
@@ -307,17 +929,21 @@ impl Ctx<'_> {
     }
 
     /// Stores a result parsed here when the cache keeps it.
-    fn store_here(&self, i: usize, tu: &mut Tu) -> anyhow::Result<bool> {
-        let Some(cached) = self
-            .cached
+    fn store_here(&self, i: usize, tu: &mut Tu) -> bool {
+        self.cached
             .filter(|_| !tu.missing_include && tu.failed.is_none())
-        else {
-            return Ok(false);
-        };
-        let includes = std::mem::take(&mut tu.includes);
-        let raw = serde_json::to_string(&*tu);
-        tu.includes = includes;
-        Ok(cached.store(i, &self.units[i], &tu.includes, &raw?))
+            .is_some_and(|cached| cached.store_tu(i, &self.units[i], tu))
+    }
+
+    /// Unit `i`'s result from the cache: in order, decoded; without (`Out::Heads`), the head the
+    /// cache listed, no result read. None when it is gone since it was matched.
+    fn cached_reply(&self, i: usize) -> Option<Reply> {
+        let cached = self.cached?;
+        if self.need_tu {
+            cached.load(i).map(|tu| Reply::Tu(Box::new(tu)))
+        } else {
+            cached.head(i).map(Reply::Head)
+        }
     }
 }
 
@@ -325,31 +951,48 @@ impl Ctx<'_> {
 /// PCHs built first (pch.rs), and stored.
 fn run_here(c: &Ctx, mut out: Out, progress: &mut dyn FnMut(bool)) -> anyhow::Result<Ran> {
     let miss_units = c.miss_units();
-    let pch = pch::prepare(&miss_units, c.scope);
+    let pch = pch::prepare_with(&miss_units, c.scope, c.store());
     let _guard = lock();
-    let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
-    let parse = |u: &Unit, opts: ParseOpts| parser.parse_with_opts(u, c.scope, opts);
+    let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    let session = parse::ParseSession::new(&clang);
+    let parse = |u: &Unit, opts: ParseOpts| session.parse_with_opts(u, c.scope, opts);
     let mut ran = Ran::default();
     for (i, unit) in c.units.iter().enumerate() {
         let mut tu = match c.misses.binary_search(&i) {
-            Ok(j) => parse_planned(&parse, &pch, j, unit),
-            Err(_) => match c.cached.and_then(|cached| cached.load(i)) {
-                Some(tu) => {
+            Ok(j) => parse_planned(&parse, &pch, j, unit, c.skip_ir(i)),
+            Err(_) => match c.cached_reply(i) {
+                Some(reply) => {
                     ran.hits += 1;
                     progress(true);
-                    out.put(i, Reply::Tu(Box::new(tu)));
+                    out.put(i, reply);
                     continue;
                 }
                 // gone since it was matched: parsed again, without a PCH
-                None => parser.parse(unit, c.scope),
+                None => session.parse_with_opts(unit, c.scope, plain(c.skip_ir(i))),
             },
         };
         ran.parsed += 1;
-        ran.stored += usize::from(c.store_here(i, &mut tu)?);
+        ran.stored += usize::from(c.store_here(i, &mut tu));
         progress(false);
         out.put(i, Reply::Tu(Box::new(tu)));
     }
     Ok(ran)
+}
+
+/// How a unit parses with `pch` ([`pch::parse_opts`]), beside the PCH's bundle where S1 is on.
+fn pch_opts(pch: Option<&pch::Pch>, skip_ir: bool) -> ParseOpts {
+    ParseOpts {
+        bundle: pch.is_some_and(crate::pch_bundle::fits),
+        ..pch::parse_opts(pch, skip_ir)
+    }
+}
+
+/// How a unit parses without a PCH.
+fn plain(skip_ir: bool) -> ParseOpts {
+    ParseOpts {
+        skip_ir,
+        ..ParseOpts::default()
+    }
 }
 
 /// Unit `j` of `pch.units` (`original` with its PCH) parsed, speculatively where the PCH asks.
@@ -358,32 +1001,31 @@ fn parse_planned(
     pch: &pch::GroupPch,
     j: usize,
     original: &Unit,
+    skip_ir: bool,
 ) -> Tu {
-    let opts = ParseOpts {
-        exclude_pch: pch.is_external_only(j),
-        loaded_pp: pch.loaded_pp_mode(j),
-        speculative: pch.retry_on_error(j),
-    };
-    let (mut tu, retried) = parse_or_retry(parse, &pch.units[j], original, opts);
+    let (mut tu, retried) = parse_or_retry(parse, &pch.units[j], original, pch.pch(j), skip_ir);
     if !retried {
         pch.includes(j, &mut tu.includes);
     }
     tu
 }
 
-/// `with_pch` parsed with `opts`; a speculative result with an error is dropped and `original`
-/// parsed without the PCH instead. Says whether it was.
+/// `with_pch` parsed with `pch`; a result [`pch::retry`] drops is replaced by `original` parsed
+/// without the PCH. Says whether it was.
 fn parse_or_retry(
     parse: &dyn Fn(&Unit, ParseOpts) -> Tu,
     with_pch: &Unit,
     original: &Unit,
-    opts: ParseOpts,
+    pch: Option<&pch::Pch>,
+    skip_ir: bool,
 ) -> (Tu, bool) {
-    let tu = parse(with_pch, opts);
-    if opts.speculative && (tu.failed.is_some() || tu.error_count > 0) {
-        return (parse(original, ParseOpts::default()), true);
+    let tu = parse(with_pch, pch_opts(pch, skip_ir));
+    if !pch::retry(pch, tu.failed.is_some(), tu.error_count) {
+        return (tu, false);
     }
-    (tu, false)
+    let without = parse(original, plain(skip_ir));
+    pch::retried(pch, tu.failed.is_some(), without.failed.is_some());
+    (without, true)
 }
 
 /// Parses unit `i` on this thread, without a PCH, and stores it: a cached result gone since it
@@ -391,10 +1033,11 @@ fn parse_or_retry(
 fn parse_alone(c: &Ctx, i: usize) -> anyhow::Result<(Tu, Src)> {
     let mut tu = {
         let _guard = lock();
-        let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
-        parser.parse(&c.units[i], c.scope)
+        let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+        let session = parse::ParseSession::new(&clang);
+        session.parse_with_opts(&c.units[i], c.scope, plain(c.skip_ir(i)))
     };
-    let stored = c.store_here(i, &mut tu)?;
+    let stored = c.store_here(i, &mut tu);
     Ok((tu, Src::Here(stored)))
 }
 
@@ -406,11 +1049,12 @@ struct Ends<'e> {
     backlog: &'e Backlog,
 }
 
-/// A result for the cache: the files its parse read and its JSON without them.
+/// A result for the cache: its head, with the files its parse read, and its bytes as the worker
+/// process wrote them.
 struct WriteJob {
     i: usize,
-    includes: Vec<PathBuf>,
-    raw: String,
+    head: ReplyHead,
+    raw: Vec<u8>,
 }
 
 /// The bytes of results waiting for the writers, and the most there were.
@@ -421,27 +1065,22 @@ struct Backlog {
 }
 
 impl Ends<'_> {
-    /// Hands on a worker process's reply for unit `i`, decoded when `need_tu`, and its result to
-    /// the writers when the cache keeps it.
-    fn hand_on(&self, need_tu: bool, i: usize, head: ReplyHead, raw: String) -> anyhow::Result<()> {
-        let tu = need_tu
-            .then(|| serde_json::from_str::<Tu>(&raw))
-            .transpose()
-            .context("파싱 프로세스 출력 형식")?;
+    /// Hands on a worker process's reply for unit `i`: in order, decoded and shrunk here, not on
+    /// the thread that takes the results; its result to the writers, with the head and its
+    /// `includes`, when the cache keeps it.
+    fn hand_on(&self, c: &Ctx, i: usize, head: ReplyHead, raw: Vec<u8>) -> anyhow::Result<()> {
+        let reply = if c.need_tu {
+            let tu: Tu = decode(&raw, &c.places).context("파싱 프로세스 출력 형식")?;
+            Reply::Tu(Box::new(tu)).shrunk()
+        } else {
+            Reply::Head(head.clone())
+        };
         if let Some(write) = self.write.as_ref().filter(|_| head.storable()) {
             let queued = self.backlog.queued.fetch_add(raw.len(), Ordering::Relaxed) + raw.len();
             self.backlog.peak.fetch_max(queued, Ordering::Relaxed);
-            let includes = head.includes.clone();
             // the writers live until every thread has ended
-            let _ = write.send(WriteJob { i, includes, raw });
+            let _ = write.send(WriteJob { i, head, raw });
         }
-        let reply = match tu {
-            Some(mut tu) => {
-                tu.includes = head.includes;
-                Reply::Tu(Box::new(tu))
-            }
-            None => Reply::Head(head),
-        };
         // the receiver lives until every thread has ended
         let _ = self.tx.send((i, reply, Src::Worker));
         Ok(())
@@ -458,7 +1097,7 @@ fn write_results(c: &Ctx, rx: &Mutex<Receiver<WriteJob>>, backlog: &Backlog) -> 
         };
         backlog.queued.fetch_sub(job.raw.len(), Ordering::Relaxed);
         let unit = &c.units[job.i];
-        stored += usize::from(cached.store(job.i, unit, &job.includes, &job.raw));
+        stored += usize::from(cached.store(job.i, unit, &job.head, &job.raw));
     }
 }
 
@@ -477,16 +1116,20 @@ fn load_hits(
         if !c.wait_window(i) {
             break;
         }
-        let (tu, src) = match c.cached.and_then(|cached| cached.load(i)) {
-            Some(tu) => (tu, Src::Cache),
+        let (reply, src) = match c.cached_reply(i) {
+            Some(reply) => (reply, Src::Cache),
             None if workers => {
                 c.push(std::iter::once(i), None);
                 continue;
             }
-            None => parse_alone(c, i)?,
+            None => {
+                let (tu, src) = parse_alone(c, i)?;
+                (Reply::Tu(Box::new(tu)), src)
+            }
         };
+        let reply = if c.need_tu { reply.shrunk() } else { reply };
         // the receiver lives until every thread has ended
-        let _ = tx.send((i, Reply::Tu(Box::new(tu)), src));
+        let _ = tx.send((i, reply, src));
     }
     Ok(None)
 }
@@ -506,9 +1149,14 @@ fn run_workers(
         .collect();
     // no process for a build the cache has whole
     let workers = jobs.min(c.misses.len());
-    let loaders = if hits.is_empty() { 0 } else { jobs.min(8) };
+    let loaders = match (hits.is_empty(), c.misses.is_empty()) {
+        (true, _) => 0,
+        // nothing to parse: every thread reads
+        (false, true) => jobs,
+        (false, false) => jobs.min(8),
+    };
     c.queue.lock().unwrap().pending_producers = usize::from(workers > 0) + loaders;
-    let scope_line = serde_json::to_string(c.scope)?;
+    let init = postcard::to_stdvec(&(c.scope, c.build))?;
     let (next_hit, backlog) = (AtomicUsize::new(0), Backlog::default());
     let (tx, rx) = std::sync::mpsc::channel();
     let (write, written) = std::sync::mpsc::sync_channel(window(jobs));
@@ -518,7 +1166,7 @@ fn run_workers(
         write: c.cached.map(|_| write),
         backlog: &backlog,
     };
-    let (hits, next_hit, written, scope_line) = (&hits, &next_hit, &written, &scope_line);
+    let (hits, next_hit, written, init) = (&hits, &next_hit, &written, &init);
     let (mut ran, results, stored, built) = std::thread::scope(|s| {
         let producer = (workers > 0).then(|| {
             s.spawn(|| {
@@ -526,11 +1174,15 @@ fn run_workers(
                 let publish = |lot: &[usize], pch: Option<PchPatch>| {
                     c.push(lot.iter().map(|&j| c.misses[j]), pch);
                 };
-                pch::build_with(&miss_units, c.scope, &pch::BuildOpts { jobs }, &publish)
+                let opts = pch::BuildOpts {
+                    permits: &c.permits,
+                    store: c.store(),
+                };
+                pch::build_with(&miss_units, c.scope, &opts, &publish)
             })
         });
         // without a cache they find no sender and end
-        let writers: Vec<_> = (0..jobs.clamp(1, 4))
+        let writers: Vec<_> = (0..jobs.clamp(1, 8))
             .map(|_| s.spawn(|| write_results(c, written, &backlog)))
             .collect();
         let mut handles = Vec::new();
@@ -541,7 +1193,7 @@ fn run_workers(
         }
         for _ in 0..workers {
             let ends = ends.clone();
-            handles.push(s.spawn(move || c.stopping(run_worker(start, scope_line, c, ends))));
+            handles.push(s.spawn(move || c.stopping(run_worker(start, init, c, ends))));
         }
         drop(ends);
         let ran = receive(c, rx, &mut out, progress);
@@ -670,11 +1322,10 @@ impl Drop for ProducerGuard<'_> {
 /// when its input ended, if it did.
 fn run_worker(
     start: &WorkerCommand,
-    scope_line: &str,
+    init: &[u8],
     c: &Ctx,
     ends: Ends,
 ) -> anyhow::Result<Option<u64>> {
-    use std::io::Read;
     let profile = std::env::var_os("ATLAS_CPP_PROFILE").is_some();
     let mut child = start()
         .stdin(std::process::Stdio::piped())
@@ -697,20 +1348,20 @@ fn run_worker(
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     let mut stdout = std::io::BufReader::with_capacity(256 * 1024, stdout);
-    let worked = c.stopping(exchange(&mut stdin, &mut stdout, scope_line, c, &ends));
+    let worked = c.stopping(exchange(&mut stdin, &mut stdout, init, c, &ends));
     drop(stdin);
-    let mut meta = String::new();
-    if worked.is_err() {
+    let rss = if worked.is_err() {
         // cut off mid-reply, it may write on or hang: `wait` would wait for it
         let _ = child.kill();
+        None
     } else if c.queue.lock().unwrap().stop {
         // a sibling aborted the parse before this worker read a reply: kill without masking its error
         let _ = child.kill();
         let _ = child.wait();
         return Ok(None);
     } else {
-        let _ = stdout.read_line(&mut meta);
-    }
+        worker_meta(&mut stdout)
+    };
     let status = child.wait().context("파싱 프로세스")?;
     let log = log
         .and_then(|h| h.join().ok())
@@ -722,56 +1373,93 @@ fn run_worker(
         let why = worked.err().map(|e| format!("{e:#}\n")).unwrap_or_default();
         bail!("파싱 프로세스 실패 ({status})\n{why}{}", tail.join("\n"));
     }
-    Ok(worker_meta_line(&meta))
+    Ok(rss)
 }
 
-/// One line of a worker process's reply, without its line break: one cut short is an error.
-fn reply_line(stdout: &mut impl BufRead, unit: &Unit) -> anyhow::Result<String> {
-    let mut line = String::new();
-    stdout.read_line(&mut line).context("파싱 프로세스 출력")?;
-    if !line.ends_with('\n') {
-        bail!("파싱 프로세스가 {}의 결과 없이 끝남", unit.file.display());
+fn cut_short(unit: &Unit) -> anyhow::Error {
+    anyhow::anyhow!("파싱 프로세스가 {}의 결과 없이 끝남", unit.file.display())
+}
+
+/// Fills `buf` from a worker process's output: one that ends first is cut short.
+fn read_all(stdout: &mut impl Read, buf: &mut [u8], unit: &Unit) -> anyhow::Result<()> {
+    match stdout.read_exact(buf) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(cut_short(unit)),
+        r => r.context("파싱 프로세스 출력"),
     }
-    line.truncate(line.trim_end_matches(['\r', '\n']).len());
-    Ok(line)
+}
+
+/// `[u32 len][len bytes]` of a worker process's output, read as they come rather than `len` set
+/// aside first: a length that is not one ends with the output, cut short.
+fn read_block(stdout: &mut impl Read, unit: &Unit) -> anyhow::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    read_all(stdout, &mut len, unit)?;
+    let len = u32::from_le_bytes(len);
+    let mut block = Vec::new();
+    let read = stdout.by_ref().take(u64::from(len)).read_to_end(&mut block);
+    read.context("파싱 프로세스 출력")?;
+    if block.len() != len as usize {
+        return Err(cut_short(unit));
+    }
+    Ok(block)
+}
+
+/// A worker process's reply for `unit`: its head, and its result as the cache stores it. Output
+/// that is not a reply is an error at once.
+fn read_reply(stdout: &mut impl Read, unit: &Unit) -> anyhow::Result<(ReplyHead, Vec<u8>)> {
+    let mut tag = [0u8];
+    read_all(stdout, &mut tag, unit)?;
+    if tag[0] != REPLY {
+        bail!(
+            "파싱 프로세스 출력 형식: {}의 결과가 아님",
+            unit.file.display()
+        );
+    }
+    let head = read_block(stdout, unit)?;
+    let head = postcard::from_bytes(&head).context("파싱 프로세스 출력 형식")?;
+    Ok((head, read_block(stdout, unit)?))
 }
 
 fn send_job(
     stdin: &mut impl Write,
-    stdout: &mut impl BufRead,
+    stdout: &mut impl Read,
     base_unit: &Unit,
     pch: Option<&pch::Pch>,
-    speculative: bool,
-) -> anyhow::Result<(ReplyHead, String)> {
+    skip_ir: bool,
+) -> anyhow::Result<(ReplyHead, Vec<u8>)> {
     let mut unit = Cow::Borrowed(base_unit);
     if let Some(pch) = pch {
         pch::use_pch(&mut unit.to_mut().args, pch);
     }
+    let opts = pch_opts(pch, skip_ir);
     let job = WorkerJob {
         unit: unit.as_ref(),
-        exclude_pch: pch.is_some_and(|p| p.external_only),
-        loaded_pp: pch.map_or_else(Default::default, |p| p.loaded_pp_mode),
-        speculative,
+        exclude_pch: opts.exclude_pch,
+        loaded_pp: opts.loaded_pp,
+        speculative: opts.speculative,
+        skip_ir,
+        pch_has_excluded: opts.pch_has_excluded,
+        bundle: opts.bundle,
     };
-    writeln!(stdin, "{}", serde_json::to_string(&job)?).context("작업 쓰기")?;
+    write_frame(stdin, &postcard::to_stdvec(&job)?).context("작업 쓰기")?;
     stdin.flush().context("작업 쓰기")?;
-    let head = reply_line(stdout, base_unit)?;
-    let head = serde_json::from_str(&head).context("파싱 프로세스 출력 형식")?;
-    Ok((head, reply_line(stdout, base_unit)?))
+    read_reply(stdout, base_unit)
 }
 
 /// A worker process's reply for `unit`: with its PCH, speculatively where the PCH asks, a
-/// result with an error dropped and the unit parsed again without the PCH.
+/// result [`pch::retry`] drops replaced by the unit parsed again without the PCH.
 fn reply(
     stdin: &mut impl Write,
-    stdout: &mut impl BufRead,
+    stdout: &mut impl Read,
     unit: &Unit,
     pch: Option<&pch::Pch>,
-) -> anyhow::Result<(ReplyHead, String)> {
-    let speculative = pch.is_some_and(|p| p.retry_on_error);
-    let (mut head, raw) = send_job(stdin, stdout, unit, pch, speculative)?;
-    if speculative && (head.failed.is_some() || head.error_count > 0) {
-        return send_job(stdin, stdout, unit, None, false);
+    skip_ir: bool,
+) -> anyhow::Result<(ReplyHead, Vec<u8>)> {
+    let (mut head, raw) = send_job(stdin, stdout, unit, pch, skip_ir)?;
+    let failed = head.failed.is_some();
+    if pch::retry(pch, failed, head.error_count) {
+        let without = send_job(stdin, stdout, unit, None, skip_ir)?;
+        pch::retried(pch, failed, without.0.failed.is_some());
+        return Ok(without);
     }
     if let Some(pch) = pch {
         pch::apply_includes(&pch.dir, &pch.deps, &mut head.includes);
@@ -781,16 +1469,21 @@ fn reply(
 
 fn exchange(
     stdin: &mut impl Write,
-    stdout: &mut impl BufRead,
-    scope_line: &str,
+    stdout: &mut impl Read,
+    init: &[u8],
     c: &Ctx,
     ends: &Ends,
 ) -> anyhow::Result<()> {
-    writeln!(stdin, "{scope_line}").context("작업 쓰기")?;
+    write_frame(stdin, init).context("작업 쓰기")?;
     while let Some((i, pch)) = c.take() {
-        let (head, raw) = reply(stdin, stdout, &c.units[i], pch.as_deref())?;
-        ends.hand_on(c.need_tu, i, head, raw)?;
+        let permit = c.permits.acquire();
+        let (head, raw) = reply(stdin, stdout, &c.units[i], pch.as_deref(), c.skip_ir(i))?;
+        drop(permit);
+        ends.hand_on(c, i, head, raw)?;
     }
+    // the end of the input: the process tells its peak memory and ends
+    write_frame(stdin, &[]).context("작업 쓰기")?;
+    stdin.flush().context("작업 쓰기")?;
     Ok(())
 }
 
@@ -814,6 +1507,17 @@ fn queue_pop_keeps_draining_inside_window_when_full() {
     assert_eq!(next, [4, 5]);
 }
 
+/// A worker process's input: each frame `[u32 len][bytes]`, then the end.
+#[cfg(test)]
+fn frames<'a>(frames: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut input = Vec::new();
+    for f in frames {
+        write_frame(&mut input, f).unwrap();
+    }
+    write_frame(&mut input, &[]).unwrap();
+    input
+}
+
 #[test]
 fn worker_lines_accepts_plain_units_and_pch_jobs() {
     let scope = Scope {
@@ -828,9 +1532,9 @@ fn worker_lines_accepts_plain_units_and_pch_jobs() {
         outputs: Vec::new(),
     };
     std::fs::write(&unit.file, "int run(void) { return 1; }").unwrap();
-    let mut input = serde_json::to_string(&scope).unwrap();
-    let mut wire = serde_json::to_value(&unit).unwrap();
+    let mut input = vec![postcard::to_stdvec(&(&scope, None::<PathBuf>)).unwrap()];
     for pch_job in [false, true] {
+        let mut wire = serde_json::json!({ "unit": &unit });
         if pch_job {
             wire["exclude_pch"] = true.into();
             wire["speculative"] = true.into();
@@ -838,26 +1542,34 @@ fn worker_lines_accepts_plain_units_and_pch_jobs() {
         let job: WorkerJob = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!((job.exclude_pch, job.speculative), (pch_job, pch_job));
         assert!(job.loaded_pp.is_full());
-        assert_eq!(serde_json::to_value(&job).unwrap(), wire);
-        input.push('\n');
-        input.push_str(&wire.to_string());
+        let expected = serde_json::json!({
+            "unit": &unit,
+            "exclude_pch": pch_job,
+            "loaded_pp": "full",
+            "speculative": pch_job,
+            "skip_ir": false,
+            "pch_has_excluded": false,
+            "bundle": false,
+        });
+        assert_eq!(serde_json::to_value(&job).unwrap(), expected);
+        input.push(postcard::to_stdvec(&job).unwrap());
     }
     let mut out = Vec::new();
-    worker_lines(input.as_bytes(), &mut out).unwrap();
-    std::fs::remove_file(unit.file).unwrap();
-    let out = String::from_utf8(out).unwrap();
-    let mut lines = out.lines();
+    worker_lines(frames(input.iter().map(Vec::as_slice)).as_slice(), &mut out).unwrap();
+    std::fs::remove_file(&unit.file).unwrap();
+    let mut out = out.as_slice();
+    let places = Placeholders::new(&scope.root, None);
     for _ in 0..2 {
-        let head: ReplyHead = serde_json::from_str(lines.next().unwrap()).unwrap();
-        let tu: Tu = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let (head, raw) = read_reply(&mut out, &unit).unwrap();
+        let tu: Tu = decode(&raw, &places).unwrap();
         assert_eq!(tu.defs[0].name, "run");
         assert_eq!(
             (head.file, head.error_count, head.failed),
-            (tu.file, 0, None)
+            (tu.file.clone(), 0, None)
         );
         assert!(tu.includes.is_empty(), "the head has them");
     }
-    assert!(lines.next().is_none_or(|l| worker_meta_line(l).is_some()));
+    assert!(out.is_empty() || worker_meta(out).is_some());
 }
 
 #[cfg(test)]
@@ -933,12 +1645,28 @@ pub(crate) mod tests {
     }
 
     /// Replies as a worker process writes them: each head, then its result.
-    fn replies(replies: &[(ReplyHead, &str)]) -> Vec<u8> {
-        let mut out = String::new();
+    fn replies(replies: &[(ReplyHead, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
         for (head, tu) in replies {
-            out += &format!("{}\n{tu}\n", serde_json::to_string(head).unwrap());
+            out.push(REPLY);
+            put_block(&mut out, |b| postcard::to_extend(head, b)).unwrap();
+            put_block(&mut out, |mut b| {
+                b.extend_from_slice(tu);
+                Ok(b)
+            })
+            .unwrap();
         }
-        out.into_bytes()
+        out
+    }
+
+    /// The jobs a worker process was sent.
+    fn jobs(mut stdin: &[u8]) -> Vec<WorkerJob> {
+        let mut frame = Vec::new();
+        let mut jobs = Vec::new();
+        while !stdin.is_empty() && read_frame(&mut stdin, &mut frame).unwrap() {
+            jobs.push(postcard::from_bytes(&frame).unwrap());
+        }
+        jobs
     }
 
     #[test]
@@ -954,30 +1682,24 @@ pub(crate) mod tests {
                 ..Tu::default()
             }
         };
-        let opts = ParseOpts {
-            exclude_pch: true,
-            ..ParseOpts::default()
-        };
-        let (tu, retried) = parse_or_retry(&parse, &with_pch, &original, opts);
+        let mut pch = test_pch();
+        pch.retry_on_error = false;
+        let (tu, retried) = parse_or_retry(&parse, &with_pch, &original, Some(&pch), false);
         assert_eq!(
             (tu.error_count, retried),
             (1, false),
             "not speculative: kept"
         );
-        let speculative = ParseOpts {
-            speculative: true,
-            ..opts
-        };
-        let (tu, retried) = parse_or_retry(&parse, &with_pch, &original, speculative);
+        pch.retry_on_error = true;
+        let (tu, retried) = parse_or_retry(&parse, &with_pch, &original, Some(&pch), false);
         assert_eq!((tu.error_count, retried), (0, true));
         let (p, a) = (with_pch.file, original.file);
         let expected = [(p.clone(), true, false), (p, true, true), (a, false, false)];
         assert_eq!(calls.take(), expected);
     }
 
-    #[test]
-    fn a_worker_reply_with_an_error_is_dropped_for_one_without_the_pch() {
-        let pch = pch::Pch {
+    fn test_pch() -> pch::Pch {
+        pch::Pch {
             resource: None,
             path: "/pch/g.pch".into(),
             dir: "/pch".into(),
@@ -985,57 +1707,102 @@ pub(crate) mod tests {
             external_only: true,
             loaded_pp_mode: LoadedPpMode::default(),
             retry_on_error: true,
+            has_excluded: false,
+            generation_id: None,
+            parent_generation_id: None,
+            manifest: None,
+        }
+    }
+
+    #[test]
+    fn a_parse_that_fails_with_a_stored_pch_is_retried_and_the_store_forgets_it() {
+        let dir = std::env::temp_dir().join(format!("atlas-forget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("g.json");
+        std::fs::write(&manifest, "{}").unwrap();
+        let pch = pch::Pch {
+            retry_on_error: false,
+            manifest: Some(manifest.clone()),
+            ..test_pch()
         };
+        let (with_pch, original) = (unit("/src/p.c"), unit("/src/a.c"));
+        let parse = |u: &Unit, _: ParseOpts| Tu {
+            failed: (u.file == with_pch.file).then(|| "ASTReadError".into()),
+            ..Tu::default()
+        };
+        let (tu, retried) = parse_or_retry(&parse, &with_pch, &original, Some(&pch), true);
+        assert_eq!((tu.failed, retried), (None, true));
+        assert!(!manifest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_reply_with_an_error_is_dropped_for_one_without_the_pch() {
+        let pch = test_pch();
         let a = unit("/src/a.c");
-        let (mut stdin, plain) = (Vec::new(), r#"{"file":"plain"}"#);
-        let out = replies(&[(head(1), r#"{"file":"pch"}"#), (head(0), plain)]);
-        let (got, raw) = reply(&mut stdin, &mut out.as_slice(), &a, Some(&pch)).unwrap();
-        assert_eq!((got.error_count, raw.as_str()), (0, plain));
+        let (mut stdin, plain) = (Vec::new(), &b"plain"[..]);
+        let out = replies(&[(head(1), b"pch"), (head(0), plain)]);
+        let (got, raw) = reply(&mut stdin, &mut out.as_slice(), &a, Some(&pch), false).unwrap();
+        assert_eq!((got.error_count, raw.as_slice()), (0, plain));
         assert_eq!(got.includes, head(0).includes, "no PCH's inputs");
-        let jobs: Vec<serde_json::Value> = String::from_utf8(stdin)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let jobs = jobs(&stdin);
         assert_eq!(jobs.len(), 2);
-        assert_eq!(
-            (&jobs[0]["speculative"], &jobs[0]["exclude_pch"]),
-            (&true.into(), &true.into())
-        );
-        assert!(jobs[0]["args"].to_string().contains("-include-pch"));
-        assert_eq!(jobs[1], serde_json::to_value(&a).unwrap(), "plain");
+        assert_eq!((jobs[0].speculative, jobs[0].exclude_pch), (true, true));
+        assert!(jobs[0].unit.args.iter().any(|a| a.contains("-include-pch")));
+        let expected = WorkerJob {
+            unit: a.clone(),
+            exclude_pch: false,
+            loaded_pp: LoadedPpMode::Full,
+            speculative: false,
+            skip_ir: false,
+            pch_has_excluded: false,
+            bundle: false,
+        };
+        assert_eq!(jobs[1], expected, "plain");
         // without an error, the PCH's inputs stand for its folder
         let mut stdin = Vec::new();
         let out = replies(&[(head(0), plain)]);
-        let (got, _) = reply(&mut stdin, &mut out.as_slice(), &a, Some(&pch)).unwrap();
+        let (got, _) = reply(&mut stdin, &mut out.as_slice(), &a, Some(&pch), false).unwrap();
         let expected: Vec<PathBuf> = vec!["/inc/a.h".into(), "/src/b.h".into()];
         assert_eq!(got.includes, expected);
-        assert_eq!(String::from_utf8(stdin).unwrap().lines().count(), 1);
+        assert_eq!(self::tests::jobs(&stdin).len(), 1);
     }
 
     #[test]
     fn a_worker_reply_cut_short_or_not_json_is_an_error() {
         let a = unit("/src/a.c");
-        let whole = String::from_utf8(replies(&[(head(0), "{}")])).unwrap();
-        let first = whole.lines().next().unwrap();
-        let short = [
-            String::new(),
-            first.to_string(),
-            format!("{first}\n"),
-            format!("{first}\n{{}}"),
-        ];
-        for out in short {
-            let err = reply(&mut Vec::new(), &mut out.as_bytes(), &a, None).unwrap_err();
+        let whole = replies(&[(head(0), b"{}")]);
+        let head_end = 5 + u32::from_le_bytes(whole[1..5].try_into().unwrap()) as usize;
+        // nothing, the tag, a length, the head, the result's length, all but a byte; a length
+        // past what comes
+        let mut too_long = whole[..head_end].to_vec();
+        too_long.extend_from_slice(&u32::MAX.to_le_bytes());
+        let short = [0, 1, 3, head_end, head_end + 2, whole.len() - 1].map(|n| whole[..n].to_vec());
+        for out in short.into_iter().chain([too_long]) {
+            let err = reply(&mut Vec::new(), &mut out.as_slice(), &a, None, false).unwrap_err();
             assert!(err.to_string().contains("a.c"), "{out:?}: {err:#}");
         }
-        let err = reply(&mut Vec::new(), &mut "not json\n{}\n".as_bytes(), &a, None).unwrap_err();
+        let err = reply(
+            &mut Vec::new(),
+            &mut &b"not json\n{}\n"[..],
+            &a,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("형식") && err.contains("a.c"), "{err}");
+        // a head that does not decode
+        let mut bad = vec![REPLY];
+        put_block(&mut bad, |mut b| {
+            b.push(0xFF);
+            Ok(b)
+        })
+        .unwrap();
+        let err = reply(&mut Vec::new(), &mut bad.as_slice(), &a, None, false).unwrap_err();
         assert!(format!("{err:#}").contains("형식"), "{err:#}");
-        assert_eq!(
-            reply(&mut Vec::new(), &mut whole.as_bytes(), &a, None)
-                .unwrap()
-                .1,
-            "{}"
-        );
+        let got = reply(&mut Vec::new(), &mut whole.as_slice(), &a, None, false).unwrap();
+        assert_eq!(got.1, b"{}");
     }
 
     /// A process that answers a line that is not a reply, then hangs: the parse fails at once.
@@ -1073,6 +1840,7 @@ pub(crate) mod tests {
             None,
             &scope,
             &units,
+            &[],
             2,
             Some(&hang),
             Out::InOrder(&mut order),
@@ -1085,5 +1853,222 @@ pub(crate) mod tests {
             start.elapsed()
         );
         assert!(format!("{err:#}").contains("형식"), "{err:#}");
+    }
+
+    /// Strings at every depth are written with placeholders and read back in another checkout;
+    /// the serde wrappers are as little human-readable as postcard, so `tcl_bridge::Facts`
+    /// writes its empty fields and reads back.
+    #[test]
+    fn paths_are_rewritten_at_any_depth_and_restored() {
+        use std::collections::BTreeMap;
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Newtype(PathBuf);
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        enum Shape {
+            Unit,
+            New(String),
+            Tuple(String, u8),
+            Struct { at: PathBuf },
+        }
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Deep {
+            map: BTreeMap<String, Vec<Option<String>>>,
+            shapes: Vec<Shape>,
+            newtype: Newtype,
+            tuple: (String, Option<PathBuf>),
+        }
+        let deep = |root: &str| {
+            let (src, out) = (format!("{root}/src/a.h"), format!("{root}/out/gen.h"));
+            Deep {
+                map: BTreeMap::from([(src.clone(), vec![Some(out.clone()), None])]),
+                shapes: vec![
+                    Shape::Unit,
+                    Shape::New(src.clone()),
+                    Shape::Tuple(out.clone(), 7),
+                    Shape::Struct {
+                        at: src.clone().into(),
+                    },
+                ],
+                newtype: Newtype(out.clone().into()),
+                tuple: (src, Some(out.into())),
+            }
+        };
+        let a = Placeholders::new(Path::new("/wt-a"), Some(Path::new("/wt-a/out")));
+        let b = Placeholders::new(Path::new("/wt-b"), Some(Path::new("/wt-b/out")));
+        let bytes = encode(&deep("/wt-a"), &a, Vec::new()).unwrap();
+        assert!(!bytes.windows(5).any(|w| w == b"/wt-a"), "{bytes:?}");
+        assert_eq!(encode(&deep("/wt-b"), &b, Vec::new()).unwrap(), bytes);
+        assert_eq!(decode::<Deep>(&bytes, &b).unwrap(), deep("/wt-b"));
+
+        let mut ser = postcard::Serializer {
+            output: postcard::ser_flavors::AllocVec::new(),
+        };
+        let places = &a;
+        let inner = &mut ser;
+        assert!(!PathRewriteSerializer { inner, places }.is_human_readable());
+        let inner = &mut postcard::Deserializer::from_bytes(&[]);
+        assert!(!PathRestoreDeserializer { inner, places }.is_human_readable());
+        let facts = crate::tcl_bridge::Facts::default();
+        let plain = postcard::to_stdvec(&facts).unwrap();
+        assert_eq!(encode(&facts, &a, Vec::new()).unwrap(), plain);
+        let back: crate::tcl_bridge::Facts = decode(&plain, &b).unwrap();
+        assert_eq!(back, facts);
+        let tu = |root: &str| Tu {
+            file: format!("{root}/src/a.c"),
+            errors: vec![format!("{root}/out/gen.h:1:1: error")],
+            tcl: crate::tcl_bridge::Facts::default(),
+            ..Tu::default()
+        };
+        let bytes = encode(&tu("/wt-a"), &a, Vec::new()).unwrap();
+        assert_eq!(decode::<Tu>(&bytes, &b).unwrap(), tu("/wt-b"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/wt-a/\xff"));
+            assert!(encode(&odd, &a, Vec::new()).is_err(), "not UTF-8");
+        }
+    }
+
+    #[test]
+    fn postcard_roundtrip_wire_types() {
+        let rt = |label: &str, bytes: Vec<u8>| -> Vec<u8> {
+            assert!(!bytes.is_empty(), "{label}");
+            bytes
+        };
+        let scope = Scope {
+            root: PathBuf::from("/repo"),
+            exclude: vec!["third_party/".into()],
+            include_roots: vec![(Some("ext".into()), PathBuf::from("/ext"))],
+            overlay: Some(PathBuf::from("/ov")),
+            command_registrars: vec![atlas_common::config::CommandRegistrar {
+                function: "reg_cmd".into(),
+                name_arg: 0,
+                handler_arg: 1,
+            }],
+            app_vars: Some(atlas_common::config::AppVarConfig::default()),
+            messages: Some(atlas_common::config::MessageConfig::default()),
+            ..Scope::default()
+        };
+        let init = (scope, Some(PathBuf::from("/repo/build")));
+        let init_dec: (Scope, Option<PathBuf>) =
+            postcard::from_bytes(&rt("init", postcard::to_stdvec(&init).unwrap())).unwrap();
+        assert_eq!(
+            serde_json::to_value(&init_dec).unwrap(),
+            serde_json::to_value(&init).unwrap()
+        );
+        let init_def: (Scope, Option<PathBuf>) = (Scope::default(), None);
+        let init_def_dec: (Scope, Option<PathBuf>) =
+            postcard::from_bytes(&postcard::to_stdvec(&init_def).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&init_def_dec).unwrap(),
+            serde_json::to_value(&init_def).unwrap()
+        );
+
+        let u = unit("/repo/src/a.cc");
+        for job in [
+            WorkerJob {
+                unit: u.clone(),
+                exclude_pch: false,
+                loaded_pp: LoadedPpMode::Full,
+                speculative: false,
+                skip_ir: false,
+                pch_has_excluded: false,
+                bundle: false,
+            },
+            WorkerJob {
+                unit: Unit {
+                    outputs: vec![PathBuf::from("a.o")],
+                    ..u
+                },
+                exclude_pch: true,
+                loaded_pp: LoadedPpMode::SkipAll,
+                speculative: true,
+                skip_ir: true,
+                pch_has_excluded: true,
+                bundle: true,
+            },
+        ] {
+            let dec: WorkerJob =
+                postcard::from_bytes(&rt("job", postcard::to_stdvec(&job).unwrap())).unwrap();
+            assert_eq!(dec, job);
+        }
+
+        let rh = head(2);
+        let rh_dec: ReplyHead =
+            postcard::from_bytes(&rt("head", postcard::to_stdvec(&rh).unwrap())).unwrap();
+        assert_eq!(
+            (
+                rh_dec.file,
+                rh_dec.includes,
+                rh_dec.error_count,
+                rh_dec.errors
+            ),
+            (rh.file, rh.includes, rh.error_count, rh.errors)
+        );
+
+        let meta = WorkerMeta {
+            worker_peak_rss_bytes: 123_456_789,
+        };
+        let meta_dec: WorkerMeta =
+            postcard::from_bytes(&rt("meta", postcard::to_stdvec(&meta).unwrap())).unwrap();
+        assert_eq!(meta_dec.worker_peak_rss_bytes, meta.worker_peak_rss_bytes);
+
+        let empty_tcl = crate::tcl_bridge::Facts::default();
+        let tcl_json = serde_json::to_value(&empty_tcl).unwrap();
+        for omitted in [
+            "wrappers",
+            "wrapper_calls",
+            "app_vars",
+            "messages",
+            "non_literal_registrations",
+        ] {
+            assert!(tcl_json.get(omitted).is_none(), "omitted {omitted}");
+        }
+        let tcl_dec: crate::tcl_bridge::Facts =
+            postcard::from_bytes(&rt("tcl", postcard::to_stdvec(&empty_tcl).unwrap())).unwrap();
+        assert_eq!(tcl_dec, empty_tcl);
+
+        let empty_ir = atlas_common::mono_ir::UnitIr::default();
+        let pop_ir: atlas_common::mono_ir::UnitIr = serde_json::from_value(serde_json::json!({
+            "file": "src/a.cc",
+            "definitions": [{"symbol": "_Z1fv", "local": false, "debug": 1, "calls": [{"symbol": "_Z1gv", "debug": 2, "line": 3}]}],
+            "vtable": ["_ZTV1A"],
+            "cpp_tables": {"_ZTV1A": ["_ZN1A1fEv"]},
+            "dead_cleanups": [0],
+            "rust_tables": {},
+            "table_args": {"0": ["_ZTV1A"]},
+            "generic_subprograms": {"1": 1},
+            "metadata": {
+                "files": {"1": "src/a.cc"},
+                "unit": 1,
+                "subprograms": [[1, 1, 2, "f"]],
+                "scopes": {"2": 1},
+                "scope_files": {"2": 1},
+                "locations": {"2": {"scope": 2, "parent": null, "line": 3}}
+            },
+            "ssa": 7
+        }))
+        .unwrap();
+        let pop_tu = Tu {
+            file: "src/a.cc".into(),
+            ir: Some(pop_ir),
+            tcl: crate::tcl_bridge::Facts {
+                non_literal_registrations: 3,
+                ..Default::default()
+            },
+            includes: vec![PathBuf::from("/repo/src/a.cc")],
+            vendored: vec!["CLI".into()],
+            refs_op_unknown: 1,
+            ..Tu::default()
+        };
+        let empty_ir_tu = Tu {
+            ir: Some(empty_ir),
+            ..Tu::default()
+        };
+        for tu in [Tu::default(), empty_ir_tu, pop_tu] {
+            let dec: Tu =
+                postcard::from_bytes(&rt("tu", postcard::to_stdvec(&tu).unwrap())).unwrap();
+            assert_eq!(dec, tu);
+        }
     }
 }

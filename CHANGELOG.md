@@ -2,6 +2,37 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.4.0 (2026-12-18)
+
+C/C++ 색인 아키텍처 전반을 재설계해 콜드·증분·웜·분산 샤드 색인 속도를 크게 끌어올린 릴리스. `libatlas_clang` 사이드카를 ABI v3(`clang-v0.3.0`, 5/6 플랫폼 IR PGO + ThinLTO, Linux x64 `llvm-bolt`, macOS IR 크래시 수정)로 올리고, C/C++ 파싱 캐시를 바이너리 `FORMAT 23`(`.r23`, `lz4_flex` + `postcard`)·영구 PCH 저장소(`<cache_dir>-pch`)·병렬 Map-Reduce `Gather`·`validate_atlas(&Atlas)`로 전환했다. `atlas-data`·`delta`·`packed` v4 스키마 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1` 유지. 추가·변경된 필드 없음
+- **파싱 캐시**: `repo-atlas-cpp-cache/22` → **`repo-atlas-cpp-cache/23`**으로 올림(`.r23` 바이너리 배치 `AC23`: `lz4_flex` + `postcard`, 변형별 상대 오프셋 시크 가능, 16바이트 원시 SHA-256 의존성 다이제스트). 업그레이드 직후 첫 C/C++ 빌드는 기존 캐시를 다시 파싱함. 영구 PCH 저장소는 형제 디렉터리 `<cache_dir>-pch`(`pch-cache/1`)에 두며 `--no-cache`·`--overlay`에서는 비활성
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.4.0` 버전 bump에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (**ABI v2 → v3**; 구 ABI 1/2 및 호스트 `libclang` ABI 0 폴백 유지)
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.4.0`**으로 동기화
+- **참고(`--fast-pch`, `--pch-warm`)**: 기본 빌드 출력은 `v0.3.15`와 100% 바이트 동일함. 옵트인 `--fast-pch`에서는 확장된 2단계 클러스터 PCH(`-fpch-instantiate-templates`) 안에서 인스턴스화된 일부 암묵적 소멸자 엣지(`via: "implicit dtor"`)가 `v0.3.15 --fast-pch`와 미세하게 달라질 수 있으며, `--pch-warm` 뒤 샤드 중 그룹 크기가 2 이상인 부분집합은 추가 PCH를 일부 빌드할 수 있음
+
+### 주요 변경 사항
+
+- **번들 `libclang` 사이드카 (`clang-v0.3.0`, ABI v3)**:
+  - `atlas_clang_set_parse_opts`(`skip_file_decls`), `atlas_clang_set_decl_filter`(시스템 네임스페이스·`VisitDeclContext` pre-`decls_begin()` 필터, `SavedStreamPosition` PP pre-peek, `SkipPchFile`, `pinned_namespaces`), `atlas_clang_emit_active_ir_bin`(`AIR1` 바이너리 IR) 3개 심볼(`ATLAS_3`, 총 10 exports) 추가
+  - `UnitIrEmitter.cpp`가 `ASTUnit::HSOpts`/`PPOpts` 대신 `Invocation` 폴백이 있는 `getAtlasHeaderSearchOpts()`/`getAtlasPreprocessorOpts()`를 쓰도록 수정해 macOS(`DebuggerKind::LLDB`)에서 발생하던 `CGDebugInfo::CreateCompileUnit` null 역참조 SIGSEGV를 해결하고, Linux/macOS `verify.py --native-smoke`에도 `AIR1` 방출 검증을 추가
+  - 5/6 플랫폼 IR PGO + ThinLTO(`linux-x64`·`win32-x64`·`win32-arm64`·`darwin-arm64`·`darwin-x64`; `linux-arm64` ThinLTO), Linux `x64` post-link `llvm-bolt -instrument`(`-Wl,--emit-relocs`, `llvm-strip 19+`), Linux `-Wl,--icf=safe`·hidden visibility 적용. Windows `libclang.dll`은 정적 UCRT `/MT`를 유지하고 4스레드·AIR1·`FreeLibrary` 4시나리오 스모크를 추가
+- **바이너리 파싱 캐시(`FORMAT 23`)·워커 IPC·직접 검증·할당자 (`atlas-cpp`, `atlas-model`, `atlas-cli`)**:
+  - C/C++ 파싱 캐시를 `.r23`(`AC23`, `lz4_flex` + `postcard`)로 전환하고 `put_raw` 무재압축 저장·`--shard` head-only 0-디코드·16-shard `RwLock`·길이접두 바이너리 워커 IPC(경로 어댑터 포함)·`update` 조기 종료 및 스트리밍 delta 쓰기를 적용
+  - `atlas-model`에 `serde_json::Value` DOM 없이 직접 검증하는 `validate_atlas(&Atlas)`를 추가하고, `cpp_build`에서 `par::both`로 검증과 JSON 쓰기를 병렬화했으며 `body_hash` 스트리밍 SHA-256을 적용(외부 JSON 검증 `read_checked`·MCP는 `validate(&Value)` 유지)
+  - 워커당 차용 `ParseSession<'c>`(`Clang` 1회 로드, `LIBCLANG_NOTHREADS=1` + 16 MiB 워커 스레드), `cmakeFiles-v1` 성공 전용 configure 스탬프(`<build>/atlas-configure.json`, `GLOB` 제외), `FileCache`·`TuCache`·수치 배열 `init_list` 스킵, `Edge::visit_step_ctx`·유계 `Drops`·`OneOrMany<T>`·`FxHash*`·`par::map` 가중 청킹·`indirect`/`cli` 소유자 인터닝을 적용
+  - `atlas-cli`에 `mimalloc` 전역 할당자 추가(Linux `override` 포함, Windows/macOS Rust 전용, `wasm32` 미포함)
+- **영구 PCH·2단계 체인 PCH·강제 include 폴딩·CTest IR 사전 스킵 (`atlas-cpp`)**:
+  - 형제 디렉터리 `<cache_dir>-pch`(`pch-cache/1`) 영구 PCH 저장소, 2단계 체인 PCH(`base → cluster`), 단일 패스 `scan_directives`, 배리어 없는 비매칭 TU 선행 발행, `-include`/`/FI` 강제 include 폴딩(원본 루트 유지), 설치 타깃 조건을 만족하는 CTest 전용 단위의 단조 IR 사전 스킵을 적용
+  - ABI v3 `parse_opts`/`decl_filter`/`AIR1` 배선(참고: 워커 메모리 `PchBundle` 재사용은 레코드 완전성 재순회 비용 때문에 기본 비활성 유지, Direct-AST IR `engine=1` 실험은 CodeGen 패리티 한계 확인 후 제거하고 `engine=0` 단일 기본값 유지)
+- **병렬 Map-Reduce `Gather` & 분산 `--shard` 확장 (`atlas-cpp`, `atlas-cli`)**:
+  - 결합 모노이드(`FirstOf`) 기반 연속 청크 병렬 `Gather`를 추가해 `has_clean`·`decl_site`/`access` 순서를 보존하면서 웜/증분 `gather` 시간을 대폭 단축
+  - `build`에 `--shard-by mod|group`(기본 `mod`)과 공유 PCH 사전 생성용 `--pch-warm` 옵션을 추가
+
 ## v0.3.15 (2026-12-17)
 
 번들 `libclang` 사이드카(`clang-v0.2.2`)의 `UnitIrEmitter` 정리·Linux x64 2단계 PGO와 Go/Python/Tcl/TypeScript/Rust 추출기 및 크로스 랭귀지 브리지 색인 속도를 개선한 릴리스. `atlas-data`·`delta`·`packed` v4, C/C++ 파싱 캐시 `FORMAT 22`, `libatlas_clang` ABI v2 호환성은 모두 유지한다.

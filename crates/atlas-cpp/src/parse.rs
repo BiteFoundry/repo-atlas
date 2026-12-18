@@ -9,6 +9,7 @@ mod dependent;
 mod driver;
 mod dtors;
 mod facts;
+pub(crate) mod file_cache;
 mod forwards;
 #[cfg(test)]
 mod root_filter_tests;
@@ -24,13 +25,16 @@ pub(crate) use driver::driver;
 pub use facts::*;
 pub(crate) use templates::peel_type_param_name;
 
-use atlas_clang_ext::LoadedPpMode;
-use atlas_common::mono_ir::UnitIr;
+use crate::pch_bundle::{self, PchBundle, Walk};
+use atlas_clang_ext::{AtlasClangExt, DeclFilter, IrEngine, LoadedPpMode};
+use atlas_common::mono_ir::{Lang, UnitIr, parse_air1, parse_unit_ir_json};
 use clang::{Clang, Entity, EntityKind, EntityVisitResult, Index};
 use driver::{Profile, emit_ir, includes};
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The result of one translation unit.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,20 +52,20 @@ pub struct Tu {
     /// C (not C++) by the language clang parsed it in
     pub c: bool,
     /// Compiled definitions and call evidence, with checkout-relative debug paths.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub ir: Option<UnitIr>,
     /// A qualified unit has either IR or the driver/read error.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub ir_error: Option<String>,
     /// routes, gRPC services and client requests (C2-4)
-    #[serde(default, skip_serializing_if = "crate::http::TuHttp::is_empty")]
+    #[serde(default)]
     pub http: crate::http::TuHttp,
     /// what the CLI commands are made from (C2-3)
-    #[serde(default, skip_serializing_if = "crate::cli::Facts::is_empty")]
+    #[serde(default)]
     pub cli: crate::cli::Facts,
-    #[serde(default, skip_serializing_if = "crate::tcl_bridge::Facts::is_empty")]
+    #[serde(default)]
     pub tcl: crate::tcl_bridge::Facts,
-    #[serde(default, skip_serializing_if = "crate::py_bridge::Facts::is_empty")]
+    #[serde(default)]
     pub py: crate::py_bridge::Facts,
     /// tests, API and signal handlers (C2-2)
     #[serde(default)]
@@ -69,36 +73,36 @@ pub struct Tu {
     /// what C2-1 reads for indirect edges
     #[serde(default)]
     pub indirect: crate::indirect::Facts,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub member_ptr: Vec<crate::member_ptr::Fact>,
-    #[serde(default, skip_serializing_if = "crate::poly::Facts::is_empty")]
+    #[serde(default)]
     pub poly: crate::poly::Facts,
-    #[serde(default, skip_serializing_if = "crate::tpl_inst::Facts::is_empty")]
+    #[serde(default)]
     pub tpl_inst: crate::tpl_inst::Facts,
     /// every file the unit read: the source file, the files of `-include` and what they include,
     /// as clang names them; what the parse cache checks (C3-1, `cache.rs`)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub includes: Vec<PathBuf>,
     /// an `#include` clang did not find: a later file of that name would change the result, so
     /// the unit is not cached
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub missing_include: bool,
     /// header-only libraries the unit has a copy of in the repository, by namespace (C3-5,
     /// `vendored.rs`): their functions are left out
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub vendored: Vec<String>,
     /// True when the unit needed IR (or could not evaluate eligibility) but IR emission was
     /// skipped because of AST errors or missing includes (A6).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub ir_skipped: bool,
     /// Counts of error/fatal diagnostics classified by root cause (A6).
-    #[serde(default, skip_serializing_if = "ErrorCategories::is_empty")]
+    #[serde(default)]
     pub error_categories: ErrorCategories,
     /// Repository non-call symbols referenced by definitions in this TU (C1).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub ref_symbols: Vec<RawRefSymbol>,
     /// Operator expressions whose read/write kind could not be resolved even via spelling fallback.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(default)]
     pub refs_op_unknown: usize,
 }
 
@@ -172,14 +176,34 @@ pub(crate) struct ParseOpts {
     pub loaded_pp: LoadedPpMode,
     /// Fast-fail speculative PCH parse: caller discards and retries original args on any error.
     pub speculative: bool,
+    /// The unit's IR is not wanted ([`crate::tests_api::Project::ir_skip_units`]).
+    pub skip_ir: bool,
+    /// The unit's PCH read a file the scope excludes: the unit wants IR as if it had.
+    pub pch_has_excluded: bool,
+    /// S1: the unit is walked beside its PCH's bundle ([`crate::pch_bundle`]).
+    pub bundle: bool,
+}
+
+impl ParseOpts {
+    /// Whether libclang records the unit's IR: not with `--no-ir`, nor for a unit only tests
+    /// compile.
+    fn records_ir(&self, scope: &Scope) -> bool {
+        !(scope.no_ir || self.skip_ir)
+    }
+
+    /// Whether the parsed unit's IR is emitted; `callback` as [`Tu::needs_ir`] takes it, with
+    /// what the PCH read of the excluded files, which is not among the unit's includes.
+    fn wants_ir(&self, tu: &Tu, scope: &Scope, callback: bool) -> bool {
+        !self.skip_ir && tu.needs_ir(scope, callback || self.pch_has_excluded)
+    }
 }
 
 /// libclang loaded in this process, kept for every unit it parses.
 pub struct Parser {
     clang: Clang,
     atlas_ext: Option<atlas_clang_ext::AtlasClangExt>,
-    c_driver: Option<PathBuf>,
-    cpp_driver: Option<PathBuf>,
+    drivers: Drivers,
+    bundles: pch_bundle::Memo,
 }
 
 impl Parser {
@@ -187,12 +211,11 @@ impl Parser {
     /// that made it.
     pub fn new() -> Result<Self, String> {
         let clang = Clang::new()?;
-        let atlas_ext = atlas_clang_ext::AtlasClangExt::from_loaded();
         Ok(Self {
             clang,
-            atlas_ext,
-            c_driver: driver("clang"),
-            cpp_driver: driver("clang++"),
+            atlas_ext: atlas_clang_ext::AtlasClangExt::from_loaded(),
+            drivers: Drivers::default(),
+            bundles: pch_bundle::Memo::default(),
         })
     }
 
@@ -218,15 +241,14 @@ impl Parser {
             ParseOpts {
                 exclude_pch,
                 loaded_pp,
-                speculative: false,
+                ..ParseOpts::default()
             },
         )
     }
 
     /// Parses one unit using [`ParseOpts`].
     pub(crate) fn parse_with_opts(&self, unit: &Unit, scope: &Scope, opts: ParseOpts) -> Tu {
-        let filter = Some(opts.loaded_pp);
-        self.parse_filtered(unit, scope, opts.exclude_pch, filter, opts.speculative)
+        self.parse_filtered(unit, scope, Some(opts.loaded_pp), opts)
     }
 
     /// The same parse with libclang's own root visit, to compare the filtered one with.
@@ -239,56 +261,129 @@ impl Parser {
         loaded_pp: LoadedPpMode,
         use_root_filter: bool,
     ) -> Tu {
-        self.parse_filtered(
-            unit,
-            scope,
+        let opts = ParseOpts {
             exclude_pch,
-            use_root_filter.then_some(loaded_pp),
-            false,
-        )
+            ..ParseOpts::default()
+        };
+        self.parse_filtered(unit, scope, use_root_filter.then_some(loaded_pp), opts)
     }
 
     fn parse_filtered(
         &self,
         unit: &Unit,
         scope: &Scope,
-        exclude_pch: bool,
         loaded_pp: Option<LoadedPpMode>,
-        speculative: bool,
+        opts: ParseOpts,
     ) -> Tu {
+        let index = Index::new(&self.clang, opts.exclude_pch, false);
+        let engine = Engine {
+            atlas_ext: self.atlas_ext.as_ref(),
+            drivers: &self.drivers,
+            bundles: &self.bundles,
+        };
+        engine.parse(&index, unit, scope, loaded_pp, opts)
+    }
+}
+
+/// libclang's two indexes (`exclude_pch` false and true) for the units of one thread, borrowed
+/// from the [`Clang`] that thread owns: an [`Index`] borrows it, so a [`Parser`] cannot keep one.
+/// A unit parses as with [`Parser::parse_with_opts`].
+pub(crate) struct ParseSession<'c> {
+    atlas_ext: Option<atlas_clang_ext::AtlasClangExt>,
+    drivers: Drivers,
+    indexes: [Index<'c>; 2],
+    bundles: pch_bundle::Memo,
+}
+
+impl<'c> ParseSession<'c> {
+    pub(crate) fn new(clang: &'c Clang) -> Self {
+        Self {
+            atlas_ext: atlas_clang_ext::AtlasClangExt::from_loaded(),
+            drivers: Drivers::default(),
+            indexes: [
+                Index::new(clang, false, false),
+                Index::new(clang, true, false),
+            ],
+            bundles: pch_bundle::Memo::default(),
+        }
+    }
+
+    pub(crate) fn parse_with_opts(&self, unit: &Unit, scope: &Scope, opts: ParseOpts) -> Tu {
+        let index = &self.indexes[usize::from(opts.exclude_pch)];
+        let engine = Engine {
+            atlas_ext: self.atlas_ext.as_ref(),
+            drivers: &self.drivers,
+            bundles: &self.bundles,
+        };
+        engine.parse(index, unit, scope, Some(opts.loaded_pp), opts)
+    }
+}
+
+/// The `clang++` and `clang` drivers, looked for when a unit first needs one: its IR without
+/// `libatlas_clang`, or why libclang could not parse it.
+#[derive(Default)]
+struct Drivers([OnceCell<Option<PathBuf>>; 2]);
+
+impl Drivers {
+    /// The driver for C (`c`) or C++.
+    fn get(&self, c: bool) -> Option<&std::path::Path> {
+        let name = if c { "clang" } else { "clang++" };
+        self.0[usize::from(c)]
+            .get_or_init(|| driver(name))
+            .as_deref()
+    }
+}
+
+/// What a parse uses besides its index, from a [`Parser`] or a [`ParseSession`].
+struct Engine<'e> {
+    atlas_ext: Option<&'e atlas_clang_ext::AtlasClangExt>,
+    drivers: &'e Drivers,
+    bundles: &'e pch_bundle::Memo,
+}
+
+impl Engine<'_> {
+    fn parse(
+        &self,
+        index: &Index,
+        unit: &Unit,
+        scope: &Scope,
+        loaded_pp: Option<LoadedPpMode>,
+        opts: ParseOpts,
+    ) -> Tu {
+        let speculative = opts.speculative;
         let mut prof = Profile::start(unit);
-        let index = Index::new(&self.clang, exclude_pch, false);
         let shown = scope
             .relative(&unit.file)
             .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
         let args = unit_args(unit, scope, speculative);
+        // read before the unit: the unit's IR is emitted from the last AST parsed
+        let bundle = loaded_pp
+            .filter(|_| opts.bundle)
+            .and_then(|mode| self.bundle(index, unit, scope, &args, mode));
         let mut tu = Tu {
             file: shown,
             c: is_c(&unit.file, &args),
             ..Tu::default()
         };
-        let driver = if tu.c {
-            &self.c_driver
-        } else {
-            &self.cpp_driver
-        };
-        if let Some(ext) = &self.atlas_ext {
-            ext.set_record_ir(!scope.no_ir);
+        if let Some(ext) = self.atlas_ext {
+            ext.set_record_ir(opts.records_ir(scope));
         }
         // relative paths in the arguments and #include are relative to the command's folder;
         // libclang reads them against the process's, so the unit is parsed by absolute paths
-        let parsed = index
-            .parser(&unit.file)
-            .ignore_non_errors_from_included_files(true)
-            .arguments(&args)
-            .keep_going(!speculative)
-            .detailed_preprocessing_record(true)
-            .parse();
+        let parsed = self.parse_file(|| {
+            index
+                .parser(&unit.file)
+                .ignore_non_errors_from_included_files(true)
+                .arguments(&args)
+                .keep_going(!speculative)
+                .detailed_preprocessing_record(true)
+                .parse()
+        });
         prof.lap("libclang");
         let parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
-                tu.failed = Some(failure(unit, &args, driver.as_deref(), e));
+                tu.failed = Some(failure(unit, &args, self.drivers.get(tu.c), e));
                 return tu;
             }
         };
@@ -297,19 +392,17 @@ impl Parser {
         if speculative && tu.error_count > 0 {
             return tu;
         }
-        let filter = self.atlas_ext.as_ref().zip(loaded_pp);
-        let callback = collect_facts(&parsed, unit, scope, &args, filter, &mut tu, &mut prof);
-        if !tu.needs_ir(scope, callback) {
+        let filter = self.atlas_ext.zip(loaded_pp);
+        let unit_args = (&parsed, unit, scope, args.as_slice());
+        let callback = beside(bundle.as_deref(), unit_args, filter, &mut tu, &mut prof);
+        if !opts.wants_ir(&tu, scope, callback) {
             drop(parsed);
             prof.lap("dispose");
             // eligibility is not known to be false when the unit did not compile cleanly
             tu.ir_skipped = tu.missing_include || tu.error_count > 0;
             prof.lap("mono_ir");
-        } else if let Some(ext) = &self.atlas_ext {
-            match ext.emit_active_ir().and_then(|json| {
-                atlas_common::mono_ir::parse_unit_ir_json(&json, &scope.root)
-                    .map_err(|e| e.to_string())
-            }) {
+        } else if let Some(ext) = self.atlas_ext {
+            match active_ir(ext, &scope.root) {
                 Ok(ir) => tu.ir = Some(ir),
                 Err(reason) => tu.ir_error = Some(format!("libatlas_clang: {reason}")),
             }
@@ -320,8 +413,7 @@ impl Parser {
             drop(parsed);
             prof.lap("dispose");
             let name = if tu.c { "clang" } else { "clang++" };
-            match driver
-                .as_ref()
+            match (self.drivers.get(tu.c))
                 .ok_or_else(|| format!("{name} driver missing"))
                 .and_then(|d| emit_ir(unit, scope, &args, d).map_err(|e| format!("{name}: {e}")))
             {
@@ -333,6 +425,131 @@ impl Parser {
         prof.finish(&tu);
         tu
     }
+
+    /// `parse` with libatlas_clang's parse options: no file-level declaration index, which no
+    /// visit here reads.
+    fn parse_file<T>(&self, parse: impl Fn() -> T) -> T {
+        let opts = atlas_clang_ext::ParseOpts {
+            skip_file_decls: true,
+        };
+        (self.atlas_ext)
+            .and_then(|ext| ext.with_parse_opts(opts, &parse))
+            .unwrap_or_else(parse)
+    }
+
+    /// The bundle of the PCH `args` include, read once in a process.
+    fn bundle(
+        &self,
+        index: &Index,
+        unit: &Unit,
+        scope: &Scope,
+        args: &[String],
+        mode: LoadedPpMode,
+    ) -> Option<Rc<PchBundle>> {
+        let pch = pch_bundle::pch_of(args)?;
+        if let Some(known) = self.bundles.borrow().get(&pch) {
+            return known.clone();
+        }
+        let read = self
+            .read_bundle(index, unit, scope, args, mode)
+            .map(Rc::new);
+        self.bundles.borrow_mut().insert(pch, read.clone());
+        read
+    }
+
+    /// The facts of the PCH `args` include, from an empty unit beside `unit` on it: none when
+    /// it does not parse cleanly.
+    fn read_bundle(
+        &self,
+        index: &Index,
+        unit: &Unit,
+        scope: &Scope,
+        args: &[String],
+        mode: LoadedPpMode,
+    ) -> Option<PchBundle> {
+        let ext = self.atlas_ext?;
+        let (main, args) = pch_bundle::empty_unit(&unit.file, args);
+        ext.set_record_ir(false);
+        let parsed = self.parse_file(|| {
+            index
+                .parser(&main)
+                .ignore_non_errors_from_included_files(true)
+                .arguments(&args)
+                .unsaved(&[clang::Unsaved::new(&main, "")])
+                .detailed_preprocessing_record(true)
+                .parse()
+        });
+        let parsed = parsed.ok()?;
+        let unit = Unit {
+            file: main,
+            ..unit.clone()
+        };
+        let mut tu = Tu {
+            c: is_c(&unit.file, &args),
+            ..Tu::default()
+        };
+        collect_diagnostics(&parsed, scope, &mut tu);
+        if tu.error_count > 0 {
+            return None;
+        }
+        let files = pch_bundle::census(ext, parsed.get_entity(), scope)?;
+        let walk = Walk::default();
+        let visit = (Some((ext, mode)), Some(&walk));
+        let mut prof = Profile::start(&unit);
+        let callback = collect_facts(&parsed, (&unit, scope, &args), visit, &mut tu, &mut prof);
+        Some(PchBundle::new(tu, callback, files, walk))
+    }
+}
+
+/// The unit's IR, in libatlas_clang's binary form where it has one.
+fn active_ir(ext: &AtlasClangExt, root: &Path) -> Result<UnitIr, String> {
+    match ext.emit_active_ir_bin(IrEngine::CodeGen, false) {
+        Some(bin) => bin.and_then(|b| parse_air1(&b, root, Lang::Cpp).map_err(|e| e.to_string())),
+        None => ext
+            .emit_active_ir()
+            .and_then(|json| parse_unit_ir_json(&json, root).map_err(|e| e.to_string())),
+    }
+}
+
+/// The facts of `parsed`, beside its PCH's bundle where it has one: the unit's own after the
+/// bundle's, or, when the unit changes what the bundle's walk saw, a whole walk of the unit again.
+fn beside(
+    bundle: Option<&PchBundle>,
+    (parsed, unit, scope, args): (&clang::TranslationUnit, &Unit, &Scope, &[String]),
+    filter: Option<RootFilter<'_>>,
+    tu: &mut Tu,
+    prof: &mut Profile,
+) -> bool {
+    let Some(b) = bundle else {
+        return collect_facts(parsed, (unit, scope, args), (filter, None), tu, prof);
+    };
+    let walk = Walk::beside(b);
+    let callback = collect_facts(parsed, (unit, scope, args), (filter, Some(&walk)), tu, prof);
+    if !walk.tainted()
+        && let Some(defined) = b.defined_in(parsed)
+    {
+        *tu = pch_bundle::synthesize(b, std::mem::take(tu), &defined);
+        return callback || b.callback;
+    }
+    #[cfg(test)]
+    pch_bundle::WALKED_AGAIN.with(|n| n.set(n.get() + 1));
+    let mut again = Tu {
+        file: std::mem::take(&mut tu.file),
+        c: tu.c,
+        error_count: tu.error_count,
+        errors: std::mem::take(&mut tu.errors),
+        error_categories: std::mem::take(&mut tu.error_categories),
+        ..Tu::default()
+    };
+    let callback = collect_facts(
+        parsed,
+        (unit, scope, args),
+        (filter, None),
+        &mut again,
+        prof,
+    );
+    *tu = again;
+    callback
 }
 
 /// Why libclang could not parse `unit`: its error, with the language and the driver.
@@ -404,7 +621,7 @@ fn collect_diagnostics(parsed: &clang::TranslationUnit, scope: &Scope, tu: &mut 
 
 /// libatlas_clang and what it does with a PCH's preprocessing record: the root visit leaves out
 /// what [`RootChildren::add`] drops anyway, before it is deserialized and handed over.
-type RootFilter<'a> = (&'a atlas_clang_ext::AtlasClangExt, LoadedPpMode);
+type RootFilter<'a> = (&'a AtlasClangExt, LoadedPpMode);
 
 /// The children of a translation unit that the facts are made from.
 #[derive(Default)]
@@ -478,10 +695,13 @@ impl<'tu> RootChildren<'tu> {
     }
 }
 
+/// The root visit of a walk: libatlas_clang's filter, and the walk's part in S1.
+type RootVisit<'a, 'b> = (Option<RootFilter<'a>>, Option<&'a Walk<'b>>);
+
 fn collect_root_children<'tu>(
     root: Entity<'tu>,
     scope: &Scope,
-    filter: Option<RootFilter<'_>>,
+    (filter, s1): RootVisit<'_, '_>,
 ) -> RootChildren<'tu> {
     let mut out = RootChildren::default();
     let mut visit = || {
@@ -490,31 +710,49 @@ fn collect_root_children<'tu>(
             EntityVisitResult::Continue
         });
     };
-    match filter {
-        Some((ext, mode)) => ext.with_root_filter(mode, |p| scope.relative(p).is_some(), visit),
-        None => visit(),
+    let Some((ext, mode)) = filter else {
+        visit();
+        return out;
+    };
+    let decl_filter = DeclFilter {
+        loaded_pp_mode: mode,
+        skip_non_ancestor_sys_ns: true,
+        peek_pp_detail: true,
+        skip_pch_files: s1.is_some_and(|w| w.bundle.is_some()),
+        pinned_namespaces: crate::vendored::marker_namespaces(),
+    };
+    let classify = |p: &Path| pch_bundle::classify(s1, p, scope);
+    if ext
+        .with_decl_filter(&decl_filter, classify, &mut visit)
+        .is_none()
+    {
+        ext.with_root_filter(mode, |p| scope.relative(p).is_some(), visit);
     }
     out
 }
 
 fn collect_facts(
     parsed: &clang::TranslationUnit,
-    unit: &Unit,
-    scope: &Scope,
-    args: &[String],
-    filter: Option<RootFilter<'_>>,
+    (unit, scope, args): (&Unit, &Scope, &[String]),
+    visit: RootVisit<'_, '_>,
     tu: &mut Tu,
     prof: &mut Profile,
 ) -> bool {
     let root = parsed.get_entity();
     let RootChildren {
-        decls,
+        mut decls,
         directives,
         macro_expansions,
         expansions,
         ..
-    } = collect_root_children(root, scope, filter);
+    } = collect_root_children(root, scope, visit);
     tu.vendored = crate::vendored::libraries_in(&decls, scope);
+    let s1 = visit.1;
+    if let Some(w) = s1
+        && let Some(b) = w.bundle
+    {
+        pch_bundle::before_walk(b, w, (parsed, scope), &tu.vendored, &directives, &mut decls);
+    }
     let walker = Walker {
         scope,
         files: HashMap::new(),
@@ -534,13 +772,15 @@ fn collect_facts(
         cli_tables: HashMap::new(),
         tpl_usrs: HashMap::new(),
         class_parts: HashMap::new(),
+        cache: Default::default(),
+        s1,
     };
     let callback = walker.walk(root, &decls);
     prof.lap("walk");
     tu.http = crate::http::collect_children(&decls, scope, &tu.vendored);
     prof.lap("http");
     tu.indirect = crate::indirect::collect_children(&decls, scope, &mut tu.defs);
-    keep_site_guards(&mut tu.defs, &tu.indirect.sites);
+    keep_site_guards(&mut tu.defs, &tu.indirect);
     prof.lap("indirect");
     tu.tests_api = crate::tests_api::scan_children(&decls, scope, tu.c);
     prof.lap("tests_api");
@@ -555,10 +795,10 @@ fn collect_facts(
 
 /// Keeps of each function's `Def::cond_at` the places of its indirect sites, the only places
 /// `mono` reads guards at. An unguarded place stays: merging units keeps only shared guards.
-fn keep_site_guards(defs: &mut [Def], sites: &[crate::indirect::Site]) {
+fn keep_site_guards(defs: &mut [Def], indirect: &crate::indirect::Facts) {
     let mut places: HashMap<(&str, &str, u32), Vec<At>> = HashMap::new();
-    for s in sites {
-        let o = &s.owner;
+    for s in &indirect.sites {
+        let o = indirect.owner(s.owner);
         places
             .entry((&o.usr, &o.file, o.line))
             .or_default()
@@ -609,6 +849,9 @@ struct Walker<'a, 'tu> {
     /// a class's base and member subobject classes and its smart pointer fields
     #[allow(clippy::type_complexity)]
     class_parts: HashMap<Entity<'tu>, (Vec<Entity<'tu>>, Vec<Entity<'tu>>)>,
+    cache: file_cache::TuCache<'tu>,
+    /// S1: reading a PCH's bundle, or walking a unit beside one
+    s1: Option<&'a Walk<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -694,4 +937,60 @@ fn function_body<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
     e.get_children()
         .into_iter()
         .find(|c| matches!(c.get_kind(), EntityKind::CompoundStmt | EntityKind::TryStmt))
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_parses_units_with_either_index() {
+        crate::libclang_available().expect("libclang");
+        let dir = std::env::temp_dir().join(format!("atlas-cpp-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let root = std::fs::canonicalize(&dir).expect("canonical");
+        let scope = Scope {
+            root: root.clone(),
+            ..Scope::default()
+        };
+        let units: Vec<_> = ["a", "b"]
+            .map(|n| {
+                let file = root.join(format!("{n}.cpp"));
+                let source = format!(
+                    "int {n}_callee() {{ return 1; }}\nint {n}() {{ return {n}_callee(); }}\n"
+                );
+                std::fs::write(&file, source).expect("write source");
+                let args = vec!["clang++".into(), "-c".into(), file.display().to_string()];
+                let dir = root.clone();
+                (
+                    n,
+                    Unit {
+                        args,
+                        file,
+                        dir,
+                        outputs: Vec::new(),
+                    },
+                )
+            })
+            .into();
+        let _guard = crate::lock();
+        let clang = Clang::new().expect("libclang");
+        let session = ParseSession::new(&clang);
+        for exclude_pch in [false, true] {
+            for (n, unit) in &units {
+                let opts = ParseOpts {
+                    exclude_pch,
+                    ..ParseOpts::default()
+                };
+                let tu = session.parse_with_opts(unit, &scope, opts);
+                assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+                let def = tu.defs.iter().find(|d| d.name == *n).expect("definition");
+                let callee = format!("c:@F@{n}_callee#");
+                assert!(def.calls.iter().any(|c| c.usr == callee), "{:?}", def.calls);
+            }
+        }
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

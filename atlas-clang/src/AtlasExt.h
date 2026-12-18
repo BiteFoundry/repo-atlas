@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define ATLAS_CLANG_ABI_VERSION 2u
+#define ATLAS_CLANG_ABI_VERSION 3u
 
 /* Returns ATLAS_CLANG_ABI_VERSION so callers can verify symbol compatibility. */
 ATLAS_CLANG_API uint32_t atlas_clang_abi_version(void);
@@ -58,7 +58,8 @@ typedef enum AtlasLoadedPpMode {
 } AtlasLoadedPpMode;
 
 /* Asked once per SourceManager FileID the root visit meets.
- * 1: a repository file, 0: outside, <0: stop the visit. */
+ * 1: a repository file, 0: outside, <0: stop the visit. A decl filter also takes
+ * 2: a repository file whose declarations read from a PCH are left out. */
 typedef int (*AtlasClassifyFileFn)(const char *path, void *user_data);
 
 typedef struct AtlasRootFilter {
@@ -72,6 +73,60 @@ typedef struct AtlasRootFilter {
  * clears it. */
 ATLAS_CLANG_API void atlas_clang_set_root_filter(const AtlasRootFilter *next,
                                                  AtlasRootFilter *out_prev);
+
+typedef struct AtlasParseOpts {
+  int skip_file_decls; /* 1: omit ASTUnit::FileDecls sorted insert & MacroDefinitionTrackerPPCallbacks */
+} AtlasParseOpts;
+
+/* Replaces the process-wide options read once when a parse starts and writes the ones before
+ * it to *out_prev (if non-NULL). next == NULL resets them to zero. */
+ATLAS_CLANG_API void atlas_clang_set_parse_opts(const AtlasParseOpts *next,
+                                                AtlasParseOpts *out_prev);
+
+typedef enum AtlasDeclFilterFlags {
+  ATLAS_DF_SKIP_NON_ANCESTOR_SYS_NS = 1 << 0, /* skip system NS/LinkageSpec outside pinned_namespaces & not a RepoFile ancestor */
+  ATLAS_DF_PEEK_PP_DETAIL = 1 << 1,           /* PreprocessorDetailCursor saved-cursor pre-peek */
+  ATLAS_DF_SKIP_PCH_FILES = 1 << 2,           /* skip PCH-loaded file decls where classify returns 2 (incl. VisitDeclContext) */
+} AtlasDeclFilterFlags;
+
+/* classify: 0 = Outside, 1 = Repo, 2 = SkipPchFile, <0 = Abort.
+ * Stored in thread_local across collect_facts; cleared on re-walk.
+ * pinned_namespaces: top-level namespace names never skipped; the strings must outlive
+ * the filter. */
+typedef struct AtlasDeclFilter {
+  AtlasClassifyFileFn classify;
+  void *user_data;
+  int loaded_pp_mode; /* AtlasLoadedPpMode */
+  uint32_t flags;     /* AtlasDeclFilterFlags */
+  const char *const *pinned_namespaces;
+  size_t pinned_namespace_count;
+} AtlasDeclFilter;
+
+/* Replaces this thread's decl filter and writes the one before it to *out_prev (if
+ * non-NULL). next == NULL or a NULL classify clears it. While it is set it takes the place
+ * of the root filter. */
+ATLAS_CLANG_API void atlas_clang_set_decl_filter(const AtlasDeclFilter *next,
+                                                 AtlasDeclFilter *out_prev);
+
+typedef enum AtlasIrEngine {
+  ATLAS_IR_ENGINE_CODEGEN = 0,
+  ATLAS_IR_ENGINE_DIRECT_AST = 1,
+} AtlasIrEngine;
+
+typedef struct AtlasIrEmitOpts {
+  int engine;      /* AtlasIrEngine */
+  int keep_events; /* 1: keep g_unitEvents[Unit] for same-ASTUnit shadow diff */
+} AtlasIrEmitOpts;
+
+/* Receives the whole payload once; a non-zero return fails the call. */
+typedef int (*AtlasBytesCallback)(const uint8_t *data, size_t len, void *user_data);
+
+/* Emits the UnitIr of the currently live ASTUnit on this thread as one little-endian AIR1
+ * payload passed to cb (0 on success). Caller must release *out_err via
+ * atlas_clang_free_string. */
+ATLAS_CLANG_API int atlas_clang_emit_active_ir_bin(const AtlasIrEmitOpts *opts,
+                                                   AtlasBytesCallback cb, void *user_data,
+                                                   char **out_err);
 
 #ifdef __cplusplus
 }

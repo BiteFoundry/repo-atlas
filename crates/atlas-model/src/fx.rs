@@ -55,3 +55,4 @@ pub type FxBuild = BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuild>;
 pub type FxHashSet<K> = std::collections::HashSet<K, FxBuild>;
 pub type FxIndexMap<K, V> = indexmap::IndexMap<K, V, FxBuild>;
+pub type FxIndexSet<T> = indexmap::IndexSet<T, FxBuild>;

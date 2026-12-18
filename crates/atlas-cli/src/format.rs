@@ -1,5 +1,6 @@
 use super::{Format, chart, diff};
 use anyhow::Context;
+use atlas_model::validate::validate_atlas;
 use atlas_model::{Report, validate};
 use atlas_pack as pack;
 use serde_json::Value;
@@ -125,13 +126,18 @@ pub(super) fn text_report(r: &Report) -> String {
 }
 
 /// JSON with one-space indentation, like `JSON.stringify(v, null, 1)`.
-pub(super) fn json_pretty(r: &Report) -> String {
+fn pretty_bytes<T: serde::Serialize + ?Sized>(v: &T) -> serde_json::Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(
         &mut buf,
         serde_json::ser::PrettyFormatter::with_indent(b" "),
     );
-    serde::Serialize::serialize(r, &mut ser).expect("serializing to memory");
+    v.serialize(&mut ser)?;
+    Ok(buf)
+}
+
+pub(super) fn json_pretty(r: &Report) -> String {
+    let buf = pretty_bytes(r).expect("serializing to memory");
     String::from_utf8(buf).expect("serde_json writes UTF-8")
 }
 
@@ -268,11 +274,11 @@ pub(super) fn chart_onto(
     let mut atlas = read_checked(data)?;
     chart::attach(&mut atlas, dir)?;
     let chart_report = chart::report(&atlas)?.context("상태 차트")?;
-    let value = serde_json::to_value(&atlas).context("데이터 직렬화")?;
-    let checked = validate(&value);
+    let mut text = pretty_bytes(&atlas).context("데이터 직렬화")?;
+    text.push(b'\n');
+    let checked = validate_atlas(&atlas);
     let out = out.unwrap_or(data);
-    std::fs::write(out, json_value_pretty(&value) + "\n")
-        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    std::fs::write(out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
     if let Some(path) = report {
         let r = serde_json::to_string_pretty(&serde_json::json!({ "statechart": chart_report }))
             .context("보고서 직렬화")?;

@@ -1,9 +1,9 @@
 //! Stage 3B (B4): the phases' times and peak memory in the report, and `Extra.shard`: the shards
-//! of a build fill the parse cache an unsharded build then reads whole. Real libclang on temporary
-//! sources.
+//! of a build fill the parse cache an unsharded build then reads whole; `Extra.shard_by` and
+//! `Extra.pch_warm` (M3-D). Real libclang on temporary sources.
 use atlas_common::config::Config;
 use atlas_cpp::parse::Scope;
-use atlas_cpp::{Built, Extra, Options, cache::Cache};
+use atlas_cpp::{Built, Extra, Options, ShardBy, cache::Cache};
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -106,6 +106,15 @@ fn build(
     cache: Option<&Cache>,
     shard: Option<(usize, usize)>,
 ) -> anyhow::Result<Built> {
+    let extra = Extra {
+        cache,
+        shard,
+        ..Extra::default()
+    };
+    build_extra(root, db, jobs, &extra)
+}
+
+fn build_extra(root: &Path, db: &Path, jobs: usize, extra: &Extra) -> anyhow::Result<Built> {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     atlas_cpp::build_with(
         &Options {
@@ -129,11 +138,7 @@ fn build(
             },
             config: &Config::default(),
         },
-        &Extra {
-            cache,
-            shard,
-            ..Extra::default()
-        },
+        extra,
     )
 }
 
@@ -167,16 +172,22 @@ fn vmhwm_of_proc_status_in_bytes() {
 #[test]
 fn worker_ends_with_its_peak_memory_on_linux_only() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let input = format!("{}\n", serde_json::to_string(&Scope::default()).unwrap());
+    // the scope and the build folder, then the end: [u32 len][postcard] frames
+    let init = postcard::to_stdvec(&(Scope::default(), None::<PathBuf>)).unwrap();
+    let mut input = u32::try_from(init.len()).unwrap().to_le_bytes().to_vec();
+    input.extend_from_slice(&init);
+    input.extend_from_slice(&0u32.to_le_bytes());
     let mut out = Vec::new();
-    atlas_cpp::worker_lines(input.as_bytes(), &mut out).unwrap();
-    let out = String::from_utf8(out).unwrap();
+    atlas_cpp::worker_lines(input.as_slice(), &mut out).unwrap();
     if cfg!(target_os = "linux") {
-        let meta: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
-        assert!(meta["workerPeakRssBytes"].as_u64().unwrap() > 0, "{out}");
-        assert_eq!(out.lines().count(), 1);
+        // [u8 2][u32 len][postcard WorkerMeta]
+        assert_eq!(out[0], 2, "{out:?}");
+        let len = u32::from_le_bytes(out[1..5].try_into().unwrap()) as usize;
+        assert_eq!(out.len(), 5 + len, "{out:?}");
+        let peak: u64 = postcard::from_bytes(&out[5..]).unwrap();
+        assert!(peak > 0, "{out:?}");
     } else {
-        assert_eq!(out, "");
+        assert!(out.is_empty(), "{out:?}");
     }
 }
 
@@ -278,7 +289,143 @@ fn a_wrong_shard_or_one_without_a_cache_is_refused() {
     assert!(why(Some(&cache), (3, 3)).contains("--shard 3/3"));
     assert!(why(Some(&cache), (0, 0)).contains("--shard 0/0"));
     assert!(why(None, (0, 2)).contains("--cache-dir"));
+    let pch_warm = Extra {
+        pch_warm: true,
+        ..Extra::default()
+    };
+    let why = build_extra(&root, &db, 1, &pch_warm)
+        .err()
+        .expect("refused");
+    assert!(why.to_string().contains("--pch-warm"), "{why}");
+    assert!(why.to_string().contains("--cache-dir"), "{why}");
     // nothing was parsed for them
     assert!(fs::read_dir(root.join("cache")).unwrap().next().is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The files of the PCH store beside the cache in `cache_dir`, with their times.
+fn pch_files(cache_dir: &Path) -> Vec<(String, std::time::SystemTime)> {
+    let mut dir = cache_dir.as_os_str().to_owned();
+    dir.push("-pch");
+    let mut files: Vec<_> = fs::read_dir(PathBuf::from(dir))
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, e.metadata().unwrap().modified().unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn group_shards_part_the_units_for_an_identical_unsharded_build() {
+    let (root, db) = project("group");
+    let baseline = build(&root, &db, 1, None, None).unwrap();
+    let baseline_json = serde_json::to_string(&baseline.atlas).unwrap();
+
+    let cache_dir = root.join("group-cache");
+    let mut counts = Vec::new();
+    for k in 0..4 {
+        let cache = Cache::open(&cache_dir).unwrap();
+        let extra = Extra {
+            cache: Some(&cache),
+            shard: Some((k, 4)),
+            shard_by: ShardBy::Group,
+            ..Extra::default()
+        };
+        let shard = build_extra(&root, &db, 2, &extra).unwrap();
+        let report = &shard.report;
+        assert_eq!(report.units_with_errors, 0, "{:?}", report.errors);
+        let stats = (report.cache.as_ref()).map_or((0, 0, 0), |s| (s.hits, s.parsed, s.stored));
+        // no unit of another shard: each is parsed and stored once
+        let units = report.translation_units;
+        assert_eq!(stats, (0, units, units), "shard {k}");
+        let phases: Vec<&str> = report.timings.iter().map(|t| t.phase.as_str()).collect();
+        assert_eq!(phases, ["compdb", "parse"]);
+        assert!(shard.atlas.base.functions.is_empty());
+        counts.push(units);
+    }
+    // the six units no targets own are one group, cut into runs of a shard's share (two),
+    // where `i % 4` gives 2, 2, 1, 1
+    assert_eq!(counts, [2, 2, 2, 0]);
+
+    let cache = Cache::open(&cache_dir).unwrap();
+    let warm = build(&root, &db, 1, Some(&cache), None).unwrap();
+    let stats = warm.report.cache.as_ref().unwrap();
+    assert_eq!((stats.hits, stats.parsed), (FILES.len(), 0));
+    let warm_json = serde_json::to_string(&warm.atlas).unwrap();
+    assert!(
+        warm_json == baseline_json,
+        "the atlas of the group shards' cache differs"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// `project` with its header found through `-I inc`, where a prefix PCH takes it.
+fn pch_project(tag: &str) -> (PathBuf, PathBuf) {
+    let (root, db) = project(tag);
+    for name in FILES {
+        let source = fs::read_to_string(root.join(name)).unwrap();
+        fs::write(
+            root.join(name),
+            source.replace("\"inc/api.h\"", "\"api.h\""),
+        )
+        .unwrap();
+    }
+    let mut entries: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&db).unwrap()).unwrap();
+    for entry in entries.as_array_mut().unwrap() {
+        let arguments = entry["arguments"].as_array_mut().unwrap();
+        arguments.splice(1..1, [json!("-I"), json!(root.join("inc"))]);
+    }
+    fs::write(&db, entries.to_string()).unwrap();
+    (root, db)
+}
+
+#[test]
+fn pch_warm_builds_the_pchs_the_shards_then_take() {
+    let (root, db) = pch_project("pch-warm");
+    let baseline = build(&root, &db, 1, None, None).unwrap();
+    let baseline_json = serde_json::to_string(&baseline.atlas).unwrap();
+
+    let cache_dir = root.join("pch-cache");
+    let cache = Cache::open(&cache_dir).unwrap();
+    let extra = Extra {
+        cache: Some(&cache),
+        pch_warm: true,
+        ..Extra::default()
+    };
+    let warmed = build_extra(&root, &db, 2, &extra).unwrap();
+    let report = &warmed.report;
+    assert_eq!(report.translation_units, FILES.len());
+    let phases: Vec<&str> = report.timings.iter().map(|t| t.phase.as_str()).collect();
+    assert_eq!(phases, ["compdb", "pch"]);
+    assert!(warmed.atlas.base.functions.is_empty());
+    let pchs = pch_files(&cache_dir);
+    assert!(pchs.iter().any(|(n, _)| n.ends_with(".pch")), "{pchs:?}");
+
+    for k in 0..3 {
+        let cache = Cache::open(&cache_dir).unwrap();
+        let shard = build(&root, &db, 2, Some(&cache), Some((k, 3))).unwrap();
+        let stats = shard.report.cache.as_ref().unwrap();
+        // the warming parsed and stored no unit
+        assert_eq!(
+            (stats.hits, stats.parsed, stats.stored),
+            (0, 2, 2),
+            "shard {k}"
+        );
+    }
+    // the shards built no PCH: the store's files are the warming's, unchanged
+    assert_eq!(pch_files(&cache_dir), pchs);
+
+    let cache = Cache::open(&cache_dir).unwrap();
+    let warm = build(&root, &db, 1, Some(&cache), None).unwrap();
+    let warm_json = serde_json::to_string(&warm.atlas).unwrap();
+    assert!(
+        warm_json == baseline_json,
+        "the atlas of the warmed cache differs"
+    );
     fs::remove_dir_all(root).unwrap();
 }

@@ -18,6 +18,8 @@ anyhow.workspace = true
 regex.workspace = true
 sha2.workspace = true
 flate2 = { workspace = true, features = ["zlib-rs"] }
+postcard.workspace = true
+lz4_flex.workspace = true
 clang = { version = "=2.1.0", features = ["runtime", "clang_10_0"] }
 
 [dev-dependencies]

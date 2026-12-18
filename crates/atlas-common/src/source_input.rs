@@ -1,10 +1,11 @@
 //! Identity of the source text consumed when constructing a graph. Separate from compiler caches.
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,18 +65,19 @@ impl std::fmt::Display for SourceInput {
     }
 }
 
+/// Reads files on any thread; each read's digest is recorded under one lock.
 pub struct SourceReader<'a> {
     root: &'a Path,
-    files: RefCell<BTreeMap<String, [u8; 32]>>,
-    changed_during_read: Cell<bool>,
+    files: Mutex<BTreeMap<String, [u8; 32]>>,
+    changed_during_read: AtomicBool,
 }
 
 impl<'a> SourceReader<'a> {
     pub fn new(root: &'a Path) -> Self {
         Self {
             root,
-            files: RefCell::default(),
-            changed_during_read: Cell::new(false),
+            files: Mutex::default(),
+            changed_during_read: AtomicBool::new(false),
         }
     }
 
@@ -97,13 +99,9 @@ impl<'a> SourceReader<'a> {
             .collect::<Vec<_>>()
             .join("/");
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-        if self
-            .files
-            .borrow_mut()
-            .insert(key, digest)
-            .is_some_and(|old| old != digest)
-        {
-            self.changed_during_read.set(true);
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if files.insert(key, digest).is_some_and(|old| old != digest) {
+            self.changed_during_read.store(true, Ordering::Relaxed);
         }
         Some(text)
     }
@@ -124,9 +122,9 @@ impl<'a> SourceReader<'a> {
         self,
         git: (Option<String>, GitState),
     ) -> (SourceInput, Option<BTreeMap<String, String>>) {
-        let files = self.files.into_inner();
+        let files = self.files.into_inner().unwrap_or_else(|e| e.into_inner());
         let files_read = files.len();
-        let stable = !self.changed_during_read.get();
+        let stable = !self.changed_during_read.into_inner();
         let source_sha256 = stable.then(|| {
             let mut h = Sha256::new();
             h.update(b"repo-atlas/read-source/v1\0");

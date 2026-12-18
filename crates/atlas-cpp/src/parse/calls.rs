@@ -502,7 +502,7 @@ impl<'tu> Walker<'_, 'tu> {
         let dynamic = dynamic_call(c, r_spec, r);
         if !self.in_repo(&r) {
             if !self.tu.c
-                && let Some(f) = algorithm_callback(&c, r)
+                && let Some(f) = (self.cache.std_name(r)).and_then(|n| algorithm_callback(&c, r, n))
                 && let Some(class) = f.get_type().and_then(class_of)
             {
                 self.external_template_cb |= self.in_repo(&class);
@@ -596,9 +596,15 @@ fn dynamic_call(c: Entity, r_spec: Entity, r: Entity) -> bool {
 /// The argument a standard algorithm calls back: `std::visit`'s first, `std::sort`'s,
 /// `std::for_each`'s, `std::find_if`'s and `std::transform`'s last, `std::ranges::sort`'s
 /// comparator after its range or iterator pair.
-fn algorithm_callback<'tu>(c: &Entity<'tu>, r: Entity<'tu>) -> Option<Entity<'tu>> {
+fn algorithm_callback<'tu>(c: &Entity<'tu>, r: Entity<'tu>, name: &str) -> Option<Entity<'tu>> {
+    if !matches!(
+        name,
+        "visit" | "sort" | "for_each" | "find_if" | "transform" | "operator()"
+    ) {
+        return None;
+    }
     let args = c.get_arguments()?;
-    match crate::indirect::std_name(&r)?.as_str() {
+    match name {
         "visit" => args.first().copied(),
         "sort" | "for_each" | "find_if" | "transform" if args.len() >= 3 => args.last().copied(),
         // a niebloid: the call operator of `std::ranges::_Sort_fn` / `__sort_fn` / `__sort::__fn`

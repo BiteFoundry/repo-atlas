@@ -121,10 +121,14 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
         .map(|u| !g.test_units.get(u).copied().unwrap_or(false))
         .collect();
     let tests = prod.contains(&false);
-    let mut r = pass(tus, &Index::new(g, prod), false);
-    if tests {
-        r.test_edges = pass(tus, &Index::new(g, vec![true; tus.len()]), true).edges;
+    let ix = Index::new(g, prod);
+    if !tests {
+        return pass(tus, &ix, false);
     }
+    // the tests' pass beside production's, on the same lookups
+    let all = ix.with_reads(vec![true; tus.len()]);
+    let (test, mut r) = atlas_common::par::both(|| pass(tus, &all, true), || pass(tus, &ix, false));
+    r.test_edges = test.edges;
     r
 }
 

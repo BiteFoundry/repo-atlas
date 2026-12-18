@@ -25,8 +25,9 @@ impl Drop for InParGuard {
 const STACK: usize = 64 << 20;
 
 /// `f(i)` for every `i` in `0..n` on as many threads as the machine has, the heaviest
-/// (`weight`) first so that no thread is left with a big one at the end. The results are in index
-/// order, the same as `(0..n).map(f)`. A panic in `f` goes on in the calling thread.
+/// (`weight`) first so that no thread is left with a big one at the end. A thread takes a run of
+/// indices of about the same total weight at a time, so many light ones cost one fetch. The results
+/// are in index order, the same as `(0..n).map(f)`. A panic in `f` goes on in the calling thread.
 pub fn map<T: Send>(
     n: usize,
     weight: impl Fn(usize) -> usize,
@@ -39,19 +40,24 @@ pub fn map<T: Send>(
         let _guard = InParGuard::enter();
         return (0..n).map(f).collect();
     }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(weight(i)));
+    let mut order: Vec<(usize, usize)> = (0..n).map(|i| (weight(i), i)).collect();
+    order.sort_by_key(|&(w, _)| std::cmp::Reverse(w));
     let threads = std::thread::available_parallelism()
         .map_or(1, |t| t.get())
         .min(n);
+    let ends = run_ends(&order, threads);
     let next = AtomicUsize::new(0);
     let work = || {
         let _guard = InParGuard::enter();
         let mut done = Vec::new();
-        while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-            done.push((i, f(i)));
+        loop {
+            let run = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&end) = ends.get(run) else {
+                break done;
+            };
+            let start = if run == 0 { 0 } else { ends[run - 1] };
+            done.extend(order[start..end].iter().map(|&(_, i)| (i, f(i))));
         }
-        done
     };
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
     std::thread::scope(|scope| {
@@ -77,6 +83,26 @@ pub fn map<T: Send>(
     out.into_iter()
         .map(|t| t.expect("every index is done"))
         .collect()
+}
+
+/// Where each run of `order` (weight, index), heaviest first, ends: about sixteen runs of equal
+/// weight per thread, so a heavy index is a run of its own and light ones share one.
+fn run_ends(order: &[(usize, usize)], threads: usize) -> Vec<usize> {
+    let total = order
+        .iter()
+        .map(|&(w, _)| w.saturating_add(1))
+        .fold(0, usize::saturating_add);
+    let per = total.div_ceil(threads * 16).max(1);
+    let mut ends = Vec::new();
+    let mut acc = 0usize;
+    for (k, &(w, _)) in order.iter().enumerate() {
+        acc = acc.saturating_add(w.saturating_add(1));
+        if acc >= per || k + 1 == order.len() {
+            ends.push(k + 1);
+            acc = 0;
+        }
+    }
+    ends
 }
 
 /// `f()` with every `map` inside it running on this thread, as inside a `map` worker: for a job
@@ -108,6 +134,18 @@ mod tests {
         let got = super::map(1000, |i| i % 7, |i| i * 2);
         assert_eq!(got, (0..1000).map(|i| i * 2).collect::<Vec<_>>());
         assert!(super::map(0, |_| 0, |i| i).is_empty());
+        let skewed = super::map(5000, |i| if i % 1000 == 0 { 1 << 20 } else { 0 }, |i| i + 1);
+        assert_eq!(skewed, (1..=5000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn runs_cover_the_order_once_with_heavy_indices_alone() {
+        let order: Vec<(usize, usize)> =
+            [(100, 3), (100, 0), (1, 1), (1, 2), (0, 4), (0, 5)].into();
+        let ends = super::run_ends(&order, 2);
+        assert_eq!(ends.last(), Some(&order.len()));
+        assert_eq!(&ends[..2], [1, 2]);
+        assert!(ends.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

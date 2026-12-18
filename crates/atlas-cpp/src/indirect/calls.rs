@@ -233,6 +233,7 @@ impl Collect<'_> {
         let fwd = self.all_params(&k.args);
         let objp = k.obj.and_then(|x| self.place(x)).map(|p| p.0);
         let obj_t = k.obj.and_then(|x| x.get_type()).and_then(object_arg);
+        let owner = self.intern_owner(owner);
         self.out.calls.push(CallFact {
             owner,
             usr,
@@ -322,6 +323,7 @@ impl Collect<'_> {
                 args.push((i, vals));
             }
         }
+        let owner = self.intern_owner(owner);
         self.out.sites.push(Site {
             owner,
             at,
@@ -355,6 +357,7 @@ impl Collect<'_> {
         if a.get_kind() == EntityKind::LambdaExpr {
             let (moved, loops) = lambda_body(a);
             let inline_timer = Self::first_timer(loops).is_some();
+            let owner = self.intern_owner(owner);
             self.out.sites.push(Site {
                 owner,
                 at,
@@ -398,6 +401,7 @@ impl Collect<'_> {
                 }
             }
         }
+        let owner = self.intern_owner(owner);
         self.out.sites.push(Site {
             owner,
             at,
@@ -647,7 +651,7 @@ void first() {
                 .indirect
                 .sites
                 .iter()
-                .find(|s| s.lambda && s.owner.usr == usr(name));
+                .find(|s| s.lambda && tu.indirect.owner(s.owner).usr == usr(name));
             s.expect("spawned lambda").inline_timer
         };
         // a sleeping loop in a lambda the thread's lambda makes is not the thread's own

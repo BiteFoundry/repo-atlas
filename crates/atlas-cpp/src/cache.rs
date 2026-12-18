@@ -9,37 +9,107 @@
 //! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
 //!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
 //!   those hashes and the exclusion status of its checkout dependencies still match
-//! - an entry is gzipped lines: the variants' read files and ids (`VariantMeta`) as one JSON line,
-//!   then each variant's `Tu` as a JSON line in the same order, so a lookup that misses reads
-//!   only the first line
+//! - an entry is `b"AC23"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
+//!   variants' read files, ids and heads (`VariantMeta`, postcard) first, then each variant's
+//!   `Tu` (postcard) in the same order. A lookup that misses reads only the first frame, a hit
+//!   seeks to its own past the lengths the list gives, a shard (`--shard`) reads none
 //! - a unit with an `#include` clang did not find is not stored: a file of that name added later
 //!   would change it
 //!
 //! The same inputs give the same `Tu` with or without the cache, so the data does not depend on
 //! it (`tests/history.rs` builds every commit both ways).
 use crate::parse::{Scope, Tu, Unit};
+use crate::worker::ReplyHead;
 use anyhow::Context;
-use flate2::read::GzDecoder;
+use atlas_model::fx::{FxBuild, FxHashMap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::hash::BuildHasher;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/22";
+const FORMAT: &str = "repo-atlas-cpp-cache/23";
+/// What an entry starts with.
+const MAGIC: &[u8; 4] = b"AC23";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
-/// character no path has; JSON writes it as `\u0001`.
+/// character no path has.
 const ROOT: &str = "\u{1}R";
 const BUILD: &str = "\u{1}B";
+/// The buffer an entry is read or written through.
+const IO_BUF: usize = 128 * 1024;
+
+/// The first 16 bytes of the SHA-256 of a file's content (what `atlas_model::hash::file_hash`
+/// writes in hex).
+type Digest16 = [u8; 16];
 
 /// Content hashes by path; none when the file cannot be read.
-type Hashes = RwLock<HashMap<PathBuf, Option<Arc<str>>>>;
+type PathHashes = FxHashMap<PathBuf, Option<Digest16>>;
+
+/// The same in shards: threads hashing other files do not wait on each other.
+struct Hashes(Box<[RwLock<PathHashes>; 16]>);
+
+impl Default for Hashes {
+    fn default() -> Self {
+        Self(Box::new(std::array::from_fn(|_| RwLock::default())))
+    }
+}
+
+impl Hashes {
+    /// The hash of `path`, from `read` the first time.
+    fn get_or(&self, path: &Path, read: impl FnOnce() -> Option<Digest16>) -> Option<Digest16> {
+        let shard = &self.0[FxBuild::default().hash_one(path) as usize % self.0.len()];
+        if let Some(h) = shard
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+        {
+            return *h;
+        }
+        // read without the lock, so the other threads go on
+        let h = read();
+        let mut shard = shard.write().unwrap_or_else(PoisonError::into_inner);
+        *shard.entry(path.to_path_buf()).or_insert(h)
+    }
+}
+
+thread_local! {
+    /// The hashes this thread looked up for the session [`Session::id`] names: a unit's headers are
+    /// mostly those of the units before it, found again without a lock. Another session (another
+    /// checkout or overlay) starts it over.
+    static SEEN: RefCell<(u64, PathHashes)> = RefCell::default();
+    /// The buffers entries are read through, kept for the next.
+    static BUFS: RefCell<(Vec<u8>, Vec<u8>)> = RefCell::default();
+}
+
+/// The next [`Session::id`]: none is 0, what [`SEEN`] starts with.
+static SESSIONS: AtomicU64 = AtomicU64::new(1);
+
+/// Empties `buf` for its next use, keeping no more than 4 MiB of a large one.
+pub(crate) fn trim(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > 16 * 1024 * 1024 {
+        buf.shrink_to(4 * 1024 * 1024);
+    }
+}
+
+/// `f` given this thread's buffers for packed and unpacked bytes.
+fn with_bufs<T>(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> T) -> T {
+    BUFS.with_borrow_mut(|(packed, raw)| {
+        let out = f(packed, raw);
+        trim(packed);
+        trim(raw);
+        out
+    })
+}
 
 /// A cache folder opened for one run of `repo-atlas`.
 pub struct Cache {
@@ -68,14 +138,72 @@ pub struct Stats {
     pub not_stored: usize,
 }
 
-/// The first line of an entry lists these, one per stored result, in the order of the lines after.
+/// The first frame of an entry lists these, one per stored result, in the order of the frames
+/// after.
 #[derive(Serialize, Deserialize)]
 struct VariantMeta {
-    /// hex SHA-256 of `(deps, excluded_deps)` as JSON: the same read files give the same id
-    id: String,
+    /// SHA-256 of `(deps, excluded_deps)` as postcard: the same read files give the same id
+    id: [u8; 32],
+    /// what a build counts of the result: a shard hands it on without reading the result
+    head: CachedHead,
+    /// none: kept for results that several units share
+    bundle_id: Option<[u8; 32]>,
     /// (file with placeholders, content hash), sorted
-    deps: Vec<(String, String)>,
+    deps: Vec<(String, Digest16)>,
     excluded_deps: Vec<(String, bool)>,
+    /// the lengths of the result's frame. Where it starts follows from the frames before it, so
+    /// the frames kept are copied as they are when an entry is written again
+    payload_lz4_len: u32,
+    payload_raw_len: u32,
+}
+
+impl VariantMeta {
+    /// The result's frame, lengths and all.
+    fn frame_len(&self) -> u64 {
+        8 + u64::from(self.payload_lz4_len)
+    }
+}
+
+/// What a build counts of a stored result ([`ReplyHead`] but the files it read: the list has
+/// them), paths written as placeholders.
+#[derive(Serialize, Deserialize, Default)]
+struct CachedHead {
+    file: String,
+    error_count: usize,
+    errors: Vec<String>,
+    error_categories: crate::parse::ErrorCategories,
+}
+
+impl CachedHead {
+    fn of(head: &ReplyHead, places: &Placeholders) -> Self {
+        Self {
+            file: places.generic(&head.file).into_owned(),
+            error_count: head.error_count,
+            errors: head
+                .errors
+                .iter()
+                .map(|e| places.generic(e).into())
+                .collect(),
+            error_categories: head.error_categories.clone(),
+        }
+    }
+
+    /// The head in this checkout: a stored result has no failure and no missing `#include`.
+    fn reply(&self, places: &Placeholders) -> ReplyHead {
+        ReplyHead {
+            file: places.concrete(&self.file).into_owned(),
+            includes: Vec::new(),
+            failed: None,
+            error_count: self.error_count,
+            missing_include: false,
+            errors: self
+                .errors
+                .iter()
+                .map(|e| places.concrete(e).into())
+                .collect(),
+            error_categories: self.error_categories.clone(),
+        }
+    }
 }
 
 /// Whether [`Session::put_raw`] wrote the result.
@@ -85,19 +213,18 @@ pub(crate) enum PutOutcome {
     NotStored,
 }
 
-/// An entry being read: past the first line, at the first result.
-type Reader = BufReader<GzDecoder<File>>;
-
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The content hash of a file, none when it cannot be read.
-fn file_hash(path: &Path) -> Option<String> {
-    Some(atlas_model::hash::file_hash(&std::fs::read(path).ok()?))
+pub(crate) fn file_hash(path: &Path) -> Option<Digest16> {
+    Sha256::digest(std::fs::read(path).ok()?)[..16]
+        .try_into()
+        .ok()
 }
 
-/// The same hash, read in pieces: the program's executable is large.
+/// The program's hash, read in pieces: its executable is large.
 fn streamed_file_hash(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut h = Sha256::new();
@@ -111,12 +238,6 @@ fn streamed_file_hash(path: &Path) -> std::io::Result<String> {
     Ok(atlas_model::hash::file_hash_digest(&h.finalize().into()))
 }
 
-/// `p` as JSON writes it inside a string.
-fn json_escaped(p: &Path) -> String {
-    let q = serde_json::to_string(&*p.to_string_lossy()).unwrap_or_default();
-    q[1..q.len().saturating_sub(1)].to_string()
-}
-
 /// `text` with every `from` written as `to`, not copied when it has none.
 fn replaced<'t>(text: Cow<'t, str>, from: &str, to: &str) -> Cow<'t, str> {
     if text.contains(from) {
@@ -126,23 +247,140 @@ fn replaced<'t>(text: Cow<'t, str>, from: &str, to: &str) -> Cow<'t, str> {
     }
 }
 
-/// The variants of the entry at `path`, and the reader at the first variant's result.
-fn open_entry(path: &Path) -> Option<(Vec<VariantMeta>, Reader)> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, GzDecoder::new(file));
-    let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    Some((serde_json::from_str(&line).ok()?, reader))
+/// The checkout and the build folder of a build, and the placeholders paths in them are written as
+/// in keys, stored results and worker processes' results: the same for every checkout of a commit.
+pub(crate) struct Placeholders {
+    /// none when empty (`Scope::default`): every text holds the empty string
+    root: Option<String>,
+    build: Option<String>,
 }
 
-/// The variants of the entry at `path` with their results as stored, one line each.
-fn read_entry(path: &Path) -> Option<Vec<(VariantMeta, String)>> {
-    let (metas, reader) = open_entry(path)?;
-    let lines = reader
-        .lines()
-        .take(metas.len())
-        .collect::<std::io::Result<Vec<_>>>();
-    Some(metas.into_iter().zip(lines.ok()?).collect())
+impl Placeholders {
+    pub(crate) fn new(root: &Path, build: Option<&Path>) -> Self {
+        let text = |p: &Path| Some(p.to_string_lossy().into_owned()).filter(|s| !s.is_empty());
+        Self {
+            root: text(root),
+            build: build.and_then(text),
+        }
+    }
+
+    /// `s` with the build folder and the checkout written as placeholders (the build folder first,
+    /// in case it is inside the checkout).
+    pub(crate) fn generic<'s>(&self, s: &'s str) -> Cow<'s, str> {
+        let mut s = Cow::Borrowed(s);
+        if let Some(b) = &self.build {
+            s = replaced(s, b, BUILD);
+        }
+        match &self.root {
+            Some(r) => replaced(s, r, ROOT),
+            None => s,
+        }
+    }
+
+    /// What [`Self::generic`] wrote, in this checkout.
+    pub(crate) fn concrete<'s>(&self, s: &'s str) -> Cow<'s, str> {
+        let root = self.root.as_deref().unwrap_or_default();
+        let s = replaced(Cow::Borrowed(s), ROOT, root);
+        match &self.build {
+            Some(b) => replaced(s, BUILD, b),
+            None => s,
+        }
+    }
+}
+
+/// `[u32 raw_len][u32 lz4_len]`, a frame's lengths.
+fn lens(b: [u8; 8]) -> (u32, u32) {
+    let [r0, r1, r2, r3, l0, l1, l2, l3] = b;
+    (
+        u32::from_le_bytes([r0, r1, r2, r3]),
+        u32::from_le_bytes([l0, l1, l2, l3]),
+    )
+}
+
+fn frame_head(raw_len: u32, lz4_len: u32) -> [u8; 8] {
+    let mut head = [0u8; 8];
+    head[..4].copy_from_slice(&raw_len.to_le_bytes());
+    head[4..].copy_from_slice(&lz4_len.to_le_bytes());
+    head
+}
+
+/// The `lz4_len` bytes of a frame from `r`, unpacked into `raw`: none when they are cut short or do
+/// not unpack to `raw_len` bytes.
+fn unpack<'b>(
+    r: &mut impl Read,
+    (raw_len, lz4_len): (u32, u32),
+    packed: &mut Vec<u8>,
+    raw: &'b mut Vec<u8>,
+) -> Option<&'b [u8]> {
+    packed.clear();
+    r.take(u64::from(lz4_len)).read_to_end(packed).ok()?;
+    // LZ4 unpacks to at most 255 times its size: a longer length is no frame's
+    if packed.len() != lz4_len as usize || u64::from(raw_len) > 255 * u64::from(lz4_len) + 16 {
+        return None;
+    }
+    raw.clear();
+    raw.resize(raw_len as usize, 0);
+    let n = lz4_flex::block::decompress_into(packed, raw).ok()?;
+    (n == raw.len()).then_some(raw.as_slice())
+}
+
+/// An entry being read: its variants, and the file at the first result's frame.
+struct Entry {
+    metas: Vec<VariantMeta>,
+    reader: BufReader<File>,
+    /// where the first result's frame starts, and the file's length
+    at: u64,
+    len: u64,
+}
+
+/// The entry at `path`: none when it is missing, of another format or its list cannot be read.
+fn open_entry(path: &Path, packed: &mut Vec<u8>, raw: &mut Vec<u8>) -> Option<Entry> {
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut reader = BufReader::with_capacity(IO_BUF, file);
+    let mut head = [0u8; 12];
+    reader.read_exact(&mut head).ok()?;
+    let (magic, list) = head.split_at(4);
+    if magic != MAGIC {
+        return None;
+    }
+    let list = lens(list.try_into().ok()?);
+    let metas = postcard::from_bytes(unpack(&mut reader, list, packed, raw)?).ok()?;
+    Some(Entry {
+        metas,
+        reader,
+        at: 12 + u64::from(list.1),
+        len,
+    })
+}
+
+impl Entry {
+    /// Whether every result's frame is in the file.
+    fn whole(&self) -> bool {
+        self.at + self.metas.iter().map(VariantMeta::frame_len).sum::<u64>() <= self.len
+    }
+
+    /// Variant `i`'s result as stored, unpacked into `raw`: its frame is past those before it.
+    fn payload<'b>(
+        &mut self,
+        i: usize,
+        packed: &mut Vec<u8>,
+        raw: &'b mut Vec<u8>,
+    ) -> Option<&'b [u8]> {
+        let skip: u64 = self.metas[..i].iter().map(VariantMeta::frame_len).sum();
+        let meta = &self.metas[i];
+        if self.at + skip + meta.frame_len() > self.len {
+            return None;
+        }
+        self.reader.seek_relative(i64::try_from(skip).ok()?).ok()?;
+        let mut head = [0u8; 8];
+        self.reader.read_exact(&mut head).ok()?;
+        let frame = (meta.payload_raw_len, meta.payload_lz4_len);
+        if lens(head) != frame {
+            return None;
+        }
+        unpack(&mut self.reader, frame, packed, raw)
+    }
 }
 
 impl Cache {
@@ -167,8 +405,9 @@ impl Cache {
         let exe = std::env::current_exe().context("실행 파일 경로")?;
         let program =
             streamed_file_hash(&exe).with_context(|| format!("{} 읽기 실패", exe.display()))?;
-        let clang = crate::libclang_version().map_err(|e| anyhow::anyhow!(e))?;
-        let abi = crate::libclang_abi_version();
+        let (info, clang) =
+            crate::probe_libclang_then(|_| clang::get_version()).map_err(|e| anyhow::anyhow!(e))?;
+        let abi = info.abi;
         Ok(Self::new(
             dir.to_path_buf(),
             format!("{FORMAT}\n{program}\n{clang}\natlas-abi={abi}"),
@@ -179,6 +418,11 @@ impl Cache {
         &self.dir
     }
 
+    /// The store of the PCHs kept beside this cache (`--pch-warm`, M3-D).
+    pub(crate) fn pch_store(&self) -> crate::pch::Store {
+        crate::pch::Store::new(&self.dir, &self.salt)
+    }
+
     /// The cache for one checkout: its canonical root and, when CMake configured it, the build
     /// folder.
     pub fn session<'a>(&'a self, scope: &'a Scope, build: Option<&Path>) -> Session<'a> {
@@ -186,9 +430,9 @@ impl Cache {
         Session {
             cache: self,
             scope,
-            root_esc: json_escaped(&scope.root),
-            build_esc: build.as_deref().map(json_escaped),
+            places: Placeholders::new(&scope.root, build.as_deref()),
             build,
+            id: SESSIONS.fetch_add(1, Ordering::Relaxed),
             local: Hashes::default(),
             stats: Stats::default(),
         }
@@ -200,9 +444,9 @@ pub struct Session<'a> {
     cache: &'a Cache,
     scope: &'a Scope,
     build: Option<PathBuf>,
-    /// the checkout and the build folder as JSON writes them inside a string
-    root_esc: String,
-    build_esc: Option<String>,
+    places: Placeholders,
+    /// which hashes of a thread ([`SEEN`]) are this session's
+    id: u64,
     /// content hashes of files in the checkout and the build folder
     local: Hashes,
     pub stats: Stats,
@@ -223,68 +467,54 @@ impl Key {
 }
 
 impl Session<'_> {
-    /// `s` with the build folder and the checkout written as placeholders (the build folder first,
-    /// in case it is inside the checkout).
+    /// `s` with the build folder and the checkout written as placeholders.
     fn generic(&self, s: &str) -> String {
-        let mut s = s.to_string();
-        if let Some(b) = &self.build {
-            s = s.replace(&*b.to_string_lossy(), BUILD);
-        }
-        s.replace(&*self.scope.root.to_string_lossy(), ROOT)
+        self.places.generic(s).into_owned()
     }
 
-    /// A path with placeholders back in this checkout.
-    fn concrete(&self, s: &str) -> PathBuf {
-        let mut s = s.replace(ROOT, &self.scope.root.to_string_lossy());
-        if let Some(b) = &self.build {
-            s = s.replace(BUILD, &b.to_string_lossy());
-        }
-        PathBuf::from(s)
-    }
-
-    /// The same for a JSON text: the placeholders as JSON writes them (`\u0001R`, seven
-    /// characters), the text itself when it has no path to replace.
-    fn json_generic<'t>(&self, text: &'t str) -> Cow<'t, str> {
-        let mut text = Cow::Borrowed(text);
-        if let Some(b) = &self.build_esc {
-            text = replaced(text, b, "\\u0001B");
-        }
-        replaced(text, &self.root_esc, "\\u0001R")
-    }
-
-    fn json_concrete<'t>(&self, text: &'t str) -> Cow<'t, str> {
-        let text = replaced(Cow::Borrowed(text), "\\u0001R", &self.root_esc);
-        match &self.build_esc {
-            Some(b) => replaced(text, "\\u0001B", b),
-            None => text,
+    /// A path with placeholders back in this checkout, not copied when it has none.
+    fn concrete<'s>(&self, s: &'s str) -> Cow<'s, Path> {
+        match self.places.concrete(s) {
+            Cow::Borrowed(s) => Cow::Borrowed(Path::new(s)),
+            Cow::Owned(s) => Cow::Owned(PathBuf::from(s)),
         }
     }
 
-    fn hash(&self, path: &Path) -> Option<Arc<str>> {
+    fn hash(&self, path: &Path) -> Option<Digest16> {
+        SEEN.with_borrow_mut(|(id, seen)| {
+            if *id != self.id {
+                *id = self.id;
+                seen.clear();
+            }
+            if let Some(h) = seen.get(path) {
+                return *h;
+            }
+            let h = self.shared_hash(path);
+            seen.insert(path.to_path_buf(), h);
+            h
+        })
+    }
+
+    fn shared_hash(&self, path: &Path) -> Option<Digest16> {
         let inside = path.starts_with(&self.scope.root)
             || self.build.as_ref().is_some_and(|b| path.starts_with(b));
         // what the parse read: the overlay's file where it has one (a header only it has too)
-        let disk = self.scope.resolve_disk_path(path);
-        let hashes = if inside || disk != path {
+        let disk = crate::vfs::disk_path(&self.scope.root, self.scope.overlay.as_deref(), path);
+        let hashes = if inside || *disk != *path {
             &self.local
         } else {
             &self.cache.outside
         };
-        if let Some(h) = hashes
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(path)
-        {
-            return h.clone();
-        }
-        // read without the lock, so the other threads go on
-        let h: Option<Arc<str>> = file_hash(&disk).map(Arc::from);
-        let mut hashes = hashes.write().unwrap_or_else(PoisonError::into_inner);
-        hashes.entry(path.to_path_buf()).or_insert(h).clone()
+        hashes.get_or(path, || file_hash(&disk))
     }
 
     /// The key of `unit`; none when its source file cannot be read.
     pub fn key(&self, unit: &Unit) -> Option<Key> {
+        self.key_for(unit, false)
+    }
+
+    /// The key of `unit` parsed without IR when `skip_ir` (`worker::run`).
+    fn key_for(&self, unit: &Unit, skip_ir: bool) -> Option<Key> {
         let content = self.hash(&unit.file)?;
         let mut h = Sha256::new();
         let mut put = |s: &str| {
@@ -307,7 +537,7 @@ impl Session<'_> {
         }
         let resource = self.scope.clang_resource_dir.as_deref();
         put(&resource.map(|d| d.to_string_lossy()).unwrap_or_default());
-        if self.scope.no_ir {
+        if self.scope.no_ir || skip_ir {
             put("no_ir");
         }
         if self.scope.fast_pch {
@@ -332,11 +562,16 @@ impl Session<'_> {
         for a in crate::parse::clang_args_for_scope(unit, self.scope) {
             put(&self.generic(&a));
         }
-        put(&content);
+        // the header search environment clang reads besides its arguments
+        for (name, value) in crate::pch::search_env(&unit.args) {
+            put(&name);
+            put(&value);
+        }
+        put(&hex(&content));
         let digest = h.finalize();
         let k = hex(&digest);
         Some(Key {
-            path: self.cache.dir.join(&k[..2]).join(format!("{k}.json.gz")),
+            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r23")),
             byte: digest[0],
         })
     }
@@ -349,46 +584,45 @@ impl Session<'_> {
             && meta
                 .deps
                 .iter()
-                .all(|(p, h)| self.hash(&self.concrete(p)).as_deref() == Some(h.as_str()))
+                .all(|(p, h)| self.hash(&self.concrete(p)) == Some(*h))
     }
 
-    /// The result on the line after the `skip` results `reader` is at.
-    fn read_tu(&self, reader: &mut Reader, skip: usize) -> Option<Tu> {
-        for _ in 0..skip {
-            reader.skip_until(b'\n').ok()?;
-        }
-        let mut line = String::new();
-        reader.read_line(&mut line).ok()?;
-        serde_json::from_str(&self.json_concrete(&line)).ok()
+    /// The result of `key` that `pick` picks from its entry's list, read past the frames before it.
+    fn read_tu(&self, key: &Key, pick: impl FnOnce(&[VariantMeta]) -> Option<usize>) -> Option<Tu> {
+        with_bufs(|packed, raw| {
+            let mut entry = open_entry(&key.path, packed, raw)?;
+            let i = pick(&entry.metas)?;
+            let bytes = entry.payload(i, packed, raw)?;
+            crate::worker::decode(bytes, &self.places).ok()
+        })
     }
 
     /// The stored result of `key` whose read files all still have their content.
     pub fn get(&self, key: &Key) -> Option<Tu> {
-        let (metas, mut reader) = open_entry(&key.path)?;
-        let i = metas.iter().position(|m| self.matches(m))?;
-        self.read_tu(&mut reader, i)
+        self.read_tu(key, |metas| metas.iter().position(|m| self.matches(m)))
     }
 
-    /// The id of that result, from the first line of the entry only.
-    pub(crate) fn check_meta(&self, key: &Key) -> Option<String> {
-        let (metas, _) = open_entry(&key.path)?;
-        metas.into_iter().find(|m| self.matches(m)).map(|m| m.id)
+    /// The id and the head of that result, from the first frame of the entry only.
+    fn check_meta(&self, key: &Key) -> Option<([u8; 32], CachedHead)> {
+        with_bufs(|packed, raw| {
+            let entry = open_entry(&key.path, packed, raw)?;
+            let meta = entry.metas.into_iter().find(|m| self.matches(m))?;
+            Some((meta.id, meta.head))
+        })
     }
 
-    /// The stored result of `key` with id `expected_id`, wherever later writes moved it; none
-    /// when it is gone.
-    pub(crate) fn load_variant(&self, key: &Key, expected_id: &str) -> Option<Tu> {
-        let (metas, mut reader) = open_entry(&key.path)?;
-        let i = metas.iter().position(|m| m.id == expected_id)?;
-        self.read_tu(&mut reader, i)
+    /// The stored result of `key` with id `expected_id`, wherever later writes moved it, read from
+    /// the entry the id was found in; none when it is gone or cannot be read.
+    pub(crate) fn load_variant(&self, key: &Key, expected_id: &[u8; 32]) -> Option<Tu> {
+        self.read_tu(key, |metas| metas.iter().position(|m| m.id == *expected_id))
     }
 
     fn dependency_hashes(
         &self,
         unit: &Unit,
         includes: &[PathBuf],
-    ) -> Option<Vec<(String, String)>> {
-        let mut deps: Vec<(String, String)> = Vec::with_capacity(includes.len());
+    ) -> Option<Vec<(String, Digest16)>> {
+        let mut deps: Vec<(String, Digest16)> = Vec::with_capacity(includes.len());
         let mut dirs = Vec::new();
         for (i, arg) in unit.args.iter().enumerate().skip(1) {
             for flag in ["-I", "-iquote", "-isystem", "-idirafter"] {
@@ -413,7 +647,7 @@ impl Session<'_> {
                     .iter()
                     .any(|(_, d)| p.starts_with(d))
                 || self.build.iter().chain(&dirs).any(|d| p.starts_with(d))
-                || self.scope.resolve_disk_path(p) != *p
+                || *crate::vfs::disk_path(&self.scope.root, self.scope.overlay.as_deref(), p) != **p
             {
                 p
             } else {
@@ -422,7 +656,7 @@ impl Session<'_> {
             };
 
             let h = self.hash(p)?;
-            deps.push((self.generic(&p.to_string_lossy()), h.to_string()));
+            deps.push((self.generic(&p.to_string_lossy()), h));
         }
         deps.sort();
         deps.dedup();
@@ -442,13 +676,15 @@ impl Session<'_> {
             .collect();
         excluded_deps.sort_unstable();
         excluded_deps.dedup();
-        let id = hex(&Sha256::digest(
-            serde_json::to_vec(&(&deps, &excluded_deps)).ok()?,
-        ));
+        let id = Sha256::digest(postcard::to_stdvec(&(&deps, &excluded_deps)).ok()?).into();
         Some(VariantMeta {
             id,
+            head: CachedHead::default(),
+            bundle_id: None,
             deps,
             excluded_deps,
+            payload_lz4_len: 0,
+            payload_raw_len: 0,
         })
     }
 
@@ -456,13 +692,7 @@ impl Session<'_> {
     /// failed parse is not stored.
     pub fn put(&mut self, key: &Key, unit: &Unit, tu: &mut Tu) {
         self.stats.parsed += 1;
-        let stored = !tu.missing_include && tu.failed.is_none() && {
-            // the result without `includes` (not written when empty), without copying it
-            let includes = std::mem::take(&mut tu.includes);
-            let text = serde_json::to_string(&*tu);
-            tu.includes = includes;
-            text.is_ok_and(|t| self.put_raw(key, unit, &tu.includes, &t) == PutOutcome::Stored)
-        };
+        let stored = !tu.missing_include && tu.failed.is_none() && self.store(key, unit, tu);
         if stored {
             self.stats.stored += 1;
         } else {
@@ -470,37 +700,49 @@ impl Session<'_> {
         }
     }
 
-    /// Stores a parsed result, given as the files it read and its JSON without `includes`, under
-    /// `key` (newest first, [`VARIANTS`] at most). The caller stores only results without a
-    /// missing `#include` or a failure. The results of one key are merged one at a time, those of
-    /// other keys at once. Writing goes through a temporary file and a rename, so a reader never
-    /// sees half an entry; a failed write only loses the entry.
+    /// Stores `tu` under `key` as a worker process hands it on: its head, with the files it read,
+    /// and the rest written as placeholders.
+    fn store(&self, key: &Key, unit: &Unit, tu: &mut Tu) -> bool {
+        let head = ReplyHead::take(tu);
+        let raw = crate::worker::encode(&*tu, &self.places, Vec::new());
+        let stored =
+            raw.is_ok_and(|raw| self.put_raw(key, unit, &head, &raw) == PutOutcome::Stored);
+        tu.includes = head.includes;
+        stored
+    }
+
+    /// Stores a parsed result, given as its head (with the files it read) and its bytes as a
+    /// worker process writes them, under `key` (newest first, [`VARIANTS`] at most). The caller
+    /// stores only results without a missing `#include` or a failure. The results of one key are
+    /// merged one at a time, those of other keys at once; the results kept are copied as they are
+    /// stored. Writing goes through a temporary file and a rename, so a reader never sees half an
+    /// entry; a failed write only loses the entry.
     pub(crate) fn put_raw(
         &self,
         key: &Key,
         unit: &Unit,
-        includes: &[PathBuf],
-        raw_tu_no_includes: &str,
+        head: &ReplyHead,
+        raw: &[u8],
     ) -> PutOutcome {
-        let Some(meta) = self.meta(unit, includes) else {
+        let Some(mut meta) = self.meta(unit, &head.includes) else {
             return PutOutcome::NotStored;
         };
-        let tu = self.json_generic(raw_tu_no_includes);
+        let payload = lz4_flex::block::compress(raw);
+        let (Ok(raw_len), Ok(lz4_len)) = (u32::try_from(raw.len()), u32::try_from(payload.len()))
+        else {
+            return PutOutcome::NotStored;
+        };
+        meta.head = CachedHead::of(head, &self.places);
+        (meta.payload_raw_len, meta.payload_lz4_len) = (raw_len, lz4_len);
         let locks = &self.cache.locks;
         let _same_key = locks[usize::from(key.key_hash_byte()) % locks.len()]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // the results kept are written back as they were read
-        let old = read_entry(&key.path).unwrap_or_default();
-        let variants: Vec<(&VariantMeta, &str)> = std::iter::once((&meta, &*tu))
-            .chain(
-                old.iter()
-                    .filter(|(m, _)| m.id != meta.id)
-                    .map(|(m, l)| (m, l.as_str())),
-            )
-            .take(VARIANTS)
-            .collect();
-        match write_entry(&key.path, &variants) {
+        let written = with_bufs(|packed, raw| {
+            let old = open_entry(&key.path, packed, raw).filter(Entry::whole);
+            write_entry(&key.path, &meta, &payload, old)
+        });
+        match written {
             Ok(()) => PutOutcome::Stored,
             Err(_) => PutOutcome::NotStored,
         }
@@ -512,7 +754,7 @@ impl Session<'_> {
 pub type Done<'a> = &'a mut dyn FnMut(usize, Tu);
 
 /// Hands results that come in any order on to `take` in the units' order (17-12): one that
-/// comes before those ahead of it waits, [`Tu::shrink`]ed.
+/// comes before those ahead of it waits, shrunk ([`Tu::shrink`]) by the thread that made it.
 pub struct InOrder<'a> {
     /// the place of the unit handed on next
     next: usize,
@@ -534,9 +776,8 @@ impl<'a> InOrder<'a> {
     }
 
     /// The result of the unit at place `i`.
-    pub fn put(&mut self, i: usize, mut tu: Tu) {
+    pub fn put(&mut self, i: usize, tu: Tu) {
         if i != self.next {
-            tu.shrink();
             self.early.insert(i, tu);
             self.max_early = self.max_early.max(self.early.len());
             return;
@@ -566,11 +807,14 @@ impl<'a> InOrder<'a> {
 }
 
 /// The keys of the units and the ids of the results the cache has of them (none: a miss), from
-/// the entries' first lines: a result is read when its turn comes.
+/// the entries' first frames: a result is read when its turn comes.
 pub(crate) struct Cached<'c> {
     session: &'c Session<'c>,
     keys: Vec<Option<Key>>,
-    ids: Vec<Option<String>>,
+    ids: Vec<Option<[u8; 32]>>,
+    /// the hits' heads, kept when they are all a build hands on (`Out::Heads`)
+    heads: Vec<Option<CachedHead>>,
+    store: Option<crate::pch::Store>,
 }
 
 impl Cached<'_> {
@@ -578,18 +822,40 @@ impl Cached<'_> {
         self.ids[i].is_some()
     }
 
+    /// The session's build folder.
+    pub(crate) fn build(&self) -> Option<&Path> {
+        self.session.build.as_deref()
+    }
+
+    /// Where the PCHs are kept between builds.
+    pub(crate) fn pch_store(&self) -> Option<&crate::pch::Store> {
+        self.store.as_ref()
+    }
+
     /// Unit `i`'s result; none when it is gone since it was matched.
     pub(crate) fn load(&self, i: usize) -> Option<Tu> {
         let key = self.keys[i].as_ref()?;
-        self.session.load_variant(key, self.ids[i].as_deref()?)
+        self.session.load_variant(key, self.ids[i].as_ref()?)
+    }
+
+    /// Unit `i`'s head as its entry listed it, no result read; none when heads were not kept.
+    pub(crate) fn head(&self, i: usize) -> Option<ReplyHead> {
+        Some(self.heads[i].as_ref()?.reply(&self.session.places))
     }
 
     /// Stores unit `i`'s result ([`Session::put_raw`]); false when it has no key or was not
     /// written.
-    pub(crate) fn store(&self, i: usize, unit: &Unit, includes: &[PathBuf], raw: &str) -> bool {
+    pub(crate) fn store(&self, i: usize, unit: &Unit, head: &ReplyHead, raw: &[u8]) -> bool {
         self.keys[i]
             .as_ref()
-            .is_some_and(|k| self.session.put_raw(k, unit, includes, raw) == PutOutcome::Stored)
+            .is_some_and(|k| self.session.put_raw(k, unit, head, raw) == PutOutcome::Stored)
+    }
+
+    /// Stores unit `i`'s result parsed here.
+    pub(crate) fn store_tu(&self, i: usize, unit: &Unit, tu: &mut Tu) -> bool {
+        self.keys[i]
+            .as_ref()
+            .is_some_and(|k| self.session.store(k, unit, tu))
     }
 }
 
@@ -621,14 +887,14 @@ pub(crate) fn progress(total: usize) -> impl FnMut(bool) {
 fn lookup_units<T: Send>(
     units: &[Unit],
     jobs: usize,
-    lookup: impl Fn(&Unit) -> T + Sync,
+    lookup: impl Fn(usize, &Unit) -> T + Sync,
     mut found: impl FnMut(usize, T),
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads = jobs.clamp(1, units.len().max(1));
     if threads < 2 {
         for (i, u) in units.iter().enumerate() {
-            found(i, lookup(u));
+            found(i, lookup(i, u));
         }
         return;
     }
@@ -644,7 +910,7 @@ fn lookup_units<T: Send>(
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(u) = units.get(i) else { break };
                     // the receiver lives until every thread has ended
-                    let _ = tx.send((i, lookup(u)));
+                    let _ = tx.send((i, lookup(i, u)));
                 }
             });
         }
@@ -671,9 +937,13 @@ pub fn parse(
     let mut keys: Vec<Option<Key>> = std::iter::repeat_with(|| None).take(units.len()).collect();
     let mut hit = vec![false; units.len()];
     let shared: &Session = session;
-    let lookup = |u: &Unit| {
+    let lookup = |_, u: &Unit| {
         let key = shared.key(u);
-        let tu = key.as_ref().and_then(|k| shared.get(k));
+        // shrunk here, not on the thread that takes the results
+        let tu = key.as_ref().and_then(|k| shared.get(k)).map(|mut tu| {
+            tu.shrink();
+            tu
+        });
         (key, tu)
     };
     lookup_units(units, jobs, lookup, |i, (key, tu)| {
@@ -699,6 +969,10 @@ pub fn parse(
                 }
             }
             progress(false);
+            // one that waits is shrunk, as the hits are
+            if i != order.taken() {
+                tu.shrink();
+            }
             order.put(i, tu);
         })?;
     }
@@ -710,11 +984,13 @@ pub fn parse(
 
 /// The results of `units` handed to `out` (`worker::run`): those `session` has, each read
 /// when its turn comes, and the others parsed and stored meanwhile; without a session, all parsed.
-/// Gives the largest peak memory the worker processes told of (Linux), in bytes.
+/// Gives the largest peak memory the worker processes told of (Linux), in bytes. A unit `skip_ir`
+/// marks parses without IR, and is stored so.
 pub(crate) fn parse_cached(
     session: Option<&mut Session>,
     scope: &Scope,
     units: &[Unit],
+    skip_ir: &[bool],
     jobs: usize,
     worker: Option<&crate::WorkerCommand>,
     out: crate::worker::Out,
@@ -722,27 +998,46 @@ pub(crate) fn parse_cached(
     use crate::worker::run;
     let mut progress = progress(units.len());
     let Some(session) = session else {
-        return Ok(run(scope, units, jobs, worker, None, out, &mut progress)?.worker_rss);
+        let ran = run(
+            scope,
+            units,
+            skip_ir,
+            jobs,
+            worker,
+            None,
+            out,
+            &mut progress,
+        )?;
+        return Ok(ran.worker_rss);
     };
     let shared: &Session = session;
+    let heads = matches!(out, crate::worker::Out::Heads(_));
     let mut cached = Cached {
         session: shared,
         keys: std::iter::repeat_with(|| None).take(units.len()).collect(),
         ids: vec![None; units.len()],
+        heads: std::iter::repeat_with(|| None).take(units.len()).collect(),
+        // PCHs are kept beside the cache, but not of files an overlay changes
+        store: (scope.overlay.is_none())
+            .then(|| crate::pch::Store::new(&shared.cache.dir, &shared.cache.salt)),
     };
-    // the first lines only: a result is read when its turn comes
-    let lookup = |u: &Unit| {
-        let key = shared.key(u);
-        let id = key.as_ref().and_then(|k| shared.check_meta(k));
-        (key, id)
+    // the first frames only: a result is read when its turn comes, a shard's not at all
+    let lookup = |i: usize, u: &Unit| {
+        let key = shared.key_for(u, skip_ir.get(i) == Some(&true));
+        let found = key.as_ref().and_then(|k| shared.check_meta(k));
+        (key, found)
     };
-    lookup_units(units, jobs, lookup, |i, (key, id)| {
+    lookup_units(units, jobs, lookup, |i, (key, found)| {
         cached.keys[i] = key;
-        cached.ids[i] = id;
+        if let Some((id, head)) = found {
+            cached.ids[i] = Some(id);
+            cached.heads[i] = heads.then_some(head);
+        }
     });
     let ran = run(
         scope,
         units,
+        skip_ir,
         jobs,
         worker,
         Some(&cached),
@@ -757,31 +1052,99 @@ pub(crate) fn parse_cached(
     Ok(ran.worker_rss)
 }
 
-/// Writes the variants as the entry at `path`: their metadata on the first line, then each result
-/// on a line of its own (compact JSON has no line break).
-fn write_entry(path: &Path, variants: &[(&VariantMeta, &str)]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+/// Writes the entry at `path`: `new` and its result first, then those of `old` kept.
+fn write_entry(
+    path: &Path,
+    new: &VariantMeta,
+    payload: &[u8],
+    old: Option<Entry>,
+) -> io::Result<()> {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     // a name of its own: other threads and processes may write the same key
     let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-    {
-        let file = BufWriter::new(File::create(&tmp)?);
-        let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
-        let metas: Vec<&VariantMeta> = variants.iter().map(|(m, _)| *m).collect();
-        serde_json::to_writer(&mut gz, &metas)?;
-        gz.write_all(b"\n")?;
-        for (_, tu) in variants {
-            gz.write_all(tu.as_bytes())?;
-            gz.write_all(b"\n")?;
+    File::create(&tmp)
+        .and_then(|file| write_frames(BufWriter::with_capacity(IO_BUF, file), new, payload, old))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// The list of the variants, `new`'s result, then the results of `old` other than `new`'s
+/// ([`VARIANTS`] in all), their frames copied as they are.
+fn write_frames(
+    mut out: BufWriter<File>,
+    new: &VariantMeta,
+    payload: &[u8],
+    old: Option<Entry>,
+) -> io::Result<()> {
+    let (old, mut reader) = match old {
+        Some(e) => (e.metas, Some(e.reader)),
+        None => (Vec::new(), None),
+    };
+    let mut kept = 1;
+    let keep: Vec<bool> = old
+        .iter()
+        .map(|m| {
+            let keep = m.id != new.id && kept < VARIANTS;
+            kept += usize::from(keep);
+            keep
+        })
+        .collect();
+    let kept_metas = old.iter().zip(&keep).filter(|(_, k)| **k).map(|(m, _)| m);
+    let metas: Vec<&VariantMeta> = std::iter::once(new).chain(kept_metas).collect();
+    write_list(&mut out, &metas)?;
+    out.write_all(&frame_head(new.payload_raw_len, new.payload_lz4_len))?;
+    out.write_all(payload)?;
+    if let Some(r) = reader.as_mut() {
+        for (m, keep) in old.iter().zip(keep) {
+            copy_frame(r, m.frame_len(), keep.then_some(&mut out))?;
         }
-        gz.finish()?.flush()?;
     }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    out.flush()
+}
+
+/// The magic and the list frame.
+fn write_list(out: &mut impl Write, metas: &[&VariantMeta]) -> io::Result<()> {
+    let list = postcard::to_stdvec(metas).map_err(io::Error::other)?;
+    let packed = lz4_flex::block::compress(&list);
+    let len = |n: usize| u32::try_from(n).map_err(io::Error::other);
+    out.write_all(MAGIC)?;
+    out.write_all(&frame_head(len(list.len())?, len(packed.len())?))?;
+    out.write_all(&packed)
+}
+
+/// The next `frame` bytes of `r`, copied to `out` or skipped.
+fn copy_frame(r: &mut BufReader<File>, frame: u64, out: Option<&mut impl Write>) -> io::Result<()> {
+    let Some(out) = out else {
+        return r.seek_relative(i64::try_from(frame).map_err(io::Error::other)?);
+    };
+    if io::copy(&mut r.take(frame), out)? != frame {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+/// The variants of the entry at `path` as stored, placeholders and all: their read files and
+/// results as JSON.
+#[cfg(test)]
+pub(crate) fn stored_variants(path: &Path) -> Vec<serde_json::Value> {
+    let (mut packed, mut raw) = (Vec::new(), Vec::new());
+    let metas = open_entry(path, &mut packed, &mut raw)
+        .expect("entry")
+        .metas;
+    let mut variants = Vec::new();
+    for (i, m) in metas.into_iter().enumerate() {
+        let mut entry = open_entry(path, &mut packed, &mut raw).expect("entry");
+        let bytes = entry.payload(i, &mut packed, &mut raw).expect("result");
+        let tu: Tu = postcard::from_bytes(bytes).expect("result");
+        let (deps, excluded_deps) = (m.deps, m.excluded_deps);
+        variants.push(serde_json::json!({"deps": deps, "excluded_deps": excluded_deps, "tu": tu}));
+    }
+    variants
 }
 
 #[cfg(test)]
@@ -860,38 +1223,34 @@ mod tests {
 
     #[test]
     fn paths_become_placeholders_and_back() {
+        let a = Placeholders::new(Path::new("/tmp/wt-a"), Some(Path::new("/tmp/wt-a/build")));
+        assert_eq!(a.generic("-I/tmp/wt-a/build/gen"), "-I\u{1}B/gen");
+        assert_eq!(a.generic("-I/tmp/wt-a/include"), "-I\u{1}R/include");
+        let b = Placeholders::new(Path::new("/tmp/wt-b"), Some(Path::new("/tmp/bb")));
+        let g = a.generic("/tmp/wt-a/x.h /tmp/wt-a/build/y.h");
+        assert_eq!(b.concrete(&g), "/tmp/wt-b/x.h /tmp/bb/y.h");
+        // a text without the paths or the placeholders is not copied
+        assert!(matches!(a.generic("/elsewhere/x.h"), Cow::Borrowed(_)));
+        assert!(matches!(b.concrete("/elsewhere/x.h"), Cow::Borrowed(_)));
+        // Windows paths, to a share, the build folder deeper in the checkout
+        let w1 = Placeholders::new(Path::new(r"C:\wt-a"), Some(Path::new(r"C:\wt-a\out\build")));
+        let share = r"\\srv\share\wt-b";
+        let share_build = format!(r"{share}\out\build");
+        let w2 = Placeholders::new(Path::new(share), Some(Path::new(&share_build)));
+        let g = w1.generic(r"C:\wt-a\x.h;C:\wt-a\out\build\gen\y.h");
+        assert_eq!(g, "\u{1}R\\x.h;\u{1}B\\gen\\y.h");
+        let expected = format!(r"{share}\x.h;{share}\out\build\gen\y.h");
+        assert_eq!(w2.concrete(&g), expected);
+        // a worker process given no checkout (`Scope::default`) writes no placeholder
+        let none = Placeholders::new(Path::new(""), None);
+        assert!(matches!(none.generic("a.c"), Cow::Borrowed("a.c")));
+        // the session's, as paths
         let c = Cache::new(PathBuf::from("/nowhere"), String::new());
-        let with_build = |s: &mut Session, b: &str| {
-            s.build = Some(PathBuf::from(b));
-            s.build_esc = Some(json_escaped(Path::new(b)));
-        };
-        let a = scope("/tmp/wt-a");
-        let mut s = c.session(&a, None);
-        with_build(&mut s, "/tmp/wt-a/build");
-        assert_eq!(s.generic("-I/tmp/wt-a/build/gen"), "-I\u{1}B/gen");
-        assert_eq!(s.generic("-I/tmp/wt-a/include"), "-I\u{1}R/include");
-        let json = r#"{"file":"/tmp/wt-a/x.h","b":"/tmp/wt-a/build/y.h"}"#;
-        let g = s.json_generic(json);
-        assert_eq!(g, r#"{"file":"\u0001R/x.h","b":"\u0001B/y.h"}"#);
-        let b = scope("/tmp/wt-b");
-        let mut t = c.session(&b, None);
-        with_build(&mut t, "/tmp/bb");
-        assert_eq!(
-            t.json_concrete(&g),
-            r#"{"file":"/tmp/wt-b/x.h","b":"/tmp/bb/y.h"}"#
-        );
-        assert_eq!(t.concrete("\u{1}R/a.h"), PathBuf::from("/tmp/wt-b/a.h"));
-        // a text without the paths, or with the placeholder characters unescaped, is not copied
-        for text in [r#"{"file":"/elsewhere/x.h"}"#, "{\"file\":\"\u{1}R/x.h\"}"] {
-            assert!(matches!(s.json_generic(text), Cow::Borrowed(_)), "{text}");
-            assert!(matches!(t.json_concrete(text), Cow::Borrowed(_)), "{text}");
-        }
-        // Windows paths: JSON doubles their backslashes
-        let (w1, w2) = (scope(r"C:\wt-a"), scope(r"D:\wt-b"));
-        let (w1, w2) = (c.session(&w1, None), c.session(&w2, None));
-        let g = w1.json_generic(r#"{"file":"C:\\wt-a\\x.h"}"#);
-        assert_eq!(g, r#"{"file":"\u0001R\\x.h"}"#);
-        assert_eq!(w2.json_concrete(&g), r#"{"file":"D:\\wt-b\\x.h"}"#);
+        let s = scope("/tmp/wt-a");
+        let s = c.session(&s, None);
+        assert_eq!(s.generic("/tmp/wt-a/x.h"), "\u{1}R/x.h");
+        assert_eq!(s.concrete("\u{1}R/a.h"), Path::new("/tmp/wt-a/a.h"));
+        assert!(matches!(s.concrete("/elsewhere/a.h"), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -918,6 +1277,14 @@ mod tests {
         let ka = c.session(&a, None).key(&unit).expect("key").path;
         let kb = c.session(&b, None).key(&unit).expect("key").path;
         assert_ne!(ka, kb);
+        // a unit parsed without IR has the key it has with --no-ir
+        let no_ir = c.session(&a, None).key_for(&unit, true).expect("key").path;
+        let a_no_ir = Scope { no_ir: true, ..a };
+        assert_ne!(no_ir, ka);
+        assert_eq!(
+            no_ir,
+            c.session(&a_no_ir, None).key(&unit).expect("key").path
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1092,10 +1459,10 @@ mod tests {
         }
     }
 
-    /// The matching reads only the first line; a result is loaded by its id wherever a later
-    /// write moved it, and not when it is gone or does not decode.
+    /// The matching reads only the first frame; a result is loaded by its id wherever a later
+    /// write moved it, and not when it is gone, cut short or does not unpack.
     #[test]
-    fn results_are_matched_on_the_first_line_and_loaded_by_id() {
+    fn results_are_matched_on_the_first_frame_and_loaded_by_id() {
         let dir = temp("ids");
         let (unit, header) = (unit(&dir, "a.cpp"), dir.join("h.h"));
         let c = Cache::new(dir.join("cache"), String::new());
@@ -1116,36 +1483,44 @@ mod tests {
                 ..tu(v)
             };
             s.put(&k, &unit, &mut parsed);
-            ids.push(s.check_meta(&k).expect("stored"));
+            ids.push(s.check_meta(&k).expect("stored").0);
         }
         assert_ne!(ids[0], ids[1]);
         let s = c.session(&scope, None);
         let k = s.key(&unit).expect("key");
+        assert_eq!(k.path.extension(), Some("r23".as_ref()));
         assert_eq!(s.get(&k), Some(tu("two")));
         assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")), "second now");
         assert_eq!(s.load_variant(&k, &ids[1]), Some(tu("two")));
-        assert_eq!(s.load_variant(&k, "0"), None);
+        assert_eq!(s.load_variant(&k, &[0; 32]), None);
         std::fs::write(&header, "one").expect("write");
         let s = c.session(&scope, None);
-        assert_eq!(s.check_meta(&k).as_ref(), Some(&ids[0]));
-        // the results do not decode: they are matched, not loaded
-        let text = std::io::read_to_string(GzDecoder::new(File::open(&k.path).expect("open")));
-        let first = text
-            .expect("read")
-            .lines()
-            .next()
-            .expect("line")
-            .to_string();
-        let mut gz = flate2::write::GzEncoder::new(
-            File::create(&k.path).expect("create"),
-            flate2::Compression::fast(),
-        );
-        write!(gz, "{first}\nnot json\nnot json\n").expect("write");
-        gz.finish().expect("finish");
-        assert_eq!(s.check_meta(&k).as_ref(), Some(&ids[0]));
-        assert_eq!(s.load_variant(&k, &ids[0]), None);
+        let (id, head) = s.check_meta(&k).expect("matched");
+        assert_eq!((id, head.errors), (ids[0], vec!["one".to_string()]));
+        let whole = std::fs::read(&k.path).expect("read");
+        let list_len = u32::from_le_bytes(whole[8..12].try_into().expect("len"));
+        let results = 12 + list_len as usize;
+        let id = |s: &Session| s.check_meta(&k).map(|m| m.0);
+        // the results do not unpack, the entry is cut short: they are matched, not loaded
+        let mut spoiled = whole.clone();
+        spoiled[results..].fill(0xFF);
+        for bytes in [&spoiled[..], &whole[..whole.len() - 1]] {
+            std::fs::write(&k.path, bytes).expect("write");
+            assert_eq!(id(&s), Some(ids[0]));
+            assert_eq!(s.load_variant(&k, &ids[0]), None);
+        }
+        // an entry of another format, or a list cut short, is not matched
+        let mut other = whole.clone();
+        other[..4].copy_from_slice(b"AC22");
+        for bytes in [&other[..], &whole[..results - 1]] {
+            std::fs::write(&k.path, bytes).expect("write");
+            assert_eq!(id(&s), None);
+            assert_eq!(s.load_variant(&k, &ids[0]), None);
+        }
+        std::fs::write(&k.path, &whole).expect("write");
+        assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")));
         std::fs::remove_file(&k.path).expect("remove");
-        assert_eq!(s.check_meta(&k), None);
+        assert_eq!(id(&s), None);
         assert_eq!(s.load_variant(&k, &ids[0]), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1169,7 +1544,18 @@ mod tests {
             file: format!("u{i}.c"),
             ..Tu::default()
         };
-        let raw = |i: usize| serde_json::to_string(&tu(i)).expect("json");
+        // a result as a worker process hands it on: the head with the files it read, the rest
+        let raw = |i: usize, includes: &[PathBuf]| {
+            let mut t = Tu {
+                includes: includes.to_vec(),
+                ..tu(i)
+            };
+            let head = ReplyHead::take(&mut t);
+            (
+                head,
+                crate::worker::encode(&t, &s.places, Vec::new()).expect("encode"),
+            )
+        };
         let first = &units[0];
         let key = s.key(first).expect("key");
         std::thread::scope(|threads| {
@@ -1177,11 +1563,12 @@ mod tests {
                 let (s, t, key, headers) = (&s, &t, &key, &headers);
                 threads.spawn(move || {
                     if let Some(h) = headers.get(i) {
-                        let stored = s.put_raw(key, first, std::slice::from_ref(h), &raw(i));
-                        assert_eq!(stored, PutOutcome::Stored);
+                        let (head, raw) = raw(i, std::slice::from_ref(h));
+                        assert_eq!(s.put_raw(key, first, &head, &raw), PutOutcome::Stored);
                     }
                     let k = t.key(u).expect("key");
-                    assert_eq!(t.put_raw(&k, u, &[], &raw(i)), PutOutcome::Stored);
+                    let (head, raw) = raw(i, &[]);
+                    assert_eq!(t.put_raw(&k, u, &head, &raw), PutOutcome::Stored);
                 });
             }
         });
@@ -1236,7 +1623,16 @@ mod tests {
         };
         let mut order = InOrder::new(&mut take);
         let out = Out::InOrder(&mut order);
-        parse_cached(Some(&mut session), &scope, &units, 2, Some(&worker), out).expect("parse");
+        parse_cached(
+            Some(&mut session),
+            &scope,
+            &units,
+            &[],
+            2,
+            Some(&worker),
+            out,
+        )
+        .expect("parse");
         let max_early = order.max_early();
         assert!(max_early <= 4, "{max_early} results waited");
         let parsed = |i: usize| Some(format!("f{i}"));
@@ -1273,7 +1669,16 @@ mod tests {
         };
         let no_worker = || -> std::process::Command { panic!("a worker process for a full cache") };
         let out = Out::InOrder(&mut InOrder::new(&mut take));
-        parse_cached(Some(&mut session), &scope, &units, 2, Some(&no_worker), out).expect("parse");
+        parse_cached(
+            Some(&mut session),
+            &scope,
+            &units,
+            &[],
+            2,
+            Some(&no_worker),
+            out,
+        )
+        .expect("parse");
         let mut expected = vec![None; 8];
         expected[5] = Some("f5".to_string());
         assert_eq!(names, expected);
@@ -1308,7 +1713,16 @@ mod tests {
         let mut heads: [Option<ReplyHead>; 3] = Default::default();
         let mut put = |i: usize, head: ReplyHead| heads[i] = Some(head);
         let out = Out::Heads(&mut put);
-        parse_cached(Some(&mut session), &scope, &units, 2, Some(&worker), out).expect("parse");
+        parse_cached(
+            Some(&mut session),
+            &scope,
+            &units,
+            &[],
+            2,
+            Some(&worker),
+            out,
+        )
+        .expect("parse");
         let stats = Stats {
             hits: 0,
             parsed: 3,
@@ -1337,7 +1751,16 @@ mod tests {
         let mut names = Vec::new();
         let mut take = |_: usize, tu: Tu| names.push(tu.defs[0].name.clone());
         let out = Out::InOrder(&mut InOrder::new(&mut take));
-        parse_cached(Some(&mut session), &scope, &units, 2, Some(&worker), out).expect("parse");
+        parse_cached(
+            Some(&mut session),
+            &scope,
+            &units,
+            &[],
+            2,
+            Some(&worker),
+            out,
+        )
+        .expect("parse");
         assert_eq!(names, ["a", "b", "c"]);
         let stats = Stats {
             hits: 2,
@@ -1349,6 +1772,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A shard hands on the heads its entries list and reads no result, on this thread
+    /// (`--jobs 1`) or with worker processes: every result is spoiled, and one read would miss
+    /// and be parsed.
+    #[test]
+    fn a_shard_reads_no_result_of_a_hit() {
+        let dir = crate::paths::canonical(&temp("shard-hits"));
+        let units: Vec<Unit> = (0..6).map(|i| source(&dir, i, "int f(void);\n")).collect();
+        let scope = scope(&dir.to_string_lossy());
+        let c = Cache::new(dir.join("cache"), String::new());
+        let result = |u: &Unit| Tu {
+            file: u.file.display().to_string(),
+            error_count: 1,
+            errors: vec![format!("{}:1:1: error", u.file.display())],
+            ..Tu::default()
+        };
+        let mut fill = c.session(&scope, None);
+        for u in &units {
+            let k = fill.key(u).expect("key");
+            fill.put(&k, u, &mut result(u));
+            let mut bytes = std::fs::read(&k.path).expect("read");
+            let list_len = u32::from_le_bytes(bytes[8..12].try_into().expect("len"));
+            bytes[12 + list_len as usize..].fill(0xFF);
+            std::fs::write(&k.path, bytes).expect("write");
+        }
+        let no_worker = || -> std::process::Command { panic!("a worker process for a full cache") };
+        for jobs in [1, 2] {
+            let mut session = c.session(&scope, None);
+            let mut heads: Vec<Option<ReplyHead>> = vec![None; units.len()];
+            let mut put = |i: usize, head: ReplyHead| heads[i] = Some(head);
+            let out = Out::Heads(&mut put);
+            parse_cached(
+                Some(&mut session),
+                &scope,
+                &units,
+                &[],
+                jobs,
+                Some(&no_worker),
+                out,
+            )
+            .expect("parse");
+            let stats = Stats {
+                hits: 6,
+                ..Stats::default()
+            };
+            assert_eq!(session.stats, stats, "jobs {jobs}");
+            for (u, head) in units.iter().zip(heads) {
+                let (head, tu) = (head.expect("head"), result(u));
+                let got = (head.file, head.error_count, head.errors, head.failed);
+                assert_eq!(got, (tu.file, 1, tu.errors, None), "jobs {jobs}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Without a session, every unit is parsed, in order.
     #[test]
     fn without_a_cache_every_unit_is_parsed_in_order() {
@@ -1356,7 +1833,7 @@ mod tests {
         let mut names = Vec::new();
         let mut take = |i: usize, tu: Tu| names.push((i, tu.defs[0].name.clone()));
         let out = Out::InOrder(&mut InOrder::new(&mut take));
-        parse_cached(None, &scope, &units, 3, Some(&worker), out).expect("parse");
+        parse_cached(None, &scope, &units, &[], 3, Some(&worker), out).expect("parse");
         let expected: Vec<_> = (0..6).map(|i| (i, format!("f{i}"))).collect();
         assert_eq!(names, expected);
         let _ = std::fs::remove_dir_all(&dir);

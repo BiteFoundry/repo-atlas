@@ -173,9 +173,7 @@ fn scan_units(
                 id,
             ))
         }));
-        let mut ord_of = HashMap::<usize, usize>::with_capacity(kept_fns.len());
         for (id, &i) in kept_fns.iter().enumerate() {
-            ord_of.insert(i, id);
             index.track_trait_lines(
                 out[i]
                     .iter()
@@ -183,10 +181,11 @@ fn scan_units(
                     .map(|s| (id, s.line)),
             );
         }
+        // a function's ordinal is its place in `kept_fns`, which is sorted
         index.track_trait_lines(
             places
                 .iter()
-                .filter_map(|&(i, line)| Some((*ord_of.get(&i)?, line))),
+                .filter_map(|&(i, line)| Some((kept_fns.binary_search(&i).ok()?, line))),
         );
         if multi_files.is_empty() {
             let irs: Vec<_> = unit_irs.into_iter().map(|(_, _, ir)| ir).collect();

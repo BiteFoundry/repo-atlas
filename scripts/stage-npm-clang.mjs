@@ -82,7 +82,7 @@ function stageClangPlatform(p, { distDir, outDir, version, llvmVer, tag, tmpRoot
   fs.copyFileSync(llvmLic, path.join(pkgDir, 'LLVM-LICENSE.txt'));
   fs.writeFileSync(
     path.join(pkgDir, 'README.md'),
-    `# ${p.pkg}\n\nBundled single-pass \`libclang\` (LLVM ${llvmVer}, Atlas ABI v1) and Clang resource headers for \`${p.target}\`.\nInstalled automatically as an optional dependency of \`${SCOPE}/repo-atlas\`.\n`,
+    `# ${p.pkg}\n\nBundled single-pass \`libclang\` (LLVM ${llvmVer}, Atlas ABI v3) and Clang resource headers for \`${p.target}\`.\nInstalled automatically as an optional dependency of \`${SCOPE}/repo-atlas\`.\n`,
     'utf8'
   );
 
@@ -92,7 +92,7 @@ function stageClangPlatform(p, { distDir, outDir, version, llvmVer, tag, tmpRoot
   const manifest = {
     name: p.pkg,
     version,
-    description: `Bundled single-pass libclang (LLVM ${llvmVer}, Atlas ABI v1) for ${p.os}-${p.cpu}`,
+    description: `Bundled single-pass libclang (LLVM ${llvmVer}, Atlas ABI v3) for ${p.os}-${p.cpu}`,
     license: LICENSE_FIELD,
     os: [p.os],
     cpu: [p.cpu],

@@ -6,7 +6,7 @@ use crate::placement::{function_targets, shared_dirs};
 use crate::records::{dep_hashes, hex16, ref_index, sem_hash_of};
 use crate::report::{current_peak_rss_bytes, label_at};
 use crate::targets::{compile_config_of, top_folder};
-use crate::worker::{WorkerMeta, worker_meta_line};
+use crate::worker::{WorkerMeta, worker_meta};
 use crate::{
     Merged, Targets, comment_text, compdb, cut, doc_comment, parse, parse_proc_status_vmhwm,
 };
@@ -15,16 +15,24 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 #[test]
-fn worker_meta_line_round_trips_and_is_not_a_result() {
+fn worker_meta_frame_round_trips_and_is_not_a_result() {
     let meta = WorkerMeta {
         worker_peak_rss_bytes: 123_456_789,
     };
     let line = serde_json::to_string(&meta).unwrap();
     assert_eq!(line, r#"{"workerPeakRssBytes":123456789}"#);
-    assert_eq!(worker_meta_line(&format!("{line}\n")), Some(123_456_789));
-    assert_eq!(worker_meta_line(""), None);
-    let tu = serde_json::to_string(&Tu::default()).unwrap();
-    assert_eq!(worker_meta_line(&tu), None);
+    // [u8 2][u32 len][postcard WorkerMeta]
+    let body = postcard::to_stdvec(&meta).unwrap();
+    let mut frame = vec![2];
+    frame.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+    frame.extend_from_slice(&body);
+    assert_eq!(worker_meta(frame.as_slice()), Some(123_456_789));
+    assert_eq!(worker_meta(&b""[..]), None);
+    // a reply's tag, a result's bytes: not the end
+    frame[0] = 1;
+    assert_eq!(worker_meta(frame.as_slice()), None);
+    let tu = postcard::to_stdvec(&Tu::default()).unwrap();
+    assert_eq!(worker_meta(tu.as_slice()), None);
     let peak = parse_proc_status_vmhwm("VmPeak:\t 9 kB\nVmHWM:\t    2048 kB\n");
     assert_eq!(peak, Some(2048 * 1024));
     assert_eq!(

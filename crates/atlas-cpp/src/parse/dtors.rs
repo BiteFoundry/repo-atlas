@@ -48,7 +48,7 @@ impl<'tu> Walker<'_, 'tu> {
         });
         // a temporary destroyed at the end of its full expression here
         let prvalues: Vec<_> = (prvalues.into_iter())
-            .map(|(t, c)| (owned_class(t), c))
+            .map(|(t, c)| (self.owned_class(t), c))
             .filter(|(classes, _)| !classes.is_empty())
             .collect();
         let mut parents = HashMap::new();
@@ -61,15 +61,28 @@ impl<'tu> Walker<'_, 'tu> {
             .into_iter()
             .filter(|&(_, c)| temporary(c, &parents))
             .flat_map(|(classes, c)| classes.into_iter().map(move |class| (class, c)));
-        let owned = (vars.iter()).flat_map(|&var| {
-            let classes = var.get_type().map(owned_class).unwrap_or_default();
-            classes.into_iter().map(move |class| (class, var))
-        });
-        for (class, var) in owned.chain(handed).chain(temporaries) {
+        let owned: Vec<_> = (vars.iter())
+            .flat_map(|&var| {
+                let classes = (var.get_type()).map_or_else(Vec::new, |t| self.owned_class(t));
+                classes.into_iter().map(move |class| (class, var))
+            })
+            .collect();
+        for (class, var) in owned.into_iter().chain(handed).chain(temporaries) {
             self.collect_object_dtors(class, var, out, dead);
         }
         self.collect_handle_dtors(vars, &returned, out);
         self.collect_subobject_dtors(e, out);
+    }
+
+    /// [`owned_class`], once per class type of the unit.
+    fn owned_class(&mut self, t: clang::Type<'tu>) -> Vec<Entity<'tu>> {
+        let t = t.get_canonical_type();
+        match (t.get_declaration()).filter(|_| t.get_kind() == clang::TypeKind::Record) {
+            Some(d) => (self.cache.owned.entry(d))
+                .or_insert_with(|| owned_class(t))
+                .clone(),
+            None => owned_class(t),
+        }
     }
 
     fn collect_handle_dtors(

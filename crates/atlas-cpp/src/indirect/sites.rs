@@ -11,56 +11,84 @@ pub(super) fn site_edges(
     attribute_spawns: bool,
 ) -> (Vec<Found>, Vec<Timer>, Vec<String>, HashMap<usize, u32>) {
     let bindings = Bindings::new(tus, ix, held);
+    let held: &HashMap<String, Held> = held;
     let sites = ordered_sites(tus, ix);
     let timers_of = timer_periods(tus, ix);
+    // each site's reach on the machine's threads; counted and emitted in site order
+    let found = atlas_common::par::map(
+        sites.len(),
+        |k| sites[k].2.from.len() + sites[k].2.moved.len(),
+        |k| site_pairs(tus, ix, held, &bindings, sites[k], attribute_spawns),
+    );
     let mut edges = Vec::new();
     let mut timers: Vec<Timer> = Vec::new();
     let mut unresolved_at = Vec::new();
     let mut unresolved_by_owner: HashMap<usize, u32> = HashMap::new();
-    for &(from, unit, s) in &sites {
-        let (reach, field_dispatch) = candidates(ix, held, &bindings, (from, unit), s, tus[unit].c);
-        count_site(report, s);
-        let targets: Vec<usize> = {
-            let mut t: Vec<usize> = reach.iter().map(|r| r.0).filter(|t| *t != from).collect();
-            t.sort_unstable();
-            t.dedup();
-            t
-        };
-        if targets.is_empty() {
+    for (&(from, unit, s), (reach, pairs)) in sites.iter().zip(found) {
+        let file = tus[unit].indirect.owner(s.owner).file.as_str();
+        count_site(report, s, file);
+        let Some(pairs) = pairs else {
             unresolved(
                 s,
-                from,
+                (from, file),
                 leafy,
                 report,
                 &mut unresolved_by_owner,
                 &mut unresolved_at,
             );
             continue;
-        }
+        };
         if s.kind == SiteKind::Dyn {
             report.sites_with_targets += 1;
         }
-        let mut pairs = Vec::new();
-        // the tests' pass also gives a thread start to whoever handed in the function: a test's
-        // callback run by production's thread starter is reached from the test, not from production
-        if (s.kind == SiteKind::Dyn || (attribute_spawns && s.kind == SiteKind::Spawn))
-            && !s.in_lambda
-            && !field_dispatch
-        {
-            for v in &s.from {
-                pairs.extend(bindings.attributed(ix, held, from, unit, v));
-            }
-        }
-        if pairs.is_empty() {
-            pairs.extend(targets.into_iter().map(|t| (from, t)));
-        }
-        dedup(&mut pairs);
-        emit(s, from, &reach, pairs, &timers_of, &mut edges, &mut timers);
+        emit(
+            s,
+            (from, file),
+            &reach,
+            pairs,
+            &timers_of,
+            &mut edges,
+            &mut timers,
+        );
     }
     (edges, timers, unresolved_at, unresolved_by_owner)
 }
 
-fn count_site(report: &mut Report, s: &Site) {
+/// A site's reach, and its edges' (source, target) pairs when it reaches other functions.
+fn site_pairs(
+    tus: &[crate::parse::Tu],
+    ix: &Index,
+    held: &HashMap<String, Held>,
+    bindings: &Bindings,
+    (from, unit, s): (usize, usize, &Site),
+    attribute_spawns: bool,
+) -> (Vec<Reach>, Option<Vec<(usize, usize)>>) {
+    let (reach, field_dispatch) = candidates(ix, held, bindings, (from, unit), s, tus[unit].c);
+    let mut targets: Vec<usize> = reach.iter().map(|r| r.0).filter(|t| *t != from).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    if targets.is_empty() {
+        return (reach, None);
+    }
+    let mut pairs = Vec::new();
+    // the tests' pass also gives a thread start to whoever handed in the function: a test's
+    // callback run by production's thread starter is reached from the test, not from production
+    if (s.kind == SiteKind::Dyn || (attribute_spawns && s.kind == SiteKind::Spawn))
+        && !s.in_lambda
+        && !field_dispatch
+    {
+        for v in &s.from {
+            pairs.extend(bindings.attributed(ix, held, from, unit, v));
+        }
+    }
+    if pairs.is_empty() {
+        pairs.extend(targets.into_iter().map(|t| (from, t)));
+    }
+    dedup(&mut pairs);
+    (reach, Some(pairs))
+}
+
+fn count_site(report: &mut Report, s: &Site, file: &str) {
     match s.kind {
         SiteKind::Dyn => report.sites += 1,
         SiteKind::Spawn => report.spawns += 1,
@@ -69,7 +97,7 @@ fn count_site(report: &mut Report, s: &Site) {
     if s.inline_timer {
         report
             .inline_timers
-            .push(format!("TIMER {}:{}", s.owner.file, s.at.line));
+            .push(format!("TIMER {file}:{}", s.at.line));
     }
 }
 
@@ -94,7 +122,7 @@ fn ordered_sites<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Vec<(usize, usi
             if rejected(s, &thread_ctors) {
                 continue;
             }
-            let Some(from) = ix.owner(&s.owner, unit) else {
+            let Some(from) = ix.owner(tu.indirect.owner(s.owner), unit) else {
                 continue;
             };
             if seen.insert((from, s.at, s.kind)) {
@@ -139,7 +167,7 @@ fn candidates(
 
 fn unresolved(
     s: &Site,
-    from: usize,
+    (from, file): (usize, &str),
     leafy: &HashSet<String>,
     report: &mut Report,
     unresolved_by_owner: &mut HashMap<usize, u32>,
@@ -153,13 +181,13 @@ fn unresolved(
     if s.kind != SiteKind::Call && !(s.lambda && s.moved.is_empty()) && !leaf {
         report.unresolved += 1;
         *unresolved_by_owner.entry(from).or_insert(0) += 1;
-        unresolved_at.push(format!("{}:{} {}", s.owner.file, s.at.line, s.what));
+        unresolved_at.push(format!("{file}:{} {}", s.at.line, s.what));
     }
 }
 
 fn emit(
     s: &Site,
-    from: usize,
+    (from, file): (usize, &str),
     reach: &[Reach],
     pairs: Vec<(usize, usize)>,
     timers_of: &HashMap<usize, Option<u64>>,
@@ -197,7 +225,7 @@ fn emit(
             timers.push(Timer {
                 root: t,
                 period: *p,
-                reg: format!("{}:{}", s.owner.file, s.at.line),
+                reg: format!("{file}:{}", s.at.line),
             });
         }
     }

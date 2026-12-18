@@ -308,31 +308,34 @@ pub(super) fn dep_hashes(
     let by_id: HashMap<&str, usize> = (ids.iter().enumerate())
         .map(|(i, id)| (id.as_str(), i))
         .collect();
-    let mut callees = vec![BTreeSet::new(); merged.len()];
+    let mut out_edges: Vec<Vec<&Edge>> = vec![Vec::new(); merged.len()];
     for e in edges {
-        let Some(&from) = by_id.get(e.from.as_str()) else {
-            continue;
-        };
+        if let Some(&from) = by_id.get(e.from.as_str()) {
+            out_edges[from].push(e);
+        }
+    }
+    let callee = |e: &Edge| {
         let kind = e.kind.as_str();
-        callees[from].insert(match by_id.get(e.to.as_str()) {
+        match by_id.get(e.to.as_str()) {
             Some(&to) => {
                 let d = &merged[to].def;
                 format!("{kind}\t{}\t{}\t{}", d.usr, d.name, d.params)
             }
             None => format!("{kind}\t{}", e.to),
-        });
-    }
+        }
+    };
     let hash = |i: usize| {
+        let callees: BTreeSet<String> = out_edges[i].iter().map(|e| callee(e)).collect();
         let refs: BTreeSet<String> = (merged[i].refs.iter())
             .filter_map(|r| syms.get(r.0 as usize))
             .map(|r| format!("{}\t{}\t{}", r.kind.as_str(), r.symbol, r.sig))
             .collect();
-        let lines = callees[i].iter().map(String::as_str).chain(["--refs"]);
+        let lines = callees.iter().map(String::as_str).chain(["--refs"]);
         hex16(lines.chain(refs.iter().map(String::as_str)))
     };
     atlas_common::par::map(
         merged.len(),
-        |i| callees[i].len() + merged[i].refs.len(),
+        |i| out_edges[i].len() + merged[i].refs.len(),
         |i| graph[i].then(|| hash(i)),
     )
 }

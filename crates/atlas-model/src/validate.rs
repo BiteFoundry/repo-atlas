@@ -8,8 +8,13 @@ mod chart;
 mod fields;
 mod refs;
 mod replay;
+mod typed;
+#[cfg(test)]
+mod typed_tests;
 mod unreached;
 mod walk;
+
+pub use typed::validate_atlas;
 
 use crate::fx::FxHashMap;
 use crate::hash::body_hash;
@@ -96,7 +101,7 @@ impl Checker {
     }
 }
 
-fn addr(v: &Value) -> usize {
+fn addr<T>(v: &T) -> usize {
     std::ptr::from_ref(v) as usize
 }
 
@@ -107,10 +112,15 @@ fn is_hex16(s: &str) -> bool {
 /// Whether function record `f`'s `hash` is the body hash of its `code` (or a valid 16-hex hash
 /// when `noCode: true` stripped `code` to `""`).
 fn hash_matches(f: &Value, code: &str, no_code: bool) -> bool {
+    hash_ok(get(f, "hash").and_then(Value::as_str), code, no_code)
+}
+
+/// [`hash_matches`] of a record whose `hash` is `hash`.
+fn hash_ok(hash: Option<&str>, code: &str, no_code: bool) -> bool {
     if no_code && code.is_empty() {
-        return get(f, "hash").and_then(Value::as_str).is_some_and(is_hex16);
+        return hash.is_some_and(is_hex16);
     }
-    get(f, "hash").and_then(Value::as_str) == Some(body_hash(code).as_str())
+    hash == Some(body_hash(code).as_str())
 }
 
 /// The threads to use: one where the platform has none to give (WebAssembly).
@@ -177,7 +187,7 @@ fn hash_checks(d: &Value, base: &Value, no_code: bool) -> FxHashMap<usize, bool>
         Some(Value::String(code)) => hash_matches(f, code, no_code),
         _ => true,
     });
-    records.iter().map(|f| addr(f)).zip(ok).collect()
+    records.iter().map(|&f| addr(f)).zip(ok).collect()
 }
 
 /// Function ids by their `===` key: which are in the snapshot now (`fns`) and which were in any
@@ -317,15 +327,31 @@ fn base_commit<'a>(ck: &mut Checker, d: &'a Value) -> Option<(&'a Value, &'a str
 
 /// Record counts in the base snapshot.
 fn base_stats(d: &Value, base: &Value) -> Map<String, Value> {
-    let mut stats = Map::new();
-    let count = |v: &Value, k: &str| Value::from(items(v, k).len());
-    stats.insert("functions".into(), count(base, "functions"));
-    stats.insert("edges".into(), count(base, "edges"));
-    stats.insert("commands".into(), count(base, "commands"));
-    stats.insert("commits".into(), count(d, "commits"));
-    stats.insert("tests".into(), count(d, "tests"));
-    stats.insert("couplings".into(), count(d, "couplings"));
-    stats
+    let count = |v: &Value, k: &str| items(v, k).len();
+    stats([
+        count(base, "functions"),
+        count(base, "edges"),
+        count(base, "commands"),
+        count(d, "commits"),
+        count(d, "tests"),
+        count(d, "couplings"),
+    ])
+}
+
+/// The stats of a report: the base functions, edges and commands, then the commits, tests and
+/// couplings.
+fn stats(counts: [usize; 6]) -> Map<String, Value> {
+    let names = [
+        "functions",
+        "edges",
+        "commands",
+        "commits",
+        "tests",
+        "couplings",
+    ];
+    (names.into_iter().zip(counts))
+        .map(|(k, n)| (k.to_string(), Value::from(n)))
+        .collect()
 }
 
 /// Checks one atlas document. Never panics on malformed input.

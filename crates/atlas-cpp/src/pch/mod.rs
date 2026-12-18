@@ -2,24 +2,23 @@
 //! compatible units.
 mod cluster;
 mod prefix;
+mod store;
 mod system;
 
-use crate::parse::{Scope, Unit, clang_args_with_tail, driver, is_c};
+use crate::parse::{ParseOpts, Scope, Unit, clang_args_with_tail, driver, is_c};
 use atlas_clang_ext::LoadedPpMode;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::{borrow::Cow, fs, process::Command};
+pub(crate) use store::Store;
 use system::candidates;
 
 pub(crate) struct GroupPch<'a> {
     pub(crate) units: Cow<'a, [Unit]>,
     dir: Option<PathBuf>,
-    deps: BTreeMap<usize, Arc<[PathBuf]>>,
-    external_only: BTreeSet<usize>,
-    loaded_pp: BTreeMap<usize, LoadedPpMode>,
-    retry_on_error: BTreeSet<usize>,
+    pchs: BTreeMap<usize, Arc<Pch>>,
 }
 
 impl Drop for GroupPch<'_> {
@@ -32,20 +31,22 @@ impl Drop for GroupPch<'_> {
 
 impl GroupPch<'_> {
     pub(crate) fn includes(&self, i: usize, paths: &mut Vec<PathBuf>) {
-        if let Some(deps) = self.deps.get(&i) {
-            apply_includes(self.dir.as_ref().unwrap(), deps, paths);
+        if let Some(pch) = self.pch(i) {
+            apply_includes(&pch.dir, &pch.deps, paths);
         }
     }
+    /// Unit `i`'s PCH, if it has one.
+    pub(crate) fn pch(&self, i: usize) -> Option<&Pch> {
+        self.pchs.get(&i).map(|p| &**p)
+    }
+    #[cfg(test)]
     pub(crate) fn is_external_only(&self, i: usize) -> bool {
-        self.external_only.contains(&i)
+        self.pch(i).is_some_and(|p| p.external_only)
     }
     /// [`Pch::loaded_pp_mode`] of the unit's PCH; everything for a unit without one.
+    #[cfg(test)]
     pub(crate) fn loaded_pp_mode(&self, i: usize) -> LoadedPpMode {
-        self.loaded_pp.get(&i).copied().unwrap_or_default()
-    }
-    /// Whether parsing errors on unit `i` should trigger a plain non-PCH retry.
-    pub(crate) fn retry_on_error(&self, i: usize) -> bool {
-        self.retry_on_error.contains(&i)
+        parse_opts(self.pch(i), false).loaded_pp
     }
     fn directory(&mut self) -> Option<&Path> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -60,7 +61,8 @@ impl GroupPch<'_> {
     }
 }
 
-/// A unit's included files with its PCH: none in `temp_dir`, the PCH's inputs `deps`.
+/// A unit's included files with its PCH: none in `temp_dir` (where the PCH's main file is), the
+/// PCH's inputs `deps`.
 pub(crate) fn apply_includes(temp_dir: &Path, deps: &[PathBuf], paths: &mut Vec<PathBuf>) {
     paths.retain(|p| !p.starts_with(temp_dir));
     paths.extend_from_slice(deps);
@@ -81,8 +83,46 @@ pub(crate) struct Pch {
     /// adds every input of the PCH, so the inclusion directives of its system headers are only
     /// needed where one of them could reach a file the scope excludes.
     pub(crate) loaded_pp_mode: LoadedPpMode,
-    /// True for opt-in cluster PCHs: if a consumer TU fails or emits errors, retry without PCH.
+    /// True for opt-in cluster PCHs and stored ones: if a consumer TU fails or emits errors, retry
+    /// without PCH.
     pub(crate) retry_on_error: bool,
+    /// An input of the PCH is a file the scope excludes, which the unit's own walk does not see:
+    /// the unit wants IR as it would reading that file itself ([`crate::parse::Tu`]).
+    pub(crate) has_excluded: bool,
+    /// The PCH's content in the [`Store`]: its inputs' digests, the PCH it builds on, its
+    /// command and the program; none when it is not stored.
+    pub(crate) generation_id: Option<[u8; 32]>,
+    pub(crate) parent_generation_id: Option<[u8; 32]>,
+    /// The store's manifest that names the PCH.
+    pub(crate) manifest: Option<PathBuf>,
+}
+
+/// How a unit parses with `pch`: speculatively where the PCH asks; without IR with `skip_ir`.
+pub(crate) fn parse_opts(pch: Option<&Pch>, skip_ir: bool) -> ParseOpts {
+    ParseOpts {
+        exclude_pch: pch.is_some_and(|p| p.external_only),
+        loaded_pp: pch.map_or_else(Default::default, |p| p.loaded_pp_mode),
+        speculative: pch.is_some_and(|p| p.retry_on_error),
+        skip_ir,
+        pch_has_excluded: pch.is_some_and(|p| p.has_excluded),
+        bundle: false,
+    }
+}
+
+/// Whether a parse with `pch` is dropped for one without it: one that failed, as when the PCH
+/// does not load, or one with errors where the PCH asks ([`Pch::retry_on_error`]).
+pub(crate) fn retry(pch: Option<&Pch>, failed: bool, errors: usize) -> bool {
+    pch.is_some_and(|p| failed || (p.retry_on_error && errors > 0))
+}
+
+/// After a parse with `pch` was dropped for one without: when it `failed` and that one did not,
+/// the PCH does not load, and the store forgets it so that the next build makes it again. The
+/// PCH itself stays for whoever reads it now.
+pub(crate) fn retried(pch: Option<&Pch>, failed: bool, failed_without: bool) {
+    let manifest = pch.and_then(|p| p.manifest.as_ref());
+    if let Some(manifest) = manifest.filter(|_| failed && !failed_without) {
+        let _ = fs::remove_file(manifest);
+    }
 }
 
 /// Makes a unit's `args` (compiler first) load the PCH.
@@ -101,7 +141,8 @@ fn normalize_pch_args(args: Vec<String>) -> Option<Vec<String>> {
     let mut normalized = Vec::with_capacity(args.len());
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg.starts_with("-include") || arg.starts_with("-imacros") {
+        // forced includes go into the PCH as they come; a unit with a PCH of its own gets none
+        if arg.starts_with("-include-pch") {
             return None;
         }
         match arg.as_str() {
@@ -122,6 +163,8 @@ fn has_relative_path_arg(args: &[String]) -> bool {
         "-B",
         "-resource-dir",
         "-ivfsoverlay",
+        "-include",
+        "-imacros",
     ];
     // linker modes spelled like `-B<path>`
     let linker_mode = |a: &&String| {
@@ -159,9 +202,41 @@ fn is_in_scope(path: &Path, scope: &Scope) -> bool {
         })
 }
 
-fn search_dirs(args: &[String], cwd: &Path) -> Vec<PathBuf> {
+/// The header search environment clang reads besides its arguments: the `*_INCLUDE_PATH`
+/// variables; on Windows `INCLUDE`, `EXTERNAL_INCLUDE` and the `/external:env:` ones; on macOS
+/// `SDKROOT` without `-isysroot`. Those set, in that order.
+pub(crate) fn search_env(args: &[String]) -> Vec<(String, String)> {
+    let get = |name: &str| std::env::var(name).ok();
+    search_env_with(args, cfg!(windows), cfg!(target_os = "macos"), get)
+}
+
+fn search_env_with(
+    args: &[String],
+    windows: bool,
+    macos: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut names: Vec<&str> = vec![
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH",
+    ];
+    if windows {
+        names.extend(["INCLUDE", "EXTERNAL_INCLUDE"]);
+        names.extend(args.iter().filter_map(|a| a.strip_prefix("/external:env:")));
+    }
+    if macos && !args.iter().any(|a| a.starts_with("-isysroot")) {
+        names.push("SDKROOT");
+    }
+    let set = names.into_iter().map(|n| Some((n.to_owned(), get(n)?)));
+    set.flatten().collect()
+}
+
+fn search_dirs(args: &[String], cwd: &Path, flags: &[&str]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for flag in SEARCH {
+    for &flag in flags {
         for (i, arg) in args.iter().enumerate() {
             if arg == flag {
                 dirs.extend(args.get(i + 1).map(|p| cwd.join(p)));
@@ -173,10 +248,25 @@ fn search_dirs(args: &[String], cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// `units`, those that share a PCH made to load it (`build`).
+/// `units`, those that share a PCH made to load it ([`build_with`]).
+#[cfg(test)]
 pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
+    prepare_with(units, scope, None)
+}
+
+/// [`prepare`] with the PCHs `store` keeps, a PCH compile per core.
+pub(crate) fn prepare_with<'a>(
+    units: &'a [Unit],
+    scope: &Scope,
+    store: Option<&Store>,
+) -> GroupPch<'a> {
     let built = Mutex::new(Vec::new());
-    let mut result = build(units, scope, &|matches, pch| {
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let opts = BuildOpts {
+        permits: &Permits::new(jobs),
+        store,
+    };
+    let mut result = build_with(units, scope, &opts, &|matches, pch| {
         if let Some(pch) = pch {
             built.lock().unwrap().push((matches.to_vec(), pch));
         }
@@ -184,14 +274,7 @@ pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
     for (matches, pch) in built.into_inner().unwrap() {
         for i in matches {
             use_pch(&mut result.units.to_mut()[i].args, &pch);
-            result.deps.insert(i, pch.deps.clone());
-            if pch.external_only {
-                result.external_only.insert(i);
-            }
-            result.loaded_pp.insert(i, pch.loaded_pp_mode);
-            if pch.retry_on_error {
-                result.retry_on_error.insert(i);
-            }
+            result.pchs.insert(i, pch.clone());
         }
     }
     result
@@ -200,28 +283,36 @@ pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
 /// Takes the indices of units and the PCH that serves them, or none.
 pub(crate) type Publish<'a> = dyn Fn(&[usize], Option<Arc<Pch>>) + Sync + 'a;
 
-/// Options controlling [`build_with`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BuildOpts {
-    pub jobs: usize,
+/// The cluster plans over some units, none of them a header of the base PCH's.
+type Clusters<'a> = dyn Fn(&[usize], &BTreeSet<PathBuf>) -> Vec<cluster::ClusterPlan> + 'a;
+
+/// What [`build_with`] shares with the rest of a build.
+#[derive(Clone, Copy)]
+pub(crate) struct BuildOpts<'a> {
+    /// at most so many PCH compiles (and unit parses) at once
+    pub permits: &'a Permits,
+    /// where PCHs are kept between builds, if they are
+    pub store: Option<&'a Store>,
 }
 
-/// At most so many PCH compiles at once, across every group and cluster. A permit is held only
-/// while one PCH compiles, never while waiting on other builds.
-struct Permits {
+/// At most so many PCH compiles and parses at once, across every group and cluster. A permit is
+/// held only while one PCH compiles or one unit parses, never while waiting on other builds.
+pub(crate) struct Permits {
+    jobs: usize,
     free: Mutex<usize>,
     freed: Condvar,
 }
 
 impl Permits {
-    fn new(jobs: usize) -> Self {
+    pub(crate) fn new(jobs: usize) -> Self {
         Self {
+            jobs: jobs.max(1),
             free: Mutex::new(jobs.max(1)),
             freed: Condvar::new(),
         }
     }
 
-    fn acquire(&self) -> Permit<'_> {
+    pub(crate) fn acquire(&self) -> Permit<'_> {
         let free = self.free.lock().unwrap();
         let mut free = self.freed.wait_while(free, |n| *n == 0).unwrap();
         *free -= 1;
@@ -229,7 +320,7 @@ impl Permits {
     }
 }
 
-struct Permit<'a>(&'a Permits);
+pub(crate) struct Permit<'a>(&'a Permits);
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
@@ -238,16 +329,10 @@ impl Drop for Permit<'_> {
     }
 }
 
-/// [`build_with`] with a PCH compile per core.
-pub(crate) fn build<'a>(units: &'a [Unit], scope: &Scope, publish: &Publish) -> GroupPch<'a> {
-    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
-    build_with(units, scope, &BuildOpts { jobs }, publish)
-}
-
 /// Builds PCHs for the groups of `units` with the same command and hands each unit to `publish`
-/// once: first those in no group; then a group's as soon as their PCH is built, its others when it
-/// has built what it can. At most `opts.jobs` PCHs compile at once. The result owns the PCHs'
-/// folder.
+/// once: first those in no group; then a group's as soon as no PCH they wait for can take them.
+/// With a store, a unit alone in its group takes a stored PCH that fits it, and the PCHs built are
+/// kept. The result owns the PCHs' temporary folder.
 pub(crate) fn build_with<'a>(
     units: &'a [Unit],
     scope: &Scope,
@@ -257,10 +342,7 @@ pub(crate) fn build_with<'a>(
     let mut result = GroupPch {
         units: Cow::Borrowed(units),
         dir: None,
-        deps: BTreeMap::new(),
-        external_only: BTreeSet::new(),
-        loaded_pp: BTreeMap::new(),
-        retry_on_error: BTreeSet::new(),
+        pchs: BTreeMap::new(),
     };
     let atlas_ext = crate::libclang::resolved_library_path()
         .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
@@ -287,7 +369,8 @@ pub(crate) fn build_with<'a>(
     }
     let mut groups: Vec<_> = groups
         .into_iter()
-        .filter(|(_, indices)| indices.len() >= 2)
+        // the store may hold a PCH for a unit alone
+        .filter(|(_, indices)| indices.len() >= 2 || opts.store.is_some())
         .collect();
     if !groups.is_empty() && result.directory().is_none() {
         groups.clear();
@@ -299,23 +382,24 @@ pub(crate) fn build_with<'a>(
         return result;
     };
     let atlas_ext_ref = atlas_ext.as_deref();
-    let permits = Permits::new(opts.jobs);
-    let permits = &permits;
+    let permits = opts.permits;
     // the groups build at once, a run of them per job
-    let per = groups.len().div_ceil(opts.jobs.max(1));
+    let per = groups.len().div_ceil(permits.jobs);
     std::thread::scope(|s| {
         for run in groups.chunks(per) {
             s.spawn(move || {
                 for ((c_mode, cwd, args), indices) in run {
+                    let cwd = cwd.unwrap_or(&units[indices[0]].dir);
                     let group = Group {
                         dir,
-                        cwd: cwd.unwrap_or(&units[indices[0]].dir),
+                        cwd,
                         args,
                         compiler: compiler(*c_mode),
                         atlas_ext: atlas_ext_ref,
                         c_mode: *c_mode,
                         scope,
                         permits,
+                        store: opts.store.map(|s| (s, s.group(*c_mode, cwd, args))),
                     };
                     group.prepare_group(units, indices, publish);
                 }
@@ -350,6 +434,86 @@ fn select_headers(eligible: &[(usize, BTreeSet<String>)]) -> (BTreeSet<String>, 
     (headers, matches)
 }
 
+/// One group's units while its passes run: those not handed on yet, and where they go.
+struct Lot<'l> {
+    units: &'l [Unit],
+    /// the group's first unit, which names its PCHs' files
+    first: usize,
+    dirs: Vec<PathBuf>,
+    /// the `-I` folders, where `<x.h>` finds a project header
+    angled: Vec<PathBuf>,
+    rest: Mutex<BTreeSet<usize>>,
+    publish: &'l Publish<'l>,
+}
+
+impl Lot<'_> {
+    fn left(&self) -> Vec<usize> {
+        self.rest.lock().unwrap().iter().copied().collect()
+    }
+
+    /// Takes those of `matches` still left and hands them on with `pch`.
+    fn take(&self, matches: &[usize], pch: Option<Arc<Pch>>) {
+        let taken: Vec<usize> = {
+            let mut rest = self.rest.lock().unwrap();
+            matches.iter().copied().filter(|i| rest.remove(i)).collect()
+        };
+        (self.publish)(&taken, pch);
+    }
+}
+
+fn without(units: Vec<usize>, set: &BTreeSet<usize>) -> Vec<usize> {
+    units.into_iter().filter(|i| !set.contains(i)).collect()
+}
+
+/// The units `plans` serve.
+fn covering<'p>(plans: impl Iterator<Item = &'p cluster::ClusterPlan>) -> BTreeSet<usize> {
+    plans.flat_map(|p| p.matches.iter().copied()).collect()
+}
+
+/// What a pass builds: whether project headers may be in it, whether its units retry without it
+/// on an error, and the PCH it builds on.
+#[derive(Clone, Copy)]
+struct Kind<'p> {
+    allow_project: bool,
+    retry_on_error: bool,
+    parent: Option<&'p Pch>,
+}
+
+const PREFIX: Kind = Kind {
+    allow_project: true,
+    retry_on_error: false,
+    parent: None,
+};
+const SYSTEM: Kind = Kind {
+    allow_project: false,
+    retry_on_error: false,
+    parent: None,
+};
+const CLUSTER: Kind = Kind {
+    allow_project: true,
+    retry_on_error: true,
+    parent: None,
+};
+
+impl Kind<'_> {
+    /// What the store files it under: `p` a leading prefix, `s` system headers, `c` a cluster.
+    fn letter(self) -> char {
+        match (self.retry_on_error, self.allow_project) {
+            (true, _) => 'c',
+            (false, true) => 'p',
+            (false, false) => 's',
+        }
+    }
+}
+
+/// A PCH compiled: its path, the folder of its main file, its `-resource-dir` and its inputs.
+struct Built {
+    path: PathBuf,
+    dir: PathBuf,
+    resource: Option<String>,
+    deps: Arc<[PathBuf]>,
+}
+
 struct Group<'a> {
     dir: &'a Path,
     cwd: &'a Path,
@@ -359,134 +523,266 @@ struct Group<'a> {
     c_mode: bool,
     scope: &'a Scope,
     permits: &'a Permits,
-}
-
-/// Takes those of `matches` still in `rest` out of it and hands them to `publish` with `pch`.
-fn take(rest: &Mutex<BTreeSet<usize>>, matches: &[usize], pch: Pch, publish: &Publish) {
-    let taken: Vec<usize> = {
-        let mut rest = rest.lock().unwrap();
-        matches.iter().copied().filter(|i| rest.remove(i)).collect()
-    };
-    publish(&taken, Some(Arc::new(pch)));
+    /// the store, and the key of the group's command in it
+    store: Option<(&'a Store, String)>,
 }
 
 impl Group<'_> {
-    /// A group's passes in order: exact leading prefix (verbatim or recursive), optional
-    /// `--fast-pch` clusters built in parallel, then common system headers.
-    /// Each unit goes to the first pass that takes it, and so to `publish` once.
+    /// A group's passes: leading prefixes, each the base of `--fast-pch` clusters chained on it,
+    /// unless clusters alone cover more units; clusters over the units left, built at once; then
+    /// common system headers. A unit goes to `publish` once, as soon as no PCH it waits for can
+    /// take it: the units in no cluster go on while the clusters build.
     fn prepare_group(&self, units: &[Unit], indices: &[usize], publish: &Publish) {
-        let rest = Mutex::new(indices.iter().copied().collect::<BTreeSet<_>>());
-        let left = || rest.lock().unwrap().iter().copied().collect::<Vec<_>>();
-        let dirs = search_dirs(self.args, self.cwd);
-        if let Some(found) = prefix::select_leading_prefix(units, indices, &dirs, self.scope)
-            && let Some(pch) = self.build_pass(indices[0], "p", found.text, true, false)
-        {
-            let valid = prefix::filter_safe_wrappers(
-                &found.matches,
-                &found.wrappers,
-                &pch.deps,
-                self.scope,
-            );
-            if valid.len() >= 2 {
-                take(&rest, &valid, pch, publish);
-            }
+        let lot = &Lot {
+            units,
+            first: indices[0],
+            dirs: search_dirs(self.args, self.cwd, &SEARCH),
+            angled: search_dirs(self.args, self.cwd, &["-I"]),
+            rest: Mutex::new(indices.iter().copied().collect()),
+            publish,
+        };
+        if indices.len() < 2 {
+            let pch = self.stored_for(lot, indices[0]).map(Arc::new);
+            return publish(indices, pch);
         }
         let cluster_ok = self.scope.fast_pch
             && (self.scope.no_ir || self.atlas_ext.is_none_or(|e| e.supports_pch_ir_fix()));
-        if cluster_ok {
-            let plans = cluster::select_clusters(units, &left(), &dirs, self.args, self.scope);
-            self.build_clusters_parallel(indices[0], &plans, &rest, publish);
+        let clusters = |of: &[usize], base: &BTreeSet<PathBuf>| {
+            if !cluster_ok {
+                return Vec::new();
+            }
+            cluster::select_clusters(units, of, &lot.dirs, self.args, self.scope, base)
+        };
+        let mut plans = clusters(indices, &BTreeSet::new());
+        let scope = self.scope;
+        let found = prefix::select_leading_prefix(units, indices, &lot.dirs, &lot.angled, scope);
+        let mut chained = Vec::new();
+        if found
+            .as_ref()
+            .is_some_and(|p| p.matches.len() >= covering(plans.iter()).len())
+        {
+            chained = self.prefix_passes(lot, found, &clusters);
+            let waiting = covering(chained.iter().map(|(_, p)| p));
+            plans = clusters(&without(lot.left(), &waiting), &BTreeSet::new());
         }
+        let pending = covering(chained.iter().map(|(_, p)| p).chain(&plans));
+        let chained = chained.into_iter().map(|(base, p)| (Some(base), p));
+        let plans = chained.chain(plans.into_iter().map(|p| (None, p)));
+        std::thread::scope(|s| {
+            for (idx, (base, plan)) in plans.enumerate() {
+                s.spawn(move || {
+                    let kind = Kind {
+                        parent: base.as_deref(),
+                        ..CLUSTER
+                    };
+                    let pch = self.build_pass(lot.first, &format!("c{idx}"), plan.text, kind);
+                    // the units of a chained cluster that failed keep their base
+                    lot.take(&plan.matches, pch.map(Arc::new).or(base));
+                });
+            }
+            self.system_passes(lot, &without(lot.left(), &pending), "");
+        });
+        // the units of the clusters that failed
+        self.system_passes(lot, &lot.left(), "f");
+    }
+
+    /// Leading prefix PCHs over the units left, again while one takes two units or more; with
+    /// each, the clusters `clusters` finds among its units to chain on it, whose units wait.
+    fn prefix_passes(
+        &self,
+        lot: &Lot,
+        mut found: Option<prefix::PrefixMatch>,
+        clusters: &Clusters<'_>,
+    ) -> Vec<(Arc<Pch>, cluster::ClusterPlan)> {
+        let (mut chained, mut waiting) = (Vec::new(), BTreeSet::new());
+        let mut pass = 0;
+        while let Some(m) = found.take() {
+            let name = if pass == 0 {
+                "p".to_owned()
+            } else {
+                format!("p{pass}")
+            };
+            pass += 1;
+            let Some(pch) = self.build_pass(lot.first, &name, m.text, PREFIX) else {
+                break;
+            };
+            let valid =
+                prefix::filter_safe_wrappers(&m.matches, &m.wrappers, &pch.deps, self.scope);
+            if valid.len() < 2 {
+                break;
+            }
+            let pch = Arc::new(pch);
+            let base = pch.deps.iter().map(|p| self.scope.normalize(p)).collect();
+            let plans = clusters(&valid, &base);
+            waiting.extend(covering(plans.iter()));
+            lot.take(&without(valid, &waiting), Some(pch.clone()));
+            chained.extend(plans.into_iter().map(|p| (pch.clone(), p)));
+            let left = without(lot.left(), &waiting);
+            found =
+                prefix::select_leading_prefix(lot.units, &left, &lot.dirs, &lot.angled, self.scope);
+        }
+        chained
+    }
+
+    /// Common system headers of the units `of`: a pass, then one over those it left; a PCH that
+    /// fails ends the passes. Then hands on those of `of` still left.
+    fn system_passes(&self, lot: &Lot, of: &[usize], tag: &str) {
         let mut seen = HashMap::new();
-        let mut eligible: Vec<_> = left()
-            .into_iter()
-            .filter_map(|i| Some((i, candidates(&units[i].file, &dirs, &mut seen, self.scope)?)))
+        let mut eligible: Vec<_> = of
+            .iter()
+            .filter_map(|&i| {
+                let headers = candidates(&lot.units[i].file, &lot.dirs, &mut seen, self.scope)?;
+                Some((i, headers))
+            })
             .collect();
         for pass in 0..2 {
             let (headers, matches) = select_headers(&eligible);
             if matches.is_empty() {
                 break;
             }
-
             let text = headers
                 .into_iter()
                 .map(|h| format!("#include <{h}>\n"))
                 .collect();
-            let Some(pch) = self.build_pass(indices[0], &pass.to_string(), text, false, false)
-            else {
+            let name = format!("{tag}{pass}");
+            let Some(pch) = self.build_pass(lot.first, &name, text, SYSTEM) else {
                 break;
             };
             eligible.retain(|(i, _)| matches.binary_search(i).is_err());
-            take(&rest, &matches, pch, publish);
+            lot.take(&matches, Some(Arc::new(pch)));
         }
-        publish(&left(), None);
+        lot.take(of, None);
     }
 
-    /// Builds the cluster PCHs at once (as permits allow); each takes its units when built.
-    fn build_clusters_parallel(
-        &self,
-        first: usize,
-        plans: &[cluster::ClusterPlan],
-        rest: &Mutex<BTreeSet<usize>>,
-        publish: &Publish,
-    ) {
-        std::thread::scope(|s| {
-            for (idx, plan) in plans.iter().enumerate() {
-                s.spawn(move || {
-                    let text = plan.text.clone();
-                    if let Some(pch) = self.build_pass(first, &format!("c{idx}"), text, true, true)
-                    {
-                        take(rest, &plan.matches, pch, publish);
-                    }
-                });
-            }
-        });
+    /// A stored PCH for unit `i`, alone in its group, which builds none: the largest whose text
+    /// the unit's leading includes start with (a prefix) or whose headers it includes (system).
+    fn stored_for(&self, lot: &Lot, i: usize) -> Option<Pch> {
+        let (store, group) = self.store.as_ref()?;
+        let system = candidates(
+            &lot.units[i].file,
+            &lot.dirs,
+            &mut HashMap::new(),
+            self.scope,
+        );
+        let fits = |kind: char, text: &str| match kind {
+            'p' => prefix::leads_with(lot.units, i, text, &lot.dirs, self.scope),
+            's' => system.as_ref().is_some_and(|have| {
+                (text.lines())
+                    .filter_map(|l| l.strip_prefix("#include <")?.strip_suffix('>'))
+                    .all(|h| have.contains(h))
+            }),
+            _ => false,
+        };
+        // what it serves is not what this unit would get from a PCH of its own
+        self.stored(store.find(group, fits)?, true)
     }
 
-    fn build_pass(
-        &self,
-        first: usize,
-        pass: &str,
-        text: String,
-        allow_project: bool,
-        retry_on_error: bool,
-    ) -> Option<Pch> {
+    /// The stored PCH `hit` names; with `retry_on_error`, its units retry without it on an error.
+    fn stored(&self, hit: store::Hit, retry_on_error: bool) -> Option<Pch> {
+        let kind = Kind {
+            allow_project: hit.kind != 's',
+            retry_on_error,
+            parent: None,
+        };
+        let mut pch = self.finish_pch(hit.built, kind)?;
+        pch.generation_id = Some(hit.generation);
+        pch.parent_generation_id = hit.parent;
+        pch.manifest = Some(hit.manifest);
+        Some(pch)
+    }
+
+    /// The PCH of `text`: the store's when it keeps one whose inputs still have their content,
+    /// else compiled (on `kind.parent`) and kept there.
+    fn build_pass(&self, first: usize, pass: &str, text: String, kind: Kind) -> Option<Pch> {
+        let parent = kind.parent.map(|p| p.generation_id);
+        // a PCH on one the store does not keep is not kept either
+        let entry = (self.store.as_ref())
+            .filter(|_| parent.is_none_or(|g| g.is_some()))
+            .map(|(store, group)| {
+                store.entry(group, kind.letter(), text.clone(), parent.flatten())
+            });
+        if let Some(hit) = entry.as_ref().and_then(store::Entry::load) {
+            return self.stored(hit, kind.retry_on_error);
+        }
         let _permit = self.permits.acquire();
         let (ext, lang) = if self.c_mode {
             ("h", "c-header")
         } else {
             ("hpp", "c++-header")
         };
-        let hpp = self.dir.join(format!("group_{first}_{pass}.{ext}"));
-        let pch = hpp.with_extension("pch");
-
-        fs::write(&hpp, text).ok()?;
-        // the templates the headers use are instantiated once, in the PCH, where the compiler can
-        const INSTANTIATE: &str = "-fpch-instantiate-templates";
-        if let Some(atlas) = self.atlas_ext {
-            return self.build_pass_in_process(
-                atlas,
-                lang,
-                &hpp,
-                &pch,
-                allow_project,
-                retry_on_error,
-                INSTANTIATE,
-            );
+        let pch = self.dir.join(format!("group_{first}_{pass}.pch"));
+        let hpp = match &entry {
+            Some(entry) => entry.header(ext)?,
+            None => {
+                let hpp = pch.with_extension(ext);
+                fs::write(&hpp, text).ok()?;
+                hpp
+            }
+        };
+        let extra = self.chain_args(kind.parent, entry.is_some());
+        let mut built = match self.atlas_ext {
+            Some(atlas) => self.compile_in_process(atlas, lang, &hpp, &pch, &extra, kind)?,
+            None => self.compile(lang, &hpp, &pch, &extra, kind.allow_project)?,
+        };
+        if let Some(parent) = kind.parent {
+            let all: BTreeSet<_> = parent
+                .deps
+                .iter()
+                .chain(built.deps.iter())
+                .cloned()
+                .collect();
+            built.deps = all.into_iter().collect();
         }
+        let mut pch = self.finish_pch(built, kind)?;
+        if let Some(entry) = entry {
+            entry.save(&mut pch);
+        }
+        Some(pch)
+    }
+
+    /// The arguments that chain a PCH on `parent`, by its stored path when the store keeps it;
+    /// for a PCH the store keeps (`stored`), its inputs are checked by their digests, not their
+    /// times.
+    fn chain_args(&self, parent: Option<&Pch>, stored: bool) -> Vec<String> {
+        let mut extra = Vec::new();
+        if let Some(parent) = parent {
+            let path = match (parent.generation_id, &self.store) {
+                (Some(g), Some((store, _))) => store.pch_path(&g),
+                _ => parent.path.clone(),
+            };
+            extra.extend(["-include-pch".into(), path.to_string_lossy().into_owned()]);
+        }
+        if stored {
+            extra.extend(["-Xclang", "-fno-pch-timestamp"].map(String::from));
+        }
+        extra
+    }
+
+    /// `hpp` compiled to `pch` by the driver with the group's command and `extra`; with
+    /// `allow_project` false, none when a project header is in it.
+    fn compile(
+        &self,
+        lang: &str,
+        hpp: &Path,
+        pch: &Path,
+        extra: &[String],
+        allow_project: bool,
+    ) -> Option<Built> {
         let compiler = self.compiler?;
+        let depfile = pch.with_extension("d");
         let compile = |instantiate: bool| {
             Command::new(compiler)
                 .current_dir(self.cwd)
                 .args(self.args)
+                .args(extra)
                 .args(instantiate.then_some(INSTANTIATE))
                 .args(["-MMD", "-MP", "-MF"])
-                .arg(hpp.with_extension("d"))
+                .arg(&depfile)
                 .args(["-Xclang", "-detailed-preprocessing-record"])
                 .args(["-x", lang])
-                .arg(&hpp)
+                .arg(hpp)
                 .args(["-Wno-error", "-o"])
-                .arg(&pch)
+                .arg(pch)
                 .output()
         };
         let compiled = match compile(!self.c_mode) {
@@ -500,15 +796,15 @@ impl Group<'_> {
             }
             other => other,
         };
+        let dir = hpp.parent()?;
         // -MP exposes project headers. The PCH input table includes nested system headers
         // skipped by libclang's per-TU inclusion walk.
         if compiled.is_ok_and(|out| out.status.success())
             && (allow_project
-                || fs::read_to_string(hpp.with_extension("d"))
-                    .is_ok_and(|d| !d.lines().any(|l| l.ends_with(':'))))
+                || fs::read_to_string(&depfile).is_ok_and(|d| !d.lines().any(|l| l.ends_with(':'))))
             && let Ok(info) = Command::new(compiler)
                 .arg("-module-file-info")
-                .arg(&pch)
+                .arg(pch)
                 .output()
             && info.status.success()
         {
@@ -522,30 +818,36 @@ impl Group<'_> {
             let inputs = fields.filter_map(|l| l.strip_prefix("Input file: "));
             let deps: Arc<[PathBuf]> = inputs
                 .map(|p| PathBuf::from(p.strip_suffix(" [System]").unwrap_or(p)))
-                .filter(|p| !p.starts_with(self.dir))
+                .filter(|p| !p.starts_with(dir))
                 .collect();
-            self.finish_pch(pch, resource, deps, allow_project, retry_on_error)
+            let (path, dir) = (pch.to_path_buf(), dir.to_path_buf());
+            Some(Built {
+                path,
+                dir,
+                resource,
+                deps,
+            })
         } else {
             None
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_pass_in_process(
+    /// [`Self::compile`] by `libatlas_clang`.
+    fn compile_in_process(
         &self,
         atlas: &atlas_clang_ext::AtlasClangExt,
         lang: &str,
         hpp: &Path,
         pch: &Path,
-        allow_project: bool,
-        retry_on_error: bool,
-        instantiate: &str,
-    ) -> Option<Pch> {
-        let mut args = Vec::with_capacity(self.args.len() + 10);
+        extra: &[String],
+        kind: Kind,
+    ) -> Option<Built> {
+        let mut args = Vec::with_capacity(self.args.len() + extra.len() + 10);
         args.push(if self.c_mode { "clang" } else { "clang++" }.to_owned());
         args.extend(self.args.iter().cloned());
+        args.extend(extra.iter().cloned());
         if !self.c_mode {
-            args.push(instantiate.to_owned());
+            args.push(INSTANTIATE.to_owned());
         }
         args.extend([
             "-Xclang".into(),
@@ -557,29 +859,28 @@ impl Group<'_> {
             "-o".into(),
             pch.to_string_lossy().into_owned(),
         ]);
+        let dir = hpp.parent()?;
         let built = atlas
-            .build_pch(&args, self.cwd, allow_project, self.dir)
+            .build_pch(&args, self.cwd, kind.allow_project, dir)
             .ok()?;
-        self.finish_pch(
-            pch.to_path_buf(),
-            built.resource,
-            built.deps.into(),
-            allow_project,
-            retry_on_error,
-        )
+        Some(Built {
+            path: pch.to_path_buf(),
+            dir: dir.to_path_buf(),
+            resource: built.resource,
+            deps: built.deps.into(),
+        })
     }
 
-    fn finish_pch(
-        &self,
-        path: PathBuf,
-        resource: Option<String>,
-        deps: Arc<[PathBuf]>,
-        allow_project: bool,
-        retry_on_error: bool,
-    ) -> Option<Pch> {
+    fn finish_pch(&self, built: Built, kind: Kind) -> Option<Pch> {
+        let Built {
+            path,
+            dir,
+            resource,
+            deps,
+        } = built;
         if c_system_pch_triggers_msvc_intrin_tax(
             self.c_mode,
-            allow_project,
+            kind.allow_project,
             self.args,
             self.scope,
             resource.as_deref(),
@@ -588,14 +889,14 @@ impl Group<'_> {
             return None;
         }
         let any_in_scope = deps.iter().any(|p| is_in_scope(p, self.scope));
-        let has_excluded_dep = any_in_scope
+        let has_excluded = any_in_scope
             && deps.iter().any(|p| {
                 crate::paths::relative_to(&self.scope.root, p)
                     .is_some_and(|rel| self.scope.excluded(&rel))
             });
         let loaded_pp_mode = if !any_in_scope {
             LoadedPpMode::SkipAll
-        } else if !has_excluded_dep {
+        } else if !has_excluded {
             LoadedPpMode::SkipSystem
         } else {
             LoadedPpMode::Full
@@ -603,16 +904,23 @@ impl Group<'_> {
         Some(Pch {
             resource,
             path,
-            dir: self.dir.to_owned(),
+            dir,
             // Only C PCHs use excludeDeclarationsFromPCH: in C++, libclang switches to
             // ASTUnit::TopLevelDecls, which surfaces implicit template instantiations.
             external_only: self.c_mode && !any_in_scope,
             loaded_pp_mode,
-            retry_on_error,
+            retry_on_error: kind.retry_on_error,
+            has_excluded,
+            generation_id: None,
+            parent_generation_id: None,
+            manifest: None,
             deps,
         })
     }
 }
+
+/// The templates the headers use are instantiated once, in the PCH, where the compiler can.
+const INSTANTIATE: &str = "-fpch-instantiate-templates";
 
 fn c_system_pch_triggers_msvc_intrin_tax(
     c_mode: bool,

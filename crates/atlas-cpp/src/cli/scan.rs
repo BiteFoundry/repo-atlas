@@ -508,8 +508,11 @@ impl<'tu> Scan<'_, 'tu> {
                 continue;
             }
             if let Some(w) = self.word_of(a) {
+                if self.out.owners.is_empty() {
+                    self.out.owners.push(self.func.clone());
+                }
                 self.out.calls.push(WordCall {
-                    func: self.func.clone(),
+                    func: 0,
                     callee: callee.clone(),
                     arg: u32::try_from(i).unwrap_or(u32::MAX),
                     word: w,

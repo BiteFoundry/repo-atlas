@@ -12,15 +12,15 @@ pub struct UnitIr {
     pub(super) file: PathBuf,
     pub(super) definitions: Vec<RawDefinition>,
     pub(super) vtable: HashSet<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub(super) cpp_tables: HashMap<String, Vec<String>>,
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    #[serde(default)]
     pub(super) dead_cleanups: HashSet<usize>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub(super) rust_tables: HashMap<String, Vec<String>>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub(super) table_args: HashMap<usize, Vec<String>>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub(super) generic_subprograms: HashMap<u32, u32>,
     pub(super) metadata: Metadata,
     pub(super) ssa: usize,
@@ -66,10 +66,13 @@ pub(super) struct Metadata {
     pub(super) unit: Option<u32>,
     pub(super) subprograms: Vec<(u32, Option<u32>, u32, String)>,
     pub(super) scopes: HashMap<u32, u32>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub(super) scope_files: HashMap<u32, u32>,
     pub(super) locations: HashMap<u32, Location>,
 }
+
+/// A subprogram's id, file, line and name.
+type Subprogram = (u32, Option<u32>, u32, String);
 
 // LLVM prints escaped UTF-8 bytes and doubled backslashes in quoted fields.
 fn llvm_string(s: &str) -> String {
@@ -459,27 +462,8 @@ impl Parser {
 
     fn subprogram(&mut self, id: u32, fields: &str, file: Option<u32>) {
         let name = text(fields, "name: ").unwrap_or_default();
-        if !self.cpp
-            && name.contains('<')
-            && let Some(file) = file
-        {
-            self.unit.generic_subprograms.insert(id, file);
-        }
-        let name = if self.cpp {
-            cpp_short_name(&name)
-        } else {
-            name.split('<')
-                .next()
-                .unwrap_or(&name)
-                .trim_end_matches("::")
-        };
         let line = field(fields, ", line: ").and_then(number).unwrap_or(0);
-        self.unit.metadata.subprograms.push((
-            id,
-            file,
-            line,
-            name.trim_start_matches("r#").to_owned(),
-        ));
+        push_subprogram(&mut self.unit, self.cpp, (id, file, line, name));
     }
 
     fn finish(self) -> UnitIr {
@@ -519,6 +503,26 @@ fn table_args(tables: &mut HashMap<usize, Vec<String>>, line_no: usize, args: &s
             tables.push(table.into());
         }
     }
+}
+
+/// Adds a subprogram under the short name the debug index looks up.
+fn push_subprogram(unit: &mut UnitIr, cpp: bool, (id, file, line, name): Subprogram) {
+    if !cpp
+        && name.contains('<')
+        && let Some(file) = file
+    {
+        unit.generic_subprograms.insert(id, file);
+    }
+    let short = if cpp {
+        cpp_short_name(&name)
+    } else {
+        name.split('<')
+            .next()
+            .unwrap_or(&name)
+            .trim_end_matches("::")
+    };
+    let short = short.trim_start_matches("r#").to_owned();
+    unit.metadata.subprograms.push((id, file, line, short));
 }
 
 fn normalized_root(root: &Path) -> io::Result<String> {
@@ -577,23 +581,190 @@ pub fn parse_unit_ir_json(json: &str, root: &Path) -> io::Result<UnitIr> {
     let root = normalized_root(root)?;
     let raw: RawJsonUnitIr = serde_json::from_str(json)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("unit ir json: {e}")))?;
+    Ok(normalize_raw(raw, &root, Lang::Cpp))
+}
+
+/// Parses `AIR1`, the binary `UnitIr` of `libatlas_clang` (`atlas_clang_emit_active_ir_bin`),
+/// into what [`parse_unit_ir_json`] makes of the same unit's JSON.
+pub fn parse_air1(bytes: &[u8], root: &Path, lang: Lang) -> io::Result<UnitIr> {
+    let root = normalized_root(root)?;
+    Ok(normalize_raw(read_air1(bytes)?, &root, lang))
+}
+
+fn invalid_air1(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("AIR1: {what}"))
+}
+
+/// A little-endian `AIR1` payload after its magic; strings are indexes into `strings`.
+struct Air1<'a> {
+    bytes: &'a [u8],
+    strings: Vec<String>,
+}
+
+impl<'a> Air1<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let Some((head, rest)) = self.bytes.split_at_checked(n) else {
+            return Err(invalid_air1("truncated"));
+        };
+        self.bytes = rest;
+        Ok(head)
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        let mut le = [0; 4];
+        le.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(le))
+    }
+
+    fn index(&mut self) -> io::Result<usize> {
+        Ok(self.u32()? as usize)
+    }
+
+    /// u32::MAX is absent.
+    fn opt(&mut self) -> io::Result<Option<u32>> {
+        Ok(Some(self.u32()?).filter(|v| *v != u32::MAX))
+    }
+
+    fn string(&mut self) -> io::Result<String> {
+        let i = self.index()?;
+        self.strings
+            .get(i)
+            .cloned()
+            .ok_or_else(|| invalid_air1("string index out of range"))
+    }
+
+    fn opt_string(&mut self) -> io::Result<Option<String>> {
+        match self.opt()? {
+            Some(i) => self
+                .strings
+                .get(i as usize)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| invalid_air1("string index out of range")),
+            None => Ok(None),
+        }
+    }
+
+    /// A u32 count, then that many items; read one by one, so a bad count ends as truncated.
+    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> io::Result<T>) -> io::Result<Vec<T>> {
+        let n = self.index()?;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(item(self)?);
+        }
+        Ok(out)
+    }
+
+    fn pairs(&mut self) -> io::Result<HashMap<u32, u32>> {
+        Ok(self
+            .list(|r| Ok((r.u32()?, r.u32()?)))?
+            .into_iter()
+            .collect())
+    }
+}
+
+impl Air1<'_> {
+    fn call(&mut self) -> io::Result<RawCall> {
+        Ok(RawCall {
+            symbol: self.opt_string()?,
+            debug: self.opt()?,
+            line: self.index()?,
+        })
+    }
+
+    fn definition(&mut self) -> io::Result<RawDefinition> {
+        Ok(RawDefinition {
+            symbol: self.string()?,
+            local: self.take(1)?[0] != 0,
+            debug: self.opt()?,
+            calls: self.list(Self::call)?,
+        })
+    }
+
+    fn table(&mut self) -> io::Result<(String, Vec<String>)> {
+        Ok((self.string()?, self.list(Self::string)?))
+    }
+
+    fn file(&mut self) -> io::Result<RawJsonFile> {
+        Ok(RawJsonFile {
+            id: self.u32()?,
+            filename: self.string()?,
+            directory: self.string()?,
+        })
+    }
+
+    fn subprogram(&mut self) -> io::Result<Subprogram> {
+        Ok((self.u32()?, self.opt()?, self.u32()?, self.string()?))
+    }
+
+    fn location(&mut self) -> io::Result<(u32, Location)> {
+        let id = self.u32()?;
+        let location = Location {
+            scope: self.u32()?,
+            parent: self.opt()?,
+            line: self.u32()?,
+        };
+        Ok((id, location))
+    }
+
+    fn metadata(&mut self) -> io::Result<RawJsonMeta> {
+        Ok(RawJsonMeta {
+            files: self.list(Self::file)?,
+            unit: self.opt()?,
+            subprograms: self.list(Self::subprogram)?,
+            scopes: self.pairs()?,
+            scope_files: self.pairs()?,
+            locations: self.list(Self::location)?.into_iter().collect(),
+        })
+    }
+}
+
+/// `[4B "AIR1"][u32 str_count][(u32 len, bytes)...][definitions][cpp_tables][dead_cleanups]
+/// [metadata][u64 ssa]`, laid out as `UnitIrEmitter.cpp` writes it.
+fn read_air1(bytes: &[u8]) -> io::Result<RawJsonUnitIr> {
+    let mut r = Air1 {
+        bytes: bytes
+            .strip_prefix(b"AIR1")
+            .ok_or_else(|| invalid_air1("bad magic"))?,
+        strings: Vec::new(),
+    };
+    r.strings = r.list(|r| {
+        let len = r.index()?;
+        Ok(String::from_utf8_lossy(r.take(len)?).into_owned())
+    })?;
+    let definitions = r.list(Air1::definition)?;
+    let cpp_tables = r.list(Air1::table)?.into_iter().collect();
+    let dead_cleanups = r.list(Air1::index)?.into_iter().collect();
+    let metadata = r.metadata()?;
+    let mut ssa = [0; 8];
+    ssa.copy_from_slice(r.take(8)?);
+    if !r.bytes.is_empty() {
+        return Err(invalid_air1("trailing bytes"));
+    }
+    Ok(RawJsonUnitIr {
+        definitions,
+        vtable: HashSet::new(),
+        cpp_tables,
+        dead_cleanups,
+        metadata,
+        ssa: u64::from_le_bytes(ssa) as usize,
+    })
+}
+
+/// Debug paths relative to root, short subprogram names and, for C++, the table slots among
+/// the vtable methods, as [`parse_unit_ir`] makes them.
+fn normalize_raw(raw: RawJsonUnitIr, root: &str, lang: Lang) -> UnitIr {
+    let cpp = lang == Lang::Cpp;
     let mut files = HashMap::with_capacity(raw.metadata.files.len());
     for f in raw.metadata.files {
-        if let Some(rel) = relative_file_parts(&f.filename, &f.directory, &root) {
+        if let Some(rel) = relative_file_parts(&f.filename, &f.directory, root) {
             files.insert(f.id, rel);
         }
     }
-    let subprograms = raw
-        .metadata
-        .subprograms
-        .into_iter()
-        .map(|(id, file, line, name)| {
-            let short = cpp_short_name(&name).trim_start_matches("r#").to_owned();
-            (id, file, line, short)
-        })
-        .collect();
     let mut vtable = raw.vtable;
-    vtable.extend(raw.cpp_tables.values().flatten().cloned());
+    if cpp {
+        vtable.extend(raw.cpp_tables.values().flatten().cloned());
+    }
     let mut unit = UnitIr {
         file: PathBuf::new(),
         definitions: raw.definitions,
@@ -606,40 +777,46 @@ pub fn parse_unit_ir_json(json: &str, root: &Path) -> io::Result<UnitIr> {
         metadata: Metadata {
             files,
             unit: raw.metadata.unit,
-            subprograms,
+            subprograms: Vec::with_capacity(raw.metadata.subprograms.len()),
             scopes: raw.metadata.scopes,
             scope_files: raw.metadata.scope_files,
             locations: raw.metadata.locations,
         },
         ssa: raw.ssa,
     };
+    for subprogram in raw.metadata.subprograms {
+        push_subprogram(&mut unit, cpp, subprogram);
+    }
     if unit
         .metadata
         .unit
         .is_some_and(|u| !unit.metadata.files.contains_key(&u))
     {
-        return Ok(UnitIr::default());
+        return UnitIr::default();
     }
     unit.file = unit
         .metadata
         .unit
         .and_then(|id| unit.metadata.files.get(&id))
         .map_or_else(PathBuf::new, PathBuf::from);
-    Ok(unit)
+    unit
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_unit_ir_json_normalizes_paths_and_cpp_short_names() {
+    fn fixture_root() -> (PathBuf, String) {
         let root = std::env::temp_dir().join("atlas-mono-ir-json-test");
         let root_str = std::path::absolute(&root)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let json = serde_json::json!({
+        (root, root_str)
+    }
+
+    fn fixture_json(root_str: &str) -> String {
+        serde_json::json!({
             "definitions": [{
                 "symbol": "_ZN3app3runEv",
                 "local": false,
@@ -664,11 +841,20 @@ mod tests {
                 ],
                 "scopes": {"5": 2},
                 "scope_files": {"5": 1},
-                "locations": {"4": {"scope": 5, "parent": null, "line": 12}}
+                "locations": {
+                    "4": {"scope": 5, "parent": null, "line": 12},
+                    "6": {"scope": 5, "parent": 4, "line": 13}
+                }
             },
             "ssa": 1
         })
-        .to_string();
+        .to_string()
+    }
+
+    #[test]
+    fn parse_unit_ir_json_normalizes_paths_and_cpp_short_names() {
+        let (root, root_str) = fixture_root();
+        let json = fixture_json(&root_str);
         let ir = parse_unit_ir_json(&json, &root).unwrap();
         assert_eq!(ir.file, PathBuf::from("src/main.cc"));
         assert_eq!(ir.ssa, 1);
@@ -681,5 +867,103 @@ mod tests {
         assert!(!ir.metadata.files.contains_key(&9));
         assert_eq!(ir.metadata.subprograms[0].3, "operator()");
         assert_eq!(ir.metadata.subprograms[1].3, "sort");
+    }
+
+    /// The `AIR1` of the JSON fixture, written as `UnitIrEmitter.cpp` writes it.
+    #[derive(Default)]
+    struct Air1Writer {
+        strings: Vec<String>,
+        body: Vec<u8>,
+    }
+
+    impl Air1Writer {
+        fn u32(&mut self, v: u32) -> &mut Self {
+            self.body.extend(v.to_le_bytes());
+            self
+        }
+
+        fn str(&mut self, s: &str) -> &mut Self {
+            let i = match self.strings.iter().position(|t| t == s) {
+                Some(i) => i,
+                None => {
+                    self.strings.push(s.to_owned());
+                    self.strings.len() - 1
+                }
+            };
+            self.u32(i as u32)
+        }
+
+        fn finish(&self, ssa: u64) -> Vec<u8> {
+            let mut out = b"AIR1".to_vec();
+            out.extend((self.strings.len() as u32).to_le_bytes());
+            for s in &self.strings {
+                out.extend((s.len() as u32).to_le_bytes());
+                out.extend(s.as_bytes());
+            }
+            out.extend(&self.body);
+            out.extend(ssa.to_le_bytes());
+            out
+        }
+    }
+
+    fn fixture_air1(root_str: &str) -> Vec<u8> {
+        const NONE: u32 = u32::MAX;
+        let mut w = Air1Writer::default();
+        w.u32(1).str("_ZN3app3runEv");
+        w.body.push(0);
+        w.u32(2).u32(2);
+        w.str("_ZN3app4leafEv").u32(4).u32(1);
+        w.u32(NONE).u32(4).u32(2);
+        w.u32(1)
+            .str("_ZTVN3app4ImplE")
+            .u32(1)
+            .str("_ZN3app4Impl3runEi");
+        w.u32(1).u32(1);
+        w.u32(2).u32(1).str("src/main.cc").str(root_str);
+        w.u32(9).str("/usr/include/vector").str("");
+        w.u32(1);
+        w.u32(2).u32(2).u32(1).u32(10).str("operator()<double>");
+        w.u32(3).u32(9).u32(42).str("std::sort");
+        w.u32(1).u32(5).u32(2);
+        w.u32(1).u32(5).u32(1);
+        w.u32(2).u32(4).u32(5).u32(NONE).u32(12);
+        w.u32(6).u32(5).u32(4).u32(13);
+        w.finish(1)
+    }
+
+    #[test]
+    fn parse_air1_matches_the_json_of_the_same_unit() {
+        let (root, root_str) = fixture_root();
+        let from_json = parse_unit_ir_json(&fixture_json(&root_str), &root).unwrap();
+        let bytes = fixture_air1(&root_str);
+        assert_eq!(parse_air1(&bytes, &root, Lang::Cpp).unwrap(), from_json);
+
+        let rust = parse_air1(&bytes, &root, Lang::Rust).unwrap();
+        assert!(rust.vtable.is_empty());
+        assert_eq!(rust.metadata.subprograms[0].3, "operator()");
+        assert_eq!(rust.metadata.subprograms[1].3, "std::sort");
+        assert_eq!(rust.generic_subprograms, HashMap::from([(2, 1)]));
+    }
+
+    #[test]
+    fn parse_air1_rejects_malformed_payloads() {
+        let (root, root_str) = fixture_root();
+        let bytes = fixture_air1(&root_str);
+        // one definition whose symbol is past the empty string table
+        let bad_index = Air1Writer::default().u32(1).u32(99).finish(0);
+        let cases = [
+            (
+                b"AIR0".iter().chain(&bytes[4..]).copied().collect(),
+                "bad magic",
+            ),
+            (bytes[..bytes.len() - 1].to_vec(), "truncated"),
+            ([&bytes[..], &[0]].concat(), "trailing bytes"),
+            (bad_index, "string index out of range"),
+        ];
+        for (payload, what) in cases {
+            let err = parse_air1(&payload, &root, Lang::Cpp).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), format!("AIR1: {what}"));
+        }
     }
 }

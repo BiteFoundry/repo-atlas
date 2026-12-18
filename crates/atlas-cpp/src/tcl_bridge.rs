@@ -9,27 +9,81 @@ mod wrapper;
 pub(crate) use reader::collect;
 pub(crate) use resolve::resolve;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Facts {
     pub registrations: Vec<RawReg>,
     pub subcommands: Vec<RawSubcmd>,
     pub swig_targets: Vec<RawSwig>,
     pub evals: Vec<RawEval>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub wrappers: Vec<RawWrapper>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub wrapper_calls: Vec<RawWrapperCall>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub app_vars: Vec<RawAppVar>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub messages: Vec<RawMessage>,
     /// configured registrations and references whose name is not a literal
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub non_literal_registrations: usize,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
+fn serialize_opt_field<S: serde::ser::SerializeStruct, T: Serialize>(
+    s: &mut S,
+    name: &'static str,
+    keep: bool,
+    value: &T,
+) -> Result<(), S::Error> {
+    if keep {
+        s.serialize_field(name, value)
+    } else {
+        s.skip_field(name)
+    }
+}
+
+impl Facts {
+    fn emit_required<S: serde::ser::SerializeStruct>(&self, s: &mut S) -> Result<(), S::Error> {
+        s.serialize_field("registrations", &self.registrations)?;
+        s.serialize_field("subcommands", &self.subcommands)?;
+        s.serialize_field("swig_targets", &self.swig_targets)?;
+        s.serialize_field("evals", &self.evals)
+    }
+
+    fn emit_optional<S: serde::ser::SerializeStruct>(
+        &self,
+        s: &mut S,
+        keep: [bool; 5],
+    ) -> Result<(), S::Error> {
+        serialize_opt_field(s, "wrappers", keep[0], &self.wrappers)?;
+        serialize_opt_field(s, "wrapper_calls", keep[1], &self.wrapper_calls)?;
+        serialize_opt_field(s, "app_vars", keep[2], &self.app_vars)?;
+        serialize_opt_field(s, "messages", keep[3], &self.messages)?;
+        serialize_opt_field(
+            s,
+            "non_literal_registrations",
+            keep[4],
+            &self.non_literal_registrations,
+        )
+    }
+}
+
+impl Serialize for Facts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let human = serializer.is_human_readable();
+        let keep = [
+            !human || !self.wrappers.is_empty(),
+            !human || !self.wrapper_calls.is_empty(),
+            !human || !self.app_vars.is_empty(),
+            !human || !self.messages.is_empty(),
+            !human || self.non_literal_registrations != 0,
+        ];
+        let len = 4 + keep.iter().filter(|&&k| k).count();
+        let mut s = serializer.serialize_struct("Facts", len)?;
+        self.emit_required(&mut s)?;
+        self.emit_optional(&mut s, keep)?;
+        s.end()
+    }
 }
 
 impl Facts {

@@ -70,7 +70,7 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
         crate::build::strip_code(&mut head);
     }
     let delta = atlas_engine::compute_delta(&base, &head, a.label);
-    write_atomic(&a.out, &serde_json::to_vec(&delta).context("delta 직렬화")?)?;
+    write_atomic(&a.out, &delta)?;
     let shown = std::path::absolute(&a.out).unwrap_or(a.out);
     let mut s = format!("{}\n", shown.display());
     if let Some(c) = &cache {
@@ -113,18 +113,46 @@ fn base_and_head(
 }
 
 /// The base data's `repo`, without reading the rest into memory: its language decides whether
-/// this command runs again with libclang found before the whole base is loaded.
+/// this command runs again with libclang found before the whole base is loaded. The fields before
+/// it are skipped, and the read stops at it.
 fn base_repo(path: &Path) -> anyhow::Result<atlas_model::schema::Repo> {
-    #[derive(serde::Deserialize)]
-    struct BaseHead {
-        repo: atlas_model::schema::Repo,
+    use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
+    /// What stops the read once `repo` is in its slot: an `Ok` would have serde_json read on to
+    /// the end and check it.
+    const FOUND: &str = "repo found";
+    struct RepoOnly<'s>(&'s mut Option<atlas_model::schema::Repo>);
+    impl<'de> Visitor<'de> for RepoOnly<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("atlas-data")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "repo" {
+                    *self.0 = Some(map.next_value()?);
+                    return Err(de::Error::custom(FOUND));
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
     }
     let file =
         std::fs::File::open(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
-    let head: BaseHead =
-        serde_json::from_reader(std::io::BufReader::with_capacity(256 * 1024, file))
-            .with_context(|| format!("{} JSON 형식 오류", path.display()))?;
-    Ok(head.repo)
+    let mut slot = None;
+    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    let read = serde_json::Deserializer::from_reader(reader).deserialize_map(RepoOnly(&mut slot));
+    match slot {
+        Some(repo) => Ok(repo),
+        None => {
+            let err = read
+                .err()
+                .unwrap_or_else(|| de::Error::missing_field("repo"));
+            Err(err).with_context(|| format!("{} JSON 형식 오류", path.display()))
+        }
+    }
 }
 
 fn check_changed_files(list: &Path, head: &atlas_model::Atlas) -> anyhow::Result<()> {
@@ -157,12 +185,7 @@ fn cpp_head(
     base: &atlas_model::schema::Repo,
 ) -> anyhow::Result<atlas_cpp::Built> {
     let config = crate::load_config(&a.repo, a.config.as_deref())?;
-    let exe = std::env::current_exe().context("실행 파일 경로")?;
-    let worker = move || {
-        let mut c = std::process::Command::new(&exe);
-        c.arg("cpp-worker");
-        c
-    };
+    let worker = crate::cpp_build::spawn_worker()?;
     let cache = atlas_cpp::cache::Cache::open(
         &(a.cache_dir.take()).unwrap_or_else(atlas_cpp::cache::Cache::default_dir),
     )?;
@@ -199,16 +222,24 @@ fn cpp_head(
             no_ir: a.no_ir,
             fast_pch: a.fast_pch || config.cpp.as_ref().is_some_and(|c| c.fast_pch),
             shard: None,
+            shard_by: atlas_cpp::ShardBy::Mod,
+            pch_warm: false,
         },
     )
 }
 
-/// Writes beside `out` and renames over it, so a reader (`mcp --delta`) never sees half a file.
-fn write_atomic(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+/// Writes `value` as JSON beside `out` as it is serialized, and renames over it, so a reader
+/// (`mcp --delta`) never sees half a file.
+fn write_atomic(out: &Path, value: &impl serde::Serialize) -> anyhow::Result<()> {
     let mut tmp = out.as_os_str().to_owned();
     tmp.push(format!(".tmp.{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)
+    std::fs::File::create(&tmp)
+        .and_then(|file| {
+            let mut w = std::io::BufWriter::with_capacity(128 * 1024, file);
+            serde_json::to_writer(&mut w, value)?;
+            w.flush()
+        })
         .and_then(|()| {
             // a destination some reader holds open cannot be replaced on Windows: remove, retry
             std::fs::rename(&tmp, out).or_else(|_| {
@@ -216,11 +247,44 @@ fn write_atomic(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
                 std::fs::rename(&tmp, out)
             })
         })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
         .with_context(|| format!("{} 쓰기 실패", out.display()))
 }
 
 #[cfg(test)]
 mod tests {
+    /// `repo` is found wherever it is among the fields, the read stopping there; data without it,
+    /// or not JSON before it, is an error.
+    #[test]
+    fn the_base_repo_is_read_alone_and_the_delta_written_whole() {
+        let dir = std::env::temp_dir().join(format!("atlas-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("base.json");
+        let repo = serde_json::json!({"name": "r", "library": false, "lang": "cpp"});
+        for text in [
+            serde_json::json!({"repo": repo, "base": {"functions": []}}).to_string(),
+            format!(r#"{{"skip":{{"a":[1,"}}"]}},"repo":{repo}, then not json"#),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let got = super::base_repo(&file).unwrap();
+            assert_eq!(serde_json::to_value(got).unwrap()["name"], "r");
+        }
+        for text in [r#"{"base":{}}"#, r#"{"base":nope,"repo":{}}"#] {
+            std::fs::write(&file, text).unwrap();
+            let err = format!("{:#}", super::base_repo(&file).unwrap_err());
+            assert!(err.contains("JSON 형식 오류"), "{err}");
+        }
+        // over a file there, nothing left beside it
+        let out = dir.join("delta.json");
+        std::fs::write(&out, "old").unwrap();
+        super::write_atomic(&out, &repo).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), repo.to_string());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn update_inherits_no_code_from_base() {
         let path = concat!(

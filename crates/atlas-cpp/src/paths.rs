@@ -168,6 +168,9 @@ pub fn relative(root: &str, path: &str) -> Option<String> {
 
 /// Compute the same relative spelling for scope filtering and for build-directory filtering.
 pub fn relative_to(root: &Path, path: &Path) -> Option<String> {
+    if let Some(rel) = plain_relative(root, path) {
+        return Some(rel);
+    }
     if let (Some(r), Some(p)) = (root.to_str(), path.to_str())
         && is_windows(r)
         && is_windows(p)
@@ -179,6 +182,28 @@ pub fn relative_to(root: &Path, path: &Path) -> Option<String> {
     path.strip_prefix(root)
         .ok()
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// `path` under `root` by plain parts, the common case: what [`relative_to`] gives, without
+/// normalizing both paths first. None for anything else.
+fn plain_relative(root: &Path, path: &Path) -> Option<String> {
+    use std::path::Component;
+    let rest = path.strip_prefix(root).ok()?;
+    let mut rel = String::with_capacity(rest.as_os_str().len());
+    for part in rest.components() {
+        let Component::Normal(part) = part else {
+            return None;
+        };
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(&part.to_string_lossy());
+    }
+    Some(if rel.contains('\\') {
+        rel.replace('\\', "/")
+    } else {
+        rel
+    })
 }
 
 /// Whether `path` is `dir` or in it after normalization.

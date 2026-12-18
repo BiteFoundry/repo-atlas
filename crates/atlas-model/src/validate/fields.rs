@@ -47,6 +47,8 @@ const COUPLING: Ty = Ty::Obj("coupling");
 const PUBLIC_SURFACE: Ty = Ty::Obj("publicSurface");
 const REF_SYMBOL: Ty = Ty::Obj("refSymbol");
 const REF_KINDS: &[&str] = &["type", "field", "global", "enumerator", "macro"];
+/// `refUse.access`: a bitmask of read, write and may-write.
+pub(super) const REF_ACCESS: Ty = Ty::UInt(7);
 const SC_VARIABLE: Ty = Ty::Obj("scVariable");
 const SC_STATE: Ty = Ty::Obj("scState");
 const SC_TRANSITION: Ty = Ty::Obj("scTransition");
@@ -132,7 +134,7 @@ fn root_fields(kind: &str) -> Option<Fields> {
         ],
         "refUse" => &[
             ("sym", U32, Required),
-            ("access", Ty::UInt(7), Optional),
+            ("access", REF_ACCESS, Optional),
             ("lines", Ty::Arr(&U32), Optional),
         ],
         "crate" => &[("id", STR, Required), ("name", STR, Checked)],

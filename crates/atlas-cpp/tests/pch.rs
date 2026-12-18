@@ -6,23 +6,40 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs, process::Command, time::Duration};
 
+/// What a cache entry lists of each variant: id, head (file, errors and their counts), bundle,
+/// read files, excluded ones, the lengths of the result's frame.
+type Meta = (
+    [u8; 32],
+    (String, usize, Vec<String>, (usize, usize, usize)),
+    Option<[u8; 32]>,
+    Vec<(String, [u8; 16])>,
+    Vec<(String, bool)>,
+    u32,
+    u32,
+);
+
+/// The next frame of a cache entry, `[u32 raw_len][u32 lz4_len][lz4]`, unpacked.
+fn frame(data: &mut &[u8]) -> Vec<u8> {
+    let (lens, rest) = data.split_at(8);
+    let raw = u32::from_le_bytes(lens[..4].try_into().unwrap()) as usize;
+    let (packed, rest) = rest.split_at(u32::from_le_bytes(lens[4..].try_into().unwrap()) as usize);
+    *data = rest;
+    lz4_flex::block::decompress(packed, raw).unwrap()
+}
+
 fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
     let mut variants = BTreeMap::new();
     for bucket in fs::read_dir(cache.dir()).unwrap() {
         for entry in fs::read_dir(bucket.unwrap().path()).unwrap() {
-            let file = fs::File::open(entry.unwrap().path()).unwrap();
-            let mut data = String::new();
-            flate2::read::GzDecoder::new(file)
-                .read_to_string(&mut data)
-                .unwrap();
-            // the variants on the first line, then the newest one's unit
-            let mut lines = data.lines();
-            let metas: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-            let tu: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            let mut data = bytes.strip_prefix(b"AC23").unwrap();
+            // the variants first, then the newest one's unit
+            let metas: Vec<Meta> = postcard::from_bytes(&frame(&mut data)).unwrap();
+            let tu: atlas_cpp::parse::Tu = postcard::from_bytes(&frame(&mut data)).unwrap();
+            let tu = serde_json::to_value(tu).unwrap();
             let unit = tu["file"].as_str().unwrap().to_owned();
-            let meta = &metas[0];
-            let variant =
-                json!({"deps": meta["deps"], "excluded_deps": meta["excluded_deps"], "tu": tu});
+            let (_, _, _, deps, excluded_deps, ..) = &metas[0];
+            let variant = json!({"deps": deps, "excluded_deps": excluded_deps, "tu": tu});
             variants.insert(unit, variant);
         }
     }
@@ -293,12 +310,16 @@ fn worker_process() {
     // a unit named `crash_here` ends the process before its result, as a crashing parser would
     let (reader, mut writer) = std::io::pipe().unwrap();
     std::thread::spawn(move || {
-        for line in std::io::stdin().lines() {
-            let line = line.unwrap();
-            if line.contains("crash_here") {
+        let mut stdin = std::io::stdin().lock();
+        let mut len = [0u8; 4];
+        while stdin.read_exact(&mut len).is_ok() {
+            let mut frame = vec![0; u32::from_le_bytes(len) as usize];
+            stdin.read_exact(&mut frame).unwrap();
+            if frame.windows(10).any(|w| w == b"crash_here") {
                 std::process::exit(3);
             }
-            writeln!(writer, "{line}").unwrap();
+            writer.write_all(&len).unwrap();
+            writer.write_all(&frame).unwrap();
         }
     });
     atlas_cpp::worker_lines(std::io::BufReader::new(reader), std::io::stderr()).unwrap();

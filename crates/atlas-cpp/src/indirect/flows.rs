@@ -118,11 +118,18 @@ pub(super) fn fixpoint(held: &mut HashMap<String, Held>, next: &Next, mut work: 
     let mut queued: HashSet<String> = work.iter().cloned().collect();
     while let Some(k) = work.pop() {
         queued.remove(&k);
+        // a slot that flows nowhere has nothing to copy
+        let Some(targets) = next.get(&k).filter(|t| !t.is_empty()) else {
+            continue;
+        };
         let Some(src) = held.get(&k).cloned() else {
             continue;
         };
-        for t in next.get(&k).into_iter().flatten() {
-            let dst = held.entry(t.clone()).or_default();
+        for t in targets {
+            let dst = match held.get_mut(t) {
+                Some(dst) => dst,
+                None => held.entry(t.clone()).or_default(),
+            };
             let before = dst.len();
             dst.extend(src.iter().cloned());
             if dst.len() > before && queued.insert(t.clone()) {
@@ -221,6 +228,8 @@ struct ArgumentSite<'a> {
     args: &'a [(usize, Vec<Val>)],
     prepared: Option<Vec<(usize, Inputs)>>,
     linked: HashSet<usize>,
+    /// how many functions the callee's slots held when the site was last bound: they only grow
+    bound_at: Option<usize>,
 }
 
 impl ArgumentSite<'_> {
@@ -231,6 +240,12 @@ impl ArgumentSite<'_> {
         next: &mut Next,
         work: &mut Vec<String>,
     ) {
+        let size = (self.callee.slots.iter())
+            .map(|s| held.get(s).map_or(0, BTreeSet::len))
+            .sum();
+        if self.bound_at.replace(size) == Some(size) {
+            return;
+        }
         for target in self.callee.targets(held) {
             if !self.linked.insert(target) {
                 continue;
@@ -266,7 +281,7 @@ pub(super) fn bind_args(
             .iter()
             .filter(|s| !s.args.is_empty() && !rejected(s, &ctors))
         {
-            let Some(from) = ix.owner(&s.owner, unit) else {
+            let Some(from) = ix.owner(tu.indirect.owner(s.owner), unit) else {
                 continue;
             };
             sites.push(ArgumentSite {
@@ -276,6 +291,7 @@ pub(super) fn bind_args(
                 args: &s.args,
                 prepared: None,
                 linked: HashSet::new(),
+                bound_at: None,
             });
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::parse::file_cache::with_file_id;
 
 /// The tokens of an expression as written in the file. The range is rebuilt from file offsets:
 /// clang lexes a range of macro locations from the macro's definition onward (thousands of
@@ -48,8 +49,19 @@ thread_local! {
 // A worker reuses its parser across units. In-process builds can edit the same files between jobs.
 impl Drop for crate::parse::Parser {
     fn drop(&mut self) {
-        FILE_BYTES.with_borrow_mut(HashMap::clear);
+        clear_file_bytes();
     }
+}
+
+impl Drop for crate::parse::ParseSession<'_> {
+    fn drop(&mut self) {
+        clear_file_bytes();
+    }
+}
+
+fn clear_file_bytes() {
+    FILE_BYTES.with_borrow_mut(HashMap::clear);
+    crate::parse::file_cache::clear_ids();
 }
 
 /// Operators longer than one character, longest first; the two unary ones are last.
@@ -121,7 +133,7 @@ fn operator_between(a: Location, b: Location) -> Option<String> {
     if a.file != b.file || a.offset >= b.offset {
         return None;
     }
-    with_file(a.file?.get_path(), |bytes| {
+    with_file_id(a.file?, |bytes| {
         operator(bytes.get(a.offset as usize..b.offset as usize)?)
     })
 }
@@ -142,7 +154,7 @@ pub(crate) fn binop_kids(e: &Entity, kids: &[Entity]) -> Option<String> {
     let sb = rr.get_start().get_spelling_location();
     if sa.file == sb.file
         && sa.offset < sb.offset
-        && let Some(op) = with_file(sa.file?.get_path(), |bytes| {
+        && let Some(op) = with_file_id(sa.file?, |bytes| {
             let text = bytes
                 .get(sa.offset as usize..sb.offset as usize)?
                 .trim_ascii_end();
@@ -171,7 +183,7 @@ pub(crate) fn binop_kids(e: &Entity, kids: &[Entity]) -> Option<String> {
     // `lhs` and `rhs` live in different files (e.g. `p == NULL` inside a macro): read the
     // operator token immediately after `lhs` if it is a binary operator (not `,` or `)`).
     let se = lr.get_end().get_spelling_location();
-    with_file(se.file?.get_path(), |bytes| {
+    with_file_id(se.file?, |bytes| {
         let tail = bytes.get(se.offset as usize..)?;
         let op = operator(&tail[..tail.len().min(64)])?;
         (!matches!(op.as_str(), "," | ")" | ";" | "}" | "]")).then_some(op)

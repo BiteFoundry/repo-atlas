@@ -1,6 +1,8 @@
 # Build, verify, and publish @bitefoundry/repo-atlas-clang-* (bundled single-pass libclang + resource headers)
 # for all 6 platforms: Linux (x64, arm64 — glibc <= 2.28, static libstdc++/libgcc; x64 two-stage PGO),
-# Windows (x64, arm64 — static /MT CRT), and macOS (arm64, x64 — macOS 11.0+).
+# Windows (x64, arm64 — static /MT CRT), and macOS (arm64, x64 — macOS 11.0+). Windows and macOS: a native
+# profile job (pgo-windows on x64, pgo-macos on arm64) trains an instrumented libclang, and both builds of that
+# OS, native and cross, use its .profdata. linux-arm64 is ThinLTO only.
 #
 # - Tag push `clang-vX.Y.Z`: builds all 6 targets, publishes GitHub release, and publishes to npm via OIDC.
 # - Manual `workflow_dispatch`: dry run (builds, verifies, runs AlmaLinux 8 + npm pack smoke checks without publishing).
@@ -37,17 +39,29 @@ jobs:
       TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
-      - name: Install host toolchain (clang + lld + ninja + compiler-rt profile runtime + llvm-profdata)
+      - name: Install host toolchain (clang + lld + ninja + compiler-rt profile runtime + llvm-profdata + llvm-bolt)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld llvm ninja-build cmake
           CLANG_MAJOR=$(clang -dumpversion | cut -d. -f1)
-          sudo apt-get install -y --no-install-recommends "libclang-rt-${CLANG_MAJOR}-dev"
+          echo "CLANG_MAJOR=$CLANG_MAJOR" >> "$GITHUB_ENV"
+          # bolt-N (not the `bolt` Thunderbolt daemon); libbolt-N-dev ships the instrumentation runtime; llvm-19 ships
+          # an llvm-strip that keeps llvm-bolt's new PT_LOAD page-aligned (llvm-strip 18 breaks the optimized libclang.so)
+          sudo apt-get install -y --no-install-recommends "libclang-rt-${CLANG_MAJOR}-dev" "bolt-${CLANG_MAJOR}" "libbolt-${CLANG_MAJOR}-dev" llvm-19
           clang++ --version
           ld.lld --version
           llvm-profdata --version
           test "$(llvm-profdata --version | sed -nE 's/.*LLVM version ([0-9]+).*/\1/p')" = "$CLANG_MAJOR"
           echo 'int main(void) { return 0; }' | clang -x c - -fprofile-generate -fuse-ld=lld -o /tmp/pgo-probe
+          BOLT_BIN=$(command -v "llvm-bolt-${CLANG_MAJOR}" || echo "/usr/lib/llvm-${CLANG_MAJOR}/bin/llvm-bolt")
+          BOLT_RT="/usr/lib/llvm-${CLANG_MAJOR}/lib/libbolt_rt_instr.a"
+          test -x "$BOLT_BIN"
+          test -f "$BOLT_RT"
+          test -x /usr/lib/llvm-19/bin/llvm-strip
+          "$BOLT_BIN" --version
+          echo "BOLT_BIN=$BOLT_BIN" >> "$GITHUB_ENV"
+          echo "BOLT_RT=$BOLT_RT" >> "$GITHUB_ENV"
+          echo "BOLT_STRIP=/usr/lib/llvm-19/bin/llvm-strip" >> "$GITHUB_ENV"
       - name: Export manylinux_2_28_x86_64 sysroot (glibc 2.28 + gcc-toolset static libstdc++)
         run: |
           docker pull quay.io/pypa/manylinux_2_28_x86_64
@@ -101,7 +115,7 @@ jobs:
             --jobs "$(nproc)"
       - name: PGO training - run the corpus through the instrumented libclang and merge the profile
         run: |
-          LLVM_PROFILE_FILE="/tmp/pgo-raw/atlas-%p-%m.profraw" python3 -u atlas-clang/pgo/train.py --dist-dir /tmp/clang-pgo-dist --iterations 16
+          LLVM_PROFILE_FILE="/tmp/pgo-raw/atlas-%p-%m.profraw" python3 -u atlas-clang/pgo/train.py --dist-dir /tmp/clang-pgo-dist --llvm-src /tmp/llvm-src --iterations 8
           # atlas-* only: a profile written by an instrumented build-time tool must not count as training
           test "$(find /tmp/pgo-raw -name 'atlas-*.profraw' -size +0c | wc -l)" -gt 0
           llvm-profdata merge -output=/tmp/atlas.profdata /tmp/pgo-raw/atlas-*.profraw
@@ -111,7 +125,7 @@ jobs:
         run: |
           rm -rf /tmp/build-linux-x64-pgo-gen /tmp/clang-pgo-dist /tmp/clang-pgo-dist.tar.gz /tmp/pgo-raw
           df -h /tmp
-      - name: PGO stage 2 - libatlas_clang for linux-x64 against the sysroot (glibc 2.28, static libstdc++/libgcc, ThinLTO + PGO)
+      - name: PGO stage 2 - libatlas_clang for linux-x64 against the sysroot (glibc 2.28, static libstdc++/libgcc, ThinLTO + PGO + BOLT)
         run: |
           mkdir -p /tmp/clang-out
           python3 -u atlas-clang/scripts/build.py \
@@ -127,6 +141,10 @@ jobs:
             --static-crt \
             --lto \
             --pgo-use /tmp/atlas.profdata \
+            --bolt \
+            --bolt-bin "$BOLT_BIN" \
+            --bolt-rt-lib "$BOLT_RT" \
+            --bolt-strip-bin "$BOLT_STRIP" \
             --skip-patch \
             --jobs "$(nproc)"
           ls -lh /tmp/clang-out/dist/lib/libclang.so "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz"
@@ -146,7 +164,7 @@ jobs:
           lib = ctypes.CDLL("/sidecar/lib/libclang.so")
           lib.atlas_clang_abi_version.restype = ctypes.c_uint32
           lib.atlas_clang_resource_dir.restype = ctypes.c_char_p
-          assert lib.atlas_clang_abi_version() == 2
+          assert lib.atlas_clang_abi_version() == 3
           res = lib.atlas_clang_resource_dir().decode("utf-8")
           assert os.path.isfile(os.path.join(res, "include", "stddef.h")), res
           print("AlmaLinux 8 smoke OK:", res)
@@ -244,9 +262,97 @@ jobs:
           path: /tmp/clang-out/libatlas-clang-${{ env.TAG }}-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
 
-  build-windows:
+  # Native x64 PGO profile for both Windows builds: the instrumented libclang (clang-cl IR PGO, no LTO) runs the
+  # corpus and the merged .profdata goes to build-windows, where win32-x64 and the win32-arm64 cross build use it.
+  pgo-windows:
     needs: [check-tag]
     if: always() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate LLVM (clang-cl / lld-link / llvm-profdata) and Ninja
+        run: |
+          $vsBase = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $vsLlvm = if ($vsBase) { Join-Path $vsBase 'VC\Tools\Llvm\x64\bin' } else { '' }
+          # PGO needs llvm-profdata and the profile runtime of the same LLVM as clang-cl
+          $vsPgo = $vsLlvm -and (Test-Path "$vsLlvm\llvm-profdata.exe") -and (Test-Path "$vsLlvm\..\lib\clang\*\lib\windows\clang_rt.profile-x86_64.lib")
+          if ($vsPgo -and (Test-Path "$vsLlvm\clang-cl.exe") -and (Test-Path "$vsLlvm\lld-link.exe")) {
+            $llvm = $vsLlvm
+          } elseif (Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe') {
+            $llvm = 'C:\Program Files\LLVM\bin'
+          } else {
+            choco install llvm -y --no-progress
+            $llvm = 'C:\Program Files\LLVM\bin'
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          Add-Content $env:GITHUB_PATH $llvm
+          Add-Content $env:GITHUB_ENV "VS_BASE=$vsBase"
+          & "$llvm\clang-cl.exe" --version
+      - name: Sparse checkout LLVM source
+        run: |
+          $llvmVer = (Get-Content -Raw atlas-clang/LLVM_VERSION).Trim()
+          $src = Join-Path $env:RUNNER_TEMP 'llvm-src'
+          git clone --depth 1 --branch $llvmVer --filter=blob:none --sparse `
+            https://github.com/llvm/llvm-project.git $src
+          git -C $src sparse-checkout set cmake llvm clang third-party
+          Add-Content $env:GITHUB_ENV "LLVM_SRC=$src"
+      - name: Initialize MSVC amd64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+      - name: Build native x64 TableGen tools
+        run: |
+          python -u atlas-clang/scripts/build.py `
+            --llvm-src $env:LLVM_SRC `
+            --build-dir (Join-Path $env:RUNNER_TEMP 'build-native') `
+            --tblgen-only `
+            --jobs $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: PGO stage 1 - instrumented native x64 libclang (IR PGO, static /MT CRT, no LTO)
+        run: |
+          python -u atlas-clang/scripts/build.py `
+            --llvm-src $env:LLVM_SRC `
+            --build-dir (Join-Path $env:RUNNER_TEMP 'build-pgo-gen') `
+            --out-dir (Join-Path $env:RUNNER_TEMP 'clang-pgo-dist') `
+            --native-tool-dir (Join-Path $env:RUNNER_TEMP 'build-native\bin') `
+            --static-crt `
+            --pgo-gen (Join-Path $env:RUNNER_TEMP 'pgo-raw') `
+            --skip-patch `
+            --jobs $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: PGO training - run the corpus through the instrumented libclang and merge the profile
+        run: |
+          $raw = Join-Path $env:RUNNER_TEMP 'pgo-raw'
+          $prof = Join-Path $env:RUNNER_TEMP 'atlas.profdata'
+          python -u atlas-clang/pgo/train.py `
+            --dist-dir (Join-Path $env:RUNNER_TEMP 'clang-pgo-dist') `
+            --llvm-src $env:LLVM_SRC `
+            --iterations 8 `
+            --profraw-dir $raw
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # atlas-* only: a profile written by an instrumented build-time tool must not count as training;
+          # llvm-profdata of the clang-cl that built stage 1 (and builds stage 2), whose profile format it reads
+          $llvmBin = Split-Path (Get-Command clang-cl).Source
+          & "$llvmBin\llvm-profdata.exe" merge "-output=$prof" (Get-ChildItem $raw -Filter 'atlas-*.profraw').FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item $prof | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: profdata-windows
+          path: ${{ runner.temp }}/atlas.profdata
+          if-no-files-found: error
+
+  build-windows:
+    needs: [check-tag, pgo-windows]
+    if: >-
+      always()
+      && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+      && needs.pgo-windows.result == 'success'
     strategy:
       fail-fast: false
       matrix:
@@ -268,11 +374,13 @@ jobs:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - name: Locate LLVM (clang-cl / lld-link) and Ninja
+      - name: Locate LLVM (clang-cl / lld-link / llvm-profdata) and Ninja
         run: |
           $vsBase = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $vsLlvm = if ($vsBase) { Join-Path $vsBase 'VC\Tools\Llvm\x64\bin' } else { '' }
-          if ($vsLlvm -and (Test-Path "$vsLlvm\clang-cl.exe") -and (Test-Path "$vsLlvm\lld-link.exe")) {
+          # PGO needs llvm-profdata and the profile runtime of the same LLVM as clang-cl
+          $vsPgo = $vsLlvm -and (Test-Path "$vsLlvm\llvm-profdata.exe") -and (Test-Path "$vsLlvm\..\lib\clang\*\lib\windows\clang_rt.profile-x86_64.lib")
+          if ($vsPgo -and (Test-Path "$vsLlvm\clang-cl.exe") -and (Test-Path "$vsLlvm\lld-link.exe")) {
             $llvm = $vsLlvm
           } elseif (Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe') {
             $llvm = 'C:\Program Files\LLVM\bin'
@@ -308,7 +416,11 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.msvc_arch }}
-      - name: Build libatlas_clang (${{ matrix.id }}, static /MT CRT, ThinLTO)
+      - uses: actions/download-artifact@v4
+        with:
+          name: profdata-windows
+          path: ${{ runner.temp }}/pgo
+      - name: Build libatlas_clang (${{ matrix.id }}, static /MT CRT, ThinLTO + PGO)
         run: |
           $outDir = Join-Path $env:RUNNER_TEMP 'clang-out\dist'
           $archive = Join-Path $env:RUNNER_TEMP "clang-out\libatlas-clang-$env:TAG-$env:TARGET.tar.gz"
@@ -324,6 +436,7 @@ jobs:
             --target-triple $env:TARGET `
             --static-crt `
             --lto `
+            --pgo-use (Join-Path $env:RUNNER_TEMP 'pgo\atlas.profdata') `
             --jobs $env:NUMBER_OF_PROCESSORS `
             @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -343,9 +456,65 @@ jobs:
           path: ${{ runner.temp }}/clang-out/libatlas-clang-${{ env.TAG }}-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
 
-  build-macos:
+  # Native arm64 PGO profile for both macOS builds: the instrumented libclang (Apple clang IR PGO, no LTO) runs the
+  # corpus and the merged .profdata goes to build-macos, where darwin-arm64 and the darwin-x64 cross build use it.
+  pgo-macos:
     needs: [check-tag]
     if: always() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure Ninja is installed
+        run: |
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+          clang++ --version
+          xcrun llvm-profdata --version
+      - name: Sparse checkout LLVM source
+        run: |
+          LLVM_VER=$(tr -d '[:space:]' < atlas-clang/LLVM_VERSION)
+          git clone --depth 1 --branch "$LLVM_VER" --filter=blob:none --sparse \
+            https://github.com/llvm/llvm-project.git /tmp/llvm-src
+          git -C /tmp/llvm-src sparse-checkout set cmake llvm clang third-party
+      - name: Build native arm64 TableGen tools
+        run: |
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir /tmp/build-native \
+            --target-triple arm64-apple-darwin \
+            --osx-arch arm64 \
+            --tblgen-only \
+            --jobs "$(sysctl -n hw.ncpu)"
+      - name: PGO stage 1 - instrumented native arm64 libclang (IR PGO, no LTO)
+        run: |
+          python3 -u atlas-clang/scripts/build.py \
+            --llvm-src /tmp/llvm-src \
+            --build-dir /tmp/build-pgo-gen \
+            --out-dir /tmp/clang-pgo-dist \
+            --target-triple arm64-apple-darwin \
+            --osx-arch arm64 \
+            --osx-deployment-target 11.0 \
+            --native-tool-dir /tmp/build-native/bin \
+            --pgo-gen /tmp/pgo-raw \
+            --skip-patch \
+            --jobs "$(sysctl -n hw.ncpu)"
+      - name: PGO training - run the corpus through the instrumented libclang and merge the profile
+        run: |
+          python3 -u atlas-clang/pgo/train.py --dist-dir /tmp/clang-pgo-dist --llvm-src /tmp/llvm-src --iterations 8 --profraw-dir /tmp/pgo-raw
+          # atlas-* only: a profile written by an instrumented build-time tool must not count as training
+          xcrun llvm-profdata merge -output=/tmp/atlas.profdata /tmp/pgo-raw/atlas-*.profraw
+          ls -lh /tmp/atlas.profdata
+      - uses: actions/upload-artifact@v4
+        with:
+          name: profdata-macos
+          path: /tmp/atlas.profdata
+          if-no-files-found: error
+
+  build-macos:
+    needs: [check-tag, pgo-macos]
+    if: >-
+      always()
+      && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped')
+      && needs.pgo-macos.result == 'success'
     strategy:
       fail-fast: false
       matrix:
@@ -388,7 +557,11 @@ jobs:
             --osx-arch arm64 \
             --tblgen-only \
             --jobs "$(sysctl -n hw.ncpu)"
-      - name: Build libatlas_clang (${{ matrix.id }}, ThinLTO)
+      - uses: actions/download-artifact@v4
+        with:
+          name: profdata-macos
+          path: /tmp/pgo
+      - name: Build libatlas_clang (${{ matrix.id }}, ThinLTO + PGO)
         run: |
           mkdir -p /tmp/clang-out
           EXTRA=()
@@ -404,6 +577,7 @@ jobs:
             --osx-arch "${{ matrix.osx_arch }}" \
             --osx-deployment-target 11.0 \
             --lto \
+            --pgo-use /tmp/pgo/atlas.profdata \
             --jobs "$(sysctl -n hw.ncpu)" \
             ${EXTRA[@]+"${EXTRA[@]}"}
           ls -lh /tmp/clang-out/dist/lib/libclang.dylib "/tmp/clang-out/libatlas-clang-${TAG}-${TARGET}.tar.gz"
@@ -432,13 +606,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist-clang
+          pattern: libatlas-clang-*
           merge-multiple: true
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           LLVM_VER=$(tr -d '[:space:]' < atlas-clang/LLVM_VERSION)
-          NOTES="Bundled single-pass libclang sidecar (${LLVM_VER}, Atlas ABI v2) for 6 platforms."
+          NOTES="Bundled single-pass libclang sidecar (${LLVM_VER}, Atlas ABI v3) for 6 platforms."
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist-clang/* --clobber
           else
@@ -470,6 +645,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist-clang
+          pattern: libatlas-clang-*
           merge-multiple: true
       - name: Stage @bitefoundry/repo-atlas-clang-* packages
         run: node scripts/stage-npm-clang.mjs --dist dist-clang --out dist-npm-clang --tag "$TAG"

@@ -5,7 +5,7 @@ members = ["crates/atlas-model", "crates/atlas-engine", "crates/atlas-layout", "
 exclude = ["desktop"]
 
 [workspace.package]
-version = "0.3.15"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -32,6 +32,8 @@ regex = "1.13"
 thiserror = "2.0"
 clap = { version = "4.6", features = ["derive"] }
 flate2 = "1.1"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-decode", "safe-encode", "std"] }
 base64 = "0.23"
 anyhow = "1.0"
 pretty_assertions = "1.4"

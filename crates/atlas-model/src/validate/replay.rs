@@ -1,4 +1,4 @@
-use super::chart::check_statechart;
+use super::chart::{Chart, check_statechart};
 use super::refs::{check_couplings, check_policy, check_refs, check_tests, check_ui_start};
 use super::unreached::{Unreached, find_unreached};
 use super::{Checker, Ids, beside, get, hash_checks, items};
@@ -49,7 +49,8 @@ pub(super) fn checks<'a>(
     // may name a function that is not in `fns`; only then does the per-commit filter have
     // anything to remove.
     let (edges, stale) = check_base_edges(ck, base, &mut ids);
-    let base_edges = edges.clone();
+    // the replay changes the list only when there are commits
+    let base_edges = (!items(d, "commits").is_empty()).then(|| edges.clone());
     let cmds = check_base_commands(ck, base, &ids);
 
     let mut state = Replay {
@@ -59,7 +60,8 @@ pub(super) fn checks<'a>(
         cmds,
     };
     let shas = replay_commits(ck, d, base_sha, crates, &mut state);
-    let ids = state.ids;
+    let Replay { ids, edges, .. } = state;
+    let base_edges = base_edges.unwrap_or(edges);
 
     // functions that no command reaches in the base snapshot
     let (unreached, ()) = beside(
@@ -72,7 +74,11 @@ pub(super) fn checks<'a>(
             check_refs(ck, d);
 
             if let Some(sc) = get(d, "statechart").filter(|s| s.is_object()) {
-                check_statechart(ck, sc, &ids, items(d, "tests"));
+                let tests: Vec<&str> = (items(d, "tests").iter())
+                    .filter_map(|t| get(t, "name").and_then(Value::as_str))
+                    .collect();
+                let ever = |f: &str| ids.ever(Some(&Value::String(f.into())));
+                check_statechart(ck, &Chart::of_value(sc), &ever, &tests);
             }
         },
     );
@@ -151,23 +157,66 @@ fn check_base_commands<'a>(ck: &mut Checker, base: &'a Value, ids: &Ids<'_>) -> 
         ck.check_cmd(c, ids, "base");
     }
     if cmds.map.is_empty() {
-        if ck.library {
-            ck.warn(
-                "cmd_none",
-                "base",
-                Value::Null,
-                "외부 커맨드가 없음 (library 모드)".into(),
-            );
-        } else {
-            ck.err(
-                "cmd_none",
-                "base",
-                Value::Null,
-                "외부 커맨드가 하나도 없음".into(),
-            );
-        }
+        no_commands(ck);
     }
     cmds
+}
+
+/// `cmd_none`: an error, or a warning for a library.
+pub(super) fn no_commands(ck: &mut Checker) {
+    if ck.library {
+        ck.warn(
+            "cmd_none",
+            "base",
+            Value::Null,
+            "외부 커맨드가 없음 (library 모드)".into(),
+        );
+    } else {
+        ck.err(
+            "cmd_none",
+            "base",
+            Value::Null,
+            "외부 커맨드가 하나도 없음".into(),
+        );
+    }
+}
+
+/// Takes the commit's removed edges out of the live list `edges`, after the edges whose ends are
+/// no longer functions (`live`) when one may be (`stale`, or `fns_removed`). `pairs` are the
+/// (from, to) keys asked to go, `None` for a pair with an end never seen; gives whether each
+/// request took an edge: the first request for a pair takes every copy of it, and a repeat in the
+/// same commit finds none left, like a request for an edge that is not there.
+pub(super) fn drop_edges(
+    edges: &mut Vec<(u32, u32)>,
+    stale: &mut bool,
+    fns_removed: bool,
+    live: impl Fn(u32) -> bool,
+    pairs: &[Option<(u32, u32)>],
+) -> Vec<bool> {
+    // When every listed edge had both ends before this commit (`stale` is false) and no function
+    // went, none can have lost one.
+    let clean = *stale || fns_removed;
+    *stale = false;
+    // each pair asked to go, and whether it took a live edge (in one pass over the edges)
+    let mut took: FxHashMap<(u32, u32), bool> =
+        pairs.iter().flatten().map(|&p| (p, false)).collect();
+    if clean || !took.is_empty() {
+        edges.retain(|&(from, to)| {
+            if clean && !(live(from) && live(to)) {
+                return false;
+            }
+            match took.get_mut(&(from, to)) {
+                Some(t) => {
+                    *t = true;
+                    false
+                }
+                None => true,
+            }
+        });
+    }
+    (pairs.iter())
+        .map(|p| p.and_then(|p| took.get_mut(&p)).is_some_and(std::mem::take))
+        .collect()
 }
 
 /// Replays the commits in order, the same way the engine does, checking each delta against the
@@ -271,38 +320,14 @@ impl<'a> Replay<'a> {
         let Self {
             ids, edges, stale, ..
         } = self;
-        // Edges whose ends are no longer functions drop out. When every listed edge had both ends
-        // before this commit (`stale` is false) and no function went, none can.
-        let clean = *stale || !delta(c, "functions", "removed").is_empty();
-        *stale = false;
         let removed = delta(c, "edges", "removed");
         let pairs: Vec<Option<(u32, u32)>> = (removed.iter())
             .map(|e| Some((ids.keys.find(get(e, "from"))?, ids.keys.find(get(e, "to"))?)))
             .collect();
-        // each pair asked to go, and whether it took a live edge (in one pass over the edges)
-        let mut took: FxHashMap<(u32, u32), bool> =
-            pairs.iter().flatten().map(|&p| (p, false)).collect();
-        if clean || !took.is_empty() {
-            edges.retain(|&(from, to)| {
-                if clean && !(ids.live(from) && ids.live(to)) {
-                    return false;
-                }
-                match took.get_mut(&(from, to)) {
-                    Some(t) => {
-                        *t = true;
-                        false
-                    }
-                    None => true,
-                }
-            });
-        }
-        // the first request for a pair takes every copy of the edge; a repeat of it in the same
-        // commit finds none left, like a request for an edge that is not there
-        for (e, pair) in removed.iter().zip(pairs) {
-            if !pair
-                .and_then(|p| took.get_mut(&p))
-                .is_some_and(std::mem::take)
-            {
+        let fns_removed = !delta(c, "functions", "removed").is_empty();
+        let took = drop_edges(edges, stale, fns_removed, |k| ids.live(k), &pairs);
+        for (e, took) in removed.iter().zip(took) {
+            if !took {
                 let (from, to) = (string(get(e, "from")), string(get(e, "to")));
                 ck.err(
                     "delta_edge_del_unknown",

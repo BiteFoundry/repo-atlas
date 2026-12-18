@@ -142,7 +142,7 @@ impl<'a> Seen<'a> {
                 }
             }
             for c in &f.calls {
-                if let Some(i) = ix.function(&c.func, ui)
+                if let Some(i) = ix.function(f.owner(c.func), ui)
                     && seen_c.insert((i, c.callee.as_str(), c.arg, &c.word, c.branch))
                 {
                     calls.push((c, i));
@@ -196,7 +196,7 @@ impl<'a> Seen<'a> {
                 }
             }
             for c in &tu.indirect.calls {
-                if let Some(f) = ix.function(&c.owner, ui)
+                if let Some(f) = ix.function(tu.indirect.owner(c.owner), ui)
                     && let Some(to) = ix.resolve(&c.usr, Some(f))
                 {
                     calls_from.entry(f).or_default().push(to);

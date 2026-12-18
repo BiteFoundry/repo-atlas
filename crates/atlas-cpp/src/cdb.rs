@@ -62,7 +62,6 @@ const SAMPLE: usize = 20;
 const COMPILERS: [&str; 8] = [
     "gcc", "g++", "cc", "c++", "clang", "clang++", "cl", "clang-cl",
 ];
-const WRAPPERS: [&str; 6] = ["exec", "time", "env", "ccache", "sccache", "distcc"];
 const SOURCE_EXTENSIONS: [&str; 7] = ["c", "cc", "cpp", "cxx", "c++", "m", "mm"];
 /// options whose next word is their value, never a source file
 const VALUE_OPTIONS: [&str; 14] = [
@@ -194,27 +193,7 @@ fn program_words(mut words: Vec<String>) -> Vec<String> {
     if let Some(first) = words.first_mut() {
         *first = first.trim_start_matches(['@', '-', '+']).to_string();
     }
-    let assignment = |w: &str| {
-        w.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty()
-                && !name.starts_with(|c: char| c.is_ascii_digit())
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
-    let mut at = 0;
-    while let Some(w) = words.get(at) {
-        let name = tool_name(w);
-        if name == "libtool" {
-            at += 1;
-            while words.get(at).is_some_and(|o| o.starts_with("--")) {
-                at += 1;
-            }
-        } else if w.is_empty() || assignment(w) || WRAPPERS.contains(&name.as_str()) {
-            at += 1;
-        } else {
-            break;
-        }
-    }
+    let at = crate::compdb::program_start(&words);
     words.split_off(at)
 }
 

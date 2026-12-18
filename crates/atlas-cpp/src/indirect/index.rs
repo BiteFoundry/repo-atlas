@@ -1,19 +1,24 @@
 use super::*;
+use std::sync::Arc;
 
+/// (USR, file, line) → the definitions there.
+type Exact<'a> = HashMap<(&'a str, &'a str, u32), Vec<usize>>;
+
+/// The definitions' lookups, shared by the passes, and the units a pass reads.
 pub(super) struct Index<'a> {
     pub(super) g: &'a Graph<'a>,
-    exact: HashMap<(&'a str, &'a str, u32), Vec<usize>>,
-    by_file: HashMap<(&'a str, &'a str), Vec<usize>>,
-    pub(super) by_usr: HashMap<&'a str, Vec<usize>>,
+    exact: Arc<Exact<'a>>,
+    by_file: Arc<HashMap<(&'a str, &'a str), Vec<usize>>>,
+    pub(super) by_usr: Arc<HashMap<&'a str, Vec<usize>>>,
     /// method → the methods overriding it, directly or through others, sorted
-    overrides: HashMap<&'a str, Vec<&'a str>>,
+    overrides: Arc<HashMap<&'a str, Vec<&'a str>>>,
     /// per unit: this pass reads its facts and resolves its sites
     reads: Vec<bool>,
 }
 
 impl<'a> Index<'a> {
     pub(super) fn new(g: &'a Graph<'a>, reads: Vec<bool>) -> Self {
-        let mut exact: HashMap<(&str, &str, u32), Vec<usize>> = HashMap::new();
+        let mut exact = Exact::new();
         let mut by_file: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
         let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, &(u, f, l, _)) in g.defs.iter().enumerate() {
@@ -31,15 +36,27 @@ impl<'a> Index<'a> {
             v.sort_unstable();
             v.dedup();
         }
-        let overrides = (overriders.keys())
+        let overrides: HashMap<_, _> = (overriders.keys())
             .map(|&usr| (usr, overrides_of(&overriders, usr)))
             .collect();
         Self {
             g,
-            exact,
-            by_file,
-            by_usr,
-            overrides,
+            exact: Arc::new(exact),
+            by_file: Arc::new(by_file),
+            by_usr: Arc::new(by_usr),
+            overrides: Arc::new(overrides),
+            reads,
+        }
+    }
+
+    /// The same lookups, for a pass that reads the units `reads`.
+    pub(super) fn with_reads(&self, reads: Vec<bool>) -> Self {
+        Self {
+            g: self.g,
+            exact: Arc::clone(&self.exact),
+            by_file: Arc::clone(&self.by_file),
+            by_usr: Arc::clone(&self.by_usr),
+            overrides: Arc::clone(&self.overrides),
             reads,
         }
     }

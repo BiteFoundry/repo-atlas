@@ -404,11 +404,7 @@ fn function(usr: &str) -> Val {
 
 fn argument_site(callee: Val, values: Vec<Val>) -> Site {
     Site {
-        owner: Owner {
-            usr: "caller".into(),
-            file: "a.cpp".into(),
-            line: 1,
-        },
+        owner: 0,
         at: At { line: 2, col: 1 },
         kind: SiteKind::Dyn,
         from: vec![callee],
@@ -438,6 +434,11 @@ fn slot_flow(to: &str, from: &str) -> Flow {
 
 fn propagate(sites: Vec<Site>, initial: Vec<Flow>) -> (HashMap<String, Held>, Next) {
     let mut tu = crate::parse::Tu::default();
+    tu.indirect.owners.push(Owner {
+        usr: "caller".into(),
+        file: "a.cpp".into(),
+        line: 1,
+    });
     tu.indirect.sites = sites;
     tu.indirect.flows = initial;
     let tus = [tu];

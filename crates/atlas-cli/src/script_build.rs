@@ -2,7 +2,7 @@ use super::{
     BuildArgs, Failure, Lang, build, head_commit, load_config, merge, text_report, write_json_file,
 };
 use anyhow::Context;
-use atlas_model::validate;
+use atlas_model::validate::validate_atlas;
 use std::io::Write;
 use std::path::Path;
 
@@ -103,12 +103,10 @@ fn write_script(
     if no_code {
         build::strip_code(&mut atlas);
     }
-    let data = serde_json::to_value(&atlas).context("데이터 직렬화")?;
     let b = &atlas.base;
     let (functions, edges, commands) = (b.functions.len(), b.edges.len(), b.commands.len());
-    drop(atlas);
-    let checked = validate(&data);
-    write_json_file(out, &data)?;
+    let checked = validate_atlas(&atlas);
+    write_json_file(out, &atlas)?;
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let s = format!(
         "{}\n{display} 파일 {files}개, 함수 {functions}개, 엣지 {edges}개, 커맨드 {commands}개\n{}",

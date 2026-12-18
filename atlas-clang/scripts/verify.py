@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import _ctypes
 import argparse
 import ctypes
 import re
@@ -10,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +24,9 @@ EXPECTED_EXPORTS = [
     "atlas_clang_build_pch",
     "atlas_clang_free_string",
     "atlas_clang_set_root_filter",
+    "atlas_clang_set_parse_opts",
+    "atlas_clang_set_decl_filter",
+    "atlas_clang_emit_active_ir_bin",
 ]
 
 TARGETS = {
@@ -38,10 +43,23 @@ def run_text(cmd: list[str]) -> str:
     return subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace")
 
 
+def exported_atlas_symbols(text: str, prefix: str = "") -> set[str]:
+    """atlas_clang_* names in a symbol listing, without the Mach-O `_` or an ELF `@ATLAS_n`."""
+    names = set()
+    for token in text.split():
+        name = token.removeprefix(prefix).split("@", 1)[0]
+        if name.startswith("atlas_clang_"):
+            names.add(name)
+    return names
+
+
 def check_exports(text: str, prefix: str = "") -> None:
-    missing = [s for s in EXPECTED_EXPORTS if f"{prefix}{s}" not in text]
-    if missing:
-        raise RuntimeError(f"Missing expected ABI exports: {', '.join(missing)}")
+    found = exported_atlas_symbols(text, prefix)
+    expected = set(EXPECTED_EXPORTS)
+    if found != expected:
+        raise RuntimeError(
+            f"ABI exports differ: missing {sorted(expected - found)}, unexpected {sorted(found - expected)}"
+        )
 
 
 def check_layout(dist_dir: Path, lib_rel: str) -> Path:
@@ -147,13 +165,130 @@ def verify_macos(lib_path: Path, cpu: str) -> None:
             raise RuntimeError(f"Non-system macOS dependency found: {dep}")
 
 
+# --native-smoke on Windows: each scenario runs in a process of its own (smoke_child), so a crash in CRT, FLS or TLS
+# teardown after FreeLibrary (0xC0000005) is that process's exit code. repo-atlas loads libclang per clang::Clang and
+# frees it on drop, on a thread that lives on, then loads it again.
+SMOKE_SCENARIOS = {
+    "exit-free": "4 threads parse + emit AIR1 and exit, then FreeLibrary",
+    "no-free": "4 threads parse + emit AIR1 and exit, then the process exits with libclang loaded",
+    "alive-free": "FreeLibrary while the 4 threads that parsed are alive, then they exit",
+    "reload": "parse + AIR1, FreeLibrary, load again, parse + AIR1, FreeLibrary on one thread",
+}
+SMOKE_THREADS = 4
+SMOKE_SOURCE = (
+    b"struct Point { int x, y; int sum() const { return x + y; } };\n"
+    b"int twice(Point p) { return p.sum() * 2; }\n"
+)
+SMOKE_CHILD = "import sys; sys.path.insert(0, sys.argv[1]); import verify; verify.smoke_child(sys.argv[2], sys.argv[3])"
+VP = ctypes.c_void_p
+
+
+class UnsavedFile(ctypes.Structure):
+    _fields_ = [("filename", ctypes.c_char_p), ("contents", ctypes.c_char_p), ("length", ctypes.c_ulong)]
+
+
+class IrEmitOpts(ctypes.Structure):
+    _fields_ = [("engine", ctypes.c_int), ("keep_events", ctypes.c_int)]
+
+
+ON_BYTES = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, VP)
+
+
+def load_smoke_lib(lib_path: str) -> ctypes.CDLL:
+    lib = ctypes.CDLL(lib_path)
+    lib.atlas_clang_abi_version.restype = ctypes.c_uint32
+    abi = lib.atlas_clang_abi_version()
+    if abi != 3:
+        raise RuntimeError(f"Expected atlas_clang_abi_version() == 3, got {abi}")
+    lib.clang_createIndex.restype = VP
+    lib.clang_disposeIndex.argtypes = [VP]
+    lib.clang_parseTranslationUnit2.argtypes = [
+        VP, ctypes.c_char_p, VP, ctypes.c_int, ctypes.POINTER(UnsavedFile), ctypes.c_uint, ctypes.c_uint,
+        ctypes.POINTER(VP),
+    ]
+    lib.clang_disposeTranslationUnit.argtypes = [VP]
+    lib.atlas_clang_set_record_ir.argtypes = [ctypes.c_int]
+    lib.atlas_clang_emit_active_ir_bin.argtypes = [ctypes.POINTER(IrEmitOpts), ON_BYTES, VP, ctypes.POINTER(VP)]
+    lib.atlas_clang_free_string.argtypes = [VP]
+    return lib
+
+
+def parse_and_emit(lib: ctypes.CDLL) -> None:
+    """Parses SMOKE_SOURCE with IR recording on and checks its AIR1 payload, as repo-atlas parses a unit."""
+    index, tu, err, payload = lib.clang_createIndex(0, 0), VP(), VP(), []
+    unsaved = UnsavedFile(b"smoke.cc", SMOKE_SOURCE, len(SMOKE_SOURCE))
+    lib.atlas_clang_set_record_ir(1)
+    rc = lib.clang_parseTranslationUnit2(index, b"smoke.cc", None, 0, ctypes.byref(unsaved), 1, 0, ctypes.byref(tu))
+    if rc == 0 and tu.value:
+        on_bytes = ON_BYTES(lambda data, size, _user: payload.append(ctypes.string_at(data, size)) or 0)
+        rc = lib.atlas_clang_emit_active_ir_bin(ctypes.byref(IrEmitOpts(0, 0)), on_bytes, None, ctypes.byref(err))
+        if err.value:
+            lib.atlas_clang_free_string(err)
+        lib.clang_disposeTranslationUnit(tu)
+    lib.clang_disposeIndex(index)
+    if rc != 0 or not payload or not payload[0].startswith(b"AIR1"):
+        head = payload[0][:4] if payload else None
+        raise RuntimeError(f"smoke.cc: parse or AIR1 emission failed (rc={rc}, payload starts {head})")
+
+
+def smoke_child(lib_path: str, scenario: str) -> None:
+    """Runs one SMOKE_SCENARIOS entry in this process."""
+    lib = load_smoke_lib(lib_path)
+    if scenario == "reload":
+        parse_and_emit(lib)
+        _ctypes.FreeLibrary(lib._handle)
+        lib = load_smoke_lib(lib_path)
+        parse_and_emit(lib)
+        _ctypes.FreeLibrary(lib._handle)
+        return
+    errors: list[Exception] = []
+    parsed, release = threading.Barrier(SMOKE_THREADS + 1), threading.Event()
+
+    def work() -> None:
+        try:
+            parse_and_emit(lib)
+        except Exception as exc:  # raised again on the main thread
+            errors.append(exc)
+        parsed.wait()
+        release.wait()
+
+    threads = [threading.Thread(target=work) for _ in range(SMOKE_THREADS)]
+
+    def finish() -> None:
+        release.set()
+        for thread in threads:
+            thread.join()
+
+    for thread in threads:
+        thread.start()
+    parsed.wait()
+    if scenario != "alive-free":
+        finish()
+    if scenario != "no-free":
+        _ctypes.FreeLibrary(lib._handle)
+    finish()
+    if errors:
+        raise errors[0]
+
+
+def run_windows_smoke(lib_path: Path) -> None:
+    for scenario, what in SMOKE_SCENARIOS.items():
+        child = [sys.executable, "-c", SMOKE_CHILD, str(Path(__file__).resolve().parent), str(lib_path), scenario]
+        rc = subprocess.run(child, check=False).returncode
+        if rc != 0:
+            raise RuntimeError(
+                f"Windows native smoke '{scenario}' ({what}) failed (rc={rc & 0xFFFFFFFF:#x}): {lib_path}"
+            )
+    print(f"[verify] Windows load/parse/FreeLibrary smoke OK: {', '.join(SMOKE_SCENARIOS)}")
+
+
 def run_native_smoke(lib_path: Path) -> None:
     lib = ctypes.CDLL(str(lib_path))
     lib.atlas_clang_abi_version.restype = ctypes.c_uint32
     lib.atlas_clang_resource_dir.restype = ctypes.c_char_p
     abi = lib.atlas_clang_abi_version()
-    if abi != 2:
-        raise RuntimeError(f"Expected atlas_clang_abi_version() == 2, got {abi}")
+    if abi != 3:
+        raise RuntimeError(f"Expected atlas_clang_abi_version() == 3, got {abi}")
     res = lib.atlas_clang_resource_dir()
     if not res:
         raise RuntimeError("atlas_clang_resource_dir() returned null")
@@ -161,17 +296,9 @@ def run_native_smoke(lib_path: Path) -> None:
     if not (res_dir / "include" / "stddef.h").is_file():
         raise RuntimeError(f"atlas_clang_resource_dir() missing include/stddef.h: {res_dir}")
     if sys.platform == "win32":
-        probe = (
-            "import ctypes, _ctypes, sys; "
-            "lib = ctypes.CDLL(sys.argv[1]); "
-            "assert lib.atlas_clang_abi_version() == 2; "
-            "_ctypes.FreeLibrary(lib._handle)"
-        )
-        proc = subprocess.run([sys.executable, "-c", probe, str(lib_path)], check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Windows FreeLibrary + exit smoke failed (rc={proc.returncode & 0xFFFFFFFF:#x}): {lib_path}"
-            )
+        run_windows_smoke(lib_path)
+    else:
+        parse_and_emit(load_smoke_lib(str(lib_path)))
     print(f"[verify] native smoke OK: abi={abi} resource_dir={res_dir}")
 
 

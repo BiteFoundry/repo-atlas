@@ -629,7 +629,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `peakRssBytes` | build 프로세스의 최대 상주 메모리(바이트) |
 | `workerPeakRssBytes` | 번역 단위를 파싱한 worker 프로세스들의 최대 상주 메모리 중 가장 큰 값(바이트) |
 | `libclangPath` | 실제로 로드된 `libclang` 라이브러리 경로 |
-| `libclangAbi` | `libatlas_clang` 확장 ABI 판(번들 사이드카는 `2`, 호스트 `libclang` 2-pass IR 경로는 `0`) |
+| `libclangAbi` | `libatlas_clang` 확장 ABI 판(번들 사이드카는 `3`, 호스트 `libclang` 2-pass IR 경로는 `0`) |
 
 - 메모리 값은 Linux에서만 있음(`/proc/self/status`의 `VmHWM`). Windows와 macOS에서는 필드가 없음
 - `repo-atlas mcp --report`의 `atlas_coverage`가 `peakRssBytes`, `workerPeakRssBytes`를 있을 때 그대로 보임 (16장)
@@ -643,7 +643,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 |---|---|---|
 | atlas-data와 사이드카의 `schema` | `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1` | 이미 있는 필드의 뜻이나 형식을 바꾸거나 필수 필드를 더할 때만. 지금까지 없음 |
 | 묶은 형식(`atlas_model::packed`)의 머리글 | `RATLAS` + 판 4 | 화면(뷰어 엔진)이 읽는 열을 더하거나 바꿀 때만 |
-| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 22, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
+| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 23, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`, `.r23` 바이너리 배치 `AC23`: `lz4_flex` + `postcard`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
 | 실행 파일 | SemVer `vX.Y.Z`(workspace `Cargo.toml`의 `version`) | 아래 "릴리스" |
 
 **`repo-atlas/1`: 더하기만 함 (additive-optional)**
@@ -664,7 +664,8 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 - `N`은 캐시 열쇠의 소금에 들어가므로, 올리면 옛 항목은 맞는 것이 없어 다시 파싱됨. 캐시 폴더를 지울 필요는 없고 결과 데이터도 캐시 유무와 상관없이 같음
 - 올리는 때: 저장하는 파싱 결과(`Tu`)의 필드나 직렬화가 바뀔 때, 열쇠에 넣는 것의 뜻이 바뀔 때, 같은 입력에서 추출기가 다른 결과를 내게 될 때(추출 규칙 수정). 헷갈리면 올림: 안 올려서 생기는 것은 조용히 틀린 데이터이고, 올려서 드는 것은 한 번의 다시 파싱
-- `build --shard K/N`으로 나눠 채우는 러너들은 같은 판의 실행 파일을 써야 함. 판이 다르면 서로의 항목을 못 씀
+- `build --shard K/N`으로 나눠 채우는 러너들은 같은 판의 실행 파일을 써야 함. 판이 다르면 서로의 항목을 못 씀. 기본 분배는 `mod`(`i % N == K`)이며 `--shard-by group`으로 PCH 그룹 단위 분배도 가능함
+- 영구 PCH 저장소는 `build --cache-dir` 경로의 하위 디렉터리가 아니라 형제 디렉터리 `<cache_dir>-pch`(`pch-cache/1`)에 둠(`--no-cache`·`--overlay`에서는 비활성). `--pch-warm`으로 공유 PCH를 먼저 채울 수 있음
 
 **릴리스**
 

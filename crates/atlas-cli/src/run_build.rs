@@ -1,6 +1,6 @@
 use super::{args::*, build, chart, cpp_build, format::*, script_build};
 use anyhow::Context;
-use atlas_model::validate;
+use atlas_model::validate::validate_atlas;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -49,7 +49,9 @@ pub(super) fn run_build(mut args: BuildArgs, stdout: &mut impl Write) -> Result<
         .unwrap_or_else(|| detect_lang(&dir, args.compile_commands.is_some()));
     let history = args.commits.is_some() || args.last.is_some() || args.append.is_some();
     let shard = args.shard.as_deref().map(parse_shard).transpose()?;
-    check_snapshot_options(lang, history, shard.is_some(), args.no_cache, &args.cpp)?;
+    // the builds that only fill the cache
+    let cache_only = (shard.map(|_| "--shard는")).or(args.pch_warm.then_some("--pch-warm은"));
+    check_snapshot_options(lang, history, cache_only, args.no_cache, &args.cpp)?;
     match lang {
         Lang::Cpp => cpp_build::build_cpp(&dir, args, shard, stdout),
         Lang::Rust => build_rust(dir, args, stdout),
@@ -67,13 +69,15 @@ pub(super) fn run_build(mut args: BuildArgs, stdout: &mut impl Write) -> Result<
 fn check_snapshot_options(
     lang: Lang,
     history: bool,
-    shard: bool,
+    cache_only: Option<&str>,
     no_cache: bool,
     cpp: &CppArgs,
 ) -> Result<(), Failure> {
-    if shard && (lang != Lang::Cpp || history || no_cache) {
+    if let Some(flag) = cache_only
+        && (lang != Lang::Cpp || history || no_cache)
+    {
         return Err(Failure::Other(anyhow::anyhow!(
-            "--shard는 캐시를 쓰는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀: --no-cache, --append, --commits, --last와 함께 쓸 수 없음"
+            "{flag} 캐시를 쓰는 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀: --no-cache, --append, --commits, --last와 함께 쓸 수 없음"
         )));
     }
     // --no-ir is Rust's too; the rest are one C/C++ snapshot's
@@ -208,9 +212,8 @@ fn write_rust(
         build::strip_code(&mut built.atlas);
     }
     let chart_report = chart::report(&built.atlas)?;
-    let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
-    let checked = validate(&data);
-    write_json_file(&out, &data)?;
+    let checked = validate_atlas(&built.atlas);
+    write_json_file(&out, &built.atlas)?;
     if let Some(path) = report {
         write_rust_report(&built, chart_report.as_ref(), &path)?;
     }

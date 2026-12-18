@@ -5,6 +5,7 @@
 #include "clang/AST/DeclCXX.h"
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/FileManager.h"
+#include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGen/ModuleBuilder.h"
 #include "clang/Frontend/ASTUnit.h"
 #include "clang/Frontend/CompilerInvocation.h"
@@ -12,6 +13,7 @@
 #include "clang/Serialization/ASTReader.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -169,28 +171,25 @@ const llvm::CallBase *matchCleanupInFalseSucc(const llvm::BasicBlock &BB,
   return (Callee && isDestructorSymbol(Callee->getName())) ? CB : nullptr;
 }
 
+// The flag store, its load and the conditional branch on it end a block, so only the
+// three instructions before each conditional terminator are looked at.
 const llvm::CallBase *findDeadNrvoCleanup(const llvm::Function &F) {
   const llvm::Value *Slot = findReturnSlot(F);
   if (!Slot)
     return nullptr;
   for (const llvm::BasicBlock &BB : F) {
-    for (auto It = BB.begin(), End = BB.end(); It != End; ++It) {
-      const llvm::AllocaInst *Flag = matchNrvoFlagStore(*It);
-      if (!Flag)
-        continue;
-      auto Next1 = std::next(It);
-      auto Next2 = (Next1 != End) ? std::next(Next1) : End;
-      if (Next2 == End)
-        continue;
-      const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&*Next1);
-      const auto *BI = llvm::dyn_cast<llvm::BranchInst>(&*Next2);
-      if (!LI || LI->getPointerOperand() != Flag || !LI->getType()->isIntegerTy(1))
-        continue;
-      if (!BI || !BI->isConditional() || BI->getCondition() != LI)
-        continue;
-      if (const auto *CB = matchCleanupInFalseSucc(BB, *BI, Slot))
-        return CB;
-    }
+    const auto *BI = llvm::dyn_cast_or_null<llvm::BranchInst>(BB.getTerminator());
+    if (!BI || !BI->isConditional())
+      continue;
+    const auto *LI = llvm::dyn_cast_or_null<llvm::LoadInst>(BI->getPrevNode());
+    if (!LI || BI->getCondition() != LI || !LI->getType()->isIntegerTy(1))
+      continue;
+    const llvm::Instruction *Store = LI->getPrevNode();
+    const llvm::AllocaInst *Flag = Store ? matchNrvoFlagStore(*Store) : nullptr;
+    if (!Flag || LI->getPointerOperand() != Flag)
+      continue;
+    if (const auto *CB = matchCleanupInFalseSucc(BB, *BI, Slot))
+      return CB;
   }
   return nullptr;
 }
@@ -367,7 +366,7 @@ void replayEvents(clang::CodeGenerator &Gen, clang::ASTContext &Ctx,
 using CppTableList =
     std::vector<std::pair<llvm::StringRef, std::vector<llvm::StringRef>>>;
 
-void collectVtables(const llvm::Module &M, CppTableList &CppTables) {
+void collectVtables(const llvm::Module &M, bool Microsoft, CppTableList &CppTables) {
   llvm::DenseMap<const llvm::GlobalValue *, std::vector<llvm::StringRef>> Storage;
   for (const llvm::GlobalVariable &GV : M.globals()) {
     if (!GV.hasInitializer())
@@ -376,7 +375,7 @@ void collectVtables(const llvm::Module &M, CppTableList &CppTables) {
     if (Name.starts_with("??_7") || Name.starts_with("_ZTV")) {
       CppTables.emplace_back(Name, std::vector<llvm::StringRef>());
       collectConstantFunctions(GV.getInitializer(), CppTables.back().second);
-    } else if (containsMsvcRttiLocator(GV.getInitializer())) {
+    } else if (Microsoft && containsMsvcRttiLocator(GV.getInitializer())) {
       collectConstantFunctions(GV.getInitializer(), Storage[&GV]);
     }
   }
@@ -560,10 +559,119 @@ RawDefRec extractFunctionDef(const llvm::Function &F, MetaTable &Meta,
   return Def;
 }
 
-} // namespace
+struct RawUnit {
+  MetaTable Meta;
+  std::vector<RawDefRec> Defs;
+  std::vector<size_t> DeadCleanups;
+  CppTableList CppTables;
+  size_t Ssa = 0;
+};
 
-bool emitUnitIrJson(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
-                    std::string &OutJson, std::string &OutErr) {
+void putU32(std::string &Out, uint32_t V) {
+  const char Bytes[4] = {static_cast<char>(V), static_cast<char>(V >> 8),
+                         static_cast<char>(V >> 16), static_cast<char>(V >> 24)};
+  Out.append(Bytes, 4);
+}
+
+// AIR1 writes an absent u32 as u32::MAX.
+void putOpt(std::string &Out, const std::optional<uint32_t> &V) {
+  putU32(Out, V ? *V : UINT32_MAX);
+}
+
+// The AIR1 string table: each string once, by first use.
+struct Air1Strings {
+  llvm::StringMap<uint32_t> Ids;
+  std::string Table;
+
+  uint32_t intern(llvm::StringRef S) {
+    auto [It, New] = Ids.try_emplace(S, static_cast<uint32_t>(Ids.size()));
+    if (New) {
+      putU32(Table, static_cast<uint32_t>(S.size()));
+      Table.append(S.data(), S.size());
+    }
+    return It->second;
+  }
+};
+
+void writeAir1Code(const RawUnit &R, Air1Strings &Str, std::string &Out) {
+  putU32(Out, static_cast<uint32_t>(R.Defs.size()));
+  for (const RawDefRec &D : R.Defs) {
+    putU32(Out, Str.intern(D.Symbol));
+    Out.push_back(D.Local ? 1 : 0);
+    putOpt(Out, D.Debug);
+    putU32(Out, static_cast<uint32_t>(D.Calls.size()));
+    for (const RawCallRec &C : D.Calls) {
+      putOpt(Out, C.Symbol ? std::optional<uint32_t>(Str.intern(*C.Symbol))
+                           : std::nullopt);
+      putOpt(Out, C.Debug);
+      putU32(Out, static_cast<uint32_t>(C.Line));
+    }
+  }
+  putU32(Out, static_cast<uint32_t>(R.CppTables.size()));
+  for (const auto &Table : R.CppTables) {
+    putU32(Out, Str.intern(Table.first));
+    putU32(Out, static_cast<uint32_t>(Table.second.size()));
+    for (llvm::StringRef Slot : Table.second)
+      putU32(Out, Str.intern(Slot));
+  }
+  putU32(Out, static_cast<uint32_t>(R.DeadCleanups.size()));
+  for (size_t Line : R.DeadCleanups)
+    putU32(Out, static_cast<uint32_t>(Line));
+}
+
+void writeAir1Pairs(const std::vector<std::pair<uint32_t, uint32_t>> &Pairs,
+                    std::string &Out) {
+  putU32(Out, static_cast<uint32_t>(Pairs.size()));
+  for (const auto &KV : Pairs) {
+    putU32(Out, KV.first);
+    putU32(Out, KV.second);
+  }
+}
+
+void writeAir1Metadata(const MetaTable &Meta, Air1Strings &Str, std::string &Out) {
+  putU32(Out, static_cast<uint32_t>(Meta.Files.size()));
+  for (const auto &F : Meta.Files) {
+    putU32(Out, F.Id);
+    putU32(Out, Str.intern(F.Filename));
+    putU32(Out, Str.intern(F.Directory));
+  }
+  putOpt(Out, Meta.UnitFile);
+  putU32(Out, static_cast<uint32_t>(Meta.Subprograms.size()));
+  for (const auto &SP : Meta.Subprograms) {
+    putU32(Out, SP.Id);
+    putOpt(Out, SP.File);
+    putU32(Out, SP.Line);
+    putU32(Out, Str.intern(SP.Name));
+  }
+  writeAir1Pairs(Meta.Scopes, Out);
+  writeAir1Pairs(Meta.ScopeFiles, Out);
+  putU32(Out, static_cast<uint32_t>(Meta.Locations.size()));
+  for (const auto &L : Meta.Locations) {
+    putU32(Out, L.Id);
+    putU32(Out, L.Scope);
+    putOpt(Out, L.Parent);
+    putU32(Out, L.Line);
+  }
+}
+
+// [4B "AIR1"][u32 str_count][(u32 len, bytes)...][definitions][cpp_tables]
+// [dead_cleanups][metadata][u64 ssa], little-endian; strings are table indexes.
+void serializeAir1(const RawUnit &R, std::string &Out) {
+  Air1Strings Str;
+  std::string Body;
+  writeAir1Code(R, Str, Body);
+  writeAir1Metadata(R.Meta, Str, Body);
+  putU32(Body, static_cast<uint32_t>(R.Ssa));
+  putU32(Body, static_cast<uint32_t>(static_cast<uint64_t>(R.Ssa) >> 32));
+  Out.assign("AIR1");
+  putU32(Out, static_cast<uint32_t>(Str.Ids.size()));
+  Out += Str.Table;
+  Out += Body;
+}
+
+std::unique_ptr<llvm::Module> generateModule(clang::ASTUnit &Unit,
+                                             const std::vector<SemaEvent> &Events,
+                                             llvm::LLVMContext &VM, std::string &OutErr) {
   clang::ASTContext &Ctx = Unit.getASTContext();
   clang::CodeGenOptions CGOpts = Unit.getCodeGenOpts();
   CGOpts.setDebugInfo(llvm::codegenoptions::DebugLineTablesOnly);
@@ -575,15 +683,24 @@ bool emitUnitIrJson(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
   CGOpts.CoverageMapping = 0;
   CGOpts.DebugColumnInfo = 0;
   CGOpts.RelaxedAliasing = 1;
+  // Nor profile use, gcov files, profiling debug info, linker options, llvm.ident or the
+  // producer's flags.
+  CGOpts.setProfileUse(llvm::driver::ProfileInstrKind::ProfileNone);
+  CGOpts.CoverageNotesFile.clear();
+  CGOpts.CoverageDataFile.clear();
+  CGOpts.DebugInfoForProfiling = 0;
+  CGOpts.PseudoProbeForProfiling = 0;
+  CGOpts.Autolink = 0;
+  CGOpts.EmitVersionIdentMetadata = 0;
+  CGOpts.DwarfDebugFlags.clear();
 
-  llvm::LLVMContext VM;
   std::unique_ptr<clang::CodeGenerator> Gen(clang::CreateLLVMCodeGen(
       Unit.getDiagnostics(), Unit.getMainFileName(),
       Unit.getFileManager().getVirtualFileSystemPtr(),
-      Unit.getHeaderSearchOpts(), Unit.getPreprocessorOpts(), CGOpts, VM));
+      Unit.getAtlasHeaderSearchOpts(), Unit.getAtlasPreprocessorOpts(), CGOpts, VM));
   if (!Gen) {
     OutErr = "CreateLLVMCodeGen returned null";
-    return false;
+    return nullptr;
   }
 
   Gen->Initialize(Ctx);
@@ -592,34 +709,55 @@ bool emitUnitIrJson(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
     replayEvents(*Gen, Ctx, Events);
   }
   std::unique_ptr<llvm::Module> M(Gen->ReleaseModule());
-  if (!M) {
+  if (!M)
     OutErr = "CodeGenerator::ReleaseModule returned null";
-    return false;
-  }
+  return M;
+}
 
-  MetaTable Meta;
-  for (const llvm::DICompileUnit *CU : M->debug_compile_units()) {
+void collectRawUnit(const llvm::Module &M, bool Microsoft, RawUnit &R) {
+  for (const llvm::DICompileUnit *CU : M.debug_compile_units()) {
     if (const llvm::DIFile *F = CU->getFile()) {
-      Meta.UnitFile = Meta.internFile(F);
+      R.Meta.UnitFile = R.Meta.internFile(F);
       break;
     }
   }
-
-  std::vector<RawDefRec> Defs;
-  std::vector<size_t> DeadCleanups;
   size_t NextCallLine = 1;
-  size_t SsaCount = 0;
-  for (const llvm::Function &F : *M) {
+  for (const llvm::Function &F : M) {
     if (!F.isDeclaration())
-      Defs.push_back(
-          extractFunctionDef(F, Meta, NextCallLine, SsaCount, DeadCleanups));
+      R.Defs.push_back(
+          extractFunctionDef(F, R.Meta, NextCallLine, R.Ssa, R.DeadCleanups));
   }
+  collectVtables(M, Microsoft, R.CppTables);
+}
 
-  CppTableList CppTables;
-  collectVtables(*M, CppTables);
-
-  serializeRawUnitIr(Defs, CppTables, DeadCleanups, Meta, SsaCount, OutJson);
+template <typename Serialize>
+bool emitUnitIr(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
+                std::string &Out, std::string &OutErr, Serialize Write) {
+  llvm::LLVMContext VM;
+  std::unique_ptr<llvm::Module> M = generateModule(Unit, Events, VM, OutErr);
+  if (!M)
+    return false;
+  RawUnit R;
+  collectRawUnit(*M,
+                 Unit.getASTContext().getTargetInfo().getCXXABI().isMicrosoft(), R);
+  Write(R, Out);
   return true;
+}
+
+} // namespace
+
+bool emitUnitIrJson(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
+                    std::string &OutJson, std::string &OutErr) {
+  return emitUnitIr(Unit, Events, OutJson, OutErr,
+                    [](const RawUnit &R, std::string &Out) {
+                      serializeRawUnitIr(R.Defs, R.CppTables, R.DeadCleanups, R.Meta,
+                                         R.Ssa, Out);
+                    });
+}
+
+bool emitUnitIrAir1(clang::ASTUnit &Unit, const std::vector<SemaEvent> &Events,
+                    std::string &OutBytes, std::string &OutErr) {
+  return emitUnitIr(Unit, Events, OutBytes, OutErr, serializeAir1);
 }
 
 } // namespace atlas_clang
