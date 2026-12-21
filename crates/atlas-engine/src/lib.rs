@@ -53,7 +53,7 @@ pub use scene::{Item, LIMIT, Region, Scene, SceneEdge, SceneNode};
 pub use search::{SearchHit, SearchIndex, search, tokens};
 pub use sidecar::{
     COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
-    METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
+    METRICS_SCHEMA, MemoryMetric, MetricsIngestStats, MetricsSidecar, ProfileMetric,
 };
 pub use smells::{SmellItem, SmellKind, SmellOptions, SmellSeverity, SmellsResult, smells};
 pub use statechart::{ChartReport, OffPath, chart_report};

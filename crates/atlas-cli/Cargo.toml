@@ -11,6 +11,9 @@ publish.workspace = true
 name = "repo-atlas"
 path = "src/main.rs"
 
+[features]
+dhat-heap = ["dep:dhat"]
+
 [dependencies]
 atlas-model.workspace = true
 atlas-engine.workspace = true
@@ -29,6 +32,7 @@ clap.workspace = true
 flate2.workspace = true
 anyhow.workspace = true
 sha2.workspace = true
+dhat = { version = "0.3", optional = true }
 
 # The global allocator (main.rs). On Linux, `override` also takes malloc and free, so libclang's
 # allocations in cpp-worker go through it too.

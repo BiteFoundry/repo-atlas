@@ -11,9 +11,12 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod config;
 mod context;
 mod cpp;
 mod gate;
+mod ledger;
+mod measure;
 mod ratchet;
 mod report;
 mod triage;
@@ -21,7 +24,7 @@ mod triage;
 use anyhow::Context as _;
 use atlas_engine::MetricsSidecar;
 use atlas_model::Atlas;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -39,6 +42,8 @@ enum Cmd {
     Triage {
         /// atlas-data JSON 파일
         atlas: PathBuf,
+        #[arg(long, value_enum)]
+        mode: Mode,
         #[command(flatten)]
         queue: Queue,
     },
@@ -81,9 +86,10 @@ impl Mode {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Queue {
-    #[arg(long, value_enum)]
+    // The two subcommands have different requirements for --mode.
+    #[arg(skip = Mode::Struct)]
     pub mode: Mode,
     /// 프로파일 사이드카 (repo-atlas ingest가 만든 repo-atlas-metrics/1 JSON)
     #[arg(long)]
@@ -107,10 +113,23 @@ impl Queue {
     }
 }
 
+const DEFAULT_ATLAS_CMD: &str = "repo-atlas build .";
+
 #[derive(Args)]
 pub struct RunArgs {
     /// 대상 git 저장소 (cargo workspace, 또는 repo.lang이 cpp인 데이터의 cmake 저장소). HEAD에서 worktree를 만들어 그 안에서만 고친다
     pub repo: PathBuf,
+    /// RSI 설정 파일. 명시한 경우에만 읽는다
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// 워크로드의 입력 디렉터리 (기본은 저장소의 .atlas-harness/corpus)
+    #[arg(long, value_name = "PATH")]
+    pub corpus: Option<PathBuf>,
+    /// 제어용 repo-atlas 실행 파일
+    #[arg(long, value_name = "PATH")]
+    pub control_bin: Option<PathBuf>,
+    #[arg(long, value_enum, required_unless_present = "config")]
+    pub mode: Option<Mode>,
     /// HEAD의 atlas-data JSON 파일. 없으면 --atlas-cmd로 만든다
     #[arg(long)]
     pub atlas: Option<PathBuf>,
@@ -173,7 +192,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub target_dir: Option<PathBuf>,
     /// atlas-data를 만드는 명령. worktree에서 셸로 실행하고 뒤에 --out <파일>을 붙인다
-    #[arg(long, default_value = "repo-atlas build .")]
+    #[arg(long, default_value = DEFAULT_ATLAS_CMD)]
     pub atlas_cmd: String,
     /// C/C++: cmake 빌드 폴더 (worktree 기준). 없으면 cmake -S . -B <폴더>로 만든다
     #[arg(long, default_value = "build")]
@@ -189,6 +208,51 @@ pub struct RunArgs {
     pub gbench: Option<String>,
 }
 
+impl RunArgs {
+    fn load_config(&mut self, matches: &ArgMatches) -> anyhow::Result<Option<config::Config>> {
+        self.queue.mode = self.mode.unwrap_or(Mode::Perf);
+        if let Some(bin) = &self.control_bin {
+            anyhow::ensure!(
+                bin.is_file(),
+                "--control-bin must be a file: {}",
+                bin.display()
+            );
+        }
+        let Some(path) = &self.config else {
+            return Ok(None);
+        };
+        let corpus = std::path::absolute(
+            self.corpus
+                .as_deref()
+                .unwrap_or(&self.repo.join(".atlas-harness/corpus")),
+        )?;
+        let cli = config::CliOverrides {
+            args: self,
+            matches,
+        };
+        let cfg = config::load_config(path, &self.repo, &corpus, Some(cli))?;
+        self.corpus = Some(corpus);
+        // Existing triage and gate code reads these fields directly.
+        self.queue.limit = cfg.target.candidates_per_round;
+        self.queue
+            .exclude_prefix
+            .clone_from(&cfg.target.exclude_prefix);
+        self.readonly_prefix.clone_from(&cfg.target.readonly_prefix);
+        self.max_attempts = cfg.target.max_attempts;
+        self.min_speedup_pct = cfg.gate.min_speedup_pct;
+        self.max_rss_pct = Some(cfg.gate.max_rss_regression_pct);
+        self.build_cmd.clone_from(&cfg.build.build_cmd);
+        self.test_cmd.clone_from(&cfg.build.test_cmd);
+        self.extra_check.clone_from(&cfg.build.extra_check);
+        self.atlas_cmd = cfg
+            .build
+            .atlas_cmd
+            .clone()
+            .unwrap_or_else(|| DEFAULT_ATLAS_CMD.into());
+        Ok(Some(cfg))
+    }
+}
+
 pub fn read(path: &Path) -> anyhow::Result<String> {
     std::fs::read_to_string(path).with_context(|| path.display().to_string())
 }
@@ -198,14 +262,25 @@ pub fn load_atlas(path: &Path) -> anyhow::Result<Atlas> {
 }
 
 fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
-        Cmd::Triage { atlas, queue } => {
+    let matches = Cli::command().get_matches();
+    match Cli::from_arg_matches(&matches)?.command {
+        Cmd::Triage {
+            atlas,
+            mode,
+            mut queue,
+        } => {
+            queue.mode = mode;
             let atlas = load_atlas(&atlas)?;
             let found = triage::candidates(&atlas, &queue, queue.sidecar()?.as_ref(), &[], None)?;
             println!("{}", serde_json::to_string_pretty(&found)?);
             Ok(())
         }
-        Cmd::Run(args) => ratchet::run(args),
+        Cmd::Run(mut args) => {
+            if let Some(cfg) = args.load_config(matches.subcommand_matches("run").unwrap())? {
+                return ratchet::run_rsi(args, cfg);
+            }
+            ratchet::run(args)
+        }
         Cmd::Report { path, run } => {
             print!("{}", report::report(&path, run.as_deref())?);
             Ok(())
@@ -292,5 +367,150 @@ pub mod fixture {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn run(repo: &Path, flags: &[&str]) -> anyhow::Result<(RunArgs, Option<config::Config>)> {
+        let base = [
+            "atlas-harness",
+            "run",
+            repo.to_str().unwrap(),
+            "--agent-cmd",
+            "true",
+        ];
+        let matches = Cli::command().try_get_matches_from(base.iter().chain(flags))?;
+        let Cmd::Run(mut args) = Cli::from_arg_matches(&matches)?.command else {
+            unreachable!()
+        };
+        let cfg = args.load_config(matches.subcommand_matches("run").unwrap())?;
+        Ok((args, cfg))
+    }
+
+    #[test]
+    fn mode_requirements_and_legacy_activation() {
+        let repo = fixture::temp("legacy-config");
+        fs::write(repo.join("atlas-rsi.toml"), "invalid toml").unwrap();
+        let (args, cfg) = run(&repo, &["--mode", "struct"]).unwrap();
+        assert!(cfg.is_none());
+        assert_eq!(args.queue.mode, Mode::Struct);
+        assert_eq!(args.queue.limit, 10);
+        assert_eq!(args.min_speedup_pct, 5.0);
+        assert!(
+            run(&repo, &[])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("--mode")
+        );
+        assert!(Cli::try_parse_from(["atlas-harness", "triage", "data"]).is_err());
+        assert!(Cli::try_parse_from(["atlas-harness", "triage", "data", "--mode", "perf"]).is_ok());
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn only_explicit_cli_values_override_the_manifest() {
+        let repo = fixture::temp("cli-overrides");
+        let dir = repo.join("settings");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("rsi.toml");
+        fs::write(
+            &path,
+            r#"
+version = 1
+[target]
+objective = "memory"
+candidates_per_round = 7
+max_attempts = 4
+exclude_prefix = ["vendor"]
+readonly_prefix = ["tests"]
+[build]
+release_bin = "tool"
+atlas_cmd = "custom atlas"
+test_cmd = "custom test"
+build_cmd = "make"
+extra_check = "lint"
+[gate]
+time_metric = "wall"
+min_speedup_pct = 1.5
+max_rss_regression_pct = 7.5
+[[workloads]]
+name = "sample"
+cmd = "{bin}"
+oracle = "stdout-equal"
+"#,
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        let (a, cfg) = run(&repo, &["--config", path]).unwrap();
+        let cfg = cfg.unwrap();
+        assert_eq!(a.mode, None);
+        assert_eq!(a.corpus, Some(repo.join(".atlas-harness/corpus")));
+        assert_eq!(cfg.target.objective, config::Objective::Memory);
+        assert_eq!(cfg.gate.time_metric, config::TimeMetric::Wall);
+        assert_eq!(a.queue.limit, 7);
+        assert_eq!(a.max_attempts, 4);
+        assert_eq!(a.min_speedup_pct, 1.5);
+        assert_eq!(a.max_rss_pct, Some(7.5));
+        assert_eq!(a.atlas_cmd, "custom atlas");
+        assert_eq!(a.queue.exclude_prefix, ["vendor"]);
+        assert_eq!(a.readonly_prefix, ["tests", "settings/rsi.toml"]);
+        assert_eq!(a.test_cmd.as_deref(), Some("custom test"));
+
+        // Explicit values equal to the legacy defaults still win.
+        let (a, cfg) = run(
+            &repo,
+            &[
+                "--config",
+                path,
+                "--limit",
+                "10",
+                "--max-attempts",
+                "3",
+                "--min-speedup-pct",
+                "5",
+                "--max-rss-pct",
+                "4",
+                "--exclude-prefix",
+                "lib",
+                "--readonly-prefix",
+                "src",
+                "--atlas-cmd",
+                "repo-atlas build .",
+                "--test-cmd",
+                " ",
+                "--build-cmd",
+                "build",
+                "--extra-check",
+                "check",
+                "--control-bin",
+                path,
+                "--corpus",
+                repo.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.target.candidates_per_round, 10);
+        assert_eq!(cfg.target.max_attempts, 3);
+        assert_eq!(cfg.gate.min_speedup_pct, 5.0);
+        assert_eq!(cfg.gate.max_rss_regression_pct, 4.0);
+        assert_eq!(cfg.target.exclude_prefix, ["lib"]);
+        assert_eq!(cfg.target.readonly_prefix, ["src", "settings/rsi.toml"]);
+        assert_eq!(cfg.build.atlas_cmd.as_deref(), Some("repo-atlas build ."));
+        assert_eq!(cfg.build.test_cmd, None);
+        assert_eq!(a.test_cmd, None);
+        assert_eq!(cfg.build.build_cmd.as_deref(), Some("build"));
+        assert_eq!(cfg.build.extra_check.as_deref(), Some("check"));
+        assert_eq!(a.corpus.as_ref(), Some(&repo));
+        let err = run(&repo, &["--config", path, "--control-bin", "."])
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("--control-bin"));
+        fs::remove_dir_all(repo).unwrap();
     }
 }

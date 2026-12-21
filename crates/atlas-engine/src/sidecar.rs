@@ -84,13 +84,15 @@ impl CoverageSidecar {
     }
 }
 
-/// External profile + file-level change history + OWNERS sidecar (`repo-atlas-metrics/1`) (C9).
+/// CPU, heap and file-level change history + OWNERS sidecar (`repo-atlas-metrics/1`) (C9).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MetricsSidecar {
     pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_source: Option<String>,
     /// Granularity of `history` entries (`"file"` for `git log --numstat` / `p4 filelog`).
@@ -99,11 +101,16 @@ pub struct MetricsSidecar {
     /// Function ID -> profile metrics (CPU %, sample count, self/total time).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile: BTreeMap<String, ProfileMetric>,
+    /// Function ID -> heap allocation and global peak live bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub memory: BTreeMap<String, MemoryMetric>,
     /// Repo-relative file path -> file-level churn, authors, and optional OWNERS.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history: BTreeMap<String, HistoryFileMetric>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_stats: Option<MetricsIngestStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_stats: Option<MetricsIngestStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_stats: Option<MetricsIngestStats>,
 }
@@ -120,6 +127,28 @@ pub struct ProfileMetric {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samples: Option<u64>,
     /// True when matched by name without file/overload disambiguation (e.g. `perf report --stdio`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MemoryMetric {
+    /// Bytes allocated directly by this function and their share of all allocations.
+    #[serde(default)]
+    pub alloc_bytes: u64,
+    #[serde(default)]
+    pub alloc_pct: f64,
+    /// Share of allocated bytes including callees, counted once per stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_alloc_pct: Option<f64>,
+    /// Bytes still live at the global heap peak (dhat `gb`), when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_live_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_live_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ambiguous: bool,
 }

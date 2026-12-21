@@ -21,11 +21,21 @@ pub fn has_mcp(preset: Option<AgentPreset>) -> bool {
 /// The shell command of the agent, and whether it reads the prompt on standard input. `state` (the
 /// harness's folder, where `base.json` and `prompt.md` are) and `wt` are absolute.
 pub fn command(a: &RunArgs, state: &Path, wt: &Path) -> std::io::Result<(String, bool)> {
+    command_with_control(a, state, wt, None)
+}
+
+pub fn command_with_control(
+    a: &RunArgs,
+    state: &Path,
+    wt: &Path,
+    control_repo_atlas: Option<&Path>,
+) -> std::io::Result<(String, bool)> {
     let Some(preset) = a.agent else {
         // the command line has --agent-cmd whenever it has no --agent
         return Ok((a.agent_cmd.clone().unwrap_or_default(), true));
     };
     let base = state.join("base.json");
+    let control = control_repo_atlas.unwrap_or(Path::new("repo-atlas"));
     let model =
         |flag: &str| (a.model.as_ref()).map_or(String::new(), |m| format!(" {flag} \"{m}\""));
     // codex reads these as TOML literal strings ('...'), where a backslash would be kept as written
@@ -35,7 +45,7 @@ pub fn command(a: &RunArgs, state: &Path, wt: &Path) -> std::io::Result<(String,
         AgentPreset::Claude => {
             let cfg = state.join("mcp-config.json");
             let servers = json!({"mcpServers": {"repo_atlas":
-                {"command": "repo-atlas", "args": ["mcp", base.display().to_string()]}}});
+                {"command": control, "args": ["mcp", base.display().to_string()]}}});
             std::fs::write(&cfg, servers.to_string())?;
             let cmd = format!(
                 "claude -p --permission-mode bypassPermissions --no-session-persistence \
@@ -48,9 +58,10 @@ pub fn command(a: &RunArgs, state: &Path, wt: &Path) -> std::io::Result<(String,
         AgentPreset::Codex => {
             let cmd = format!(
                 "codex exec --sandbox workspace-write --skip-git-repo-check -C \"{}\" \
-                 -c \"mcp_servers.repo_atlas.command='repo-atlas'\" \
+                 -c \"mcp_servers.repo_atlas.command='{}'\" \
                  -c \"mcp_servers.repo_atlas.args=['mcp','{}']\"{} -",
                 slash(wt),
+                slash(control),
                 slash(&base),
                 model("-m")
             );
@@ -122,6 +133,23 @@ mod tests {
         let a = args(&["--agent", "codex", "--model", "gpt-5"]);
         let (cmd, _) = command(&a, &state, &wt).unwrap();
         assert_eq!(cmd, format!("{want} -m \"gpt-5\" -"));
+    }
+
+    #[test]
+    fn frozen_mcp_command_is_native_for_claude_and_slash_separated_for_codex() {
+        let state = temp("agent-control");
+        let bin = crate::gate::Gate::control_bin_exe(&state);
+        let preset = |name| {
+            command_with_control(&args(&["--agent", name]), &state, &state, Some(&bin)).unwrap()
+        };
+        preset("claude");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join("mcp-config.json")).unwrap()).unwrap();
+        assert_eq!(written["mcpServers"]["repo_atlas"]["command"], json!(bin));
+        let (cmd, _) = preset("codex");
+        let path = bin.display().to_string().replace('\\', "/");
+        assert!(cmd.contains(&format!("mcp_servers.repo_atlas.command='{path}'")));
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

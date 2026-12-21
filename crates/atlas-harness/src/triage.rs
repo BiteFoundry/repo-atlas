@@ -1,19 +1,19 @@
 //! The candidate queue: which functions to hand to the agent, in what order.
 
-use crate::{Mode, Queue};
+use crate::{Mode, Queue, config::Objective};
 use atlas_engine::{
-    Engine, HotspotOptions, HotspotSort, MetricsSidecar, SmellKind, SmellOptions, View,
+    Engine, HotspotOptions, HotspotSort, MetricsSidecar, Reached, SmellKind, SmellOptions, View,
     compute_static_metrics, hotspots, smells, tests_for,
 };
-use atlas_model::Atlas;
+use atlas_model::{Atlas, schema::Function};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     pub id: String,
-    /// a smell kind, `hotspot` or `profile`
+    /// a smell kind, `hotspot`, `profile`, `memory` or `target`
     pub kind: String,
     pub file: String,
     pub line: u32,
@@ -37,6 +37,14 @@ pub fn matches_readonly_prefix(path: &str, prefix: &str) -> bool {
         .starts_with(&prefix.replace('\\', "/"))
 }
 
+fn excluded(file: &str, queue: &Queue, readonly: &[String]) -> bool {
+    queue
+        .exclude_prefix
+        .iter()
+        .any(|p| matches_exclude_prefix(file, p))
+        || readonly.iter().any(|p| matches_readonly_prefix(file, p))
+}
+
 /// At most `limit` functions, each once. `struct`: god_function, then hub, then duplicate smells, then
 /// the top hotspots; functions a command reaches come first, then those a test reaches. `perf`: the
 /// sidecar's profiled functions by self time, then nested_loop and loop_hot_op smells; functions a command reaches
@@ -50,14 +58,18 @@ pub fn candidates(
 ) -> anyhow::Result<Vec<Candidate>> {
     let engine = Engine::new(atlas)?;
     let view = engine.view(0);
-    let excluded = |file: &str| {
-        queue
-            .exclude_prefix
-            .iter()
-            .any(|p| matches_exclude_prefix(file, p))
-            || readonly.iter().any(|p| matches_readonly_prefix(file, p))
-    };
-    let mut out = ranked_candidates(atlas, &view, queue, sidecar, excluded);
+    let excluded = |file: &str| excluded(file, queue, readonly);
+    let out = ranked_candidates(atlas, &view, queue, sidecar, excluded);
+    select_target(atlas, &view, out, excluded, target)
+}
+
+fn select_target(
+    atlas: &Atlas,
+    view: &View<'_>,
+    mut out: Vec<Candidate>,
+    excluded: impl Fn(&str) -> bool,
+    target: Option<&str>,
+) -> anyhow::Result<Vec<Candidate>> {
     if let Some(id) = target {
         out.retain(|c| c.id == id);
         if out.is_empty() {
@@ -71,19 +83,148 @@ pub fn candidates(
                 "target {id} is in excluded/read-only path {}",
                 f.file
             );
-            out.push(Candidate {
-                id: id.into(),
-                file: f.file.clone(),
-                line: f.line,
-                kind: "target".into(),
-                score: 0.0,
-                reason: "explicit target".into(),
-                commands: view.kinship(id).len(),
-                tests: tests_for(atlas, &view, &[id], None).tests.len(),
-            });
+            out.push(candidate(
+                atlas,
+                view,
+                f,
+                "target".into(),
+                0.0,
+                "explicit target".into(),
+            ));
         }
     }
     Ok(out)
+}
+
+pub(super) fn metric<'a, T>(map: &'a BTreeMap<String, T>, f: &Function) -> Option<&'a T> {
+    map.get(&f.id).or_else(|| map.get(f.symbol.as_deref()?))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rsi_candidates(
+    atlas: &Atlas,
+    queue: &Queue,
+    objective: Objective,
+    sidecar: Option<&MetricsSidecar>,
+    readonly: &[String],
+    exhausted: &HashSet<(String, String)>,
+    skip_ids: &HashSet<String>,
+    target: Option<&str>,
+) -> anyhow::Result<Vec<Candidate>> {
+    let engine = Engine::new(atlas)?;
+    let view = engine.view(0);
+    let excluded = |file: &str| excluded(file, queue, readonly);
+    let eligible = |f: &Function| {
+        !excluded(&f.file)
+            && (target == Some(&f.id)
+                || (!skip_ids.contains(&f.id)
+                    && !exhausted.contains(&(f.id.clone(), f.hash.clone()))))
+    };
+    let index = compute_static_metrics(atlas, &view);
+    let mut loops = smells(atlas, &view, &index, None, &SmellOptions::default()).items;
+    loops.retain(|i| matches!(i.kind, SmellKind::NestedLoop | SmellKind::LoopHotOp));
+    loops.sort_by_key(|i| i.kind);
+
+    let rank = |memory: bool| {
+        let mut rows = Vec::new();
+        if let Some(s) = sidecar {
+            for &f in view.snapshot.functions.values() {
+                let id = f.id.as_str();
+                if memory {
+                    let Some(m) = metric(&s.memory, f) else {
+                        continue;
+                    };
+                    let peak = m
+                        .peak_live_pct
+                        .map_or(String::new(), |p| format!("peakLivePct={p}, "));
+                    let reason = format!(
+                        "{peak}allocPct={}, allocBytes={}",
+                        m.alloc_pct, m.alloc_bytes
+                    );
+                    let score = m.peak_live_pct.unwrap_or(m.alloc_pct);
+                    rows.push((f, "memory", score, m.alloc_pct, reason));
+                } else if s.profile_source.as_deref() != Some("dhat")
+                    && let Some(p) = metric(&s.profile, f)
+                    && p.self_pct > 0.0
+                {
+                    let depth = index.by_id[id].loop_depth;
+                    let reason = format!("selfPct={}, loopDepth={depth}", p.self_pct);
+                    rows.push((f, "profile", p.self_pct, 0.0, reason));
+                }
+            }
+        }
+        rows.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.3.total_cmp(&a.3))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        let mut smell_rows = Vec::new();
+        for i in &loops {
+            if !memory || i.kind == SmellKind::LoopHotOp {
+                let f = view.snapshot.functions[i.target.as_str()];
+                smell_rows.push((f, i.kind.as_str(), i.score, 0.0, i.reason.clone()));
+            }
+        }
+        for group in [&mut rows, &mut smell_rows] {
+            group.retain(|(f, ..)| eligible(f));
+            // Rank by cached reach before computing kinship and test paths for the selected IDs.
+            group.sort_by_key(|(f, ..)| view.reached(&f.id) != Some(Reached::Command));
+        }
+        (rows.into_iter(), smell_rows.into_iter())
+    };
+    let mut tiers = match objective {
+        Objective::Runtime => {
+            let (prof, smells) = rank(false);
+            vec![vec![prof], vec![smells]]
+        }
+        Objective::Memory => {
+            let (prof, smells) = rank(true);
+            vec![vec![prof], vec![smells]]
+        }
+        Objective::Pareto => {
+            let (cpu_prof, cpu_smells) = rank(false);
+            let (mem_prof, mem_smells) = rank(true);
+            vec![vec![cpu_prof, mem_prof], vec![cpu_smells, mem_smells]]
+        }
+    };
+    let mut seen = HashSet::new();
+    let out = std::iter::from_fn(|| {
+        for lists in &mut tiers {
+            if let Some(next) = lists
+                .iter_mut()
+                .find_map(|list| list.find(|(f, ..)| seen.insert(f.id.as_str())))
+            {
+                lists.rotate_left(1);
+                return Some(next);
+            }
+        }
+        None
+    })
+    .take(queue.limit)
+    .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason))
+    .collect();
+    select_target(atlas, &view, out, excluded, target)
+}
+
+fn candidate(
+    atlas: &Atlas,
+    view: &View<'_>,
+    f: &Function,
+    kind: String,
+    score: f64,
+    reason: String,
+) -> Candidate {
+    let id = f.id.as_str();
+    Candidate {
+        commands: view.kinship(id).len(),
+        tests: tests_for(atlas, view, &[id], None).tests.len(),
+        file: f.file.clone(),
+        line: f.line,
+        id: id.into(),
+        kind,
+        score,
+        reason,
+    }
 }
 
 fn ranked_candidates(
@@ -153,22 +294,11 @@ fn ranked_candidates(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (id, kind, score, reason) in found {
-        let Some(f) = view.snapshot.functions.get(id.as_str()) else {
-            continue;
-        };
-        if !seen.insert(id.clone()) {
-            continue;
+        if let Some(f) = view.snapshot.functions.get(id.as_str())
+            && seen.insert(id)
+        {
+            out.push(candidate(atlas, view, f, kind, score, reason));
         }
-        out.push(Candidate {
-            commands: view.kinship(&id).len(),
-            tests: tests_for(atlas, view, &[id.as_str()], None).tests.len(),
-            file: f.file.clone(),
-            line: f.line,
-            id,
-            kind,
-            score,
-            reason,
-        });
     }
     out.sort_by_key(|c| (c.commands == 0, mode == Mode::Struct && c.tests == 0));
     out.truncate(limit);
@@ -195,6 +325,151 @@ mod tests {
 
     fn ids(found: &[Candidate]) -> Vec<(&str, &str)> {
         (found.iter().map(|c| (c.id.as_str(), c.kind.as_str()))).collect()
+    }
+
+    #[test]
+    fn rsi_fills_the_limit_after_skipping_exhausted_and_completed_functions() {
+        let mut a = atlas(
+            &[
+                ("a", 1, "fn a() {}"),
+                ("b", 2, "fn b() {}"),
+                ("c", 3, "fn c() {}"),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1",
+            "profile":{"a":{"selfPct":50},"b":{"selfPct":30},"c":{"selfPct":20}}}"#,
+        )
+        .unwrap();
+        let queue = crate::fixture::run_args(&["--limit", "1"]).queue;
+        let exhausted = HashSet::from([("a".into(), "a".into())]);
+        let skip = HashSet::from(["b".into()]);
+        let pick = |a: &Atlas, readonly: &[String], target| {
+            rsi_candidates(
+                a,
+                &queue,
+                Objective::Runtime,
+                Some(&s),
+                readonly,
+                &exhausted,
+                &skip,
+                target,
+            )
+        };
+        assert_eq!(ids(&pick(&a, &[], None).unwrap()), [("c", "profile")]);
+        assert_eq!(ids(&pick(&a, &[], Some("a")).unwrap()), [("a", "profile")]);
+        assert!(pick(&a, &["src/".into()], Some("a")).is_err());
+        a.base.functions[0].hash = "new".into();
+        assert_eq!(ids(&pick(&a, &[], None).unwrap()), [("a", "profile")]);
+    }
+
+    fn ranked(a: &Atlas, s: &MetricsSidecar, objective: Objective, limit: usize) -> Vec<Candidate> {
+        let mut q = crate::fixture::run_args(&[]).queue;
+        q.limit = limit;
+        rsi_candidates(
+            a,
+            &q,
+            objective,
+            Some(s),
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dhat_mirror_never_ranks_as_cpu_and_memory_uses_peak_then_alloc_then_loops() {
+        let cloning =
+            "fn f(v: &[String]) {\n    for x in v {\n        let a = x.clone();\n    }\n}";
+        let a = atlas(
+            &[
+                ("a", 1, "fn a() {}"),
+                ("b", 2, "fn b() {}"),
+                ("c", 3, "fn c() {}"),
+                ("clone", 4, cloning),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        let mut s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profileSource":"dhat",
+            "profile":{"a":{"selfPct":60}},
+            "memory":{"a":{"peakLivePct":10,"allocPct":30,"allocBytes":300},
+                      "b":{"peakLivePct":10,"allocPct":50},"c":{"peakLivePct":20,"allocPct":5}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&ranked(&a, &s, Objective::Runtime, 4)),
+            [("clone", "loop_hot_op")]
+        );
+        let found = ranked(&a, &s, Objective::Memory, 4);
+        assert_eq!(
+            ids(&found),
+            [
+                ("c", "memory"),
+                ("b", "memory"),
+                ("a", "memory"),
+                ("clone", "loop_hot_op")
+            ]
+        );
+        assert_eq!(
+            found[2].reason,
+            "peakLivePct=10, allocPct=30, allocBytes=300"
+        );
+        assert_eq!(
+            ids(&ranked(&a, &s, Objective::Pareto, 4)),
+            [
+                ("c", "memory"),
+                ("b", "memory"),
+                ("a", "memory"),
+                ("clone", "loop_hot_op")
+            ]
+        );
+        for m in s.memory.values_mut() {
+            m.peak_live_pct = None;
+        }
+        assert_eq!(
+            ids(&ranked(&a, &s, Objective::Memory, 1)),
+            [("b", "memory")]
+        );
+    }
+
+    #[test]
+    fn pareto_alternates_distinct_functions_with_command_reach_first() {
+        let a = atlas(
+            &[
+                ("a", 1, "fn a() {}"),
+                ("b", 2, "fn b() {}"),
+                ("c", 3, "fn c() {}"),
+                ("d", 4, "fn d() {}"),
+            ],
+            &[],
+            &[],
+            &["a", "c"],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1",
+            "profile":{"a":{"selfPct":10},"b":{"selfPct":90},"d":{"selfPct":0}},
+            "memory":{"a":{"allocPct":30},"c":{"allocPct":10},"d":{"allocPct":60}}}"#,
+        )
+        .unwrap();
+        let found = ranked(&a, &s, Objective::Pareto, 4);
+        assert_eq!(
+            ids(&found),
+            [
+                ("a", "profile"),
+                ("c", "memory"),
+                ("b", "profile"),
+                ("d", "memory")
+            ]
+        );
+        assert_eq!(ranked(&a, &s, Objective::Pareto, 3), found[..3]);
     }
 
     #[test]

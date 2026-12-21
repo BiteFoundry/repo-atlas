@@ -14,7 +14,7 @@ sha2.workspace = true
 regex.workspace = true
 memchr = "2"
 thiserror.workspace = true
-toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
+toml.workspace = true
 
 [lints]
 workspace = true
