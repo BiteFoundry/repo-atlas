@@ -27,7 +27,7 @@ fn main() {
         }
         "--runs" => {
             let time = if let Some(bin) = last.strip_prefix("fixture oracle ") {
-                let text = fs::read_to_string(bin.trim_matches('"')).unwrap();
+                let text = fs::read_to_string(bin.trim_matches(&['"', '\''][..])).unwrap();
                 20 + 20 * text.matches(" + 0").count()
             } else if last.contains("before-bin") {100} else {50};
             let data = r#"{"results":[{"measurements":[{"time_wall_clock":{"value":TIME}}]}]}"#;

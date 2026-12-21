@@ -1,6 +1,6 @@
 //! Stage 2 checks output bytes before spending time on paired measurements.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
 use std::{env, fs, io};
@@ -32,11 +32,24 @@ pub struct RunMetrics {
     pub rss_bytes: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+pub const HOLDOUT_FAILED: &str = "holdout check failed";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stage2Verdict {
+    Pass,
+    Oracle(String),
+    TrainRegression(String),
+    Holdout,
+    TrainThreshold(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkloadBench {
     pub name: String,
     pub time_metric: String,
+    #[serde(default)]
+    pub requested_time_metric: String,
     pub pairs: usize,
     pub before_time: f64,
     pub after_time: f64,
@@ -79,9 +92,77 @@ fn capture(wt: &Path, cmd: &mut Command, extra_path: Option<&Path>) -> Result<Ve
     Ok(out.stdout)
 }
 
-pub fn run_oracle_capture(
+/// Match hyperfine's shell_words splitting on both platforms, rejecting shell syntax.
+pub(crate) fn parse_direct_cmd(cmd: &str) -> Result<Vec<String>, String> {
+    let mut argv = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ' ' | '\t' | '\n') => {
+                if started {
+                    argv.push(std::mem::take(&mut word));
+                    started = false;
+                }
+                continue;
+            }
+            (None, '#') if !started => {
+                chars.by_ref().find(|&c| c == '\n');
+                continue;
+            }
+            (None, _) if "|&;><`".contains(c) || (c == '$' && chars.peek() == Some(&'(')) => {
+                return Err("workload cmd runs directly under hyperfine --shell=none; avoid unquoted shell operators or invoke a driver script (e.g. sh -c ...)".into());
+            }
+            (None | Some('"'), '\\') => {
+                let next = chars.next().ok_or("trailing backslash in workload cmd")?;
+                if next == '\n' {
+                    continue;
+                }
+                if quote.is_some() && !"\"\\$`".contains(next) {
+                    word.push('\\');
+                }
+                word.push(next);
+            }
+            _ => word.push(c),
+        }
+        started = true;
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in workload cmd".into());
+    }
+    if started {
+        argv.push(word);
+    }
+    if argv.is_empty() {
+        return Err("empty workload cmd".into());
+    }
+    Ok(argv)
+}
+
+pub(crate) fn quote_for_hyperfine(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || "'\"\\#|&;><`$".contains(c))
+            {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn run_oracle_capture_argv(
     wt: &Path,
-    cmd: &str,
+    argv: &[String],
     out_file: Option<&Path>,
     extra_path: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
@@ -89,10 +170,10 @@ pub fn run_oracle_capture(
     if let Some(path) = &file {
         clear_output(path)?;
     }
-    let stdout = capture(wt, &mut crate::gate::shell(cmd), extra_path)?;
+    let stdout = capture(wt, Command::new(&argv[0]).args(&argv[1..]), extra_path)?;
     let Some(path) = file else { return Ok(stdout) };
     if !path.is_file() {
-        return Err(format!("{cmd} did not create {}", path.display()));
+        return Err(format!("{} did not create {}", argv[0], path.display()));
     }
     fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -259,6 +340,11 @@ pub fn summarize_workload(
     Ok(WorkloadBench {
         name: name.into(),
         time_metric: metric.into(),
+        requested_time_metric: match requested_time {
+            MeasureTimeMetric::Instructions => "instructions",
+            MeasureTimeMetric::Wall => "wall",
+        }
+        .into(),
         pairs: pairs.len(),
         before_time,
         after_time,
@@ -310,16 +396,25 @@ pub fn wilcoxon_p(diffs: &[f64]) -> f64 {
     (2.0 * dp[..=w_obs].iter().sum::<f64>()).min(1.0)
 }
 
-pub fn pareto_verdict(
+pub fn classify_train_verdict(
+    objective: MeasureObjective,
+    thresholds: &ParetoThresholds,
+    workloads: &[WorkloadBench],
+) -> Stage2Verdict {
+    match pareto_verdict(objective, thresholds, workloads) {
+        Ok(()) => Stage2Verdict::Pass,
+        Err(reason) if check_regressions(objective, thresholds, workloads).is_err() => {
+            Stage2Verdict::TrainRegression(reason)
+        }
+        Err(reason) => Stage2Verdict::TrainThreshold(reason),
+    }
+}
+
+pub fn check_regressions(
     objective: MeasureObjective,
     thresholds: &ParetoThresholds,
     workloads: &[WorkloadBench],
 ) -> Result<(), String> {
-    const P_MAX: f64 = 0.05;
-    if workloads.is_empty() {
-        return Err("no workloads measured".into());
-    }
-    let mut won = false;
     let speed_limit = thresholds.max_speed_regression_pct;
     for w in workloads {
         let check = |axis: &str, gain: f64, limit: f64| {
@@ -347,6 +442,22 @@ pub fn pareto_verdict(
         if let Some(r) = w.rss_reduction_pct {
             check("peak RSS", r, thresholds.max_rss_regression_pct)?;
         }
+    }
+    Ok(())
+}
+
+pub fn pareto_verdict(
+    objective: MeasureObjective,
+    thresholds: &ParetoThresholds,
+    workloads: &[WorkloadBench],
+) -> Result<(), String> {
+    const P_MAX: f64 = 0.05;
+    if workloads.is_empty() {
+        return Err("no workloads measured".into());
+    }
+    let mut won = false;
+    check_regressions(objective, thresholds, workloads)?;
+    for w in workloads {
         let runtime_win = w.speedup_pct >= thresholds.min_speedup_pct && w.p_time < P_MAX;
         let memory_win = w
             .rss_reduction_pct
@@ -505,6 +616,15 @@ fi
         assert_eq!(w.time_metric, "wall");
         assert_eq!((w.before_time, w.after_time, w.speedup_pct), (4., 3., 25.));
         assert_eq!(w.p_time, 0.125);
+        let mut row = serde_json::to_value(&w).unwrap();
+        assert_eq!(row["requestedTimeMetric"], "instructions");
+        row.as_object_mut().unwrap().remove("requestedTimeMetric");
+        assert_eq!(
+            serde_json::from_value::<WorkloadBench>(row)
+                .unwrap()
+                .requested_time_metric,
+            ""
+        );
         assert_eq!(
             (w.before_rss, w.after_rss, w.rss_reduction_pct, w.p_rss),
             (None, None, None, None)
@@ -550,26 +670,111 @@ fi
     }
 
     #[test]
+    fn direct_cmd_splits_and_round_trips() {
+        let argv = parse_direct_cmd(
+            r#"'C:\my files\tool' '' "" 'a'"b" a\&b a#b # ignored | &
+            "a\"\\\$\`\q" '$(x)' '#' "it's" "a>b" "<" "|" ";" '`' '$' "#,
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            [
+                r"C:\my files\tool",
+                "",
+                "",
+                "ab",
+                "a&b",
+                "a#b",
+                "a\"\\$`\\q",
+                "$(x)",
+                "#",
+                "it's",
+                "a>b",
+                "<",
+                "|",
+                ";",
+                "`",
+                "$"
+            ]
+        );
+        assert_eq!(parse_direct_cmd(&quote_for_hyperfine(&argv)).unwrap(), argv);
+        assert_eq!(
+            quote_for_hyperfine(&parse_direct_cmd(r"prog a\&b").unwrap()),
+            "prog 'a&b'"
+        );
+        assert_eq!(
+            parse_direct_cmd("a\\\nb \\\n \"c\\\nd\"").unwrap(),
+            ["ab", "cd"]
+        );
+        assert_eq!(
+            parse_direct_cmd(r#"sh -c 'echo "$1"' _ "{out}""#).unwrap(),
+            ["sh", "-c", r#"echo "$1""#, "_", "{out}"]
+        );
+        for cmd in ["", " # blank", "foo \\", "foo '", "foo \""] {
+            assert!(parse_direct_cmd(cmd).is_err(), "{cmd}");
+        }
+        for op in ["|", "&&", ";", ">", "<", "`", "$("] {
+            assert!(
+                parse_direct_cmd(&format!("tool a{op}b"))
+                    .unwrap_err()
+                    .contains("--shell=none")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_hyperfine_and_oracle_deliver_identical_argv() {
+        if matches!(Command::new("hyperfine").arg("--version").output(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return;
+        }
+        let dir = temp("argv parity");
+        let argv = parse_direct_cmd(
+            r#"sh -c 'printf "%s\0" "$@" > "args out"' _ 'a path/file' "it's" 'a"b' a\&b ''"#,
+        )
+        .unwrap();
+        let file = Path::new("args out");
+        let oracle = run_oracle_capture_argv(&dir, &argv, Some(file), None).unwrap();
+        assert_eq!(oracle, b"a path/file\0it's\0a\"b\0a&b\0\0");
+        run_once_hyperfine(
+            &dir,
+            Path::new("hf.json"),
+            &quote_for_hyperfine(&argv),
+            Some(file),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs::read(dir.join(file)).unwrap(), oracle);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn oracle_requires_fresh_file_and_preserves_binary_stdout_and_file() {
         let dir = temp("oracle");
         let output = dir.join("out");
         let bytes = b"\xff\0\xfe";
         fs::write(dir.join("input"), bytes).unwrap();
         fs::write(&output, bytes).unwrap();
-        let read = if cfg!(windows) {
-            "type input"
+        let (read, copy, fail) = if cfg!(windows) {
+            (
+                "cmd /C type input",
+                "cmd /C copy /b input out",
+                "cmd /C exit 1",
+            )
         } else {
-            "cat input"
+            ("cat input", "cp input out", "sh -c 'exit 1'")
         };
-        let err = run_oracle_capture(&dir, read, Some(&output), None).unwrap_err();
+        let run =
+            |cmd, file| run_oracle_capture_argv(&dir, &parse_direct_cmd(cmd).unwrap(), file, None);
+        let err = run(read, Some(&output)).unwrap_err();
         assert!(err.contains("did not create"));
         assert!(!output.exists());
-        let stdout = run_oracle_capture(&dir, read, None, None).unwrap();
-        let file = run_oracle_capture(&dir, &format!("{read} > out"), Some(Path::new("out")), None)
-            .unwrap();
+        let stdout = run(read, None).unwrap();
+        let file = run(copy, Some(Path::new("out"))).unwrap();
         compare_oracle_bytes("binary", bytes, &stdout).unwrap();
         compare_oracle_bytes("binary", bytes, &file).unwrap();
-        assert!(run_oracle_capture(&dir, "exit 1", None, None).is_err());
+        assert!(run(fail, None).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
