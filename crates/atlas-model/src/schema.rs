@@ -514,12 +514,32 @@ record!(Edge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctx: Option<Vec<EdgeContext>>,
     /// Call-site locations inside `from`'s file (sorted, deduped); absent when location is unknown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_sites",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sites: Option<Vec<CallSite>>,
     /// Number of dynamic dispatch targets sharing this call site (minimum across sites when merged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<u32>,
 });
+
+// Most edges have only one site. Start with space for one instead of the four
+// records Vec allocates on its first push when the sequence length is unknown.
+fn read_sites<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<CallSite>>, D::Error> {
+    struct Sites(Vec<CallSite>);
+
+    impl<'de> Deserialize<'de> for Sites {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            let mut sites = Vec::with_capacity(1);
+            Vec::deserialize_in_place(de, &mut sites)?;
+            Ok(Self(sites))
+        }
+    }
+
+    Ok(Option::<Sites>::deserialize(de)?.map(|sites| sites.0))
+}
 
 impl Edge {
     /// Outgoing call context(s) entered on `self.to` when traversing this edge from `(self.from, cur)`.

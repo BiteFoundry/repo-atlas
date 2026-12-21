@@ -67,7 +67,7 @@ pub(super) fn diff(slots: &[ActiveSlot<'_>], s: &Session<'_>, atlas: &Atlas, arg
     );
     let mut last = s.diff.borrow_mut();
     if last.as_ref().is_none_or(|(k, _)| *k != key) {
-        let read = |p: &str| crate::diff_data::read_atlas(Path::new(p)).map_err(fail);
+        let read = |p: &str| crate::read_atlas(Path::new(p)).map_err(fail);
         let (base, head) = (
             base_path.map(read).transpose()?,
             head_path.map(read).transpose()?,

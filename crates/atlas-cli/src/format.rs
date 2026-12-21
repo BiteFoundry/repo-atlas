@@ -1,7 +1,7 @@
 use super::{Format, chart, diff};
 use anyhow::Context;
 use atlas_model::validate::validate_atlas;
-use atlas_model::{Report, validate};
+use atlas_model::{Atlas, Report, validate};
 use atlas_pack as pack;
 use serde_json::Value;
 use std::io::Write;
@@ -19,10 +19,27 @@ impl From<anyhow::Error> for Failure {
     }
 }
 
+fn read_json_text(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("{} 읽기 실패", path.display()))
+}
+
+fn parse_json(path: &Path, text: &str) -> anyhow::Result<Value> {
+    serde_json::from_str(text).with_context(|| format!("{} JSON 형식 오류", path.display()))
+}
+
 pub(crate) fn read_json(path: &Path) -> anyhow::Result<Value> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("{} JSON 형식 오류", path.display()))
+    parse_json(path, &read_json_text(path)?)
+}
+
+/// Diff needs only the records. Fall back to the value reader for duplicate fields (last
+/// value wins) and to keep syntax errors distinct from schema errors.
+pub(crate) fn read_atlas(path: &Path) -> anyhow::Result<Atlas> {
+    let text = read_json_text(path)?;
+    if let Ok(atlas) = Atlas::from_json(&text) {
+        return Ok(atlas);
+    }
+    Atlas::from_value(parse_json(path, &text)?)
+        .with_context(|| format!("{} 데이터 읽기 실패", path.display()))
 }
 
 /// Packs `file` with the embedded viewer into the temporary folder, once per run of `tui`.
@@ -142,33 +159,39 @@ pub(super) fn json_pretty(r: &Report) -> String {
 }
 
 pub(super) fn json_value_pretty(v: &Value) -> String {
-    atlas_engine::golden::to_text(v).trim_end().to_string()
+    let mut text = atlas_engine::golden::to_text(v);
+    text.truncate(text.trim_end().len());
+    text
 }
 
 /// Pretty JSON with one-space indentation up to depth 4 (root -> base -> functions/edges ->
 /// record fields), keeping deeper nested structures (`sites`, `meta`, `ctx`) compact on one line
 /// so large C++ atlases do not bloat with per-site whitespace.
-struct DepthFormatter {
+struct DepthFormatter<'a> {
+    whitespace: &'a mut usize,
     depth: usize,
     has_value: bool,
 }
 
-impl DepthFormatter {
+impl<'a> DepthFormatter<'a> {
     const MAX_PRETTY_DEPTH: usize = 4;
-    fn new() -> Self {
+    fn new(whitespace: &'a mut usize) -> Self {
         Self {
+            whitespace,
             depth: 0,
             has_value: false,
         }
     }
-    fn indent<W: Write + ?Sized>(&self, w: &mut W) -> std::io::Result<()> {
+    fn indent<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
         const SPACES: &[u8] = b"    ";
+        let spaces = &SPACES[..self.depth.min(SPACES.len())];
+        *self.whitespace += 1 + spaces.len();
         w.write_all(b"\n")?;
-        w.write_all(&SPACES[..self.depth.min(SPACES.len())])
+        w.write_all(spaces)
     }
 }
 
-impl serde_json::ser::Formatter for DepthFormatter {
+impl serde_json::ser::Formatter for DepthFormatter<'_> {
     fn begin_array<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
         self.depth += 1;
         self.has_value = false;
@@ -227,6 +250,7 @@ impl serde_json::ser::Formatter for DepthFormatter {
     }
     fn begin_object_value<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
         w.write_all(if self.depth <= Self::MAX_PRETTY_DEPTH {
+            *self.whitespace += 1;
             b": "
         } else {
             b":"
@@ -238,16 +262,23 @@ impl serde_json::ser::Formatter for DepthFormatter {
     }
 }
 
+/// Returns the number of formatting bytes, including the trailing newline.
+/// Whitespace within strings is part of the data and never counted here.
 pub(super) fn write_json_value<T: serde::Serialize + ?Sized>(
     mut writer: impl Write,
     value: &T,
-) -> std::io::Result<()> {
+) -> std::io::Result<usize> {
+    let mut whitespace = 1;
     serde::Serialize::serialize(
         value,
-        &mut serde_json::Serializer::with_formatter(&mut writer, DepthFormatter::new()),
+        &mut serde_json::Serializer::with_formatter(
+            &mut writer,
+            DepthFormatter::new(&mut whitespace),
+        ),
     )?;
     writer.write_all(b"\n")?;
-    writer.flush()
+    writer.flush()?;
+    Ok(whitespace)
 }
 
 pub(super) fn write_json_file<T: serde::Serialize + ?Sized>(
@@ -256,7 +287,7 @@ pub(super) fn write_json_file<T: serde::Serialize + ?Sized>(
 ) -> anyhow::Result<()> {
     std::fs::File::create(out)
         .and_then(|file| {
-            write_json_value(std::io::BufWriter::with_capacity(256 * 1024, file), data)
+            write_json_value(std::io::BufWriter::with_capacity(256 * 1024, file), data).map(|_| ())
         })
         .with_context(|| format!("{} 쓰기 실패", out.display()))
 }
@@ -362,6 +393,57 @@ pub(super) fn run_tui(file: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Compare the build writer's output to the input without buffering another copy of the file.
+/// Stop at the first difference so other JSON layouts can go straight to raw validation.
+struct MatchInput<'a>(&'a [u8]);
+
+impl Write for MatchInput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .strip_prefix(bytes)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn matched_minified_len(text: &str, atlas: &Atlas) -> Option<usize> {
+    let mut input = MatchInput(text.as_bytes());
+    let whitespace = write_json_value(std::io::BufWriter::new(&mut input), atlas).ok()?;
+    input.0.is_empty().then(|| text.len() - whitespace)
+}
+
+/// The typed validator checks the JSON an atlas serializes to. Only use it when that is
+/// exactly the input: deserialization can otherwise hide explicit nulls or default fields.
+fn prepare_pack(
+    file: &Path,
+    encoding: pack::Encoding,
+) -> anyhow::Result<(Report, anyhow::Result<pack::Prepared>)> {
+    let text = read_json_text(file)?;
+    if encoding == pack::Encoding::Packed
+        && let Ok(atlas) = Atlas::from_json(&text)
+        && let Some(raw_len) = matched_minified_len(&text, &atlas)
+    {
+        drop(text);
+        return Ok((
+            validate_atlas(&atlas),
+            Ok(pack::Prepared::packed(atlas, raw_len)),
+        ));
+    }
+
+    let data = parse_json(file, &text)?;
+    drop(text);
+    Ok(std::thread::scope(|s| {
+        let prepared = s.spawn(|| pack::prepare(&data, encoding));
+        let report = validate(&data);
+        (report, prepared.join().expect("reading the data"))
+    }))
+}
+
 /// `repo-atlas pack`: the checked data with the viewer in one HTML file.
 pub(super) fn run_pack(
     file: &Path,
@@ -370,15 +452,7 @@ pub(super) fn run_pack(
     template: Option<&Path>,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
-    let data = read_json(file)?;
-    // the records are read while the data is validated; only valid data is packed, and the JSON
-    // goes before packing
-    let (report, prepared) = std::thread::scope(|s| {
-        let prepared = s.spawn(|| pack::prepare(&data, encoding));
-        let report = validate(&data);
-        (report, prepared.join().expect("reading the data"))
-    });
-    drop(data);
+    let (report, prepared) = prepare_pack(file, encoding)?;
     for w in &report.warnings {
         writeln!(stdout, "WARN  {}  {}", w.code, w.message).context("출력 실패")?;
     }
@@ -401,4 +475,23 @@ pub(super) fn run_pack(
     let shown = std::path::absolute(&out).unwrap_or(out);
     writeln!(stdout, "{}  {}", shown.display(), built.summary(encoding)).context("출력 실패")?;
     Ok(())
+}
+
+#[test]
+fn typed_validation_requires_the_exact_build_output() {
+    let atlas = Atlas::from_json(include_str!("../../../fixtures/strata/atlas-data.json")).unwrap();
+    let mut bytes = Vec::new();
+    write_json_value(&mut bytes, &atlas).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(
+        matched_minified_len(&text, &atlas),
+        Some(serde_json::to_vec(&atlas).unwrap().len())
+    );
+    assert!(matched_minified_len(text.trim_end(), &atlas).is_none());
+    assert!(matched_minified_len(&format!("{text} "), &atlas).is_none());
+
+    // The same typed records can come from a document with an explicit null.
+    let with_null = text.replacen('{', r#"{"noCode":null,"#, 1);
+    assert_eq!(Atlas::from_json(&with_null).unwrap(), atlas);
+    assert!(matched_minified_len(&with_null, &atlas).is_none());
 }

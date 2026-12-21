@@ -62,3 +62,27 @@ fn index_settings_are_optional_and_checked() {
         assert_eq!(r.errors[0].location, "root", "{bad}");
     }
 }
+
+#[test]
+fn json_reader_preserves_optional_site_lists() {
+    let mut v = common::read_json("strata/atlas-data.json");
+    v["base"]["edges"] = serde_json::json!([
+        {"from":"a","to":"b","kind":"call"},
+        {"from":"a","to":"c","kind":"call","sites":null},
+        {"from":"a","to":"d","kind":"call","sites":[]},
+        {"from":"a","to":"e","kind":"call","sites":[{"line":1}]},
+        {"from":"a","to":"f","kind":"call","sites":[{"line":2},{"line":3,"col":4}]}
+    ]);
+    let atlas = Atlas::from_json(&v.to_string()).unwrap();
+    v["base"]["edges"][1]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("sites");
+    assert_eq!(serde_json::to_value(atlas).unwrap(), v);
+
+    v["base"]["edges"][3]["sites"] = serde_json::json!([{"line":1}, {"col":2}]);
+    assert!(matches!(
+        Atlas::from_json(&v.to_string()),
+        Err(LoadError::Json(_))
+    ));
+}
