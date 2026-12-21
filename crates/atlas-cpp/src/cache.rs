@@ -9,7 +9,7 @@
 //! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
 //!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
 //!   those hashes and the exclusion status of its checkout dependencies still match
-//! - an entry is `b"AC23"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
+//! - an entry is `b"AC24"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
 //!   variants' read files, ids and heads (`VariantMeta`, postcard) first, then each variant's
 //!   `Tu` (postcard) in the same order. A lookup that misses reads only the first frame, a hit
 //!   seeks to its own past the lengths the list gives, a shard (`--shard`) reads none
@@ -35,9 +35,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/23";
+const FORMAT: &str = "repo-atlas-cpp-cache/24";
 /// What an entry starts with.
-const MAGIC: &[u8; 4] = b"AC23";
+const MAGIC: &[u8; 4] = b"AC24";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
@@ -146,8 +146,6 @@ struct VariantMeta {
     id: [u8; 32],
     /// what a build counts of the result: a shard hands it on without reading the result
     head: CachedHead,
-    /// none: kept for results that several units share
-    bundle_id: Option<[u8; 32]>,
     /// (file with placeholders, content hash), sorted
     deps: Vec<(String, Digest16)>,
     excluded_deps: Vec<(String, bool)>,
@@ -571,7 +569,7 @@ impl Session<'_> {
         let digest = h.finalize();
         let k = hex(&digest);
         Some(Key {
-            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r23")),
+            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r24")),
             byte: digest[0],
         })
     }
@@ -680,7 +678,6 @@ impl Session<'_> {
         Some(VariantMeta {
             id,
             head: CachedHead::default(),
-            bundle_id: None,
             deps,
             excluded_deps,
             payload_lz4_len: 0,
@@ -755,9 +752,13 @@ pub type Done<'a> = &'a mut dyn FnMut(usize, Tu);
 
 /// Hands results that come in any order on to `take` in the units' order (17-12): one that
 /// comes before those ahead of it waits, shrunk ([`Tu::shrink`]) by the thread that made it.
+/// With [`Self::in_runs`], each contiguous run of units advances its own front so parallel gather
+/// threads do not wait on earlier runs.
 pub struct InOrder<'a> {
-    /// the place of the unit handed on next
-    next: usize,
+    /// the place of the unit handed on next in each run
+    next: Vec<usize>,
+    run_size: usize,
+    total: usize,
     early: HashMap<usize, Tu>,
     /// the most results that waited at once
     max_early: usize,
@@ -768,7 +769,26 @@ impl<'a> InOrder<'a> {
     /// Hands the results on to `take`, from the first unit.
     pub fn new(take: Done<'a>) -> Self {
         Self {
-            next: 0,
+            next: vec![0],
+            run_size: usize::MAX,
+            total: usize::MAX,
+            early: HashMap::new(),
+            max_early: 0,
+            take,
+        }
+    }
+
+    /// Hands `total` results on to `take`, in order within each of `runs` contiguous runs.
+    pub fn in_runs(runs: usize, total: usize, take: Done<'a>) -> Self {
+        if runs <= 1 || total == 0 {
+            return Self::new(take);
+        }
+        let run_size = total.div_ceil(runs);
+        let next = (0..runs).map(|r| (r * run_size).min(total)).collect();
+        Self {
+            next,
+            run_size,
+            total,
             early: HashMap::new(),
             max_early: 0,
             take,
@@ -777,22 +797,38 @@ impl<'a> InOrder<'a> {
 
     /// The result of the unit at place `i`.
     pub fn put(&mut self, i: usize, tu: Tu) {
-        if i != self.next {
+        let r = (i / self.run_size).min(self.next.len() - 1);
+        let end = (r + 1).saturating_mul(self.run_size).min(self.total);
+        if i != self.next[r] {
             self.early.insert(i, tu);
             self.max_early = self.max_early.max(self.early.len());
             return;
         }
         (self.take)(i, tu);
-        self.next += 1;
-        while let Some(tu) = self.early.remove(&self.next) {
-            (self.take)(self.next, tu);
-            self.next += 1;
+        self.next[r] += 1;
+        while self.next[r] < end
+            && let Some(tu) = self.early.remove(&self.next[r])
+        {
+            (self.take)(self.next[r], tu);
+            self.next[r] += 1;
         }
     }
 
     /// How many units were handed on.
     pub fn taken(&self) -> usize {
-        self.next
+        (0..self.next.len())
+            .map(|r| self.next[r] - r.saturating_mul(self.run_size).min(self.total))
+            .sum()
+    }
+
+    /// The next expected unit index for each run.
+    pub(crate) fn fronts(&self) -> &[usize] {
+        &self.next
+    }
+
+    /// The number of units in each run (`usize::MAX` for a single run).
+    pub(crate) fn run_size(&self) -> usize {
+        self.run_size
     }
 
     /// How many results wait for those before them.
@@ -982,6 +1018,14 @@ pub fn parse(
     Ok(())
 }
 
+/// The units a build plans its PCHs over when it parses some of them (a shard): all of them, and
+/// each parsed unit's place among them.
+#[derive(Clone, Copy)]
+pub(crate) struct PchPlan<'a> {
+    pub units: &'a [Unit],
+    pub to_plan: &'a [usize],
+}
+
 /// The results of `units` handed to `out` (`worker::run`): those `session` has, each read
 /// when its turn comes, and the others parsed and stored meanwhile; without a session, all parsed.
 /// Gives the largest peak memory the worker processes told of (Linux), in bytes. A unit `skip_ir`
@@ -995,6 +1039,21 @@ pub(crate) fn parse_cached(
     worker: Option<&crate::WorkerCommand>,
     out: crate::worker::Out,
 ) -> anyhow::Result<Option<u64>> {
+    parse_cached_with_plan(session, scope, units, skip_ir, jobs, worker, None, out)
+}
+
+/// [`parse_cached`] with the PCHs planned over `plan`'s units.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_cached_with_plan(
+    session: Option<&mut Session>,
+    scope: &Scope,
+    units: &[Unit],
+    skip_ir: &[bool],
+    jobs: usize,
+    worker: Option<&crate::WorkerCommand>,
+    plan: Option<PchPlan>,
+    out: crate::worker::Out,
+) -> anyhow::Result<Option<u64>> {
     use crate::worker::run;
     let mut progress = progress(units.len());
     let Some(session) = session else {
@@ -1005,6 +1064,7 @@ pub(crate) fn parse_cached(
             jobs,
             worker,
             None,
+            plan,
             out,
             &mut progress,
         )?;
@@ -1041,6 +1101,7 @@ pub(crate) fn parse_cached(
         jobs,
         worker,
         Some(&cached),
+        plan,
         out,
         &mut progress,
     )?;
@@ -1488,7 +1549,7 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         let s = c.session(&scope, None);
         let k = s.key(&unit).expect("key");
-        assert_eq!(k.path.extension(), Some("r23".as_ref()));
+        assert_eq!(k.path.extension(), Some("r24".as_ref()));
         assert_eq!(s.get(&k), Some(tu("two")));
         assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")), "second now");
         assert_eq!(s.load_variant(&k, &ids[1]), Some(tu("two")));
@@ -1837,6 +1898,21 @@ mod tests {
         let expected: Vec<_> = (0..6).map(|i| (i, format!("f{i}"))).collect();
         assert_eq!(names, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_order_in_runs_advances_each_run_independently() {
+        let mut got = Vec::new();
+        let mut take = |i: usize, _: Tu| got.push(i);
+        // 10 units across 3 runs of size 4: [0..4], [4..8], [8..10]
+        let mut order = InOrder::in_runs(3, 10, &mut take);
+        for i in [5, 4, 9, 8, 1, 0, 2, 3, 6, 7] {
+            order.put(i, Tu::default());
+        }
+        assert_eq!(order.taken(), 10);
+        assert_eq!(order.early_len(), 0);
+        drop(order);
+        assert_eq!(got, [4, 5, 8, 9, 0, 1, 2, 3, 6, 7]);
     }
 
     #[test]

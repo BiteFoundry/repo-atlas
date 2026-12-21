@@ -42,9 +42,6 @@ const ITERATORS: [&str; 11] = [
 impl<'tu> Walker<'_, 'tu> {
     fn lambda_methods(&self, callee: &Entity<'tu>, ty: clang::Type) -> Dependent<'tu> {
         let param = lambda_receiver_param(callee);
-        if let (Some(w), Some(p)) = (self.s1, param) {
-            w.looked_up(p);
-        }
         let Some(classes) = param.and_then(|p| self.base_arguments.get(&p)) else {
             return Dependent::TypeParam;
         };

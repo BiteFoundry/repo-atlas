@@ -503,6 +503,78 @@ fn clang_args_disables_delayed_template_parsing_for_cpp_only() {
     );
 }
 
+const STL_MISMATCH: &str = "_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH";
+
+/// How many `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` arguments libclang gets for the command.
+fn stl_mismatch_defines(file: &str, args: &[&str]) -> usize {
+    let define = format!("-D{STL_MISMATCH}");
+    let args = clang_args(&unit(file, args));
+    args.iter().filter(|a| **a == define).count()
+}
+
+#[test]
+fn msvc_cpp_units_accept_a_newer_stl_than_clang() {
+    let windows = usize::from(cfg!(windows));
+    assert_eq!(
+        stl_mismatch_defines("a.cpp", &["clang++", "-c", "a.cpp"]),
+        windows
+    );
+    assert_eq!(stl_mismatch_defines("a.c", &["clang", "-c", "a.c"]), 0);
+    for triple in ["x86_64-pc-windows-msvc", "x86_64-pc-win32"] {
+        assert_eq!(
+            stl_mismatch_defines("a.cpp", &["clang++", "-target", triple]),
+            1
+        );
+        assert_eq!(
+            stl_mismatch_defines("a.c", &["clang", "-target", triple]),
+            0
+        );
+    }
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-w64-mingw32"] {
+        assert_eq!(
+            stl_mismatch_defines("a.cpp", &["clang++", "-target", triple]),
+            0
+        );
+    }
+}
+
+#[test]
+fn a_command_that_sets_the_stl_mismatch_macro_keeps_its_own_choice() {
+    let define = format!("-D{STL_MISMATCH}");
+    let define_1 = format!("{define}=1");
+    let undefine = format!("-U{STL_MISMATCH}");
+    for (flags, own) in [
+        (&[define.as_str()][..], 1),
+        (&[define_1.as_str()], 0),
+        (&["-D", STL_MISMATCH], 0),
+        (&[undefine.as_str()], 0),
+        (&["-U", STL_MISMATCH], 0),
+        (&["-Xclang", define.as_str()], 1),
+        (&["-Xclang", "-U", "-Xclang", STL_MISMATCH], 0),
+        (&["-U", "OTHER", "-D", STL_MISMATCH], 0),
+    ] {
+        let mut args = vec!["clang++", "-target", "x86_64-pc-windows-msvc"];
+        args.extend(flags);
+        assert_eq!(stl_mismatch_defines("a.cpp", &args), own, "{flags:?}");
+    }
+    let cl = |option: &str| {
+        let args = [
+            "clang-cl",
+            "--target=x86_64-pc-windows-msvc",
+            option,
+            "a.cpp",
+        ];
+        let args = crate::compdb::msvc_to_clang(&args.map(String::from), Path::new("a.cpp"));
+        stl_mismatch_defines(
+            "a.cpp",
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(cl("/EHsc"), 1);
+    assert_eq!(cl(&format!("/D{STL_MISMATCH}")), 1);
+    assert_eq!(cl(&format!("/U{STL_MISMATCH}")), 0);
+}
+
 #[test]
 fn uninstantiated_template_method_definition_is_parsed() {
     if crate::libclang_available().is_err() {

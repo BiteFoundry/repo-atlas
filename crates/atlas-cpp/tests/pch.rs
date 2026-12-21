@@ -6,12 +6,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs, process::Command, time::Duration};
 
-/// What a cache entry lists of each variant: id, head (file, errors and their counts), bundle,
-/// read files, excluded ones, the lengths of the result's frame.
+/// What a cache entry lists of each variant: id, head (file, errors and their counts), read
+/// files, excluded ones, the lengths of the result's frame.
 type Meta = (
     [u8; 32],
     (String, usize, Vec<String>, (usize, usize, usize)),
-    Option<[u8; 32]>,
     Vec<(String, [u8; 16])>,
     Vec<(String, bool)>,
     u32,
@@ -32,13 +31,13 @@ fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
     for bucket in fs::read_dir(cache.dir()).unwrap() {
         for entry in fs::read_dir(bucket.unwrap().path()).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
-            let mut data = bytes.strip_prefix(b"AC23").unwrap();
+            let mut data = bytes.strip_prefix(b"AC24").unwrap();
             // the variants first, then the newest one's unit
             let metas: Vec<Meta> = postcard::from_bytes(&frame(&mut data)).unwrap();
             let tu: atlas_cpp::parse::Tu = postcard::from_bytes(&frame(&mut data)).unwrap();
             let tu = serde_json::to_value(tu).unwrap();
             let unit = tu["file"].as_str().unwrap().to_owned();
-            let (_, _, _, deps, excluded_deps, ..) = &metas[0];
+            let (_, _, deps, excluded_deps, ..) = &metas[0];
             let variant = json!({"deps": deps, "excluded_deps": excluded_deps, "tu": tu});
             variants.insert(unit, variant);
         }

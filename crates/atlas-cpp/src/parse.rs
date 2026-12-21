@@ -25,8 +25,7 @@ pub(crate) use driver::driver;
 pub use facts::*;
 pub(crate) use templates::peel_type_param_name;
 
-use crate::pch_bundle::{self, PchBundle, Walk};
-use atlas_clang_ext::{AtlasClangExt, DeclFilter, IrEngine, LoadedPpMode};
+use atlas_clang_ext::{AtlasClangExt, DeclFilter, FileClass, IrEngine, LoadedPpMode};
 use atlas_common::mono_ir::{Lang, UnitIr, parse_air1, parse_unit_ir_json};
 use clang::{Clang, Entity, EntityKind, EntityVisitResult, Index};
 use driver::{Profile, emit_ir, includes};
@@ -34,7 +33,6 @@ use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 /// The result of one translation unit.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,8 +178,6 @@ pub(crate) struct ParseOpts {
     pub skip_ir: bool,
     /// The unit's PCH read a file the scope excludes: the unit wants IR as if it had.
     pub pch_has_excluded: bool,
-    /// S1: the unit is walked beside its PCH's bundle ([`crate::pch_bundle`]).
-    pub bundle: bool,
 }
 
 impl ParseOpts {
@@ -203,7 +199,6 @@ pub struct Parser {
     clang: Clang,
     atlas_ext: Option<atlas_clang_ext::AtlasClangExt>,
     drivers: Drivers,
-    bundles: pch_bundle::Memo,
 }
 
 impl Parser {
@@ -215,7 +210,6 @@ impl Parser {
             clang,
             atlas_ext: atlas_clang_ext::AtlasClangExt::from_loaded(),
             drivers: Drivers::default(),
-            bundles: pch_bundle::Memo::default(),
         })
     }
 
@@ -279,7 +273,6 @@ impl Parser {
         let engine = Engine {
             atlas_ext: self.atlas_ext.as_ref(),
             drivers: &self.drivers,
-            bundles: &self.bundles,
         };
         engine.parse(&index, unit, scope, loaded_pp, opts)
     }
@@ -292,7 +285,6 @@ pub(crate) struct ParseSession<'c> {
     atlas_ext: Option<atlas_clang_ext::AtlasClangExt>,
     drivers: Drivers,
     indexes: [Index<'c>; 2],
-    bundles: pch_bundle::Memo,
 }
 
 impl<'c> ParseSession<'c> {
@@ -304,7 +296,6 @@ impl<'c> ParseSession<'c> {
                 Index::new(clang, false, false),
                 Index::new(clang, true, false),
             ],
-            bundles: pch_bundle::Memo::default(),
         }
     }
 
@@ -313,7 +304,6 @@ impl<'c> ParseSession<'c> {
         let engine = Engine {
             atlas_ext: self.atlas_ext.as_ref(),
             drivers: &self.drivers,
-            bundles: &self.bundles,
         };
         engine.parse(index, unit, scope, Some(opts.loaded_pp), opts)
     }
@@ -338,7 +328,6 @@ impl Drivers {
 struct Engine<'e> {
     atlas_ext: Option<&'e atlas_clang_ext::AtlasClangExt>,
     drivers: &'e Drivers,
-    bundles: &'e pch_bundle::Memo,
 }
 
 impl Engine<'_> {
@@ -356,10 +345,6 @@ impl Engine<'_> {
             .relative(&unit.file)
             .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
         let args = unit_args(unit, scope, speculative);
-        // read before the unit: the unit's IR is emitted from the last AST parsed
-        let bundle = loaded_pp
-            .filter(|_| opts.bundle)
-            .and_then(|mode| self.bundle(index, unit, scope, &args, mode));
         let mut tu = Tu {
             file: shown,
             c: is_c(&unit.file, &args),
@@ -393,8 +378,7 @@ impl Engine<'_> {
             return tu;
         }
         let filter = self.atlas_ext.zip(loaded_pp);
-        let unit_args = (&parsed, unit, scope, args.as_slice());
-        let callback = beside(bundle.as_deref(), unit_args, filter, &mut tu, &mut prof);
+        let callback = collect_facts(&parsed, (unit, scope, &args), filter, &mut tu, &mut prof);
         if !opts.wants_ir(&tu, scope, callback) {
             drop(parsed);
             prof.lap("dispose");
@@ -436,69 +420,6 @@ impl Engine<'_> {
             .and_then(|ext| ext.with_parse_opts(opts, &parse))
             .unwrap_or_else(parse)
     }
-
-    /// The bundle of the PCH `args` include, read once in a process.
-    fn bundle(
-        &self,
-        index: &Index,
-        unit: &Unit,
-        scope: &Scope,
-        args: &[String],
-        mode: LoadedPpMode,
-    ) -> Option<Rc<PchBundle>> {
-        let pch = pch_bundle::pch_of(args)?;
-        if let Some(known) = self.bundles.borrow().get(&pch) {
-            return known.clone();
-        }
-        let read = self
-            .read_bundle(index, unit, scope, args, mode)
-            .map(Rc::new);
-        self.bundles.borrow_mut().insert(pch, read.clone());
-        read
-    }
-
-    /// The facts of the PCH `args` include, from an empty unit beside `unit` on it: none when
-    /// it does not parse cleanly.
-    fn read_bundle(
-        &self,
-        index: &Index,
-        unit: &Unit,
-        scope: &Scope,
-        args: &[String],
-        mode: LoadedPpMode,
-    ) -> Option<PchBundle> {
-        let ext = self.atlas_ext?;
-        let (main, args) = pch_bundle::empty_unit(&unit.file, args);
-        ext.set_record_ir(false);
-        let parsed = self.parse_file(|| {
-            index
-                .parser(&main)
-                .ignore_non_errors_from_included_files(true)
-                .arguments(&args)
-                .unsaved(&[clang::Unsaved::new(&main, "")])
-                .detailed_preprocessing_record(true)
-                .parse()
-        });
-        let parsed = parsed.ok()?;
-        let unit = Unit {
-            file: main,
-            ..unit.clone()
-        };
-        let mut tu = Tu {
-            c: is_c(&unit.file, &args),
-            ..Tu::default()
-        };
-        collect_diagnostics(&parsed, scope, &mut tu);
-        if tu.error_count > 0 {
-            return None;
-        }
-        let files = pch_bundle::census(ext, parsed.get_entity(), scope)?;
-        let walk = Walk::default();
-        let visit = (Some((ext, mode)), Some(&walk));
-        let mut prof = Profile::start(&unit);
-        let callback = collect_facts(&parsed, (&unit, scope, &args), visit, &mut tu, &mut prof);
-        Some(PchBundle::new(tu, callback, files, walk))
-    }
 }
 
 /// The unit's IR, in libatlas_clang's binary form where it has one.
@@ -509,47 +430,6 @@ fn active_ir(ext: &AtlasClangExt, root: &Path) -> Result<UnitIr, String> {
             .emit_active_ir()
             .and_then(|json| parse_unit_ir_json(&json, root).map_err(|e| e.to_string())),
     }
-}
-
-/// The facts of `parsed`, beside its PCH's bundle where it has one: the unit's own after the
-/// bundle's, or, when the unit changes what the bundle's walk saw, a whole walk of the unit again.
-fn beside(
-    bundle: Option<&PchBundle>,
-    (parsed, unit, scope, args): (&clang::TranslationUnit, &Unit, &Scope, &[String]),
-    filter: Option<RootFilter<'_>>,
-    tu: &mut Tu,
-    prof: &mut Profile,
-) -> bool {
-    let Some(b) = bundle else {
-        return collect_facts(parsed, (unit, scope, args), (filter, None), tu, prof);
-    };
-    let walk = Walk::beside(b);
-    let callback = collect_facts(parsed, (unit, scope, args), (filter, Some(&walk)), tu, prof);
-    if !walk.tainted()
-        && let Some(defined) = b.defined_in(parsed)
-    {
-        *tu = pch_bundle::synthesize(b, std::mem::take(tu), &defined);
-        return callback || b.callback;
-    }
-    #[cfg(test)]
-    pch_bundle::WALKED_AGAIN.with(|n| n.set(n.get() + 1));
-    let mut again = Tu {
-        file: std::mem::take(&mut tu.file),
-        c: tu.c,
-        error_count: tu.error_count,
-        errors: std::mem::take(&mut tu.errors),
-        error_categories: std::mem::take(&mut tu.error_categories),
-        ..Tu::default()
-    };
-    let callback = collect_facts(
-        parsed,
-        (unit, scope, args),
-        (filter, None),
-        &mut again,
-        prof,
-    );
-    *tu = again;
-    callback
 }
 
 /// Why libclang could not parse `unit`: its error, with the language and the driver.
@@ -695,13 +575,10 @@ impl<'tu> RootChildren<'tu> {
     }
 }
 
-/// The root visit of a walk: libatlas_clang's filter, and the walk's part in S1.
-type RootVisit<'a, 'b> = (Option<RootFilter<'a>>, Option<&'a Walk<'b>>);
-
 fn collect_root_children<'tu>(
     root: Entity<'tu>,
     scope: &Scope,
-    (filter, s1): RootVisit<'_, '_>,
+    filter: Option<RootFilter<'_>>,
 ) -> RootChildren<'tu> {
     let mut out = RootChildren::default();
     let mut visit = || {
@@ -718,10 +595,16 @@ fn collect_root_children<'tu>(
         loaded_pp_mode: mode,
         skip_non_ancestor_sys_ns: true,
         peek_pp_detail: true,
-        skip_pch_files: s1.is_some_and(|w| w.bundle.is_some()),
+        skip_pch_files: false,
         pinned_namespaces: crate::vendored::marker_namespaces(),
     };
-    let classify = |p: &Path| pch_bundle::classify(s1, p, scope);
+    let classify = |p: &Path| {
+        if scope.relative(p).is_some() {
+            FileClass::Repo
+        } else {
+            FileClass::Outside
+        }
+    };
     if ext
         .with_decl_filter(&decl_filter, classify, &mut visit)
         .is_none()
@@ -734,25 +617,19 @@ fn collect_root_children<'tu>(
 fn collect_facts(
     parsed: &clang::TranslationUnit,
     (unit, scope, args): (&Unit, &Scope, &[String]),
-    visit: RootVisit<'_, '_>,
+    filter: Option<RootFilter<'_>>,
     tu: &mut Tu,
     prof: &mut Profile,
 ) -> bool {
     let root = parsed.get_entity();
     let RootChildren {
-        mut decls,
+        decls,
         directives,
         macro_expansions,
         expansions,
         ..
-    } = collect_root_children(root, scope, visit);
+    } = collect_root_children(root, scope, filter);
     tu.vendored = crate::vendored::libraries_in(&decls, scope);
-    let s1 = visit.1;
-    if let Some(w) = s1
-        && let Some(b) = w.bundle
-    {
-        pch_bundle::before_walk(b, w, (parsed, scope), &tu.vendored, &directives, &mut decls);
-    }
     let walker = Walker {
         scope,
         files: HashMap::new(),
@@ -773,7 +650,6 @@ fn collect_facts(
         tpl_usrs: HashMap::new(),
         class_parts: HashMap::new(),
         cache: Default::default(),
-        s1,
     };
     let callback = walker.walk(root, &decls);
     prof.lap("walk");
@@ -850,8 +726,6 @@ struct Walker<'a, 'tu> {
     #[allow(clippy::type_complexity)]
     class_parts: HashMap<Entity<'tu>, (Vec<Entity<'tu>>, Vec<Entity<'tu>>)>,
     cache: file_cache::TuCache<'tu>,
-    /// S1: reading a PCH's bundle, or walking a unit beside one
-    s1: Option<&'a Walk<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

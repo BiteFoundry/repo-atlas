@@ -437,19 +437,17 @@ fn pinned_library_and_nested_namespaces_stay() {
     assert!(filtered.defs.iter().all(|d| d.name != "add_subcommand"));
 }
 
-/// What S1 is checked on: the header every unit reads first, which their group PCH holds, the
-/// files it includes, the two units' text after it, and whether each unit is walked again
-/// whole beside the PCH's bundle.
+/// Units on a group PCH: the header every unit reads first, which their group PCH holds, the
+/// files it includes, and the two units' text after it.
 struct Fixture {
     name: &'static str,
     files: &'static [(&'static str, &'static str)],
     bodies: [&'static str; 2],
-    again: [bool; 2],
 }
 
-/// The units of `f` on their group PCH come out the same beside its bundle as without it, and
-/// when the bundle cannot be read.
-fn beside_bundle(f: &Fixture) {
+/// The units of `f` on their group PCH come out the same with libclang's own root visit and the
+/// filtered one, and as the units parsed without the PCH.
+fn on_group_pch(f: &Fixture) {
     let sources = ["a.cpp", "b.cpp"].map(|n| format!("repo/{n}"));
     let texts = f.bodies.map(|b| format!("#include \"common.h\"\n{b}"));
     let mut files = f.files.to_vec();
@@ -464,39 +462,17 @@ fn beside_bundle(f: &Fixture) {
     let prepared = crate::pch::prepare(&units, &repo.scope);
     let _guard = crate::lock();
     let parser = Parser::new().unwrap();
-    let v3 = parser
-        .atlas_ext
-        .as_ref()
-        .is_some_and(|e| e.abi_version() >= 3);
-    let walked_again = || crate::pch_bundle::WALKED_AGAIN.with(std::cell::Cell::get);
-    let parse = |i: usize, bundle: bool| {
-        let opts = ParseOpts {
-            exclude_pch: prepared.is_external_only(i),
-            loaded_pp: prepared.loaded_pp_mode(i),
-            bundle,
-            ..ParseOpts::default()
-        };
-        parser.parse_with_opts(&prepared.units[i], &repo.scope, opts)
-    };
-    for i in 0..2 {
-        assert!(prepared.units[i].args.iter().any(|a| a == "-include-pch"));
-        let plain = parse(i, false);
-        let shown = (plain.failed.as_deref(), plain.error_count);
-        assert_eq!(shown, (None, 0), "{}: {:?}", f.name, plain.errors);
-        let before = walked_again();
-        pretty_assertions::assert_eq!(parse(i, true), plain, "{}", f.name);
-        let again = walked_again() > before;
-        assert_eq!(again, f.again[i] && v3, "{}: unit {i} walked again", f.name);
-    }
-    let read: Vec<_> = parser.bundles.borrow_mut().drain().collect();
-    assert_eq!(read.iter().any(|(_, b)| b.is_some()), v3, "{}", f.name);
-    // a PCH whose bundle is not read: its units are walked whole
-    parser
-        .bundles
-        .borrow_mut()
-        .extend(read.into_iter().map(|(pch, _)| (pch, None)));
-    for i in 0..2 {
-        assert_eq!(parse(i, true), parse(i, false), "{}: no bundle", f.name);
+    for (i, unit) in prepared.units.iter().enumerate() {
+        assert!(unit.args.iter().any(|a| a == "-include-pch"), "{}", f.name);
+        let mode = prepared.loaded_pp_mode(i);
+        let [mut off, mut on] = repo.both(&parser, unit, prepared.is_external_only(i), mode);
+        let shown = (on.failed.as_deref(), on.error_count);
+        assert_eq!(shown, (None, 0), "{}: {:?}", f.name, on.errors);
+        prepared.includes(i, &mut off.includes);
+        prepared.includes(i, &mut on.includes);
+        pretty_assertions::assert_eq!(on, off, "{}: unit {i}", f.name);
+        let plain = parser.parse(&units[i], &repo.scope);
+        pretty_assertions::assert_eq!(on, plain, "{}: unit {i} without the PCH", f.name);
     }
 }
 
@@ -515,7 +491,6 @@ const FIXTURES: [Fixture; 12] = [
             "struct Plain { int v = 0; };\n\
              int call_b() { Holder h; return with(h) + (h.q ? h.q->v : 0); }\n",
         ],
-        again: [true, false],
     },
     Fixture {
         name: "s1-base-arguments",
@@ -541,7 +516,6 @@ const FIXTURES: [Fixture; 12] = [
             "template <class T> void BaseB<T>::later() { auto f = [](T& self) { self.hook(); }; (void)f; }\n\
              void call_b() { InPch x; x.go(); x.later(); }\n",
         ],
-        again: [false, true],
     },
     Fixture {
         name: "s1-vendored",
@@ -554,7 +528,6 @@ const FIXTURES: [Fixture; 12] = [
             "int call_a() { CLI::App a; a.add_subcommand(); return use_cli(); }\n",
             "int call_b() { return use_cli(); }\n",
         ],
-        again: [false, false],
     },
     Fixture {
         name: "s1-vendored-cc",
@@ -567,7 +540,6 @@ const FIXTURES: [Fixture; 12] = [
             "void CLI::App::add_subcommand() {}\n",
             "void call_b() { use_cli(); }\n",
         ],
-        again: [true, false],
     },
     Fixture {
         name: "s1-anon",
@@ -580,7 +552,6 @@ const FIXTURES: [Fixture; 12] = [
             "int call_a() { Local l; return l.v() + file_static(); }\n",
             "int call_b() { return hidden(); }\n",
         ],
-        again: [false, false],
     },
     Fixture {
         name: "s1-adl",
@@ -593,7 +564,6 @@ const FIXTURES: [Fixture; 12] = [
             "void call_a() { adl::S s; touch(s); adl::poke(s); }\n",
             "namespace adl { void touch(int) {} }\nvoid call_b() { adl::S s; poke(s); }\n",
         ],
-        again: [false, false],
     },
     Fixture {
         name: "s1-friend",
@@ -607,7 +577,6 @@ const FIXTURES: [Fixture; 12] = [
             "bool call_a() { F a, b; return a == b; }\n",
             "int call_b() { F f; return peek(f); }\n",
         ],
-        again: [false, false],
     },
     Fixture {
         name: "s1-using",
@@ -621,7 +590,6 @@ const FIXTURES: [Fixture; 12] = [
             "int call_a() { return one() + two() + alias::one(); }\n",
             "using u::deeper::two;\nint call_b() { return two(); }\n",
         ],
-        again: [false, false],
     },
     Fixture {
         name: "s1-partial",
@@ -636,7 +604,6 @@ const FIXTURES: [Fixture; 12] = [
             "template <class T> struct P<T&> { int v() { return 4; } };\n\
              int call_b() { P<char&> r; return r.v(); }\n",
         ],
-        again: [false, false],
     },
     Fixture {
         name: "s1-macro",
@@ -649,7 +616,6 @@ const FIXTURES: [Fixture; 12] = [
             "int helper() { return 1; }\nint call_a() { return CALL_IT(via_macro); }\n",
             "int call_b() { return TWICE(helper); }\n",
         ],
-        again: [false, false],
     },
     Fixture {
         name: "s1-test-group",
@@ -663,7 +629,6 @@ const FIXTURES: [Fixture; 12] = [
             "int helper() { return 1; }\nTEST_CASE(first) { helper(); }\n",
             "TEST_CASE(second) { helper(); }\n",
         ],
-        again: [false, false],
     },
     Fixture {
         name: "s1-virtual",
@@ -679,13 +644,12 @@ const FIXTURES: [Fixture; 12] = [
             "struct VMore : VImpl { int run() override { return 2; } };\n\
              int call_b() { VMore v; return v.run(); }\n",
         ],
-        again: [false, false],
     },
 ];
 
 #[test]
-fn units_beside_a_pch_bundle_are_the_same() {
+fn units_on_a_group_pch_are_the_same() {
     for f in &FIXTURES {
-        beside_bundle(f);
+        on_group_pch(f);
     }
 }

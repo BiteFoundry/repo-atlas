@@ -94,9 +94,6 @@ impl<'tu> Walker<'_, 'tu> {
         let mut functions = Vec::new();
         self.walk_decls(root, decls, &mut functions);
         for f in functions {
-            if self.s1.is_some_and(crate::pch_bundle::Walk::tainted) {
-                break;
-            }
             self.function(f);
         }
         self.tu.poly = self.poly.facts;
@@ -113,9 +110,6 @@ impl<'tu> Walker<'_, 'tu> {
     ) {
         for &e in children {
             let k = e.get_kind();
-            if let Some(w) = self.s1 {
-                w.defined(e, self.scope);
-            }
             self.collect_cpp_decl(e, k, parent);
             if !is_container(k) && !is_function(k) {
                 continue;
@@ -180,9 +174,6 @@ impl<'tu> Walker<'_, 'tu> {
                 class_template_arguments(primary.get_definition().unwrap_or(primary), ty)
             {
                 if let Some(class) = class_of(arg) {
-                    if let Some(w) = self.s1 {
-                        w.bound(param);
-                    }
                     let classes = self.base_arguments.entry(param).or_default();
                     if !classes.contains(&class) {
                         classes.push(class);
@@ -207,11 +198,6 @@ impl<'tu> Walker<'_, 'tu> {
             }
         }
         if !e.is_definition() && virtual_like(&e) {
-            if let Some(w) = self.s1
-                && e.is_defaulted()
-            {
-                w.defaulted(e);
-            }
             if !self.tu.c {
                 self.poly.declaration(e);
             }

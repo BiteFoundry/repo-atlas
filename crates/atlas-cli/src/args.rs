@@ -201,7 +201,7 @@ pub(super) struct BuildArgs {
     /// --shard의 조각 나누기: mod(기본, `i % N == K`), group(같은 타깃들이 컴파일하는 번역 단위를 한 조각에. 큰 그룹부터 단위가 가장 적은 조각에, 한 조각 몫보다 큰 그룹은 잘라서)
     #[arg(long, value_parser = ["mod", "group"], requires = "shard")]
     pub(super) shard_by: Option<String>,
-    /// C/C++: 번역 단위는 파싱하지 않고 전체 빌드가 만들 영구 PCH만 `--cache-dir` 옆(<cache-dir>-pch)에 빌드·저장하고 종료한다. 같은 캐시의 --shard 빌드는 이 PCH를 다시 쓰고, 샤드의 단위들이 전체와 다른 헤더 조합을 고를 때만 그 PCH를 새로 빌드한다
+    /// C/C++: 번역 단위는 파싱하지 않고 전체 빌드가 만들 영구 PCH만 `--cache-dir` 옆(<cache-dir>-pch)에 빌드·저장하고 종료한다. 같은 캐시의 --shard 빌드는 PCH를 전체 단위 기준으로 똑같이 계획하므로 이 PCH를 새로 빌드하지 않고 다시 쓴다
     #[arg(long, conflicts_with = "shard")]
     pub(super) pch_warm: bool,
     #[command(flatten)]

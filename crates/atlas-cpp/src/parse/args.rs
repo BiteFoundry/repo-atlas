@@ -151,7 +151,72 @@ fn clang_args_keep(unit: &Unit, force_cpp: bool, symlinks_keep: bool) -> Vec<Str
     {
         fixed.push("-fno-delayed-template-parsing".into());
     }
+    // The MSVC STL of VS 18 (14.52+) stops with STL1000 under a Clang older than it expects; let
+    // C++ units for the MSVC ABI through unless the command defines or undefines the macro itself.
+    if !is_c(&unit.file, &fixed)
+        && targets_msvc(&fixed, cfg!(windows))
+        && !defines_or_undefs(&fixed, STL_MISMATCH)
+    {
+        fixed.push(format!("-D{STL_MISMATCH}"));
+    }
     fixed
+}
+
+const STL_MISMATCH: &str = "_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH";
+
+/// Whether clang targets the MSVC ABI: the last driver `-target`/`--target=` triple decides, else
+/// the host. A `windows` or `win32` triple means MSVC unless it names another environment.
+fn targets_msvc(args: &[String], windows_host: bool) -> bool {
+    let mut triple = None;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        if a == "-target" {
+            triple = it.next().or(triple);
+        } else if let Some(t) = a.strip_prefix("--target=") {
+            triple = Some(t);
+        } else if TAKES_VALUE.contains(&a) || DIR_OPTS.contains(&a) || PATH_OPTS.contains(&a) {
+            it.next();
+        }
+    }
+    let Some(triple) = triple.map(str::to_ascii_lowercase) else {
+        return windows_host;
+    };
+    let any = |f: fn(&str) -> bool| triple.split('-').any(f);
+    if any(|p| p == "msvc") {
+        return true;
+    }
+    if any(|p| {
+        matches!(p, "cygnus" | "itanium" | "macho" | "elf" | "musl")
+            || p.starts_with("gnu")
+            || p.starts_with("mingw")
+    }) {
+        return false;
+    }
+    any(|p| matches!(p, "windows" | "win32"))
+}
+
+/// Whether `args` define or undefine the macro `name` (`-D`, `-U`, also through `-Xclang`).
+fn defines_or_undefs(args: &[String], name: &str) -> bool {
+    let named = |v: &str| v.split_once('=').map_or(v, |(n, _)| n) == name;
+    let mut it = args.iter().map(String::as_str);
+    let mut next = move || match it.next()? {
+        "-Xclang" => it.next(),
+        a => Some(a),
+    };
+    while let Some(a) = next() {
+        let value = match a {
+            "-D" | "-U" => next(),
+            _ if TAKES_VALUE.contains(&a) || DIR_OPTS.contains(&a) || PATH_OPTS.contains(&a) => {
+                next();
+                None
+            }
+            _ => a.strip_prefix("-D").or_else(|| a.strip_prefix("-U")),
+        };
+        if value.is_some_and(named) {
+            return true;
+        }
+    }
+    false
 }
 
 fn frontend_args(unit: &Unit) -> Vec<String> {
@@ -632,5 +697,44 @@ mod tests {
         };
         let args = absolute_paths(&[format!("-I{root}")], &std::env::temp_dir(), false);
         assert_eq!(args, ["-I", root]);
+    }
+
+    #[test]
+    fn msvc_target_is_the_last_driver_triple_else_the_host() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (msvc, linux) = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu");
+        for host in [false, true] {
+            assert_eq!(targets_msvc(&[], host), host);
+            for triple in [
+                msvc,
+                "aarch64-pc-windows-msvc",
+                "x86_64-pc-windows",
+                "x86_64-windows",
+                "x86_64-pc-win32",
+            ] {
+                assert!(targets_msvc(&args(&["-target", triple]), host), "{triple}");
+                assert!(
+                    targets_msvc(&[format!("--target={triple}")], host),
+                    "{triple}"
+                );
+            }
+            for triple in [linux, "x86_64-w64-mingw32", "x86_64-pc-windows-gnu"] {
+                assert!(!targets_msvc(&args(&["-target", triple]), host), "{triple}");
+            }
+            assert!(!targets_msvc(
+                &args(&["-target", msvc, "-target", linux]),
+                host
+            ));
+            assert!(targets_msvc(
+                &args(&["-target", linux, "-target", msvc]),
+                host
+            ));
+            for triple in [msvc, linux] {
+                let imacros = args(&["-imacros", "-target", triple]);
+                let xclang = args(&["-Xclang", "-target", "-Xclang", triple]);
+                assert_eq!(targets_msvc(&imacros, host), host, "{triple}");
+                assert_eq!(targets_msvc(&xclang, host), host, "{triple}");
+            }
+        }
     }
 }

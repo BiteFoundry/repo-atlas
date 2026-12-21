@@ -699,6 +699,8 @@ fn every_unit_is_published_once_whatever_the_jobs() {
             &BuildOpts {
                 permits: &Permits::new(jobs),
                 store: None,
+                worker: None,
+                active: None,
             },
             &|lot, pch| {
                 lots.lock().unwrap().push((lot.to_vec(), pch.is_some()));
@@ -747,6 +749,8 @@ fn stored_build(units: &[Unit], scope: &Scope, store: &Store) -> Vec<(Vec<usize>
     let opts = BuildOpts {
         permits: &Permits::new(2),
         store: Some(store),
+        worker: None,
+        active: None,
     };
     let built = build_with(units, scope, &opts, &|lot, pch| {
         let lot = lot.to_vec();
@@ -859,6 +863,135 @@ fn clusters_chain_on_the_prefix_and_follow_its_generation() {
     let parser = crate::parse::Parser::new().unwrap();
     let tu = parser.parse_with_opts(&unit, &scope, parse_opts(Some(pch), false));
     assert_eq!((tu.failed, tu.error_count), (None, 0), "{:?}", tu.errors);
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+/// A group of twelve units: six whose leading `pre.h` is a prefix, with a cluster chained on it
+/// for each of `big1.hpp` and `big2.hpp`; then six with system headers, in two passes.
+fn composite(name: &str) -> (Scope, Vec<Unit>) {
+    let mut files = vec![(
+        "inc/pre.h".to_owned(),
+        "#pragma once\nint pre;\n".to_owned(),
+    )];
+    let mut tus = Vec::new();
+    for (k, big) in ["big1", "big2"].iter().enumerate() {
+        let header = format!("#pragma once\nint {big}();\n{}", pad(70));
+        files.push((format!("inc/{big}.hpp"), header));
+        for j in 0..3 {
+            tus.push(format!("u{k}{j}.cc"));
+            let text = format!("#include \"pre.h\"\nint u{k}{j}();\n#include \"{big}.hpp\"\n");
+            files.push((tus.last().unwrap().clone(), text));
+        }
+    }
+    for s in 0..6 {
+        tus.push(format!("s{s}.cc"));
+        let other = if s < 4 { "stdint.h" } else { "limits.h" };
+        let text = format!("#include <stddef.h>\n#include <{other}>\nint s{s};\n");
+        files.push((tus.last().unwrap().clone(), text));
+    }
+    fixture(name, &files, &tus, &["clang++", "-I", "inc"])
+}
+
+/// Builds the `active` units of `units` against `store`, each handed on once: the PCH it takes.
+fn active_build(
+    units: &[Unit],
+    scope: &Scope,
+    store: &Store,
+    active: Option<&[bool]>,
+) -> BTreeMap<usize, Option<Arc<Pch>>> {
+    let got = Mutex::new(BTreeMap::new());
+    let opts = BuildOpts {
+        permits: &Permits::new(2),
+        store: Some(store),
+        worker: None,
+        active,
+    };
+    let built = build_with(units, scope, &opts, &|lot, pch| {
+        let mut got = got.lock().unwrap();
+        for &i in lot {
+            assert!(got.insert(i, pch.clone()).is_none(), "unit {i} twice");
+        }
+    });
+    drop(built);
+    let got = got.into_inner().unwrap();
+    let want = (0..units.len()).filter(|&i| is_active(active, i));
+    assert!(got.keys().copied().eq(want), "{:?}", got.keys());
+    got
+}
+
+fn generations(got: &BTreeMap<usize, Option<Arc<Pch>>>) -> BTreeMap<usize, Option<[u8; 32]>> {
+    let generation = |p: &Option<Arc<Pch>>| p.as_ref().and_then(|p| p.generation_id);
+    got.iter().map(|(&i, p)| (i, generation(p))).collect()
+}
+
+/// The files of the store beside `cache`, with their times.
+fn store_files(cache: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let mut dir = cache.as_os_str().to_owned();
+    dir.push("-pch");
+    let entries = fs::read_dir(PathBuf::from(dir))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let mut files: Vec<_> = entries
+        .map(|e| (e.path(), e.metadata().unwrap().modified().unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_build_of_some_units_takes_the_pchs_a_build_of_all_made() {
+    let (scope, units) = composite("partial");
+    let cache = scope.root.join("cache");
+    let store = Store::new(&cache, "test");
+    let all = active_build(&units, &scope, &store, None);
+    let warmed = generations(&all);
+    // a cluster on the prefix for each big header, and two system passes
+    assert!(warmed.values().all(Option::is_some), "{warmed:?}");
+    let distinct: BTreeSet<_> = warmed.values().collect();
+    assert_eq!(distinct.len(), 4, "{warmed:?}");
+    assert!(all[&0].as_ref().unwrap().parent_generation_id.is_some());
+    let files = store_files(&cache);
+    let n = units.len();
+    let mut masks: Vec<Vec<bool>> = Vec::new();
+    for k in 0..4 {
+        // the shards of `--shard-by mod`, and runs of three as `--shard-by group` cuts them
+        masks.push((0..n).map(|i| i % 4 == k).collect());
+        masks.push((0..n).map(|i| i / 3 == k).collect());
+    }
+    // incremental builds: one unit changed, two
+    masks.push((0..n).map(|i| i == 4).collect());
+    masks.push((0..n).map(|i| i == 0 || i == 11).collect());
+    for active in &masks {
+        let got = generations(&active_build(&units, &scope, &store, Some(active)));
+        let want: BTreeMap<_, _> = (warmed.iter())
+            .filter(|&(&i, _)| active[i])
+            .map(|(&i, &g)| (i, g))
+            .collect();
+        assert_eq!(got, want, "{active:?}");
+        assert_eq!(store_files(&cache), files, "a PCH built for {active:?}");
+    }
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn a_build_of_some_units_compiles_no_pch_for_one_of_them_or_none() {
+    let (scope, units) = composite("partial-cold");
+    let cache = scope.root.join("cache");
+    let store = Store::new(&cache, "test");
+    let one: Vec<bool> = (0..units.len()).map(|i| i == 0).collect();
+    let got = active_build(&units, &scope, &store, Some(&one));
+    assert!(got[&0].is_none());
+    assert!(store_files(&cache).is_empty());
+    // none of the prefix's units: no prefix is compiled, and the system units share one PCH
+    let system: Vec<bool> = (0..units.len()).map(|i| (6..10).contains(&i)).collect();
+    let got = generations(&active_build(&units, &scope, &store, Some(&system)));
+    let shared: BTreeSet<_> = got.values().collect();
+    assert!(shared.len() == 1 && got[&6].is_some(), "{got:?}");
+    let pchs = (store_files(&cache).iter())
+        .filter(|(p, _)| p.extension().is_some_and(|e| e == "pch"))
+        .count();
+    assert_eq!(pchs, 1);
     fs::remove_dir_all(&scope.root).unwrap();
 }
 

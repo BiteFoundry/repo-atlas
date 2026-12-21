@@ -429,3 +429,197 @@ fn pch_warm_builds_the_pchs_the_shards_then_take() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A new repository of twelve units with one command, shaped as libgit2's: six lead with the
+/// prefix `pre.h` (three with `str.h` after it), each three with a large header of its own
+/// after that, where clusters chain on the prefix; six include system headers, in two passes.
+fn multi_pch_project(tag: &str) -> (PathBuf, PathBuf) {
+    let root = env::temp_dir().join(format!("atlas-s3-shard-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("inc")).unwrap();
+    let root = atlas_cpp::paths::simplify(fs::canonicalize(&root).unwrap());
+    let pad = format!("// {}\n", "x".repeat(70 * 1024));
+    let mut files = vec![
+        (
+            "inc/pre.h".into(),
+            "#pragma once\nint pre_fn(int v);\n".into(),
+        ),
+        (
+            "inc/str.h".into(),
+            "#pragma once\nint str_fn(int v);\n".into(),
+        ),
+    ];
+    for big in ["big1", "big2"] {
+        let header = format!("#pragma once\nint {big}(int v);\n{pad}");
+        files.push((format!("inc/{big}.hpp"), header));
+    }
+    for j in 0..3 {
+        let text = format!(
+            "#include \"pre.h\"\n#include \"str.h\"\nint u0{j}(int v);\n#include \"big1.hpp\"\n\
+             int u0{j}(int v) {{ return pre_fn(v) + str_fn(v) + big1(v); }}\n"
+        );
+        files.push((format!("u0{j}.cpp"), text));
+    }
+    for j in 0..3 {
+        let text = format!(
+            "#include \"pre.h\"\nint u1{j}(int v);\nint u0{j}(int v);\n#include \"big2.hpp\"\n\
+             int u1{j}(int v) {{ return pre_fn(v) + big2(v) + u0{j}(v); }}\n"
+        );
+        files.push((format!("u1{j}.cpp"), text));
+    }
+    for s in 0..6 {
+        let (header, value) = if s < 4 {
+            ("stdint.h", "(int)sizeof(int32_t)")
+        } else {
+            ("limits.h", "CHAR_BIT")
+        };
+        let text = format!(
+            "#include <stddef.h>\n#include <{header}>\n\
+             int s{s}(int v) {{ return v + {value} + (int)sizeof(size_t); }}\n"
+        );
+        files.push((format!("s{s}.cpp"), text));
+    }
+    let mut entries = Vec::new();
+    for (name, text) in files {
+        let file = root.join(&name);
+        fs::write(&file, text).unwrap();
+        if name.ends_with(".cpp") {
+            let arguments = json!(["clang++", "-std=c++17", "-I", root.join("inc"), "-c", file]);
+            entries.push(json!({"directory": root, "file": file, "arguments": arguments}));
+        }
+    }
+    let db = root.join("compile_commands.json");
+    fs::write(&db, json!(entries).to_string()).unwrap();
+    (root, db)
+}
+
+const MULTI_PCH_UNITS: usize = 12;
+
+fn fast_pch(cache: Option<&Cache>, shard: Option<(usize, usize)>, shard_by: ShardBy) -> Extra<'_> {
+    Extra {
+        cache,
+        shard,
+        shard_by,
+        fast_pch: true,
+        ..Extra::default()
+    }
+}
+
+/// The kinds of the PCHs the store beside `cache_dir` names, in order.
+fn pch_kinds(cache_dir: &Path) -> Vec<String> {
+    let mut dir = cache_dir.as_os_str().to_owned();
+    dir.push("-pch");
+    let dir = PathBuf::from(dir);
+    let mut kinds: Vec<String> = pch_files(cache_dir)
+        .iter()
+        .filter(|(n, _)| n.ends_with(".json"))
+        .map(|(n, _)| {
+            let m: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join(n)).unwrap()).unwrap();
+            m["kind"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+/// The atlas of `multi_pch_project` built whole, without a cache.
+fn multi_pch_baseline(root: &Path, db: &Path) -> String {
+    let baseline = build_extra(root, db, 1, &fast_pch(None, None, ShardBy::Mod)).unwrap();
+    let report = &baseline.report;
+    assert_eq!(report.units_with_errors, 0, "{:?}", report.errors);
+    assert_eq!(report.translation_units, MULTI_PCH_UNITS);
+    serde_json::to_string(&baseline.atlas).unwrap()
+}
+
+/// An unsharded build of `cache_dir`'s cache: every unit read from it, the atlas
+/// `baseline_json`.
+fn assert_whole_from_cache(root: &Path, db: &Path, cache_dir: &Path, baseline_json: &str) {
+    let cache = Cache::open(cache_dir).unwrap();
+    let warm = build_extra(root, db, 1, &fast_pch(Some(&cache), None, ShardBy::Mod)).unwrap();
+    let stats = warm.report.cache.as_ref().unwrap();
+    assert_eq!((stats.hits, stats.parsed), (MULTI_PCH_UNITS, 0));
+    let warm_json = serde_json::to_string(&warm.atlas).unwrap();
+    assert!(
+        warm_json == baseline_json,
+        "the atlas of the shards' cache differs"
+    );
+}
+
+/// The shards of either kind take every PCH `--pch-warm` built, a prefix, clusters chained on it
+/// and system passes, and build none.
+#[test]
+fn shards_of_either_kind_take_every_pch_the_warming_built() {
+    let (root, db) = multi_pch_project("multi-pch");
+    let baseline_json = multi_pch_baseline(&root, &db);
+    for by in [ShardBy::Mod, ShardBy::Group] {
+        // a cache of its own: the shards parse every unit
+        let cache_dir = root.join(format!("{by:?}-cache"));
+        let cache = Cache::open(&cache_dir).unwrap();
+        let warming = Extra {
+            pch_warm: true,
+            ..fast_pch(Some(&cache), None, by)
+        };
+        build_extra(&root, &db, 2, &warming).unwrap();
+        assert_eq!(pch_kinds(&cache_dir), ["c", "c", "p", "s", "s"]);
+        let pchs = pch_files(&cache_dir);
+        let mut units = 0;
+        for k in 0..4 {
+            let cache = Cache::open(&cache_dir).unwrap();
+            let extra = fast_pch(Some(&cache), Some((k, 4)), by);
+            let shard = build_extra(&root, &db, 2, &extra).unwrap();
+            let report = &shard.report;
+            assert_eq!(
+                report.units_with_errors, 0,
+                "{by:?} {k}: {:?}",
+                report.errors
+            );
+            let stats = report.cache.as_ref().unwrap();
+            assert_eq!((stats.hits, stats.parsed), (0, report.translation_units));
+            units += report.translation_units;
+        }
+        assert_eq!(units, MULTI_PCH_UNITS);
+        assert_eq!(
+            pch_files(&cache_dir),
+            pchs,
+            "{by:?}: the shards built a PCH"
+        );
+        assert_whole_from_cache(&root, &db, &cache_dir, &baseline_json);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A shard parsed here (`jobs` 1) whose cache has some of its units: each unit it parses takes its
+/// PCH by its place among all the units, neither among the shard's nor among its misses.
+#[test]
+fn a_shard_parsed_here_takes_each_pch_by_the_unit_s_place_among_all() {
+    let (root, db) = multi_pch_project("pch-here");
+    let baseline_json = multi_pch_baseline(&root, &db);
+    let cache_dir = root.join("cache");
+    let cache = Cache::open(&cache_dir).unwrap();
+    let warming = Extra {
+        pch_warm: true,
+        ..fast_pch(Some(&cache), None, ShardBy::Mod)
+    };
+    build_extra(&root, &db, 1, &warming).unwrap();
+    let pchs = pch_files(&cache_dir);
+    // units 1, 5 and 9 first; the odd units then parse 3, 7 and 11: the shard's second, fourth and
+    // sixth units, its first, second and third misses
+    for (shard, hits) in [((1, 4), 0), ((1, 2), 3), ((0, 2), 0)] {
+        let cache = Cache::open(&cache_dir).unwrap();
+        let extra = fast_pch(Some(&cache), Some(shard), ShardBy::Mod);
+        let built = build_extra(&root, &db, 1, &extra).unwrap();
+        let report = &built.report;
+        assert_eq!(
+            report.units_with_errors, 0,
+            "{shard:?}: {:?}",
+            report.errors
+        );
+        let stats = report.cache.as_ref().unwrap();
+        let parsed = report.translation_units - hits;
+        assert_eq!((stats.hits, stats.parsed), (hits, parsed), "{shard:?}");
+    }
+    assert_eq!(pch_files(&cache_dir), pchs, "the shards built a PCH");
+    assert_whole_from_cache(&root, &db, &cache_dir, &baseline_json);
+    fs::remove_dir_all(root).unwrap();
+}

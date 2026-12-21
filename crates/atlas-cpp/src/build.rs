@@ -240,11 +240,13 @@ impl Inputs {
         let skip_ir = project.ir_skip_units(&targets, &unit_owners);
         // the plan over all the units, before this shard's are taken
         let plan = (by == ShardBy::Group).then(|| group_shards(&groups_of(&unit_owners), n));
-        let (plain, skip_ir): (Vec<Unit>, Vec<bool>) = (units.into_iter().zip(skip_ir))
-            .enumerate()
-            .filter(|(i, _)| plan.as_ref().map_or(i % n, |p| p[*i]) == k)
-            .map(|(_, ((_, u), skip))| (u, skip))
-            .unzip();
+        // the shard plans its PCHs over all the units, as an unsharded build or --pch-warm does
+        let all_units: Vec<Unit> = units.into_iter().map(|(_, u)| u).collect();
+        let shard_to_all: Vec<usize> = (0..all_units.len())
+            .filter(|&i| plan.as_ref().map_or(i % n, |p| p[i]) == k)
+            .collect();
+        let plain: Vec<Unit> = shard_to_all.iter().map(|&i| all_units[i].clone()).collect();
+        let skip_ir: Vec<bool> = shard_to_all.iter().map(|&i| skip_ir[i]).collect();
         let jobs = o.jobs.clamp(1, plain.len().max(1));
         let mut report = BuildReport {
             translation_units: plain.len(),
@@ -256,13 +258,17 @@ impl Inputs {
         let t = Instant::now();
         let mut session = cache.session(&scope, cmake_build.as_deref());
         let mut heads: Vec<Option<ReplyHead>> = (0..plain.len()).map(|_| None).collect();
-        let worker_rss = cache::parse_cached(
+        let worker_rss = cache::parse_cached_with_plan(
             Some(&mut session),
             &scope,
             &plain,
             &skip_ir,
             jobs,
             o.worker,
+            Some(cache::PchPlan {
+                units: &all_units,
+                to_plan: &shard_to_all,
+            }),
             Out::Heads(&mut |i, mut h| {
                 h.includes = Vec::new();
                 heads[i] = Some(h);
@@ -306,6 +312,8 @@ impl Inputs {
             let opts = pch::BuildOpts {
                 permits: &pch::Permits::new(o.jobs),
                 store: Some(&store),
+                worker: o.worker,
+                active: None,
             };
             pch::build_with(&units, &self.scope, &opts, &|_, _| {});
         }
@@ -405,10 +413,6 @@ impl Inputs {
             .map(Option::flatten);
         let (targets, targets_note) =
             self.targets(&o.repo.name, api.as_ref().map(Option::as_ref))?;
-        // S1's shadow check: the atlas again without PCH bundles, from targets of its own
-        let shadow = (std::env::var_os("ATLAS_CPP_VERIFY_PCH_BUNDLE").is_some_and(|v| v == "1"))
-            .then(|| self.targets(&o.repo.name, api.as_ref().map(Option::as_ref)))
-            .transpose()?;
         times.push(("컴파일 명령", t.elapsed().as_secs_f64()));
 
         let api_ref = api.as_ref().ok().and_then(Option::as_ref);
@@ -417,20 +421,13 @@ impl Inputs {
         // a library in a header the project installs is its own, not vendored (vendored.rs, C3-5)
         self.scope.public = project.public_paths();
         phase(&mut timings, "targets", t_targets.elapsed());
-        let plain = (shadow.map(|(targets, _)| self.without_bundles(o, extra, targets, &project)))
-            .transpose()?;
         let t = Instant::now();
-        let cache = extra.cache.filter(|_| plain.is_none());
-        let mut parse = || self.parse(o, cache, (&targets, &project), &mut timings, t);
         let Parsed {
             gathered,
             jobs,
             cache_stats,
             worker_rss,
-        } = match plain {
-            Some(_) => crate::pch_bundle::forced(true, parse),
-            None => parse(),
-        }?;
+        } = self.parse(o, extra.cache, (&targets, &project), &mut timings, t)?;
         times.push(("파싱", t.elapsed().as_secs_f64()));
 
         let t = Instant::now();
@@ -467,9 +464,6 @@ impl Inputs {
                 .unwrap_or((None, atlas_common::source_input::GitState::Unknown));
             (built, git)
         });
-        if let Some(plain) = plain {
-            same_atlas(&serde_json::to_vec(&atlas)?, &plain)?;
-        }
         drop(overlay_vfs);
         report.compile_commands = cc.display().to_string();
         let (mut src_input, digests) = source.finish_with_digests_and_git(git);
@@ -496,37 +490,6 @@ impl Inputs {
             report,
             times,
         })
-    }
-
-    /// The JSON of the atlas without PCH bundles, parsed without the cache: what the atlas with
-    /// them is checked against.
-    fn without_bundles(
-        &self,
-        o: &Options,
-        extra: &Extra,
-        targets: Targets,
-        project: &tests_api::Project,
-    ) -> anyhow::Result<Vec<u8>> {
-        let parse = || {
-            self.parse(
-                o,
-                None,
-                (&targets, project),
-                &mut Vec::new(),
-                Instant::now(),
-            )
-        };
-        let parsed = crate::pch_bundle::forced(false, parse)?;
-        let source = SourceReader::new(&self.scope.root);
-        let read = |rel: &str| read_source(&self.scope, &source, rel);
-        let input = AssemblyInput {
-            scope: &self.scope,
-            project,
-            units: &self.units,
-            read: &read,
-        };
-        let (atlas, ..) = assemble(o, input, targets, parsed.gathered, snapshot_of(extra));
-        Ok(serde_json::to_vec(&atlas)?)
     }
 
     fn parse(
@@ -563,9 +526,17 @@ impl Inputs {
             .collect();
         // the units only tests compile, parsed without IR (C-1)
         let skip_ir = project.ir_skip_units(targets, &unit_owners);
+        // the results are gathered between the parses: "gather" is the time that took, and
+        // "parse" the rest of this step. M3-D: a large build gathers runs of units on threads of
+        // their own as they come, merged in order when the parses end
+        let runs = if units.len() >= RUN_UNITS {
+            jobs.min(4)
+        } else {
+            1
+        };
         let mut session = cache.map(|c| c.session(scope, cmake_build.as_deref()));
         let parse = |take: cache::Done<'_>| {
-            let mut order = cache::InOrder::new(take);
+            let mut order = cache::InOrder::in_runs(runs, units.len(), take);
             let out = Out::InOrder(&mut order);
             cache::parse_cached(
                 session.as_mut(),
@@ -576,14 +547,6 @@ impl Inputs {
                 o.worker,
                 out,
             )
-        };
-        // the results are gathered between the parses: "gather" is the time that took, and
-        // "parse" the rest of this step. M3-D: a large build gathers runs of units on threads of
-        // their own as they come, merged in order when the parses end
-        let runs = if units.len() >= RUN_UNITS {
-            jobs.min(4)
-        } else {
-            1
         };
         let (gathered, worker_rss, gather_time) = if runs > 1 {
             let new = || {
@@ -700,25 +663,6 @@ fn snapshot_of(extra: &Extra) -> Option<SnapshotMeta> {
         label: extra.snapshot_label.clone(),
         tool_version: Some(env!("CARGO_PKG_VERSION").into()),
     })
-}
-
-/// Fails at the first byte where the atlas with PCH bundles differs from the one without.
-fn same_atlas(bundled: &[u8], plain: &[u8]) -> anyhow::Result<()> {
-    let Some(at) = (bundled.iter().zip(plain))
-        .position(|(a, b)| a != b)
-        .or_else(|| (bundled.len() != plain.len()).then(|| bundled.len().min(plain.len())))
-    else {
-        return Ok(());
-    };
-    let around = |s: &[u8]| {
-        String::from_utf8_lossy(&s[at.saturating_sub(200).min(s.len())..(at + 200).min(s.len())])
-            .into_owned()
-    };
-    bail!(
-        "ATLAS_CPP_VERIFY_PCH_BUNDLE: PCH 번들로 만든 atlas가 {at}번째 바이트부터 다름\n번들: {}\n없이: {}",
-        around(bundled),
-        around(plain)
-    )
 }
 
 struct Parsed {
