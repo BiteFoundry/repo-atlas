@@ -1,10 +1,11 @@
 use super::{Format, chart, diff};
 use anyhow::Context;
+use atlas_common::par;
 use atlas_model::validate::validate_atlas;
 use atlas_model::{Atlas, Report, validate};
 use atlas_pack as pack;
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 /// Exit codes: 0 ok, 1 the data has errors, 2 usage or I/O problem.
@@ -34,12 +35,39 @@ pub(crate) fn read_json(path: &Path) -> anyhow::Result<Value> {
 /// Diff needs only the records. Fall back to the value reader for duplicate fields (last
 /// value wins) and to keep syntax errors distinct from schema errors.
 pub(crate) fn read_atlas(path: &Path) -> anyhow::Result<Atlas> {
-    let text = read_json_text(path)?;
-    if let Ok(atlas) = Atlas::from_json(&text) {
+    parse_atlas(path, &read_json_text(path)?)
+}
+
+fn parse_atlas(path: &Path, text: &str) -> anyhow::Result<Atlas> {
+    if let Ok(atlas) = Atlas::from_json(text) {
         return Ok(atlas);
     }
-    Atlas::from_value(parse_json(path, &text)?)
+    Atlas::from_value(parse_json(path, text)?)
         .with_context(|| format!("{} 데이터 읽기 실패", path.display()))
+}
+
+/// A file-to-file graph diff compares hashes and never consults the test index.
+/// Free these allocations before constructing the two snapshots and their report.
+fn graph_input(mut atlas: Atlas) -> Atlas {
+    atlas.tests = None;
+    for f in &mut atlas.base.functions {
+        f.code = String::new();
+    }
+    atlas
+}
+
+/// Overlap decoding the base with reading and decoding the head. Keep small inputs
+/// and streams sequential, and report base errors first even if the head fails.
+pub(super) fn read_graph_pair(base: &Path, head: &Path) -> anyhow::Result<(Atlas, Atlas)> {
+    let text = read_json_text(base)?;
+    let small = text.len() < 256 * 1024;
+    let decode = move || parse_atlas(base, &text).map(graph_input);
+    let read_head = || read_atlas(head).map(graph_input);
+    if small || !head.is_file() {
+        return Ok((decode()?, read_head()?));
+    }
+    let (first, second) = par::both(decode, read_head);
+    Ok((first?, second?))
 }
 
 /// Packs `file` with the embedded viewer into the temporary folder, once per run of `tui`.
@@ -145,12 +173,26 @@ pub(super) fn text_report(r: &Report) -> String {
 /// JSON with one-space indentation, like `JSON.stringify(v, null, 1)`.
 fn pretty_bytes<T: serde::Serialize + ?Sized>(v: &T) -> serde_json::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    let mut ser = serde_json::Serializer::with_formatter(
-        &mut buf,
-        serde_json::ser::PrettyFormatter::with_indent(b" "),
-    );
-    v.serialize(&mut ser)?;
+    write_pretty(&mut buf, v)?;
     Ok(buf)
+}
+
+fn write_pretty(
+    writer: impl Write,
+    value: &(impl serde::Serialize + ?Sized),
+) -> serde_json::Result<()> {
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        writer, formatter,
+    ))
+}
+
+/// A graph diff can be as large as the input. Keep only a buffer of its formatted bytes.
+pub(super) fn write_pretty_line(writer: impl Write, value: &Value) -> std::io::Result<()> {
+    let mut out = BufWriter::with_capacity(128 * 1024, writer);
+    write_pretty(&mut out, value)?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 pub(super) fn json_pretty(r: &Report) -> String {
@@ -183,11 +225,9 @@ impl<'a> DepthFormatter<'a> {
         }
     }
     fn indent<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
-        const SPACES: &[u8] = b"    ";
-        let spaces = &SPACES[..self.depth.min(SPACES.len())];
-        *self.whitespace += 1 + spaces.len();
-        w.write_all(b"\n")?;
-        w.write_all(spaces)
+        let indent = &b"\n    "[..=self.depth];
+        *self.whitespace += indent.len();
+        w.write_all(indent)
     }
 }
 
@@ -417,42 +457,50 @@ fn matched_minified_len(text: &str, atlas: &Atlas) -> Option<usize> {
     input.0.is_empty().then(|| text.len() - whitespace)
 }
 
+/// On large build outputs the comparison is itself a full serialization pass.
+/// Run it beside validation, accepting the report only after every byte matches.
+fn check_build_output(text: &str, atlas: &Atlas) -> Option<(usize, Report)> {
+    if text.len() < 256 * 1024 {
+        return Some((matched_minified_len(text, atlas)?, validate_atlas(atlas)));
+    }
+    let (len, report) = par::both(
+        || matched_minified_len(text, atlas),
+        || validate_atlas(atlas),
+    );
+    Some((len?, report))
+}
+
 /// The typed validator checks the JSON an atlas serializes to. Only use it when that is
 /// exactly the input: deserialization can otherwise hide explicit nulls or default fields.
 fn prepare_pack(
     file: &Path,
+    text: String,
     encoding: pack::Encoding,
 ) -> anyhow::Result<(Report, anyhow::Result<pack::Prepared>)> {
-    let text = read_json_text(file)?;
     if encoding == pack::Encoding::Packed
+        && text.starts_with("{\n \"schema\": ")
         && let Ok(atlas) = Atlas::from_json(&text)
-        && let Some(raw_len) = matched_minified_len(&text, &atlas)
+        && let Some((raw_len, report)) = check_build_output(&text, &atlas)
     {
-        drop(text);
         return Ok((
-            validate_atlas(&atlas),
-            Ok(pack::Prepared::packed(atlas, raw_len)),
+            report,
+            Ok(pack::Prepared::packed_from_json(atlas, raw_len, text)),
         ));
     }
 
     let data = parse_json(file, &text)?;
     drop(text);
-    Ok(std::thread::scope(|s| {
-        let prepared = s.spawn(|| pack::prepare(&data, encoding));
-        let report = validate(&data);
-        (report, prepared.join().expect("reading the data"))
-    }))
+    let (prepared, report) = par::both(|| pack::prepare(&data, encoding), || validate(&data));
+    Ok((report, prepared))
 }
 
-/// `repo-atlas pack`: the checked data with the viewer in one HTML file.
-pub(super) fn run_pack(
+fn checked_pack(
     file: &Path,
-    out: PathBuf,
+    text: String,
     encoding: pack::Encoding,
-    template: Option<&Path>,
     stdout: &mut impl Write,
-) -> Result<(), Failure> {
-    let (report, prepared) = prepare_pack(file, encoding)?;
+) -> Result<anyhow::Result<pack::Prepared>, Failure> {
+    let (report, prepared) = prepare_pack(file, text, encoding)?;
     for w in &report.warnings {
         writeln!(stdout, "WARN  {}  {}", w.code, w.message).context("출력 실패")?;
     }
@@ -466,11 +514,27 @@ pub(super) fn run_pack(
         );
         return Err(Failure::Data);
     }
-    let viewer = match template {
-        Some(t) => pack::Viewer::from_file(t)?,
-        None => pack::Viewer::embedded(),
+    Ok(prepared)
+}
+
+/// `repo-atlas pack`: the checked data with the viewer in one HTML file.
+pub(super) fn run_pack(
+    file: &Path,
+    out: PathBuf,
+    encoding: pack::Encoding,
+    template: Option<&Path>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let text = read_json_text(file)?;
+    let built = if let Some(path) = template {
+        // Preserve error precedence: validate the input before reading a custom template.
+        let prepared = checked_pack(file, text, encoding, stdout)?;
+        pack::pack_prepared(&pack::Viewer::from_file(path)?, prepared?)?
+    } else {
+        pack::pack_with(&pack::Viewer::embedded(), || {
+            Ok::<_, Failure>(checked_pack(file, text, encoding, stdout)??)
+        })?
     };
-    let built = pack::pack_prepared(&viewer, prepared?)?;
     std::fs::write(&out, &built.html).with_context(|| format!("{} 쓰기 실패", out.display()))?;
     let shown = std::path::absolute(&out).unwrap_or(out);
     writeln!(stdout, "{}  {}", shown.display(), built.summary(encoding)).context("출력 실패")?;
@@ -494,4 +558,18 @@ fn typed_validation_requires_the_exact_build_output() {
     let with_null = text.replacen('{', r#"{"noCode":null,"#, 1);
     assert_eq!(Atlas::from_json(&with_null).unwrap(), atlas);
     assert!(matched_minified_len(&with_null, &atlas).is_none());
+}
+
+#[test]
+fn large_build_output_requires_a_full_match_before_using_typed_validation() {
+    let mut atlas =
+        Atlas::from_json(include_str!("../../../fixtures/strata/atlas-data.json")).unwrap();
+    atlas.base.functions[0].code = "  \n".repeat(100_000);
+    let mut bytes = Vec::new();
+    write_json_value(&mut bytes, &atlas).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let (len, report) = check_build_output(&text, &atlas).unwrap();
+    assert_eq!(len, serde_json::to_vec(&atlas).unwrap().len());
+    assert_eq!(report, validate_atlas(&atlas));
+    assert!(check_build_output(text.trim_end(), &atlas).is_none());
 }
