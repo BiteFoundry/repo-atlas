@@ -135,7 +135,7 @@ fn arm_wt(main: &Gate, i: usize) -> PathBuf {
     PathBuf::from(format!("{}-b{i}", main.wt.display()))
 }
 
-fn lex_norm(path: &Path) -> PathBuf {
+pub(crate) fn lex_norm(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -251,7 +251,11 @@ pub fn run(
             chunk.len()
         };
         for (i, (c, attempt)) in chunk.iter().cycle().take(width).enumerate() {
-            if let Some(mut job) = r.job(base, c.clone(), *attempt, batch.hint(i))? {
+            let hint = batch.hint(i);
+            if let Some(mut job) = r.job(base, c.clone(), *attempt, hint)? {
+                if !hint.is_empty() {
+                    job.id["strategy"] = json!(hint);
+                }
                 job.id["beam"] = json!(i);
                 let mut assignment = job.id.clone();
                 if c.members.is_empty() {
@@ -396,6 +400,9 @@ impl Batch {
                 .context("assigned candidate no longer resolves")?;
             job.id["beam"] = json!(i);
             job.id["fnHash"] = id["fnHash"].clone();
+            if let Some(strategy) = id.get("strategy") {
+                job.id["strategy"] = strategy.clone();
+            }
             job.resume_feedback(last);
             jobs.push(job);
         }
@@ -459,7 +466,7 @@ impl Batch {
                 let gate = arm(main, wt, state, *i);
                 let (b, evidence) = r.finish(&gate, base, job, &a)?;
                 if let Some(err) = b.error {
-                    r.fail(job, &evidence, err)?;
+                    r.fail(job, &evidence, a.ran_all_tests, err)?;
                     if job.attempt > r.cfg.target.max_attempts {
                         self.finalized.push(*i);
                     }

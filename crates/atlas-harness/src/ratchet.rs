@@ -2,18 +2,19 @@
 //! commit or a rollback. Every attempt is one line of `.atlas-harness/log.jsonl`, with the `run` (the
 //! worktree's branch) it belongs to: what `--resume` continues and `report` sums up.
 
+use crate::beam;
 use crate::config::{self, Config, Objective};
-use crate::context::{Pack, pack, pack_with_ledger};
+use crate::context::{Pack, pack, pack_with_diff};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
+use crate::measure::{HOLDOUT_FAILED, Stage2Verdict, WorkloadBench};
 use crate::triage::{self, Candidate, candidates, rsi_candidates};
 use crate::{Mode, Queue, RunArgs, agent, cpp, ledger, load_atlas, report};
-use crate::{beam, measure::WorkloadBench};
 use anyhow::{Context as _, Error};
 use atlas_engine::MetricsSidecar;
 use atlas_model::Atlas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -284,9 +285,10 @@ fn run_agent(gate: &Gate, agent_cmd: &str, on_stdin: bool, prompt: &str) -> anyh
     } else {
         Stdio::null()
     });
-    agent
+    let status = agent
         .status()
         .with_context(|| format!("agent command {agent_cmd}"))?;
+    anyhow::ensure!(status.success(), "agent command exited with {status}");
     Ok(())
 }
 
@@ -321,7 +323,7 @@ fn run_queue(
         let mut feedback = String::new();
         for attempt in 1..=a.max_attempts {
             let started = Instant::now();
-            run_agent(
+            let agent_result = run_agent(
                 gate,
                 &agent_cmd,
                 on_stdin,
@@ -330,12 +332,14 @@ fn run_queue(
                     task(gate, cand, before.as_ref()),
                     pack.text
                 ),
-            )?;
+            );
 
             let mut entry = json!({"ts": now(), "run": branch, "candidate": cand.id, "kind": cand.kind,
                 "mode": a.queue.mode.name(), "attempt": attempt,
                 "selectedTests": pack.tests.len()});
-            let result = verify(gate, &base, &pack, before.as_ref(), &mut entry);
+            let result = agent_result
+                .map_err(|e| (0, e.to_string()))
+                .and_then(|()| verify(gate, &base, &pack, before.as_ref(), &mut entry));
             let stop = match result {
                 Ok(head) => {
                     commit(gate, cand, &mut entry)?;
@@ -472,11 +476,39 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     let state = root.join("runs").join(stamp);
     let base_file = state.join("base.json");
     let before = config::before_bin(&state);
+    let roles_file = state.join("workloads.json");
+    let roles: BTreeMap<_, _> = cfg
+        .workloads
+        .iter()
+        .map(|w| (w.name.clone(), w.holdout))
+        .collect();
     let control = if a.resume {
         anyhow::ensure!(
             wt.join(".git").is_file() && Gate::control_bin_exe(&state).is_file(),
             NO_RESUME
         );
+        let mut pinned: BTreeMap<String, bool> = if roles_file.is_file() {
+            serde_json::from_slice(&fs::read(&roles_file)?)?
+        } else {
+            let mut legacy = BTreeMap::new();
+            for entry in fs::read_dir(state.join("baseline"))? {
+                let path = entry?.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "out") {
+                    legacy.insert(
+                        path.file_stem().unwrap().to_string_lossy().into_owned(),
+                        false,
+                    );
+                }
+            }
+            fs::write(&roles_file, serde_json::to_vec(&legacy)?)?;
+            legacy
+        };
+        for (name, holdout) in &pinned {
+            anyhow::ensure!(
+                roles.get(name).copied().unwrap_or(false) == *holdout,
+                "cannot change workload role or drop a holdout on resume: {name}; start a new run"
+            );
+        }
         for w in &cfg.workloads {
             let golden = state.join("baseline").join(format!("{}.out", w.name));
             anyhow::ensure!(
@@ -484,6 +516,10 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
                 "missing Round-0 baseline: {}",
                 golden.display()
             );
+        }
+        if roles.keys().any(|k| !pinned.contains_key(k)) {
+            pinned.extend(roles.clone());
+            fs::write(&roles_file, serde_json::to_vec(&pinned)?)?;
         }
         state.join("control-bin")
     } else {
@@ -570,6 +606,10 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     gate.ensure_submodules().map_err(Error::msg)?;
     let release = gate.build_rsi_release(&cfg.build).map_err(Error::msg)?;
     save_before(&state, &release, &wt)?;
+    if !a.resume {
+        fs::copy(&release, config::round0_bin(&state))?;
+        fs::write(state.join("round0.head"), &sha)?;
+    }
     let mut base = if let Some(base) = saved {
         base
     } else if a.resume {
@@ -577,6 +617,7 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     } else {
         gate.capture_rsi_baselines(&cfg, &corpus, &before)
             .map_err(Error::msg)?;
+        fs::write(&roles_file, serde_json::to_vec(&roles)?)?;
         initial_atlas(&gate, &base_file)?
     };
     fs::write(marker, sha)?;
@@ -594,18 +635,20 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     let mut resume = ledger::resume_round_state(&earlier, &branch, cfg.target.max_attempts);
     let mut slots = beam::Slots::open(&gate)?;
     let mut batch = beam::Batch::load(&gate)?;
-    if let Some(b) = &batch
-        && b.round > resume.start_round
-    {
+    let start_metrics = state.join("round-start-metrics.json");
+    let start_marker = state.join("round-start-metrics.round");
+    let previous = state.join("metrics.prev.json");
+    let saved_round: u32 = fs::read_to_string(&start_marker)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let latest_round = saved_round.max(batch.as_ref().map_or(0, |b| b.round));
+    if latest_round > resume.start_round {
         resume = ledger::RoundResume {
-            start_round: b.round,
+            start_round: latest_round,
             ..Default::default()
         };
     }
-    let mut committed = earlier
-        .iter()
-        .filter(|r| r["run"] == branch && r["outcome"] == "commit")
-        .count();
     let profile = !cfg.profile.cpu_cmd.is_empty() || !cfg.profile.mem_cmd.is_empty();
     let metrics = state.join("metrics.json");
     let mut log = File::options().create(true).append(true).open(&log_file)?;
@@ -619,6 +662,10 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
         }
         let mut queue = a.queue.clone();
         if metrics.is_file() {
+            if saved_round != round {
+                fs::copy(&metrics, &start_metrics)?;
+                fs::write(&start_marker, round.to_string())?;
+            }
             queue.metrics = Some(metrics.clone());
         }
         let sidecar = queue.sidecar()?;
@@ -630,10 +677,14 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
             branch: &branch,
             round,
             sidecar,
+            prev_sidecar: if previous.is_file() {
+                Some(MetricsSidecar::from_json(&crate::read(&previous)?).map_err(Error::msg)?)
+            } else {
+                None
+            },
             rows,
             log: &mut log,
         };
-        let prior = resume.round_commits;
         if let Some(active) = batch.take() {
             active.resume(&mut current, &mut base, &mut slots)?;
             resume = ledger::resume_round_state(&current.rows, &branch, a.max_attempts);
@@ -649,20 +700,115 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
             .iter()
             .filter(|r| r["run"] == branch && r["round"] == round && r["outcome"] == "commit")
             .count();
-        committed += wins - prior;
         if wins == 0 {
             break;
         }
         if round < cfg.target.max_rounds && profile {
+            if start_metrics.is_file() {
+                fs::copy(&start_metrics, &previous)?;
+            }
             reprofile()?;
         }
     }
     slots.cleanup()?;
+    let rows = report::rows(&crate::read(&log_file)?);
+    let committed = rows
+        .iter()
+        .filter(|r| r["run"] == branch && r["outcome"] == "commit")
+        .count();
     println!(
         "{committed} committed on branch {branch} ({}); log: {}",
         wt.display(),
         log_file.display()
     );
+    if cfg.gate.final_verify && committed > 0 {
+        final_verify(gate, &cfg, &corpus, &branch, &rows, &mut log)?;
+    }
+    Ok(())
+}
+
+fn final_verify(
+    gate: Gate,
+    cfg: &Config,
+    corpus: &Path,
+    branch: &str,
+    rows: &[Value],
+    log: &mut File,
+) -> anyhow::Result<()> {
+    let baseline = config::round0_bin(gate.state);
+    let initial = gate.state.join("round0.head");
+    anyhow::ensure!(
+        baseline.is_file() && initial.is_file(),
+        "final_verify requires Round-0 baseline binary and round0.head; start a new run"
+    );
+    let initial = fs::read_to_string(initial)?;
+    let head = head_sha(&gate)?;
+    if head == initial.trim() {
+        return Ok(());
+    }
+    let fp = config::verify_fingerprint(cfg, corpus);
+    let latest = rows
+        .iter()
+        .rev()
+        .find(|r| r["run"] == branch && r["outcome"] == "verify");
+    if let Some(row) = latest.filter(|r| r["toCommit"] == head && r["verifyConfig"] == fp) {
+        return verify_summary(row);
+    }
+
+    let target = gate.state.join("final-verify-target");
+    if target.exists() {
+        if let Some(user) = &gate.target_dir {
+            let resolved = |p: &Path| p.canonicalize().unwrap_or_else(|_| beam::lex_norm(p));
+            anyhow::ensure!(
+                !resolved(user).starts_with(resolved(&target)),
+                "final_verify requires --target-dir outside {}",
+                target.display()
+            );
+        }
+        fs::remove_dir_all(&target)?;
+    }
+    fs::create_dir_all(&target)?;
+    let gate = Gate {
+        target_dir: Some(target.clone()),
+        ..gate
+    };
+    anyhow::ensure!(
+        beam::lex_norm(&gate.release_bin(&cfg.build)).starts_with(beam::lex_norm(&target)),
+        "final_verify requires release_bin to resolve inside {{target_dir}} for an isolated clean rebuild"
+    );
+    let bin = gate.build_rsi_release(&cfg.build).map_err(Error::msg)?;
+    let started = Instant::now();
+    let bench = gate
+        .verify_rsi_final(cfg, corpus, &baseline, &bin)
+        .map_err(Error::msg)?;
+    let (failure, reason) = match bench.verdict {
+        Stage2Verdict::Pass => (None, String::new()),
+        Stage2Verdict::TrainThreshold(r) => (Some("threshold"), r),
+        Stage2Verdict::Oracle(r) => (Some("oracle"), r),
+        Stage2Verdict::TrainRegression(r) => (Some("regression"), r),
+        Stage2Verdict::Holdout => (Some("holdout"), HOLDOUT_FAILED.into()),
+    };
+    let mut row = json!({
+        "ts":now(),"run":branch,"round":0,"candidate":"final_verify","kind":"final_verify",
+        "mode":gate.args.queue.mode.name(),"objective":cfg.target.objective,"outcome":"verify",
+        "fromCommit":initial.trim(),"toCommit":head,"verifyConfig":fp,"reproduced":failure.is_none(),
+        "failureKind":failure,"reason":reason,"workloads":bench.workloads,"seconds":started.elapsed().as_secs_f64()
+    });
+    if !bench.holdouts.is_empty() {
+        row["holdouts"] = json!(bench.holdouts);
+    }
+    writeln!(log, "{row}")?;
+    verify_summary(&row)
+}
+
+fn verify_summary(row: &Value) -> anyhow::Result<()> {
+    if row["reproduced"] == true {
+        println!("final_verify: reproduced");
+    } else {
+        let reason = row["reason"].as_str().unwrap_or_default();
+        println!("final_verify: NOT reproduced ({reason})");
+        anyhow::ensure!(row["failureKind"] == "threshold", "{reason}");
+    }
     Ok(())
 }
 
@@ -673,6 +819,7 @@ pub struct RsiRound<'a> {
     pub branch: &'a str,
     pub round: u32,
     sidecar: Option<MetricsSidecar>,
+    prev_sidecar: Option<MetricsSidecar>,
     pub rows: Vec<Value>,
     log: &'a mut File,
 }
@@ -773,12 +920,16 @@ fn task_rsi(cfg: &Config, cand: &Candidate, strategy_hint: &str) -> String {
         }
     }
     let g = &cfg.gate;
-    let workloads = cfg
+    let mut workloads = cfg
         .workloads
         .iter()
+        .filter(|w| !w.holdout)
         .map(|w| format!("- `{}`: `{}`", w.name, w.cmd))
         .collect::<Vec<_>>()
         .join("\n");
+    if cfg.workloads.iter().any(|w| w.holdout) {
+        workloads.push_str("\nAdditional unseen holdout workloads are checked for identical output and non-regression.");
+    }
     format!(
         "Optimize `{}` in {} for the {:?} objective. Edit the current worktree and do not commit. \
          Keep all tests passing and match the Round-0 output byte-for-byte for every workload. \
@@ -822,6 +973,7 @@ pub struct PhaseAOutcome {
 pub struct PhaseBOutcome {
     pub head: Option<Atlas>,
     pub workloads: Vec<WorkloadBench>,
+    pub holdouts: Vec<WorkloadBench>,
     pub violations: Vec<Value>,
     pub stage_seconds: StageSeconds,
     pub error: Option<(u8, String, bool)>,
@@ -894,6 +1046,8 @@ pub struct Evidence {
     pub changed_loc: usize,
     pub stage_seconds: StageSeconds,
     pub workloads: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holdouts: Vec<WorkloadBench>,
     pub violations: Vec<Value>,
     pub diff_stat: String,
     pub seconds: f64,
@@ -940,9 +1094,14 @@ impl RsiRound<'_> {
         if self.gate.cpp {
             task.push_str("Avoid C/C++ undefined behavior (out-of-bounds access, uninitialized reads, strict aliasing violations, memory leaks) and keep public header/ABI compatibility with callers.\n");
         }
-        // pack_with_ledger delegates clusters to pack_macro.
-        let Some(pack) =
-            pack_with_ledger(base, self.gate.wt, &cand, self.sidecar.as_ref(), &history)?
+        let Some(pack) = pack_with_diff(
+            base,
+            self.gate.wt,
+            &cand,
+            self.sidecar.as_ref(),
+            self.prev_sidecar.as_ref(),
+            &history,
+        )?
         else {
             return Ok(None);
         };
@@ -1039,14 +1198,21 @@ impl RsiRound<'_> {
                 return Err(error.clone());
             }
             timed(&mut t.stage2_bench, 2, || {
-                let (workloads, verdict) = gate.verify_rsi_stage2b_bench(
+                let bench = gate.verify_rsi_stage2b_with_holdouts(
                     cfg,
                     self.corpus,
                     &config::before_bin(gate.run_state),
                     a.after_bin.as_ref().unwrap(),
                 )?;
-                out.workloads = workloads;
-                verdict
+                out.workloads = bench.workloads;
+                out.holdouts = bench.holdouts;
+                match bench.verdict {
+                    Stage2Verdict::Pass => Ok(()),
+                    Stage2Verdict::TrainThreshold(r)
+                    | Stage2Verdict::TrainRegression(r)
+                    | Stage2Verdict::Oracle(r) => Err(r),
+                    Stage2Verdict::Holdout => Err(HOLDOUT_FAILED.into()),
+                }
             })?;
             timed(&mut t.stage3, 3, || {
                 gate.run_extra_check(a.after_bin.as_deref())?;
@@ -1085,6 +1251,7 @@ impl RsiRound<'_> {
             changed_loc: a.changed_loc,
             stage_seconds: t.clone(),
             workloads: json!(b.workloads),
+            holdouts: b.holdouts.clone(),
             violations: b.violations.clone(),
             diff_stat: if b.error.is_none() {
                 gate.staged_diff_shortstat().map_err(Error::msg)?
@@ -1109,6 +1276,9 @@ impl RsiRound<'_> {
             "workloads": e.workloads, "violations": e.violations, "diffStat": e.diff_stat,
             "stageSeconds": e.stage_seconds, "seconds": e.seconds
         });
+        if !e.holdouts.is_empty() {
+            row["holdouts"] = json!(e.holdouts);
+        }
         let fields = row.as_object_mut().unwrap();
         fields.extend(id.as_object().unwrap().clone());
         fields.extend(outcome.as_object().unwrap().clone());
@@ -1125,6 +1295,7 @@ impl RsiRound<'_> {
         &mut self,
         job: &mut Job,
         e: &Evidence,
+        ran_all_tests: bool,
         (stage, reason, retryable): (u8, String, bool),
     ) -> anyhow::Result<()> {
         let mut row = json!({"outcome":"fail","stage":stage,"reason":reason});
@@ -1132,8 +1303,35 @@ impl RsiRound<'_> {
             row["retryable"] = json!(true);
         }
         self.record(&job.id, e, row)?;
+        let mut hint = String::new();
+        if stage == 2
+            && reason != HOLDOUT_FAILED
+            && let Some(train) = e.workloads.as_array().filter(|w| !w.is_empty())
+        {
+            let passed = if ran_all_tests || e.selected_tests > 0 {
+                "Build, executed tests, and Round-0 byte-identical oracle passed."
+            } else {
+                "Build and Round-0 byte-identical oracle passed (no Stage 1 tests ran; full tests run at Stage 3)."
+            };
+            hint = format!(
+                "{passed}\nYour edits remain in the worktree; you may build a second optimization step on top of this change or revert and try another approach.\nTrain measurements:\n"
+            );
+            for w in train {
+                hint.push_str(&format!(
+                    "- {} ({}): speedup {}% (p={})",
+                    w["name"], w["timeMetric"], w["speedupPct"], w["pTime"]
+                ));
+                if !w["rssReductionPct"].is_null() {
+                    hint.push_str(&format!(
+                        ", RSS reduction {}% (p={})",
+                        w["rssReductionPct"], w["pRss"]
+                    ));
+                }
+                hint.push('\n');
+            }
+        }
         job.feedback = format!(
-            "\n\n## The previous attempt failed\n\nYour changes are still in the folder. Fix this:\n\n{reason}\n"
+            "\n\n## The previous attempt failed\n\nYour changes are still in the folder. Fix this:\n\n{hint}{reason}\n"
         );
         job.attempt += 1;
         Ok(())
@@ -1155,7 +1353,7 @@ impl RsiRound<'_> {
                 let a = self.run_phase_a(gate, base, &job, true);
                 let (b, e) = self.finish(gate, base, &job, &a)?;
                 if let Some(err) = b.error {
-                    self.fail(&mut job, &e, err)?;
+                    self.fail(&mut job, &e, a.ran_all_tests, err)?;
                     continue;
                 }
                 let sha = commit_rsi(gate, &job.id, "")?;
