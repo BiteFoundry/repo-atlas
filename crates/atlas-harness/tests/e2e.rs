@@ -4,6 +4,8 @@
 
 #[path = "e2e/cpp.rs"]
 mod cpp;
+#[path = "e2e/cpp_rsi.rs"]
+mod cpp_rsi;
 #[path = "e2e/perf.rs"]
 mod perf;
 #[path = "e2e/ratchet.rs"]

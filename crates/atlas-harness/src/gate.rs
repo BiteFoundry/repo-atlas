@@ -5,7 +5,9 @@
 //! [`Gate::all_tests`], [`Gate::build_bin`] and [`Gate::snapshot`]; each has a branch for a C or C++
 //! repository ([`Gate::cpp`]), whose commands are in [`crate::cpp`].
 
-use crate::config::{self, Build, ComplexityGate, Config, Objective, Oracle, TimeMetric, Workload};
+use crate::config::{
+    self, Build, ComplexityGate, Config, Objective, Oracle, TemplateVars, TimeMetric, Workload,
+};
 use crate::measure::{self, MeasureObjective, MeasureTimeMetric, ParetoThresholds, WorkloadBench};
 use crate::{RunArgs, cpp};
 use atlas_engine::{Engine, GraphDiffOptions, TestMatch, compute_static_metrics, graph_diff};
@@ -359,22 +361,52 @@ impl Gate<'_> {
         run(&mut self.at(c))
     }
 
-    pub fn check_build(&self) -> Result<(), String> {
-        if let (true, Some(cmd)) = (self.cpp, &self.args.build_cmd) {
-            return run(&mut self.at(shell(cmd))).map(drop);
+    pub fn ensure_submodules(&self) -> Result<(), String> {
+        if self.wt.join(".gitmodules").is_file()
+            && self
+                .git(&["submodule", "status"])?
+                .lines()
+                .any(|s| s.starts_with('-'))
+        {
+            self.git(&["submodule", "update", "--init", "--recursive"])?;
         }
+        Ok(())
+    }
+
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        if self.args.config.is_none() {
+            return path.to_owned();
+        }
+        config::render_path(
+            self.wt,
+            self.state,
+            self.target_dir.as_deref(),
+            &path.to_string_lossy(),
+        )
+    }
+
+    pub fn resolved_build_dir(&self) -> PathBuf {
+        self.resolve_path(&self.args.build_dir)
+    }
+
+    pub fn resolved_compile_commands(&self) -> PathBuf {
+        self.resolve_path(&cpp::compile_commands(self.args))
+    }
+
+    pub fn check_build(&self) -> Result<(), String> {
         if self.cpp {
-            if self.wt.join(".gitmodules").is_file()
-                && self
-                    .git(&["submodule", "status"])?
-                    .lines()
-                    .any(|s| s.starts_with('-'))
-            {
-                self.git(&["submodule", "update", "--init"])?;
+            let rsi = self.args.config.is_some();
+            if !rsi {
+                self.ensure_submodules()?;
             }
-            let [configure, build] = cpp::cmake(&self.args.build_dir);
-            run(&mut self.at(configure))?;
-            return run(&mut self.at(build)).map(drop);
+            if let Some(cmd) = &self.args.build_cmd {
+                return self.run_cmd(cmd, None);
+            }
+            let cmake = if rsi { cpp::cmake_release } else { cpp::cmake };
+            for cmd in cmake(&self.resolved_build_dir()) {
+                run(&mut self.at(cmd))?;
+            }
+            return Ok(());
         }
         run(&mut self.cargo(&["check", "--workspace"]))?;
         run(&mut self.cargo(&["check", "--workspace", "--tests"])).map(drop)
@@ -383,7 +415,7 @@ impl Gate<'_> {
     fn selected_tests(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<bool, String> {
         if self.cpp {
             // names ctest does not know (a test binary registered as one test): every test
-            let (command, all) = cpp::ctest(&self.args.build_dir, tests);
+            let (command, all) = cpp::ctest(&self.resolved_build_dir(), tests);
             return match run(&mut self.at(command)) {
                 Err(e) if !all && e.contains(cpp::NO_TESTS) => self.all_tests().map(|()| true),
                 result => result.map(|_| all),
@@ -401,7 +433,7 @@ impl Gate<'_> {
 
     fn all_tests(&self) -> Result<(), String> {
         if self.cpp {
-            return run(&mut self.at(cpp::ctest(&self.args.build_dir, &[]).0)).map(drop);
+            return run(&mut self.at(cpp::ctest(&self.resolved_build_dir(), &[]).0)).map(drop);
         }
         run(&mut self.cargo(&["test", "--workspace"])).map(drop)
     }
@@ -424,7 +456,14 @@ impl Gate<'_> {
 
     /// The worktree's atlas, made by `--atlas-cmd` into `out`.
     pub fn snapshot(&self, out: &Path) -> Result<Atlas, String> {
-        let cmd = format!("{} --out \"{}\"", self.args.atlas_cmd, out.display());
+        let mut cmd = self.render_cmd(&self.args.atlas_cmd, Default::default());
+        if self.cpp && self.args.atlas_cmd == crate::DEFAULT_ATLAS_CMD {
+            cmd.push_str(&format!(
+                " --lang cpp --compile-commands \"{}\"",
+                self.resolved_compile_commands().display()
+            ));
+        }
+        cmd.push_str(&format!(" --out \"{}\"", out.display()));
         run(&mut self.at(shell(&cmd)))?;
         let text = std::fs::read_to_string(out).map_err(|e| format!("{}: {e}", out.display()))?;
         Atlas::from_json(&text).map_err(|e| format!("{}: {e}", out.display()))
@@ -434,8 +473,13 @@ impl Gate<'_> {
     /// file of `base`), its delta applied to `base` and written to `out`.
     fn updated(&self, base: &Atlas, out: &Path) -> Result<Atlas, String> {
         let delta = self.state.join("delta.json");
-        let cdb = cpp::compile_commands(self.args);
-        let cmd = cpp::update(&self.state.join("base.json"), &cdb, &delta);
+        let cdb = self.resolved_compile_commands();
+        let no_ir = self
+            .args
+            .atlas_cmd
+            .split_whitespace()
+            .any(|t| t == "--no-ir");
+        let cmd = cpp::update(&self.state.join("base.json"), &cdb, &delta, no_ir);
         run(&mut self.at(shell(&cmd)))?;
         let read = std::fs::read_to_string(&delta).map_err(|e| format!("{}: {e}", delta.display()));
         let head = cpp::apply(base, &read?)?;
@@ -528,22 +572,28 @@ impl Gate<'_> {
 
     /// Stage 1: the tests that reach the function, then `--extra-check`.
     pub fn stage1(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<bool, String> {
-        let ran_all_tests = self.stage1_rsi(atlas, tests)?;
-        self.run_extra_check()?;
+        let ran_all_tests = self.stage1_rsi(atlas, tests, None)?;
+        self.run_extra_check(None)?;
         Ok(ran_all_tests)
     }
 
-    pub fn stage1_rsi(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<bool, String> {
+    pub fn stage1_rsi(
+        &self,
+        atlas: &Atlas,
+        tests: &[TestMatch],
+        build: Option<&Build>,
+    ) -> Result<bool, String> {
         if let Some(cmd) = &self.args.test_cmd {
-            run(&mut self.at(shell(cmd)))?;
+            let bin = build.filter(|_| self.cpp).map(|b| self.release_bin(b));
+            self.run_cmd(cmd, bin.as_deref())?;
             return Ok(true);
         }
         Ok(!tests.is_empty() && self.selected_tests(atlas, tests)?)
     }
 
-    pub fn run_extra_check(&self) -> Result<(), String> {
+    pub fn run_extra_check(&self, bin: Option<&Path>) -> Result<(), String> {
         if let Some(cmd) = &self.args.extra_check {
-            run(&mut self.at(shell(cmd)))?;
+            self.run_cmd(cmd, bin)?;
         }
         Ok(())
     }
@@ -714,17 +764,79 @@ impl Gate<'_> {
         Ok(dir)
     }
 
+    fn profile_bin(&self, build: &Build) -> PathBuf {
+        config::resolve_profile_bin(self.wt, self.state, self.target_dir.as_deref(), build)
+    }
+
+    pub fn release_bin(&self, build: &Build) -> PathBuf {
+        config::resolve_release_bin(
+            self.wt,
+            self.state,
+            self.target_dir.as_deref(),
+            build,
+            self.cpp,
+        )
+    }
+
     pub fn build_rsi_release(&self, build: &Build) -> Result<PathBuf, String> {
-        if let Some(cmd) = &build.build_cmd {
-            run(&mut self.at(shell(cmd)))?;
+        if self.cpp {
+            self.check_build()?;
+        } else if let Some(cmd) = &build.build_cmd {
+            self.run_cmd(cmd, None)?;
         } else {
             run(&mut self.cargo(&["build", "--release", "--bin", &build.release_bin]))?;
         }
-        let bin = config::resolve_release_bin(self.wt, self.target_dir.as_deref(), build);
+        self.verify_rsi_release(build)
+    }
+
+    pub fn verify_rsi_release(&self, build: &Build) -> Result<PathBuf, String> {
+        let bin = self.release_bin(build);
         if !bin.is_file() {
             return Err(format!("release build did not create {}", bin.display()));
         }
+        self.check_static_baseline(&bin)?;
         Ok(bin)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn check_static_baseline(&self, _bin: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_static_baseline(&self, bin: &Path) -> Result<(), String> {
+        if let Ok(libs) = run(Command::new("ldd").arg(bin)) {
+            self.check_libraries(bin, &libs)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn check_libraries(&self, bin: &Path, libs: &str) -> Result<(), String> {
+        let roots: Vec<_> = [
+            Some(self.wt),
+            self.target_dir.as_deref(),
+            Some(&self.resolved_build_dir()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+        for line in libs.lines() {
+            let path = line.split_once("=>").map_or(line, |(_, path)| path).trim();
+            let path = Path::new(path.rsplit_once(" (").map_or(path, |(p, _)| p));
+            if path.is_absolute()
+                && let Ok(lib) = path.canonicalize()
+                && roots.iter().any(|root| lib.starts_with(root))
+            {
+                return Err(format!(
+                    "{} dynamically links {} inside the build/worktree directory; overwriting it invalidates before/after A/B measurements. Link statically (e.g. -DBUILD_SHARED_LIBS=OFF).",
+                    bin.display(),
+                    lib.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn staged_diff_shortstat(&self) -> Result<String, String> {
@@ -732,6 +844,38 @@ impl Gate<'_> {
             .git(&["diff", "--cached", "--shortstat"])?
             .trim()
             .to_owned())
+    }
+
+    fn run_cmd(&self, cmd: &str, bin: Option<&Path>) -> Result<(), String> {
+        let vars = TemplateVars {
+            bin,
+            ..Default::default()
+        };
+        run(&mut self.at(shell(&self.render_cmd(cmd, vars)))).map(drop)
+    }
+
+    fn render_cmd(&self, cmd: &str, vars: TemplateVars<'_>) -> String {
+        if self.args.config.is_none() {
+            return cmd.to_owned();
+        }
+        self.render_vars(cmd, vars)
+    }
+
+    fn render_vars(&self, cmd: &str, vars: TemplateVars<'_>) -> String {
+        config::render_template(
+            cmd,
+            &TemplateVars {
+                worktree: Some(self.wt),
+                state: Some(self.state),
+                target_dir: Some(
+                    self.target_dir
+                        .as_deref()
+                        .unwrap_or(&self.wt.join("target")),
+                ),
+                corpus: vars.corpus.or(self.args.corpus.as_deref()),
+                ..vars
+            },
+        )
     }
 
     fn render(
@@ -742,19 +886,14 @@ impl Gate<'_> {
         profile_bin: &Path,
         out: &Path,
     ) -> String {
-        config::render_template(
+        self.render_vars(
             cmd,
-            &config::TemplateVars {
-                bin,
-                profile_bin,
-                out,
-                corpus,
-                worktree: self.wt,
-                state: self.state,
-                target_dir: self
-                    .target_dir
-                    .as_deref()
-                    .unwrap_or(&self.wt.join("target")),
+            TemplateVars {
+                bin: Some(bin),
+                profile_bin: Some(profile_bin),
+                out: Some(out),
+                corpus: Some(corpus),
+                ..Default::default()
             },
         )
     }
@@ -787,7 +926,7 @@ impl Gate<'_> {
         for dir in [&baseline, &scratch] {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let profile = config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
+        let profile = self.profile_bin(&cfg.build);
         for w in &cfg.workloads {
             let out = scratch.join(format!("baseline-{}.out", w.name));
             let bytes = self.capture(w, corpus, bin, &profile, &out)?;
@@ -821,7 +960,7 @@ impl Gate<'_> {
     ) -> Result<(), String> {
         let scratch = self.state.join("scratch");
         fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-        let profile = config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
+        let profile = self.profile_bin(&cfg.build);
         // Check every golden output before starting even the first warmup.
         for w in &cfg.workloads {
             let golden = self
@@ -850,7 +989,7 @@ impl Gate<'_> {
         };
         let require_rss = objective != MeasureObjective::Runtime;
         let scratch = self.state.join("scratch");
-        let profile = config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
+        let profile = self.profile_bin(&cfg.build);
         let g = &cfg.gate;
         let metric = match g.time_metric {
             TimeMetric::Instructions => MeasureTimeMetric::Instructions,
@@ -915,16 +1054,26 @@ impl Gate<'_> {
             let cpu = label == "cpu";
             let profile_bin = config::resolve_channel_profile_bin(
                 self.wt,
+                self.state,
                 self.target_dir.as_deref(),
                 &cfg.build,
                 cpu,
             );
             let build = config::channel_profile_build_cmd(&cfg.build, cpu);
-            if let Some(cmd) = build
-                && built != build
-            {
-                run(&mut self.at(shell(cmd)))?;
-                built = build;
+            if let Some(cmd) = build {
+                let rendered = self.render_cmd(
+                    cmd,
+                    TemplateVars {
+                        bin: Some(release_bin),
+                        profile_bin: Some(&profile_bin),
+                        corpus: Some(corpus),
+                        ..Default::default()
+                    },
+                );
+                if built.as_deref() != Some(rendered.as_str()) {
+                    run(&mut self.at(shell(&rendered)))?;
+                    built = Some(rendered);
+                }
             }
             // A standalone collector can profile the release binary without a profile build.
             if !profile_bin.is_file()
@@ -953,7 +1102,16 @@ impl Gate<'_> {
                 ingest.arg("--input").arg(raw);
             }
             for prefix in &p.strip_prefix {
-                ingest.arg("--strip-prefix").arg(prefix);
+                ingest
+                    .arg("--strip-prefix")
+                    .arg(self.render_cmd(prefix, Default::default()));
+            }
+            ingest.arg("--strip-prefix").arg(self.wt);
+            if let Ok(source) = fs::read_to_string(self.run_state.join("before.wt"))
+                && !source.trim().is_empty()
+                && Path::new(source.trim()) != self.wt
+            {
+                ingest.arg("--strip-prefix").arg(source.trim());
             }
             if merge {
                 ingest.arg("--merge").arg(&tmp);
@@ -1086,9 +1244,9 @@ mod tests {
                 .split_whitespace()
                 .collect::<String>()
         };
-        assert!(gate.stage1_rsi(&a, &[]).unwrap());
+        assert!(gate.stage1_rsi(&a, &[], None).unwrap());
         assert_eq!(trace(), "tests");
-        gate.run_extra_check().unwrap();
+        gate.run_extra_check(None).unwrap();
         assert_eq!(trace(), "testsextra");
         assert!(gate.stage1(&a, &[]).unwrap());
         assert_eq!(trace(), "testsextratestsextra");
@@ -1179,9 +1337,89 @@ mod tests {
     }
 
     #[test]
+    fn cpp_paths_snapshot_and_test_binary_slots() {
+        let dir = temp("cpp-snapshot");
+        let mut args = run_args(&[
+            "--build-dir",
+            "{target_dir}/rel",
+            "--test-cmd",
+            "echo {bin} > trace",
+        ]);
+        args.config = Some("rsi.toml".into());
+        let mut gate = test_gate(&dir, &args);
+        let mut build = runtime_config().build;
+        build.build_dir = Some("{target_dir}/rel".into());
+        let atlas = atlas(&[], &[], &[], &[]);
+        gate.stage1_rsi(&atlas, &[], Some(&build)).unwrap();
+        let trace = || {
+            fs::read_to_string(dir.join("trace"))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(trace(), "{bin}");
+        gate.cpp = true;
+        gate.stage1_rsi(&atlas, &[], Some(&build)).unwrap();
+        assert_eq!(Path::new(&trace()), gate.release_bin(&build));
+        assert_eq!(gate.resolved_build_dir(), dir.join("target/rel"));
+        assert_eq!(
+            gate.resolved_compile_commands(),
+            dir.join("target/rel/compile_commands.json")
+        );
+        fs::write(
+            dir.join("source.json"),
+            serde_json::to_string(&atlas).unwrap(),
+        )
+        .unwrap();
+        let mock = mock_tool(
+            &dir,
+            "snapshot",
+            r#"
+            fn main() {
+                let a: Vec<_> = std::env::args().collect();
+                assert_eq!(a[1..6], ["build", ".", "--lang", "cpp", "--compile-commands"]);
+                assert_eq!(std::path::Path::new(&a[6]), std::env::current_dir().unwrap().join("target/rel/compile_commands.json"));
+                assert_eq!(a[7], "--out");
+                std::fs::copy("source.json",&a[8]).unwrap();
+            }
+        "#,
+        );
+        gate.control_bin_dir = Some(Gate::freeze_control_bin(&dir, Some(&mock)).unwrap());
+        gate.snapshot(&dir.join("snapshot.json")).unwrap();
+        args.compile_commands = Some("{state}/other.json".into());
+        assert_eq!(
+            test_gate(&dir, &args).resolved_compile_commands(),
+            dir.join("other.json")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn static_baseline_rejects_both_local_ldd_formats() {
+        let dir = temp("local-libs");
+        let args = run_args(&[]);
+        let gate = test_gate(&dir, &args);
+        let bin = dir.join("app");
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        gate.check_static_baseline(&bin).unwrap();
+        gate.check_libraries(&bin, "statically linked").unwrap();
+        let lib = dir.join("lib code.so");
+        fs::write(&lib, "").unwrap();
+        for prefix in ["\tlib.so => ", "  "] {
+            let err = gate
+                .check_libraries(&bin, &format!("{prefix}{} (0x123)", lib.display()))
+                .unwrap_err();
+            assert!(err.contains("lib code.so") && err.contains("-DBUILD_SHARED_LIBS=OFF"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn profile_merges_fresh_outputs_and_records_only_a_successful_head() {
         let dir = temp("profile");
-        let args = run_args(&[]);
+        let mut args = run_args(&[]);
+        args.config = Some("rsi.toml".into());
+        fs::write(dir.join("before.wt"), " gone-arm\n").unwrap();
         let mut gate = test_gate(&dir, &args);
         let mut cfg = runtime_config();
         gate.git(&["init", "-q"]).unwrap();
@@ -1230,6 +1468,10 @@ mod tests {
                 }
                 assert_eq!(a[i..i+2], ["--strip-prefix", "src root"]);
                 i += 2;
+                assert_eq!(a[i], "--strip-prefix");
+                assert_eq!(std::path::Path::new(&a[i+1]), std::env::current_dir().unwrap());
+                assert_eq!(a[i+2..i+4], ["--strip-prefix", "gone-arm"]);
+                i += 4;
                 let out = a.last().unwrap();
                 let mut data = String::new();
                 if raw.starts_with("mem") {
@@ -1311,6 +1553,22 @@ mod tests {
                 assert_eq!(fs::read_to_string(raw).unwrap().trim(), label);
             }
         }
+        cfg.build.cpu_profile_build_cmd = None;
+        cfg.build.mem_profile_build_cmd = None;
+        cfg.build.profile_build_cmd =
+            Some(r#"echo shared > "{profile_bin}" && echo built >> builds"#.into());
+        assert!(gate.run_rsi_profile(&cfg, &dir, &release).unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.join("builds"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("metrics.json")).unwrap(),
+            "cpusharedmemshared"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

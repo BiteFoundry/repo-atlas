@@ -74,6 +74,8 @@ impl Default for Target {
 #[serde(deny_unknown_fields)]
 pub struct Build {
     pub release_bin: String,
+    pub build_dir: Option<String>,
+    pub compile_commands: Option<String>,
     pub build_cmd: Option<String>,
     pub test_cmd: Option<String>,
     pub extra_check: Option<String>,
@@ -215,6 +217,12 @@ impl CliOverrides<'_> {
         if explicit("readonly_prefix") {
             cfg.target.readonly_prefix.clone_from(&a.readonly_prefix);
         }
+        if explicit("build_dir") {
+            cfg.build.build_dir = Some(a.build_dir.to_string_lossy().into_owned());
+        }
+        if let Some(p) = &a.compile_commands {
+            cfg.build.compile_commands = Some(p.to_string_lossy().into_owned());
+        }
         if explicit("atlas_cmd") {
             cfg.build.atlas_cmd = Some(a.atlas_cmd.clone());
         }
@@ -243,6 +251,8 @@ pub fn load_config(
     }
     let build = &mut cfg.build;
     for cmd in [
+        &mut build.build_dir,
+        &mut build.compile_commands,
         &mut build.build_cmd,
         &mut build.test_cmd,
         &mut build.extra_check,
@@ -301,13 +311,23 @@ pub fn load_config(
         );
     }
     let profile = &cfg.profile;
-    if cfg
-        .workloads
-        .iter()
-        .map(|w| &w.cmd)
-        .chain(&profile.cpu_cmd)
-        .chain(&profile.mem_cmd)
-        .any(|cmd| cmd.contains("{corpus}"))
+    let needs_corpus = |s: &str| s.contains("{corpus}");
+    let channel = |cmds: &[String], cpu| {
+        !cmds.is_empty()
+            && (cmds.iter().any(|s| needs_corpus(s))
+                || channel_profile_build_cmd(build, cpu).is_some_and(needs_corpus))
+    };
+    if cfg.workloads.iter().any(|w| needs_corpus(&w.cmd))
+        || [
+            &build.build_cmd,
+            &build.test_cmd,
+            &build.extra_check,
+            &build.atlas_cmd,
+        ]
+        .into_iter()
+        .any(|s| s.as_deref().is_some_and(needs_corpus))
+        || channel(&profile.cpu_cmd, true)
+        || channel(&profile.mem_cmd, false)
     {
         ensure!(
             corpus.is_dir(),
@@ -327,9 +347,41 @@ fn target(worktree: &Path, target_dir: Option<&Path>) -> PathBuf {
     target_dir.map_or_else(|| worktree.join("target"), Path::to_owned)
 }
 
-pub fn resolve_release_bin(worktree: &Path, target_dir: Option<&Path>, build: &Build) -> PathBuf {
+pub const CPP_BUILD_DIR: &str = "{target_dir}/rel";
+
+fn expand_path(worktree: &Path, state: &Path, target_dir: Option<&Path>, raw: &str) -> String {
+    render_template(
+        raw,
+        &TemplateVars {
+            worktree: Some(worktree),
+            state: Some(state),
+            target_dir: Some(target_dir.unwrap_or(Path::new("target"))),
+            ..Default::default()
+        },
+    )
+}
+
+pub fn render_path(worktree: &Path, state: &Path, target_dir: Option<&Path>, raw: &str) -> PathBuf {
+    worktree.join(expand_path(worktree, state, target_dir, raw))
+}
+
+pub fn resolve_release_bin(
+    worktree: &Path,
+    state: &Path,
+    target_dir: Option<&Path>,
+    build: &Build,
+    is_cpp: bool,
+) -> PathBuf {
     if build.build_cmd.is_some() {
-        return worktree.join(&build.release_bin);
+        return render_path(worktree, state, target_dir, &build.release_bin);
+    }
+    if is_cpp {
+        let dir = build.build_dir.as_deref().unwrap_or(CPP_BUILD_DIR);
+        let mut bin = expand_path(worktree, state, target_dir, &build.release_bin);
+        if !bin.ends_with(EXE_SUFFIX) {
+            bin.push_str(EXE_SUFFIX);
+        }
+        return render_path(worktree, state, target_dir, dir).join(bin);
     }
     target(worktree, target_dir)
         .join("release")
@@ -356,31 +408,44 @@ pub fn channel_profile_bin(build: &Build, is_cpu: bool) -> Option<&str> {
 
 pub fn resolve_channel_profile_bin(
     worktree: &Path,
+    state: &Path,
     target_dir: Option<&Path>,
     build: &Build,
     is_cpu: bool,
 ) -> PathBuf {
     profile_path(
         worktree,
+        state,
         target_dir,
         build,
         channel_profile_bin(build, is_cpu),
     )
 }
 
-pub fn resolve_profile_bin(worktree: &Path, target_dir: Option<&Path>, build: &Build) -> PathBuf {
-    profile_path(worktree, target_dir, build, build.profile_bin.as_deref())
+pub fn resolve_profile_bin(
+    worktree: &Path,
+    state: &Path,
+    target_dir: Option<&Path>,
+    build: &Build,
+) -> PathBuf {
+    profile_path(
+        worktree,
+        state,
+        target_dir,
+        build,
+        build.profile_bin.as_deref(),
+    )
 }
 
 fn profile_path(
     worktree: &Path,
+    state: &Path,
     target_dir: Option<&Path>,
     build: &Build,
     path: Option<&str>,
 ) -> PathBuf {
     if let Some(path) = path {
-        let dir = target_dir.unwrap_or(Path::new("target"));
-        return worktree.join(path.replace("{target_dir}", &dir.to_string_lossy()));
+        return render_path(worktree, state, target_dir, path);
     }
     let name = Path::new(&build.release_bin)
         .file_name()
@@ -394,14 +459,15 @@ pub fn before_bin(state: &Path) -> PathBuf {
     state.join(format!("before-bin{EXE_SUFFIX}"))
 }
 
+#[derive(Default)]
 pub struct TemplateVars<'a> {
-    pub bin: &'a Path,
-    pub profile_bin: &'a Path,
-    pub out: &'a Path,
-    pub corpus: &'a Path,
-    pub worktree: &'a Path,
-    pub state: &'a Path,
-    pub target_dir: &'a Path,
+    pub bin: Option<&'a Path>,
+    pub profile_bin: Option<&'a Path>,
+    pub out: Option<&'a Path>,
+    pub corpus: Option<&'a Path>,
+    pub worktree: Option<&'a Path>,
+    pub state: Option<&'a Path>,
+    pub target_dir: Option<&'a Path>,
 }
 
 pub fn render_template(template: &str, vars: &TemplateVars<'_>) -> String {
@@ -418,7 +484,7 @@ pub fn render_template(template: &str, vars: &TemplateVars<'_>) -> String {
     let mut parts = template.split('{');
     let mut result = parts.next().unwrap().to_owned();
     for part in parts {
-        if let Some((key, path)) = paths.iter().find(|(key, _)| part.starts_with(key)) {
+        if let Some((key, Some(path))) = paths.iter().find(|(key, _)| part.starts_with(key)) {
             result.push_str(&path.to_string_lossy());
             result.push_str(&part[key.len()..]);
         } else {
@@ -599,11 +665,11 @@ oracle = "file-equal"
         assert_eq!(channel_profile_build_cmd(build, true), Some("build cpu"));
         assert_eq!(channel_profile_build_cmd(build, false), Some("build mem"));
         assert_eq!(
-            resolve_channel_profile_bin(&repo, None, build, true),
+            resolve_channel_profile_bin(&repo, &repo, None, build, true),
             repo.join("target/cpu")
         );
         assert_eq!(
-            resolve_channel_profile_bin(&repo, None, build, false),
+            resolve_channel_profile_bin(&repo, &repo, None, build, false),
             repo.join("common")
         );
         let fallback = text.replace("build cpu", " ").replace(
@@ -618,6 +684,32 @@ oracle = "file-equal"
     #[test]
     fn corpus_is_required_only_when_referenced() {
         let repo = temp("config-corpus");
+        for field in ["build_cmd", "test_cmd", "extra_check", "atlas_cmd"] {
+            let text = MANIFEST
+                .replace("build_cmd = \"  \"", "")
+                .replace("test_cmd = \"\"", "")
+                .replace("[build]", &format!("[build]\n{field} = '{{corpus}}'"));
+            assert!(
+                load(&repo, &text)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("corpus")
+            );
+        }
+        for channel in ["cpu", "mem"] {
+            let text = MANIFEST.replace(
+                "[build]",
+                &format!("[build]\n{channel}_profile_build_cmd = '{{corpus}}'"),
+            );
+            load(&repo, &text).unwrap();
+            let active = text.replace(r#"mem_cmd = "\t""#, &format!("{channel}_cmd = 'profile'"));
+            assert!(
+                load(&repo, &active)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("corpus")
+            );
+        }
         let examples = [
             MANIFEST.replace("{bin}", "{bin} {corpus}"),
             MANIFEST.replace("[profile]", "[profile]\ncpu_cmd = '{corpus}/cpu'"),
@@ -637,63 +729,106 @@ oracle = "file-equal"
     }
 
     #[test]
+    fn cpp_build_and_profile_paths() {
+        let wt = temp("cpp-paths");
+        let state = wt.join("state");
+        let target = state.join("target");
+        let manifest = |dir, cdb| {
+            MANIFEST.replace(
+                "[build]",
+                &format!("[build]\nbuild_dir='{dir}'\ncompile_commands='{cdb}'"),
+            )
+        };
+        let blank = load(&wt, &manifest(" ", "")).unwrap().build;
+        assert_eq!((blank.build_dir, blank.compile_commands), (None, None));
+        let mut b = load(&wt, &manifest("{target_dir}/rel", "{state}/db"))
+            .unwrap()
+            .build;
+        assert_eq!(b.compile_commands.as_deref(), Some("{state}/db"));
+        let bin = |build: &Build| resolve_release_bin(&wt, &state, Some(&target), build, true);
+        let exe = format!("tool{EXE_SUFFIX}");
+        assert_eq!(bin(&b), target.join("rel").join(&exe));
+        b.release_bin = format!("{{state}}/{exe}");
+        assert_eq!(bin(&b), state.join(&exe));
+        b.build_cmd = Some("make".into());
+        b.release_bin = "{worktree}/custom".into();
+        assert_eq!(bin(&b), wt.join("custom"));
+        b.profile_bin = Some("{state}/p".into());
+        b.cpu_profile_bin = Some("{worktree}/cpu".into());
+        b.mem_profile_bin = Some("{target_dir}/mem".into());
+        assert_eq!(resolve_profile_bin(&wt, &state, None, &b), state.join("p"));
+        for (cpu, expected) in [(true, wt.join("cpu")), (false, target.join("mem"))] {
+            assert_eq!(
+                resolve_channel_profile_bin(&wt, &state, Some(&target), &b, cpu),
+                expected
+            );
+        }
+        fs::remove_dir_all(wt).unwrap();
+    }
+
+    #[test]
     fn profile_location_does_not_follow_the_release_build_command() {
         let wt = temp("config-paths");
         let mut build = load(&wt, MANIFEST).unwrap().build;
         let dir = wt.join("shared");
         let exe = format!("tool{EXE_SUFFIX}");
         assert_eq!(
-            resolve_release_bin(&wt, None, &build),
+            resolve_release_bin(&wt, &wt, None, &build, false),
             wt.join("target/release").join(&exe)
         );
         assert_eq!(
-            resolve_release_bin(&wt, Some(&dir), &build),
+            resolve_release_bin(&wt, &wt, Some(&dir), &build, false),
             dir.join("release").join(&exe)
         );
         build.build_cmd = Some("cmake --build build".into());
         build.release_bin = "build/tool".into();
         assert_eq!(
-            resolve_release_bin(&wt, None, &build),
+            resolve_release_bin(&wt, &wt, None, &build, false),
             wt.join("build/tool")
         );
         assert_eq!(before_bin(&wt), wt.join(format!("before-bin{EXE_SUFFIX}")));
         assert_eq!(
-            resolve_profile_bin(&wt, None, &build),
+            resolve_profile_bin(&wt, &wt, None, &build),
             wt.join("target/profiling").join(&exe)
         );
         assert_eq!(
-            resolve_profile_bin(&wt, Some(&dir), &build),
+            resolve_profile_bin(&wt, &wt, Some(&dir), &build),
             dir.join("profiling").join(&exe)
         );
         build.profile_bin = Some("{target_dir}/dhat/tool".into());
         assert_eq!(
-            resolve_profile_bin(Path::new("wt"), None, &build),
+            resolve_profile_bin(Path::new("wt"), &wt, None, &build),
             Path::new("wt/target/dhat/tool")
         );
         assert_eq!(
-            resolve_profile_bin(&wt, Some(&dir), &build),
+            resolve_profile_bin(&wt, &wt, Some(&dir), &build),
             dir.join("dhat/tool")
         );
         build.profile_bin = Some("profile/custom".into());
         assert_eq!(
-            resolve_profile_bin(&wt, Some(&dir), &build),
+            resolve_profile_bin(&wt, &wt, Some(&dir), &build),
             wt.join("profile/custom")
         );
         build.profile_bin = Some(dir.join("custom").display().to_string());
-        assert_eq!(resolve_profile_bin(&wt, None, &build), dir.join("custom"));
+        assert_eq!(
+            resolve_profile_bin(&wt, &wt, None, &build),
+            dir.join("custom")
+        );
         fs::remove_dir_all(wt).unwrap();
     }
 
     #[test]
     fn render_paths_once_and_preserve_other_shell_braces() {
+        let raw = "{bin} {profile_bin} {out} {corpus} {worktree} {state} {target_dir}";
+        assert_eq!(render_template(raw, &TemplateVars::default()), raw);
         let vars = TemplateVars {
-            bin: Path::new("tool{out}"),
-            profile_bin: Path::new("profile"),
-            out: Path::new("result"),
-            corpus: Path::new("inputs"),
-            worktree: Path::new("work"),
-            state: Path::new("state"),
-            target_dir: Path::new("build"),
+            bin: Some(Path::new("tool{out}")),
+            profile_bin: Some(Path::new("profile")),
+            out: Some(Path::new("result")),
+            corpus: Some(Path::new("inputs")),
+            worktree: Some(Path::new("work")),
+            state: Some(Path::new("state")),
+            target_dir: Some(Path::new("build")),
         };
         assert_eq!(
             render_template(
