@@ -780,8 +780,61 @@ fn firefox(
         .collect())
 }
 
-/// The allocation points of a `dhat-heap.json`: `pps` with the bytes (`tb`), the blocks (`tbk`)
-/// and the frames (`fs`, innermost first, into `ftbl`), each frame `0x…: name (file:line:col)`.
+/// Valgrind writes file:line, Rust DHAT adds a column. A drive letter may precede either.
+fn parse_dhat_file_line(loc: &str) -> Option<(&str, u32)> {
+    let (rest, last) = loc.rsplit_once(':')?;
+    let last_num = last.parse().ok()?;
+    if let Some((file, mid)) = rest.rsplit_once(':')
+        && !file.is_empty()
+        && let Ok(line) = mid.parse::<u32>()
+    {
+        return (line > 0 && file != "???").then_some((file, line));
+    }
+    (!rest.is_empty() && last_num > 0 && rest != "???").then_some((rest, last_num))
+}
+
+/// Match the final pair around the location, including any parentheses in the path.
+fn dhat_location(named: &str) -> Option<(&str, &str)> {
+    let body = named.strip_suffix(')')?;
+    let mut depth = 0;
+    for (open, c) in body.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth == 0 => return Some((body[..open].strip_suffix(' ')?, &body[open + 1..])),
+            '(' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn dhat_frame(raw: &str) -> Locator {
+    let named = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .and_then(|s| s.split_once(": "))
+        .filter(|(addr, _)| !addr.is_empty() && addr.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map_or(raw, |(_, name)| name);
+    let mut at = Locator::default();
+    let mut name = named;
+    if let Some((head, loc)) = dhat_location(named) {
+        if loc.starts_with("in ")
+            || loc.starts_with("within ")
+            || matches!(loc, "???" | "???:0" | "???:0:0")
+        {
+            name = head;
+        } else if let Some((file, line)) = parse_dhat_file_line(loc) {
+            name = head;
+            at.file = Some(file.into());
+            at.line = Some(line);
+        }
+    }
+    at.function = Some(name.into());
+    at
+}
+
+/// The allocation points of a DHAT heap profile: `pps` with the bytes (`tb`), the blocks (`tbk`)
+/// and the frames (`fs`, innermost first, into `ftbl`).
 fn merge_dhat(
     sidecar: &mut MetricsSidecar,
     ix: &AtlasIndex<'_>,
@@ -809,19 +862,6 @@ fn merge_dhat(
         blocks: Option<u128>,
     }
     let doc: Dhat = serde_json::from_value(doc).context("dhat JSON 형식 오류")?;
-    let frame = |k: usize| {
-        let raw = doc.ftbl.get(k).map_or("", String::as_str);
-        let named = raw.split_once(": ").map_or(raw, |(_, named)| named);
-        let (name, place) = named.rsplit_once(" (").unwrap_or((named, ""));
-        let mut place = place.trim_end_matches(')').rsplitn(3, ':');
-        let line = place.nth(1).and_then(|l| l.parse().ok());
-        Locator {
-            function: Some(name.into()),
-            file: place.next().map(String::from),
-            line,
-            ..Locator::default()
-        }
-    };
     // Resolve each table entry once. As with folded stacks, stats count distinct frame labels.
     let mut resolved = HashMap::new();
     let mut labels = BTreeMap::new();
@@ -838,7 +878,7 @@ fn merge_dhat(
         let mut on = BTreeSet::new();
         for k in p.fs {
             let hit = resolved.entry(k).or_insert_with(|| {
-                let at = frame(k);
+                let at = dhat_frame(doc.ftbl.get(k).map_or("", String::as_str));
                 let f = ix.find_strict(&at, strip);
                 labels.insert(at.label(), f.is_some());
                 f
@@ -1126,14 +1166,26 @@ impl<'a> AtlasIndex<'a> {
                     (suffix(path, &file) || suffix(&file, path)).then_some(fns)
                 }))
             });
-            if let Some(fns) = files
-                && let Some(f) = unique(
-                    fns.iter()
-                        .copied()
-                        .filter(|f| f.line <= line && line <= f.end_line.unwrap_or(f.line)),
-                )
-            {
-                return Some(f);
+            if let Some(fns) = files {
+                let end = |f: &Function| f.end_line.unwrap_or(f.line);
+                let holding: Vec<_> = fns
+                    .iter()
+                    .copied()
+                    .filter(|f| f.line <= line && line <= end(f))
+                    .collect();
+                if holding.len() == 1 {
+                    return Some(holding[0]);
+                }
+                if !holding.is_empty() {
+                    // Only a unique function spanning the intersection can be innermost.
+                    let first = holding.iter().map(|f| f.line).max()?;
+                    let last = holding.iter().map(|f| end(f)).min()?;
+                    return unique(
+                        holding
+                            .into_iter()
+                            .filter(|f| f.line == first && end(f) == last),
+                    );
+                }
             }
         }
 
@@ -1269,20 +1321,38 @@ fn rust_path(sig: &str) -> String {
     s
 }
 
+/// Profile paths can come from a different OS or a build tree that no longer exists.
+fn lexical_path(raw: &str) -> String {
+    let path = raw.replace('\\', "/");
+    let (root, rest) = path.split_at(match path.as_bytes() {
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => 3,
+        [b'/', ..] => 1,
+        _ => 0,
+    });
+    let mut parts = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            ".." if !root.is_empty() => {}
+            _ => parts.push(part),
+        }
+    }
+    format!("{root}{}", parts.join("/"))
+}
+
 /// A path as the atlas writes it: `/` separators, without the first `strip` prefix it starts with
 /// (whole folder names only) or leading `./` and `/`.
 fn norm_path(raw: &str, strip: &[String]) -> String {
-    let path = raw.trim().replace('\\', "/");
+    let path = lexical_path(raw.trim());
     let stripped = strip.iter().find_map(|p| {
-        let p = p.replace('\\', "/");
+        let p = lexical_path(p);
         let rest = path.strip_prefix(p.trim_end_matches('/'))?;
         (!p.is_empty() && (rest.is_empty() || rest.starts_with('/'))).then_some(rest)
     });
-    let mut rest = stripped.unwrap_or(&path);
-    while let Some(r) = rest.strip_prefix("./").or_else(|| rest.strip_prefix('/')) {
-        rest = r;
-    }
-    rest.into()
+    stripped.unwrap_or(&path).trim_start_matches('/').into()
 }
 
 /// Counts a record, keeping the first 20 different ones that matched nothing as examples.

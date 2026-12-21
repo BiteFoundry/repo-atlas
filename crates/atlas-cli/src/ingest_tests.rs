@@ -523,6 +523,80 @@ fn profile_from_dhat_gives_the_bytes_to_the_first_atlas_function_above_the_alloc
 }
 
 #[test]
+fn valgrind_dhat_climbs_allocators_and_distinguishes_cpp_overloads() {
+    let dir = scratch("valgrind-dhat");
+    atlas(&dir);
+    let doc = json!({
+        "dhatFileVersion": 2, "mode": "heap",
+        "ftbl": [
+            "[root]",
+            "0x1: malloc (???:0)",
+            "0x2: operator new(unsigned long) (in /usr/lib/libstdc++.so.6)",
+            "0x3: kv::Store::put(int) (/work/my (debug)/src/store.cpp:25)",
+            "0x4: kv::Store::put(double) (store.cpp:35)",
+            "kv::Cache::get::{{closure}} (???:0:0)"
+        ],
+        "pps": [
+            {"tb": 300, "tbk": 3, "gb": 80, "fs": [1, 2, 3, 5]},
+            {"tb": 100, "tbk": 2, "gb": 40, "fs": [1, 4, 5]},
+            {"tb": 50, "tbk": 1, "gb": 10, "fs": [2, 5]}
+        ]
+    });
+    let input = put(&dir, "dhat.json", &doc.to_string());
+    let (_, m) = profile(&dir, &input, None, &dir.join("out.json"));
+    assert_eq!(m.memory.len(), 3);
+    for (id, bytes, live, blocks) in [
+        ("app::kv::Store::put(int)", 300, 80, 3),
+        ("app::kv::Store::put(double)", 100, 40, 2),
+        ("app::kv::Cache::get()", 50, 10, 1),
+    ] {
+        let row = &m.memory[id];
+        assert_eq!(
+            (row.alloc_bytes, row.peak_live_bytes, row.blocks),
+            (bytes, Some(live), Some(blocks)),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn dhat_frames_only_strip_addresses_and_recognized_locations() {
+    for name in [
+        "Foo::operator() (int)",
+        "svc::walk",
+        "0x: foo",
+        "0xzz: foo",
+        "label: foo",
+        "f(a.cpp:12)",
+        "f (a.cpp:12",
+        "f (a.cpp:0)",
+        "f (a.cpp:0:5)",
+        "f (???:12)",
+    ] {
+        let at = dhat_frame(name);
+        assert_eq!(at.function.as_deref(), Some(name));
+        assert_eq!((at.file, at.line), (None, None));
+    }
+    for loc in [
+        "in /lib/a.so",
+        "within /lib/a.so",
+        "???",
+        "???:0",
+        "???:0:0",
+    ] {
+        let at = dhat_frame(&format!("0XAb: foo ({loc})"));
+        assert_eq!(at.function.as_deref(), Some("foo"));
+        assert_eq!((at.file, at.line), (None, None));
+    }
+    let path = r"C:\Program Files (x86)\repo\src\a.cpp";
+    for suffix in [":12", ":12:5"] {
+        let at = dhat_frame(&format!("0x1: Foo::operator() (int) ({path}{suffix})"));
+        assert_eq!(at.function.as_deref(), Some("Foo::operator() (int)"));
+        assert_eq!((at.file.as_deref(), at.line), (Some(path), Some(12)));
+    }
+}
+
+#[test]
 fn profile_from_generic_json_replaces_the_profile_and_keeps_the_merged_history() {
     let dir = scratch("profile-json");
     atlas(&dir);
@@ -854,6 +928,22 @@ fn norm_path_strips_whole_folder_prefixes_and_leading_dots() {
 }
 
 #[test]
+fn norm_path_collapses_paths_and_prefixes_without_crossing_roots() {
+    let strip = strings(&["/tmp/../repo//.", r"C:\repo\build\.."]);
+    for raw in [
+        "/repo/build/../src/./store.cpp",
+        r"C:\repo\build\..\src\store.cpp",
+        "/../../repo///src//store.cpp",
+        "C:/../../repo/src/store.cpp",
+    ] {
+        assert_eq!(norm_path(raw, &strip), "src/store.cpp", "{raw}");
+    }
+    assert_eq!(norm_path("../outside.cpp", &[]), "../outside.cpp");
+    assert_eq!(norm_path("a/../../../b", &[]), "../../b");
+    assert_eq!(norm_path("/repo/../repo2/a", &strip), "repo2/a");
+}
+
+#[test]
 fn dhat_matches_only_unique_paths_lines_and_qualified_names() {
     let fixture = rust_atlas(&scratch("dhat-matching"));
     let mut atlas = Atlas::from_json(&std::fs::read_to_string(fixture).unwrap()).unwrap();
@@ -1023,6 +1113,33 @@ fn strict_paths_prefer_exact_then_unique_suffix_and_reject_overloads() {
     assert_eq!(find("", 0, "Store::put(int)"), None);
     assert_eq!(find("", 0, "kv::Store::put(double)"), None);
     assert_eq!(find("", 0, "helper"), None);
+}
+
+#[test]
+fn strict_spans_require_a_unique_innermost_match_before_name_lookup() {
+    let path = atlas(&scratch("strict-spans"));
+    let mut data = Atlas::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    data.base.functions.truncate(2);
+    for (outer_end, inner_start, inner_end, line, want) in [
+        (50, 20, 30, 25, Some("kv::inner")),
+        (20, 10, 20, 15, None),
+        (30, 25, 35, 27, None),
+        (30, 25, 35, 40, Some("kv::outer")),
+    ] {
+        for (f, name, start, end) in [
+            (0, "kv::outer", 10, outer_end),
+            (1, "kv::inner", inner_start, inner_end),
+        ] {
+            let f = &mut data.base.functions[f];
+            f.name = name.into();
+            f.id = format!("app::{name}");
+            f.line = start;
+            f.end_line = Some(end);
+        }
+        let ix = AtlasIndex::build(&data);
+        let at = dhat_frame(&format!("kv::outer (src/store.cpp:{line})"));
+        assert_eq!(ix.find_strict(&at, &[]).map(|f| f.name.as_str()), want);
+    }
 }
 
 #[test]
@@ -1248,6 +1365,35 @@ fn firefox_precog_uses_known_addresses_and_innermost_inline_frame() {
             pm(50.0, Some(50.0), Some(1), false)
         );
     }
+}
+
+#[test]
+fn firefox_precog_resolves_cpp_inline_frames_in_cmake_paths() {
+    let dir = scratch("cpp-precog");
+    atlas(&dir);
+    let input = put(&dir, "cpp.json", &raw_profile().to_string());
+    let mut syms = precog();
+    syms["string_table"] = json!([
+        "std::move",
+        "kv::Store::put(int)",
+        "/build/ws/build/../src/./store.cpp",
+        "kv::Cache::get()",
+        "kv::Store::get()"
+    ]);
+    put(&dir, "cpp.syms.json", &syms.to_string());
+    let (_, m) = profile(&dir, &input, None, &dir.join("out.json"));
+    assert_eq!(
+        m.profile["app::kv::Store::put(int)"],
+        pm(50.0, Some(50.0), Some(1), false)
+    );
+    assert_eq!(
+        m.profile["app::kv::Cache::get()"],
+        pm(0.0, Some(50.0), None, false)
+    );
+    assert_eq!(
+        m.profile["app::kv::Store::get(const std::string &)"],
+        pm(50.0, Some(50.0), Some(1), false)
+    );
 }
 
 #[test]
