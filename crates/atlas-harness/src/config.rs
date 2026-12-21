@@ -88,7 +88,7 @@ pub struct Build {
     pub mem_profile_bin: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TimeMetric {
     Instructions,
@@ -105,6 +105,8 @@ pub struct Gate {
     pub max_speed_regression_pct: f64,
     pub ab_pairs: usize,
     #[serde(default)]
+    pub final_verify: bool,
+    #[serde(default)]
     pub complexity: Option<ComplexityGate>,
 }
 
@@ -117,6 +119,7 @@ impl Default for Gate {
             max_rss_regression_pct: 2.0,
             max_speed_regression_pct: 2.0,
             ab_pairs: 8,
+            final_verify: false,
             complexity: None,
         }
     }
@@ -167,7 +170,7 @@ pub struct Profile {
     pub strip_prefix: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Oracle {
     FileEqual,
@@ -180,6 +183,40 @@ pub struct Workload {
     pub name: String,
     pub cmd: String,
     pub oracle: Oracle,
+    #[serde(default)]
+    pub holdout: bool,
+}
+
+pub fn round0_bin(state: &Path) -> PathBuf {
+    state.join(format!("round0-bin{EXE_SUFFIX}"))
+}
+
+pub fn verify_fingerprint(cfg: &Config, corpus: &Path) -> String {
+    let g = &cfg.gate;
+    let b = &cfg.build;
+    let workloads: Vec<_> = cfg
+        .workloads
+        .iter()
+        .map(|w| (&w.name, w.holdout, w.oracle, &w.cmd))
+        .collect();
+    let corpus = corpus.canonicalize().unwrap_or_else(|_| corpus.to_owned());
+    let bytes = serde_json::to_vec(&(
+        cfg.target.objective,
+        g.ab_pairs,
+        g.time_metric,
+        g.min_speedup_pct,
+        g.min_rss_reduction_pct,
+        g.max_speed_regression_pct,
+        g.max_rss_regression_pct,
+        corpus.as_os_str().as_encoded_bytes(),
+        &b.release_bin,
+        &b.build_dir,
+        &b.build_cmd,
+        &b.profile_bin,
+        workloads,
+    ))
+    .unwrap();
+    atlas_model::hash::file_hash(&bytes)[..16].to_owned()
 }
 
 pub struct CliOverrides<'a> {
@@ -293,8 +330,13 @@ pub fn load_config(
         "ab_pairs must be >= 6: at n=5 the minimum exact two-sided Wilcoxon p is 0.0625, above 0.05"
     );
     ensure!(!cfg.workloads.is_empty(), "workloads must not be empty");
+    ensure!(
+        cfg.workloads.iter().any(|w| !w.holdout),
+        "at least one non-holdout workload is required"
+    );
     let mut names = HashSet::new();
     for w in &cfg.workloads {
+        crate::measure::parse_direct_cmd(&w.cmd).map_err(anyhow::Error::msg)?;
         let name = &w.name;
         ensure!(
             !name.trim().is_empty()
@@ -535,6 +577,7 @@ oracle = "file-equal"
         assert_eq!(cfg.target.candidates_per_round, 5);
         assert_eq!(cfg.target.max_attempts, 3);
         assert_eq!(cfg.gate.ab_pairs, 8);
+        assert!(!cfg.gate.final_verify && !cfg.workloads[0].holdout);
         assert_eq!(cfg.gate.time_metric, TimeMetric::Instructions);
         assert_eq!(cfg.build.build_cmd, None);
         assert_eq!(cfg.build.test_cmd, None);
@@ -549,6 +592,27 @@ oracle = "file-equal"
     }
 
     #[test]
+    fn fingerprint_tracks_verification_inputs_only() {
+        let repo = temp("fingerprint");
+        let mut cfg = load(&repo, MANIFEST).unwrap();
+        let key = verify_fingerprint(&cfg, &repo);
+        assert_eq!(key.len(), 16);
+        assert_eq!(
+            round0_bin(&repo),
+            repo.join(format!("round0-bin{EXE_SUFFIX}"))
+        );
+        cfg.target.max_rounds += 1;
+        assert_eq!(verify_fingerprint(&cfg, &repo.join(".")), key);
+        assert_ne!(verify_fingerprint(&cfg, &repo.join("missing")), key);
+        cfg.build.profile_bin = Some("profile".into());
+        assert_ne!(verify_fingerprint(&cfg, &repo), key);
+        cfg.build.profile_bin = None;
+        cfg.workloads[0].holdout = true;
+        assert_ne!(verify_fingerprint(&cfg, &repo), key);
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn invalid_manifests_fail_at_load() {
         let repo = temp("config-invalid");
         let (header, workload) = MANIFEST.split_once("[[workloads]]").unwrap();
@@ -558,6 +622,8 @@ oracle = "file-equal"
             (format!("{MANIFEST}\n[gate]\nunknown = 1"), "unknown field"),
             (format!("{MANIFEST}\n[gate]\nab_pairs = 5"), "0.0625"),
             (header.to_string(), "workloads"),
+            (format!("{MANIFEST}\nholdout = true"), "non-holdout"),
+            (MANIFEST.replace("--out", ">"), "hyperfine --shell=none"),
             (format!("{MANIFEST}\n[[workloads]]{workload}"), "duplicate"),
             (MANIFEST.replace("one", ""), "invalid workload name"),
             (MANIFEST.replace("one", "../file"), "invalid workload name"),

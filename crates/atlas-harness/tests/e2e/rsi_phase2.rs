@@ -86,7 +86,7 @@ fn main() {
             if attempt == 1 { panic!("extra check rejected first edit"); }
         }
         "--runs" => {
-            let bytes = fs::read(out.trim_matches('"')).unwrap();
+            let bytes = fs::read(out.trim_matches(&['"', '\''][..])).unwrap();
             let bin = String::from_utf8_lossy(&bytes);
             let time = match (bin.contains("fast-double"), bin.contains("fast-helper")) {
                 (true, true) if bin.contains("bad-stack") => 60,

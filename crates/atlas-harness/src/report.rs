@@ -31,6 +31,58 @@ fn cell(s: &str) -> String {
     s.replace('|', "\\|")
 }
 
+fn workloads(row: &Value) -> impl Iterator<Item = &Value> {
+    row["workloads"].as_array().into_iter().flatten()
+}
+
+fn workload_table<'a>(
+    out: &mut String,
+    rows: impl Iterator<Item = &'a Value>,
+    beam: bool,
+) -> std::fmt::Result {
+    let (column, divider) = if beam { (" beam |", "---:|") } else { ("", "") };
+    writeln!(
+        out,
+        "\n| round |{column} candidate | workload | role | metric (req) | speedup | wall | pTime | rssRed | pRss |\n\
+        |---:|{divider}---|---|---|---|---:|---:|---:|---:|---:|"
+    )?;
+    for row in rows {
+        let train = workloads(row).map(|w| ("train", w));
+        let holdouts = row["holdouts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|w| ("holdout", w));
+        for (role, w) in train.chain(holdouts) {
+            let pct = |k: &str| w[k].as_f64().map_or("-".into(), |p| format!("{p:+.2}%"));
+            let prob = |k: &str| w[k].as_f64().map_or("-".into(), |p| p.to_string());
+            let mut metric = w["timeMetric"].as_str().unwrap_or("-").to_owned();
+            if let Some(req) = w["requestedTimeMetric"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != metric)
+            {
+                write!(metric, " ({req})")?;
+            }
+            write!(out, "| {} ", row["round"])?;
+            if beam {
+                write!(out, "| {} ", row["beam"])?;
+            }
+            writeln!(
+                out,
+                "| {} | {} | {role} | {metric} | {} | {} | {} | {} | {} |",
+                cell(row["candidate"].as_str().unwrap_or("-")),
+                cell(w["name"].as_str().unwrap_or("-")),
+                pct("speedupPct"),
+                pct("wallSpeedupPct"),
+                prob("pTime"),
+                pct("rssReductionPct"),
+                prob("pRss")
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
     let mut rows = rows(text);
     // a log from before entries had "run" is one run
@@ -41,6 +93,9 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
     let run = run.as_deref().unwrap_or("-");
     anyhow::ensure!(!rows.is_empty(), "the log has no entry of run {run}");
 
+    let (verifies, rows): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|r| r["outcome"] == "verify");
+    let first = rows.first().or(verifies.last()).unwrap();
     let rsi = rows.iter().any(|r| r.get("round").is_some());
     let beam = rsi && rows.iter().any(|r| r["beam"].is_number());
     let mut pruned = 0;
@@ -62,7 +117,7 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
     let (mut committed, mut failed, mut total) = (0, [0; 4], 0.0);
     let mut heading = format!(
         "# atlas-harness run {run}\n\n- mode: {}\n",
-        rows[0]["mode"].as_str().unwrap_or("-")
+        first["mode"].as_str().unwrap_or("-")
     );
     let mut table = if rsi {
         let rounds = rows
@@ -72,7 +127,7 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
         writeln!(
             heading,
             "- objective: {}\n- rounds: {}",
-            rows[0]["objective"].as_str().unwrap_or("-"),
+            first["objective"].as_str().unwrap_or("-"),
             rounds.len()
         )?;
         let (column, divider) = if beam { (" beam |", "---:|") } else { ("", "") };
@@ -86,6 +141,21 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
                       |---|---|---:|---|---|---:|---:|---:|---:|\n",
         )
     };
+    let measured = || rows.iter().chain(verifies.last()).flat_map(workloads);
+    let mut metrics = measured().filter_map(|w| w["timeMetric"].as_str());
+    if let Some(actual) = metrics.next() {
+        let label = if metrics.any(|m| m != actual) {
+            "mixed"
+        } else if actual == "wall"
+            && measured()
+                .any(|w| w["timeMetric"] == "wall" && w["requestedTimeMetric"] == "instructions")
+        {
+            "wall (requested instructions — fell back to wall)"
+        } else {
+            actual
+        };
+        writeln!(heading, "- timeMetric: {label}")?;
+    }
     let unit = if beam { "arm-seconds" } else { "seconds" };
     if rsi && rows.iter().any(|r| r["stageSeconds"].is_object()) {
         write!(heading, "- stageSeconds ({unit}):")?;
@@ -168,6 +238,31 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
             changes,
         )?;
     }
+    let finals = candidates
+        .iter()
+        .map(|(_, attempts)| attempts[attempts.len() - 1]);
+    if finals
+        .clone()
+        .flat_map(workloads)
+        .any(|w| w["name"].is_string())
+    {
+        table.push_str("\n## Workload details\n");
+        workload_table(&mut table, finals, beam)?;
+    }
+    if let Some(v) = verifies.last() {
+        writeln!(
+            table,
+            "\n## Final verification\n\n`{}..{}`\n\n- reproduced: {}\n- failureKind: {}",
+            v["fromCommit"].as_str().unwrap_or("-"),
+            v["toCommit"].as_str().unwrap_or("-"),
+            v["reproduced"],
+            v["failureKind"].as_str().unwrap_or("-")
+        )?;
+        if let Some(reason) = v["reason"].as_str().filter(|s| !s.is_empty()) {
+            writeln!(table, "- reason: {reason}")?;
+        }
+        workload_table(&mut table, std::iter::once(v), false)?;
+    }
     let [s0, s1, s2, s3] = failed;
     let extra = if pruned > 0 {
         format!(", {pruned} pruned")
@@ -195,6 +290,46 @@ mod tests {
 {"run":"atlas-harness/2","candidate":"b","kind":"nested_loop","mode":"perf","attempt":1,"outcome":"fail","stage":3,"reason":"a call was lost","bench":{"speedupPct":8.0,"rssPct":null},"seconds":1.0}
 not json
 "#;
+
+    #[test]
+    fn details_and_latest_verify_are_separate_from_candidate_totals() {
+        let log = r#"{"run":"r","round":1,"candidate":"f","beam":0,"outcome":"fail","workloads":[{"name":"earlier"}]}
+{"run":"r","round":1,"candidate":"f","beam":0,"outcome":"commit","seconds":2,"workloads":[{"name":"public","timeMetric":"wall","requestedTimeMetric":"instructions","speedupPct":5,"wallSpeedupPct":5,"pTime":0.03125}],"holdouts":[{"name":"private","timeMetric":"wall"}]}
+{"run":"r","round":0,"outcome":"verify","toCommit":"obsolete"}
+{"run":"r","round":0,"candidate":"final_verify","outcome":"verify","seconds":99,"stageSeconds":{"agent":99},"fromCommit":"abc","toCommit":"def","reproduced":false,"failureKind":"holdout","reason":"holdout check failed","workloads":[{"name":"check","timeMetric":"wall"}],"holdouts":[{"name":"unseen","rssReductionPct":-4,"pRss":0.1}]}"#;
+        let text = render(log, None).unwrap();
+        for part in [
+            "- rounds: 1",
+            "1 (1 committed, 0 failed)",
+            "arm-seconds: 2.0",
+            "- timeMetric: wall (requested instructions — fell back to wall)",
+            "## Workload details",
+            "| 1 | 0 | f | public | train | wall (instructions) | +5.00% | +5.00% | 0.03125 |",
+            "private | holdout",
+            "## Final verification",
+            "abc..def",
+            "reproduced: false",
+            "failureKind: holdout",
+            "reason: holdout check failed",
+            "check | train",
+            "unseen | holdout",
+            "-4.00% | 0.1",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        for excluded in ["obsolete", "earlier", "stageSeconds"] {
+            assert!(!text.contains(excluded));
+        }
+        let only_verify = render(log.lines().last().unwrap(), None).unwrap();
+        assert!(only_verify.contains("- timeMetric: wall\n"));
+        assert!(only_verify.contains("- candidates: 0"));
+        let mixed = log.replace(r#""name":"earlier""#, r#""timeMetric":"instructions""#);
+        assert!(
+            render(&mixed, None)
+                .unwrap()
+                .contains("- timeMetric: mixed")
+        );
+    }
 
     #[test]
     fn the_last_run_is_reported_with_its_bench_columns_and_failure_stages() {

@@ -8,7 +8,9 @@
 use crate::config::{
     self, Build, ComplexityGate, Config, Objective, Oracle, TemplateVars, TimeMetric, Workload,
 };
-use crate::measure::{self, MeasureObjective, MeasureTimeMetric, ParetoThresholds, WorkloadBench};
+use crate::measure::{
+    self, MeasureObjective, MeasureTimeMetric, ParetoThresholds, Stage2Verdict, WorkloadBench,
+};
 use crate::{RunArgs, cpp};
 use atlas_engine::{Engine, GraphDiffOptions, TestMatch, compute_static_metrics, graph_diff};
 use atlas_model::Atlas;
@@ -21,6 +23,31 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
+
+#[derive(Debug, Clone)]
+pub struct Stage2Bench {
+    pub workloads: Vec<WorkloadBench>,
+    pub holdouts: Vec<WorkloadBench>,
+    pub verdict: Stage2Verdict,
+}
+
+fn bench_limits(cfg: &Config) -> (MeasureObjective, ParetoThresholds) {
+    let objective = match cfg.target.objective {
+        Objective::Runtime => MeasureObjective::Runtime,
+        Objective::Memory => MeasureObjective::Memory,
+        Objective::Pareto => MeasureObjective::Pareto,
+    };
+    let g = &cfg.gate;
+    (
+        objective,
+        ParetoThresholds {
+            min_speedup_pct: g.min_speedup_pct,
+            min_rss_reduction_pct: g.min_rss_reduction_pct,
+            max_rss_regression_pct: g.max_rss_regression_pct,
+            max_speed_regression_pct: g.max_speed_regression_pct,
+        },
+    )
+}
 
 /// Characters of a failed command's output that are kept: its end, where cargo names the failure.
 const OUTPUT_TAIL: usize = 4000;
@@ -898,6 +925,20 @@ impl Gate<'_> {
         )
     }
 
+    fn render_argv(
+        &self,
+        w: &Workload,
+        corpus: &Path,
+        bin: &Path,
+        profile: &Path,
+        out: &Path,
+    ) -> Result<Vec<String>, String> {
+        Ok(measure::parse_direct_cmd(&w.cmd)?
+            .iter()
+            .map(|tok| self.render(tok, corpus, bin, profile, out))
+            .collect())
+    }
+
     fn capture(
         &self,
         w: &Workload,
@@ -906,12 +947,12 @@ impl Gate<'_> {
         profile_bin: &Path,
         out: &Path,
     ) -> Result<Vec<u8>, String> {
-        let cmd = self.render(&w.cmd, corpus, bin, profile_bin, out);
+        let argv = self.render_argv(w, corpus, bin, profile_bin, out)?;
         let file = (w.oracle == Oracle::FileEqual).then_some(out);
         if file.is_none() && w.cmd.contains("{out}") {
             clear_scratch(out)?;
         }
-        measure::run_oracle_capture(self.wt, &cmd, file, self.control_bin_dir.as_deref())
+        measure::run_oracle_capture_argv(self.wt, &argv, file, self.control_bin_dir.as_deref())
             .map_err(|e| format!("{}: {e}", w.name))
     }
 
@@ -962,7 +1003,7 @@ impl Gate<'_> {
         fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
         let profile = self.profile_bin(&cfg.build);
         // Check every golden output before starting even the first warmup.
-        for w in &cfg.workloads {
+        let check = |w: &Workload| {
             let golden = self
                 .run_state
                 .join("baseline")
@@ -970,9 +1011,17 @@ impl Gate<'_> {
             let expected = fs::read(&golden).map_err(|e| format!("{}: {e}", golden.display()))?;
             let out = scratch.join(format!("oracle-{}.out", w.name));
             let actual = self.capture(w, corpus, after_bin, &profile, &out)?;
-            measure::compare_oracle_bytes(&w.name, &expected, &actual)?;
-        }
-        Ok(())
+            measure::compare_oracle_bytes(&w.name, &expected, &actual)
+        };
+        cfg.workloads
+            .iter()
+            .filter(|w| !w.holdout)
+            .try_for_each(check)?;
+        cfg.workloads
+            .iter()
+            .filter(|w| w.holdout)
+            .try_for_each(check)
+            .map_err(|_| measure::HOLDOUT_FAILED.into())
     }
 
     pub fn verify_rsi_stage2b_bench(
@@ -982,12 +1031,20 @@ impl Gate<'_> {
         before_bin: &Path,
         after_bin: &Path,
     ) -> Result<(Vec<WorkloadBench>, Result<(), String>), String> {
-        let objective = match cfg.target.objective {
-            Objective::Runtime => MeasureObjective::Runtime,
-            Objective::Memory => MeasureObjective::Memory,
-            Objective::Pareto => MeasureObjective::Pareto,
-        };
-        let require_rss = objective != MeasureObjective::Runtime;
+        let benches = self.bench_group(cfg, corpus, before_bin, after_bin, false)?;
+        let (objective, thresholds) = bench_limits(cfg);
+        let verdict = measure::pareto_verdict(objective, &thresholds, &benches);
+        Ok((benches, verdict))
+    }
+
+    fn bench_group(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        before_bin: &Path,
+        after_bin: &Path,
+        holdout: bool,
+    ) -> Result<Vec<WorkloadBench>, String> {
         let scratch = self.state.join("scratch");
         let profile = self.profile_bin(&cfg.build);
         let g = &cfg.gate;
@@ -997,12 +1054,15 @@ impl Gate<'_> {
         };
         let json = scratch.join("hf.json");
         let mut benches = Vec::new();
-        for w in &cfg.workloads {
+        for w in cfg.workloads.iter().filter(|w| w.holdout == holdout) {
             let out = scratch.join(format!("bench-{}.out", w.name));
             let file =
                 (w.oracle == Oracle::FileEqual || w.cmd.contains("{out}")).then_some(out.as_path());
-            let [before, after] =
-                [before_bin, after_bin].map(|bin| self.render(&w.cmd, corpus, bin, &profile, &out));
+            let command = |bin: &Path| {
+                self.render_argv(w, corpus, bin, &profile, &out)
+                    .map(|argv| measure::quote_for_hyperfine(&argv))
+            };
+            let (before, after) = (command(before_bin)?, command(after_bin)?);
             let run_one = |is_after| {
                 let cmd = if is_after { &after } else { &before };
                 measure::run_once_hyperfine(
@@ -1014,21 +1074,95 @@ impl Gate<'_> {
                 )
             };
             benches.push(measure::measure_pairs(
-                &w.name,
-                metric,
-                g.ab_pairs,
-                require_rss,
+                &w.name, metric, g.ab_pairs,
+                false, // Classify missing RSS after measuring every pair.
                 run_one,
             )?);
         }
-        let thresholds = ParetoThresholds {
-            min_speedup_pct: g.min_speedup_pct,
-            min_rss_reduction_pct: g.min_rss_reduction_pct,
-            max_rss_regression_pct: g.max_rss_regression_pct,
-            max_speed_regression_pct: g.max_speed_regression_pct,
+        Ok(benches)
+    }
+
+    pub fn verify_rsi_stage2b_with_holdouts(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        before_bin: &Path,
+        after_bin: &Path,
+    ) -> Result<Stage2Bench, String> {
+        self.bench_with_holdouts(cfg, corpus, before_bin, after_bin, false)
+    }
+
+    pub fn verify_rsi_final(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        round0_bin: &Path,
+        final_bin: &Path,
+    ) -> Result<Stage2Bench, String> {
+        let profile = self.profile_bin(&cfg.build);
+        for w in &cfg.workloads {
+            let out = self
+                .state
+                .join("scratch")
+                .join(format!("bench-{}.out", w.name));
+            let argv = |bin: &Path| self.render_argv(w, corpus, bin, &profile, &out);
+            if argv(round0_bin)? == argv(final_bin)? {
+                return Err(format!(
+                    "final_verify: workload {} rendered identical argv for Round-0 and final binaries",
+                    w.name
+                ));
+            }
+        }
+        if let Err(reason) = self.verify_rsi_stage2a_oracle(cfg, corpus, final_bin) {
+            let verdict = if reason == measure::HOLDOUT_FAILED {
+                Stage2Verdict::Holdout
+            } else {
+                Stage2Verdict::Oracle(reason)
+            };
+            return Ok(Stage2Bench {
+                workloads: vec![],
+                holdouts: vec![],
+                verdict,
+            });
+        }
+        self.bench_with_holdouts(cfg, corpus, round0_bin, final_bin, true)
+    }
+
+    fn bench_with_holdouts(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        before_bin: &Path,
+        after_bin: &Path,
+        final_verify: bool,
+    ) -> Result<Stage2Bench, String> {
+        let (workloads, train) =
+            self.verify_rsi_stage2b_bench(cfg, corpus, before_bin, after_bin)?;
+        let (objective, thresholds) = bench_limits(cfg);
+        let verdict = match train {
+            Ok(()) => Stage2Verdict::Pass,
+            Err(_) => measure::classify_train_verdict(objective, &thresholds, &workloads),
         };
-        let verdict = measure::pareto_verdict(objective, &thresholds, &benches);
-        Ok((benches, verdict))
+        let mut result = Stage2Bench {
+            workloads,
+            holdouts: vec![],
+            verdict,
+        };
+        if final_verify || result.verdict == Stage2Verdict::Pass {
+            match self.bench_group(cfg, corpus, before_bin, after_bin, true) {
+                Err(_) if final_verify => return Err(measure::HOLDOUT_FAILED.into()),
+                Err(_) => result.verdict = Stage2Verdict::Holdout,
+                Ok(holdouts) => {
+                    if !matches!(result.verdict, Stage2Verdict::TrainRegression(_))
+                        && measure::check_regressions(objective, &thresholds, &holdouts).is_err()
+                    {
+                        result.verdict = Stage2Verdict::Holdout;
+                    }
+                    result.holdouts = holdouts;
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn run_rsi_profile(
@@ -1148,7 +1282,7 @@ mod tests {
     }
 
     fn runtime_config() -> Config {
-        toml::from_str(
+        let mut cfg: Config = toml::from_str(
             r#"
             version = 1
             [target]
@@ -1159,15 +1293,19 @@ mod tests {
             ab_pairs = 6
             [[workloads]]
             name = "stdout"
-            cmd = "echo fixed"
+            cmd = "rustc --version"
             oracle = "stdout-equal"
             [[workloads]]
             name = "file"
-            cmd = 'echo data > "{out}"'
+            cmd = 'cp "{bin}" "{out}"'
             oracle = "file-equal"
         "#,
         )
-        .unwrap()
+        .unwrap();
+        if cfg!(windows) {
+            cfg.workloads[1].cmd = "cmd /C copy /b {bin} {out}".into();
+        }
+        cfg
     }
 
     // A native executable lets Command exercise the same PATH lookup on Windows and Unix.
@@ -1261,12 +1399,6 @@ mod tests {
         let mut cfg = runtime_config();
         let before = dir.join("before");
         let after = dir.join("after");
-        cfg.workloads[1].cmd = if cfg!(windows) {
-            r#"copy /b "{bin}" "{out}""#
-        } else {
-            r#"cp "{bin}" "{out}""#
-        }
-        .into();
         fs::write(&before, [0xff, 0xfe]).unwrap();
         fs::write(&after, [0xff, 0xfd]).unwrap();
         gate.capture_rsi_baselines(&cfg, &dir, &before).unwrap();
@@ -1282,7 +1414,7 @@ mod tests {
         );
         let stale = dir.join("scratch/oracle-file.out");
         fs::copy(&golden, &stale).unwrap();
-        cfg.workloads[1].cmd = "echo skipped {out}".into();
+        cfg.workloads[1].cmd = "rustc --version".into();
         assert!(verify(&cfg).contains("did not create"));
         assert!(!stale.exists());
         assert_eq!(fs::read(golden).unwrap(), [0xff, 0xfe]);
@@ -1302,7 +1434,6 @@ mod tests {
         let mut gate = test_gate(&dir, &args);
         let mut cfg = runtime_config();
         cfg.workloads.remove(0);
-        cfg.workloads[0].cmd = r#"echo data > "{out}" && echo {bin}"#.into();
         let tools = dir.join("control-bin");
         fs::create_dir(&tools).unwrap();
         mock_tool(
@@ -1312,7 +1443,7 @@ mod tests {
             fn main() {
                 let args: Vec<_> = std::env::args().collect();
                 let json = r#"{"results":[{"measurements":[{"time_wall_clock":{"value":2}}]}]}"#;
-                let after = args[8].ends_with("after");
+                let after = args[8].contains("after");
                 std::fs::write(&args[7], if after {json.replace('2', "1")} else {json.into()}).unwrap();
             }
         "##,
@@ -1320,6 +1451,8 @@ mod tests {
         gate.control_bin_dir = Some(tools);
         let before = dir.join("before");
         let after = dir.join("after");
+        fs::write(&before, "data").unwrap();
+        fs::write(&after, "data").unwrap();
         gate.capture_rsi_baselines(&cfg, &dir, &before).unwrap();
         let arm = dir.join("arm");
         gate.state = &arm;
@@ -1333,6 +1466,110 @@ mod tests {
         assert!(arm.join("scratch/oracle-file.out").is_file());
         assert!(arm.join("scratch/hf.json").is_file());
         assert!(!dir.join("scratch/hf.json").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn holdout_and_final_verdicts_keep_private_failures_out_of_reasons() {
+        let dir = temp("stage2 holdouts");
+        let args = run_args(&[]);
+        let mut gate = test_gate(&dir, &args);
+        let mut cfg = runtime_config();
+        let before = dir.join("before");
+        let after = dir.join("after");
+        fs::write(&before, "data").unwrap();
+        fs::write(&after, "data").unwrap();
+        let verify = |cfg: &Config| gate.verify_rsi_final(cfg, &dir, &before, &after);
+        cfg.workloads.swap(0, 1);
+        assert_eq!(
+            verify(&cfg).unwrap_err(),
+            "final_verify: workload stdout rendered identical argv for Round-0 and final binaries"
+        );
+        cfg.workloads.swap(0, 1);
+        cfg.workloads[0] = Workload {
+            name: "private".into(),
+            holdout: true,
+            oracle: Oracle::FileEqual,
+            cmd: cfg.workloads[1].cmd.clone(),
+        };
+        assert!(
+            matches!(verify(&cfg).unwrap().verdict, Stage2Verdict::Oracle(r) if r.contains("file.out"))
+        );
+        gate.capture_rsi_baselines(&cfg, &dir, &before).unwrap();
+        let golden = dir.join("baseline/private.out");
+        fs::write(&golden, "different").unwrap();
+        assert_eq!(
+            gate.verify_rsi_stage2a_oracle(&cfg, &dir, &after)
+                .unwrap_err(),
+            measure::HOLDOUT_FAILED
+        );
+        fs::remove_file(&golden).unwrap();
+        let failed = verify(&cfg).unwrap();
+        assert_eq!(failed.verdict, Stage2Verdict::Holdout);
+        assert!(failed.workloads.is_empty() && failed.holdouts.is_empty());
+        fs::write(golden, "data").unwrap();
+
+        let tools = dir.join("tools");
+        fs::create_dir(&tools).unwrap();
+        mock_tool(
+            &tools,
+            "hyperfine",
+            r##"
+            fn main() {
+                let args: Vec<_> = std::env::args().collect();
+                let private = args[8].contains("bench-private");
+                let role = if private { "private" } else { "train" };
+                let time = std::fs::read_to_string(role).unwrap();
+                if time == "error" { panic!("private measurement error"); }
+                let json = r#"{"results":[{"measurements":[{"time_wall_clock":{"value":TIME}}]}]}"#;
+                let json = if private { json.to_owned() } else {
+                    json.replace(r#""time_wall_clock""#, r#""memory_peak_resident":{"value":100},"time_wall_clock""#)
+                };
+                let time = if args[8].contains("after") { &time[..] } else { "100" };
+                std::fs::write(&args[7], json.replace("TIME", time)).unwrap();
+            }
+        "##,
+        );
+        gate.control_bin_dir = Some(tools);
+        let verify = || gate.verify_rsi_final(&cfg, &dir, &before, &after);
+        let candidate = || {
+            gate.verify_rsi_stage2b_with_holdouts(&cfg, &dir, &before, &after)
+                .unwrap()
+        };
+        let times = |train: &str, private: &str| {
+            fs::write(dir.join("train"), train).unwrap();
+            fs::write(dir.join("private"), private).unwrap();
+        };
+        times("99", "error");
+        let rejected = candidate();
+        assert!(matches!(rejected.verdict, Stage2Verdict::TrainThreshold(_)));
+        assert!(rejected.holdouts.is_empty());
+        times("90", "error");
+        assert_eq!(candidate().verdict, Stage2Verdict::Holdout);
+        assert_eq!(verify().unwrap_err(), measure::HOLDOUT_FAILED);
+        times("90", "100");
+        assert_eq!(candidate().verdict, Stage2Verdict::Pass);
+        assert_eq!(verify().unwrap().verdict, Stage2Verdict::Pass);
+        times("99", "50");
+        assert!(matches!(
+            verify().unwrap().verdict,
+            Stage2Verdict::TrainThreshold(_)
+        ));
+        times("99", "110");
+        let result = verify().unwrap();
+        assert_eq!(result.verdict, Stage2Verdict::Holdout);
+        assert_eq!(result.workloads[0].name, "file");
+        assert_eq!(result.holdouts[0].speedup_pct, -10.);
+        times("110", "110");
+        assert!(matches!(
+            verify().unwrap().verdict,
+            Stage2Verdict::TrainRegression(_)
+        ));
+        times("90", "100");
+        cfg.target.objective = Objective::Pareto;
+        let missing_rss = gate.verify_rsi_final(&cfg, &dir, &before, &after).unwrap();
+        assert_eq!(missing_rss.verdict, Stage2Verdict::Holdout);
+        assert_eq!(missing_rss.holdouts[0].rss_reduction_pct, None);
         fs::remove_dir_all(dir).unwrap();
     }
 
