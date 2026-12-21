@@ -166,9 +166,11 @@ fn code_chunks_gz(atlas: &atlas_model::Atlas, level: Level) -> Vec<(usize, Strin
         let gz = gzip(&code, level);
         (gz.len(), BASE64.encode(&gz))
     };
+    // Each worker needs its own gzip state and scratch space. Give it several
+    // chunks to amortize that cost while the structure and engine compress.
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .clamp(1, chunks.len().max(1));
+        .clamp(1, chunks.len().div_ceil(4).max(1));
     if threads == 1 {
         return chunks.into_iter().map(one).collect();
     }
@@ -250,6 +252,17 @@ enum PreparedData {
     Json(String),
 }
 
+impl Prepared {
+    /// Use the minified length already measured while checking the input against
+    /// the serialized records. This avoids another pass over all the code bodies.
+    pub fn packed(atlas: atlas_model::Atlas, raw_len: usize) -> Self {
+        Self {
+            raw_len,
+            data: PreparedData::Packed(Box::new(atlas)),
+        }
+    }
+}
+
 /// Counts what is written.
 struct Count(usize);
 
@@ -263,25 +276,32 @@ impl Write for Count {
     }
 }
 
+fn minified_len(data: &impl serde::Serialize) -> anyhow::Result<usize> {
+    let mut n = Count(0);
+    serde_json::to_writer(&mut n, data).context("데이터 직렬화 실패")?;
+    Ok(n.0)
+}
+
+/// Prepare records directly when the input is known to be their serialized JSON.
+pub fn prepare_atlas(atlas: atlas_model::Atlas) -> anyhow::Result<Prepared> {
+    let raw_len = minified_len(&atlas)?;
+    Ok(Prepared::packed(atlas, raw_len))
+}
+
 /// [`Prepared`] from the data. For the packed form the minified JSON is only counted, beside
 /// reading the records.
 pub fn prepare(data: &Value, encoding: Encoding) -> anyhow::Result<Prepared> {
     match encoding {
         Encoding::Packed => {
             let (raw_len, atlas) = std::thread::scope(|s| {
-                let counted = s.spawn(|| {
-                    let mut n = Count(0);
-                    serde_json::to_writer(&mut n, data).map(|()| n.0)
-                });
+                // Count the original value: deserialization can omit explicit nulls.
+                let counted = s.spawn(|| minified_len(data));
                 let atlas = atlas_model::Atlas::deserialize(data);
                 (counted.join().expect("counting the JSON"), atlas)
             });
-            let raw_len = raw_len.context("데이터 직렬화 실패")?;
+            let raw_len = raw_len?;
             let atlas = atlas.context("데이터 읽기 실패")?;
-            Ok(Prepared {
-                raw_len,
-                data: PreparedData::Packed(Box::new(atlas)),
-            })
+            Ok(Prepared::packed(atlas, raw_len))
         }
         Encoding::Json => {
             let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;
@@ -416,6 +436,15 @@ fn page(viewer: &Viewer, tag: &str, wasm: &[u8]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_length_includes_explicit_nulls_in_the_input() {
+        let mut data: Value =
+            serde_json::from_str(include_str!("../../../fixtures/strata/atlas-data.json")).unwrap();
+        data["noCode"] = Value::Null;
+        let prepared = prepare(&data, Encoding::Packed).unwrap();
+        assert_eq!(prepared.raw_len, serde_json::to_vec(&data).unwrap().len());
+    }
 
     #[test]
     fn crlf_template_packs_the_same_bytes_as_lf() {

@@ -1,7 +1,7 @@
 //! `repo-atlas diff-data`: two atlas files, or one and a delta over it, compared as call graphs
 //! (atlas-engine's `graph_diff`).
 
-use crate::{Failure, Format};
+use crate::{Failure, Format, read_atlas};
 use anyhow::{Context, bail};
 use atlas_engine::{AtlasDelta, DeltaApplyOutcome, GraphDiffOptions, apply_delta, graph_diff};
 use atlas_model::Atlas;
@@ -9,12 +9,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
-
-/// The atlas in `path`. A file that does not read is a usage problem (exit 2), not a finding.
-pub(crate) fn read_atlas(path: &Path) -> anyhow::Result<Atlas> {
-    Atlas::from_value(crate::read_json(path)?)
-        .with_context(|| format!("{} 데이터 읽기 실패", path.display()))
-}
 
 /// `base` with the delta in `path` applied. A delta made against another base is a usage problem
 /// (exit 2).
@@ -124,6 +118,8 @@ pub(crate) fn run(
         None => read_atlas(head.context("head 파일이나 --delta가 필요")?)?,
     };
     let d = graph_diff(&base, &head, &o);
+    // The diff owns its records. Release the decoded inputs before formatting it.
+    drop((base, head));
     let shown = match format {
         Format::Text => text(&d),
         Format::Json => crate::json_value_pretty(&d) + "\n",
@@ -202,6 +198,19 @@ mod tests {
         ));
         std::fs::write(&path, serde_json::to_string(&delta).expect("delta json")).expect("write");
         path
+    }
+
+    #[test]
+    fn reading_duplicate_fields_still_uses_the_last_value() {
+        let path = file("duplicate", &[], &[]);
+        let original = std::fs::read_to_string(&path).unwrap();
+        let duplicate = original.replacen('{', r#"{"schema":"obsolete","#, 1);
+        std::fs::write(&path, duplicate).unwrap();
+        assert_eq!(
+            read_atlas(&path).unwrap(),
+            Atlas::from_json(&original).unwrap()
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
