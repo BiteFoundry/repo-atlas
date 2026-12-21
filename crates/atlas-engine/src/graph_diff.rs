@@ -19,9 +19,12 @@ pub struct GraphDiffOptions {
 /// Reached functions listed per command in `commands.reachabilityChanged`.
 const SAMPLE: usize = 10;
 
-/// (from, to, kind) in the node numbers both sides share.
-type Key = (usize, usize, &'static str);
-type Adjacent = FxHashMap<usize, Vec<usize>>;
+/// Compare by the shared node numbers, then by the spelling of the kind.
+type NumberedEdge<'a> = (usize, usize, &'a Edge);
+
+fn edge_key(&(from, to, e): &NumberedEdge<'_>) -> (usize, usize, &'static str) {
+    (from, to, e.kind.as_str())
+}
 
 /// The declaration at the start of `code`, up to the body's `{`, on one line.
 pub fn extract_signature(code: &str) -> String {
@@ -34,26 +37,43 @@ fn last(atlas: &Atlas) -> Snapshot<'_> {
     h.snapshot(h.len() - 1)
 }
 
-fn adjacent<'k>(keys: impl Iterator<Item = &'k Key>) -> Adjacent {
-    let mut out = Adjacent::default();
-    for &(u, v, _) in keys {
-        out.entry(u).or_default().push(v);
-    }
-    out
+/// Edges are already ordered by source. Each node's successors occupy a single slice.
+struct Adjacent {
+    offsets: Vec<usize>,
+    targets: Vec<usize>,
 }
 
-/// The nodes one or more steps from `start`, going on only through the nodes `through` allows.
-fn reach(adj: &Adjacent, start: usize, through: impl Fn(usize) -> bool) -> BTreeSet<usize> {
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![start];
-    while let Some(u) = stack.pop() {
-        for &v in adj.get(&u).into_iter().flatten() {
-            if seen.insert(v) && through(v) {
-                stack.push(v);
+fn adjacent(edges: &[NumberedEdge<'_>], nodes: usize, direct_only: bool) -> Adjacent {
+    let mut offsets = Vec::with_capacity(nodes + 1);
+    let mut targets = Vec::with_capacity(edges.len());
+    for &(u, v, e) in edges {
+        if !direct_only || e.conf.is_none() {
+            offsets.resize(u + 1, targets.len());
+            targets.push(v);
+        }
+    }
+    offsets.resize(nodes + 1, targets.len());
+    Adjacent { offsets, targets }
+}
+
+impl Adjacent {
+    fn walk(&self, start: usize, mut visit: impl FnMut(usize) -> bool) {
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            for &v in &self.targets[self.offsets[u]..self.offsets[u + 1]] {
+                if visit(v) {
+                    stack.push(v);
+                }
             }
         }
     }
-    seen
+
+    /// Nodes one or more steps away, going on only through nodes allowed by `through`.
+    fn reach(&self, start: usize, through: impl Fn(usize) -> bool) -> BTreeSet<usize> {
+        let mut seen = BTreeSet::new();
+        self.walk(start, |v| seen.insert(v) && through(v));
+        seen
+    }
 }
 
 /// Whether both sides have the hash and it differs.
@@ -77,6 +97,36 @@ impl Matches {
     }
 }
 
+/// Most symbol/file keys have just one function per side.
+#[derive(Default)]
+enum Variants {
+    #[default]
+    Empty,
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Variants {
+    fn push(&mut self, i: usize) {
+        match self {
+            Self::Empty => *self = Self::One(i),
+            Self::One(first) => *self = Self::Many(vec![*first, i]),
+            Self::Many(indices) => indices.push(i),
+        }
+    }
+
+    fn by_line(&mut self, functions: &[&Function]) -> &[usize] {
+        match self {
+            Self::Empty => &[],
+            Self::One(i) => std::slice::from_ref(i),
+            Self::Many(indices) => {
+                indices.sort_by_key(|&i| functions[i].line);
+                indices
+            }
+        }
+    }
+}
+
 fn match_functions<'a>(bf: &[&'a Function], hf: &[&'a Function], o: &GraphDiffOptions) -> Matches {
     let (nb, nh) = (bf.len(), hf.len());
 
@@ -97,12 +147,13 @@ fn match_functions<'a>(bf: &[&'a Function], hf: &[&'a Function], o: &GraphDiffOp
     }
     // by (symbol or id, file, crate), then what is left by (symbol, file) alone: a function whose
     // target, and with it its id, differs between two builds is still one function (A7)
+    let mut groups: FxHashMap<_, [Variants; 2]> =
+        FxHashMap::with_capacity_and_hasher(nb.max(nh), Default::default());
     for same_crate in [true, false] {
         let key = |f: &'a Function| match &f.symbol {
             Some(s) => Some((s.as_str(), f.file.as_str(), same_crate.then_some(&f.krate))),
             None => same_crate.then_some((f.id.as_str(), f.file.as_str(), Some(&f.krate))),
         };
-        let mut groups: FxHashMap<_, [Vec<usize>; 2]> = FxHashMap::default();
         for (i, f) in bf.iter().enumerate().filter(|(i, _)| of_base[*i].is_none()) {
             if let Some(k) = key(f) {
                 groups.entry(k).or_default()[0].push(i);
@@ -113,9 +164,8 @@ fn match_functions<'a>(bf: &[&'a Function], hf: &[&'a Function], o: &GraphDiffOp
                 groups.entry(k).or_default()[1].push(j);
             }
         }
-        for [bs, hs] in groups.values_mut() {
-            bs.sort_by_key(|&i| bf[i].line);
-            hs.sort_by_key(|&j| hf[j].line);
+        for (_, [mut bs, mut hs]) in groups.drain() {
+            let (bs, hs) = (bs.by_line(bf), hs.by_line(hf));
             for (&i, &j) in bs.iter().zip(hs.iter()) {
                 (of_base[i], of_head[j]) = (Some(j), Some(i));
             }
@@ -137,8 +187,8 @@ fn match_functions<'a>(bf: &[&'a Function], hf: &[&'a Function], o: &GraphDiffOp
 
 struct Numbered<'a> {
     ids: Vec<&'a str>,
-    base_edges: BTreeMap<Key, &'a Edge>,
-    head_edges: BTreeMap<Key, &'a Edge>,
+    base_edges: Vec<NumberedEdge<'a>>,
+    head_edges: Vec<NumberedEdge<'a>>,
     base_commands: BTreeMap<&'a str, usize>,
     head_commands: BTreeMap<&'a str, usize>,
 }
@@ -155,40 +205,42 @@ fn number_graphs<'a>(
     // any other id (an edge end that is no function) a number after those
     let mut ids: Vec<&str> = bf.iter().chain(hf).map(|f| f.id.as_str()).collect();
     let mut other: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut number = |own: &FxHashMap<&'a str, usize>, id: &'a str| {
-        own.get(id).copied().unwrap_or_else(|| {
-            *other.entry(id).or_insert_with(|| {
-                ids.push(id);
-                ids.len() - 1
-            })
-        })
-    };
-    let b_ids: FxHashMap<&str, usize> = bf
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.id.as_str(), i))
-        .collect();
-    let h_ids: FxHashMap<&str, usize> = (hf.iter().enumerate())
-        .map(|(j, f)| (f.id.as_str(), of_head[j].unwrap_or(nb + j)))
-        .collect();
-    let mut side = |s: &Snapshot<'a>, own: &FxHashMap<&'a str, usize>| {
-        let mut edges: BTreeMap<Key, &Edge> = BTreeMap::new();
-        for &e in s.edges.values().flatten() {
-            let k = (
-                number(own, e.from.as_str()),
-                number(own, e.to.as_str()),
-                e.kind.as_str(),
-            );
-            edges.entry(k).or_insert(e);
+    let mut side = |s: &Snapshot<'a>, head: bool| {
+        let mut number = |id: &'a str| {
+            if let Some(i) = s.functions.get_index_of(id) {
+                if head {
+                    of_head[i].unwrap_or(nb + i)
+                } else {
+                    i
+                }
+            } else {
+                *other.entry(id).or_insert_with(|| {
+                    ids.push(id);
+                    ids.len() - 1
+                })
+            }
+        };
+        let mut edges = Vec::with_capacity(s.edges.values().map(Vec::len).sum());
+        for list in s.edges.values() {
+            let Some(first) = list.first() else { continue };
+            let from = number(&first.from);
+            for &e in list {
+                edges.push((from, number(&e.to), e));
+            }
         }
-        let roots: BTreeMap<&str, usize> = (s.commands.iter())
-            .map(|c| (c.id.as_str(), number(own, c.root.as_str())))
+        // Stable sorting keeps the first snapshot record for duplicate keys.
+        edges.sort_by_key(edge_key);
+        edges.dedup_by_key(|e| edge_key(e));
+        let roots = s
+            .commands
+            .iter()
+            .map(|c| (c.id.as_str(), number(&c.root)))
             .collect();
         (edges, roots)
     };
 
-    let (base_edges, base_commands) = side(b, &b_ids);
-    let (head_edges, head_commands) = side(h, &h_ids);
+    let (base_edges, base_commands) = side(b, false);
+    let (head_edges, head_commands) = side(h, true);
     Numbered {
         ids,
         base_edges,
@@ -209,42 +261,67 @@ impl Numbered<'_> {
     ) -> Vec<Value> {
         let (bc, hc, ids) = (&self.base_commands, &self.head_commands, &self.ids);
         let mut out = Vec::new();
+        // Each bit records a visit on one side. Reset only the nodes reached by this command.
+        let mut seen = vec![0u8; ids.len()];
+        let mut visited = Vec::new();
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
         for (c, &br) in bc {
             let Some(&hr) = hc.get(c) else { continue };
-            let all = |adj, root| -> BTreeSet<usize> {
-                (reach(adj, root, |_| true)
-                    .into_iter()
-                    .chain([root])
-                    .filter(keep))
-                .collect()
+            for (adj, root, bit) in [(ba, br, 1), (ha, hr, 2)] {
+                let mut visit = |v: usize| {
+                    if seen[v] == 0 {
+                        visited.push(v);
+                    }
+                    let fresh = seen[v] & bit == 0;
+                    seen[v] |= bit;
+                    fresh
+                };
+                visit(root);
+                adj.walk(root, visit);
+            }
+            added.clear();
+            removed.clear();
+            for n in visited.drain(..) {
+                match std::mem::take(&mut seen[n]) {
+                    1 if keep(&n) => removed.push(n),
+                    2 if keep(&n) => added.push(n),
+                    _ => {}
+                }
+            }
+            let sample = |nodes: &mut [usize]| {
+                let first = if nodes.len() > SAMPLE {
+                    nodes.select_nth_unstable(SAMPLE).0
+                } else {
+                    nodes
+                };
+                first.sort_unstable();
+                first.iter().map(|&n| ids[n]).collect::<Vec<_>>()
             };
-            let (was, now) = (all(ba, br), all(ha, hr));
-            let (added, removed): (Vec<&str>, Vec<&str>) = (
-                now.difference(&was).map(|&n| ids[n]).collect(),
-                was.difference(&now).map(|&n| ids[n]).collect(),
-            );
             if !added.is_empty() || !removed.is_empty() {
                 out.push(json!({
                     "command": c, "addedCount": added.len(), "removedCount": removed.len(),
-                    "added": added[..added.len().min(SAMPLE)], "removed": removed[..removed.len().min(SAMPLE)],
+                    "added": sample(&mut added), "removed": sample(&mut removed),
                 }));
             }
         }
         out
     }
 
-    fn refactor_check(&self, matches: &Matches, bd: &BTreeSet<Key>, hd: &BTreeSet<Key>) -> Value {
+    fn refactor_check(&self, matches: &Matches) -> Value {
         let ids = &self.ids;
         let of_base = &matches.of_base;
         let (nb, nh) = (of_base.len(), matches.of_head.len());
         let gone = |n: usize| n < nb && of_base[n].is_none();
         let new = |n: usize| (nb..nb + nh).contains(&n);
         let kept = |n: &usize| !gone(*n) && !new(*n);
-        let (ba, ha) = (adjacent(bd.iter()), adjacent(hd.iter()));
+        let (ba, ha) = (
+            adjacent(&self.base_edges, ids.len(), true),
+            adjacent(&self.head_edges, ids.len(), true),
+        );
         let mut violations = Vec::new();
         for u in matches.pairs().map(|(i, _)| i) {
-            let was: BTreeSet<usize> = reach(&ba, u, gone).into_iter().filter(kept).collect();
-            let now: BTreeSet<usize> = reach(&ha, u, new).into_iter().filter(kept).collect();
+            let was: BTreeSet<usize> = ba.reach(u, gone).into_iter().filter(kept).collect();
+            let now: BTreeSet<usize> = ha.reach(u, new).into_iter().filter(kept).collect();
             for v in was.symmetric_difference(&now) {
                 let only = if was.contains(v) { "base" } else { "head" };
                 violations.push(json!({"from": ids[u], "to": ids[*v], "only": only}));
@@ -259,18 +336,79 @@ impl Numbered<'_> {
     }
 }
 
-fn edges_only(a: &BTreeMap<Key, &Edge>, b: &BTreeMap<Key, &Edge>) -> Vec<Value> {
-    let edge = |e: &Edge| {
-        let mut v = json!(e);
-        for k in ["cond", "ctx"] {
-            v.as_object_mut().expect("an edge").shift_remove(k);
-        }
-        v
+#[derive(Default)]
+struct EdgeDiff<'a> {
+    added: Vec<&'a Edge>,
+    removed: Vec<&'a Edge>,
+    metadata_changed: usize,
+    touched: Vec<bool>,
+}
+
+/// Merge the ordered edge lists once. A switch between inferred and direct counts
+/// as a metadata change and also affects both endpoints' direct neighborhoods.
+fn edges_only<'a>(
+    mut base: &[NumberedEdge<'a>],
+    mut head: &[NumberedEdge<'a>],
+    nodes: usize,
+) -> EdgeDiff<'a> {
+    use std::cmp::Ordering;
+    let mut diff = EdgeDiff {
+        touched: vec![false; nodes],
+        ..EdgeDiff::default()
     };
-    (a.iter()
-        .filter(|(k, _)| !b.contains_key(k))
-        .map(|(_, e)| edge(e)))
-    .collect()
+    while !base.is_empty() || !head.is_empty() {
+        let order = match (base.first(), head.first()) {
+            (Some(b), Some(h)) => edge_key(b).cmp(&edge_key(h)),
+            (Some(_), None) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        let (u, v, changed) = match order {
+            Ordering::Less => {
+                let (u, v, e) = base[0];
+                base = &base[1..];
+                diff.removed.push(e);
+                (u, v, e.conf.is_none())
+            }
+            Ordering::Greater => {
+                let (u, v, e) = head[0];
+                head = &head[1..];
+                diff.added.push(e);
+                (u, v, e.conf.is_none())
+            }
+            Ordering::Equal => {
+                let (u, v, e) = base[0];
+                let g = head[0].2;
+                base = &base[1..];
+                head = &head[1..];
+                if (e.conf, &e.via, &e.ctx) != (g.conf, &g.via, &g.ctx) {
+                    diff.metadata_changed += 1;
+                }
+                (u, v, e.conf.is_none() != g.conf.is_none())
+            }
+        };
+        if changed {
+            diff.touched[u] = true;
+            diff.touched[v] = true;
+        }
+    }
+    diff
+}
+
+fn edge_list(edges: Vec<&Edge>) -> Value {
+    Value::Array(
+        edges
+            .into_iter()
+            .map(|e| {
+                let mut v = json!(e);
+                if e.cond.is_some() || e.ctx.is_some() {
+                    let obj = v.as_object_mut().expect("an edge");
+                    obj.shift_remove("cond");
+                    obj.shift_remove("ctx");
+                }
+                v
+            })
+            .collect(),
+    )
 }
 
 /// `head` against `base`. Functions are matched by `renames`, then by (symbol or id, file, crate),
@@ -302,22 +440,19 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
     let graph = number_graphs(&b, &h, &bf, &hf, of_head);
     let (be, he) = (&graph.base_edges, &graph.head_edges);
     let (bc, hc) = (&graph.base_commands, &graph.head_commands);
-    let direct = |m: &BTreeMap<Key, &Edge>| -> BTreeSet<Key> {
-        (m.iter().filter(|(_, e)| e.conf.is_none()).map(|(k, _)| *k)).collect()
-    };
-    let (bd, hd) = (direct(be), direct(he));
-    let touched: FxHashSet<usize> = bd
-        .symmetric_difference(&hd)
-        .flat_map(|k| [k.0, k.1])
-        .collect();
+    let changes = edges_only(be, he, graph.ids.len());
     let gone = |n: usize| n < nb && of_base[n].is_none();
 
     let function = |f: &Function, variants: usize| {
-        let mut v = json!({"id": f.id, "name": f.name, "file": f.file, "line": f.line});
+        let mut fields = serde_json::Map::with_capacity(4 + usize::from(variants > 1));
+        fields.insert("id".into(), Value::from(f.id.as_str()));
+        fields.insert("name".into(), Value::from(f.name.as_str()));
+        fields.insert("file".into(), Value::from(f.file.as_str()));
+        fields.insert("line".into(), Value::from(f.line));
         if variants > 1 {
-            v["variants"] = json!(variants);
+            fields.insert("variants".into(), Value::from(variants));
         }
-        v
+        Value::Object(fields)
     };
     let listed = |keep: &dyn Fn(usize, usize) -> bool| -> Vec<Value> {
         (matches
@@ -326,8 +461,9 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
             .map(|(_, j)| function(hf[j], h_variants[j])))
         .collect()
     };
-    let files =
-        |fs: &[&Function]| -> BTreeSet<String> { fs.iter().map(|f| f.file.clone()).collect() };
+    let files = |fs: &[&'a Function]| -> FxHashSet<&'a str> {
+        fs.iter().map(|f| f.file.as_str()).collect()
+    };
     let (b_files, h_files) = (files(&bf), files(&hf));
     let header = |a: &Atlas, s: &Snapshot<'_>, functions: usize, files: usize| {
         json!({
@@ -346,22 +482,43 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
         "base": header(base, &b, nb, b_files.len()),
         "head": header(head, &h, nh, h_files.len()),
         "commonFileCount": b_files.intersection(&h_files).count(),
-        "edgeMetadataChanged": be.iter().filter(|(k, e)| he.get(k).is_some_and(|g| {
-            (e.conf, &e.via, &e.ctx) != (g.conf, &g.via, &g.ctx)
-        })).count(),
-        "functions": {
-            "added": (0..nh).filter(|&j| of_head[j].is_none()).map(|j| function(hf[j], h_variants[j])).collect::<Vec<_>>(),
-            "removed": (0..nb).filter(|&i| gone(i)).map(|i| function(bf[i], b_variants[i])).collect::<Vec<_>>(),
-            "bodyChanged": listed(&|i, j| bf[i].hash != hf[j].hash),
-            "semanticOnly": listed(&|i, j| bf[i].hash == hf[j].hash && touched.contains(&i)),
-        },
-        "edges": {"added": edges_only(he, be), "removed": edges_only(be, he)},
+        "edgeMetadataChanged": changes.metadata_changed,
+        "functions": {},
+        "edges": {},
         "commands": {
             "added": commands(hc, bc),
             "removed": commands(bc, hc),
-            "reachabilityChanged": graph.reach_changes(&adjacent(be.keys()), &adjacent(he.keys()), &|_| true),
         },
     });
+    out["commands"]["reachabilityChanged"] = Value::Array(graph.reach_changes(
+        &adjacent(be, graph.ids.len(), false),
+        &adjacent(he, graph.ids.len(), false),
+        &|_| true,
+    ));
+    let check = o.expect_refactor.then(|| graph.refactor_check(&matches));
+    drop((graph, b, h));
+
+    // Move the completed records into the report. Interpolating a Vec<Value> into
+    // json! would serialize every object and its nested call sites a second time.
+    let functions = &mut out["functions"];
+    functions["added"] = Value::Array(
+        (0..nh)
+            .filter(|&j| of_head[j].is_none())
+            .map(|j| function(hf[j], h_variants[j]))
+            .collect(),
+    );
+    functions["removed"] = Value::Array(
+        (0..nb)
+            .filter(|&i| gone(i))
+            .map(|i| function(bf[i], b_variants[i]))
+            .collect(),
+    );
+    functions["bodyChanged"] = Value::Array(listed(&|i, j| bf[i].hash != hf[j].hash));
+    functions["semanticOnly"] = Value::Array(listed(&|i, j| {
+        changes.touched[i] && bf[i].hash == hf[j].hash
+    }));
+    out["edges"]["added"] = edge_list(changes.added);
+    out["edges"]["removed"] = edge_list(changes.removed);
     let has_sem_hash = matches
         .pairs()
         .any(|(i, j)| bf[i].sem_hash.is_some() && hf[j].sem_hash.is_some());
@@ -369,17 +526,17 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
     if has_sem_hash {
         let sem = |i: usize, j: usize| differs(&bf[i].sem_hash, &hf[j].sem_hash);
         let dep = |i: usize, j: usize| differs(&bf[i].dep_hash, &hf[j].dep_hash);
-        out["functions"]["semChanged"] = json!(listed(&sem));
-        out["functions"]["depChanged"] = json!(listed(&dep));
-        out["functions"]["cosmeticOnly"] = json!(listed(&|i, j| {
+        out["functions"]["semChanged"] = Value::Array(listed(&sem));
+        out["functions"]["depChanged"] = Value::Array(listed(&dep));
+        out["functions"]["cosmeticOnly"] = Value::Array(listed(&|i, j| {
             bf[i].hash != hf[j].hash
                 && bf[i].sem_hash.is_some()
                 && bf[i].sem_hash == hf[j].sem_hash
                 && !dep(i, j)
         }));
     }
-    if o.expect_refactor {
-        out["refactorCheck"] = graph.refactor_check(&matches, &bd, &hd);
+    if let Some(check) = check {
+        out["refactorCheck"] = check;
     }
     out
 }
@@ -503,6 +660,31 @@ mod tests {
             &GraphDiffOptions::default(),
         );
         assert_eq!(same["functions"]["semanticOnly"], json!([]));
+    }
+
+    #[test]
+    fn duplicate_edges_keep_the_first_record_and_parallel_kinds_stay_ordered() {
+        let base = atlas(&BODIES, &[], &["f"]);
+        let mut head = atlas(
+            &BODIES,
+            &[("f", "a", true), ("f", "a", false), ("f", "a", true)],
+            &["f"],
+        );
+        head.base.edges[0].kind = atlas_model::schema::EdgeKind::Dyn;
+        let d = graph_diff(&base, &head, &GraphDiffOptions::default());
+        assert_eq!(d["head"]["edgeCount"], 3);
+        assert_eq!(
+            d["edges"]["added"],
+            json!([
+                {"from":"f", "to":"a", "kind":"call", "sites":[{"line":3}]},
+                {"from":"f", "to":"a", "kind":"dyn", "conf":"inferred", "sites":[{"line":3}]}
+            ])
+        );
+        assert_eq!(ids(&d["functions"]["semanticOnly"]), ["f", "a"]);
+        assert_eq!(
+            d["commands"]["reachabilityChanged"][0]["added"],
+            json!(["a"])
+        );
     }
 
     #[test]
