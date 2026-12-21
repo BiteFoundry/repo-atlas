@@ -32,8 +32,6 @@ struct WorkerJob<U = Unit> {
     skip_ir: bool,
     #[serde(default)]
     pch_has_excluded: bool,
-    #[serde(default)]
-    bundle: bool,
 }
 
 /// The head of a worker process's reply for a unit: what a build counts and the cache decides
@@ -81,6 +79,27 @@ pub(super) struct WorkerMeta {
 const REPLY: u8 = 1;
 const META: u8 = 2;
 
+/// The start of a first frame that asks a worker process for one PCH ([`run_pch_build`]): read
+/// as the length of the [`Scope`]'s root it is over `u32::MAX`, so no parse's first frame starts
+/// with it.
+const PCH_BUILD_MAGIC: &[u8; 7] = b"\xff\xff\xff\xffPCH";
+
+/// A PCH for a worker process to compile with `libatlas_clang`, after [`PCH_BUILD_MAGIC`].
+#[derive(Serialize, Deserialize)]
+struct PchBuildReq {
+    args: Vec<String>,
+    cwd: PathBuf,
+    allow_project: bool,
+    dir: PathBuf,
+}
+
+/// A PCH compiled: its `-resource-dir` and its inputs.
+#[derive(Serialize, Deserialize)]
+struct PchBuildResp {
+    resource: Option<String>,
+    deps: Vec<PathBuf>,
+}
+
 /// The peak memory in a worker process's last frame, `[u8 2][u32 len][postcard WorkerMeta]`;
 /// none when its output ends without one.
 pub(super) fn worker_meta(mut output: impl Read) -> Option<u64> {
@@ -103,14 +122,19 @@ pub(super) fn worker_meta(mut output: impl Read) -> Option<u64> {
 /// Writes a reply for each unit as soon as it is parsed, `[u8 1][u32][ReplyHead][u32][Tu]`: the
 /// [`Tu`] without `includes`, the checkout and the build folder written as placeholders, as the
 /// cache stores it. Where peak memory is known (Linux), ends with `[u8 2][u32][WorkerMeta]` (B4).
+/// A first frame of [`PCH_BUILD_MAGIC`] and a [`PchBuildReq`] asks for one PCH instead: the
+/// answer is one frame, `Result<PchBuildResp, String>`, and the process ends.
 pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::Result<()> {
-    let _guard = lock();
-    let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
-    let session = parse::ParseSession::new(&clang);
     let mut frame = Vec::new();
     if !read_frame(&mut input, &mut frame)? {
         return Ok(());
     }
+    if let Some(req) = frame.strip_prefix(PCH_BUILD_MAGIC) {
+        return answer_pch_build(req, output);
+    }
+    let _guard = lock();
+    let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    let session = parse::ParseSession::new(&clang);
     let (scope, build): (Scope, Option<PathBuf>) =
         postcard::from_bytes(&frame).context("작업 형식")?;
     let places = Placeholders::new(&scope.root, build.as_deref());
@@ -124,7 +148,6 @@ pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::
             speculative: job.speculative,
             skip_ir: job.skip_ir,
             pch_has_excluded: job.pch_has_excluded,
-            bundle: job.bundle,
         };
         let mut tu = session.parse_with_opts(&job.unit, &scope, opts);
         let head = ReplyHead::take(&mut tu);
@@ -137,6 +160,72 @@ pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::
         cache::trim(&mut buf);
     }
     write_worker_meta(output)
+}
+
+/// Compiles the PCH `req` asks for (a [`PchBuildReq`]) with `libatlas_clang` and writes the
+/// answer's one frame.
+fn answer_pch_build(req: &[u8], mut output: impl Write) -> anyhow::Result<()> {
+    let req: PchBuildReq = postcard::from_bytes(req).context("작업 형식")?;
+    let built = crate::libclang::resolved_library_path()
+        .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
+        .ok_or_else(|| "libatlas_clang을 열지 못함".to_owned())
+        .and_then(|atlas| atlas.build_pch(&req.args, &req.cwd, req.allow_project, &req.dir))
+        .map(|b| PchBuildResp {
+            resource: b.resource,
+            deps: b.deps,
+        });
+    write_frame(&mut output, &postcard::to_stdvec(&built)?).context("결과 쓰기")?;
+    output.flush().context("결과 쓰기")
+}
+
+/// Compiles a PCH with `libatlas_clang` in a process `start` starts ([`worker_lines`]), so that
+/// what the compile holds goes when the process ends: the PCH's `-resource-dir` and inputs, none
+/// when the compile or the process fails.
+pub(crate) fn run_pch_build(
+    start: &WorkerCommand,
+    args: &[String],
+    cwd: &Path,
+    allow_project: bool,
+    dir: &Path,
+) -> Option<(Option<String>, Vec<PathBuf>)> {
+    let profile = std::env::var_os("ATLAS_CPP_PROFILE").is_some();
+    let mut child = start()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(if profile {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::null()
+        })
+        .spawn()
+        .ok()?;
+    let req = PchBuildReq {
+        args: args.to_vec(),
+        cwd: cwd.to_path_buf(),
+        allow_project,
+        dir: dir.to_path_buf(),
+    };
+    let mut ask = || -> anyhow::Result<Result<PchBuildResp, String>> {
+        let mut stdin = child.stdin.take().context("stdin")?;
+        write_frame(
+            &mut stdin,
+            &postcard::to_extend(&req, PCH_BUILD_MAGIC.to_vec())?,
+        )?;
+        stdin.flush()?;
+        drop(stdin);
+        let mut frame = Vec::new();
+        read_frame(&mut child.stdout.take().context("stdout")?, &mut frame)?;
+        Ok(postcard::from_bytes(&frame)?)
+    };
+    let answer = ask();
+    if answer.is_err() {
+        // cut off mid-answer, it may write on or hang: `wait` would wait for it
+        let _ = child.kill();
+    }
+    match (answer, child.wait()) {
+        (Ok(Ok(built)), Ok(status)) if status.success() => Some((built.resource, built.deps)),
+        _ => None,
+    }
 }
 
 /// The next frame of a worker process's input, `[u32 len][len bytes]`, into `frame`: false at
@@ -725,11 +814,22 @@ impl Out<'_, '_> {
         }
     }
 
-    /// The unit the results wait for and how many wait: none without an order.
-    fn position(&self) -> (usize, usize) {
+    /// The run size and initial front of each run.
+    fn run_layout(&self) -> (usize, Vec<usize>) {
         match self {
-            Out::InOrder(order) => (order.taken(), order.early_len()),
-            Out::Heads(_) => (0, 0),
+            Out::InOrder(order) => (order.run_size(), order.fronts().to_vec()),
+            Out::Heads(_) => (usize::MAX, vec![0]),
+        }
+    }
+
+    /// Updates each run's front in `fronts` and returns how many results are waiting early.
+    fn update_fronts(&self, fronts: &mut [usize]) -> usize {
+        match self {
+            Out::InOrder(order) => {
+                fronts.copy_from_slice(order.fronts());
+                order.early_len()
+            }
+            Out::Heads(_) => 0,
         }
     }
 }
@@ -802,30 +902,41 @@ pub(crate) fn run(
     jobs: usize,
     worker: Option<&WorkerCommand>,
     cached: Option<&cache::Cached>,
+    pch_plan: Option<cache::PchPlan>,
     out: Out,
     progress: &mut dyn FnMut(bool),
 ) -> anyhow::Result<Ran> {
     let jobs = jobs.clamp(1, units.len().max(1));
     let need_tu = matches!(out, Out::InOrder(_));
     let build = cached.and_then(|c| c.build());
+    let (run_size, fronts) = out.run_layout();
+    let runs = fronts.len();
     let c = Ctx {
         scope,
         units,
         skip_ir,
         cached,
+        pch_plan,
         build,
         places: Placeholders::new(&scope.root, build),
         misses: (0..units.len())
             .filter(|&i| cached.is_none_or(|c| !c.hit(i)))
             .collect(),
         need_tu,
-        hit_window: if need_tu { window(jobs) } else { usize::MAX },
+        run_size,
+        runs,
+        hit_window: if need_tu {
+            window(jobs.min(8)).div_ceil(runs).max(4)
+        } else {
+            usize::MAX
+        },
         queue: Mutex::new(Queue {
             heap: BinaryHeap::new(),
             ready: BTreeMap::new(),
             pending_producers: 0,
             stop: false,
-            next_needed: 0,
+            next_needed: fronts,
+            run_size,
             early: 0,
             in_flight: 0,
             window: if need_tu {
@@ -849,6 +960,7 @@ struct Ctx<'c> {
     units: &'c [Unit],
     skip_ir: &'c [bool],
     cached: Option<&'c cache::Cached<'c>>,
+    pch_plan: Option<cache::PchPlan<'c>>,
     /// the session's build folder, and what the results' paths are written as in the cache and
     /// by the worker processes
     build: Option<&'c Path>,
@@ -856,6 +968,8 @@ struct Ctx<'c> {
     /// the units the cache lacks, in their order
     misses: Vec<usize>,
     need_tu: bool,
+    run_size: usize,
+    runs: usize,
     hit_window: usize,
     queue: Mutex<Queue>,
     cv: Condvar,
@@ -878,6 +992,24 @@ impl Ctx<'_> {
         } else {
             self.misses.iter().map(|&i| self.units[i].clone()).collect()
         }
+    }
+
+    /// The units the PCHs are planned over, the misses among them ([`pch::BuildOpts::active`])
+    /// and each miss's place there: with the store, every unit of the build ([`cache::PchPlan`]),
+    /// so that the passes are those of a build of them all and take its PCHs; without, the misses.
+    fn pch_units(&self) -> (Cow<'_, [Unit]>, Option<Vec<bool>>, Vec<usize>) {
+        if self.store().is_none() {
+            return (self.miss_units(), None, (0..self.misses.len()).collect());
+        }
+        let plan = self.pch_plan;
+        let to_plan = |i: usize| plan.map_or(i, |p| p.to_plan[i]);
+        let at: Vec<usize> = self.misses.iter().map(|&i| to_plan(i)).collect();
+        let units = plan.map_or(self.units, |p| p.units);
+        let mut active = vec![false; units.len()];
+        for &p in &at {
+            active[p] = true;
+        }
+        (Cow::Borrowed(units), Some(active), at)
     }
 
     /// Units ready for a worker process, with their PCH.
@@ -909,11 +1041,15 @@ impl Ctx<'_> {
         }
     }
 
-    /// Waits until unit `i` is within the window past the unit the results wait for; false when
+    /// Waits until unit `i` is within the per-run window past its run's front; false when
     /// the parse stops.
     fn wait_window(&self, i: usize) -> bool {
         let mut q = self.queue.lock().unwrap();
-        while !q.stop && i >= q.next_needed.saturating_add(self.hit_window) {
+        if self.hit_window == usize::MAX {
+            return !q.stop;
+        }
+        let r = (i / self.run_size).min(self.runs - 1);
+        while !q.stop && i >= q.next_needed[r].saturating_add(self.hit_window) {
             q = self.cv.wait(q).unwrap();
         }
         !q.stop
@@ -950,8 +1086,8 @@ impl Ctx<'_> {
 /// The units in their order on this thread: one the cache has read, the others parsed, with the
 /// PCHs built first (pch.rs), and stored.
 fn run_here(c: &Ctx, mut out: Out, progress: &mut dyn FnMut(bool)) -> anyhow::Result<Ran> {
-    let miss_units = c.miss_units();
-    let pch = pch::prepare_with(&miss_units, c.scope, c.store());
+    let (plan_units, active, at) = c.pch_units();
+    let pch = pch::prepare_with_opts(&plan_units, c.scope, c.store(), active.as_deref());
     let _guard = lock();
     let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
     let session = parse::ParseSession::new(&clang);
@@ -959,7 +1095,7 @@ fn run_here(c: &Ctx, mut out: Out, progress: &mut dyn FnMut(bool)) -> anyhow::Re
     let mut ran = Ran::default();
     for (i, unit) in c.units.iter().enumerate() {
         let mut tu = match c.misses.binary_search(&i) {
-            Ok(j) => parse_planned(&parse, &pch, j, unit, c.skip_ir(i)),
+            Ok(j) => parse_planned(&parse, &pch, at[j], unit, c.skip_ir(i)),
             Err(_) => match c.cached_reply(i) {
                 Some(reply) => {
                     ran.hits += 1;
@@ -977,14 +1113,6 @@ fn run_here(c: &Ctx, mut out: Out, progress: &mut dyn FnMut(bool)) -> anyhow::Re
         out.put(i, Reply::Tu(Box::new(tu)));
     }
     Ok(ran)
-}
-
-/// How a unit parses with `pch` ([`pch::parse_opts`]), beside the PCH's bundle where S1 is on.
-fn pch_opts(pch: Option<&pch::Pch>, skip_ir: bool) -> ParseOpts {
-    ParseOpts {
-        bundle: pch.is_some_and(crate::pch_bundle::fits),
-        ..pch::parse_opts(pch, skip_ir)
-    }
 }
 
 /// How a unit parses without a PCH.
@@ -1019,7 +1147,7 @@ fn parse_or_retry(
     pch: Option<&pch::Pch>,
     skip_ir: bool,
 ) -> (Tu, bool) {
-    let tu = parse(with_pch, pch_opts(pch, skip_ir));
+    let tu = parse(with_pch, pch::parse_opts(pch, skip_ir));
     if !pch::retry(pch, tu.failed.is_some(), tu.error_count) {
         return (tu, false);
     }
@@ -1143,18 +1271,21 @@ fn run_workers(
     mut out: Out,
     progress: &mut dyn FnMut(bool),
 ) -> anyhow::Result<Ran> {
-    let miss_units = c.miss_units();
-    let hits: Vec<usize> = (0..c.units.len())
-        .filter(|i| c.misses.binary_search(i).is_err())
-        .collect();
+    let (plan_units, active, at) = c.pch_units();
+    let mut plan_to_shard = vec![None; plan_units.len()];
+    for (&p, &i) in at.iter().zip(&c.misses) {
+        plan_to_shard[p] = Some(i);
+    }
+    let hits: Vec<usize> = interleave_by_run(
+        (0..c.units.len())
+            .filter(|i| c.misses.binary_search(i).is_err())
+            .collect(),
+        c.runs,
+        c.run_size,
+    );
     // no process for a build the cache has whole
     let workers = jobs.min(c.misses.len());
-    let loaders = match (hits.is_empty(), c.misses.is_empty()) {
-        (true, _) => 0,
-        // nothing to parse: every thread reads
-        (false, true) => jobs,
-        (false, false) => jobs.min(8),
-    };
+    let loaders = if hits.is_empty() { 0 } else { jobs.min(8) };
     c.queue.lock().unwrap().pending_producers = usize::from(workers > 0) + loaders;
     let init = postcard::to_stdvec(&(c.scope, c.build))?;
     let (next_hit, backlog) = (AtomicUsize::new(0), Backlog::default());
@@ -1172,13 +1303,15 @@ fn run_workers(
             s.spawn(|| {
                 let _producing = ProducerGuard(&c.queue, &c.cv);
                 let publish = |lot: &[usize], pch: Option<PchPatch>| {
-                    c.push(lot.iter().map(|&j| c.misses[j]), pch);
+                    c.push(lot.iter().filter_map(|&p| plan_to_shard[p]), pch);
                 };
                 let opts = pch::BuildOpts {
                     permits: &c.permits,
                     store: c.store(),
+                    worker: Some(start),
+                    active: active.as_deref(),
                 };
-                pch::build_with(&miss_units, c.scope, &opts, &publish)
+                pch::build_with(&plan_units, c.scope, &opts, &publish)
             })
         });
         // without a cache they find no sender and end
@@ -1259,7 +1392,7 @@ fn receive(
         out.put(i, reply);
         let mut q = c.queue.lock().unwrap();
         q.in_flight -= usize::from(src == Src::Worker);
-        (q.next_needed, q.early) = out.position();
+        q.early = out.update_fronts(&mut q.next_needed);
         drop(q);
         c.cv.notify_all();
     }
@@ -1278,17 +1411,42 @@ struct Queue {
     ready: BTreeMap<usize, Option<PchPatch>>,
     pending_producers: usize,
     stop: bool,
-    /// the unit the results wait for, how many wait, and how many worker processes parse
-    next_needed: usize,
+    /// the unit each run waits for, its run size, how many wait, and how many worker processes parse
+    next_needed: Vec<usize>,
+    run_size: usize,
     early: usize,
     in_flight: usize,
     window: usize,
 }
 
+/// Orders `hits` round-robin across `runs` contiguous runs of `run_size`, so all parallel gather
+/// threads receive work together instead of draining run 0 before run 1 starts.
+fn interleave_by_run(hits: Vec<usize>, runs: usize, run_size: usize) -> Vec<usize> {
+    if runs <= 1 || hits.len() <= 1 {
+        return hits;
+    }
+    let mut buckets: Vec<std::collections::VecDeque<usize>> = (0..runs)
+        .map(|_| std::collections::VecDeque::new())
+        .collect();
+    for i in hits {
+        buckets[(i / run_size).min(runs - 1)].push_back(i);
+    }
+    let mut out = Vec::with_capacity(buckets.iter().map(std::collections::VecDeque::len).sum());
+    while buckets.iter().any(|b| !b.is_empty()) {
+        for b in &mut buckets {
+            if let Some(i) = b.pop_front() {
+                out.push(i);
+            }
+        }
+    }
+    out
+}
+
 impl Queue {
     /// The next unit for a worker process: the first in `heap` while fewer than `window` results
-    /// wait or are parsed, else the earliest ready unit within `[next_needed, next_needed + window)`
-    /// so all workers keep draining the front without letting out-of-window results pile up.
+    /// wait or are parsed, else the ready unit closest to its run's front within that run's share
+    /// of `window` so all workers keep draining the fronts without letting out-of-window results
+    /// pile up.
     fn pop(&mut self) -> Option<(usize, Option<PchPatch>)> {
         let i = if self.early + self.in_flight < self.window {
             loop {
@@ -1298,8 +1456,17 @@ impl Queue {
                 }
             }
         } else {
-            let limit = self.next_needed.saturating_add(self.window);
-            *self.ready.keys().next().filter(|&&i| i < limit)?
+            let per = self.window.div_ceil(self.next_needed.len()).max(4);
+            self.ready
+                .keys()
+                .copied()
+                .filter_map(|i| {
+                    let r = (i / self.run_size).min(self.next_needed.len() - 1);
+                    let dist = i.checked_sub(self.next_needed[r])?;
+                    (dist < per).then_some((dist, i))
+                })
+                .min()?
+                .1
         };
         let pch = self.ready.remove(&i)?;
         self.in_flight += 1;
@@ -1430,7 +1597,7 @@ fn send_job(
     if let Some(pch) = pch {
         pch::use_pch(&mut unit.to_mut().args, pch);
     }
-    let opts = pch_opts(pch, skip_ir);
+    let opts = pch::parse_opts(pch, skip_ir);
     let job = WorkerJob {
         unit: unit.as_ref(),
         exclude_pch: opts.exclude_pch,
@@ -1438,7 +1605,6 @@ fn send_job(
         speculative: opts.speculative,
         skip_ir,
         pch_has_excluded: opts.pch_has_excluded,
-        bundle: opts.bundle,
     };
     write_frame(stdin, &postcard::to_stdvec(&job)?).context("작업 쓰기")?;
     stdin.flush().context("작업 쓰기")?;
@@ -1494,7 +1660,8 @@ fn queue_pop_keeps_draining_inside_window_when_full() {
         ready: (0..6).map(|i| (i, None)).collect(),
         pending_producers: 0,
         stop: false,
-        next_needed: 0,
+        next_needed: vec![0],
+        run_size: usize::MAX,
         early: 4,
         in_flight: 0,
         window: 4,
@@ -1502,9 +1669,18 @@ fn queue_pop_keeps_draining_inside_window_when_full() {
     let batch: Vec<usize> = std::iter::from_fn(|| q.pop().map(|(i, _)| i)).collect();
     assert_eq!(batch, [0, 1, 2, 3]);
     assert_eq!(q.in_flight, 4);
-    q.next_needed = 4;
+    q.next_needed[0] = 4;
     let next: Vec<usize> = std::iter::from_fn(|| q.pop().map(|(i, _)| i)).collect();
     assert_eq!(next, [4, 5]);
+}
+
+#[test]
+fn interleave_by_run_spreads_hits_across_runs() {
+    assert_eq!(
+        interleave_by_run((0..10).collect(), 3, 4),
+        [0, 4, 8, 1, 5, 9, 2, 6, 3, 7]
+    );
+    assert_eq!(interleave_by_run(vec![0, 1, 2], 1, usize::MAX), [0, 1, 2]);
 }
 
 /// A worker process's input: each frame `[u32 len][bytes]`, then the end.
@@ -1549,7 +1725,6 @@ fn worker_lines_accepts_plain_units_and_pch_jobs() {
             "speculative": pch_job,
             "skip_ir": false,
             "pch_has_excluded": false,
-            "bundle": false,
         });
         assert_eq!(serde_json::to_value(&job).unwrap(), expected);
         input.push(postcard::to_stdvec(&job).unwrap());
@@ -1756,7 +1931,6 @@ pub(crate) mod tests {
             speculative: false,
             skip_ir: false,
             pch_has_excluded: false,
-            bundle: false,
         };
         assert_eq!(jobs[1], expected, "plain");
         // without an error, the PCH's inputs stand for its folder
@@ -1853,6 +2027,125 @@ pub(crate) mod tests {
             start.elapsed()
         );
         assert!(format!("{err:#}").contains("형식"), "{err:#}");
+    }
+
+    /// A PCH asked for in the first frame ([`PCH_BUILD_MAGIC`]) gets one frame back, the
+    /// compile's result, with nothing after it (no [`WorkerMeta`]); no parse reads that frame as
+    /// its own.
+    #[test]
+    fn a_worker_answers_a_pch_build_with_one_frame() {
+        let dir = std::env::temp_dir().join(format!("atlas-worker-pch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("h.hpp"), "struct S { int x; };\n").unwrap();
+        let ask = |header: &str| {
+            let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+            let req = PchBuildReq {
+                args: vec![
+                    "clang++".into(),
+                    "-x".into(),
+                    "c++-header".into(),
+                    path(header),
+                    "-o".into(),
+                    path("h.pch"),
+                ],
+                cwd: dir.clone(),
+                allow_project: true,
+                dir: dir.clone(),
+            };
+            let frame = postcard::to_extend(&req, PCH_BUILD_MAGIC.to_vec()).unwrap();
+            assert!(postcard::from_bytes::<(Scope, Option<PathBuf>)>(&frame).is_err());
+            let mut out = Vec::new();
+            worker_lines(frames([frame.as_slice()]).as_slice(), &mut out).unwrap();
+            let (mut out, mut answer) = (out.as_slice(), Vec::new());
+            assert!(read_frame(&mut out, &mut answer).unwrap());
+            assert!(out.is_empty(), "after the answer: {out:?}");
+            postcard::from_bytes::<Result<PchBuildResp, String>>(&answer).unwrap()
+        };
+        assert!(ask("missing.hpp").is_err());
+        let built = ask("h.hpp");
+        let ext = crate::libclang::resolved_library_path()
+            .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p));
+        assert_eq!(built.is_ok(), ext.is_some(), "{:?}", built.err());
+        assert_eq!(dir.join("h.pch").is_file(), ext.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that reads its input to the end, then writes `bytes` and ends with `code`.
+    fn answering(bytes: &[u8], code: i32) -> impl Fn() -> Command + Sync + 'static {
+        #[cfg(windows)]
+        let (shell, args) = {
+            let list: Vec<String> = bytes.iter().map(u8::to_string).collect();
+            let script = format!(
+                "$null=[Console]::In.ReadToEnd();$o=[Console]::OpenStandardOutput();\
+                 $o.Write([byte[]]@({}),0,{});$o.Flush();exit {code}",
+                list.join(","),
+                bytes.len()
+            );
+            (
+                "powershell",
+                ["-NoProfile".to_owned(), "-Command".to_owned(), script],
+            )
+        };
+        #[cfg(not(windows))]
+        let (shell, args) = {
+            let octal: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+            let script = format!("cat >/dev/null; printf '{octal}'; exit {code}");
+            ("sh", ["-c".to_owned(), script])
+        };
+        move || {
+            let mut c = Command::new(shell);
+            c.args(&args).env_remove("ATLAS_CPP_PROFILE");
+            c
+        }
+    }
+
+    /// A PCH compiled in a process: its answer when the process ends well, else none, and the
+    /// process ended either way, also after an answer cut short or not an answer.
+    #[test]
+    fn a_pch_build_process_gives_its_answer_or_none() {
+        let frame = |a: Result<PchBuildResp, String>| {
+            let mut f = Vec::new();
+            write_frame(&mut f, &postcard::to_stdvec(&a).unwrap()).unwrap();
+            f
+        };
+        let ok = frame(Ok(PchBuildResp {
+            resource: Some("r".into()),
+            deps: vec!["d".into()],
+        }));
+        let failed = frame(Err("no".into()));
+        let tmp = std::env::temp_dir();
+        let build =
+            |start: &WorkerCommand, args: &[String]| run_pch_build(start, args, &tmp, true, &tmp);
+        let t = std::time::Instant::now();
+        let got = build(&answering(&ok, 0), &[]);
+        assert_eq!(got, Some((Some("r".into()), vec![PathBuf::from("d")])));
+        assert_eq!(build(&answering(&ok, 3), &[]), None, "the process failed");
+        assert_eq!(
+            build(&answering(&failed, 0), &[]),
+            None,
+            "the compile failed"
+        );
+        assert_eq!(build(&answering(b"not a frame\n", 0), &[]), None);
+        assert_eq!(build(&answering(&[3, 0, 0, 0, 9, 9, 9], 0), &[]), None);
+        assert!(t.elapsed().as_secs() < 30, "waited {:?}", t.elapsed());
+        // this test binary's worker process compiles where `libatlas_clang` does
+        let hpp = tmp.join(format!("atlas-pch-worker-{}.hpp", std::process::id()));
+        std::fs::write(&hpp, "struct S { int x; };\n").unwrap();
+        let pch = hpp.with_extension("pch");
+        let args = vec![
+            "clang++".into(),
+            "-x".into(),
+            "c++-header".into(),
+            hpp.to_string_lossy().into_owned(),
+            "-o".into(),
+            pch.to_string_lossy().into_owned(),
+        ];
+        let got = build(&worker, &args);
+        let ext = crate::libclang::resolved_library_path()
+            .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p));
+        assert_eq!(got.is_some(), ext.is_some());
+        let _ = std::fs::remove_file(&hpp);
+        let _ = std::fs::remove_file(&pch);
     }
 
     /// Strings at every depth are written with placeholders and read back in another checkout;
@@ -1973,7 +2266,6 @@ pub(crate) mod tests {
                 speculative: false,
                 skip_ir: false,
                 pch_has_excluded: false,
-                bundle: false,
             },
             WorkerJob {
                 unit: Unit {
@@ -1985,7 +2277,6 @@ pub(crate) mod tests {
                 speculative: true,
                 skip_ir: true,
                 pch_has_excluded: true,
-                bundle: true,
             },
         ] {
             let dec: WorkerJob =

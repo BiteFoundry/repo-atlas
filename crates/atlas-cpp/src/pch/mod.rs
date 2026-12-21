@@ -105,7 +105,6 @@ pub(crate) fn parse_opts(pch: Option<&Pch>, skip_ir: bool) -> ParseOpts {
         speculative: pch.is_some_and(|p| p.retry_on_error),
         skip_ir,
         pch_has_excluded: pch.is_some_and(|p| p.has_excluded),
-        bundle: false,
     }
 }
 
@@ -251,20 +250,24 @@ fn search_dirs(args: &[String], cwd: &Path, flags: &[&str]) -> Vec<PathBuf> {
 /// `units`, those that share a PCH made to load it ([`build_with`]).
 #[cfg(test)]
 pub(crate) fn prepare<'a>(units: &'a [Unit], scope: &Scope) -> GroupPch<'a> {
-    prepare_with(units, scope, None)
+    prepare_with_opts(units, scope, None, None)
 }
 
-/// [`prepare`] with the PCHs `store` keeps, a PCH compile per core.
-pub(crate) fn prepare_with<'a>(
+/// [`prepare`] with the PCHs `store` keeps, a PCH compile per core, for the `active` units
+/// ([`BuildOpts::active`]).
+pub(crate) fn prepare_with_opts<'a>(
     units: &'a [Unit],
     scope: &Scope,
     store: Option<&Store>,
+    active: Option<&[bool]>,
 ) -> GroupPch<'a> {
     let built = Mutex::new(Vec::new());
     let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
     let opts = BuildOpts {
         permits: &Permits::new(jobs),
         store,
+        worker: None,
+        active,
     };
     let mut result = build_with(units, scope, &opts, &|matches, pch| {
         if let Some(pch) = pch {
@@ -293,6 +296,17 @@ pub(crate) struct BuildOpts<'a> {
     pub permits: &'a Permits,
     /// where PCHs are kept between builds, if they are
     pub store: Option<&'a Store>,
+    /// how to start a process that compiles one PCH with `libatlas_clang`, so that what the
+    /// compile holds goes when it ends; without one PCHs compile in this process
+    pub worker: Option<&'a crate::WorkerCommand>,
+    /// the units to hand on, by index (none: all of them). The passes are those of a build of
+    /// every unit, so that the store's PCHs serve the active ones; one the store lacks is not
+    /// compiled for fewer than two active units.
+    pub active: Option<&'a [bool]>,
+}
+
+fn is_active(active: Option<&[bool]>, i: usize) -> bool {
+    active.is_none_or(|a| a[i])
 }
 
 /// At most so many PCH compiles and parses at once, across every group and cluster. A permit is
@@ -332,7 +346,8 @@ impl Drop for Permit<'_> {
 /// Builds PCHs for the groups of `units` with the same command and hands each unit to `publish`
 /// once: first those in no group; then a group's as soon as no PCH they wait for can take them.
 /// With a store, a unit alone in its group takes a stored PCH that fits it, and the PCHs built are
-/// kept. The result owns the PCHs' temporary folder.
+/// kept. Only the units `opts.active` marks are handed on, and a group with none builds nothing.
+/// The result owns the PCHs' temporary folder.
 pub(crate) fn build_with<'a>(
     units: &'a [Unit],
     scope: &Scope,
@@ -371,13 +386,18 @@ pub(crate) fn build_with<'a>(
         .into_iter()
         // the store may hold a PCH for a unit alone
         .filter(|(_, indices)| indices.len() >= 2 || opts.store.is_some())
+        .filter(|(_, indices)| indices.iter().any(|&i| is_active(opts.active, i)))
         .collect();
     if !groups.is_empty() && result.directory().is_none() {
         groups.clear();
     }
     let grouped: BTreeSet<_> = groups.iter().flat_map(|g| g.1.iter().copied()).collect();
-    let alone: Vec<_> = (0..units.len()).filter(|i| !grouped.contains(i)).collect();
-    publish(&alone, None);
+    let alone: Vec<_> = (0..units.len())
+        .filter(|&i| !grouped.contains(&i) && is_active(opts.active, i))
+        .collect();
+    if !alone.is_empty() {
+        publish(&alone, None);
+    }
     let Some(dir) = result.dir.as_deref() else {
         return result;
     };
@@ -396,10 +416,12 @@ pub(crate) fn build_with<'a>(
                         args,
                         compiler: compiler(*c_mode),
                         atlas_ext: atlas_ext_ref,
+                        worker: opts.worker,
                         c_mode: *c_mode,
                         scope,
                         permits,
                         store: opts.store.map(|s| (s, s.group(*c_mode, cwd, args))),
+                        active: opts.active,
                     };
                     group.prepare_group(units, indices, publish);
                 }
@@ -444,6 +466,7 @@ struct Lot<'l> {
     angled: Vec<PathBuf>,
     rest: Mutex<BTreeSet<usize>>,
     publish: &'l Publish<'l>,
+    active: Option<&'l [bool]>,
 }
 
 impl Lot<'_> {
@@ -451,13 +474,26 @@ impl Lot<'_> {
         self.rest.lock().unwrap().iter().copied().collect()
     }
 
-    /// Takes those of `matches` still left and hands them on with `pch`.
+    /// How many of `matches` are active.
+    fn needed(&self, matches: &[usize]) -> usize {
+        matches
+            .iter()
+            .filter(|&&i| is_active(self.active, i))
+            .count()
+    }
+
+    /// Takes those of `matches` still left and hands the active ones on with `pch`.
     fn take(&self, matches: &[usize], pch: Option<Arc<Pch>>) {
         let taken: Vec<usize> = {
             let mut rest = self.rest.lock().unwrap();
-            matches.iter().copied().filter(|i| rest.remove(i)).collect()
+            (matches.iter().copied())
+                .filter(|i| rest.remove(i))
+                .filter(|&i| is_active(self.active, i))
+                .collect()
         };
-        (self.publish)(&taken, pch);
+        if !taken.is_empty() {
+            (self.publish)(&taken, pch);
+        }
     }
 }
 
@@ -520,11 +556,14 @@ struct Group<'a> {
     args: &'a [String],
     compiler: Option<&'a Path>,
     atlas_ext: Option<&'a atlas_clang_ext::AtlasClangExt>,
+    /// with `atlas_ext`, PCHs compile in processes this starts ([`BuildOpts::worker`])
+    worker: Option<&'a crate::WorkerCommand>,
     c_mode: bool,
     scope: &'a Scope,
     permits: &'a Permits,
     /// the store, and the key of the group's command in it
     store: Option<(&'a Store, String)>,
+    active: Option<&'a [bool]>,
 }
 
 impl Group<'_> {
@@ -540,6 +579,7 @@ impl Group<'_> {
             angled: search_dirs(self.args, self.cwd, &["-I"]),
             rest: Mutex::new(indices.iter().copied().collect()),
             publish,
+            active: self.active,
         };
         if indices.len() < 2 {
             let pch = self.stored_for(lot, indices[0]).map(Arc::new);
@@ -575,7 +615,9 @@ impl Group<'_> {
                         parent: base.as_deref(),
                         ..CLUSTER
                     };
-                    let pch = self.build_pass(lot.first, &format!("c{idx}"), plan.text, kind);
+                    let needed = lot.needed(&plan.matches);
+                    let name = format!("c{idx}");
+                    let pch = self.build_pass(lot.first, &name, plan.text, kind, needed);
                     // the units of a chained cluster that failed keep their base
                     lot.take(&plan.matches, pch.map(Arc::new).or(base));
                 });
@@ -603,7 +645,8 @@ impl Group<'_> {
                 format!("p{pass}")
             };
             pass += 1;
-            let Some(pch) = self.build_pass(lot.first, &name, m.text, PREFIX) else {
+            let needed = lot.needed(&m.matches);
+            let Some(pch) = self.build_pass(lot.first, &name, m.text, PREFIX, needed) else {
                 break;
             };
             let valid =
@@ -645,7 +688,8 @@ impl Group<'_> {
                 .map(|h| format!("#include <{h}>\n"))
                 .collect();
             let name = format!("{tag}{pass}");
-            let Some(pch) = self.build_pass(lot.first, &name, text, SYSTEM) else {
+            let needed = lot.needed(&matches);
+            let Some(pch) = self.build_pass(lot.first, &name, text, SYSTEM, needed) else {
                 break;
             };
             eligible.retain(|(i, _)| matches.binary_search(i).is_err());
@@ -692,8 +736,16 @@ impl Group<'_> {
     }
 
     /// The PCH of `text`: the store's when it keeps one whose inputs still have their content,
-    /// else compiled (on `kind.parent`) and kept there.
-    fn build_pass(&self, first: usize, pass: &str, text: String, kind: Kind) -> Option<Pch> {
+    /// else compiled (on `kind.parent`) and kept there; with active units, only for `needed`
+    /// (those of its units that are) two or more.
+    fn build_pass(
+        &self,
+        first: usize,
+        pass: &str,
+        text: String,
+        kind: Kind,
+        needed: usize,
+    ) -> Option<Pch> {
         let parent = kind.parent.map(|p| p.generation_id);
         // a PCH on one the store does not keep is not kept either
         let entry = (self.store.as_ref())
@@ -703,6 +755,9 @@ impl Group<'_> {
             });
         if let Some(hit) = entry.as_ref().and_then(store::Entry::load) {
             return self.stored(hit, kind.retry_on_error);
+        }
+        if self.active.is_some() && needed < 2 {
+            return None;
         }
         let _permit = self.permits.acquire();
         let (ext, lang) = if self.c_mode {
@@ -720,10 +775,7 @@ impl Group<'_> {
             }
         };
         let extra = self.chain_args(kind.parent, entry.is_some());
-        let mut built = match self.atlas_ext {
-            Some(atlas) => self.compile_in_process(atlas, lang, &hpp, &pch, &extra, kind)?,
-            None => self.compile(lang, &hpp, &pch, &extra, kind.allow_project)?,
-        };
+        let mut built = self.compile_built(lang, &hpp, &pch, &extra, kind)?;
         if let Some(parent) = kind.parent {
             let all: BTreeSet<_> = parent
                 .deps
@@ -738,6 +790,21 @@ impl Group<'_> {
             entry.save(&mut pch);
         }
         Some(pch)
+    }
+
+    fn compile_built(
+        &self,
+        lang: &str,
+        hpp: &Path,
+        pch: &Path,
+        extra: &[String],
+        kind: Kind,
+    ) -> Option<Built> {
+        match (self.atlas_ext, self.worker) {
+            (Some(_), Some(start)) => self.compile_via_worker(start, lang, hpp, pch, extra, kind),
+            (Some(atlas), None) => self.compile_in_process(atlas, lang, hpp, pch, extra, kind),
+            (None, _) => self.compile(lang, hpp, pch, extra, kind.allow_project),
+        }
     }
 
     /// The arguments that chain a PCH on `parent`, by its stored path when the store keeps it;
@@ -832,16 +899,15 @@ impl Group<'_> {
         }
     }
 
-    /// [`Self::compile`] by `libatlas_clang`.
-    fn compile_in_process(
+    /// The arguments `libatlas_clang` compiles `hpp` to `pch` with: the group's command and
+    /// `extra`.
+    fn pch_compile_args(
         &self,
-        atlas: &atlas_clang_ext::AtlasClangExt,
         lang: &str,
         hpp: &Path,
         pch: &Path,
         extra: &[String],
-        kind: Kind,
-    ) -> Option<Built> {
+    ) -> Vec<String> {
         let mut args = Vec::with_capacity(self.args.len() + extra.len() + 10);
         args.push(if self.c_mode { "clang" } else { "clang++" }.to_owned());
         args.extend(self.args.iter().cloned());
@@ -859,6 +925,20 @@ impl Group<'_> {
             "-o".into(),
             pch.to_string_lossy().into_owned(),
         ]);
+        args
+    }
+
+    /// [`Self::compile`] by `libatlas_clang`.
+    fn compile_in_process(
+        &self,
+        atlas: &atlas_clang_ext::AtlasClangExt,
+        lang: &str,
+        hpp: &Path,
+        pch: &Path,
+        extra: &[String],
+        kind: Kind,
+    ) -> Option<Built> {
+        let args = self.pch_compile_args(lang, hpp, pch, extra);
         let dir = hpp.parent()?;
         let built = atlas
             .build_pch(&args, self.cwd, kind.allow_project, dir)
@@ -868,6 +948,29 @@ impl Group<'_> {
             dir: dir.to_path_buf(),
             resource: built.resource,
             deps: built.deps.into(),
+        })
+    }
+
+    /// [`Self::compile_in_process`] in a process `start` starts, so that what the compile holds
+    /// goes when it ends.
+    fn compile_via_worker(
+        &self,
+        start: &crate::WorkerCommand,
+        lang: &str,
+        hpp: &Path,
+        pch: &Path,
+        extra: &[String],
+        kind: Kind,
+    ) -> Option<Built> {
+        let args = self.pch_compile_args(lang, hpp, pch, extra);
+        let dir = hpp.parent()?;
+        let (resource, deps) =
+            crate::worker::run_pch_build(start, &args, self.cwd, kind.allow_project, dir)?;
+        Some(Built {
+            path: pch.to_path_buf(),
+            dir: dir.to_path_buf(),
+            resource,
+            deps: deps.into(),
         })
     }
 

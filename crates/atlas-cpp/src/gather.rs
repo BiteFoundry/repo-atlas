@@ -363,9 +363,11 @@ pub(super) fn one_run<T>(
 }
 
 /// [`one_run`] of `n` units in `k` runs of consecutive units (M3-D): each run is gathered on a
-/// thread of its own as its units come, while the next ones are parsed, and the runs are merged
-/// in order when `parse` ends ([`Gather::merge_from`]); `new` makes a run's gather. The time is
-/// what the gathering took after `parse` ended.
+/// thread of its own as its units come, at most two waiting, while the next ones are parsed, and
+/// the runs are merged in order when `parse` ends ([`Gather::merge_from`]); `new` makes a run's
+/// gather. A run after the first lets go of what only its units' coming used as soon as its last
+/// unit is gathered ([`Gather::release_temp`]). The time is what the gathering took after `parse`
+/// ended.
 pub(super) fn in_runs<T>(
     k: usize,
     n: usize,
@@ -374,19 +376,32 @@ pub(super) fn in_runs<T>(
 ) -> anyhow::Result<(Gather, T, Duration)> {
     let size = n.div_ceil(k);
     std::thread::scope(|s| {
-        let (runs, threads): (Vec<_>, Vec<_>) = (0..k)
+        let (mut runs, threads): (Vec<Option<_>>, Vec<_>) = (0..k)
             .map(|r| {
-                let (to, from) = std::sync::mpsc::channel::<Tu>();
+                let (to, from) = std::sync::mpsc::sync_channel::<Tu>(4);
                 let mut g = new().starting_at(r * size);
                 let thread = s.spawn(move || {
                     from.into_iter().for_each(|tu| g.add(tu));
+                    std::mem::take(&mut g.drops).finish();
+                    if r > 0 {
+                        g.release_temp();
+                    }
                     g
                 });
-                (to, thread)
+                (Some(to), thread)
             })
             .collect();
-        // a run's thread takes its units until its sender goes; one that panicked is joined below
-        let ran = parse(&mut |i, tu| drop(runs[i / size].send(tu)))?;
+        // a run's thread takes its units until its sender goes, at its last unit or at the end;
+        // one that panicked is joined below
+        let ran = parse(&mut |i, tu| {
+            let r = i / size;
+            if let Some(to) = &runs[r] {
+                let _ = to.send(tu);
+            }
+            if i + 1 == ((r + 1) * size).min(n) {
+                runs[r] = None;
+            }
+        })?;
         drop(runs);
         let t = Instant::now();
         let gathered = (threads.into_iter())
@@ -471,6 +486,28 @@ impl Gather {
             self.drop_repeats(ui, &mut tu);
             self.tus.push(tu);
         }
+    }
+
+    /// Lets go of the lookups only the units' coming used, which [`Self::merge_from`] does not
+    /// read of a run it takes.
+    fn release_temp(&mut self) {
+        self.by_key = Default::default();
+        self.kept_calls = Default::default();
+        self.kept_dtors = Default::default();
+        self.kept_bindings = Default::default();
+        self.ref_sym_by_key = Default::default();
+        self.unit_owners = Default::default();
+        self.groups = Default::default();
+        self.multi_variant_files = Default::default();
+        self.seen_word_calls = Default::default();
+        self.seen_call_facts = Default::default();
+        self.seen_classes = Default::default();
+        self.seen_regs = Default::default();
+        self.seen_macro_vars = Default::default();
+        self.seen_signals = Default::default();
+        self.seen_assigns = Default::default();
+        self.seen_wrappers = Default::default();
+        self.seen_wrapper_calls = Default::default();
     }
 
     /// The parts `assemble` reads; the lookups only the units' coming used are let go here.
@@ -1156,7 +1193,7 @@ mod tests {
         let groups = [0, 1, 0, 2, 3, 0];
         let tus = units();
         let one = gathered(&tus, &groups, &["src/m.cc"], &[]);
-        for k in 2..=4 {
+        for k in 2..=6 {
             let (g, (), _) = in_runs(
                 k,
                 tus.len(),

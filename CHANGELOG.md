@@ -2,6 +2,35 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.4.1 (2026-12-21)
+
+`v0.4.0` 안정화 및 메모리·샤드 재사용 개선 릴리스. Windows VS 18(`MSVC 14.52+`) `STL1000` 호환성 수정, `--pch-warm` 이후 `--shard`·증분 빌드의 영구 PCH 재사용(신규 재빌드 0건), 단명 워커 기반 PCH 빌드와 유계 병렬 `Gather`를 통한 부모 프로세스 `pRss` 대폭 절감, 미사용 `S1`(`pch_bundle.rs`) 코드 제거 및 파싱 캐시 `FORMAT 24` 승격을 담았다. `libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3)와 `atlas-data`·`delta`·`packed` v4 외부 스키마는 그대로 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1` 유지. 추가·변경된 필드 없음
+- **파싱 캐시**: `repo-atlas-cpp-cache/23` → **`repo-atlas-cpp-cache/24`**로 올림(`.r24`, magic `AC24`, 미사용 `VariantMeta.bundle_id` 제거). 업그레이드 직후 첫 C/C++ 빌드는 기존 캐시를 다시 파싱함(실행 파일 해시가 캐시 키에 포함되어 추가 무효화 비용은 없음). Windows에서는 C++ 단위에 `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`가 추가되어 기존 캐시·PCH도 한 번 새로 채워짐
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.4.1` 버전 bump에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지** — 재빌드·재다운로드 불필요
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.4.1`**으로 동기화
+
+### 주요 변경 사항
+
+- **Windows VS 18 (`MSVC 14.52+`) `STL1000` 호환성 수정 (`atlas-cpp`)**:
+  - `parse/args.rs`에서 MSVC ABI 대상 C++ 단위(마지막 driver `-target`/`--target=` 트리플 기준; `x86_64-pc-windows`·`x86_64-windows`·`x86_64-pc-win32` 축약형 포함, GNU/MinGW 제외; 미지정 시 Windows 호스트 기본값)에 `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`를 자동 주입해 번들 `clang-v0.3.0`(LLVM 21.1.8)으로 VS 18 STL 헤더를 파싱할 때 발생하던 `STL1000` 오류를 해결함
+  - `-D`/`-U`, `-Xclang -D`/`-U`, `clang-cl` `/D`·`/U`로 사용자가 직접 지정한 경우에는 주입하지 않고 기존 설정을 보존함
+- **`--pch-warm` 및 증분 빌드 영구 PCH 재사용 개선 (`atlas-cpp`, `atlas-cli`)**:
+  - `pch::build_with`에 `BuildOpts.active` 마스크를 추가하고, `Inputs::warm` 및 증분 빌드가 전체 단위 목록 기준으로 그룹핑·계획(`cache::PchPlan`, `parse_cached_with_plan`)하도록 수정함(`run_workers`·`run_here` 양방향 인덱스 매핑, `--no-cache`·`--overlay`는 기존 동작 유지)
+  - 활성 단위가 0개인 그룹은 임시 폴더 생성 전에 건너뛰고, 스토어 히트는 활성 단위가 없어도(`needed == 0`) 재사용하며, 스토어 미스 시 활성 단위가 2개 미만(`needed < 2`)이면 신규 PCH 컴파일을 생략함
+  - `libgit2`(225 TU) `--pch-warm --fast-pch` 후 `--shard 0/4..3/4`(`mod`·`group` 모두)에서 신규 PCH 매니페스트 **0건**(6 → 6, mtime 불변) 및 최종 `atlas.json` 바이트 동일 확인
+- **부모 프로세스 `pRss` 회귀 해소 및 웜 병렬성 개선 (`atlas-cpp`)**:
+  - `WorkerCommand`가 있을 때 `libatlas_clang` PCH 컴파일을 단명 워커 프로세스(`PCH_BUILD_MAGIC` 1프레임 응답, `META` 없음, 공유 `pch_compile_args`)로 격리해 `libclang` PCH 빌드 힙이 부모 프로세스에 잔류하지 않도록 수정함(`run_workers`, `--pch-warm`; 통신 오류·실패 시 `kill` 후 `wait`로 자식 회수)
+  - `gather::in_runs`를 `sync_channel(4)`·마지막 단위 조기 sender 해제·`r > 0` 임시 룩업 17개 필드 즉시 해제(`Gather::release_temp`)로 변경하고, `InOrder::in_runs`로 런별 독립 front를 전진시키며 캐시 히트를 런 간 인터리빙하고 순수 히트 로더와 `hit_window`를 `jobs.min(8)`로 제한함(`Out::Heads` 무제한 유지)
+  - WSL Linux x64(`clang-v0.3.0` BOLT, `--jobs 16`, RocksDB 377 TU quiet A/B): `pch-warm --fast-pch` `pRss` **3,167 → 78 MB (−97.5%)** / wall `4.43 → 3.62s`, `warm --fast-pch` `pRss` **3,352 → 1,771 MB (−47.2%)** / wall `4.48 → 4.41s`, `10miss`(동일 10 TU) `pRss` **3,232 → 1,951 MB (−39.6%)** / wall `7.12 → 6.50s`(신규 PCH `v0.4.0` +4 vs `v0.4.1` 0), `1miss` `pRss` **2,873 → 1,749 MB (−39.1%)**, `--fast-pch --no-cache` `pRss` **4,528 → 1,965 MB (−56.6%)** / wall `27.95–29.60s`, `coldcache --fast-pch` `pRss` **4,664 → 2,095 MB (−55.1%)**. 8/8 비교 쌍 `atlas.json` 100% 바이트 동일
+- **미사용 `S1` PCH 번들 코드 제거 및 캐시 `FORMAT 24` 승격 (`atlas-cpp`, `docs`)**:
+  - 기본 비활성(`ON = false`)이던 `pch_bundle.rs`·`ATLAS_CPP_VERIFY_PCH_BUNDLE`·`ParseOpts.bundle`·`WorkerJob.bundle`·`Walker` `s1` 분기 및 미사용 `VariantMeta.bundle_id`를 제거하고 파싱 캐시를 `FORMAT 24`(`AC24`/`.r24`)로 올림
+  - 기존 12개 PCH 회귀 픽스처(`root_filter_tests.rs`)는 일반 PCH vs 비-PCH/필터 동등성 회귀 테스트(`units_on_a_group_pch_are_the_same`)로 보존했으며, 배포된 `clang-v0.3.0` ABI v3(`atlas-clang/`, `crates/atlas-clang-ext/`)는 변경하지 않음
+
 ## v0.4.0 (2026-12-18)
 
 C/C++ 색인 아키텍처 전반을 재설계해 콜드·증분·웜·분산 샤드 색인 속도를 크게 끌어올린 릴리스. `libatlas_clang` 사이드카를 ABI v3(`clang-v0.3.0`, 5/6 플랫폼 IR PGO + ThinLTO, Linux x64 `llvm-bolt`, macOS IR 크래시 수정)로 올리고, C/C++ 파싱 캐시를 바이너리 `FORMAT 23`(`.r23`, `lz4_flex` + `postcard`)·영구 PCH 저장소(`<cache_dir>-pch`)·병렬 Map-Reduce `Gather`·`validate_atlas(&Atlas)`로 전환했다. `atlas-data`·`delta`·`packed` v4 스키마 호환성은 모두 유지한다.

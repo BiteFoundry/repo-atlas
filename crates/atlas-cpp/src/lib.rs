@@ -31,7 +31,6 @@ mod member_ptr;
 pub mod parse;
 pub mod paths;
 mod pch;
-mod pch_bundle;
 pub mod poly;
 pub mod py_bridge;
 mod refs;
@@ -295,8 +294,8 @@ pub struct Extra<'a> {
     /// How `shard` picks its units (`--shard-by`, M3-D).
     pub shard_by: ShardBy,
     /// Builds the persistent PCHs a build of all the units would beside `cache` and returns an
-    /// empty atlas without parsing the units (`--pch-warm`, M3-D). A shard of the same cache takes
-    /// them; one whose units pick another header set than all the units did builds that PCH.
+    /// empty atlas without parsing the units (`--pch-warm`, M3-D). A shard of the same cache plans
+    /// its PCHs over all the units too, so it takes these and builds none of them again.
     pub pch_warm: bool,
 }
 
