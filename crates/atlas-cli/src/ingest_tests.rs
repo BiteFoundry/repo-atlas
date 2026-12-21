@@ -852,3 +852,142 @@ fn norm_path_strips_whole_folder_prefixes_and_leading_dots() {
         assert_eq!(norm_path(raw, &strip), want, "{raw}");
     }
 }
+
+#[test]
+fn dhat_matches_only_unique_paths_lines_and_qualified_names() {
+    let fixture = rust_atlas(&scratch("dhat-matching"));
+    let mut atlas = Atlas::from_json(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+    let template = atlas.base.functions[0].clone();
+    for (name, file) in [
+        ("push", "crates/a/src/mcp/tools.rs"),
+        ("other", "crates/b/src/mcp/tools.rs"),
+        ("nested", "crates/svc/src/lib.rs"),
+    ] {
+        atlas.base.functions.push(Function {
+            id: format!("svc::{name}"),
+            name: name.into(),
+            file: file.into(),
+            ..template.clone()
+        });
+    }
+    let ix = AtlasIndex::build(&atlas);
+    let dhat = json!({
+        "ftbl": [
+            "0x1: ??? (svc\\src\\store.rs:13:1)",
+            "0x2: ??? (src/mcp/tools.rs:12:1)",
+            "0x3: alloc::vec::Vec::push (alloc/src/vec.rs:12:1)",
+            "0x4: ??? (svc/src/lib.rs:12:1)",
+            "0x5: svc::walk::{{closure}}::{{closure}}::h0123456789abcdef",
+            "0x6: MemStore::get",
+            "0x7: push",
+        ],
+        "pps": [
+            {"tb": 10, "tbk": 1, "fs": [0, 5]},
+            {"tb": 20, "tbk": 2, "fs": [1, 4]},
+            {"tb": 30, "tbk": 3, "fs": [2, 4]},
+            {"tb": 40, "tbk": 4, "fs": [3, 6, 5]},
+        ],
+    });
+    let mut sidecar = MetricsSidecar::default();
+    merge_dhat(&mut sidecar, &ix, &[], &dhat.to_string()).unwrap();
+    assert_eq!(sidecar.memory.len(), 3);
+    assert_eq!(sidecar.memory["svc::store::MemStore::put"].alloc_bytes, 10);
+    assert_eq!(sidecar.memory["svc::walk"].alloc_bytes, 50);
+    assert_eq!(sidecar.memory["svc::store::MemStore::get"].alloc_bytes, 40);
+    let (total, mapped, ..) = counts(sidecar.memory_stats);
+    assert_eq!((total, mapped), (7, 3));
+}
+
+#[test]
+fn dhat_keeps_integer_counts_and_includes_unmapped_points_in_both_denominators() {
+    let dir = scratch("dhat-precision");
+    rust_atlas(&dir);
+    let huge = (1u64 << 53) + 1;
+    let dhat = json!({
+        "dhatFileVersion": 2, "ftbl": ["svc::walk", "svc::run", "external::foo"],
+        "pps": [
+            {"tb": huge, "tbk": huge, "gb": huge, "fs": [0, 0, 1, 1]},
+            {"tb": 2, "tbk": 1, "fs": [0, 1]},
+            {"tb": (huge + 2) * 3, "tbk": 1, "gb": huge, "fs": [2]},
+        ],
+    });
+    let input = put(&dir, "heap.json", &dhat.to_string());
+    let (_, sidecar) = profile(&dir, &input, None, &dir.join("metrics.json"));
+    let walk = &sidecar.memory["svc::walk"];
+    assert_eq!(walk.alloc_bytes, huge + 2);
+    assert_eq!(walk.blocks, Some(huge + 1));
+    assert_eq!(walk.alloc_pct, 25.0);
+    assert_eq!(walk.total_alloc_pct, Some(25.0));
+    assert_eq!(walk.peak_live_bytes, Some(huge));
+    assert_eq!(walk.peak_live_pct, Some(50.0));
+    let run = &sidecar.memory["svc::run"];
+    assert_eq!(run.total_alloc_pct, Some(25.0));
+    assert_eq!(run.peak_live_bytes, Some(0));
+    assert_eq!(
+        sidecar.profile["svc::run"],
+        pm(0.0, Some(25.0), None, false)
+    );
+    assert_eq!(sidecar.memory_stats, sidecar.profile_stats);
+}
+
+#[test]
+fn dhat_distinguishes_missing_and_zero_global_peak_and_ignores_local_maxima() {
+    let dir = scratch("dhat-peak");
+    rust_atlas(&dir);
+    for (bytes, peak, share) in [
+        (0, None, 0.0),
+        (150, Some(0), 100.0),
+        (150, Some(12), 100.0),
+    ] {
+        let mut point = json!({"tb": bytes, "tbk": 1, "mb": 123, "fs": [0]});
+        if let Some(n) = peak {
+            point["gb"] = json!(n);
+        }
+        let dhat = json!({"dhatFileVersion": 2, "ftbl": ["svc::walk"], "pps": [point]});
+        let input = put(&dir, "heap.json", &dhat.to_string());
+        let (_, sidecar) = profile(&dir, &input, None, &dir.join("metrics.json"));
+        let m = &sidecar.memory["svc::walk"];
+        assert_eq!(m.alloc_pct, share);
+        assert_eq!(m.total_alloc_pct, Some(share));
+        assert_eq!(m.peak_live_bytes, peak);
+        assert_eq!(
+            m.peak_live_pct,
+            peak.map(|n| if n == 0 { 0.0 } else { 100.0 })
+        );
+    }
+}
+
+#[test]
+fn merging_dhat_and_perf_in_either_order_preserves_both_channels_and_history() {
+    let dir = scratch("dhat-merge");
+    rust_atlas(&dir);
+    let old = json!({
+        "schema": METRICS_SCHEMA, "historySource": "git", "historyGranularity": "file",
+        "history": {"crates/svc/src/lib.rs": {"commits": 2}},
+        "historyStats": {"totalRecords": 1, "mappedRecords": 1, "unmappedRecords": 0},
+    });
+    let legacy = put(&dir, "legacy.json", &old.to_string());
+    let perf = put(&dir, "perf.txt", "40.00% 4 svc svc [.] svc::run");
+    let dhat = json!({
+        "dhatFileVersion": 2, "ftbl": ["svc::walk", "svc::run", "alloc::alloc::alloc"],
+        "pps": [{"tb": 40, "tbk": 2, "gb": 10, "fs": [2, 0, 1]}],
+    });
+    let heap = put(&dir, "heap.json", &dhat.to_string());
+    let out = dir.join("merged.json");
+    let (_, cpu) = profile(&dir, &perf, Some(legacy.clone()), &out);
+    assert!(!std::fs::read_to_string(&out).unwrap().contains("memory"));
+    let (summary, cpu_first) = profile(&dir, &heap, Some(out.clone()), &out);
+    let (_, memory) = profile(&dir, &heap, Some(legacy.clone()), &out);
+    let (_, heap_first) = profile(&dir, &perf, Some(out.clone()), &out);
+    assert_eq!(cpu_first, heap_first);
+    assert_eq!(cpu_first.profile_source.as_deref(), Some("perf"));
+    assert_eq!(cpu_first.profile, cpu.profile);
+    assert_eq!(cpu_first.profile_stats, cpu.profile_stats);
+    assert_eq!(cpu_first.memory_source.as_deref(), Some("dhat"));
+    assert_eq!(cpu_first.memory, memory.memory);
+    assert_eq!(cpu_first.memory_stats, memory.memory_stats);
+    assert_eq!(summary["functions"], 2);
+    assert_eq!(summary["stats"], json!(memory.memory_stats));
+    assert_eq!(cpu_first.history, metrics(&legacy).history);
+    assert_eq!(cpu_first.history_stats, metrics(&legacy).history_stats);
+}

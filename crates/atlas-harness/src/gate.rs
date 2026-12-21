@@ -5,14 +5,19 @@
 //! [`Gate::all_tests`], [`Gate::build_bin`] and [`Gate::snapshot`]; each has a branch for a C or C++
 //! repository ([`Gate::cpp`]), whose commands are in [`crate::cpp`].
 
+use crate::config::{self, Build, Config, Objective, Oracle, TimeMetric, Workload};
+use crate::measure::{self, MeasureObjective, MeasureTimeMetric, ParetoThresholds, WorkloadBench};
 use crate::{RunArgs, cpp};
 use atlas_engine::{GraphDiffOptions, TestMatch, graph_diff};
 use atlas_model::Atlas;
 use atlas_model::schema::Test;
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{env, fs};
 
 /// Characters of a failed command's output that are kept: its end, where cargo names the failure.
 const OUTPUT_TAIL: usize = 4000;
@@ -56,6 +61,8 @@ pub struct Gate<'a> {
     pub state: &'a Path,
     /// `--target-dir` as an absolute path
     pub target_dir: Option<PathBuf>,
+    /// Frozen repo-atlas for this RSI run, including on resume.
+    pub control_bin_dir: Option<PathBuf>,
     pub args: &'a RunArgs,
     pub submodules: &'a [String],
     /// the atlas is of a C or C++ repository: cmake and ctest in place of cargo
@@ -242,6 +249,17 @@ impl Gate<'_> {
         c.current_dir(self.wt);
         if let Some(dir) = &self.target_dir {
             c.env("CARGO_TARGET_DIR", dir);
+        }
+        if let Some(dir) = &self.control_bin_dir {
+            let path = env::var_os("PATH").unwrap_or_default();
+            let paths = std::iter::once(dir.clone()).chain(env::split_paths(&path));
+            c.env(
+                "PATH",
+                env::join_paths(paths).expect("control-bin must fit in PATH"),
+            );
+            // cmd.exe otherwise searches the candidate worktree before PATH.
+            #[cfg(windows)]
+            c.env("NoDefaultCurrentDirectoryInExePath", "1");
         }
         c
     }
@@ -508,10 +526,537 @@ impl Gate<'_> {
 
 pub const NO_BENCH: &str = "--mode perf needs --bench-bin or --bench-cmd (C and C++: or --gbench)";
 
+fn clear_scratch(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("remove {}: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn find_control_bin(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let name = format!("repo-atlas{}", env::consts::EXE_SUFFIX);
+    env::split_paths(path).find_map(|dir| {
+        let bin = dir.join(&name);
+        let meta = bin.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        // Unix npm shims have the same name and break when copied away from node_modules.
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            let mut magic = [0; 2];
+            fs::File::open(&bin).ok()?.read_exact(&mut magic).ok()?;
+            if meta.permissions().mode() & 0o111 == 0 || &magic == b"#!" {
+                return None;
+            }
+        }
+        Some(bin)
+    })
+}
+
+impl Gate<'_> {
+    pub fn control_bin_exe(state: &Path) -> PathBuf {
+        state
+            .join("control-bin")
+            .join(format!("repo-atlas{}", env::consts::EXE_SUFFIX))
+    }
+
+    pub fn freeze_control_bin(state: &Path, control_bin: Option<&Path>) -> Result<PathBuf, String> {
+        let dest = Self::control_bin_exe(state);
+        let dir = state.join("control-bin");
+        env::join_paths([&dir]).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let source = match control_bin {
+            Some(bin) => bin.to_owned(),
+            None => env::var_os("PATH").as_deref().and_then(find_control_bin)
+                .ok_or("native repo-atlas not found on PATH, pass --control-bin with the native executable")?,
+        };
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        fs::copy(&source, &dest)
+            .map_err(|e| format!("copy {} to {}: {e}", source.display(), dest.display()))?;
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&dest)
+                .map_err(|e| e.to_string())?
+                .permissions()
+                .mode();
+            fs::set_permissions(&dest, fs::Permissions::from_mode(mode | 0o100))
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+        }
+        Ok(dir)
+    }
+
+    pub fn build_rsi_release(&self, build: &Build) -> Result<PathBuf, String> {
+        if let Some(cmd) = &build.build_cmd {
+            run(&mut self.at(shell(cmd)))?;
+        } else {
+            run(&mut self.cargo(&["build", "--release", "--bin", &build.release_bin]))?;
+        }
+        let bin = config::resolve_release_bin(self.wt, self.target_dir.as_deref(), build);
+        if !bin.is_file() {
+            return Err(format!("release build did not create {}", bin.display()));
+        }
+        Ok(bin)
+    }
+
+    pub fn staged_diff_shortstat(&self) -> Result<String, String> {
+        Ok(self
+            .git(&["diff", "--cached", "--shortstat"])?
+            .trim()
+            .to_owned())
+    }
+
+    fn render(
+        &self,
+        cmd: &str,
+        corpus: &Path,
+        bin: &Path,
+        profile_bin: &Path,
+        out: &Path,
+    ) -> String {
+        config::render_template(
+            cmd,
+            &config::TemplateVars {
+                bin,
+                profile_bin,
+                out,
+                corpus,
+                worktree: self.wt,
+                state: self.state,
+                target_dir: self
+                    .target_dir
+                    .as_deref()
+                    .unwrap_or(&self.wt.join("target")),
+            },
+        )
+    }
+
+    fn capture(
+        &self,
+        w: &Workload,
+        corpus: &Path,
+        bin: &Path,
+        profile_bin: &Path,
+        out: &Path,
+    ) -> Result<Vec<u8>, String> {
+        let cmd = self.render(&w.cmd, corpus, bin, profile_bin, out);
+        let file = (w.oracle == Oracle::FileEqual).then_some(out);
+        if file.is_none() && w.cmd.contains("{out}") {
+            clear_scratch(out)?;
+        }
+        measure::run_oracle_capture(self.wt, &cmd, file, self.control_bin_dir.as_deref())
+            .map_err(|e| format!("{}: {e}", w.name))
+    }
+
+    pub fn capture_rsi_baselines(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        bin: &Path,
+    ) -> Result<(), String> {
+        let baseline = self.state.join("baseline");
+        let scratch = self.state.join("scratch");
+        for dir in [&baseline, &scratch] {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let profile = config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
+        for w in &cfg.workloads {
+            let out = scratch.join(format!("baseline-{}.out", w.name));
+            let bytes = self.capture(w, corpus, bin, &profile, &out)?;
+            let golden = baseline.join(format!("{}.out", w.name));
+            fs::write(&golden, bytes).map_err(|e| format!("{}: {e}", golden.display()))?;
+        }
+        Ok(())
+    }
+
+    /// An oracle or execution error aborts the stage. A Pareto rejection retains the measurements for the log.
+    pub fn verify_rsi_stage2(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        before_bin: &Path,
+        after_bin: &Path,
+    ) -> Result<(Vec<WorkloadBench>, Result<(), String>), String> {
+        let objective = match cfg.target.objective {
+            Objective::Runtime => MeasureObjective::Runtime,
+            Objective::Memory => MeasureObjective::Memory,
+            Objective::Pareto => MeasureObjective::Pareto,
+        };
+        let require_rss = objective != MeasureObjective::Runtime;
+        if cfg!(windows) && require_rss {
+            return Err("peak RSS requires Linux/macOS or WSL2".into());
+        }
+        let scratch = self.state.join("scratch");
+        fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        let profile = config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
+        // Check every golden output before starting even the first warmup.
+        for w in &cfg.workloads {
+            let golden = self.state.join("baseline").join(format!("{}.out", w.name));
+            let expected = fs::read(&golden).map_err(|e| format!("{}: {e}", golden.display()))?;
+            let out = scratch.join(format!("oracle-{}.out", w.name));
+            let actual = self.capture(w, corpus, after_bin, &profile, &out)?;
+            measure::compare_oracle_bytes(&w.name, &expected, &actual)?;
+        }
+
+        let g = &cfg.gate;
+        let metric = match g.time_metric {
+            TimeMetric::Instructions => MeasureTimeMetric::Instructions,
+            TimeMetric::Wall => MeasureTimeMetric::Wall,
+        };
+        let json = scratch.join("hf.json");
+        let mut benches = Vec::new();
+        for w in &cfg.workloads {
+            let out = scratch.join(format!("bench-{}.out", w.name));
+            let file =
+                (w.oracle == Oracle::FileEqual || w.cmd.contains("{out}")).then_some(out.as_path());
+            let [before, after] =
+                [before_bin, after_bin].map(|bin| self.render(&w.cmd, corpus, bin, &profile, &out));
+            let run_one = |is_after| {
+                let cmd = if is_after { &after } else { &before };
+                measure::run_once_hyperfine(
+                    self.wt,
+                    &json,
+                    cmd,
+                    file,
+                    self.control_bin_dir.as_deref(),
+                )
+            };
+            benches.push(measure::measure_pairs(
+                &w.name,
+                metric,
+                g.ab_pairs,
+                require_rss,
+                run_one,
+            )?);
+        }
+        let thresholds = ParetoThresholds {
+            min_speedup_pct: g.min_speedup_pct,
+            min_rss_reduction_pct: g.min_rss_reduction_pct,
+            max_rss_regression_pct: g.max_rss_regression_pct,
+            max_speed_regression_pct: g.max_speed_regression_pct,
+        };
+        let verdict = measure::pareto_verdict(objective, &thresholds, &benches);
+        Ok((benches, verdict))
+    }
+
+    pub fn run_rsi_profile(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        release_bin: &Path,
+    ) -> Result<bool, String> {
+        let p = &cfg.profile;
+        if p.cpu_cmd.is_none() && p.mem_cmd.is_none() {
+            return Ok(false);
+        }
+        let profile_bin =
+            config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
+        if let Some(cmd) = &cfg.build.profile_build_cmd {
+            run(&mut self.at(shell(cmd)))?;
+            if !profile_bin.is_file() {
+                return Err(format!(
+                    "profile build did not create {}",
+                    profile_bin.display()
+                ));
+            }
+        }
+        let scratch = self.state.join("scratch");
+        fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        let tmp = scratch.join("metrics.next.json");
+        clear_scratch(&tmp)?;
+        let mut merge = false;
+        for (label, cmd) in [("cpu", &p.cpu_cmd), ("mem", &p.mem_cmd)] {
+            let Some(cmd) = cmd else { continue };
+            let raw = scratch.join(format!("profile-{label}.out"));
+            clear_scratch(&raw)?;
+            let rendered = self.render(cmd, corpus, release_bin, &profile_bin, &raw);
+            run(&mut self.at(shell(&rendered)))?;
+            if !raw.is_file() {
+                return Err(format!("{label} profile did not create {}", raw.display()));
+            }
+
+            let mut ingest = Command::new("repo-atlas");
+            ingest
+                .arg("ingest-profile")
+                .arg(self.state.join("base.json"))
+                .arg("--input")
+                .arg(&raw);
+            for prefix in &p.strip_prefix {
+                ingest.arg("--strip-prefix").arg(prefix);
+            }
+            if merge {
+                ingest.arg("--merge").arg(&tmp);
+            }
+            ingest.arg("--out").arg(&tmp);
+            run(&mut self.at(ingest))?;
+            merge = true;
+        }
+        let head = self.git(&["rev-parse", "HEAD"])?;
+        fs::rename(&tmp, self.state.join("metrics.json"))
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        fs::write(self.state.join("metrics.head"), head.trim())
+            .map_err(|e| format!("metrics.head: {e}"))?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixture::{atlas, run_args, temp};
+
+    fn test_gate<'a>(dir: &'a Path, args: &'a RunArgs) -> Gate<'a> {
+        Gate {
+            wt: dir,
+            state: dir,
+            control_bin_dir: None,
+            target_dir: None,
+            args,
+            submodules: &[],
+            cpp: false,
+        }
+    }
+
+    fn runtime_config() -> Config {
+        toml::from_str(
+            r#"
+            version = 1
+            [target]
+            objective = "runtime"
+            [build]
+            release_bin = "app"
+            [gate]
+            ab_pairs = 6
+            [[workloads]]
+            name = "stdout"
+            cmd = "echo fixed"
+            oracle = "stdout-equal"
+            [[workloads]]
+            name = "file"
+            cmd = 'echo data > "{out}"'
+            oracle = "file-equal"
+        "#,
+        )
+        .unwrap()
+    }
+
+    // A native executable lets Command exercise the same PATH lookup on Windows and Unix.
+    fn mock_tool(dir: &Path, name: &str, source: &str) -> PathBuf {
+        let bin = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+        fs::write(dir.join("mock.rs"), source).unwrap();
+        run(Command::new("rustc")
+            .current_dir(dir)
+            .args(["mock.rs", "-o"])
+            .arg(&bin))
+        .unwrap();
+        bin
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn path_lookup_skips_npm_shims() {
+        let dir = temp("npm-shim");
+        let shim = dir.join("repo-atlas");
+        fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_control_bin(dir.as_os_str()), None);
+        let native = Gate::freeze_control_bin(&dir, Some(Path::new("/bin/sh"))).unwrap();
+        let path = env::join_paths([&dir, &native]).unwrap();
+        assert_eq!(find_control_bin(&path), Some(Gate::control_bin_exe(&dir)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn control_copy_is_independent_and_first_on_child_path() {
+        let dir = temp("freeze");
+        let args = run_args(&[]);
+        let mut gate = test_gate(&dir, &args);
+        let source = dir.join("original");
+        fs::write(&source, "original").unwrap();
+        let control = Gate::freeze_control_bin(&dir, Some(&source)).unwrap();
+        fs::write(source, "changed").unwrap();
+        let exe = Gate::control_bin_exe(&dir);
+        assert_eq!(fs::read(&exe).unwrap(), b"original");
+        #[cfg(unix)]
+        {
+            assert_ne!(fs::metadata(&exe).unwrap().permissions().mode() & 0o100, 0);
+        }
+        gate.control_bin_dir = Some(control.clone());
+        let cmd = gate.at(shell("echo test"));
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .unwrap()
+            .1
+            .unwrap();
+        let mut paths = env::split_paths(path);
+        assert_eq!(paths.next(), Some(control));
+        assert!(paths.eq(env::split_paths(&env::var_os("PATH").unwrap())));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stage2_checks_every_golden_before_timing_and_rejects_stale_files() {
+        let dir = temp("golden");
+        let args = run_args(&[]);
+        let gate = test_gate(&dir, &args);
+        let mut cfg = runtime_config();
+        let before = dir.join("before");
+        let after = dir.join("after");
+        cfg.workloads[1].cmd = if cfg!(windows) {
+            r#"copy /b "{bin}" "{out}""#
+        } else {
+            r#"cp "{bin}" "{out}""#
+        }
+        .into();
+        fs::write(&before, [0xff, 0xfe]).unwrap();
+        fs::write(&after, [0xff, 0xfd]).unwrap();
+        gate.capture_rsi_baselines(&cfg, &dir, &before).unwrap();
+        let golden = dir.join("baseline/file.out");
+        assert_eq!(fs::read(&golden).unwrap(), [0xff, 0xfe]);
+        let verify = |cfg: &Config| {
+            gate.verify_rsi_stage2(cfg, &dir, &before, &after)
+                .unwrap_err()
+        };
+        assert_eq!(
+            verify(&cfg),
+            "file: expected 2 bytes, got 2 bytes, first difference at byte offset 1"
+        );
+        let stale = dir.join("scratch/oracle-file.out");
+        fs::copy(&golden, &stale).unwrap();
+        cfg.workloads[1].cmd = "echo skipped {out}".into();
+        assert!(verify(&cfg).contains("did not create"));
+        assert!(!stale.exists());
+        assert_eq!(fs::read(golden).unwrap(), [0xff, 0xfe]);
+        if cfg!(windows) {
+            for objective in [Objective::Memory, Objective::Pareto] {
+                cfg.target.objective = objective;
+                assert!(verify(&cfg).contains("peak RSS requires Linux/macOS or WSL2"));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn matching_oracle_runs_pairs_and_keeps_benches_on_pareto_rejection() {
+        let dir = temp("pairs");
+        let args = run_args(&[]);
+        let mut gate = test_gate(&dir, &args);
+        let mut cfg = runtime_config();
+        cfg.workloads.remove(0);
+        cfg.workloads[0].cmd = r#"echo data > "{out}" && echo {bin}"#.into();
+        let tools = dir.join("control-bin");
+        fs::create_dir(&tools).unwrap();
+        mock_tool(
+            &tools,
+            "hyperfine",
+            r##"
+            fn main() {
+                let args: Vec<_> = std::env::args().collect();
+                let json = r#"{"results":[{"measurements":[{"time_wall_clock":{"value":2}}]}]}"#;
+                let after = args[8].ends_with("after");
+                std::fs::write(&args[7], if after {json.replace('2', "1")} else {json.into()}).unwrap();
+            }
+        "##,
+        );
+        gate.control_bin_dir = Some(tools);
+        let before = dir.join("before");
+        let after = dir.join("after");
+        gate.capture_rsi_baselines(&cfg, &dir, &before).unwrap();
+        for min in [5.0, 60.0] {
+            cfg.gate.min_speedup_pct = min;
+            let (benches, verdict) = gate.verify_rsi_stage2(&cfg, &dir, &before, &after).unwrap();
+            assert_eq!(benches[0].pairs, 6);
+            assert_eq!(benches[0].speedup_pct, 50.0);
+            assert_eq!(verdict.is_ok(), min == 5.0);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_merges_fresh_outputs_and_records_only_a_successful_head() {
+        let dir = temp("profile");
+        let args = run_args(&[]);
+        let mut gate = test_gate(&dir, &args);
+        let mut cfg = runtime_config();
+        gate.git(&["init", "-q"]).unwrap();
+        gate.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.org",
+            "commit",
+            "-qm",
+            "base",
+            "--allow-empty",
+        ])
+        .unwrap();
+        assert!(!gate.run_rsi_profile(&cfg, &dir, &dir).unwrap());
+        cfg.build.build_cmd = Some("echo built > app".into());
+        let release = gate.build_rsi_release(&cfg.build).unwrap();
+        let scratch = dir.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join("profile-cpu.out"), "stale").unwrap();
+        cfg.profile.cpu_cmd = Some("echo skip".into());
+        let error = gate.run_rsi_profile(&cfg, &dir, &release).unwrap_err();
+        assert!(error.contains("cpu profile did not create"), "{error}");
+        assert!(!dir.join("metrics.head").exists());
+
+        let mock = mock_tool(
+            &dir,
+            "control",
+            r#"
+            fn main() {
+                let a: Vec<_> = std::env::args().collect();
+                assert_eq!(a[1], "ingest-profile");
+                assert!(a[2].ends_with("base.json"));
+                assert_eq!(a[3], "--input");
+                assert_eq!(a[5..7], ["--strip-prefix", "src root"]);
+                let raw = std::fs::read_to_string(&a[4]).unwrap();
+                let out = a.last().unwrap();
+                let mut data = String::new();
+                if raw.trim() == "mem" {
+                    assert_eq!(a[7], "--merge");
+                    assert_eq!(&a[8], out);
+                    data = std::fs::read_to_string(out).unwrap();
+                } else {
+                    assert_eq!(a[7], "--out");
+                    assert!(!std::path::Path::new(out).exists());
+                }
+                data.push_str(raw.trim());
+                std::fs::write(out, data).unwrap();
+            }
+        "#,
+        );
+        gate.control_bin_dir = Some(Gate::freeze_control_bin(&dir, Some(&mock)).unwrap());
+        gate.target_dir = Some(scratch.clone());
+        cfg.build.profile_bin = Some("{target_dir}/profiler".into());
+        cfg.build.profile_build_cmd = Some(
+            if cfg!(windows) {
+                r#"echo built > "%CARGO_TARGET_DIR%\profiler""#
+            } else {
+                r#"echo built > "$CARGO_TARGET_DIR/profiler""#
+            }
+            .into(),
+        );
+        cfg.profile.cpu_cmd = Some(r#"echo cpu > "{out}""#.into());
+        cfg.profile.mem_cmd = Some(r#"echo mem > "{out}""#.into());
+        cfg.profile.strip_prefix.push("src root".into());
+        fs::write(scratch.join("metrics.next.json"), "stale").unwrap();
+        fs::write(dir.join("metrics.json"), "old").unwrap();
+        assert!(gate.run_rsi_profile(&cfg, &dir, &release).unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.join("metrics.json")).unwrap(),
+            "cpumem"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("metrics.head")).unwrap(),
+            gate.git(&["rev-parse", "HEAD"]).unwrap().trim()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn stage0_refuses_changes_and_new_files_under_a_readonly_prefix() {
@@ -525,6 +1070,7 @@ mod tests {
         let gate = Gate {
             wt: &dir,
             state: &dir,
+            control_bin_dir: None,
             target_dir: None,
             args: &args,
             submodules: &[],
@@ -535,6 +1081,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/한글.rs"), "").unwrap();
         gate.changed_paths().unwrap();
+        let stat = gate.staged_diff_shortstat().unwrap();
+        assert!(!stat.is_empty() && stat.trim() == stat && stat.lines().count() == 1);
         // a file git does not track yet
         std::fs::create_dir_all(dir.join("benches")).unwrap();
         std::fs::write(dir.join("benches/new.rs"), "").unwrap();

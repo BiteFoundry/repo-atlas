@@ -8,5 +8,7 @@ mod cpp;
 mod perf;
 #[path = "e2e/ratchet.rs"]
 mod ratchet;
+#[path = "e2e/rsi.rs"]
+mod rsi;
 #[path = "e2e/workspace.rs"]
 mod workspace;

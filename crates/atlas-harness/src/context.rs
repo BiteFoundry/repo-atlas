@@ -1,7 +1,7 @@
 //! One candidate's context pack: what the agent needs to know about the function, as Markdown.
 
 use crate::cpp;
-use crate::triage::Candidate;
+use crate::triage::{Candidate, metric};
 use anyhow::Context as _;
 use atlas_engine::{
     Engine, ImpactOptions, ImpactResult, MetricsSidecar, StaticMetrics, TestMatch, View,
@@ -31,6 +31,16 @@ pub fn pack(
     cand: &Candidate,
     sidecar: Option<&MetricsSidecar>,
 ) -> anyhow::Result<Option<Pack>> {
+    pack_with_ledger(atlas, root, cand, sidecar, "")
+}
+
+pub fn pack_with_ledger(
+    atlas: &Atlas,
+    root: &Path,
+    cand: &Candidate,
+    sidecar: Option<&MetricsSidecar>,
+    ledger_section: &str,
+) -> anyhow::Result<Option<Pack>> {
     let engine = Engine::new(atlas)?;
     let view = engine.view(0);
     let functions = &view.snapshot.functions;
@@ -59,6 +69,9 @@ pub fn pack(
     }
     writeln!(out)?;
     out.push_str(&cpp::refs_section(atlas, id));
+    if !ledger_section.is_empty() {
+        writeln!(out, "{}\n", ledger_section.trim_end())?;
+    }
     writeln!(out, "## Source of callers and callees\n")?;
     for g in near {
         let source = slice(root, g)?;
@@ -124,13 +137,35 @@ fn header(
         "- metrics: lines={}, cyclomatic={}, loopDepth={}, fanIn={}, fanOut={}",
         m.lines, m.cyclomatic, m.loop_depth, m.fan_in, m.fan_out
     )?;
-    let profile =
-        sidecar.and_then(|s| (s.profile.get(id)).or_else(|| s.profile.get(f.symbol.as_deref()?)));
+    let profile = sidecar
+        .filter(|s| s.profile_source.as_deref() != Some("dhat") || s.memory.is_empty())
+        .and_then(|s| metric(&s.profile, f));
     if let Some(p) = profile {
         let total = p
             .total_pct
             .map_or(String::new(), |t| format!(", total {t}%"));
         writeln!(out, "- profile: self {}%{total}", p.self_pct)?;
+    }
+    if let Some(m) = sidecar.and_then(|s| metric(&s.memory, f)) {
+        let mb = |bytes: u64| bytes as f64 / 1_000_000.0;
+        out.push_str("- memory: ");
+        if let Some(bytes) = m.peak_live_bytes {
+            out.push_str("peak live ");
+            if let Some(p) = m.peak_live_pct {
+                write!(out, "{p:.1}% ")?;
+            }
+            write!(out, "({:.1} MB), ", mb(bytes))?;
+        }
+        write!(
+            out,
+            "total alloc {:.1}% ({:.1} MB)",
+            m.alloc_pct,
+            mb(m.alloc_bytes)
+        )?;
+        if let Some(blocks) = m.blocks {
+            write!(out, ", blocks {blocks}")?;
+        }
+        writeln!(out)?;
     }
     let commands: Vec<&str> = imp.commands.iter().map(|c| c.id.as_str()).collect();
     writeln!(
@@ -282,6 +317,58 @@ mod tests {
         a.refs.as_mut().unwrap().by_fn.remove("bump");
         let p = pack(&a, &dir, &candidate("bump"), None).unwrap().unwrap();
         assert!(!p.text.contains("## Symbols it references"), "{}", p.text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dhat_memory_and_ledger_precede_neighbour_source_within_the_pack_budget() {
+        let dir = temp("context-ledger");
+        let big = format!("fn big() {{ {} }}", "x();".repeat(8000));
+        let small = "fn small() { big() }";
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), format!("{small}\n{big}\n")).unwrap();
+        let mut a = atlas(
+            &[("small", 1, small), ("big", 2, &big)],
+            &[("small", "big", 0)],
+            &[],
+            &[],
+        );
+        a.base.functions[0].symbol = Some("symbol".into());
+        let mut s = MetricsSidecar::from_json(r#"{"schema":"repo-atlas-metrics/1","profileSource":"dhat",
+            "profile":{"small":{"selfPct":27.1}},
+            "memory":{"symbol":{"peakLiveBytes":48200000,"peakLivePct":31.4,"allocBytes":412000000,"allocPct":27.1,"blocks":120400}}}"#).unwrap();
+        let cand = candidate("small");
+        let ledger = format!(
+            "## Previous experiments in this run\n\n{}",
+            "- attempt\n".repeat(300)
+        );
+        let text = pack_with_ledger(&a, &dir, &cand, Some(&s), &ledger)
+            .unwrap()
+            .unwrap()
+            .text;
+        assert!(text.contains(
+            "- memory: peak live 31.4% (48.2 MB), total alloc 27.1% (412.0 MB), blocks 120400"
+        ));
+        assert!(!text.contains("- profile:"));
+        assert!(text.contains(&format!("{ledger}\n## Source of callers and callees")));
+        assert!(text.len() <= CONTEXT_MAX_BYTES && !text.contains("### big ("));
+        let m = s.memory.get_mut("symbol").unwrap();
+        m.peak_live_bytes = None;
+        m.peak_live_pct = None;
+        s.profile_source = Some("perf".into());
+        let text = pack(&a, &dir, &cand, Some(&s)).unwrap().unwrap().text;
+        assert!(text.contains("- memory: total alloc 27.1%"));
+        assert!(text.contains("- profile: self 27.1%"));
+        assert!(text.contains("### big ("));
+        s.profile_source = Some("dhat".into());
+        s.memory.clear();
+        assert!(
+            pack(&a, &dir, &cand, Some(&s))
+                .unwrap()
+                .unwrap()
+                .text
+                .contains("- profile: self 27.1%")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

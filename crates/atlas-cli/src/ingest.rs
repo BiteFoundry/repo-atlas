@@ -7,7 +7,7 @@ use crate::Failure;
 use anyhow::{Context, anyhow};
 use atlas_engine::{
     COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
-    METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
+    METRICS_SCHEMA, MemoryMetric, MetricsIngestStats, MetricsSidecar, ProfileMetric,
 };
 use atlas_model::{Atlas, schema::Function};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -220,7 +220,7 @@ fn merge_profile(sidecar: &mut MetricsSidecar, rows: Vec<Row<'_>>) -> MetricsIng
 
 /// Share per atlas function, from `perf report --stdio`, folded stacks (`a;b;c count`), a
 /// `dhat-heap.json` (share of the bytes allocated) or the generic JSON, into the metrics sidecar;
-/// a `--merge` file keeps its history part.
+/// a `--merge` file keeps its history and the other profile channel.
 pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
     let atlas = crate::read_checked(&args.atlas)?;
     let mut sidecar = load_metrics(args.merge.as_deref())?;
@@ -234,8 +234,13 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
             let rows = text.lines().filter_map(perf_row);
             (rows.map(row).collect(), HashMap::new())
         }
-        "folded" => stack_rows(&ix, strip, text.lines().filter_map(folded_row), false),
-        "dhat" => stack_rows(&ix, strip, dhat_stacks(&text)?.into_iter(), true),
+        "folded" => stack_rows(&ix, strip, text.lines().filter_map(folded_row)),
+        "dhat" => {
+            merge_dhat(&mut sidecar, &ix, strip, &text)?;
+            let summary = json!({"source": format, "functions": sidecar.memory.len(),
+                                 "stats": sidecar.memory_stats});
+            return finish(&args.out, &sidecar, summary);
+        }
         _ => {
             let row = |e: ProfileEntry| (ix.find(&e.at, strip), e.at.label(), e.metric);
             let rows = json_list(&text, "entries")?.into_iter();
@@ -433,7 +438,12 @@ fn folded_row(line: &str) -> Option<Stack> {
 
 /// The allocation points of a `dhat-heap.json`: `pps` with the bytes (`tb`), the blocks (`tbk`)
 /// and the frames (`fs`, innermost first, into `ftbl`), each frame `0x…: name (file:line:col)`.
-fn dhat_stacks(text: &str) -> anyhow::Result<Vec<Stack>> {
+fn merge_dhat(
+    sidecar: &mut MetricsSidecar,
+    ix: &AtlasIndex<'_>,
+    strip: &[String],
+    text: &str,
+) -> anyhow::Result<()> {
     #[derive(Deserialize)]
     struct Dhat {
         pps: Vec<Point>,
@@ -441,12 +451,21 @@ fn dhat_stacks(text: &str) -> anyhow::Result<Vec<Stack>> {
     }
     #[derive(Deserialize)]
     struct Point {
-        tb: f64,
+        tb: u64,
         tbk: u64,
+        #[serde(default)]
+        gb: Option<u64>,
         fs: Vec<usize>,
     }
+    #[derive(Default)]
+    struct Bytes {
+        own: u128,
+        inclusive: u128,
+        live: u128,
+        blocks: Option<u128>,
+    }
     let doc: Dhat = serde_json::from_str(text).context("dhat JSON 형식 오류")?;
-    let frame = |&k: &usize| {
+    let frame = |k: usize| {
         let raw = doc.ftbl.get(k).map_or("", String::as_str);
         let named = raw.split_once(": ").map_or(raw, |(_, named)| named);
         let (name, place) = named.rsplit_once(" (").unwrap_or((named, ""));
@@ -459,19 +478,88 @@ fn dhat_stacks(text: &str) -> anyhow::Result<Vec<Stack>> {
             ..Locator::default()
         }
     };
-    let stack = |p: Point| (p.fs.iter().rev().map(frame).collect(), p.tb, p.tbk);
-    Ok(doc.pps.into_iter().map(stack).collect())
+    // Resolve each table entry once. As with folded stacks, stats count distinct frame labels.
+    let mut resolved = HashMap::new();
+    let mut labels = BTreeMap::new();
+    let mut sums: BTreeMap<&str, Bytes> = BTreeMap::new();
+    let mut allocated = 0u128;
+    let mut peak = None;
+    for p in doc.pps {
+        let bytes = u128::from(p.tb);
+        allocated += bytes;
+        if let Some(live) = p.gb {
+            *peak.get_or_insert(0u128) += u128::from(live);
+        }
+        // Climb through unresolved frames. Recursion counts once towards the inclusive share.
+        let mut on = BTreeSet::new();
+        for k in p.fs {
+            let hit = resolved.entry(k).or_insert_with(|| {
+                let at = frame(k);
+                let f = ix.find_dhat(&at, strip);
+                labels.insert(at.label(), f.is_some());
+                f
+            });
+            let Some(f) = *hit else { continue };
+            let id = f.id.as_str();
+            if !on.insert(id) {
+                continue;
+            }
+            let sum = sums.entry(id).or_default();
+            sum.inclusive += bytes;
+            if on.len() == 1 {
+                sum.own += bytes;
+                sum.live += u128::from(p.gb.unwrap_or(0));
+                *sum.blocks.get_or_insert(0) += u128::from(p.tbk);
+            }
+        }
+    }
+    let mut stats = MetricsIngestStats::default();
+    for (label, mapped) in labels {
+        tally(&mut stats, mapped, || label);
+    }
+    let pct = |n: u128, total: u128| n as f64 / total.max(1) as f64 * 100.0;
+    let mirror = sidecar.profile.is_empty() || sidecar.profile_source.as_deref() == Some("dhat");
+    sidecar.memory.clear();
+    if mirror {
+        sidecar.profile.clear();
+        sidecar.profile_source = Some("dhat".into());
+        sidecar.profile_stats = Some(stats.clone());
+    }
+    for (id, sum) in sums {
+        let metric = MemoryMetric {
+            alloc_bytes: sum.own.try_into()?,
+            alloc_pct: pct(sum.own, allocated),
+            total_alloc_pct: Some(pct(sum.inclusive, allocated)),
+            peak_live_bytes: peak.map(|_| sum.live.try_into()).transpose()?,
+            peak_live_pct: peak.map(|total| pct(sum.live, total)),
+            blocks: sum.blocks.map(u64::try_from).transpose()?,
+            ambiguous: false,
+        };
+        if mirror {
+            sidecar.profile.insert(
+                id.into(),
+                ProfileMetric {
+                    self_pct: metric.alloc_pct,
+                    total_pct: metric.total_alloc_pct,
+                    samples: metric.blocks,
+                    ambiguous: false,
+                },
+            );
+        }
+        sidecar.memory.insert(id.into(), metric);
+    }
+    sidecar.memory_source = Some("dhat".into());
+    sidecar.memory_stats = Some(stats);
+    Ok(())
 }
 
 /// One row per different frame of the stacks, and each function's share of the stacks it is on
 /// anywhere (once per stack, however many of its frames and closures are there). A stack's own
-/// share and samples go to its innermost frame; with `climb`, to the innermost frame that is an
-/// atlas function, as the frames under an allocation are the standard library's.
+/// share and samples go to its innermost frame.
 fn stack_rows<'a>(
     ix: &AtlasIndex<'a>,
     strip: &[String],
     stacks: impl Iterator<Item = Stack>,
-    climb: bool,
 ) -> (Vec<Row<'a>>, HashMap<&'a str, f64>) {
     let stacks: Vec<Stack> = stacks.collect();
     let whole: f64 = stacks.iter().map(|s| s.1).sum();
@@ -483,7 +571,7 @@ fn stack_rows<'a>(
         for at in stack.iter().rev() {
             let found = || (ix.find(at, strip), ProfileMetric::default());
             let (fns, m) = frames.entry(at.label()).or_insert_with(found);
-            if own && !(climb && fns.is_empty()) {
+            if own {
                 m.self_pct += pct;
                 m.samples = Some(m.samples.unwrap_or(0) + samples);
                 own = false;
@@ -690,6 +778,46 @@ impl<'a> AtlasIndex<'a> {
                 .as_deref()
                 .map_or_else(Vec::new, |k| self.resolve(k)),
         }
+    }
+
+    /// dhat shortens paths to three components. Only a unique frame can own an allocation.
+    fn find_dhat(&self, at: &Locator, strip: &[String]) -> Option<&'a Function> {
+        fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        }
+
+        if let (Some(file), Some(line)) = (&at.file, at.line) {
+            let file = norm_path(file, strip);
+            let suffix = format!("/{file}");
+            let files = self
+                .by_file
+                .iter()
+                .filter(|(path, _)| **path == file || path.ends_with(&suffix));
+            if let Some((_, fns)) = unique(files)
+                && let Some(f) = unique(
+                    fns.iter()
+                        .copied()
+                        .filter(|f| f.line <= line && line <= f.end_line.unwrap_or(f.line)),
+                )
+            {
+                return Some(f);
+            }
+        }
+
+        let name = rust_function_name(at.function.as_deref()?);
+        if !name.contains("::") {
+            return None;
+        }
+        let by_id = self.by_id.get(name).copied();
+        let named = self
+            .by_name
+            .get(&skeleton(name))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|f| f.name == name && f.id != name);
+        unique(by_id.into_iter().chain(named))
     }
 
     /// The functions a key names: an id, a symbol, else a (demangled) name.

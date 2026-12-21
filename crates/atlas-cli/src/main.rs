@@ -29,9 +29,13 @@ use format::*;
 use run_build::{head_commit, load_config, run_build};
 use std::process::ExitCode;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "dhat-heap")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "dhat-heap"))]
+#[global_allocator]
+static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 fn run(cli: Cli) -> Result<ExitCode, Failure> {
     if matches!(cli.command, Command::CppWorker) {
@@ -126,6 +130,11 @@ fn run_data(command: Command, stdout: &mut impl std::io::Write) -> Result<(), Fa
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "dhat-heap"))]
+    let _profiler = dhat::Profiler::builder()
+        .file_name(std::env::var_os("ATLAS_DHAT_OUT").unwrap_or_else(|| "dhat-heap.json".into()))
+        .build();
+
     if let Some(status) = mir::wrapper_entry() {
         return status;
     }

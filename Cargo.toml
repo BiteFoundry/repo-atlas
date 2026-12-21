@@ -26,6 +26,7 @@ atlas-tui = { path = "crates/atlas-tui" }
 atlas-pack = { path = "crates/atlas-pack" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 indexmap = { version = "2.14", features = ["serde"] }
 sha2 = "0.11"
 regex = "1.13"
@@ -79,3 +80,8 @@ opt-level = 3
 opt-level = 3
 [profile.wasm.package.indexmap]
 opt-level = 3
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
