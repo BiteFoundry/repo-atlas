@@ -81,7 +81,7 @@ impl Slots {
     }
 
     fn reset(&mut self, main: &Gate, i: usize, sha: &str) -> Result<(PathBuf, PathBuf)> {
-        let wt = PathBuf::from(format!("{}-b{i}", main.wt.display()));
+        let wt = arm_wt(main, i);
         let state = main.state.join(format!("beam/b{i}"));
         fs::create_dir_all(&state)?;
         if !wt.exists() {
@@ -96,8 +96,10 @@ impl Slots {
             self.paths.push(wt.clone());
         }
         verify_owned_detached_worktree(&self.repo, &wt)?;
-        rollback(&arm(main, &wt, &state, i))?;
+        let gate = arm(main, &wt, &state, i);
+        rollback(&gate)?;
         git(&wt, &["checkout", "-q", "--detach", sha])?;
+        gate.ensure_submodules().map_err(Error::msg)?;
         fs::copy(main.state.join("base.json"), state.join("base.json"))?;
         Ok((wt, state))
     }
@@ -127,6 +129,24 @@ impl Drop for Slots {
             eprintln!("{e}");
         }
     }
+}
+
+fn arm_wt(main: &Gate, i: usize) -> PathBuf {
+    PathBuf::from(format!("{}-b{i}", main.wt.display()))
+}
+
+fn lex_norm(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            _ => out.push(component),
+        }
+    }
+    out
 }
 
 fn arm<'a>(main: &'a Gate, wt: &'a Path, state: &'a Path, i: usize) -> Gate<'a> {
@@ -391,6 +411,30 @@ impl Batch {
     ) -> Result<()> {
         let main = r.gate;
         let sha = head_sha(main)?;
+        let mut owners = std::collections::HashMap::new();
+        for id in &self.assigned {
+            let i = id["beam"].as_u64().context("missing beam")? as usize;
+            let wt = arm_wt(main, i);
+            let state = main.state.join(format!("beam/b{i}"));
+            let gate = arm(main, &wt, &state, i);
+            let mut paths = vec![gate.release_bin(&r.cfg.build)];
+            if main.cpp {
+                paths.extend([gate.resolved_build_dir(), gate.resolved_compile_commands()]);
+            }
+            for p in &self.passed {
+                if p.beam == i && !p.after_bin.as_os_str().is_empty() {
+                    paths.push(p.after_bin.clone());
+                }
+            }
+            for path in paths {
+                let path = lex_norm(&path);
+                ensure!(
+                    *owners.entry(path.clone()).or_insert(i) == i,
+                    "Beam arms share {}. Include {{target_dir}}, {{worktree}} or {{state}} in paths or use beam_width = 1",
+                    path.display()
+                );
+            }
+        }
         let mut active = Vec::new();
         for job in jobs {
             let i = job.id["beam"].as_u64().unwrap() as usize;
@@ -465,14 +509,15 @@ impl Batch {
                 let head = &p.head_json;
                 let after = &p.after_bin;
                 if head.is_file() && after.is_file() {
-                    publish(main, head, after)?;
+                    publish(main, head, after, &arm_wt(main, i))?;
                     *base = load_atlas(&main.state.join("base.json"))?;
                 } else {
+                    main.ensure_submodules().map_err(Error::msg)?;
+                    let bin = main.build_rsi_release(&r.cfg.build).map_err(Error::msg)?;
                     *base = main
                         .snapshot(&main.state.join("head.json"))
                         .map_err(Error::msg)?;
-                    let bin = main.build_rsi_release(&r.cfg.build).map_err(Error::msg)?;
-                    publish(main, &main.state.join("head.json"), &bin)?;
+                    publish(main, &main.state.join("head.json"), &bin, main.wt)?;
                 }
                 None
             } else if self.tournament {
@@ -503,6 +548,7 @@ impl Batch {
                             main,
                             &main.state.join("head.json"),
                             a.after_bin.as_ref().unwrap(),
+                            main.wt,
                         )?;
                         *base = b.head.unwrap();
                         None
@@ -528,6 +574,15 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_build_aliases_collide() {
+        let root = std::env::temp_dir();
+        assert_eq!(
+            lex_norm(&root.join("wt-b0/../build")),
+            lex_norm(&root.join("wt-b1/./../build"))
+        );
+    }
 
     #[test]
     fn ownership_requires_detached_registration_and_git_file() -> Result<()> {

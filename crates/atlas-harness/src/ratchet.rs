@@ -391,7 +391,6 @@ fn active_run(root: &Path, rows: &[Value]) -> anyhow::Result<String> {
             let state = root.join("runs").join(stamp.to_string());
             let wt = root.join(format!("wt-{stamp}"));
             if wt.join(".git").is_file()
-                && state.join("base.json").is_file()
                 && Gate::control_bin_exe(&state).is_file()
                 && (state.join("beam/batch.json").is_file()
                     || !rows.iter().any(|r| r["run"] == branch)
@@ -418,14 +417,40 @@ pub fn head_sha(gate: &Gate) -> anyhow::Result<String> {
         .into())
 }
 
-pub fn publish(gate: &Gate, head: &Path, after: &Path) -> anyhow::Result<()> {
+fn save_before(state: &Path, bin: &Path, source_wt: &Path) -> anyhow::Result<()> {
+    fs::copy(bin, config::before_bin(state))?;
+    fs::write(
+        state.join("before.wt"),
+        format!("{}\n", source_wt.display()),
+    )?;
+    Ok(())
+}
+
+pub fn publish(gate: &Gate, head: &Path, after: &Path, source_wt: &Path) -> anyhow::Result<()> {
     fs::copy(head, gate.run_state.join("base.json"))?;
-    fs::copy(after, config::before_bin(gate.run_state))?;
+    save_before(gate.run_state, after, source_wt)?;
     fs::write(gate.run_state.join("base.head"), head_sha(gate)?)?;
     Ok(())
 }
 
-pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
+fn cpp_language(cmd: &str) -> bool {
+    let mut words = cmd.split_whitespace();
+    while let Some(word) = words.next() {
+        let lang = if word == "--lang" {
+            words.next()
+        } else {
+            word.strip_prefix("--lang=")
+        };
+        if lang
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "c" | "cpp" | "c++" | "cxx"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     if cfg!(windows) && matches!(cfg.target.objective, Objective::Memory | Objective::Pareto) {
         anyhow::bail!("peak RSS requires Linux/macOS or WSL2");
     }
@@ -449,9 +474,7 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
     let before = config::before_bin(&state);
     let control = if a.resume {
         anyhow::ensure!(
-            wt.join(".git").is_file()
-                && base_file.is_file()
-                && Gate::control_bin_exe(&state).is_file(),
+            wt.join(".git").is_file() && Gate::control_bin_exe(&state).is_file(),
             NO_RESUME
         );
         for w in &cfg.workloads {
@@ -467,11 +490,9 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
         add_worktree(&repo, &branch, &wt)?;
         Gate::freeze_control_bin(&state, a.control_bin.as_deref()).map_err(Error::msg)?
     };
-    let submodules = submodule_paths(&wt)?;
-    a.queue.exclude_prefix.extend_from_slice(&submodules);
-    let mut gate = Gate {
+    let setup = Gate {
         control_bin_dir: Some(control),
-        submodules: &submodules,
+        submodules: &[],
         wt: &wt,
         run_state: &state,
         state: &state,
@@ -485,22 +506,74 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
     };
     if a.resume {
         // A missing worktree .git file would otherwise let reset/clean reach the parent repo.
-        let current = gate
+        let current = setup
             .git(&["branch", "--show-current"])
             .map_err(Error::msg)?;
         anyhow::ensure!(current.trim() == branch, NO_RESUME);
-        rollback(&gate)?;
+        rollback(&setup)?;
     }
-    let sha = head_sha(&gate)?;
+    let sha = head_sha(&setup)?;
     let marker = state.join("base.head");
-    let release = gate.build_rsi_release(&cfg.build).map_err(Error::msg)?;
-    fs::copy(release, &before)?;
-    let mut base = if a.resume {
-        if fs::read_to_string(&marker).is_ok_and(|s| s.trim() == sha) {
-            load_atlas(&base_file)?
+    let marker_matches = a.resume && fs::read_to_string(&marker).is_ok_and(|s| s.trim() == sha);
+    // An interrupted publish can leave a partial atlas for a different HEAD.
+    let saved = marker_matches.then(|| load_atlas(&base_file)).transpose()?;
+    let hint = saved.as_ref().map(cpp::is_cpp).or_else(|| {
+        if a.resume && base_file.is_file() {
+            load_atlas(&base_file).ok().as_ref().map(cpp::is_cpp)
         } else {
-            gate.snapshot(&base_file).map_err(Error::msg)?
+            None
         }
+    });
+    let cmake = wt.join("CMakeLists.txt").is_file();
+    let cdb = ["compile_commands.json", "build/compile_commands.json"]
+        .into_iter()
+        .find(|p| wt.join(p).is_file());
+    let cpp = if let Some(cpp) = hint {
+        cpp
+    } else if let Some(path) = &a.atlas {
+        cpp::is_cpp(&load_atlas(path)?)
+    } else {
+        cpp_language(&a.atlas_cmd)
+            || cfg.build.compile_commands.is_some()
+            || (!wt.join("Cargo.toml").is_file() && (cmake || cdb.is_some()))
+    };
+    let mut target_dir = setup.target_dir;
+    let control_bin_dir = setup.control_bin_dir;
+    let submodules = submodule_paths(&wt)?;
+    a.queue.exclude_prefix.extend_from_slice(&submodules);
+    if cpp {
+        target_dir = Some(
+            target_dir.map_or_else(|| state.join("target"), |p| p.join(format!("run-{stamp}"))),
+        );
+        if cfg.build.build_dir.is_none() {
+            if !cmake
+                && cfg.build.compile_commands.is_none()
+                && let Some(path) = cdb
+            {
+                a.compile_commands = Some(path.into());
+                cfg.build.build_dir = Some(a.build_dir.to_string_lossy().into_owned());
+            } else {
+                a.build_dir = config::CPP_BUILD_DIR.into();
+            }
+        }
+    }
+    let mut gate = Gate {
+        target_dir,
+        args: &a,
+        submodules: &submodules,
+        cpp,
+        wt: &wt,
+        state: &state,
+        run_state: &state,
+        control_bin_dir,
+    };
+    gate.ensure_submodules().map_err(Error::msg)?;
+    let release = gate.build_rsi_release(&cfg.build).map_err(Error::msg)?;
+    save_before(&state, &release, &wt)?;
+    let mut base = if let Some(base) = saved {
+        base
+    } else if a.resume {
+        gate.snapshot(&base_file).map_err(Error::msg)?
     } else {
         gate.capture_rsi_baselines(&cfg, &corpus, &before)
             .map_err(Error::msg)?;
@@ -839,7 +912,7 @@ impl RsiRound<'_> {
         };
         cand.file.clone_from(&r.file);
         let mut id = json!({"candidate":r.id,"kind":r.kind,"file":r.file,"fnHash":r.fn_hash});
-        let (task, history) = if cand.members.is_empty() {
+        let (mut task, history) = if cand.members.is_empty() {
             (
                 task_rsi(self.cfg, &cand, hint),
                 ledger::prompt_section(&self.rows, self.branch, &r.id, &r.file),
@@ -864,6 +937,9 @@ impl RsiRound<'_> {
                 ledger::prompt_section_for_cluster(&self.rows, self.branch, &ids, &files),
             )
         };
+        if self.gate.cpp {
+            task.push_str("Avoid C/C++ undefined behavior (out-of-bounds access, uninitialized reads, strict aliasing violations, memory leaks) and keep public header/ABI compatibility with callers.\n");
+        }
         // pack_with_ledger delegates clusters to pack_macro.
         let Some(pack) =
             pack_with_ledger(base, self.gate.wt, &cand, self.sidecar.as_ref(), &history)?
@@ -925,9 +1001,15 @@ impl RsiRound<'_> {
                 out.changed_loc = gate.check_changed_loc(limit)?;
                 gate.check_build()
             })?;
-            out.ran_all_tests = timed(&mut t.stage1, 1, || gate.stage1_rsi(base, &job.pack.tests))?;
+            out.ran_all_tests = timed(&mut t.stage1, 1, || {
+                gate.stage1_rsi(base, &job.pack.tests, Some(&cfg.build))
+            })?;
             let bin = timed(&mut t.stage2_build, 2, || {
-                gate.build_rsi_release(&cfg.build)
+                if gate.cpp {
+                    gate.verify_rsi_release(&cfg.build)
+                } else {
+                    gate.build_rsi_release(&cfg.build)
+                }
             })?;
             let oracle = timed(&mut t.stage2_oracle, 2, || {
                 gate.verify_rsi_stage2a_oracle(cfg, self.corpus, &bin)
@@ -967,7 +1049,7 @@ impl RsiRound<'_> {
                 verdict
             })?;
             timed(&mut t.stage3, 3, || {
-                gate.run_extra_check()?;
+                gate.run_extra_check(a.after_bin.as_deref())?;
                 let (head, violations) =
                     gate.stage3(base, &gate.state.join("head.json"), false, a.ran_all_tests)?;
                 out.violations = violations;
@@ -1081,6 +1163,7 @@ impl RsiRound<'_> {
                     gate,
                     &gate.state.join("head.json"),
                     a.after_bin.as_ref().unwrap(),
+                    gate.wt,
                 )?;
                 self.record(&job.id, &e, json!({"outcome":"commit","commit":sha}))?;
                 *base = b.head.unwrap();
@@ -1101,4 +1184,19 @@ pub fn commit_rsi(gate: &Gate, id: &Value, trailer: &str) -> anyhow::Result<Stri
     gate.git(&["commit", "-q", "-m", &message])
         .map_err(Error::msg)?;
     head_sha(gate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpp_language;
+
+    #[test]
+    fn c_family_atlas_flags() {
+        for arg in ["--lang c", "--lang=CPP", "--lang C++", "--lang=cXx"] {
+            assert!(cpp_language(&format!("repo-atlas build . {arg} --no-ir")));
+        }
+        for arg in ["--lang rust", "--lang=cuda", "--lang", "x--lang=c"] {
+            assert!(!cpp_language(arg));
+        }
+    }
 }

@@ -36,6 +36,16 @@ pub fn cmake(build_dir: &Path) -> [Command; 2] {
     [configure, build]
 }
 
+pub fn cmake_release(build_dir: &Path) -> [Command; 2] {
+    let [mut configure, build] = cmake(build_dir);
+    configure.arg("-DCMAKE_BUILD_TYPE=Release");
+    #[cfg(windows)]
+    if std::env::var_os("CMAKE_GENERATOR").is_none() {
+        configure.args(["-G", "Ninja"]);
+    }
+    [configure, build]
+}
+
 /// ctest for the selected tests, in the form of `Diff::ctest`: one `-R` of their names. No
 /// selection, or one too long for a command line, is every test.
 pub fn ctest(build_dir: &Path, tests: &[TestMatch]) -> (Command, bool) {
@@ -65,9 +75,10 @@ fn regex_escape(s: &str) -> String {
 }
 
 /// The shell command that writes the delta of the worktree (the current folder) against `base`.
-pub fn update(base: &Path, compile_commands: &Path, out: &Path) -> String {
+pub fn update(base: &Path, compile_commands: &Path, out: &Path, no_ir: bool) -> String {
+    let flags = if no_ir { " --no-ir" } else { "" };
     format!(
-        "repo-atlas update \"{}\" . --compile-commands \"{}\" --out \"{}\"",
+        "repo-atlas update \"{}\" . --compile-commands \"{}\"{flags} --out \"{}\"",
         base.display(),
         compile_commands.display(),
         out.display()
@@ -251,9 +262,27 @@ mod tests {
             update(
                 Path::new("base.json"),
                 &compile_commands(&run),
-                Path::new("delta.json")
+                Path::new("delta.json"),
+                false
             ),
             r#"repo-atlas update "base.json" . --compile-commands "cdb.json" --out "delta.json""#
+        );
+    }
+
+    #[test]
+    fn release_commands_and_no_ir() {
+        let [configure, build] = cmake_release(Path::new("out"));
+        let flags = args(&configure);
+        assert!(flags.contains(&"-DCMAKE_BUILD_TYPE=Release".to_owned()));
+        assert!(flags.contains(&"-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".to_owned()));
+        assert_eq!(
+            flags.windows(2).any(|w| w == ["-G", "Ninja"]),
+            cfg!(windows) && std::env::var_os("CMAKE_GENERATOR").is_none()
+        );
+        assert_eq!(args(&build), ["--build", "out"]);
+        assert_eq!(
+            update(Path::new("base"), Path::new("db"), Path::new("delta"), true),
+            r#"repo-atlas update "base" . --compile-commands "db" --no-ir --out "delta""#
         );
     }
 

@@ -249,6 +249,10 @@ impl RunArgs {
         self.max_attempts = cfg.target.max_attempts;
         self.min_speedup_pct = cfg.gate.min_speedup_pct;
         self.max_rss_pct = Some(cfg.gate.max_rss_regression_pct);
+        if let Some(dir) = &cfg.build.build_dir {
+            self.build_dir = dir.into();
+        }
+        self.compile_commands = cfg.build.compile_commands.as_ref().map(PathBuf::from);
         self.build_cmd.clone_from(&cfg.build.build_cmd);
         self.test_cmd.clone_from(&cfg.build.test_cmd);
         self.extra_check.clone_from(&cfg.build.extra_check);
@@ -438,6 +442,8 @@ exclude_prefix = ["vendor"]
 readonly_prefix = ["tests"]
 [build]
 release_bin = "tool"
+build_dir = "other"
+compile_commands = "other/cdb"
 atlas_cmd = "custom atlas"
 test_cmd = "custom test"
 build_cmd = "make"
@@ -465,6 +471,8 @@ oracle = "stdout-equal"
         assert_eq!(a.min_speedup_pct, 1.5);
         assert_eq!(a.max_rss_pct, Some(7.5));
         assert_eq!(a.atlas_cmd, "custom atlas");
+        assert_eq!(a.build_dir, Path::new("other"));
+        assert_eq!(a.compile_commands.unwrap(), Path::new("other/cdb"));
         assert_eq!(a.queue.exclude_prefix, ["vendor"]);
         assert_eq!(a.readonly_prefix, ["tests", "settings/rsi.toml"]);
         assert_eq!(a.test_cmd.as_deref(), Some("custom test"));
@@ -487,6 +495,10 @@ oracle = "stdout-equal"
                 "lib",
                 "--readonly-prefix",
                 "src",
+                "--build-dir",
+                "build",
+                "--compile-commands",
+                "mine.json",
                 "--atlas-cmd",
                 "repo-atlas build .",
                 "--test-cmd",
@@ -510,6 +522,8 @@ oracle = "stdout-equal"
         assert_eq!(cfg.target.exclude_prefix, ["lib"]);
         assert_eq!(cfg.target.readonly_prefix, ["src", "settings/rsi.toml"]);
         assert_eq!(cfg.build.atlas_cmd.as_deref(), Some("repo-atlas build ."));
+        assert_eq!(cfg.build.build_dir.as_deref(), Some("build"));
+        assert_eq!(cfg.build.compile_commands.as_deref(), Some("mine.json"));
         assert_eq!(cfg.build.test_cmd, None);
         assert_eq!(a.test_cmd, None);
         assert_eq!(cfg.build.build_cmd.as_deref(), Some("build"));
