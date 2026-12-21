@@ -5,12 +5,13 @@
 //! [`Gate::all_tests`], [`Gate::build_bin`] and [`Gate::snapshot`]; each has a branch for a C or C++
 //! repository ([`Gate::cpp`]), whose commands are in [`crate::cpp`].
 
-use crate::config::{self, Build, Config, Objective, Oracle, TimeMetric, Workload};
+use crate::config::{self, Build, ComplexityGate, Config, Objective, Oracle, TimeMetric, Workload};
 use crate::measure::{self, MeasureObjective, MeasureTimeMetric, ParetoThresholds, WorkloadBench};
 use crate::{RunArgs, cpp};
-use atlas_engine::{GraphDiffOptions, TestMatch, graph_diff};
+use atlas_engine::{Engine, GraphDiffOptions, TestMatch, compute_static_metrics, graph_diff};
 use atlas_model::Atlas;
-use atlas_model::schema::Test;
+use atlas_model::fx::FxHashMap;
+use atlas_model::schema::{Function, Test};
 use serde::Serialize;
 use serde_json::Value;
 #[cfg(unix)]
@@ -57,7 +58,9 @@ pub fn run(c: &mut Command) -> Result<String, String> {
 pub struct Gate<'a> {
     /// the worktree every command runs in
     pub wt: &'a Path,
-    /// the harness's folder, for the files it keeps between steps
+    /// Shared baselines, control binary, and metrics for this run.
+    pub run_state: &'a Path,
+    /// Writable arm directory, equal to run_state for sequential runs.
     pub state: &'a Path,
     /// `--target-dir` as an absolute path
     pub target_dir: Option<PathBuf>,
@@ -244,6 +247,86 @@ pub fn graph_gate(base: &Atlas, head: &Atlas, strict: bool) -> Result<Vec<Value>
     Ok(violations)
 }
 
+/// Match graph_diff's two tiers, retaining even unchanged hashes for line-count checks.
+fn base_matches(bf: &[Function], hf: &[Function]) -> Vec<Option<usize>> {
+    let mut of_base = vec![None; bf.len()];
+    let mut of_head = vec![None; hf.len()];
+    for same_crate in [true, false] {
+        let mut groups: FxHashMap<_, [Vec<usize>; 2]> = FxHashMap::default();
+        for (side, functions, pairs) in [(0, bf, &of_base), (1, hf, &of_head)] {
+            for (i, f) in functions.iter().enumerate() {
+                if pairs[i].is_some() || (!same_crate && f.symbol.is_none()) {
+                    continue;
+                }
+                let key = (
+                    f.symbol.as_ref().unwrap_or(&f.id),
+                    &f.file,
+                    same_crate.then_some(&f.krate),
+                );
+                groups.entry(key).or_default()[side].push(i);
+            }
+        }
+        for [bs, hs] in groups.values_mut() {
+            bs.sort_by_key(|&i| bf[i].line);
+            hs.sort_by_key(|&j| hf[j].line);
+            for (&i, &j) in bs.iter().zip(hs.iter()) {
+                (of_base[i], of_head[j]) = (Some(j), Some(i));
+            }
+        }
+    }
+
+    of_head
+}
+
+pub fn complexity_gate(base: &Atlas, head: &Atlas, limits: &ComplexityGate) -> Result<(), String> {
+    let metrics = |a: &Atlas| {
+        let engine = Engine::new(a).map_err(|e| e.to_string())?;
+        Ok::<_, String>(compute_static_metrics(a, &engine.view(0)).by_id)
+    };
+    let (before, after) = (metrics(base)?, metrics(head)?);
+    let (bf, hf) = (&base.base.functions, &head.base.functions);
+    let mut errors = Vec::new();
+    for (f, partner) in hf.iter().zip(base_matches(bf, hf)) {
+        let b = partner.map(|i| before[&bf[i].id]).unwrap_or_default();
+        let h = after[&f.id];
+        for (name, limit, old, new) in [
+            ("max_fn_lines", limits.max_fn_lines, b.lines, h.lines),
+            (
+                "max_fn_cyclomatic",
+                limits.max_fn_cyclomatic,
+                b.cyclomatic,
+                h.cyclomatic,
+            ),
+            (
+                "max_fn_nesting",
+                limits.max_fn_nesting,
+                b.max_nesting,
+                h.max_nesting,
+            ),
+        ] {
+            if let Some(max) = limit
+                && new > max
+                && new > old
+            {
+                let prior = if partner.is_some() {
+                    format!("was {old}")
+                } else {
+                    "new function".into()
+                };
+                errors.push(format!(
+                    "{}:{} {}: {new} exceeds {name} {max} ({prior})",
+                    f.file, f.line, f.id
+                ));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
 impl Gate<'_> {
     fn at(&self, mut c: Command) -> Command {
         c.current_dir(self.wt);
@@ -276,7 +359,7 @@ impl Gate<'_> {
         run(&mut self.at(c))
     }
 
-    fn check_build(&self) -> Result<(), String> {
+    pub fn check_build(&self) -> Result<(), String> {
         if let (true, Some(cmd)) = (self.cpp, &self.args.build_cmd) {
             return run(&mut self.at(shell(cmd))).map(drop);
         }
@@ -368,7 +451,7 @@ impl Gate<'_> {
         self.check_build()
     }
 
-    fn changed_paths(&self) -> Result<(), String> {
+    pub fn changed_paths(&self) -> Result<(), String> {
         if !self.submodules.is_empty() {
             let status = self.git(&[
                 "status",
@@ -408,18 +491,61 @@ impl Gate<'_> {
         Ok(())
     }
 
+    /// Count the changes staged by changed_paths. Binary files and pure renames add zero.
+    pub fn check_changed_loc(&self, limit: Option<usize>) -> Result<usize, String> {
+        let diff = self.git(&["diff", "--cached", "--numstat", "-M"])?;
+        let mut files = Vec::new();
+        let mut total = 0;
+        for line in diff.lines() {
+            let mut fields = line.splitn(3, '\t');
+            let count = |s: &str| s.parse::<usize>().unwrap_or(0);
+            if let (Some(add), Some(del), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            {
+                let loc = count(add) + count(del);
+                total += loc;
+                if loc > 0 {
+                    files.push((loc, path));
+                }
+            }
+        }
+        if let Some(max) = limit
+            && total > max
+        {
+            files.sort_by_key(|&(loc, _)| std::cmp::Reverse(loc));
+            let top = files
+                .iter()
+                .take(5)
+                .map(|(loc, path)| format!("{path} ({loc})"))
+                .collect::<Vec<_>>();
+            return Err(format!(
+                "{total} changed lines exceed limit {max}: {}",
+                top.join(", ")
+            ));
+        }
+        Ok(total)
+    }
+
     /// Stage 1: the tests that reach the function, then `--extra-check`.
     pub fn stage1(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<bool, String> {
-        let ran_all_tests = if let Some(cmd) = &self.args.test_cmd {
+        let ran_all_tests = self.stage1_rsi(atlas, tests)?;
+        self.run_extra_check()?;
+        Ok(ran_all_tests)
+    }
+
+    pub fn stage1_rsi(&self, atlas: &Atlas, tests: &[TestMatch]) -> Result<bool, String> {
+        if let Some(cmd) = &self.args.test_cmd {
             run(&mut self.at(shell(cmd)))?;
-            true
-        } else {
-            !tests.is_empty() && self.selected_tests(atlas, tests)?
-        };
+            return Ok(true);
+        }
+        Ok(!tests.is_empty() && self.selected_tests(atlas, tests)?)
+    }
+
+    pub fn run_extra_check(&self) -> Result<(), String> {
         if let Some(cmd) = &self.args.extra_check {
             run(&mut self.at(shell(cmd)))?;
         }
-        Ok(ran_all_tests)
+        Ok(())
     }
 
     /// What stage 2 will compare with: the built binary copied where the next build does not
@@ -656,7 +782,7 @@ impl Gate<'_> {
         corpus: &Path,
         bin: &Path,
     ) -> Result<(), String> {
-        let baseline = self.state.join("baseline");
+        let baseline = self.run_state.join("baseline");
         let scratch = self.state.join("scratch");
         for dir in [&baseline, &scratch] {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -672,7 +798,45 @@ impl Gate<'_> {
     }
 
     /// An oracle or execution error aborts the stage. A Pareto rejection retains the measurements for the log.
+    #[cfg(test)]
     pub fn verify_rsi_stage2(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        before_bin: &Path,
+        after_bin: &Path,
+    ) -> Result<(Vec<WorkloadBench>, Result<(), String>), String> {
+        if cfg!(windows) && cfg.target.objective != Objective::Runtime {
+            return Err("peak RSS requires Linux/macOS or WSL2".into());
+        }
+        self.verify_rsi_stage2a_oracle(cfg, corpus, after_bin)?;
+        self.verify_rsi_stage2b_bench(cfg, corpus, before_bin, after_bin)
+    }
+
+    pub fn verify_rsi_stage2a_oracle(
+        &self,
+        cfg: &Config,
+        corpus: &Path,
+        after_bin: &Path,
+    ) -> Result<(), String> {
+        let scratch = self.state.join("scratch");
+        fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        let profile = config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
+        // Check every golden output before starting even the first warmup.
+        for w in &cfg.workloads {
+            let golden = self
+                .run_state
+                .join("baseline")
+                .join(format!("{}.out", w.name));
+            let expected = fs::read(&golden).map_err(|e| format!("{}: {e}", golden.display()))?;
+            let out = scratch.join(format!("oracle-{}.out", w.name));
+            let actual = self.capture(w, corpus, after_bin, &profile, &out)?;
+            measure::compare_oracle_bytes(&w.name, &expected, &actual)?;
+        }
+        Ok(())
+    }
+
+    pub fn verify_rsi_stage2b_bench(
         &self,
         cfg: &Config,
         corpus: &Path,
@@ -685,21 +849,8 @@ impl Gate<'_> {
             Objective::Pareto => MeasureObjective::Pareto,
         };
         let require_rss = objective != MeasureObjective::Runtime;
-        if cfg!(windows) && require_rss {
-            return Err("peak RSS requires Linux/macOS or WSL2".into());
-        }
         let scratch = self.state.join("scratch");
-        fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
         let profile = config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
-        // Check every golden output before starting even the first warmup.
-        for w in &cfg.workloads {
-            let golden = self.state.join("baseline").join(format!("{}.out", w.name));
-            let expected = fs::read(&golden).map_err(|e| format!("{}: {e}", golden.display()))?;
-            let out = scratch.join(format!("oracle-{}.out", w.name));
-            let actual = self.capture(w, corpus, after_bin, &profile, &out)?;
-            measure::compare_oracle_bytes(&w.name, &expected, &actual)?;
-        }
-
         let g = &cfg.gate;
         let metric = match g.time_metric {
             TimeMetric::Instructions => MeasureTimeMetric::Instructions,
@@ -748,41 +899,59 @@ impl Gate<'_> {
         release_bin: &Path,
     ) -> Result<bool, String> {
         let p = &cfg.profile;
-        if p.cpu_cmd.is_none() && p.mem_cmd.is_none() {
+        if p.cpu_cmd.is_empty() && p.mem_cmd.is_empty() {
             return Ok(false);
-        }
-        let profile_bin =
-            config::resolve_profile_bin(self.wt, self.target_dir.as_deref(), &cfg.build);
-        if let Some(cmd) = &cfg.build.profile_build_cmd {
-            run(&mut self.at(shell(cmd)))?;
-            if !profile_bin.is_file() {
-                return Err(format!(
-                    "profile build did not create {}",
-                    profile_bin.display()
-                ));
-            }
         }
         let scratch = self.state.join("scratch");
         fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
         let tmp = scratch.join("metrics.next.json");
         clear_scratch(&tmp)?;
         let mut merge = false;
-        for (label, cmd) in [("cpu", &p.cpu_cmd), ("mem", &p.mem_cmd)] {
-            let Some(cmd) = cmd else { continue };
-            let raw = scratch.join(format!("profile-{label}.out"));
-            clear_scratch(&raw)?;
-            let rendered = self.render(cmd, corpus, release_bin, &profile_bin, &raw);
-            run(&mut self.at(shell(&rendered)))?;
-            if !raw.is_file() {
-                return Err(format!("{label} profile did not create {}", raw.display()));
+        let mut built = None;
+        for (label, cmds) in [("cpu", &p.cpu_cmd), ("mem", &p.mem_cmd)] {
+            if cmds.is_empty() {
+                continue;
             }
-
+            let cpu = label == "cpu";
+            let profile_bin = config::resolve_channel_profile_bin(
+                self.wt,
+                self.target_dir.as_deref(),
+                &cfg.build,
+                cpu,
+            );
+            let build = config::channel_profile_build_cmd(&cfg.build, cpu);
+            if let Some(cmd) = build
+                && built != build
+            {
+                run(&mut self.at(shell(cmd)))?;
+                built = build;
+            }
+            // A standalone collector can profile the release binary without a profile build.
+            if !profile_bin.is_file()
+                && (build.is_some()
+                    || config::channel_profile_bin(&cfg.build, cpu).is_some()
+                    || cmds.iter().any(|cmd| cmd.contains("{profile_bin}")))
+            {
+                return Err(format!(
+                    "{label} profile build did not create {}",
+                    profile_bin.display()
+                ));
+            }
             let mut ingest = Command::new("repo-atlas");
             ingest
                 .arg("ingest-profile")
-                .arg(self.state.join("base.json"))
-                .arg("--input")
-                .arg(&raw);
+                .arg(self.run_state.join("base.json"));
+            for (k, cmd) in cmds.iter().enumerate() {
+                let raw = scratch.join(format!("profile-{label}-{k}.json"));
+                clear_scratch(&raw)?;
+                clear_scratch(&raw.with_extension("syms.json"))?;
+                let rendered = self.render(cmd, corpus, release_bin, &profile_bin, &raw);
+                run(&mut self.at(shell(&rendered)))?;
+                if !raw.is_file() {
+                    return Err(format!("{label} profile did not create {}", raw.display()));
+                }
+                ingest.arg("--input").arg(raw);
+            }
             for prefix in &p.strip_prefix {
                 ingest.arg("--strip-prefix").arg(prefix);
             }
@@ -794,9 +963,9 @@ impl Gate<'_> {
             merge = true;
         }
         let head = self.git(&["rev-parse", "HEAD"])?;
-        fs::rename(&tmp, self.state.join("metrics.json"))
+        fs::rename(&tmp, self.run_state.join("metrics.json"))
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        fs::write(self.state.join("metrics.head"), head.trim())
+        fs::write(self.run_state.join("metrics.head"), head.trim())
             .map_err(|e| format!("metrics.head: {e}"))?;
         Ok(true)
     }
@@ -810,6 +979,7 @@ mod tests {
     fn test_gate<'a>(dir: &'a Path, args: &'a RunArgs) -> Gate<'a> {
         Gate {
             wt: dir,
+            run_state: dir,
             state: dir,
             control_bin_dir: None,
             target_dir: None,
@@ -898,6 +1068,34 @@ mod tests {
     }
 
     #[test]
+    fn rsi_defers_extra_check_and_reports_full_test_runs() {
+        fn assert_sync<T: Sync>() {}
+        assert_sync::<Gate<'_>>();
+        let dir = temp("stage1-rsi");
+        let args = run_args(&[
+            "--test-cmd",
+            "echo tests >> trace",
+            "--extra-check",
+            "echo extra >> trace",
+        ]);
+        let gate = test_gate(&dir, &args);
+        let a = atlas(&[("f", 1, "fn f() {}")], &[], &[], &[]);
+        let trace = || {
+            fs::read_to_string(dir.join("trace"))
+                .unwrap()
+                .split_whitespace()
+                .collect::<String>()
+        };
+        assert!(gate.stage1_rsi(&a, &[]).unwrap());
+        assert_eq!(trace(), "tests");
+        gate.run_extra_check().unwrap();
+        assert_eq!(trace(), "testsextra");
+        assert!(gate.stage1(&a, &[]).unwrap());
+        assert_eq!(trace(), "testsextratestsextra");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stage2_checks_every_golden_before_timing_and_rejects_stale_files() {
         let dir = temp("golden");
         let args = run_args(&[]);
@@ -965,6 +1163,8 @@ mod tests {
         let before = dir.join("before");
         let after = dir.join("after");
         gate.capture_rsi_baselines(&cfg, &dir, &before).unwrap();
+        let arm = dir.join("arm");
+        gate.state = &arm;
         for min in [5.0, 60.0] {
             cfg.gate.min_speedup_pct = min;
             let (benches, verdict) = gate.verify_rsi_stage2(&cfg, &dir, &before, &after).unwrap();
@@ -972,6 +1172,9 @@ mod tests {
             assert_eq!(benches[0].speedup_pct, 50.0);
             assert_eq!(verdict.is_ok(), min == 5.0);
         }
+        assert!(arm.join("scratch/oracle-file.out").is_file());
+        assert!(arm.join("scratch/hf.json").is_file());
+        assert!(!dir.join("scratch/hf.json").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -998,11 +1201,15 @@ mod tests {
         let release = gate.build_rsi_release(&cfg.build).unwrap();
         let scratch = dir.join("scratch");
         fs::create_dir(&scratch).unwrap();
-        fs::write(scratch.join("profile-cpu.out"), "stale").unwrap();
-        cfg.profile.cpu_cmd = Some("echo skip".into());
+        fs::write(scratch.join("profile-cpu-0.json"), "stale").unwrap();
+        cfg.profile.cpu_cmd = vec!["echo skip".into()];
         let error = gate.run_rsi_profile(&cfg, &dir, &release).unwrap_err();
         assert!(error.contains("cpu profile did not create"), "{error}");
         assert!(!dir.join("metrics.head").exists());
+        cfg.build.cpu_profile_bin = Some("missing".into());
+        let error = gate.run_rsi_profile(&cfg, &dir, &release).unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        cfg.build.cpu_profile_bin = None;
 
         let mock = mock_tool(
             &dir,
@@ -1011,18 +1218,26 @@ mod tests {
             fn main() {
                 let a: Vec<_> = std::env::args().collect();
                 assert_eq!(a[1], "ingest-profile");
-                assert!(a[2].ends_with("base.json"));
+                assert_eq!(std::path::Path::new(&a[2]), std::env::current_dir().unwrap().join("base.json"));
                 assert_eq!(a[3], "--input");
-                assert_eq!(a[5..7], ["--strip-prefix", "src root"]);
-                let raw = std::fs::read_to_string(&a[4]).unwrap();
+                let mut i = 3;
+                let mut raw = String::new();
+                while a[i] == "--input" {
+                    let path = std::path::Path::new(&a[i + 1]);
+                    assert!(!path.with_extension("syms.json").exists());
+                    raw.push_str(std::fs::read_to_string(path).unwrap().trim());
+                    i += 2;
+                }
+                assert_eq!(a[i..i+2], ["--strip-prefix", "src root"]);
+                i += 2;
                 let out = a.last().unwrap();
                 let mut data = String::new();
-                if raw.trim() == "mem" {
-                    assert_eq!(a[7], "--merge");
-                    assert_eq!(&a[8], out);
+                if raw.starts_with("mem") {
+                    assert_eq!(a[i], "--merge");
+                    assert_eq!(&a[i+1], out);
                     data = std::fs::read_to_string(out).unwrap();
                 } else {
-                    assert_eq!(a[7], "--out");
+                    assert_eq!(a[i], "--out");
                     assert!(!std::path::Path::new(out).exists());
                 }
                 data.push_str(raw.trim());
@@ -1041,8 +1256,13 @@ mod tests {
             }
             .into(),
         );
-        cfg.profile.cpu_cmd = Some(r#"echo cpu > "{out}""#.into());
-        cfg.profile.mem_cmd = Some(r#"echo mem > "{out}""#.into());
+        cfg.profile.cpu_cmd = vec![r#"echo cpu > "{out}""#.into()];
+        cfg.profile.mem_cmd = vec![r#"echo mem > "{out}""#.into()];
+        cfg.build
+            .profile_build_cmd
+            .as_mut()
+            .unwrap()
+            .push_str(" && echo built >> builds");
         cfg.profile.strip_prefix.push("src root".into());
         fs::write(scratch.join("metrics.next.json"), "stale").unwrap();
         fs::write(dir.join("metrics.json"), "old").unwrap();
@@ -1055,7 +1275,166 @@ mod tests {
             fs::read_to_string(dir.join("metrics.head")).unwrap(),
             gate.git(&["rev-parse", "HEAD"]).unwrap().trim()
         );
+        assert_eq!(
+            fs::read_to_string(dir.join("builds")).unwrap().trim(),
+            "built"
+        );
+
+        let arm = dir.join("arm");
+        gate.state = &arm;
+        let scratch = arm.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        for label in ["cpu", "mem"] {
+            for k in 0..2 {
+                let raw = scratch.join(format!("profile-{label}-{k}.json"));
+                fs::write(&raw, "stale").unwrap();
+                fs::write(raw.with_extension("syms.json"), "stale").unwrap();
+            }
+        }
+        cfg.build.cpu_profile_bin = Some("cpu-tool".into());
+        cfg.build.cpu_profile_build_cmd = Some("echo cpu > cpu-tool".into());
+        cfg.build.mem_profile_bin = Some("mem-tool".into());
+        cfg.build.mem_profile_build_cmd = Some("echo mem > mem-tool".into());
+        let read = if cfg!(windows) { "type" } else { "cat" };
+        let collect = format!(r#"{read} "{{profile_bin}}" > "{{out}}""#);
+        cfg.profile.cpu_cmd.push(collect.clone());
+        cfg.profile.mem_cmd.push(collect);
+        assert!(gate.run_rsi_profile(&cfg, &dir, &release).unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.join("metrics.json")).unwrap(),
+            "cpucpumemmem"
+        );
+        assert!(!arm.join("metrics.json").exists());
+        for label in ["cpu", "mem"] {
+            for k in 0..2 {
+                let raw = scratch.join(format!("profile-{label}-{k}.json"));
+                assert_eq!(fs::read_to_string(raw).unwrap().trim(), label);
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changed_loc_counts_both_sides_but_skips_renames_and_binary_changes() {
+        let dir = temp("loc");
+        let args = run_args(&[]);
+        let gate = test_gate(&dir, &args);
+        gate.git(&["init", "-q"]).unwrap();
+        fs::write(dir.join("old"), "rename me\n").unwrap();
+        fs::write(dir.join("edited"), "remove\n").unwrap();
+        gate.changed_paths().unwrap();
+        gate.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.org",
+            "commit",
+            "-qm",
+            "base",
+        ])
+        .unwrap();
+        fs::rename(dir.join("old"), dir.join("new")).unwrap();
+        fs::write(dir.join("binary"), [0, 1, 2]).unwrap();
+        gate.changed_paths().unwrap();
+        assert_eq!(gate.check_changed_loc(None), Ok(0));
+        fs::write(dir.join("edited"), "one\ntwo\n").unwrap();
+        fs::write(dir.join("added"), "new\n").unwrap();
+        gate.changed_paths().unwrap();
+        assert_eq!(gate.check_changed_loc(Some(4)), Ok(4));
+        let error = gate.check_changed_loc(Some(3)).unwrap_err();
+        assert!(error.contains("4 changed lines exceed limit 3"), "{error}");
+        assert!(error.contains("edited (3), added (1)"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn complexity_checks_all_head_functions_and_collects_all_regressions() {
+        let limits = ComplexityGate {
+            max_fn_lines: Some(2),
+            max_fn_cyclomatic: Some(1),
+            max_fn_nesting: Some(0),
+            ..Default::default()
+        };
+        let base = atlas(
+            &[
+                ("small", 1, "fn small() {}"),
+                ("large", 5, "fn large() {\n\n\n}"),
+                ("same_hash", 10, "fn f() {}"),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        let mut head = atlas(
+            &[
+                ("small", 1, "fn small() {\n}"),
+                ("large", 5, "fn large() {\n\n}"),
+                ("same_hash", 10, "fn f() {\n\n}"),
+                ("added", 20, "fn added() {\n if a {}\n}"),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        for f in &mut head.base.functions[..2] {
+            f.hash = "changed".into();
+        }
+        let err = complexity_gate(&base, &head, &limits).unwrap_err();
+        assert!(err.contains("same_hash") && err.contains("added"), "{err}");
+        assert!(!err.contains("large") && !err.contains("small"), "{err}");
+        for name in ["max_fn_lines", "max_fn_cyclomatic", "max_fn_nesting"] {
+            assert!(err.contains(name), "{err}");
+        }
+        head.base.functions.truncate(2);
+        complexity_gate(&base, &head, &limits).unwrap();
+        head.base.functions[1].end_line = Some(9);
+        assert!(
+            complexity_gate(&base, &head, &limits)
+                .unwrap_err()
+                .contains("large")
+        );
+    }
+
+    #[test]
+    fn complexity_pairs_variants_by_line_then_matches_leftover_symbols_across_crates() {
+        let mut base = atlas(
+            &[
+                ("old2", 10, "a\nb\nc"),
+                ("old1", 1, "a\nb"),
+                ("old3", 20, "a\nb\nc\nd"),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        let mut head = atlas(
+            &[
+                ("new3", 1, "a\nb\nc\nd"),
+                ("new2", 20, "a\nb\nc"),
+                ("new1", 10, "a\nb"),
+                ("added", 30, "a\nb"),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        for f in base
+            .base
+            .functions
+            .iter_mut()
+            .chain(&mut head.base.functions)
+        {
+            f.symbol = Some("shared".into());
+        }
+        head.base.functions[0].krate = "other".into();
+        head.base.functions[3].krate = "other".into();
+        let limits = ComplexityGate {
+            max_fn_lines: Some(1),
+            ..Default::default()
+        };
+        let err = complexity_gate(&base, &head, &limits).unwrap_err();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains("added"), "{err}");
     }
 
     #[test]
@@ -1069,6 +1448,7 @@ mod tests {
         ]);
         let gate = Gate {
             wt: &dir,
+            run_state: &dir,
             state: &dir,
             control_bin_dir: None,
             target_dir: None,

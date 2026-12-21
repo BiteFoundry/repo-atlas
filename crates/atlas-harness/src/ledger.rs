@@ -1,7 +1,7 @@
 //! RSI experiment history from the harness log, in append order.
 
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 pub fn last_run_for_kind(rows: &[Value], rsi: bool) -> Option<&str> {
@@ -11,19 +11,39 @@ pub fn last_run_for_kind(rows: &[Value], rsi: bool) -> Option<&str> {
         .find_map(|r| r["run"].as_str())
 }
 
-fn terminal_failure(row: &Value, max_attempts: u32) -> bool {
+pub fn terminal_failure(row: &Value, max_attempts: u32) -> bool {
     row["outcome"] == "fail"
-        && (row["stage"] == 3 || row["attempt"].as_u64() >= Some(max_attempts.into()))
+        && (row["stage"] == 3 && row["retryable"] != true
+            || row["attempt"].as_u64() >= Some(max_attempts.into()))
 }
 
 pub fn exhausted(rows: &[Value], run: &str, max_attempts: u32) -> HashSet<(String, String)> {
-    rows.iter()
-        .filter(|r| r["run"] == run && terminal_failure(r, max_attempts))
-        .filter_map(|r| {
-            let hash = r["fnHash"].as_str().filter(|h| !h.is_empty())?;
-            Some((r["candidate"].as_str()?.into(), hash.into()))
-        })
-        .collect()
+    // Active batches are recovered before triage. Only the last attempt per arm counts.
+    let mut blocked = HashSet::new();
+    let mut groups = HashMap::new();
+    for row in rows.iter().filter(|r| r["run"] == run) {
+        let (Some(id), Some(hash)) = (
+            row["candidate"].as_str(),
+            row["fnHash"].as_str().filter(|s| !s.is_empty()),
+        ) else {
+            continue;
+        };
+        let failed = terminal_failure(row, max_attempts);
+        if let Some(beam) = row["beam"].as_u64() {
+            groups
+                .entry((row["round"].as_u64(), id, hash))
+                .or_insert_with(HashMap::new)
+                .insert(beam, failed);
+        } else if failed {
+            blocked.insert((id.into(), hash.into()));
+        }
+    }
+    for ((_, id, hash), arms) in groups {
+        if arms.values().all(|failed| *failed) {
+            blocked.insert((id.into(), hash.into()));
+        }
+    }
+    blocked
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -54,9 +74,10 @@ pub fn resume_round_state(rows: &[Value], run: &str, max_attempts: u32) -> Round
         };
         let committed = row["outcome"] == "commit";
         state.round_commits += usize::from(committed);
-        if committed || terminal_failure(row, max_attempts) {
+        if committed || row["outcome"] == "pruned" || terminal_failure(row, max_attempts) {
             state.completed_in_round.insert(id.into());
-        } else if row["outcome"] == "fail"
+        } else if row["beam"].is_null()
+            && row["outcome"] == "fail"
             && !state.completed_in_round.contains(id)
             && let Some(attempt) = row["attempt"].as_u64()
         {
@@ -67,12 +88,34 @@ pub fn resume_round_state(rows: &[Value], run: &str, max_attempts: u32) -> Round
 }
 
 pub fn prompt_section(rows: &[Value], run: &str, cand_id: &str, cand_file: &str) -> String {
+    prompt_section_for_cluster(rows, run, &[cand_id], &[cand_file])
+}
+
+pub fn prompt_section_for_cluster(
+    rows: &[Value],
+    run: &str,
+    ids: &[&str],
+    files: &[&str],
+) -> String {
     let mut out = String::new();
     // Newest first so the pack's byte limit drops older experiments first.
     for row in rows.iter().rev().filter(|r| r["run"] == run) {
         let id = row["candidate"].as_str().unwrap_or_default();
+        let overlaps = |key: &str, values: &[&str]| {
+            row[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|s| values.contains(&s))
+        };
         let detail = match row["outcome"].as_str() {
-            Some("fail") if id == cand_id || row["file"] == cand_file => {
+            Some("fail")
+                if ids.contains(&id)
+                    || files.iter().any(|f| row["file"] == *f)
+                    || overlaps("members", ids)
+                    || overlaps("memberFiles", files) =>
+            {
                 let reason = row["reason"].as_str().unwrap_or_default();
                 format!(
                     "failed stage {}: {}",
@@ -177,5 +220,52 @@ mod tests {
              - round 1 x: failed stage 1: test failed\n"
         );
         assert_eq!(prompt_section(&log[..2], "r", "z", "other.rs"), "");
+    }
+
+    #[test]
+    fn only_explicitly_retryable_stage_three_can_continue() {
+        let mut row = serde_json::json!({"outcome":"fail","stage":3,"attempt":1});
+        assert!(terminal_failure(&row, 2));
+        row["retryable"] = true.into();
+        assert!(!terminal_failure(&row, 2));
+        assert!(terminal_failure(&row, 1));
+    }
+
+    #[test]
+    fn tournament_requires_every_arm_to_fail_and_prunes_consume_slots() {
+        let mut log = rows(
+            r#"{"run":"r","round":1,"candidate":"a","fnHash":"h","beam":0,"attempt":2,"outcome":"fail"}
+            {"run":"r","round":1,"candidate":"a","fnHash":"h","beam":1,"attempt":1,"outcome":"fail"}
+            {"run":"r","round":1,"candidate":"b","fnHash":"h","beam":0,"outcome":"pruned"}"#,
+        );
+        assert!(exhausted(&log, "r", 2).is_empty());
+        log[1]["attempt"] = 2.into();
+        assert_eq!(
+            exhausted(&log, "r", 2),
+            HashSet::from([("a".into(), "h".into())])
+        );
+        for outcome in ["pruned", "commit", "passed"] {
+            log[1]["outcome"] = outcome.into();
+            assert!(exhausted(&log, "r", 2).is_empty());
+            let state = resume_round_state(&log, "r", 2);
+            assert_eq!(state.round_commits, usize::from(outcome == "commit"));
+            assert_eq!(
+                state.completed_in_round,
+                HashSet::from(["a".into(), "b".into()])
+            );
+            assert!(state.interrupted.is_none());
+        }
+    }
+
+    #[test]
+    fn failures_follow_cluster_members_in_both_directions() {
+        let log = rows(
+            r#"{"run":"r","candidate":"cluster","members":["a"],"memberFiles":["b.rs"],"outcome":"fail","stage":1,"reason":"broken"}
+            {"run":"r","candidate":"c","file":"d.rs","outcome":"fail","stage":2,"reason":"slow"}"#,
+        );
+        assert!(prompt_section(&log, "r", "a", "other").contains("broken"));
+        assert!(prompt_section(&log, "r", "x", "b.rs").contains("broken"));
+        assert!(prompt_section_for_cluster(&log, "r", &["x", "c"], &[]).contains("slow"));
+        assert!(prompt_section_for_cluster(&log, "r", &[], &["other", "d.rs"]).contains("slow"));
     }
 }

@@ -5,11 +5,13 @@
 use crate::config::{self, Config, Objective};
 use crate::context::{Pack, pack, pack_with_ledger};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
-use crate::triage::{Candidate, candidates, rsi_candidates};
+use crate::triage::{self, Candidate, candidates, rsi_candidates};
 use crate::{Mode, Queue, RunArgs, agent, cpp, ledger, load_atlas, report};
+use crate::{beam, measure::WorkloadBench};
 use anyhow::{Context as _, Error};
 use atlas_engine::MetricsSidecar;
 use atlas_model::Atlas;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -117,7 +119,7 @@ fn submodule_paths(wt: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 /// What was not committed goes, files git does not track included.
-fn rollback(gate: &Gate) -> anyhow::Result<()> {
+pub fn rollback(gate: &Gate) -> anyhow::Result<()> {
     let git = |args: &[&str]| gate.git(args).map_err(Error::msg);
     git(&["reset", "-q", "--hard"])?;
     git(&["clean", "-q", "-fd"])?;
@@ -192,6 +194,7 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
         control_bin_dir: None,
         submodules: &submodules,
         wt: &wt,
+        run_state: &state,
         state: &state,
         target_dir: a
             .target_dir
@@ -271,6 +274,11 @@ fn run_agent(gate: &Gate, agent_cmd: &str, on_stdin: bool, prompt: &str) -> anyh
     let prompt_file = gate.state.join("prompt.md");
     fs::write(&prompt_file, prompt)?;
     let mut agent = shell(agent_cmd);
+    if gate.state != gate.run_state
+        && let Some(target) = &gate.target_dir
+    {
+        agent.env("CARGO_TARGET_DIR", target);
+    }
     agent.current_dir(gate.wt).stdin(if on_stdin {
         Stdio::from(File::open(prompt_file)?)
     } else {
@@ -372,6 +380,51 @@ fn commit(gate: &Gate, cand: &Candidate, entry: &mut Value) -> anyhow::Result<()
     Ok(())
 }
 
+fn active_run(root: &Path, rows: &[Value]) -> anyhow::Result<String> {
+    let last = ledger::last_run_for_kind(rows, true);
+    if let Ok(name) = fs::read_to_string(root.join("runs/latest-rsi")) {
+        let branch = name.trim();
+        if let Some(stamp) = branch
+            .strip_prefix("atlas-harness/")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            let state = root.join("runs").join(stamp.to_string());
+            let wt = root.join(format!("wt-{stamp}"));
+            if wt.join(".git").is_file()
+                && state.join("base.json").is_file()
+                && Gate::control_bin_exe(&state).is_file()
+                && (state.join("beam/batch.json").is_file()
+                    || !rows.iter().any(|r| r["run"] == branch)
+                    || Some(stamp) > last.and_then(|b| b.rsplit('/').next()?.parse().ok()))
+                && gate::run(
+                    Command::new("git")
+                        .current_dir(wt)
+                        .args(["branch", "--show-current"]),
+                )
+                .is_ok_and(|b| b.trim() == branch)
+            {
+                return Ok(branch.into());
+            }
+        }
+    }
+    Ok(last.context(NO_RESUME)?.into())
+}
+
+pub fn head_sha(gate: &Gate) -> anyhow::Result<String> {
+    Ok(gate
+        .git(&["rev-parse", "HEAD"])
+        .map_err(Error::msg)?
+        .trim()
+        .into())
+}
+
+pub fn publish(gate: &Gate, head: &Path, after: &Path) -> anyhow::Result<()> {
+    fs::copy(head, gate.run_state.join("base.json"))?;
+    fs::copy(after, config::before_bin(gate.run_state))?;
+    fs::write(gate.run_state.join("base.head"), head_sha(gate)?)?;
+    Ok(())
+}
+
 pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
     if cfg!(windows) && matches!(cfg.target.objective, Objective::Memory | Objective::Pareto) {
         anyhow::bail!("peak RSS requires Linux/macOS or WSL2");
@@ -382,9 +435,7 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
     let log_file = root.join("log.jsonl");
     let (earlier, branch) = if a.resume {
         let rows = report::rows(&fs::read_to_string(&log_file).unwrap_or_default());
-        let branch = ledger::last_run_for_kind(&rows, true)
-            .context(NO_RESUME)?
-            .to_owned();
+        let branch = active_run(&root, &rows)?;
         (rows, branch)
     } else {
         fs::create_dir_all(&root)?;
@@ -398,7 +449,9 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
     let before = config::before_bin(&state);
     let control = if a.resume {
         anyhow::ensure!(
-            wt.is_dir() && base_file.is_file() && Gate::control_bin_exe(&state).is_file(),
+            wt.join(".git").is_file()
+                && base_file.is_file()
+                && Gate::control_bin_exe(&state).is_file(),
             NO_RESUME
         );
         for w in &cfg.workloads {
@@ -420,6 +473,7 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
         control_bin_dir: Some(control),
         submodules: &submodules,
         wt: &wt,
+        run_state: &state,
         state: &state,
         target_dir: a
             .target_dir
@@ -429,25 +483,33 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
         args: &a,
         cpp: false,
     };
-    let resumed_base = if a.resume {
+    if a.resume {
         // A missing worktree .git file would otherwise let reset/clean reach the parent repo.
         let current = gate
             .git(&["branch", "--show-current"])
             .map_err(Error::msg)?;
         anyhow::ensure!(current.trim() == branch, NO_RESUME);
-        Some(initial_atlas(&gate, &base_file)?)
-    } else {
-        None
-    };
+        rollback(&gate)?;
+    }
+    let sha = head_sha(&gate)?;
+    let marker = state.join("base.head");
     let release = gate.build_rsi_release(&cfg.build).map_err(Error::msg)?;
     fs::copy(release, &before)?;
-    let mut base = if let Some(base) = resumed_base {
-        base
+    let mut base = if a.resume {
+        if fs::read_to_string(&marker).is_ok_and(|s| s.trim() == sha) {
+            load_atlas(&base_file)?
+        } else {
+            gate.snapshot(&base_file).map_err(Error::msg)?
+        }
     } else {
         gate.capture_rsi_baselines(&cfg, &corpus, &before)
             .map_err(Error::msg)?;
         initial_atlas(&gate, &base_file)?
     };
+    fs::write(marker, sha)?;
+    if !a.resume {
+        fs::write(root.join("runs/latest-rsi"), &branch)?;
+    }
     gate.cpp = cpp::is_cpp(&base);
     let reprofile = || {
         gate.run_rsi_profile(&cfg, &corpus, &before)
@@ -457,11 +519,21 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
         reprofile()?;
     }
     let mut resume = ledger::resume_round_state(&earlier, &branch, cfg.target.max_attempts);
+    let mut slots = beam::Slots::open(&gate)?;
+    let mut batch = beam::Batch::load(&gate)?;
+    if let Some(b) = &batch
+        && b.round > resume.start_round
+    {
+        resume = ledger::RoundResume {
+            start_round: b.round,
+            ..Default::default()
+        };
+    }
     let mut committed = earlier
         .iter()
         .filter(|r| r["run"] == branch && r["outcome"] == "commit")
         .count();
-    let profile = cfg.profile.cpu_cmd.is_some() || cfg.profile.mem_cmd.is_some();
+    let profile = !cfg.profile.cpu_cmd.is_empty() || !cfg.profile.mem_cmd.is_empty();
     let metrics = state.join("metrics.json");
     let mut log = File::options().create(true).append(true).open(&log_file)?;
     for round in resume.start_round..=cfg.target.max_rounds {
@@ -478,7 +550,7 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
         }
         let sidecar = queue.sidecar()?;
         let rows = report::rows(&crate::read(&log_file)?);
-        let current = RsiRound {
+        let mut current = RsiRound {
             gate: &gate,
             cfg: &cfg,
             corpus: &corpus,
@@ -486,19 +558,33 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
             round,
             sidecar,
             rows,
+            log: &mut log,
         };
-        let round_commits = resume.round_commits;
+        let prior = resume.round_commits;
+        if let Some(active) = batch.take() {
+            active.resume(&mut current, &mut base, &mut slots)?;
+            resume = ledger::resume_round_state(&current.rows, &branch, a.max_attempts);
+        }
         let pending = current.candidates(&base, queue, std::mem::take(&mut resume))?;
-        let added;
-        (base, added) = current.run_queue(base, pending, &mut log)?;
-        committed += added;
-        if round_commits + added == 0 {
+        if cfg.target.beam_width > 1 {
+            beam::run(&mut current, &mut base, &mut slots, pending)?;
+        } else {
+            current.run_queue(&mut base, pending)?;
+        }
+        let wins = current
+            .rows
+            .iter()
+            .filter(|r| r["run"] == branch && r["round"] == round && r["outcome"] == "commit")
+            .count();
+        committed += wins - prior;
+        if wins == 0 {
             break;
         }
         if round < cfg.target.max_rounds && profile {
             reprofile()?;
         }
     }
+    slots.cleanup()?;
     println!(
         "{committed} committed on branch {branch} ({}); log: {}",
         wt.display(),
@@ -507,14 +593,15 @@ pub fn run_rsi(mut a: RunArgs, cfg: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct RsiRound<'a> {
-    gate: &'a Gate<'a>,
-    cfg: &'a Config,
+pub struct RsiRound<'a> {
+    pub gate: &'a Gate<'a>,
+    pub cfg: &'a Config,
     corpus: &'a Path,
-    branch: &'a str,
-    round: u32,
+    pub branch: &'a str,
+    pub round: u32,
     sidecar: Option<MetricsSidecar>,
-    rows: Vec<Value>,
+    pub rows: Vec<Value>,
+    log: &'a mut File,
 }
 
 impl RsiRound<'_> {
@@ -530,7 +617,7 @@ impl RsiRound<'_> {
         let mut skip = resume.completed_in_round;
         let mut pending = Vec::new();
         let pick = |queue: &Queue, skip: &HashSet<String>, id: Option<&str>| {
-            rsi_candidates(
+            triage::rsi_candidates_with_scope(
                 base,
                 queue,
                 target.objective,
@@ -539,15 +626,40 @@ impl RsiRound<'_> {
                 &exhausted,
                 skip,
                 id,
+                target.scope,
+                self.gate.wt,
             )
         };
         if let Some((id, attempt)) = resume.interrupted {
-            if base.base.functions.iter().any(|f| f.id == id) {
-                pending.extend(
-                    pick(&a.queue, &skip, Some(&id))?
-                        .into_iter()
-                        .map(|c| (c, attempt + 1)),
-                );
+            let row = self
+                .rows
+                .iter()
+                .rev()
+                .find(|r| {
+                    r["run"] == self.branch && r["round"] == self.round && r["candidate"] == id
+                })
+                .unwrap();
+            let mut cand = restore(base, self.gate.wt, row)?;
+            if let Some(resolved) = triage::resolve_candidate(base, &cand) {
+                if cand.members.is_empty() && row["stageSeconds"].is_null() {
+                    // Rebuild the original Phase 1 micro target, including its triage reason.
+                    cand = rsi_candidates(
+                        base,
+                        &a.queue,
+                        target.objective,
+                        self.sidecar.as_ref(),
+                        &a.readonly_prefix,
+                        &exhausted,
+                        &skip,
+                        Some(&id),
+                    )?
+                    .pop()
+                    .context("missing interrupted target")?;
+                }
+                let unchanged = row["fnHash"]
+                    .as_str()
+                    .is_none_or(|hash| hash == resolved.fn_hash);
+                pending.push((cand, if unchanged { attempt + 1 } else { 1 }));
             }
             skip.insert(id);
         }
@@ -562,115 +674,31 @@ impl RsiRound<'_> {
         }
         Ok(pending)
     }
-
-    fn verify(
-        &self,
-        base: &Atlas,
-        pack: &Pack,
-        entry: &mut Value,
-    ) -> Result<(Atlas, PathBuf), (u8, String)> {
-        let gate = self.gate;
-        gate.stage0().map_err(|e| (0, e))?;
-        let ran_all = gate.stage1(base, &pack.tests).map_err(|e| (1, e))?;
-        let after = gate
-            .build_rsi_release(&self.cfg.build)
-            .map_err(|e| (2, e))?;
-        let (workloads, verdict) = gate
-            .verify_rsi_stage2(
-                self.cfg,
-                self.corpus,
-                &config::before_bin(gate.state),
-                &after,
-            )
-            .map_err(|e| (2, e))?;
-        entry["workloads"] = json!(workloads);
-        verdict.map_err(|e| (2, e))?;
-        let (head, violations) = gate
-            .stage3(base, &gate.state.join("head.json"), false, ran_all)
-            .map_err(|e| (3, e))?;
-        entry["violations"] = json!(violations);
-        Ok((head, after))
-    }
-
-    fn run_queue(
-        mut self,
-        mut base: Atlas,
-        queue: Vec<(Candidate, u32)>,
-        log: &mut File,
-    ) -> anyhow::Result<(Atlas, usize)> {
-        let gate = self.gate;
-        let a = gate.args;
-        let control = Gate::control_bin_exe(gate.state);
-        let (cmd, stdin) = agent::command_with_control(a, gate.state, gate.wt, Some(&control))?;
-        let guide = if agent::has_mcp(a.agent) {
-            agent::MCP_GUIDE
-        } else {
-            ""
-        };
-        let mut added = 0;
-        for (mut cand, start_attempt) in queue {
-            let Some(f) = base.base.functions.iter().find(|f| f.id == cand.id) else {
-                continue;
-            };
-            cand.file.clone_from(&f.file);
-            let ledger = ledger::prompt_section(&self.rows, self.branch, &cand.id, &cand.file);
-            let Some(pack) =
-                pack_with_ledger(&base, gate.wt, &cand, self.sidecar.as_ref(), &ledger)?
-            else {
-                continue;
-            };
-            let task = task_rsi(self.cfg, &cand);
-            let mut feedback = String::new();
-            for attempt in start_attempt..=self.cfg.target.max_attempts {
-                let started = Instant::now();
-                run_agent(
-                    gate,
-                    &cmd,
-                    stdin,
-                    &format!("{task}{}{guide}{feedback}", pack.text),
-                )?;
-                let mut entry = json!({"ts": now(), "run": self.branch, "round": self.round,
-                    "candidate": cand.id, "kind": cand.kind, "mode": a.queue.mode.name(),
-                    "file": cand.file, "fnHash": f.hash, "objective": self.cfg.target.objective,
-                    "attempt": attempt, "selectedTests": pack.tests.len()});
-                let result = self.verify(&base, &pack, &mut entry);
-                match &result {
-                    Ok(_) => {
-                        entry["diffStat"] =
-                            json!(gate.staged_diff_shortstat().map_err(Error::msg)?);
-                        commit(gate, &cand, &mut entry)?;
-                    }
-                    Err((stage, reason)) => {
-                        entry["outcome"] = json!("fail");
-                        entry["stage"] = json!(stage);
-                        entry["reason"] = json!(reason);
-                        feedback = format!(
-                            "\n\n## The previous attempt failed\n\nYour changes are still in the folder. Fix this:\n\n{reason}\n"
-                        );
-                    }
-                }
-                entry["seconds"] = json!(started.elapsed().as_secs_f64());
-                writeln!(log, "{entry}")?;
-                self.rows.push(entry);
-                match result {
-                    Ok((head, after)) => {
-                        base = head;
-                        fs::copy(gate.state.join("head.json"), gate.state.join("base.json"))?;
-                        fs::copy(after, config::before_bin(gate.state))?;
-                        added += 1;
-                        break;
-                    }
-                    Err((3, _)) => break,
-                    Err(_) => {}
-                }
-            }
-            rollback(gate)?;
-        }
-        Ok((base, added))
-    }
 }
 
-fn task_rsi(cfg: &Config, cand: &Candidate) -> String {
+fn task_rsi_macro(cfg: &Config, cand: &Candidate, strategy_hint: &str) -> String {
+    format!(
+        "Refactor this cluster as a whole. You may change multiple functions, data layout and structure across its members.\n{}",
+        task_rsi(cfg, cand, strategy_hint)
+    )
+}
+
+fn task_rsi(cfg: &Config, cand: &Candidate, strategy_hint: &str) -> String {
+    let mut limits = String::new();
+    if let Some(c) = &cfg.gate.complexity {
+        limits.push_str("[gate.complexity] Keep changed lines within the applicable limit. Functions over a limit must not grow on that metric.\n");
+        for (key, value) in [
+            ("max_changed_loc", c.max_changed_loc),
+            ("max_macro_changed_loc", c.max_macro_changed_loc),
+            ("max_fn_lines", c.max_fn_lines.map(|n| n as usize)),
+            ("max_fn_cyclomatic", c.max_fn_cyclomatic.map(|n| n as usize)),
+            ("max_fn_nesting", c.max_fn_nesting.map(|n| n as usize)),
+        ] {
+            if let Some(v) = value {
+                limits.push_str(&format!("{key} = {v}\n"));
+            }
+        }
+    }
     let g = &cfg.gate;
     let workloads = cfg
         .workloads
@@ -685,7 +713,7 @@ fn task_rsi(cfg: &Config, cand: &Candidate) -> String {
          Minimum speedup {}%, minimum peak RSS reduction {}%. No workload may regress by more \
          than {}% in runtime or {}% in peak RSS when measured. \
          Focus on code executed by these workloads; the harness runs tests, oracle checks, and \
-         A/B benchmarks after you exit.\n\nWorkloads:\n{workloads}\n\n",
+         A/B benchmarks after you exit.\n{limits}{strategy_hint}\nWorkloads:\n{workloads}\n\n",
         cand.id,
         cand.file,
         cfg.target.objective,
@@ -694,4 +722,383 @@ fn task_rsi(cfg: &Config, cand: &Candidate) -> String {
         g.max_speed_regression_pct,
         g.max_rss_regression_pct
     )
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StageSeconds {
+    pub agent: f64,
+    pub stage0: f64,
+    pub stage1: f64,
+    pub stage2_build: f64,
+    pub stage2_oracle: f64,
+    pub stage2_bench: f64,
+    pub stage3: f64,
+}
+
+#[derive(Default)]
+pub struct PhaseAOutcome {
+    pub ran_all_tests: bool,
+    pub after_bin: Option<PathBuf>,
+    pub changed_loc: usize,
+    pub stage_seconds: StageSeconds,
+    pub error: Option<(u8, String)>,
+}
+
+#[derive(Default)]
+pub struct PhaseBOutcome {
+    pub head: Option<Atlas>,
+    pub workloads: Vec<WorkloadBench>,
+    pub violations: Vec<Value>,
+    pub stage_seconds: StageSeconds,
+    pub error: Option<(u8, String, bool)>,
+}
+
+fn timed<T>(
+    seconds: &mut f64,
+    stage: u8,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, (u8, String)> {
+    let start = Instant::now();
+    let result = f();
+    *seconds = start.elapsed().as_secs_f64();
+    result.map_err(|e| (stage, e))
+}
+
+pub struct Job {
+    pub id: Value,
+    pub attempt: u32,
+    pack: Pack,
+    prompt: String,
+    feedback: String,
+}
+
+impl Job {
+    pub fn resume_feedback(&mut self, last: Option<&Value>) {
+        if let Some(reason) = last.and_then(|row| row["reason"].as_str()) {
+            self.feedback = format!(
+                "\nPrevious attempt failed. Reapply your fix on the clean worktree.\n{reason}\n"
+            );
+        }
+    }
+}
+
+pub fn restore(base: &Atlas, root: &Path, row: &Value) -> anyhow::Result<Candidate> {
+    let id = row["candidate"]
+        .as_str()
+        .context("missing candidate")?
+        .to_owned();
+    let kind = row["kind"].as_str().unwrap_or("target").to_owned();
+    let type_def = if kind == "macro_type" {
+        triage::resolve_macro_type_def(base, root, &id)
+    } else {
+        None
+    };
+    let members = if kind.starts_with("macro_") {
+        serde_json::from_value(row["members"].clone())?
+    } else {
+        Vec::new()
+    };
+    Ok(Candidate {
+        id,
+        kind,
+        file: String::new(),
+        line: 0,
+        score: 0.,
+        reason: "resumed".into(),
+        commands: 0,
+        tests: 0,
+        members,
+        type_def,
+    })
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Evidence {
+    pub attempts_used: u32,
+    pub selected_tests: usize,
+    pub changed_loc: usize,
+    pub stage_seconds: StageSeconds,
+    pub workloads: Value,
+    pub violations: Vec<Value>,
+    pub diff_stat: String,
+    pub seconds: f64,
+}
+
+impl RsiRound<'_> {
+    pub fn job(
+        &self,
+        base: &Atlas,
+        mut cand: Candidate,
+        attempt: u32,
+        hint: &str,
+    ) -> anyhow::Result<Option<Job>> {
+        let Some(r) = triage::resolve_candidate(base, &cand) else {
+            return Ok(None);
+        };
+        cand.file.clone_from(&r.file);
+        let mut id = json!({"candidate":r.id,"kind":r.kind,"file":r.file,"fnHash":r.fn_hash});
+        let (task, history) = if cand.members.is_empty() {
+            (
+                task_rsi(self.cfg, &cand, hint),
+                ledger::prompt_section(&self.rows, self.branch, &r.id, &r.file),
+            )
+        } else {
+            id["members"] = json!(r.members);
+            id["memberFiles"] = json!(r.member_files);
+            let ids = r
+                .members
+                .iter()
+                .chain([&r.id])
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let files = r
+                .member_files
+                .iter()
+                .chain([&r.file])
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            (
+                task_rsi_macro(self.cfg, &cand, hint),
+                ledger::prompt_section_for_cluster(&self.rows, self.branch, &ids, &files),
+            )
+        };
+        // pack_with_ledger delegates clusters to pack_macro.
+        let Some(pack) =
+            pack_with_ledger(base, self.gate.wt, &cand, self.sidecar.as_ref(), &history)?
+        else {
+            return Ok(None);
+        };
+        let guide = if agent::has_mcp(self.gate.args.agent) {
+            agent::MCP_GUIDE
+        } else {
+            ""
+        };
+        let prompt = format!("{task}{}{guide}", pack.text);
+        Ok(Some(Job {
+            id,
+            attempt,
+            pack,
+            prompt,
+            feedback: String::new(),
+        }))
+    }
+
+    pub fn run_phase_a(
+        &self,
+        gate: &Gate,
+        base: &Atlas,
+        job: &Job,
+        run_agent_flag: bool,
+    ) -> PhaseAOutcome {
+        let mut out = PhaseAOutcome::default();
+        let t = &mut out.stage_seconds;
+        let cfg = self.cfg;
+        out.error = (|| {
+            if run_agent_flag {
+                timed(&mut t.agent, 0, || {
+                    let control = Gate::control_bin_exe(gate.run_state);
+                    let (cmd, stdin) =
+                        agent::command_with_control(gate.args, gate.state, gate.wt, Some(&control))
+                            .map_err(|e| e.to_string())?;
+                    run_agent(
+                        gate,
+                        &cmd,
+                        stdin,
+                        &format!("{}{}", job.prompt, job.feedback),
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            timed(&mut t.stage0, 0, || {
+                if gate.state != gate.run_state {
+                    beam::verify_owned_detached_worktree(&gate.args.repo, gate.wt)
+                        .map_err(|e| e.to_string())?;
+                }
+                gate.changed_paths()?;
+                let limit = cfg
+                    .gate
+                    .complexity
+                    .as_ref()
+                    .and_then(|c| c.loc_limit(job.id["members"].is_array()));
+                out.changed_loc = gate.check_changed_loc(limit)?;
+                gate.check_build()
+            })?;
+            out.ran_all_tests = timed(&mut t.stage1, 1, || gate.stage1_rsi(base, &job.pack.tests))?;
+            let bin = timed(&mut t.stage2_build, 2, || {
+                gate.build_rsi_release(&cfg.build)
+            })?;
+            let oracle = timed(&mut t.stage2_oracle, 2, || {
+                gate.verify_rsi_stage2a_oracle(cfg, self.corpus, &bin)
+            });
+            out.after_bin = Some(bin);
+            oracle
+        })()
+        .err();
+        out
+    }
+
+    fn run_phase_b(
+        &self,
+        gate: &Gate,
+        base: &Atlas,
+        a: &PhaseAOutcome,
+        attempt: u32,
+    ) -> PhaseBOutcome {
+        let mut out = PhaseBOutcome {
+            stage_seconds: a.stage_seconds.clone(),
+            ..Default::default()
+        };
+        let t = &mut out.stage_seconds;
+        let cfg = self.cfg;
+        let result = (|| {
+            if let Some(error) = &a.error {
+                return Err(error.clone());
+            }
+            timed(&mut t.stage2_bench, 2, || {
+                let (workloads, verdict) = gate.verify_rsi_stage2b_bench(
+                    cfg,
+                    self.corpus,
+                    &config::before_bin(gate.run_state),
+                    a.after_bin.as_ref().unwrap(),
+                )?;
+                out.workloads = workloads;
+                verdict
+            })?;
+            timed(&mut t.stage3, 3, || {
+                gate.run_extra_check()?;
+                let (head, violations) =
+                    gate.stage3(base, &gate.state.join("head.json"), false, a.ran_all_tests)?;
+                out.violations = violations;
+                if let Some(lim) = &cfg.gate.complexity {
+                    gate::complexity_gate(base, &head, lim)?;
+                }
+                out.head = Some(head);
+                Ok(())
+            })
+        })();
+        out.error = result.err().map(|(stage, reason)| {
+            (
+                stage,
+                reason,
+                stage == 3 && attempt < cfg.target.max_attempts,
+            )
+        });
+        out
+    }
+
+    pub fn finish(
+        &self,
+        gate: &Gate,
+        base: &Atlas,
+        job: &Job,
+        a: &PhaseAOutcome,
+    ) -> anyhow::Result<(PhaseBOutcome, Evidence)> {
+        let b = self.run_phase_b(gate, base, a, job.attempt);
+        let t = &b.stage_seconds;
+        let evidence = Evidence {
+            attempts_used: job.attempt,
+            selected_tests: job.pack.tests.len(),
+            changed_loc: a.changed_loc,
+            stage_seconds: t.clone(),
+            workloads: json!(b.workloads),
+            violations: b.violations.clone(),
+            diff_stat: if b.error.is_none() {
+                gate.staged_diff_shortstat().map_err(Error::msg)?
+            } else {
+                String::new()
+            },
+            seconds: t.agent
+                + t.stage0
+                + t.stage1
+                + t.stage2_build
+                + t.stage2_oracle
+                + t.stage2_bench
+                + t.stage3,
+        };
+        Ok((b, evidence))
+    }
+
+    pub fn record(&mut self, id: &Value, e: &Evidence, outcome: Value) -> anyhow::Result<()> {
+        let mut row = json!({
+            "ts": now(), "run": self.branch, "round": self.round, "mode": self.gate.args.queue.mode.name(),
+            "objective": self.cfg.target.objective, "attempt": e.attempts_used, "selectedTests": e.selected_tests,
+            "workloads": e.workloads, "violations": e.violations, "diffStat": e.diff_stat,
+            "stageSeconds": e.stage_seconds, "seconds": e.seconds
+        });
+        let fields = row.as_object_mut().unwrap();
+        fields.extend(id.as_object().unwrap().clone());
+        fields.extend(outcome.as_object().unwrap().clone());
+        if id["members"].as_array().is_some_and(Vec::is_empty) {
+            fields.remove("members");
+            fields.remove("memberFiles");
+        }
+        writeln!(self.log, "{row}")?;
+        self.rows.push(row);
+        Ok(())
+    }
+
+    pub fn fail(
+        &mut self,
+        job: &mut Job,
+        e: &Evidence,
+        (stage, reason, retryable): (u8, String, bool),
+    ) -> anyhow::Result<()> {
+        let mut row = json!({"outcome":"fail","stage":stage,"reason":reason});
+        if retryable {
+            row["retryable"] = json!(true);
+        }
+        self.record(&job.id, e, row)?;
+        job.feedback = format!(
+            "\n\n## The previous attempt failed\n\nYour changes are still in the folder. Fix this:\n\n{reason}\n"
+        );
+        job.attempt += 1;
+        Ok(())
+    }
+
+    fn run_queue(&mut self, base: &mut Atlas, queue: Vec<(Candidate, u32)>) -> anyhow::Result<()> {
+        let gate = self.gate;
+        for (cand, start) in queue {
+            let Some(mut job) = self.job(base, cand, start, "")? else {
+                continue;
+            };
+            if start > 1 {
+                let last = self.rows.iter().rev().find(|row| {
+                    row["run"] == self.branch && row["candidate"] == job.id["candidate"]
+                });
+                job.resume_feedback(last);
+            }
+            while job.attempt <= self.cfg.target.max_attempts {
+                let a = self.run_phase_a(gate, base, &job, true);
+                let (b, e) = self.finish(gate, base, &job, &a)?;
+                if let Some(err) = b.error {
+                    self.fail(&mut job, &e, err)?;
+                    continue;
+                }
+                let sha = commit_rsi(gate, &job.id, "")?;
+                publish(
+                    gate,
+                    &gate.state.join("head.json"),
+                    a.after_bin.as_ref().unwrap(),
+                )?;
+                self.record(&job.id, &e, json!({"outcome":"commit","commit":sha}))?;
+                *base = b.head.unwrap();
+                break;
+            }
+            rollback(gate)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn commit_rsi(gate: &Gate, id: &Value, trailer: &str) -> anyhow::Result<String> {
+    let message = format!(
+        "atlas-harness({}): {}{trailer}",
+        gate.args.queue.mode.name(),
+        id["candidate"].as_str().unwrap()
+    );
+    gate.git(&["commit", "-q", "-m", &message])
+        .map_err(Error::msg)?;
+    head_sha(gate)
 }

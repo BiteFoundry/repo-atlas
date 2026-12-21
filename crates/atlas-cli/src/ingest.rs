@@ -7,12 +7,13 @@ use crate::Failure;
 use anyhow::{Context, anyhow};
 use atlas_engine::{
     COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
-    METRICS_SCHEMA, MemoryMetric, MetricsIngestStats, MetricsSidecar, ProfileMetric,
+    METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
 };
 use atlas_model::{Atlas, schema::Function};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
@@ -40,10 +41,10 @@ pub(crate) struct IngestCoverageArgs {
 pub(crate) struct IngestProfileArgs {
     /// atlas-data JSON 파일
     pub atlas: PathBuf,
-    /// 프로파일 입력 파일 (JSON, perf report --stdio, folded stacks, dhat-heap.json)
-    #[arg(long)]
-    pub input: PathBuf,
-    /// 입력 형식: auto, json, perf, folded, dhat
+    /// 프로파일 입력 파일 (gzip 지원, 같은 채널의 여러 파일은 같은 비중으로 평균)
+    #[arg(long = "input", required = true, value_name = "INPUT")]
+    pub inputs: Vec<PathBuf>,
+    /// 입력 형식: auto, json, perf, folded, dhat, firefox (samply)
     #[arg(long, default_value = "auto")]
     pub format: String,
     /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
@@ -181,80 +182,152 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
     finish(&args.out, &sidecar, summary)
 }
 
-fn profile_format<'a>(format: &'a str, text: &str) -> Result<&'a str, Failure> {
-    let head = text.trim_start();
+fn profile_format<'a>(format: &'a str, text: &str) -> Result<(&'a str, Value), Failure> {
+    let auto = matches!(format, "" | "auto");
+    let doc = if matches!(format, "json" | "dhat" | "firefox")
+        || auto && text.trim_start().starts_with(['{', '['])
+    {
+        serde_json::from_str(text).context("프로파일 JSON 형식 오류")?
+    } else {
+        Value::Null
+    };
     let stacked = |l: &str| folded_row(l).is_some_and(|(frames, _, _)| frames.len() > 1);
     let format = match format {
-        "" | "auto" if head.starts_with('{') && text.contains("\"dhatFileVersion\"") => "dhat",
-        "" | "auto" if head.starts_with(['{', '[']) => "json",
+        "" | "auto" if doc.get("dhatFileVersion").is_some() => "dhat",
+        "" | "auto" if doc.get("meta").is_some() && doc.get("threads").is_some() => "firefox",
+        "" | "auto" if !doc.is_null() => "json",
         "" | "auto" if text.lines().any(stacked) => "folded",
         "" | "auto" => "perf",
-        f @ ("json" | "perf" | "folded" | "dhat") => f,
-        f => return Err(anyhow!("--format {f}: auto, json, perf, folded, dhat 중 하나").into()),
+        f @ ("json" | "perf" | "folded" | "dhat" | "firefox") => f,
+        f => {
+            return Err(
+                anyhow!("--format {f}: auto, json, perf, folded, dhat, firefox 중 하나").into(),
+            );
+        }
     };
-    Ok(format)
+    Ok((format, doc))
 }
 
-fn merge_profile(sidecar: &mut MetricsSidecar, rows: Vec<Row<'_>>) -> MetricsIngestStats {
-    let mut stats = MetricsIngestStats::default();
-    sidecar.profile.clear();
-    for (fns, what, m) in rows {
-        tally(&mut stats, !fns.is_empty(), || what);
-        // a record naming several functions counts in full on each of them, marked ambiguous
-        for f in &fns {
-            let sum = sidecar.profile.entry(f.id.clone()).or_default();
-            sum.self_pct += m.self_pct;
-            sum.total_pct = m
-                .total_pct
-                .map(|t| t + sum.total_pct.unwrap_or(0.0))
-                .or(sum.total_pct);
-            sum.samples = m
-                .samples
-                .map(|n| n + sum.samples.unwrap_or(0))
-                .or(sum.samples);
-            sum.ambiguous |= fns.len() > 1;
+type Cpu = BTreeMap<String, ProfileMetric>;
+
+fn add_cpu(sum: &mut ProfileMetric, m: &ProfileMetric) {
+    sum.self_pct += m.self_pct;
+    if let Some(total) = m.total_pct {
+        *sum.total_pct.get_or_insert(0.0) += total;
+    }
+    if let Some(n) = m.samples {
+        *sum.samples.get_or_insert(0) += n;
+    }
+    sum.ambiguous |= m.ambiguous;
+}
+
+fn cpu_rows(rows: Vec<Row<'_>>, totals: HashMap<&str, f64>, stats: &mut MetricsIngestStats) -> Cpu {
+    let mut profile = Cpu::new();
+    for (fns, what, mut m) in rows {
+        tally(stats, !fns.is_empty(), || what);
+        // A record naming several functions counts in full on each of them.
+        m.ambiguous |= fns.len() > 1;
+        for f in fns {
+            add_cpu(profile.entry(f.id.clone()).or_default(), &m);
         }
     }
-    stats
+    for (id, pct) in totals {
+        profile.entry(id.into()).or_default().total_pct = Some(pct);
+    }
+    profile
 }
 
-/// Share per atlas function, from `perf report --stdio`, folded stacks (`a;b;c count`), a
-/// `dhat-heap.json` (share of the bytes allocated) or the generic JSON, into the metrics sidecar;
-/// a `--merge` file keeps its history and the other profile channel.
+/// Each input contributes one workload, regardless of its sample or allocation count.
 pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
     let atlas = crate::read_checked(&args.atlas)?;
-    let mut sidecar = load_metrics(args.merge.as_deref())?;
-    let text = read_text(&args.input)?;
-    let format = profile_format(&args.format, &text)?;
     let ix = AtlasIndex::build(&atlas);
     let strip = &args.strip_prefix;
-    let (rows, totals): (Vec<Row>, _) = match format {
-        "perf" => {
-            let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
-            let rows = text.lines().filter_map(perf_row);
-            (rows.map(row).collect(), HashMap::new())
+    let mut sidecar = load_metrics(args.merge.as_deref())?;
+    let mut sums = MetricsSidecar::default();
+    let mut sources = BTreeSet::new();
+    let mut peaks = 0;
+    for input in &args.inputs {
+        let text = read_profile_text(input)?;
+        let (format, doc) = profile_format(&args.format, &text)?;
+        sources.insert(format);
+        if sources.len() > 1 && sources.contains("dhat") {
+            return Err(anyhow!(
+                "--input: dhat와 CPU 프로파일은 따로 실행하고 --merge로 합쳐 주세요"
+            )
+            .into());
         }
-        "folded" => stack_rows(&ix, strip, text.lines().filter_map(folded_row)),
-        "dhat" => {
-            merge_dhat(&mut sidecar, &ix, strip, &text)?;
-            let summary = json!({"source": format, "functions": sidecar.memory.len(),
-                                 "stats": sidecar.memory_stats});
-            return finish(&args.out, &sidecar, summary);
+        if format == "dhat" {
+            peaks += usize::from(merge_dhat(&mut sums, &ix, strip, doc)?);
+            continue;
         }
-        _ => {
-            let row = |e: ProfileEntry| (ix.find(&e.at, strip), e.at.label(), e.metric);
-            let rows = json_list(&text, "entries")?.into_iter();
-            (rows.map(row).collect(), HashMap::new())
+        let stats = sums.profile_stats.get_or_insert_default();
+        let cpu = match format {
+            "firefox" => firefox(&doc, input, &ix, strip, stats)?,
+            "perf" => {
+                let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
+                let rows = text.lines().filter_map(perf_row).map(row);
+                cpu_rows(rows.collect(), HashMap::new(), stats)
+            }
+            "folded" => {
+                let (rows, totals) = stack_rows(&ix, strip, text.lines().filter_map(folded_row));
+                cpu_rows(rows, totals, stats)
+            }
+            _ => {
+                let entries = json_list(doc, "entries")?;
+                let row = |e: ProfileEntry| (ix.find(&e.at, strip), e.at.label(), e.metric);
+                cpu_rows(
+                    entries.into_iter().map(row).collect(),
+                    HashMap::new(),
+                    stats,
+                )
+            }
+        };
+        for (id, m) in cpu {
+            add_cpu(sums.profile.entry(id).or_default(), &m);
         }
-    };
-    let stats = merge_profile(&mut sidecar, rows);
-    for (id, pct) in totals {
-        sidecar.profile.entry(id.into()).or_default().total_pct = Some(pct);
     }
-    sidecar.profile_source = Some(format.into());
-    sidecar.profile_stats = Some(stats);
-    let summary = json!({"source": format, "functions": sidecar.profile.len(),
-                         "stats": sidecar.profile_stats});
+    let n = args.inputs.len() as f64;
+    let source = sources.into_iter().collect::<Vec<_>>().join("+");
+    let (functions, stats) = if source == "dhat" {
+        for m in sums.memory.values_mut() {
+            m.alloc_pct /= n;
+            m.total_alloc_pct = m.total_alloc_pct.map(|p| p / n);
+            if peaks > 0 {
+                m.peak_live_pct = Some(m.peak_live_pct.unwrap_or_default() / peaks as f64);
+                m.peak_live_bytes.get_or_insert(0);
+            }
+        }
+        sidecar.memory = sums.memory;
+        sidecar.memory_source = Some(source.clone());
+        sidecar.memory_stats = sums.memory_stats;
+        if sidecar.profile.is_empty() || sidecar.profile_source.as_deref() == Some("dhat") {
+            sidecar.profile.clear();
+            for (id, m) in &sidecar.memory {
+                sidecar.profile.insert(
+                    id.clone(),
+                    ProfileMetric {
+                        self_pct: m.alloc_pct,
+                        total_pct: m.total_alloc_pct,
+                        samples: m.blocks,
+                        ambiguous: m.ambiguous,
+                    },
+                );
+            }
+            sidecar.profile_source = Some(source.clone());
+            sidecar.profile_stats = sidecar.memory_stats.clone();
+        }
+        (sidecar.memory.len(), &sidecar.memory_stats)
+    } else {
+        for m in sums.profile.values_mut() {
+            m.self_pct /= n;
+            m.total_pct = m.total_pct.map(|p| p / n);
+        }
+        sidecar.profile = sums.profile;
+        sidecar.profile_source = Some(source.clone());
+        sidecar.profile_stats = sums.profile_stats;
+        (sidecar.profile.len(), &sidecar.profile_stats)
+    };
+    let summary = json!({"source": source, "functions": functions, "stats": stats});
     finish(&args.out, &sidecar, summary)
 }
 
@@ -275,9 +348,13 @@ pub(crate) fn run_ingest_history(args: IngestHistoryArgs) -> Result<String, Fail
     };
     let strip = &args.strip_prefix;
     let files: Files = match format {
-        "json" => (json_list::<HistoryEntry>(&text, "files")?.into_iter())
-            .map(|e| (norm_path(&e.file, strip), (e.metric, BTreeSet::new())))
-            .collect(),
+        "json" => {
+            let doc = serde_json::from_str(&text).context("JSON 형식 오류")?;
+            json_list::<HistoryEntry>(doc, "files")?
+                .into_iter()
+                .map(|e| (norm_path(&e.file, strip), (e.metric, BTreeSet::new())))
+                .collect()
+        }
         "p4" => history_p4(&text, strip),
         _ => history_git(&text, strip),
     };
@@ -436,14 +513,281 @@ fn folded_row(line: &str) -> Option<Stack> {
     Some((frames.split(';').map(frame).collect(), count as f64, count))
 }
 
+#[derive(PartialEq)]
+enum NormId {
+    Absent,
+    Valid(String, u32),
+    Invalid,
+}
+
+fn id_text(raw: &Value) -> Option<&str> {
+    match raw {
+        Value::Null => Some(""),
+        _ => raw.as_str().map(str::trim),
+    }
+}
+
+fn debug_id(raw: &Value) -> NormId {
+    let Some(s) = id_text(raw) else {
+        return NormId::Invalid;
+    };
+    if s.is_empty() {
+        return NormId::Absent;
+    }
+    let id = s.replace('-', "").to_ascii_lowercase();
+    if id.len() < 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return NormId::Invalid;
+    }
+    let (uuid, age) = id.split_at(32);
+    match u32::from_str_radix(if age.is_empty() { "0" } else { age }, 16) {
+        Ok(age) => NormId::Valid(uuid.into(), age),
+        Err(_) => NormId::Invalid,
+    }
+}
+
+fn array(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn index(v: &Value) -> Option<usize> {
+    v.as_u64()?.try_into().ok()
+}
+
+struct Symbols<'a> {
+    strings: &'a Value,
+    table: &'a Value,
+    addresses: HashMap<u32, usize>,
+}
+
+fn symbol_tables<'a>(doc: &Value, precog: &'a Value) -> HashMap<usize, Symbols<'a>> {
+    let libs = array(&doc["libs"]);
+    let data = array(&precog["data"]);
+    let mut tables = HashMap::new();
+    for (i, lib) in libs.iter().enumerate() {
+        let name = lib["debugName"].as_str().unwrap_or_default();
+        let id = debug_id(&lib["breakpadId"]);
+        let matches = data.iter().filter(|other| {
+            let other_name = other["debug_name"].as_str().unwrap_or_default();
+            let other_id = debug_id(&other["debug_id"]);
+            match (&id, &other_id) {
+                (NormId::Valid(..), NormId::Valid(..)) => {
+                    id == other_id
+                        && (name.is_empty() || other_name.is_empty() || name == other_name)
+                }
+                (NormId::Absent, NormId::Absent) => {
+                    let (Some(a), Some(b)) = (id_text(&lib["codeId"]), id_text(&other["code_id"]))
+                    else {
+                        return false;
+                    };
+                    if !a.is_empty() || !b.is_empty() {
+                        return a.eq_ignore_ascii_case(b);
+                    }
+                    !name.is_empty()
+                        && name == other_name
+                        && unique(libs.iter().filter(|l| l["debugName"] == name)).is_some()
+                        && unique(data.iter().filter(|l| l["debug_name"] == name)).is_some()
+                }
+                _ => false,
+            }
+        });
+        if let Some(other) = unique(matches) {
+            let addresses = array(&other["known_addresses"])
+                .iter()
+                .filter_map(|pair| Some((pair[0].as_u64()?.try_into().ok()?, index(&pair[1])?)))
+                .collect();
+            tables.insert(
+                i,
+                Symbols {
+                    strings: &precog["string_table"],
+                    table: &other["symbol_table"],
+                    addresses,
+                },
+            );
+        }
+    }
+    tables
+}
+
+impl Symbols<'_> {
+    fn frames(&self, rva: u32) -> Option<Vec<Locator>> {
+        let symbol = self.table.get(*self.addresses.get(&rva)?)?;
+        let string = |v: &Value| Some(self.strings[index(v)?].as_str()?.to_owned());
+        let name = string(&symbol["symbol"]);
+        // samply stores the inlined callee first.
+        let mut frames: Vec<_> = array(&symbol["frames"])
+            .iter()
+            .map(|f| Locator {
+                function: string(&f["function"]),
+                file: string(&f["file"]),
+                line: f["line"].as_u64().and_then(|n| n.try_into().ok()),
+                ..Locator::default()
+            })
+            .collect();
+        if let Some(outer) = frames.last_mut() {
+            outer.function = outer.function.take().or(name);
+        } else {
+            frames.push(Locator {
+                function: Some(name?),
+                ..Locator::default()
+            });
+        }
+        Some(frames)
+    }
+}
+
+/// Strings and tables moved into shared at different times. A flagged column
+/// uses zero both for a valid index and for a missing value.
+fn firefox_frame(
+    doc: &Value,
+    thread: &Value,
+    frame: usize,
+    symbols: &HashMap<usize, Symbols>,
+) -> Vec<Locator> {
+    let shared = &doc["shared"];
+    let table = |key: &str| shared.get(key).unwrap_or(&thread[key]);
+    let frames = table("frameTable");
+    let funcs = table("funcTable");
+    let Some(func) = index(&frames["func"][frame]) else {
+        return vec![];
+    };
+    let field = |t: &Value, i: usize, key: &str, flag: u64| {
+        if let Some(flags) = t.get("flags")
+            && flags[i].as_u64()? & flag == 0
+        {
+            return None;
+        }
+        index(&t[key][i])
+    };
+    let address = |key| field(frames, frame, key, 1 << 1);
+    let library = || {
+        let res = field(funcs, func, "resource", 1 << 2)?;
+        index(&table("resourceTable")["lib"][res])
+    };
+    if let Some(rva) = address("address").and_then(|n| n.try_into().ok())
+        && let Some(lib) = address("lib").or_else(library)
+        && let Some(inline) = symbols.get(&lib).and_then(|s| s.frames(rva))
+    {
+        return inline;
+    }
+    let string = |i: usize| Some(table("stringArray")[i].as_str()?.to_owned());
+    let file = if funcs.get("source").is_some() {
+        field(funcs, func, "source", 1 << 3).and_then(|i| index(&shared["sources"]["filename"][i]))
+    } else {
+        index(&funcs["fileName"][func])
+    };
+    let line = field(frames, frame, "line", 1 << 4)
+        .or_else(|| field(funcs, func, "lineNumber", 1 << 4))
+        .or_else(|| field(funcs, func, "startLine", 1 << 4));
+    vec![Locator {
+        function: index(&funcs["name"][func]).and_then(string),
+        file: file.and_then(string),
+        line: line.and_then(|n| n.try_into().ok()),
+        ..Locator::default()
+    }]
+}
+
+fn firefox(
+    doc: &Value,
+    path: &Path,
+    ix: &AtlasIndex<'_>,
+    strip: &[String],
+    stats: &mut MetricsIngestStats,
+) -> anyhow::Result<Cpu> {
+    let companion = path.with_extension("syms.json");
+    let mut precog = Value::Null;
+    if companion.exists() {
+        let text = read_profile_text(&companion)?;
+        if !text.trim().is_empty() {
+            precog = serde_json::from_str(&text)
+                .with_context(|| format!("{} JSON 형식 오류", companion.display()))?;
+        }
+    }
+    let symbols = symbol_tables(doc, &precog);
+    let mut sums: BTreeMap<&str, ProfileMetric> = BTreeMap::new();
+    let mut labels = BTreeMap::new();
+    let mut symbolic = false;
+    let mut whole = 0.0;
+    for thread in array(&doc["threads"]) {
+        let samples = &thread["samples"];
+        let stacks = doc["shared"]
+            .get("stackTable")
+            .unwrap_or(&thread["stackTable"]);
+        let mut resolved = HashMap::new();
+        for (i, leaf) in array(&samples["stack"]).iter().enumerate() {
+            let weight = samples["weight"][i].as_f64().unwrap_or(1.0);
+            if !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            whole += weight;
+            let mut on = BTreeSet::new();
+            let mut stack = index(leaf);
+            while let Some(k) = stack {
+                let Some(frame) = index(&stacks["frame"][k]) else {
+                    break;
+                };
+                let ids = resolved.entry(frame).or_insert_with(|| {
+                    firefox_frame(doc, thread, frame, &symbols)
+                        .into_iter()
+                        .filter_map(|at| {
+                            let name = at.function.as_deref().unwrap_or_default().trim();
+                            let raw = name
+                                .strip_prefix("0x")
+                                .or_else(|| name.strip_prefix("0X"))
+                                .is_some_and(|s| s.bytes().all(|c| c.is_ascii_hexdigit()));
+                            symbolic |=
+                                !name.is_empty() && !raw || at.file.is_some() && at.line.is_some();
+                            let hit = ix.find_strict(&at, strip);
+                            labels.insert(at.label(), hit.is_some());
+                            hit.map(|f| f.id.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for &id in ids.iter() {
+                    if on.insert(id) {
+                        let m = sums.entry(id).or_default();
+                        *m.total_pct.get_or_insert(0.0) += weight;
+                        if on.len() == 1 {
+                            m.self_pct += weight;
+                            *m.samples.get_or_insert(0) += 1;
+                        }
+                    }
+                }
+                stack = if let Some(offsets) = stacks.get("prefixOffset") {
+                    index(&offsets[k]).and_then(|n| k.checked_sub(n))
+                } else {
+                    index(&stacks["prefix"][k])
+                }
+                .filter(|&parent| parent < k);
+            }
+        }
+    }
+    if !symbolic {
+        anyhow::bail!(
+            "{}: Firefox 심볼 없음. samply record --unstable-presymbolicate 또는 --presymbolicate로 다시 기록해 주세요",
+            path.display()
+        );
+    }
+    for (label, mapped) in labels {
+        tally(stats, mapped, || label);
+    }
+    Ok(sums
+        .into_iter()
+        .map(|(id, mut m)| {
+            m.self_pct = m.self_pct / whole * 100.0;
+            m.total_pct = m.total_pct.map(|w| w / whole * 100.0);
+            (id.into(), m)
+        })
+        .collect())
+}
+
 /// The allocation points of a `dhat-heap.json`: `pps` with the bytes (`tb`), the blocks (`tbk`)
 /// and the frames (`fs`, innermost first, into `ftbl`), each frame `0x…: name (file:line:col)`.
 fn merge_dhat(
     sidecar: &mut MetricsSidecar,
     ix: &AtlasIndex<'_>,
     strip: &[String],
-    text: &str,
-) -> anyhow::Result<()> {
+    doc: Value,
+) -> anyhow::Result<bool> {
     #[derive(Deserialize)]
     struct Dhat {
         pps: Vec<Point>,
@@ -464,7 +808,7 @@ fn merge_dhat(
         live: u128,
         blocks: Option<u128>,
     }
-    let doc: Dhat = serde_json::from_str(text).context("dhat JSON 형식 오류")?;
+    let doc: Dhat = serde_json::from_value(doc).context("dhat JSON 형식 오류")?;
     let frame = |k: usize| {
         let raw = doc.ftbl.get(k).map_or("", String::as_str);
         let named = raw.split_once(": ").map_or(raw, |(_, named)| named);
@@ -495,7 +839,7 @@ fn merge_dhat(
         for k in p.fs {
             let hit = resolved.entry(k).or_insert_with(|| {
                 let at = frame(k);
-                let f = ix.find_dhat(&at, strip);
+                let f = ix.find_strict(&at, strip);
                 labels.insert(at.label(), f.is_some());
                 f
             });
@@ -513,44 +857,25 @@ fn merge_dhat(
             }
         }
     }
-    let mut stats = MetricsIngestStats::default();
+    let stats = sidecar.memory_stats.get_or_insert_default();
     for (label, mapped) in labels {
-        tally(&mut stats, mapped, || label);
+        tally(stats, mapped, || label);
     }
     let pct = |n: u128, total: u128| n as f64 / total.max(1) as f64 * 100.0;
-    let mirror = sidecar.profile.is_empty() || sidecar.profile_source.as_deref() == Some("dhat");
-    sidecar.memory.clear();
-    if mirror {
-        sidecar.profile.clear();
-        sidecar.profile_source = Some("dhat".into());
-        sidecar.profile_stats = Some(stats.clone());
-    }
     for (id, sum) in sums {
-        let metric = MemoryMetric {
-            alloc_bytes: sum.own.try_into()?,
-            alloc_pct: pct(sum.own, allocated),
-            total_alloc_pct: Some(pct(sum.inclusive, allocated)),
-            peak_live_bytes: peak.map(|_| sum.live.try_into()).transpose()?,
-            peak_live_pct: peak.map(|total| pct(sum.live, total)),
-            blocks: sum.blocks.map(u64::try_from).transpose()?,
-            ambiguous: false,
-        };
-        if mirror {
-            sidecar.profile.insert(
-                id.into(),
-                ProfileMetric {
-                    self_pct: metric.alloc_pct,
-                    total_pct: metric.total_alloc_pct,
-                    samples: metric.blocks,
-                    ambiguous: false,
-                },
-            );
+        let m = sidecar.memory.entry(id.into()).or_default();
+        m.alloc_bytes = (u128::from(m.alloc_bytes) + sum.own).try_into()?;
+        m.alloc_pct += pct(sum.own, allocated);
+        *m.total_alloc_pct.get_or_insert(0.0) += pct(sum.inclusive, allocated);
+        if let Some(total) = peak {
+            m.peak_live_bytes = m.peak_live_bytes.max(Some(sum.live.try_into()?));
+            *m.peak_live_pct.get_or_insert(0.0) += pct(sum.live, total);
         }
-        sidecar.memory.insert(id.into(), metric);
+        if let Some(blocks) = sum.blocks {
+            m.blocks = Some((u128::from(m.blocks.unwrap_or_default()) + blocks).try_into()?);
+        }
     }
-    sidecar.memory_source = Some("dhat".into());
-    sidecar.memory_stats = Some(stats);
-    Ok(())
+    Ok(peak.is_some())
 }
 
 /// One row per different frame of the stacks, and each function's share of the stacks it is on
@@ -717,6 +1042,7 @@ struct AtlasIndex<'a> {
     by_file: HashMap<String, Vec<&'a Function>>,
     /// the [`skeleton`] of each name, and its last `::` part
     by_name: HashMap<String, Vec<&'a Function>>,
+    by_qualified: HashMap<String, Vec<&'a Function>>,
     /// normalized file -> the file as the atlas writes it
     atlas_files: HashMap<String, String>,
 }
@@ -735,6 +1061,16 @@ impl<'a> AtlasIndex<'a> {
                 .or_insert_with(|| f.file.clone());
             ix.by_file.entry(file).or_default().push(f);
             let name = skeleton(&f.name);
+            let stripped = f.id.strip_prefix(&format!("{}::", f.krate));
+            for key in [name.clone(), skeleton(&f.id)]
+                .into_iter()
+                .chain(stripped.map(skeleton))
+            {
+                let matches = ix.by_qualified.entry(key).or_default();
+                if !matches.iter().any(|other| other.id == f.id) {
+                    matches.push(f);
+                }
+            }
             let tail = name.rsplit("::").next().unwrap_or_default();
             if tail != name {
                 ix.by_name.entry(tail.into()).or_default().push(f);
@@ -780,21 +1116,17 @@ impl<'a> AtlasIndex<'a> {
         }
     }
 
-    /// dhat shortens paths to three components. Only a unique frame can own an allocation.
-    fn find_dhat(&self, at: &Locator, strip: &[String]) -> Option<&'a Function> {
-        fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
-            let first = matches.next()?;
-            matches.next().is_none().then_some(first)
-        }
-
+    /// dhat shortens paths, while DWARF often has the whole build path.
+    fn find_strict(&self, at: &Locator, strip: &[String]) -> Option<&'a Function> {
         if let (Some(file), Some(line)) = (&at.file, at.line) {
             let file = norm_path(file, strip);
-            let suffix = format!("/{file}");
-            let files = self
-                .by_file
-                .iter()
-                .filter(|(path, _)| **path == file || path.ends_with(&suffix));
-            if let Some((_, fns)) = unique(files)
+            let files = self.by_file.get(&file).or_else(|| {
+                let suffix = |a: &str, b: &str| a.strip_suffix(b).is_some_and(|p| p.ends_with('/'));
+                unique(self.by_file.iter().filter_map(|(path, fns)| {
+                    (suffix(path, &file) || suffix(&file, path)).then_some(fns)
+                }))
+            });
+            if let Some(fns) = files
                 && let Some(f) = unique(
                     fns.iter()
                         .copied()
@@ -805,19 +1137,11 @@ impl<'a> AtlasIndex<'a> {
             }
         }
 
-        let name = rust_function_name(at.function.as_deref()?);
+        let name = skeleton(at.function.as_deref()?);
         if !name.contains("::") {
             return None;
         }
-        let by_id = self.by_id.get(name).copied();
-        let named = self
-            .by_name
-            .get(&skeleton(name))
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|f| f.name == name && f.id != name);
-        unique(by_id.into_iter().chain(named))
+        unique(self.by_qualified.get(&name)?.iter().copied())
     }
 
     /// The functions a key names: an id, a symbol, else a (demangled) name.
@@ -843,6 +1167,11 @@ impl<'a> AtlasIndex<'a> {
         let narrow: Vec<&Function> = fns.iter().filter(scoped).copied().collect();
         if narrow.is_empty() { fns } else { narrow }
     }
+}
+
+fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 /// A demangled name or signature as a bare qualified name, without return type, template
@@ -974,17 +1303,32 @@ fn tally(stats: &mut MetricsIngestStats, mapped: bool, what: impl FnOnce() -> St
 /// Windows PowerShell's `>` writes it.
 fn read_text(path: &Path) -> anyhow::Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
+    Ok(decode_text(&bytes))
+}
+
+fn read_profile_text(path: &Path) -> anyhow::Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
+    let mut plain = Vec::new();
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_end(&mut plain)
+            .with_context(|| format!("{} gzip 압축 해제 실패", path.display()))?;
+        return Ok(decode_text(&plain));
+    }
+    Ok(decode_text(&bytes))
+}
+
+fn decode_text(bytes: &[u8]) -> String {
     if let Some(utf16) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let units = utf16.as_chunks().0.iter().map(|p| u16::from_le_bytes(*p));
-        return Ok(String::from_utf16_lossy(&units.collect::<Vec<_>>()));
+        return String::from_utf16_lossy(&units.collect::<Vec<_>>());
     }
-    let utf8 = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    Ok(String::from_utf8_lossy(utf8).into_owned())
+    let utf8 = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(utf8).into_owned()
 }
 
 /// `[...]` or `{"<key>": [...]}`.
-fn json_list<T: DeserializeOwned>(text: &str, key: &str) -> anyhow::Result<Vec<T>> {
-    let mut doc: Value = serde_json::from_str(text).context("JSON 형식 오류")?;
+fn json_list<T: DeserializeOwned>(mut doc: Value, key: &str) -> anyhow::Result<Vec<T>> {
     let list = doc.get_mut(key).map(Value::take).unwrap_or(doc);
     serde_json::from_value(list).with_context(|| format!("[...] 또는 {{\"{key}\": [...]}}가 아님"))
 }

@@ -11,11 +11,13 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod beam;
 mod config;
 mod context;
 mod cpp;
 mod gate;
 mod ledger;
+mod macro_plan;
 mod measure;
 mod ratchet;
 mod report;
@@ -122,6 +124,12 @@ pub struct RunArgs {
     /// RSI 설정 파일. 명시한 경우에만 읽는다
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    /// RSI에서 동시에 평가할 후보 수
+    #[arg(long)]
+    pub beam_width: Option<usize>,
+    /// RSI 후보 범위
+    #[arg(long, value_enum)]
+    pub scope: Option<config::Scope>,
     /// 워크로드의 입력 디렉터리 (기본은 저장소의 .atlas-harness/corpus)
     #[arg(long, value_name = "PATH")]
     pub corpus: Option<PathBuf>,

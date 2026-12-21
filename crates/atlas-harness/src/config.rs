@@ -31,10 +31,23 @@ pub enum Objective {
     Pareto,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    #[default]
+    Micro,
+    Macro,
+    Hybrid,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Target {
     pub objective: Objective,
+    pub scope: Scope,
+    pub beam_width: usize,
     pub max_rounds: u32,
     pub candidates_per_round: usize,
     pub max_attempts: u32,
@@ -46,6 +59,8 @@ impl Default for Target {
     fn default() -> Self {
         Self {
             objective: Objective::Pareto,
+            scope: Scope::Micro,
+            beam_width: 1,
             max_rounds: 3,
             candidates_per_round: 5,
             max_attempts: 3,
@@ -65,6 +80,10 @@ pub struct Build {
     pub atlas_cmd: Option<String>,
     pub profile_build_cmd: Option<String>,
     pub profile_bin: Option<String>,
+    pub cpu_profile_build_cmd: Option<String>,
+    pub cpu_profile_bin: Option<String>,
+    pub mem_profile_build_cmd: Option<String>,
+    pub mem_profile_bin: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -83,6 +102,8 @@ pub struct Gate {
     pub max_rss_regression_pct: f64,
     pub max_speed_regression_pct: f64,
     pub ab_pairs: usize,
+    #[serde(default)]
+    pub complexity: Option<ComplexityGate>,
 }
 
 impl Default for Gate {
@@ -94,15 +115,53 @@ impl Default for Gate {
             max_rss_regression_pct: 2.0,
             max_speed_regression_pct: 2.0,
             ab_pairs: 8,
+            complexity: None,
         }
     }
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComplexityGate {
+    pub max_changed_loc: Option<usize>,
+    pub max_macro_changed_loc: Option<usize>,
+    pub max_fn_lines: Option<u32>,
+    pub max_fn_cyclomatic: Option<u32>,
+    pub max_fn_nesting: Option<u32>,
+}
+
+impl ComplexityGate {
+    pub fn loc_limit(&self, is_macro: bool) -> Option<usize> {
+        if is_macro {
+            self.max_macro_changed_loc.or(self.max_changed_loc)
+        } else {
+            self.max_changed_loc
+        }
+    }
+}
+
+fn commands<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let mut cmds = match OneOrMany::deserialize(d)? {
+        OneOrMany::One(cmd) => vec![cmd],
+        OneOrMany::Many(cmds) => cmds,
+    };
+    cmds.retain(|cmd| !cmd.trim().is_empty());
+    Ok(cmds)
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Profile {
-    pub cpu_cmd: Option<String>,
-    pub mem_cmd: Option<String>,
+    #[serde(deserialize_with = "commands")]
+    pub cpu_cmd: Vec<String>,
+    #[serde(deserialize_with = "commands")]
+    pub mem_cmd: Vec<String>,
     pub strip_prefix: Vec<String>,
 }
 
@@ -130,6 +189,12 @@ impl CliOverrides<'_> {
     fn apply(self, cfg: &mut Config) {
         let a = self.args;
         let explicit = |id| self.matches.value_source(id) == Some(ValueSource::CommandLine);
+        if explicit("scope") {
+            cfg.target.scope = a.scope.unwrap();
+        }
+        if explicit("beam_width") {
+            cfg.target.beam_width = a.beam_width.unwrap();
+        }
         if explicit("limit") {
             cfg.target.candidates_per_round = a.queue.limit;
         }
@@ -183,14 +248,30 @@ pub fn load_config(
         &mut build.extra_check,
         &mut build.atlas_cmd,
         &mut build.profile_build_cmd,
-        &mut cfg.profile.cpu_cmd,
-        &mut cfg.profile.mem_cmd,
+        &mut build.profile_bin,
+        &mut build.cpu_profile_build_cmd,
+        &mut build.cpu_profile_bin,
+        &mut build.mem_profile_build_cmd,
+        &mut build.mem_profile_bin,
     ] {
         cmd.take_if(|s| s.trim().is_empty());
     }
 
     ensure!(cfg.version == 1, "expected version = 1");
     let target = &mut cfg.target;
+    ensure!(target.beam_width >= 1, "beam_width must be >= 1");
+    if let Some(c) = &cfg.gate.complexity {
+        ensure!(c.max_changed_loc != Some(0), "max_changed_loc must be >= 1");
+        ensure!(
+            c.max_macro_changed_loc != Some(0),
+            "max_macro_changed_loc must be >= 1"
+        );
+        ensure!(c.max_fn_lines != Some(0), "max_fn_lines must be >= 1");
+        ensure!(
+            c.max_fn_cyclomatic != Some(0),
+            "max_fn_cyclomatic must be >= 1"
+        );
+    }
     ensure!(target.max_rounds >= 1, "max_rounds must be >= 1");
     ensure!(
         target.candidates_per_round >= 1,
@@ -255,8 +336,49 @@ pub fn resolve_release_bin(worktree: &Path, target_dir: Option<&Path>, build: &B
         .join(format!("{}{EXE_SUFFIX}", build.release_bin))
 }
 
+pub fn channel_profile_build_cmd(build: &Build, is_cpu: bool) -> Option<&str> {
+    let cmd = if is_cpu {
+        &build.cpu_profile_build_cmd
+    } else {
+        &build.mem_profile_build_cmd
+    };
+    cmd.as_deref().or(build.profile_build_cmd.as_deref())
+}
+
+pub fn channel_profile_bin(build: &Build, is_cpu: bool) -> Option<&str> {
+    let bin = if is_cpu {
+        &build.cpu_profile_bin
+    } else {
+        &build.mem_profile_bin
+    };
+    bin.as_deref().or(build.profile_bin.as_deref())
+}
+
+pub fn resolve_channel_profile_bin(
+    worktree: &Path,
+    target_dir: Option<&Path>,
+    build: &Build,
+    is_cpu: bool,
+) -> PathBuf {
+    profile_path(
+        worktree,
+        target_dir,
+        build,
+        channel_profile_bin(build, is_cpu),
+    )
+}
+
 pub fn resolve_profile_bin(worktree: &Path, target_dir: Option<&Path>, build: &Build) -> PathBuf {
-    if let Some(path) = &build.profile_bin {
+    profile_path(worktree, target_dir, build, build.profile_bin.as_deref())
+}
+
+fn profile_path(
+    worktree: &Path,
+    target_dir: Option<&Path>,
+    build: &Build,
+    path: Option<&str>,
+) -> PathBuf {
+    if let Some(path) = path {
         let dir = target_dir.unwrap_or(Path::new("target"));
         return worktree.join(path.replace("{target_dir}", &dir.to_string_lossy()));
     }
@@ -340,6 +462,9 @@ oracle = "file-equal"
         let cfg = load(&repo, MANIFEST).unwrap();
         assert_eq!(cfg.version, 1);
         assert_eq!(cfg.target.objective, Objective::Pareto);
+        assert_eq!(cfg.target.scope, Scope::Micro);
+        assert_eq!(cfg.target.beam_width, 1);
+        assert!(cfg.gate.complexity.is_none());
         assert_eq!(cfg.target.max_rounds, 3);
         assert_eq!(cfg.target.candidates_per_round, 5);
         assert_eq!(cfg.target.max_attempts, 3);
@@ -348,7 +473,7 @@ oracle = "file-equal"
         assert_eq!(cfg.build.build_cmd, None);
         assert_eq!(cfg.build.test_cmd, None);
         assert_eq!(cfg.build.profile_build_cmd, None);
-        assert_eq!(cfg.profile.mem_cmd, None);
+        assert!(cfg.profile.mem_cmd.is_empty());
         assert_eq!(cfg.target.readonly_prefix, ["atlas-rsi.toml"]);
         let sub = repo.join("sub");
         fs::create_dir(&sub).unwrap();
@@ -377,10 +502,116 @@ oracle = "file-equal"
             let err = load(&repo, &text).unwrap_err();
             assert!(format!("{err:#}").contains(message), "{err:#}");
         }
-        for key in ["max_rounds", "candidates_per_round", "max_attempts"] {
+        for key in [
+            "max_rounds",
+            "candidates_per_round",
+            "max_attempts",
+            "beam_width",
+        ] {
             let text = format!("{MANIFEST}\n[target]\n{key} = 0");
             assert!(load(&repo, &text).unwrap_err().to_string().contains(key));
         }
+        for key in [
+            "max_changed_loc",
+            "max_macro_changed_loc",
+            "max_fn_lines",
+            "max_fn_cyclomatic",
+            "unknown",
+        ] {
+            let text = format!("{MANIFEST}\n[gate.complexity]\n{key} = 0");
+            assert!(format!("{:#}", load(&repo, &text).unwrap_err()).contains(key));
+        }
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn explicit_beam_and_scope_override_manifest_and_validate_after_merge() {
+        use crate::{Cli, Cmd};
+        use clap::{CommandFactory, FromArgMatches};
+        let repo = temp("config-beam");
+        let text = format!(
+            "{MANIFEST}\n[target]\nscope = 'macro'\nbeam_width = 4\n[gate.complexity]\nmax_fn_nesting = 0\nmax_changed_loc = 17"
+        );
+        let path = repo.join("rsi.toml");
+        fs::write(&path, &text).unwrap();
+        let run = |flags: &[&str]| -> Result<Config> {
+            let base = [
+                "atlas-harness",
+                "run",
+                repo.to_str().unwrap(),
+                "--agent-cmd",
+                "true",
+                "--config",
+                path.to_str().unwrap(),
+            ];
+            let matches = Cli::command().try_get_matches_from(base.iter().chain(flags))?;
+            let Cmd::Run(mut args) = Cli::from_arg_matches(&matches)?.command else {
+                unreachable!()
+            };
+            Ok(args
+                .load_config(matches.subcommand_matches("run").unwrap())?
+                .unwrap())
+        };
+        let cfg = run(&[]).unwrap();
+        assert_eq!((cfg.target.scope, cfg.target.beam_width), (Scope::Macro, 4));
+        let limits = cfg.gate.complexity.unwrap();
+        assert_eq!(limits.max_fn_nesting, Some(0));
+        assert_eq!(limits.loc_limit(true), Some(17));
+        fs::write(&path, format!("{text}\nmax_macro_changed_loc = 23")).unwrap();
+        let cfg = run(&["--beam-width", "1", "--scope", "hybrid"]).unwrap();
+        assert_eq!(
+            (cfg.target.scope, cfg.target.beam_width),
+            (Scope::Hybrid, 1)
+        );
+        let limits = cfg.gate.complexity.unwrap();
+        assert_eq!(limits.loc_limit(false), Some(17));
+        assert_eq!(limits.loc_limit(true), Some(23));
+        assert!(
+            run(&["--beam-width", "0"])
+                .unwrap_err()
+                .to_string()
+                .contains("beam_width")
+        );
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn profile_commands_accept_strings_and_lists_and_resolve_per_channel() {
+        let repo = temp("config-channels");
+        let text = MANIFEST
+            .replace(
+                "[profile]",
+                r#"
+            profile_bin = "common"
+            cpu_profile_build_cmd = "build cpu"
+            mem_profile_build_cmd = "build mem"
+            cpu_profile_bin = "{target_dir}/cpu"
+            mem_profile_bin = "  "
+            [profile]
+            cpu_cmd = ["first", "", "  ", "second"]
+        "#,
+            )
+            .replace(r#""\t""#, "'heap'");
+        let cfg = load(&repo, &text).unwrap();
+        assert_eq!(cfg.profile.cpu_cmd, ["first", "second"]);
+        assert_eq!(cfg.profile.mem_cmd, ["heap"]);
+        let build = &cfg.build;
+        assert_eq!(channel_profile_build_cmd(build, true), Some("build cpu"));
+        assert_eq!(channel_profile_build_cmd(build, false), Some("build mem"));
+        assert_eq!(
+            resolve_channel_profile_bin(&repo, None, build, true),
+            repo.join("target/cpu")
+        );
+        assert_eq!(
+            resolve_channel_profile_bin(&repo, None, build, false),
+            repo.join("common")
+        );
+        let fallback = text.replace("build cpu", " ").replace(
+            "\nprofile_build_cmd = \" \"",
+            "\nprofile_build_cmd = \"shared\"",
+        );
+        let cfg = load(&repo, &fallback).unwrap();
+        assert_eq!(channel_profile_build_cmd(&cfg.build, true), Some("shared"));
         fs::remove_dir_all(repo).unwrap();
     }
 
@@ -391,6 +622,8 @@ oracle = "file-equal"
             MANIFEST.replace("{bin}", "{bin} {corpus}"),
             MANIFEST.replace("[profile]", "[profile]\ncpu_cmd = '{corpus}/cpu'"),
             MANIFEST.replace(r#""\t""#, "'{corpus}/mem'"),
+            MANIFEST.replace("[profile]", "[profile]\ncpu_cmd = ['ok', '{corpus}/cpu']"),
+            MANIFEST.replace(r#""\t""#, "['ok', '{corpus}/mem']"),
         ];
         for text in &examples {
             let err = load(&repo, text).unwrap_err();
