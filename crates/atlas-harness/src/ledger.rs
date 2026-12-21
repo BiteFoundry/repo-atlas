@@ -57,7 +57,7 @@ pub struct RoundResume {
 pub fn resume_round_state(rows: &[Value], run: &str, max_attempts: u32) -> RoundResume {
     let entries = rows
         .iter()
-        .filter(|r| r["run"] == run && r.get("round").is_some());
+        .filter(|r| r["run"] == run && r.get("round").is_some() && r["outcome"] != "verify");
     let start_round = entries
         .clone()
         .filter_map(|r| r["round"].as_u64())
@@ -97,7 +97,8 @@ pub fn prompt_section_for_cluster(
     ids: &[&str],
     files: &[&str],
 ) -> String {
-    let mut out = String::new();
+    let mut lines = Vec::new();
+    let mut failures = HashMap::new();
     // Newest first so the pack's byte limit drops older experiments first.
     for row in rows.iter().rev().filter(|r| r["run"] == run) {
         let id = row["candidate"].as_str().unwrap_or_default();
@@ -116,12 +117,19 @@ pub fn prompt_section_for_cluster(
                     || overlaps("members", ids)
                     || overlaps("memberFiles", files) =>
             {
-                let reason = row["reason"].as_str().unwrap_or_default();
-                format!(
-                    "failed stage {}: {}",
-                    row["stage"],
-                    reason.lines().next().unwrap_or_default()
-                )
+                let reason = row["reason"]
+                    .as_str()
+                    .and_then(|s| s.lines().next())
+                    .unwrap_or_default();
+                let stage = &row["stage"];
+                let (_, count) = failures
+                    .entry((id, stage, reason))
+                    .or_insert((lines.len(), 0));
+                *count += 1;
+                if *count > 1 {
+                    continue;
+                }
+                format!("failed stage {stage}: {reason}")
             }
             Some("commit") => format!(
                 "committed {}",
@@ -129,10 +137,10 @@ pub fn prompt_section_for_cluster(
             ),
             _ => continue,
         };
-        if out.is_empty() {
-            out.push_str("## Previous experiments in this run\n\n");
+        let mut out = format!("- round {} {id}: {detail}", row["round"]);
+        if let Some(strategy) = row["strategy"].as_str().filter(|s| !s.is_empty()) {
+            write!(out, " [{strategy}]").unwrap();
         }
-        write!(out, "- round {} {id}: {detail}", row["round"]).unwrap();
         for w in row["workloads"].as_array().into_iter().flatten() {
             write!(out, " {}", w["name"].as_str().unwrap_or_default()).unwrap();
             if let Some(p) = w["speedupPct"].as_f64() {
@@ -142,15 +150,53 @@ pub fn prompt_section_for_cluster(
                 write!(out, " rssReduction {p:+.2}%").unwrap();
             }
         }
-        out.push('\n');
+        lines.push(out);
     }
-    out
+    if lines.is_empty() {
+        return String::new();
+    }
+    for (index, count) in failures.into_values() {
+        if count >= 2 {
+            write!(lines[index], " (×{count})").unwrap();
+        }
+    }
+    format!(
+        "## Previous experiments in this run\n\n{}\n",
+        lines.join("\n")
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::report::rows;
+
+    #[test]
+    fn verify_selects_the_run_without_contributing_to_resume_or_prompt() {
+        let log = rows(
+            r#"{"run":"r","round":0,"candidate":"final_verify","outcome":"verify","workloads":[{"name":"hidden"}]}"#,
+        );
+        assert_eq!(last_run_for_kind(&log, true), Some("r"));
+        assert_eq!(resume_round_state(&log, "r", 3).start_round, 1);
+        assert_eq!(prompt_section(&log, "r", "final_verify", ""), "");
+    }
+
+    #[test]
+    fn repeated_failures_keep_only_the_newest_strategy_and_training_metrics() {
+        let log = rows(
+            r#"{"run":"r","round":1,"candidate":"x","outcome":"fail","strategy":"old","stage":2,"reason":"slow\ntrace","workloads":[{"name":"old"}]}
+            {"run":"r","round":1,"candidate":"x","outcome":"fail","strategy":"","stage":1,"reason":"slow"}
+            {"run":"r","round":2,"candidate":"y","outcome":"commit","strategy":"cache","diffStat":"1 file"}
+            {"run":"r","round":2,"candidate":"x","outcome":"fail","strategy":"reuse","stage":2,"reason":"slow\nnew trace","workloads":[{"name":"train","speedupPct":-2}],"holdouts":[{"name":"secret","speedupPct":-99}]}"#,
+        );
+        assert_eq!(
+            prompt_section(&log, "r", "x", ""),
+            "## Previous experiments in this run\n\n\
+            - round 2 x: failed stage 2: slow [reuse] train speedup -2.00% (×2)\n\
+            - round 2 y: committed 1 file [cache]\n\
+            - round 1 x: failed stage 1: slow\n"
+        );
+    }
 
     #[test]
     fn resume_selects_the_latest_run_of_the_requested_kind() {

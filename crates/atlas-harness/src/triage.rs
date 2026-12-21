@@ -174,6 +174,35 @@ pub(super) fn metric<'a, T>(map: &'a BTreeMap<String, T>, f: &Function) -> Optio
     map.get(&f.id).or_else(|| map.get(f.symbol.as_deref()?))
 }
 
+/// Unexplained inclusive share hints at external or unmapped calls for ranking.
+/// Overlapping callee costs and incomplete edges prevent a mathematical lower bound.
+pub(crate) fn unattributed_cpu_pct(view: &View<'_>, sidecar: &MetricsSidecar, f: &Function) -> f64 {
+    if sidecar.profile_source.as_deref() == Some("dhat") {
+        return 0.0;
+    }
+    let Some(p) = metric(&sidecar.profile, f) else {
+        return 0.0;
+    };
+    let Some(total) = p.total_pct else { return 0.0 };
+    let mut seen = HashSet::from([f.id.as_str()]);
+    let callee_sum: f64 = view
+        .snapshot
+        .edges
+        .get(f.id.as_str())
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e.kind == atlas_model::schema::EdgeKind::Call
+                && e.conf.is_none()
+                && seen.insert(e.to.as_str())
+        })
+        .filter_map(|e| view.snapshot.functions.get(e.to.as_str()))
+        .filter_map(|g| metric(&sidecar.profile, g))
+        .map(|c| c.total_pct.unwrap_or(c.self_pct))
+        .sum();
+    (total - p.self_pct - callee_sum).max(0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn rsi_candidates(
     atlas: &Atlas,
@@ -253,19 +282,35 @@ pub fn rsi_candidates_with_scope(
                     let peak = m
                         .peak_live_pct
                         .map_or(String::new(), |p| format!("peakLivePct={p}, "));
-                    let reason = format!(
+                    let mut reason = format!(
                         "{peak}allocPct={}, allocBytes={}",
                         m.alloc_pct, m.alloc_bytes
                     );
+                    if let Some(b) = m.blocks.filter(|&b| b > 0) {
+                        reason.push_str(&format!(", blocks={b}, avgBytes={}", m.alloc_bytes / b));
+                    }
+                    if let Some(t) = m.total_alloc_pct.filter(|&t| t > m.alloc_pct + 1.0) {
+                        reason.push_str(&format!(", totalAllocPct={t:.1}"));
+                    }
                     let score = m.peak_live_pct.unwrap_or(m.alloc_pct);
                     rows.push((f, "memory", score, m.alloc_pct, reason));
                 } else if s.profile_source.as_deref() != Some("dhat")
                     && let Some(p) = metric(&s.profile, f)
-                    && p.self_pct > 0.0
                 {
+                    let unattr = unattributed_cpu_pct(&view, s, f);
+                    if p.self_pct <= 0.0 && unattr <= 0.0 {
+                        continue;
+                    }
                     let depth = index.by_id[id].loop_depth;
-                    let reason = format!("selfPct={}, loopDepth={depth}", p.self_pct);
-                    rows.push((f, "profile", p.self_pct, 0.0, reason));
+                    let mut reason = format!("selfPct={}, loopDepth={depth}", p.self_pct);
+                    if unattr >= 1.0
+                        && let Some(total) = p.total_pct
+                    {
+                        reason.push_str(&format!(
+                            ", totalPct={total:.1}, unattributedPct={unattr:.1}"
+                        ));
+                    }
+                    rows.push((f, "profile", p.self_pct + unattr, 0.0, reason));
                 }
             }
         }
@@ -651,6 +696,98 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn unexplained_cpu_promotes_callers_and_counts_only_distinct_direct_calls() {
+        use atlas_model::schema::{Confidence, EdgeKind};
+        let mut a = atlas(
+            &[
+                ("a", 1, "fn a() {}"),
+                ("b", 2, "fn b() {}"),
+                ("c", 3, "fn c() {}"),
+                ("d", 4, "fn d() {}"),
+                ("e", 5, "fn e() {}"),
+            ],
+            &[
+                ("a", "b", 0),
+                ("a", "c", 0),
+                ("b", "d", 0),
+                ("c", "d", 0),
+                ("a", "d", 0),
+                ("a", "e", 0),
+            ],
+            &[],
+            &["a"],
+        );
+        a.base.functions[0].symbol = Some("caller".into());
+        a.base.functions[1].symbol = Some("callee".into());
+        a.base.edges[4].conf = Some(Confidence::Inferred);
+        a.base.edges[5].kind = EdgeKind::Dyn;
+        a.base.edges.push(a.base.edges[0].clone());
+        let mut recursive = a.base.edges[0].clone();
+        recursive.to = "a".into();
+        a.base.edges.push(recursive);
+        let mut s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1",
+            "profile":{"caller":{"totalPct":25},"callee":{"selfPct":2,"totalPct":8},
+            "c":{"selfPct":6},"d":{"selfPct":4},"e":{"selfPct":2}}}"#,
+        )
+        .unwrap();
+        let engine = Engine::new(&a).unwrap();
+        let view = engine.view(0);
+        let caller = &a.base.functions[0];
+        assert_eq!(unattributed_cpu_pct(&view, &s, caller), 11.0);
+        assert_eq!(unattributed_cpu_pct(&view, &s, &a.base.functions[2]), 0.0);
+        let top = &ranked(&a, &s, Objective::Runtime, 1)[0];
+        assert_eq!((top.id.as_str(), top.score), ("a", 11.0));
+        assert_eq!(
+            top.reason,
+            "selfPct=0, loopDepth=0, totalPct=25.0, unattributedPct=11.0"
+        );
+        let clusters = macro_plan::discover(
+            &a,
+            &view,
+            Path::new("."),
+            &s,
+            Objective::Runtime,
+            &[],
+            |_| false,
+        );
+        // Sum self (14) and unexplained (11 for a and 2 for b).
+        assert_eq!(
+            clusters
+                .iter()
+                .find(|c| c.id == "macro:chain:a")
+                .unwrap()
+                .score,
+            27.0
+        );
+        s.profile_source = Some("dhat".into());
+        assert_eq!(unattributed_cpu_pct(&view, &s, caller), 0.0);
+        s.profile_source = None;
+        s.profile.get_mut("caller").unwrap().total_pct = Some(10.0);
+        s.profile.get_mut("c").unwrap().total_pct = Some(7.0);
+        assert_eq!(unattributed_cpu_pct(&view, &s, caller), 0.0);
+    }
+
+    #[test]
+    fn churn_diagnostics_preserve_peak_ranking_and_skip_zero_blocks() {
+        let a = atlas(
+            &[("a", 1, "fn a() {}"), ("b", 2, "fn b() {}")],
+            &[],
+            &[],
+            &[],
+        );
+        let s = MetricsSidecar::from_json(r#"{"schema":"repo-atlas-metrics/1",
+            "memory":{"a":{"allocPct":5,"peakLivePct":20,"allocBytes":127,"blocks":3,"totalAllocPct":20.1},
+                      "b":{"allocPct":10,"blocks":0,"totalAllocPct":11}}}"#).unwrap();
+        let found = ranked(&a, &s, Objective::Memory, 2);
+        assert_eq!(
+            found[0].reason,
+            "peakLivePct=20, allocPct=5, allocBytes=127, blocks=3, avgBytes=42, totalAllocPct=20.1"
+        );
+        assert_eq!(found[1].reason, "allocPct=10, allocBytes=0");
     }
 
     #[test]
