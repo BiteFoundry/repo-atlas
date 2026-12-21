@@ -1,19 +1,24 @@
 //! The candidate queue: which functions to hand to the agent, in what order.
 
-use crate::{Mode, Queue, config::Objective};
+use crate::{
+    Mode, Queue,
+    config::{Objective, Scope},
+    macro_plan,
+};
 use atlas_engine::{
     Engine, HotspotOptions, HotspotSort, MetricsSidecar, Reached, SmellKind, SmellOptions, View,
     compute_static_metrics, hotspots, smells, tests_for,
 };
 use atlas_model::{Atlas, schema::Function};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     pub id: String,
-    /// a smell kind, `hotspot`, `profile`, `memory` or `target`
+    /// a smell kind, `hotspot`, `profile`, `memory`, `target` or a macro pattern
     pub kind: String,
     pub file: String,
     pub line: u32,
@@ -23,6 +28,75 @@ pub struct Candidate {
     pub commands: usize,
     /// tests that reach the function
     pub tests: usize,
+    /// Empty for a function. The first cluster member is the primary function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    /// Recovered from the current workspace on resume.
+    #[serde(skip)]
+    pub type_def: Option<(String, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCandidate {
+    pub id: String,
+    pub kind: String,
+    pub file: String,
+    pub fn_hash: String,
+    pub members: Vec<String>,
+    pub member_files: Vec<String>,
+    pub type_def: Option<(String, u32)>,
+}
+
+pub fn resolve_candidate(atlas: &Atlas, cand: &Candidate) -> Option<ResolvedCandidate> {
+    let micro = cand.members.is_empty();
+    let members = if micro {
+        std::slice::from_ref(&cand.id)
+    } else {
+        &cand.members
+    };
+    let mut functions = members
+        .iter()
+        .map(|id| atlas.base.functions.iter().find(|f| f.id == *id))
+        .collect::<Option<Vec<_>>>()?;
+    let primary = functions[0];
+    let type_def = if micro { None } else { cand.type_def.clone() };
+    let mut member_files = Vec::new();
+    for f in &functions {
+        if !member_files.contains(&f.file) {
+            member_files.push(f.file.clone());
+        }
+    }
+    let fn_hash = if micro {
+        primary.hash.clone()
+    } else {
+        functions.sort_by_key(|f| &f.id);
+        let payload: String = functions
+            .iter()
+            .map(|f| format!("{}\0{}\n", f.id, f.hash))
+            .collect();
+        atlas_model::hash::file_hash(payload.as_bytes())[..16].to_owned()
+    };
+    Some(ResolvedCandidate {
+        id: cand.id.clone(),
+        kind: cand.kind.clone(),
+        file: type_def.as_ref().map_or(&primary.file, |d| &d.0).clone(),
+        fn_hash,
+        members: members.to_vec(),
+        member_files,
+        type_def,
+    })
+}
+
+pub fn resolve_macro_type_def(atlas: &Atlas, root: &Path, cand_id: &str) -> Option<(String, u32)> {
+    let key = cand_id.strip_prefix("macro:type:")?;
+    if let Some(refs) = &atlas.refs {
+        let sym = refs.symbols.iter().find(|s| s.symbol == key)?;
+        return Some((sym.file.clone(), sym.line));
+    }
+    let (file, name) = key.rsplit_once("::")?;
+    macro_plan::rust_definitions(atlas, root)
+        .remove(name)
+        .filter(|d| d.0 == file)
 }
 
 fn matches_exclude_prefix(path: &str, prefix: &str) -> bool {
@@ -111,6 +185,33 @@ pub fn rsi_candidates(
     skip_ids: &HashSet<String>,
     target: Option<&str>,
 ) -> anyhow::Result<Vec<Candidate>> {
+    rsi_candidates_with_scope(
+        atlas,
+        queue,
+        objective,
+        sidecar,
+        readonly,
+        exhausted,
+        skip_ids,
+        target,
+        Scope::Micro,
+        Path::new("."),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rsi_candidates_with_scope(
+    atlas: &Atlas,
+    queue: &Queue,
+    objective: Objective,
+    sidecar: Option<&MetricsSidecar>,
+    readonly: &[String],
+    exhausted: &HashSet<(String, String)>,
+    skip_ids: &HashSet<String>,
+    target: Option<&str>,
+    scope: Scope,
+    root: &Path,
+) -> anyhow::Result<Vec<Candidate>> {
     let engine = Engine::new(atlas)?;
     let view = engine.view(0);
     let excluded = |file: &str| excluded(file, queue, readonly);
@@ -122,6 +223,21 @@ pub fn rsi_candidates(
     };
     let index = compute_static_metrics(atlas, &view);
     let mut loops = smells(atlas, &view, &index, None, &SmellOptions::default()).items;
+    let mut macros = Vec::new();
+    if target.is_none() && (scope == Scope::Macro || scope == Scope::Hybrid) {
+        if let Some(s) = sidecar {
+            macros = macro_plan::discover(atlas, &view, root, s, objective, &loops, excluded);
+            macros.retain(|c| {
+                resolve_candidate(atlas, c).is_some_and(|r| {
+                    !exhausted.contains(&(r.id, r.fn_hash)) && !skip_ids.contains(&c.id)
+                })
+            });
+            macros = macro_plan::select(atlas, &view, macros, queue.limit);
+        }
+        if scope == Scope::Macro {
+            return Ok(macros);
+        }
+    }
     loops.retain(|i| matches!(i.kind, SmellKind::NestedLoop | SmellKind::LoopHotOp));
     loops.sort_by_key(|i| i.kind);
 
@@ -188,7 +304,7 @@ pub fn rsi_candidates(
         }
     };
     let mut seen = HashSet::new();
-    let out = std::iter::from_fn(|| {
+    let micro = std::iter::from_fn(|| {
         for lists in &mut tiers {
             if let Some(next) = lists
                 .iter_mut()
@@ -201,9 +317,26 @@ pub fn rsi_candidates(
         None
     })
     .take(queue.limit)
-    .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason))
-    .collect();
-    select_target(atlas, &view, out, excluded, target)
+    .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason));
+    if macros.is_empty() {
+        return select_target(atlas, &view, micro.collect(), excluded, target);
+    }
+    let mut micro = micro;
+    let mut macros = macros.into_iter();
+    let mut micro_turn = true;
+    let mut seen = HashSet::new();
+    Ok(std::iter::from_fn(|| {
+        let mut unique = |c: &Candidate| seen.insert(c.id.clone());
+        let next = if micro_turn {
+            micro.find(&mut unique).or_else(|| macros.find(unique))
+        } else {
+            macros.find(&mut unique).or_else(|| micro.find(unique))
+        };
+        micro_turn = !micro_turn;
+        next
+    })
+    .take(queue.limit)
+    .collect())
 }
 
 fn candidate(
@@ -224,6 +357,8 @@ fn candidate(
         kind,
         score,
         reason,
+        members: Vec::new(),
+        type_def: None,
     }
 }
 
@@ -322,6 +457,142 @@ pub fn triage(
 mod tests {
     use super::*;
     use crate::fixture::atlas;
+
+    fn paired() -> (Atlas, MetricsSidecar) {
+        let a = atlas(
+            &[
+                ("a", 1, "fn a() {}"),
+                ("b", 2, "fn b() {}"),
+                ("c", 3, "fn c() {}"),
+                ("d", 4, "fn d() {}"),
+            ],
+            &[("a", "b", 0), ("c", "d", 0)],
+            &["b"],
+            &["a", "c"],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1",
+            "profile":{"a":{"selfPct":8},"b":{"selfPct":7},"c":{"selfPct":3},"d":{"selfPct":2}}}"#,
+        )
+        .unwrap();
+        (a, s)
+    }
+
+    #[test]
+    fn resolution_preserves_micro_json_and_hashes_sorted_members_only() {
+        let (mut a, s) = paired();
+        let mut c = ranked(&a, &s, Objective::Runtime, 1).remove(0);
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"id":"a","kind":"profile","file":"src/lib.rs","line":1,"score":8.0,"reason":"selfPct=8, loopDepth=0","commands":1,"tests":0}"#
+        );
+        let single = resolve_candidate(&a, &c).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Candidate>(serde_json::json!(c)).unwrap(),
+            c
+        );
+        assert_eq!(single.fn_hash, "a");
+        assert_eq!(single.members, ["a"]);
+        assert_eq!(single.member_files, ["src/lib.rs"]);
+        c.id = "macro:chain:a".into();
+        c.members = vec!["a".into(), "b".into(), "c".into()];
+        a.base.functions[2].file = "c.rs".into();
+        let r = resolve_candidate(&a, &c).unwrap();
+        assert_eq!(r.file, "src/lib.rs");
+        assert_eq!(
+            r.fn_hash,
+            &atlas_model::hash::file_hash(b"a\0a\nb\0b\nc\0c\n")[..16]
+        );
+        assert_eq!(r.member_files, ["src/lib.rs", "c.rs"]);
+        c.members.reverse();
+        c.type_def = Some(("types.rs".into(), 22));
+        let restored: Candidate = serde_json::from_value(serde_json::json!(c)).unwrap();
+        assert_eq!(restored.members, c.members);
+        assert_eq!(restored.type_def, None);
+        let other = resolve_candidate(&a, &c).unwrap();
+        assert_eq!(other.fn_hash, r.fn_hash);
+        assert_eq!(other.file, "types.rs");
+        a.base.functions[1].hash = "changed".into();
+        assert_ne!(resolve_candidate(&a, &c).unwrap().fn_hash, r.fn_hash);
+        a.base.functions.remove(1);
+        assert!(resolve_candidate(&a, &c).is_none());
+    }
+
+    #[test]
+    fn exhausted_and_skipped_anchors_do_not_suppress_overlapping_clusters_at_limit_one() {
+        let (a, s) = paired();
+        let q = crate::fixture::run_args(&["--limit", "1"]).queue;
+        let pick = |exhausted: &HashSet<_>, skip: &HashSet<_>| {
+            rsi_candidates_with_scope(
+                &a,
+                &q,
+                Objective::Runtime,
+                Some(&s),
+                &[],
+                exhausted,
+                skip,
+                None,
+                Scope::Macro,
+                Path::new("."),
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let winner = pick(&HashSet::new(), &HashSet::new());
+        assert_eq!(winner.id, "macro:chain:a");
+        let r = resolve_candidate(&a, &winner).unwrap();
+        let exhausted = HashSet::from([(r.id.clone(), r.fn_hash)]);
+        assert_eq!(pick(&exhausted, &HashSet::new()).id, "macro:chain:b");
+        assert_eq!(
+            pick(&HashSet::new(), &HashSet::from([r.id])).id,
+            "macro:chain:b"
+        );
+        assert_eq!(
+            pick(&exhausted, &HashSet::from(["macro:chain:b".into()])).id,
+            "macro:chain:c"
+        );
+    }
+
+    #[test]
+    fn hybrid_alternates_and_drains_remaining_tier_while_target_is_always_micro() {
+        let (a, s) = paired();
+        let pick = |scope, readonly: &[String], target, limit| {
+            let mut q = crate::fixture::run_args(&[]).queue;
+            q.limit = limit;
+            rsi_candidates_with_scope(
+                &a,
+                &q,
+                Objective::Runtime,
+                Some(&s),
+                readonly,
+                &HashSet::new(),
+                &HashSet::new(),
+                target,
+                scope,
+                Path::new("."),
+            )
+        };
+        let all = pick(Scope::Hybrid, &[], None, 10).unwrap();
+        assert_eq!(
+            ids(&all),
+            [
+                ("a", "profile"),
+                ("macro:chain:a", "macro_chain"),
+                ("b", "profile"),
+                ("macro:chain:c", "macro_chain"),
+                ("c", "profile"),
+                ("d", "profile")
+            ]
+        );
+        assert_eq!(pick(Scope::Hybrid, &[], None, 3).unwrap(), all[..3]);
+        for scope in [Scope::Hybrid, Scope::Macro] {
+            assert_eq!(
+                ids(&pick(scope, &[], Some("b"), 2).unwrap()),
+                [("b", "profile")]
+            );
+            assert!(pick(scope, &["src/".into()], Some("b"), 2).is_err());
+        }
+    }
 
     fn ids(found: &[Candidate]) -> Vec<(&str, &str)> {
         (found.iter().map(|c| (c.id.as_str(), c.kind.as_str()))).collect()

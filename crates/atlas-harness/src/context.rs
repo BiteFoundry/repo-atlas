@@ -1,7 +1,7 @@
 //! One candidate's context pack: what the agent needs to know about the function, as Markdown.
 
-use crate::cpp;
-use crate::triage::{Candidate, metric};
+use crate::triage::{Candidate, metric, resolve_candidate, resolve_macro_type_def};
+use crate::{cpp, macro_plan};
 use anyhow::Context as _;
 use atlas_engine::{
     Engine, ImpactOptions, ImpactResult, MetricsSidecar, StaticMetrics, TestMatch, View,
@@ -9,13 +9,14 @@ use atlas_engine::{
 };
 use atlas_model::Atlas;
 use atlas_model::schema::Function;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
 /// The largest context pack. The function's own source comes before the lists and the neighbours'
 /// source, so those are what a large pack loses.
 pub const CONTEXT_MAX_BYTES: usize = 32 * 1024;
+pub const MACRO_CONTEXT_MAX_BYTES: usize = 64 * 1024;
 
 pub struct Pack {
     pub text: String,
@@ -41,6 +42,9 @@ pub fn pack_with_ledger(
     sidecar: Option<&MetricsSidecar>,
     ledger_section: &str,
 ) -> anyhow::Result<Option<Pack>> {
+    if !cand.members.is_empty() {
+        return pack_macro(atlas, root, cand, sidecar, ledger_section);
+    }
     let engine = Engine::new(atlas)?;
     let view = engine.view(0);
     let functions = &view.snapshot.functions;
@@ -84,6 +88,138 @@ pub fn pack_with_ledger(
         end -= 1;
     }
     out.truncate(end);
+    Ok(Some(Pack { text: out, tests }))
+}
+
+pub fn pack_macro(
+    atlas: &Atlas,
+    root: &Path,
+    cand: &Candidate,
+    sidecar: Option<&MetricsSidecar>,
+    ledger_section: &str,
+) -> anyhow::Result<Option<Pack>> {
+    let Some(cluster) = resolve_candidate(atlas, cand) else {
+        return Ok(None);
+    };
+    let engine = Engine::new(atlas)?;
+    let view = engine.view(0);
+    let member_refs: Vec<_> = cluster.members.iter().map(String::as_str).collect();
+    let tests = tests_for(atlas, &view, &member_refs, None).tests;
+    let mut members = Vec::new();
+    let (mut cpu, mut mem) = (0.0, 0.0);
+    for &id in &member_refs {
+        let f = view.snapshot.functions[id];
+        let (c, m) = sidecar.map_or((0.0, 0.0), |s| macro_plan::shares(s, f));
+        cpu += c;
+        mem += m;
+        members.push((f, c, m));
+    }
+    members.sort_by(|a, b| {
+        b.1.max(b.2)
+            .total_cmp(&a.1.max(a.2))
+            .then(a.0.id.cmp(&b.0.id))
+    });
+    let mut out = format!(
+        "# {}\n\n- found as: {} ({})\n",
+        cluster.id, cluster.kind, cand.reason
+    );
+    writeln!(
+        out,
+        "- combined: CPU {cpu:.2}%, Memory {mem:.2}%\n\n## Members\n"
+    )?;
+    for (f, c, m) in &members {
+        writeln!(
+            out,
+            "- {} ({}:{}), CPU {c:.2}%, Memory {m:.2}%",
+            f.id, f.file, f.line
+        )?;
+    }
+    writeln!(out, "\n## Cluster call graph\n")?;
+    let mut boundary = BTreeSet::new();
+    for e in &atlas.base.edges {
+        match (
+            cluster.members.contains(&e.from),
+            cluster.members.contains(&e.to),
+        ) {
+            (true, true) => {
+                let depth = e
+                    .sites
+                    .iter()
+                    .flatten()
+                    .filter_map(|s| s.loop_depth)
+                    .max()
+                    .unwrap_or(0);
+                writeln!(out, "- {} -> {} [loopDepth={depth}]", e.from, e.to)?;
+            }
+            (false, true) => {
+                boundary.insert(("caller", e.from.as_str()));
+            }
+            (true, false) => {
+                boundary.insert(("callee", e.to.as_str()));
+            }
+            _ => {}
+        }
+    }
+    if let Some((file, line)) = cluster
+        .type_def
+        .or_else(|| resolve_macro_type_def(atlas, root, &cand.id))
+    {
+        let source = crate::read(&root.join(&file))?;
+        writeln!(out, "\n## Type definition ({file}:{line})\n\n```")?;
+        for row in source
+            .lines()
+            .skip(line.saturating_sub(1) as usize)
+            .take(80)
+        {
+            writeln!(out, "{row}")?;
+        }
+        writeln!(out, "```\n")?;
+    }
+    for &id in &member_refs {
+        let refs = cpp::refs_section(atlas, id);
+        if !refs.is_empty() {
+            writeln!(out, "\n### {id}\n\n{refs}")?;
+        }
+    }
+    writeln!(out, "\n## Tests that reach this cluster\n")?;
+    for t in &tests {
+        writeln!(
+            out,
+            "- {} ({})",
+            t.name,
+            t.krate.as_deref().unwrap_or_default()
+        )?;
+    }
+    if !ledger_section.is_empty() {
+        if !ledger_section
+            .trim_start()
+            .starts_with("## Previous experiments in this run")
+        {
+            writeln!(out, "\n## Previous experiments in this run")?;
+        }
+        writeln!(out, "\n{}", ledger_section.trim_end())?;
+    }
+    writeln!(out, "\n## Source of cluster members\n")?;
+    for (f, ..) in members {
+        if out.len() >= MACRO_CONTEXT_MAX_BYTES {
+            break;
+        }
+        writeln!(out, "{}", slice(root, f)?)?;
+    }
+    writeln!(out, "## External callers and callees\n")?;
+    for (role, id) in boundary {
+        if out.len() >= MACRO_CONTEXT_MAX_BYTES {
+            break;
+        }
+        if let Some(f) = view.snapshot.functions.get(id) {
+            let sig = f
+                .signature
+                .clone()
+                .unwrap_or_else(|| extract_signature(&f.code));
+            writeln!(out, "- {role} {id} ({}:{}): {sig}", f.file, f.line)?;
+        }
+    }
+    out.truncate(out.floor_char_boundary(MACRO_CONTEXT_MAX_BYTES));
     Ok(Some(Pack { text: out, tests }))
 }
 
@@ -204,6 +340,103 @@ mod tests {
     use crate::fixture::{atlas, temp};
     use crate::{Mode, load_atlas, triage::triage};
 
+    #[test]
+    fn macro_pack_orders_evidence_and_truncates_only_the_prompt() {
+        let root = temp("macro-pack");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let first = "fn a() { b(); }";
+        let second = "fn b() { ext(); }";
+        let source = root.join("src/lib.rs");
+        std::fs::write(&source, format!("{first}\n{second}")).unwrap();
+        std::fs::write(
+            root.join("types.h"),
+            format!(
+                "// header\nstruct Item {{\n{}line_81",
+                "int n;\n".repeat(79)
+            ),
+        )
+        .unwrap();
+        let mut a = atlas(
+            &[
+                ("outer", 4, "fn outer() {}"),
+                ("a", 1, first),
+                ("b", 2, second),
+                ("ext", 7, "fn ext() {}"),
+            ],
+            &[("outer", "a", 0), ("a", "b", 3), ("b", "ext", 0)],
+            &["a", "b", "outer"],
+            &[],
+        );
+        a.refs = Some(
+            serde_json::from_value(serde_json::json!({
+                "symbols":[{"symbol":"item","name":"Item","kind":"type","file":"types.h","line":2}],
+                "byFn":{"a":[{"sym":0}],"b":[{"sym":0}]}
+            }))
+            .unwrap(),
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1",
+            "profile":{"a":{"selfPct":3},"b":{"selfPct":7}},"memory":{"b":{"allocPct":13}}}"#,
+        )
+        .unwrap();
+        let mut c = candidate("macro:type:item");
+        c.kind = "macro_type".into();
+        c.members = vec!["a".into(), "b".into()];
+        let ledger = "## Previous experiments in this run\n\n- previous";
+        let p = pack_macro(&a, &root, &c, Some(&s), ledger)
+            .unwrap()
+            .unwrap();
+        let mut tail = p.text.as_str();
+        for want in [
+            "# macro:type:item",
+            "macro_type",
+            "CPU 10.00%, Memory 13.00%",
+            "b (src/lib.rs:2)",
+            "## Cluster call graph",
+            "a -> b [loopDepth=3]",
+            "## Type definition (types.h:2)",
+            "struct Item",
+            "## Symbols it references",
+            "## Tests that reach this cluster",
+            "tests::outer",
+            ledger,
+            "## Source of cluster members",
+            second,
+            first,
+            "## External callers and callees",
+            "ext (src/lib.rs:7): fn ext",
+        ] {
+            tail = tail
+                .split_once(want)
+                .unwrap_or_else(|| panic!("{want} missing in {}", p.text))
+                .1;
+        }
+        assert!(p.text.contains("outer (src/lib.rs:4): fn outer"));
+        assert!(!p.text.contains("line_81"));
+        assert_eq!(p.text.matches("## Previous experiments").count(), 1);
+        assert_eq!(p.tests.len(), 3);
+        let huge = "한".repeat(MACRO_CONTEXT_MAX_BYTES);
+        std::fs::write(&source, format!("{first}\n{huge}")).unwrap();
+        let truncated = pack_with_ledger(&a, &root, &c, Some(&s), ledger)
+            .unwrap()
+            .unwrap();
+        assert!(truncated.text.contains(ledger) && !truncated.text.contains(first));
+        assert!(
+            (MACRO_CONTEXT_MAX_BYTES - 2..=MACRO_CONTEXT_MAX_BYTES).contains(&truncated.text.len())
+        );
+        assert_eq!(p.tests, truncated.tests);
+        a.tests.as_mut().unwrap()[0].name = huge;
+        let p = pack_macro(&a, &root, &c, None, "").unwrap().unwrap();
+        assert!(!p.text.contains("## Source of cluster members"));
+        assert_eq!(
+            p.tests,
+            tests_for(&a, &Engine::new(&a).unwrap().view(0), &["a", "b"], None).tests
+        );
+        c.members.push("gone".into());
+        assert!(pack_macro(&a, &root, &c, None, "").unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn candidate(id: &str) -> Candidate {
         Candidate {
             id: id.into(),
@@ -214,6 +447,8 @@ mod tests {
             reason: "lines=200".into(),
             commands: 0,
             tests: 0,
+            members: vec![],
+            type_def: None,
         }
     }
 

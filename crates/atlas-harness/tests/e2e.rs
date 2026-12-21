@@ -10,5 +10,7 @@ mod perf;
 mod ratchet;
 #[path = "e2e/rsi.rs"]
 mod rsi;
+#[path = "e2e/rsi_phase2.rs"]
+mod rsi_phase2;
 #[path = "e2e/workspace.rs"]
 mod workspace;

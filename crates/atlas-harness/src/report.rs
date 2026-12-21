@@ -42,6 +42,8 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
     anyhow::ensure!(!rows.is_empty(), "the log has no entry of run {run}");
 
     let rsi = rows.iter().any(|r| r.get("round").is_some());
+    let beam = rsi && rows.iter().any(|r| r["beam"].is_number());
+    let mut pruned = 0;
     // a candidate's attempts in the order they ran, the candidates in the order they first ran
     let mut candidates: Vec<(&str, Vec<&Value>)> = Vec::new();
     for row in &rows {
@@ -50,6 +52,7 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
             *c == id
                 && (!rsi
                     || (attempts[0]["round"] == row["round"]
+                        && attempts[0]["beam"] == row["beam"]
                         && attempts[0]["fnHash"] == row["fnHash"]))
         }) {
             Some((_, attempts)) => attempts.push(row),
@@ -72,9 +75,10 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
             rows[0]["objective"].as_str().unwrap_or("-"),
             rounds.len()
         )?;
-        String::from(
-            "| round | candidate | kind | attempts | outcome | result | speedup | rssReduction | diffStat | seconds |\n\
-                      |---:|---|---|---:|---|---|---:|---:|---|---:|\n",
+        let (column, divider) = if beam { (" beam |", "---:|") } else { ("", "") };
+        format!(
+            "| round |{column} candidate | kind | attempts | outcome | result | speedup | rssReduction | diffStat | seconds |\n\
+                      |---:|{divider}---|---|---:|---|---|---:|---:|---|---:|\n",
         )
     } else {
         String::from(
@@ -82,12 +86,35 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
                       |---|---|---:|---|---|---:|---:|---:|---:|\n",
         )
     };
+    let unit = if beam { "arm-seconds" } else { "seconds" };
+    if rsi && rows.iter().any(|r| r["stageSeconds"].is_object()) {
+        write!(heading, "- stageSeconds ({unit}):")?;
+        for key in [
+            "agent",
+            "stage0",
+            "stage1",
+            "stage2Build",
+            "stage2Oracle",
+            "stage2Bench",
+            "stage3",
+        ] {
+            let elapsed: f64 = rows
+                .iter()
+                .filter_map(|r| r["stageSeconds"][key].as_f64())
+                .sum();
+            write!(heading, " {key} {elapsed:.2}")?;
+        }
+        heading.push('\n');
+    }
     for (id, attempts) in &candidates {
         let last = attempts[attempts.len() - 1];
         let result = if last["outcome"] == "commit" {
             committed += 1;
             let sha = last["commit"].as_str().unwrap_or_default();
             sha.chars().take(7).collect()
+        } else if last["outcome"] == "pruned" {
+            pruned += 1;
+            last["reason"].as_str().unwrap_or_default().to_owned()
         } else {
             let stage = last["stage"].as_u64().unwrap_or(0);
             failed[(stage as usize).min(3)] += 1;
@@ -111,6 +138,9 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
         };
         let (rss, changes) = if rsi {
             write!(table, "| {} ", last["round"])?;
+            if beam {
+                write!(table, "| {} ", last["beam"])?;
+            }
             (
                 pct("rssReductionPct"),
                 cell(last["diffStat"].as_str().unwrap_or("-").trim()),
@@ -139,12 +169,17 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
         )?;
     }
     let [s0, s1, s2, s3] = failed;
+    let extra = if pruned > 0 {
+        format!(", {pruned} pruned")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{heading}- candidates: {} ({committed} committed, {} failed)\n\
+        "{heading}- candidates: {} ({committed} committed, {} failed{extra})\n\
          - failed at stage 0: {s0}, stage 1: {s1}, stage 2: {s2}, stage 3: {s3}\n\
-         - seconds: {total:.1}\n\n{table}",
+         - {unit}: {total:.1}\n\n{table}",
         candidates.len(),
-        candidates.len() - committed,
+        candidates.len() - committed - pruned,
     ))
 }
 
@@ -230,5 +265,24 @@ not json
         let text = render(legacy, None).unwrap();
         assert!(text.starts_with("# atlas-harness run -\n\n- mode: struct\n- candidates: 2 (1 committed, 1 failed)\n- failed at stage 0: 0, stage 1: 1,"), "{text}");
         assert!(text.contains("| x | hub | 1 | fail | stage 1: test failed | - | - | - | 1.0 |\n| y | hub | 1 | commit | fedcba9 |"), "{text}");
+    }
+
+    #[test]
+    fn separate_arms_and_sum_attempt_times_without_charging_prunes_to_stage_zero() {
+        let log = r#"{"run":"r","round":1,"candidate":"a","fnHash":"h","beam":0,"outcome":"fail","stage":1,"stageSeconds":{"agent":2}}
+            {"run":"r","round":1,"candidate":"a","fnHash":"h","beam":0,"outcome":"commit","stageSeconds":{"agent":1}}
+            {"run":"r","round":1,"candidate":"a","fnHash":"h","beam":1,"outcome":"pruned","reason":"outscored","stageSeconds":{"stage2Bench":4}}"#;
+        let text = render(log, None).unwrap();
+        assert!(text.contains("2 (1 committed, 0 failed, 1 pruned)"));
+        assert!(text.contains("failed at stage 0: 0"));
+        assert!(text.contains("| 1 | 0 | a |  | 2 | commit"));
+        assert!(text.contains("stageSeconds (arm-seconds): agent 3.00"));
+        assert!(text.contains("stage2Bench 4.00"));
+        let seq = render(
+            r#"{"round":1,"outcome":"commit","stageSeconds":{"stage3":1}}"#,
+            None,
+        )
+        .unwrap();
+        assert!(seq.contains("stageSeconds (seconds)") && !seq.contains("pruned"));
     }
 }

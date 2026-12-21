@@ -170,7 +170,7 @@ fn profile(
 ) -> (Value, MetricsSidecar) {
     let summary = done(run_ingest_profile(IngestProfileArgs {
         atlas: dir.join("atlas-data.json"),
-        input: input.into(),
+        inputs: vec![input.into()],
         format: "auto".into(),
         strip_prefix: strings(&["/build/ws"]),
         merge,
@@ -889,7 +889,7 @@ fn dhat_matches_only_unique_paths_lines_and_qualified_names() {
         ],
     });
     let mut sidecar = MetricsSidecar::default();
-    merge_dhat(&mut sidecar, &ix, &[], &dhat.to_string()).unwrap();
+    merge_dhat(&mut sidecar, &ix, &[], dhat).unwrap();
     assert_eq!(sidecar.memory.len(), 3);
     assert_eq!(sidecar.memory["svc::store::MemStore::put"].alloc_bytes, 10);
     assert_eq!(sidecar.memory["svc::walk"].alloc_bytes, 50);
@@ -990,4 +990,411 @@ fn merging_dhat_and_perf_in_either_order_preserves_both_channels_and_history() {
     assert_eq!(summary["stats"], json!(memory.memory_stats));
     assert_eq!(cpu_first.history, metrics(&legacy).history);
     assert_eq!(cpu_first.history_stats, metrics(&legacy).history_stats);
+}
+
+#[test]
+fn strict_paths_prefer_exact_then_unique_suffix_and_reject_overloads() {
+    let path = atlas(&scratch("strict-cpp"));
+    let mut data = Atlas::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    data.base.functions.push(Function {
+        id: "app::other".into(),
+        name: "other".into(),
+        file: "other/src/store.cpp".into(),
+        ..data.base.functions[0].clone()
+    });
+    let ix = AtlasIndex::build(&data);
+    let find = |file: &str, line, function: &str| {
+        let at = Locator {
+            file: Some(file.into()),
+            line: Some(line),
+            function: Some(function.into()),
+            ..Locator::default()
+        };
+        ix.find_strict(&at, &[]).map(|f| f.id.as_str())
+    };
+    let get = Some("app::kv::Store::get(const std::string &)");
+    assert_eq!(find("src/store.cpp", 12, ""), get);
+    assert_eq!(find("store.cpp", 12, ""), None);
+    assert_eq!(find("util/helper.c", 8, ""), Some("app::helper"));
+    assert_eq!(find("/repo/lib/util/helper.c", 8, ""), Some("app::helper"));
+    assert_eq!(find("/repo/somelib/util/helper.c", 8, ""), None);
+    assert_eq!(find("src/main.cpp", 4, "main"), None);
+    assert_eq!(find("", 0, "kv::Store::get(std::string const&) const"), get);
+    assert_eq!(find("", 0, "Store::put(int)"), None);
+    assert_eq!(find("", 0, "kv::Store::put(double)"), None);
+    assert_eq!(find("", 0, "helper"), None);
+}
+
+#[test]
+fn repeat_cpu_averages_missing_functions_sums_counts_and_keeps_ambiguity() {
+    let dir = scratch("multi-cpu");
+    atlas(&dir);
+    let perf = put(
+        &dir,
+        "perf",
+        "80.0% 8 app x [.] main\n20.0% 2 app x [.] ghost",
+    );
+    let doc = json!({
+        "nested":{"meta":{},"threads":[],"dhatFileVersion":2},
+        "entries":[
+            {"function":"Store::put","selfPct":10.0,"totalPct":20.0},
+            {"id":"app::main","selfPct":10.0,"samples":1},
+            {"function":"ghost","selfPct":10.0}
+        ]
+    });
+    let input = put(&dir, "profile.json", &doc.to_string());
+    let summary = done(run_ingest_profile(workloads(
+        &dir,
+        &[&perf, &input, &input],
+    )));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(summary["source"], "json+perf");
+    assert_eq!(m.profile_source.as_deref(), Some("json+perf"));
+    assert_eq!(
+        m.profile["app::main"],
+        pm(100.0 / 3.0, None, Some(10), false)
+    );
+    assert_eq!(
+        m.profile["app::kv::Store::put(int)"],
+        pm(20.0 / 3.0, Some(40.0 / 3.0), None, true)
+    );
+    assert_eq!(counts(m.profile_stats), (8, 5, 3, strings(&["ghost"])));
+}
+
+#[test]
+fn repeat_dhat_averages_peaks_only_where_recorded_and_mirrors_after_merge() {
+    let dir = scratch("multi-dhat");
+    rust_atlas(&dir);
+    let heap = |file, name, bytes, gb| {
+        let doc = json!({
+            "dhatFileVersion":2,"meta":{},"threads":[], "ftbl":[name],
+            "pps":[{"tb":bytes,"tbk":2,"gb":gb,"fs":[0]}]
+        });
+        put(&dir, file, &doc.to_string())
+    };
+    let a = heap("a", "svc::walk", 100, Some(20));
+    let b = heap("b", "svc::run", 10, None);
+    let c = heap("c", "svc::walk", 200, Some(50));
+    let d = heap("d", "std::io::write", 100, Some(30));
+    let inputs = [&a as &Path, &b, &c, &d];
+    let out = dir.join("out.json");
+    let old = json!({"schema":METRICS_SCHEMA,"historySource":"git","history":{"crates/svc/src/lib.rs":{"commits":2}}});
+    put(&dir, "out.json", &old.to_string());
+    let merge = |files: &[&Path]| {
+        let mut args = workloads(&dir, files);
+        args.merge = Some(out.clone());
+        done(run_ingest_profile(args));
+        metrics(&out)
+    };
+    merge(&[&a]);
+    let memory = merge(&inputs);
+    assert_eq!(memory.memory_source.as_deref(), Some("dhat"));
+    assert_eq!(memory.profile_source.as_deref(), Some("dhat"));
+    let walk = &memory.memory["svc::walk"];
+    assert_eq!(walk.alloc_bytes, 300);
+    assert_eq!(walk.blocks, Some(4));
+    assert_eq!(walk.peak_live_bytes, Some(50));
+    assert_eq!(walk.peak_live_pct, Some(200.0 / 3.0));
+    let run = &memory.memory["svc::run"];
+    assert_eq!(
+        (run.peak_live_bytes, run.peak_live_pct),
+        (Some(0), Some(0.0))
+    );
+    assert_eq!(
+        memory.profile["svc::walk"],
+        pm(50.0, Some(50.0), Some(4), false)
+    );
+    assert_eq!(
+        memory.profile["svc::run"],
+        pm(25.0, Some(25.0), Some(2), false)
+    );
+    assert_eq!(memory.profile_stats, memory.memory_stats);
+    assert_eq!(
+        counts(memory.memory_stats),
+        (4, 3, 1, strings(&["std::io::write"]))
+    );
+    let perf = put(&dir, "perf", "30% 3 app x [.] svc::run");
+    let cpu = merge(&[&perf, &perf]);
+    assert_eq!(cpu.profile["svc::run"], pm(30.0, None, Some(6), false));
+    assert_eq!(cpu.memory, memory.memory);
+    assert_eq!(cpu.history["crates/svc/src/lib.rs"].commits, 2);
+    assert_eq!(merge(&inputs), cpu);
+    for files in [[&perf as &Path, &a], [&a, &perf]] {
+        let err = failed(run_ingest_profile(workloads(&dir, &files)));
+        assert!(err.contains("dhat") && err.contains("CPU"), "{err}");
+        assert_eq!(metrics(&out), cpu);
+    }
+}
+
+fn gzip(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+    path
+}
+
+fn workloads(dir: &Path, inputs: &[&Path]) -> IngestProfileArgs {
+    use clap::{Args, FromArgMatches};
+    let cmd = IngestProfileArgs::augment_args(clap::Command::new("ingest-profile"));
+    let mut args = vec![
+        dir.join("atlas-data.json"),
+        "--out".into(),
+        dir.join("out.json"),
+    ];
+    for path in inputs {
+        args.extend(["--input".into(), path.to_path_buf()]);
+    }
+    let matches = cmd.no_binary_name(true).try_get_matches_from(args).unwrap();
+    IngestProfileArgs::from_arg_matches(&matches).unwrap()
+}
+
+#[test]
+fn firefox_v49_per_thread_paths_recursion_weights_and_gzip_boms() {
+    let dir = scratch("firefox-v49");
+    rust_atlas(&dir);
+    let doc = json!({"meta":{"preprocessedProfileVersion":49}, "threads":[
+        {
+            "samples":{"stack":[3,0,1,2], "weight":[2,null,0,-5]},
+            "stackTable":{"frame":[0,1,1,2], "prefix":[null,0,1,2]},
+            "frameTable":{"func":[0,1,2],"line":[null,24,null],"address":[-1,-1,-1]},
+            "funcTable":{"name":[0,1,2],"fileName":[3,3,null],"lineNumber":[10,10,null]},
+            "stringArray":["entry","recursive","std::io::write","C:\\agent\\repo\\crates\\svc\\src\\lib.rs"]
+        },
+        {
+            "samples":{"stack":[0]},
+            "stackTable":{"frame":[0],"prefix":[null]},
+            "frameTable":{"func":[0]},
+            "funcTable":{"name":[0]},
+            "stringArray":["external::work"]
+        }
+    ]});
+    let text = doc.to_string();
+    let utf16: Vec<_> = "\u{feff}"
+        .encode_utf16()
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for input in [
+        put(&dir, "v49.json", &text),
+        gzip(&dir, "v49.json.gz", format!("\u{feff}{text}").as_bytes()),
+        gzip(&dir, "utf16.dat", &utf16),
+    ] {
+        let (summary, m) = profile(&dir, &input, None, &dir.join("out.json"));
+        assert_eq!(summary["source"], "firefox");
+        assert_eq!(m.profile["svc::walk"], pm(50.0, Some(50.0), Some(1), false));
+        assert_eq!(m.profile["svc::run"], pm(25.0, Some(75.0), Some(1), false));
+        assert_eq!(
+            counts(m.profile_stats),
+            (4, 2, 2, strings(&["external::work", "std::io::write"]))
+        );
+    }
+}
+
+const UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+fn precog() -> Value {
+    json!({
+        "string_table":["std::io::write", "inlined", "/home/me/repo/crates/svc/src/lib.rs", "svc::run", "svc::store::MemStore::get"],
+        "data":[{
+            "debug_name":"prog", "debug_id":format!("{UUID}-10"), "code_id":"ab12",
+            "known_addresses":[[64,1],[0,0],[70,0]],
+            "symbol_table":[
+                {"rva":0, "symbol":4},
+                {"rva":60, "symbol":3, "frames":[
+                    {"function":0, "file":null, "line":null},
+                    {"function":1, "file":2, "line":24},
+                    {"function":3}
+                ]}
+            ]
+        }]
+    })
+}
+
+fn raw_profile() -> Value {
+    json!({
+        "meta":{"preprocessedProfileVersion":49},
+        "libs":[{"debugName":"prog","breakpadId":"0123456789ABCDEF0123456789ABCDEF10","codeId":"AB12"}],
+        "threads":[{
+            "samples":{"stack":[0,1]},
+            "stackTable":{"frame":[0,1],"prefix":[null,null]},
+            "frameTable":{"func":[0,1],"address":[64,70]},
+            "funcTable":{"name":[0,1],"resource":[1,1]},
+            "resourceTable":{"lib":[null,0]},
+            "stringArray":["0x40","0x46"]
+        }]
+    })
+}
+
+#[test]
+fn firefox_precog_uses_known_addresses_and_innermost_inline_frame() {
+    let dir = scratch("precog");
+    rust_atlas(&dir);
+    let text = raw_profile().to_string();
+    for (input, companion) in [
+        (put(&dir, "foo.json", &text), "foo.syms.json"),
+        (
+            gzip(&dir, "bar.json.gz", text.as_bytes()),
+            "bar.json.syms.json",
+        ),
+    ] {
+        put(&dir, companion, &precog().to_string());
+        let (_, m) = profile(&dir, &input, None, &dir.join("out.json"));
+        assert_eq!(m.profile["svc::walk"], pm(50.0, Some(50.0), Some(1), false));
+        assert_eq!(m.profile["svc::run"], pm(0.0, Some(50.0), None, false));
+        assert_eq!(
+            m.profile["svc::store::MemStore::get"],
+            pm(50.0, Some(50.0), Some(1), false)
+        );
+    }
+}
+
+#[test]
+fn firefox_table_transitions_are_independent() {
+    let dir = scratch("firefox-transitions");
+    rust_atlas(&dir);
+    let mut doc = json!({
+        "meta": {}, "libs":raw_profile()["libs"],
+        "shared":{"stringArray":["entry","crates/svc/src/lib.rs","0x46"]},
+        "threads":[{
+            "samples":{"stack":[1]},
+            "stackTable":{"frame":[0,1],"prefix":[null,0]},
+            "frameTable":{"func":[0,1],"address":[-1,70]},
+            "funcTable":{"name":[0,2],"fileName":[1,null],"lineNumber":[12,null],"resource":[-1,0]},
+            "resourceTable":{"lib":[0]}
+        }]
+    });
+    put(&dir, "transition.syms.json", &precog().to_string());
+    for version in [56, 58, 60, 66, 70, 71] {
+        doc["meta"]["preprocessedProfileVersion"] = json!(version);
+        match version {
+            58 => {
+                doc["shared"]["sources"] = json!({"filename":[1]});
+                doc["threads"][0]["funcTable"]["source"] = json!([0, null]);
+                doc["threads"][0]["funcTable"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("fileName");
+            }
+            60 => {
+                for key in ["stackTable", "frameTable", "funcTable", "resourceTable"] {
+                    doc["shared"][key] = doc["threads"][0][key].take();
+                }
+            }
+            66 => doc["shared"]["stackTable"] = json!({"frame":[0,1],"prefixOffset":[0,1]}),
+            70 => {
+                doc["shared"]["frameTable"]["lib"] = json!([-1, 0]);
+                doc["shared"]["funcTable"]["resource"] = json!([-1, -1]);
+            }
+            71 => doc["shared"]["frameTable"]["flags"] = json!([0, 2]),
+            _ => {}
+        }
+        let input = put(&dir, "transition.json", &doc.to_string());
+        let (_, m) = profile(&dir, &input, None, &dir.join("out.json"));
+        assert_eq!(
+            m.profile["svc::run"],
+            pm(0.0, Some(100.0), None, false),
+            "v{version}"
+        );
+        assert_eq!(
+            m.profile["svc::store::MemStore::get"],
+            pm(100.0, Some(100.0), Some(1), false),
+            "v{version}"
+        );
+    }
+}
+
+#[test]
+fn firefox_v75_shared_offsets_flags_and_frame_library() {
+    let dir = scratch("firefox-v75");
+    rust_atlas(&dir);
+    let doc = json!({
+        "meta":{"preprocessedProfileVersion":75}, "libs":raw_profile()["libs"],
+        "threads":[{"samples":{"stack":[3,2,4,5]}}],
+        "shared":{
+            "stringArray":["entry","0x40","label","/repo/crates/svc/src/lib.rs","0x0"],
+            "sources":{"filename":[3]},
+            "stackTable":{"frame":[0,1,2,1,3,4],"prefixOffset":[0,1,2,3,0,0]},
+            "frameTable":{"func":[0,1,2,3,4], "flags":[0,2,0,16,2], "line":[0,0,0,24,0],
+                          "address":[0,64,0,0,0],"lib":[0,0,0,0,null]},
+            "funcTable":{"name":[0,1,2,2,4],"source":[0,0,0,0,0],"startLine":[10,0,24,10,0],
+                         "resource":[0,0,0,0,0],"flags":[24,0,16,24,0]},
+            "resourceTable":{"lib":[0]}
+        }
+    });
+    let file = put(&dir, "main.json", &doc.to_string());
+    put(&dir, "main.syms.json", &precog().to_string());
+    let mut args = workloads(&dir, &[&file]);
+    args.format = "firefox".into();
+    done(run_ingest_profile(args));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile.len(), 2);
+    assert_eq!(m.profile["svc::walk"], pm(50.0, Some(50.0), Some(2), false));
+    assert_eq!(m.profile["svc::run"], pm(25.0, Some(50.0), Some(1), false));
+}
+
+#[test]
+fn firefox_unsymbolicated_or_wrong_build_needs_presymbolication() {
+    let dir = scratch("precog-errors");
+    rust_atlas(&dir);
+    let input = put(&dir, "raw.json", &raw_profile().to_string());
+    let check = || {
+        let err = failed(run_ingest_profile(workloads(&dir, &[&input])));
+        assert!(
+            err.contains("--unstable-presymbolicate") && err.contains("--presymbolicate"),
+            "{err}"
+        );
+    };
+    check();
+    for text in ["", "{}", r#"{"string_table":[],"data":[]}"#] {
+        put(&dir, "raw.syms.json", text);
+        check();
+    }
+    for id in [
+        format!("{UUID}-1"),
+        format!("{UUID}-0"),
+        format!("{UUID}-100000000"),
+        format!("{UUID}-g"),
+        "bad".into(),
+        String::new(),
+    ] {
+        let mut symbols = precog();
+        symbols["data"][0]["debug_id"] = id.into();
+        put(&dir, "raw.syms.json", &symbols.to_string());
+        check();
+    }
+    assert!(!dir.join("out.json").exists());
+}
+
+#[test]
+fn firefox_library_identity_requires_two_matching_ids_or_unique_name() {
+    let mut doc = raw_profile();
+    let mut syms = precog();
+    let matched = |d: &Value, s: &Value| symbol_tables(d, s).contains_key(&0);
+    doc["libs"][0]["breakpadId"] = json!("0123456789ABCDEF0123456789ABCDEF0");
+    syms["data"][0]["debug_id"] = json!(UUID);
+    assert!(matched(&doc, &syms));
+    syms["data"][0]["debug_name"] = json!("other");
+    assert!(!matched(&doc, &syms));
+    syms["data"][0]["debug_name"] = json!("prog");
+    for id in ["short", "0123456789ABCDEF0123456789ABCDEZ0"] {
+        doc["libs"][0]["breakpadId"] = json!(id);
+        syms["data"][0]["debug_id"] = json!(id);
+        assert!(!matched(&doc, &syms));
+    }
+    doc["libs"][0]["breakpadId"] = Value::Null;
+    syms["data"][0]["debug_id"] = json!(" ");
+    assert!(matched(&doc, &syms));
+    syms["data"][0]["code_id"] = json!("ab13");
+    assert!(!matched(&doc, &syms));
+    syms["data"][0]["code_id"] = Value::Null;
+    assert!(!matched(&doc, &syms));
+    doc["libs"][0]["codeId"] = Value::Null;
+    assert!(matched(&doc, &syms));
+    syms["data"][0]["code_id"] = json!(42);
+    assert!(!matched(&doc, &syms));
+    syms["data"][0]["code_id"] = Value::Null;
+    syms["data"] = json!([syms["data"][0], syms["data"][0]]);
+    assert!(!matched(&doc, &syms));
 }
