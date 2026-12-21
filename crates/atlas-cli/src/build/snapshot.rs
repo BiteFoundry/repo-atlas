@@ -146,10 +146,22 @@ impl Snapshot<'_> {
             ..
         } = *self;
         let t = Instant::now();
-        let (workspace, metadata) = Workspace::load_with_metadata(dir)
-            .with_context(|| format!("{} 의 cargo workspace", dir.display()))?;
         let features = Features::of(config);
-        check_features(&metadata, &features)?;
+        let load = || -> anyhow::Result<_> {
+            let (workspace, metadata) = Workspace::load_with_metadata(dir)
+                .with_context(|| format!("{} 의 cargo workspace", dir.display()))?;
+            check_features(&metadata, &features)?;
+            Ok((workspace, metadata))
+        };
+        // An external index is independent of Cargo's JSON. Decode it while Cargo
+        // runs, still reporting workspace and feature errors before SCIP errors.
+        let decode = |bytes: Vec<u8>| (Instant::now(), Index::from_bytes(&bytes));
+        let ((workspace, metadata), external) = if self.allow_overlap && scip.is_some() {
+            let (loaded, decoded) = atlas_common::par::both(load, || scip.map(decode));
+            (loaded?, decoded)
+        } else {
+            (load()?, scip.map(decode))
+        };
         let compiler = crate::mir::Compiler {
             dir,
             workspace: &workspace,
@@ -157,20 +169,20 @@ impl Snapshot<'_> {
             features: &features,
             target_dir,
         };
-        let (bytes, build_env, collected) = if let Some(bytes) = scip {
+        let ((t, index), build_env, collected) = if let Some(index) = external {
             let env = probe_build_env(dir, o, config, None);
             let collected = compiler.collect(&env, None, false, o.no_ir, &metadata);
-            (bytes, env, collected)
+            (index, env, collected)
         } else {
-            self.index(&compiler, &metadata, t, times)?
+            let (bytes, env, collected) = self.index(&compiler, &metadata, t, times)?;
+            (decode(bytes), env, collected)
         };
+        let index = index?;
         let used_ra = build_env.rust_analyzer_command.clone();
         let (mir_units, mir_report) = collected.mir;
         let mono_ir = collected.ir;
         times.extend(collected.times);
-        let t = Instant::now();
-        let index = Index::from_bytes(&bytes)?;
-        drop(bytes);
+
         let source = atlas_common::source_input::SourceReader::new(dir);
         let read = |rel: &str| source.read(rel);
         let input = Input {

@@ -212,8 +212,11 @@ fn write_rust(
         build::strip_code(&mut built.atlas);
     }
     let chart_report = chart::report(&built.atlas)?;
-    let checked = validate_atlas(&built.atlas);
-    write_json_file(&out, &built.atlas)?;
+    let (checked, written) = atlas_common::par::both(
+        || validate_atlas(&built.atlas),
+        || write_json_file(&out, &built.atlas),
+    );
+    written?;
     if let Some(path) = report {
         write_rust_report(&built, chart_report.as_ref(), &path)?;
     }

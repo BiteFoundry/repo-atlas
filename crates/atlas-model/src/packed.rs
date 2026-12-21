@@ -217,7 +217,14 @@ pub fn code(atlas: &Atlas) -> Vec<u8> {
 /// The JSON part of the structure: the atlas without the lists the columns hold. Made apart so
 /// that a caller can make it beside the columns ([`structure_with`]).
 pub fn rest(atlas: &Atlas) -> Vec<u8> {
-    serde_json::to_vec(&without_columns(atlas)).expect("an atlas serializes")
+    rest_in(atlas, Vec::new())
+}
+
+/// Serialize the metadata into an existing allocation, replacing its contents.
+pub fn rest_in(atlas: &Atlas, mut buffer: Vec<u8>) -> Vec<u8> {
+    buffer.clear();
+    serde_json::to_writer(&mut buffer, &without_columns(atlas)).expect("an atlas serializes");
+    buffer
 }
 
 /// A copy of the atlas with the lists the columns hold emptied (their presence is in the

@@ -112,19 +112,22 @@ pub(crate) fn run(
         renames: renames_arg.map(renames).transpose()?.unwrap_or_default(),
         expect_refactor,
     };
-    let base = read_atlas(base)?;
-    let head = match delta {
-        Some(delta) => apply(&base, delta)?,
-        None => read_atlas(head.context("head 파일이나 --delta가 필요")?)?,
+    let (base, head) = match delta {
+        Some(delta) => {
+            let base = read_atlas(base)?;
+            let head = apply(&base, delta)?;
+            (base, head)
+        }
+        None => crate::read_graph_pair(base, head.context("head 파일이나 --delta가 필요")?)?,
     };
     let d = graph_diff(&base, &head, &o);
     // The diff owns its records. Release the decoded inputs before formatting it.
     drop((base, head));
-    let shown = match format {
-        Format::Text => text(&d),
-        Format::Json => crate::json_value_pretty(&d) + "\n",
-    };
-    stdout.write_all(shown.as_bytes()).context("출력 실패")?;
+    match format {
+        Format::Text => stdout.write_all(text(&d).as_bytes()),
+        Format::Json => crate::write_pretty_line(stdout, &d),
+    }
+    .context("출력 실패")?;
     if d["refactorCheck"]["ok"] == false {
         return Err(Failure::Data);
     }
@@ -211,6 +214,30 @@ mod tests {
             Atlas::from_json(&original).unwrap()
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_file_pair_matches_a_full_decode_and_preserves_error_order() {
+        let base = file("large-base", &[], &[("f", "a")]);
+        let head = file("large-head", &["g"], &[("g", "a")]);
+        let mut a = read_atlas(&base).unwrap();
+        let b = read_atlas(&head).unwrap();
+        a.base.functions[0].code = "line\n".repeat(65536);
+        a.base.functions[0].hash = "changed".into();
+        let expected = graph_diff(&a, &b, &GraphDiffOptions::default());
+        let json = serde_json::to_string(&a).unwrap();
+        let duplicate = json.replacen('{', r#"{"schema":"old","#, 1);
+        std::fs::write(&base, duplicate).unwrap();
+        let (code, out) = exit(&base, &head, Format::Json, None, false);
+        assert_eq!(code, 0);
+        assert_eq!(out, atlas_engine::golden::to_text(&expected));
+
+        std::fs::write(&base, format!("{json} garbage")).unwrap();
+        std::fs::write(&head, "bad").unwrap();
+        let err = crate::read_graph_pair(&base, &head).unwrap_err();
+        assert!(err.to_string().contains(base.to_str().unwrap()));
+        std::fs::remove_file(base).unwrap();
+        std::fs::remove_file(head).unwrap();
     }
 
     #[test]

@@ -167,10 +167,11 @@ fn code_chunks_gz(atlas: &atlas_model::Atlas, level: Level) -> Vec<(usize, Strin
         (gz.len(), BASE64.encode(&gz))
     };
     // Each worker needs its own gzip state and scratch space. Give it several
-    // chunks to amortize that cost while the structure and engine compress.
+    // chunks to amortize that cost. The structure compresses serially alongside
+    // these chunks, so a smaller pool can still finish before the structure.
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .clamp(1, chunks.len().div_ceil(4).max(1));
+        .clamp(1, chunks.len().div_ceil(8).max(1));
     if threads == 1 {
         return chunks.into_iter().map(one).collect();
     }
@@ -197,18 +198,21 @@ fn code_chunks_gz(atlas: &atlas_model::Atlas, level: Level) -> Vec<(usize, Strin
     done.into_iter().map(|(_, c)| c).collect()
 }
 
-/// The data in the packed form: the two script elements and how many bytes went into them. The
-/// code chunks and the JSON part of the structure are made on other threads beside the columns.
-/// The structure goes into gzip as it is written: its string table is compressed while the JSON
-/// part is still being made (gzip gives the same bytes however its input is cut).
-fn packed_tag(atlas: &atlas_model::Atlas, level: Level) -> anyhow::Result<(String, usize)> {
+/// The two script elements and how many bytes went into them. Compress the columns
+/// alongside the code chunks. If preparation didn't already serialize the metadata,
+/// do that on a worker while the string table goes into gzip.
+fn packed_tag(
+    atlas: &atlas_model::Atlas,
+    level: Level,
+    metadata: Option<Vec<u8>>,
+) -> anyhow::Result<(String, usize)> {
     let (s, chunks) = std::thread::scope(|sc| {
         let chunks = sc.spawn(|| code_chunks_gz(atlas, level));
-        let rest = sc.spawn(|| atlas_model::packed::rest(atlas));
+        let rest = metadata.ok_or_else(|| sc.spawn(|| atlas_model::packed::rest(atlas)));
         let mut enc = gzip_writer(level);
         atlas_model::packed::structure_into(
             atlas,
-            || rest.join().expect("the JSON part"),
+            || rest.unwrap_or_else(|worker| worker.join().expect("the JSON part")),
             &mut enc,
         )
         .expect("writing to memory");
@@ -248,7 +252,7 @@ pub struct Prepared {
 }
 
 enum PreparedData {
-    Packed(Box<atlas_model::Atlas>),
+    Packed(Box<atlas_model::Atlas>, Option<Vec<u8>>),
     Json(String),
 }
 
@@ -258,7 +262,17 @@ impl Prepared {
     pub fn packed(atlas: atlas_model::Atlas, raw_len: usize) -> Self {
         Self {
             raw_len,
-            data: PreparedData::Packed(Box::new(atlas)),
+            data: PreparedData::Packed(Box::new(atlas), None),
+        }
+    }
+
+    /// Once the original JSON has been validated, reuse its allocation for the
+    /// non-column metadata instead of growing a second JSON buffer during gzip.
+    pub fn packed_from_json(atlas: atlas_model::Atlas, raw_len: usize, text: String) -> Self {
+        let metadata = atlas_model::packed::rest_in(&atlas, text.into_bytes());
+        Self {
+            raw_len,
+            data: PreparedData::Packed(Box::new(atlas), Some(metadata)),
         }
     }
 }
@@ -315,19 +329,30 @@ pub fn prepare(data: &Value, encoding: Encoding) -> anyhow::Result<Prepared> {
 
 /// The page `repo-atlas pack` writes, from data read by [`prepare`].
 pub fn pack_prepared(viewer: &Viewer, prepared: Prepared) -> anyhow::Result<Packed> {
-    let Prepared { raw_len, data } = prepared;
-    let (wasm, made) = beside(viewer, Level::Smallest, || match &data {
-        PreparedData::Packed(atlas) => packed_tag(atlas, Level::Smallest),
-        PreparedData::Json(minified) => Ok((
-            format!(
-                r#"<script id="atlas-data" type="application/json">{}</script>"#,
-                minified.replace('<', LT_ESCAPE)
+    pack_with(viewer, || Ok(prepared))
+}
+
+/// Compress the viewer while the caller loads and checks the data. The preparation
+/// callback stays on the calling thread so it can report diagnostics as usual.
+pub fn pack_with<E: From<anyhow::Error>>(
+    viewer: &Viewer,
+    prepare: impl FnOnce() -> Result<Prepared, E>,
+) -> Result<Packed, E> {
+    let (wasm, made) = beside(viewer, Level::Smallest, || {
+        let Prepared { raw_len, data } = prepare()?;
+        let (tag, embedded) = match data {
+            PreparedData::Packed(atlas, metadata) => packed_tag(&atlas, Level::Smallest, metadata)?,
+            PreparedData::Json(minified) => (
+                format!(
+                    r#"<script id="atlas-data" type="application/json">{}</script>"#,
+                    minified.replace('<', LT_ESCAPE)
+                ),
+                minified.len(),
             ),
-            minified.len(),
-        )),
+        };
+        Ok::<_, E>((raw_len, tag, embedded))
     });
-    let (tag, embedded) = made?;
-    drop(data);
+    let (raw_len, tag, embedded) = made?;
     Ok(Packed {
         html: page(viewer, &tag, &wasm)?,
         raw_len,
@@ -336,7 +361,7 @@ pub fn pack_prepared(viewer: &Viewer, prepared: Prepared) -> anyhow::Result<Pack
 }
 
 /// `f` with the engine gzip'd on another thread meanwhile.
-fn beside<T: Send>(viewer: &Viewer, level: Level, f: impl FnOnce() -> T) -> (Vec<u8>, T) {
+fn beside<T>(viewer: &Viewer, level: Level, f: impl FnOnce() -> T) -> (Vec<u8>, T) {
     std::thread::scope(|s| {
         let wasm = s.spawn(|| gzip(&viewer.wasm, level));
         let t = f();
@@ -350,7 +375,7 @@ pub fn pack_atlas(
     atlas: &atlas_model::Atlas,
     level: Level,
 ) -> anyhow::Result<String> {
-    let (wasm, made) = beside(viewer, level, || packed_tag(atlas, level));
+    let (wasm, made) = beside(viewer, level, || packed_tag(atlas, level, None));
     let (tag, _) = made?;
     page(viewer, &tag, &wasm)
 }
@@ -444,6 +469,22 @@ mod tests {
         data["noCode"] = Value::Null;
         let prepared = prepare(&data, Encoding::Packed).unwrap();
         assert_eq!(prepared.raw_len, serde_json::to_vec(&data).unwrap().len());
+    }
+
+    #[test]
+    fn reusing_the_json_buffer_preserves_both_packed_scripts() {
+        let text = include_str!("../../../fixtures/strata/atlas-data.json");
+        let atlas = atlas_model::Atlas::from_json(text).unwrap();
+        let expected = packed_tag(&atlas, Level::Smallest, None).unwrap();
+        let prepared = Prepared::packed_from_json(atlas, 0, text.to_owned());
+        let PreparedData::Packed(atlas, metadata) = prepared.data else {
+            panic!("expected packed records");
+        };
+        assert!(metadata.is_some());
+        assert_eq!(
+            packed_tag(&atlas, Level::Smallest, metadata).unwrap(),
+            expected
+        );
     }
 
     #[test]
