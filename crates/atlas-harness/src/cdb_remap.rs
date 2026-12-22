@@ -39,11 +39,14 @@ pub struct UnitCoverage {
     pub includes: Vec<String>,
     pub status: String,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
+    #[serde(default)]
     pub unit_coverage: Vec<UnitCoverage>,
+    #[serde(default)]
     pub skipped_unit_files: Vec<String>,
+    #[serde(default)]
     pub failed_units: Vec<String>,
 }
 
