@@ -14,7 +14,7 @@
 //!
 //! Numbers are unsigned LEB128. An optional string is 0 for none or its number + 1.
 
-use crate::fx::FxIndexMap;
+use crate::fx::{FxBuild, FxIndexSet};
 use crate::schema::{
     Atlas, Base, Command, CommandDelta, Commit, Confidence, Delta, Edge, EdgeContext, EdgeDelta,
     EdgeKind, Function, FunctionDelta, Hub,
@@ -65,12 +65,26 @@ pub fn functions_in_order(atlas: &Atlas) -> impl Iterator<Item = &Function> {
         }))
 }
 
+/// The string table is written in parts of about this many bytes.
+const TABLE_PART: usize = 1 << 16;
+
 struct Writer<'a> {
     out: Vec<u8>,
-    strings: FxIndexMap<&'a str, u32>,
+    strings: FxIndexSet<&'a str>,
 }
 
 impl<'a> Writer<'a> {
+    /// Sized for the records of `atlas`: growing the table and the columns would leave as much
+    /// memory behind as they take. A function brings about five strings: its id, symbol, name and
+    /// hash, and a summary or the condition of a call.
+    fn new(atlas: &Atlas) -> Self {
+        let functions = functions_in_order(atlas).count();
+        let edges = atlas.base.edges.len();
+        Self {
+            out: Vec::with_capacity(24 * functions + 12 * edges),
+            strings: FxIndexSet::with_capacity_and_hasher(5 * functions, FxBuild::default()),
+        }
+    }
     fn num(&mut self, mut v: u64) {
         loop {
             let b = (v & 0x7f) as u8;
@@ -83,8 +97,7 @@ impl<'a> Writer<'a> {
         }
     }
     fn string(&mut self, s: &'a str) -> u64 {
-        let n = self.strings.len() as u32;
-        u64::from(*self.strings.entry(s).or_insert(n))
+        self.strings.insert_full(s).0 as u64
     }
     fn s(&mut self, s: &'a str) {
         let i = self.string(s);
@@ -97,6 +110,19 @@ impl<'a> Writer<'a> {
                 let i = self.string(s);
                 self.num(i + 1);
             }
+        }
+    }
+    /// A string of every record. Neighbors often have the same one (a file, a caller), which is
+    /// then looked up once.
+    fn strs(&mut self, column: impl Iterator<Item = &'a str>) {
+        let mut last = None;
+        for s in column {
+            let i = match last {
+                Some((prev, i)) if prev == s => i,
+                _ => self.string(s),
+            };
+            last = Some((s, i));
+            self.num(i);
         }
     }
     fn function_column(&mut self, list: &'a [Function], write: impl Fn(&mut Self, &'a Function)) {
@@ -117,16 +143,16 @@ impl<'a> Writer<'a> {
     }
     fn functions(&mut self, list: &'a [Function]) {
         self.num(list.len() as u64);
-        self.function_column(list, |w, f| w.s(&f.id));
+        self.strs(list.iter().map(|f| f.id.as_str()));
         self.function_column(list, |w, f| w.opt(f.symbol.as_deref()));
-        self.function_column(list, |w, f| w.s(&f.krate));
-        self.function_column(list, |w, f| w.s(&f.name));
-        self.function_column(list, |w, f| w.s(&f.file));
+        self.strs(list.iter().map(|f| f.krate.as_str()));
+        self.strs(list.iter().map(|f| f.name.as_str()));
+        self.strs(list.iter().map(|f| f.file.as_str()));
         self.function_column(list, |w, f| w.num(u64::from(f.line)));
         self.function_column(list, |w, f| w.opt(f.summary.as_deref()));
         self.function_column(list, Self::keywords);
         self.function_column(list, |w, f| w.num(f.code.len() as u64));
-        self.function_column(list, |w, f| w.s(&f.hash));
+        self.strs(list.iter().map(|f| f.hash.as_str()));
         self.function_column(list, |w, f| {
             w.num(f.hub.as_ref().map_or(0, |h| h.callers + 1))
         });
@@ -136,12 +162,8 @@ impl<'a> Writer<'a> {
     }
     fn edges(&mut self, list: &'a [Edge]) {
         self.num(list.len() as u64);
-        for e in list {
-            self.s(&e.from);
-        }
-        for e in list {
-            self.s(&e.to);
-        }
+        self.strs(list.iter().map(|e| e.from.as_str()));
+        self.strs(list.iter().map(|e| e.to.as_str()));
         for e in list {
             let k = KINDS
                 .iter()
@@ -217,13 +239,18 @@ pub fn code(atlas: &Atlas) -> Vec<u8> {
 /// The JSON part of the structure: the atlas without the lists the columns hold. Made apart so
 /// that a caller can make it beside the columns ([`structure_with`]).
 pub fn rest(atlas: &Atlas) -> Vec<u8> {
-    rest_in(atlas, Vec::new())
+    serde_json::to_vec(&without_columns(atlas)).expect("an atlas serializes")
 }
 
-/// Serialize the metadata into an existing allocation, replacing its contents.
-pub fn rest_in(atlas: &Atlas, mut buffer: Vec<u8>) -> Vec<u8> {
+/// [`rest`] into an existing allocation, replacing its contents. The tests, most of what is
+/// written, are lent to the copy meanwhile instead of being copied too.
+pub fn rest_in(atlas: &mut Atlas, mut buffer: Vec<u8>) -> Vec<u8> {
+    let tests = (atlas.tests.take(), atlas.base.tests.take());
+    let mut rest = without_columns(atlas);
+    (rest.tests, rest.base.tests) = tests;
     buffer.clear();
-    serde_json::to_writer(&mut buffer, &without_columns(atlas)).expect("an atlas serializes");
+    serde_json::to_writer(&mut buffer, &rest).expect("an atlas serializes");
+    (atlas.tests, atlas.base.tests) = (rest.tests, rest.base.tests);
     buffer
 }
 
@@ -332,15 +359,12 @@ pub fn structure_with(atlas: &Atlas, json: impl FnOnce() -> Vec<u8>) -> Vec<u8> 
 
 /// [`structure_with`] written to `out`: the string table goes out before `json` is called, so a
 /// compressor behind `out` works on it while a caller makes the JSON part on another thread.
-pub fn structure_into(
+pub fn structure_into<J: AsRef<[u8]>>(
     atlas: &Atlas,
-    json: impl FnOnce() -> Vec<u8>,
+    json: impl FnOnce() -> J,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
-    let mut w = Writer {
-        out: Vec::new(),
-        strings: FxIndexMap::default(),
-    };
+    let mut w = Writer::new(atlas);
     w.functions(&atlas.base.functions);
     w.edges(&atlas.base.edges);
     w.commands(&atlas.base.commands);
@@ -360,25 +384,27 @@ pub fn structure_into(
             Writer::commands,
         );
     }
-    let columns = std::mem::take(&mut w.out);
+    let strings = std::mem::take(&mut w.strings);
+    let columns = std::mem::replace(&mut w.out, Vec::with_capacity(2 * TABLE_PART));
 
     out.write_all(MAGIC)?;
-    let strings: Vec<&str> = w.strings.keys().copied().collect();
     w.num(strings.len() as u64);
     for s in &strings {
         w.num(s.len() as u64);
         w.out.extend_from_slice(s.as_bytes());
-        if w.out.len() >= 1 << 16 {
+        if w.out.len() >= TABLE_PART {
             out.write_all(&w.out)?;
             w.out.clear();
         }
     }
     out.write_all(&w.out)?;
     w.out.clear();
+    drop(strings);
     let json = json();
+    let json = json.as_ref();
     w.num(json.len() as u64);
     out.write_all(&w.out)?;
-    out.write_all(&json)?;
+    out.write_all(json)?;
     out.write_all(&columns)
 }
 
