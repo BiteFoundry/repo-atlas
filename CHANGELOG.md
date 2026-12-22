@@ -2,6 +2,33 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.2 (2026-12-22)
+
+공통 부모 아래 복수 하위 모듈·개별 파일·`-` 제외·재매핑이 혼재하는 **Perforce 부분 매핑 View 지원(`S1–S7`)**, Helix Core 2025.2 `-ztag -Mj` 정밀 오류·권한 분류, 외부 링크 체인 일괄 진단, 외부 공유용 관계 보존 치환(`atlas-harness plan --redact`), 외부 배치 빌드 격리 가이드 및 2라운드 채택·기각/`prepared` 선별 복사 예제를 담은 패치 릴리스. `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`) 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` 유지. `atlas-harness`의 `baseline.json`(`Manifest`)에 선택 필드 `mapping`, `readonlyFiles`, `uncheckedRestoredSymlinks`를 추가하고, 표시용 `mapping`/`uncheckedRestoredSymlinks`는 `s0_snapshot_id` 계산에서 제외해 기존 `v0.5.1` 스냅샷·`--resume` 지문과 호환됨
+- **파싱 캐시**: `repo-atlas-cpp-cache/24` **유지**
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.5.2` 버전 bump에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.2`**으로 동기화
+
+### 주요 변경 사항
+
+- **Perforce 부분 매핑 View 3상태 판정 & 정밀 범위 수집 (`p4.rs`, `baseline.rs`, `S1–S7`)**:
+  - Helix Core 2025.2 `-ztag -Mj` JSON 출력에서 `code` 키 유무와 무관하게 `severity`/`generic`/`data`를 분류하고, `ExPROTECT`(`severity=2, generic=17`) 권한 거부를 빈 응답보다 최우선 차단하며 `EV_CONFIG=36`/`EV_COMM=38` 연결·설정 오류를 정확히 구분
+  - `P4ReadCmd::WhereScope`와 `WhereFiles`를 분리하고 `client -o` 원본 View(인용부호 포함)와 교차 검증해 `&` ditto·`*`/`%%` 부분 와일드카드·모호한 `+` overlay를 명시 거부(`UnsupportedView`)하며, `<parent>/...` 자체 미매핑 상태에서도 복수 하위 매핑·개별 파일·`-` 제외·재매핑을 순서 보존 `ScopeMapping`으로 해석
+  - `Have`·`Opened` 및 깊은 제외 트리를 재귀 분할하는 `collect_reconcile_scopes`를 최초·사후 재검증에 일관 적용해 미매핑 로컬 폴더·제외 디렉터리 탐색을 방지하고, `have` 0건 시 `mapping.status = "mapped"`를 보존한 채 `p4_no_have_files`로 진단
+  - `Manifest.readonly_files` 정확 파일 보호와 컴포넌트 경계 `matches_path_prefix`를 도입해 `core/math.c` 복원·금지가 `core/math.cpp`나 `modA`가 `modA2`를 오차단하지 않도록 수정하고, Windows 8.3 단축 경로 `active_root` 정규화를 보강
+- **외부 링크 체인 일괄 진단 · `plan --redact` · 구조화 오류 경계 (`baseline.rs`, `workspace.rs`, `config.rs`, `main.rs`)**:
+  - 외부 링크 차단 정책을 유지하면서 `LinkCollector`·POSIX 커널 순서 `trace_symlink`으로 논리 경로·중간 링크 체인·최종 대상·거부 사유(`intermediate_symlink_escapes_workspace`, `symlink_loop`, `hop_limit_exceeded`, `permission_denied`, `broken_target` 등)와 상세 상한(50건)/생략 건수/`scanTruncated` fail-closed를 일괄 진단
+  - `atlas-harness plan` 전 실패 경로를 단일 출력·오류 경계로 통합해 `--format json`에서 `code`/`field`/`reason`/`fix`/`details`와 확정 `mapping` 상태를 출력 후 비0 종료하며, 외부 공유용 `plan --redact` 옵션으로 서버·사용자·client·절대경로·중첩 `state_root`/`output_dir`·depot·파일명·동적 workload 이름을 stdout/stderr 모두에서 관계 보존 치환
+- **도움말 · 문서 · 실행 예제 · npm 번들 (`docs/P4-RSI-GUIDE.md`, `examples/`, `scripts/stage-npm.mjs`)**:
+  - `atlas-harness run --help`에 `version = 1` Git 모드와 `version = 2` Perforce/`prepared` 모드를 병기하고, `@bitefoundry/repo-atlas` npm 패키지에 `docs/P4-RSI-GUIDE.md`를 동봉
+  - `docs/P4-RSI-GUIDE.md`에 `external_inputs`·`ro_paths`·`allowed_external_prefixes` 정확 비교표, 외부 배치 빌드 실행기·격리 경계(`P4*` 차단 유지·`custom` 래퍼 계약), 부분 매핑·`--redact` 사용법을 추가
+  - 2라운드 기각+채택·누적 패치 재적용 예제(`examples/p4-cpp-rsi/`)와 client 외부 공유 트리 선별 복사·링크/CDB 재매핑·외부 manifest 예제(`examples/p4-cpp-rsi-prepared-links/`)를 추가
+
 ## v0.5.1 (2026-12-22)
 
 Git 저장소나 P4 서버 쓰기 없이 Perforce(`have`) 또는 독립 준비(`prepared`) 기준본에서 비-CMake C/C++ 저장소의 반복 성능·구조 개선 루프를 실행하고 검증된 누적 패치와 보고서를 내보내는 **무-Git Perforce C/C++ RSI (`version = 2`)** 지원 릴리스. 기존 Git(`version = 1`) 동작과 `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·C/C++ 파싱 캐시 `FORMAT 24`·번들 `libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 호환성은 모두 유지한다.
