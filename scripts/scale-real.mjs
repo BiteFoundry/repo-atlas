@@ -433,7 +433,7 @@ save();
 if (steps.includes('fetch')) record('fetch', await measure('cargo', ['fetch', '--locked'], { cwd: wsDir, env, log }));
 
 if (steps.includes('build')) {
-  const r = await measure(bin, ['build', wsDir, '--out', data, '--report', path.join(out, 'report.json'), '--name', opt.target, ...featArgs], { cwd: out, env, log, timeoutMin: 120 });
+  const r = await measure(bin, ['build', '--overwrite', wsDir, '--out', data, '--report', path.join(out, 'report.json'), '--name', opt.target, ...featArgs], { cwd: out, env, log, timeoutMin: 120 });
   record('build', r, index(r.out));
   if (fs.existsSync(data)) report.data = dataNumbers(data);
   save();
@@ -449,7 +449,7 @@ async function validateAndPack(name, input, html) {
     warnings = j.warnings.length;
   } catch {}
   record('validate' + name, v, { errors, warnings });
-  const p = await measure(bin, ['pack', input, '--out', html], { cwd: out, env, log });
+  const p = await measure(bin, ['pack', '--overwrite', input, '--out', html], { cwd: out, env, log });
   record('pack' + name, p, { dataBytes: size(input), htmlBytes: size(html) });
 }
 if (steps.includes('validate') || steps.includes('pack')) {
@@ -461,9 +461,9 @@ if (steps.includes('validate') || steps.includes('pack')) {
 if (steps.includes('history')) {
   const h = target.history;
   const jobs = ['--jobs', String(opt.jobs), ...featArgs];
-  const r = await measure(bin, ['build', wsDir, '--commits', 'HEAD~' + h + '..HEAD~1', '--out', hist, '--name', opt.target, ...jobs], { cwd: out, env, log, timeoutMin: 240 });
+  const r = await measure(bin, ['build', '--overwrite', wsDir, '--commits', 'HEAD~' + h + '..HEAD~1', '--out', hist, '--name', opt.target, ...jobs], { cwd: out, env, log, timeoutMin: 240 });
   record('history', r, { snapshots: h, jobs: opt.jobs, ...index(r.out) });
-  const a = await measure(bin, ['build', wsDir, '--append', hist, '--out', histFull, '--name', opt.target, ...jobs], { cwd: out, env, log, timeoutMin: 120 });
+  const a = await measure(bin, ['build', '--overwrite', wsDir, '--append', hist, '--out', histFull, '--name', opt.target, ...jobs], { cwd: out, env, log, timeoutMin: 120 });
   record('append', a, index(a.out));
   await validateAndPack(' (history)', histFull, histPage);
 }
@@ -473,7 +473,7 @@ if (steps.includes('jobs')) {
   if (!fs.existsSync(hist)) fail('history 단계의 결과가 없음: ' + hist);
   const h = target.history;
   const out2 = path.join(out, 'history-j' + opt.jobs + '.json');
-  const r = await measure(bin, ['build', wsDir, '--commits', 'HEAD~' + h + '..HEAD~1', '--out', out2, '--name', opt.target, '--jobs', String(opt.jobs), ...featArgs], { cwd: out, env, log, timeoutMin: 240 });
+  const r = await measure(bin, ['build', '--overwrite', wsDir, '--commits', 'HEAD~' + h + '..HEAD~1', '--out', out2, '--name', opt.target, '--jobs', String(opt.jobs), ...featArgs], { cwd: out, env, log, timeoutMin: 240 });
   const same = fs.existsSync(out2) && Buffer.compare(fs.readFileSync(out2), fs.readFileSync(hist)) === 0;
   record('jobs ' + opt.jobs, r, { snapshots: h, jobs: opt.jobs, sameAsJobs1: same, ...index(r.out) });
 }
@@ -497,7 +497,7 @@ if (steps.includes('index')) {
     }
     const r = await measure('rust-analyzer', args, { cwd: wsDir, env, log, timeoutMin: 120 });
     const d = path.join(out, 'data-index-' + name + '.json');
-    const x = await measure(bin, ['build', wsDir, '--scip', scip, '--out', d, '--report', path.join(out, 'data-index-' + name + '.report.json'), '--name', opt.target, ...featArgs], { cwd: out, env, log });
+    const x = await measure(bin, ['build', '--overwrite', wsDir, '--scip', scip, '--out', d, '--report', path.join(out, 'data-index-' + name + '.report.json'), '--name', opt.target, ...featArgs], { cwd: out, env, log });
     const extra = { scipBytes: size(scip), extractSecs: +x.secs.toFixed(1) };
     if (fs.existsSync(d)) {
       extra.data = dataNumbers(d);

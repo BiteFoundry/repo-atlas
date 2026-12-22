@@ -194,7 +194,11 @@ record!(
 
 record!(
     /// Deterministic C/C++ compile configuration derived from compile-command arguments only.
+    #[derive(Default)]
     CompileConfig {
+        /// Sorted translation units, one entry per selected compile command.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub units: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub target: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

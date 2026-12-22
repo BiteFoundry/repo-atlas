@@ -66,9 +66,14 @@ impl UnitCoverage {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_version: Option<String>,
+    /// Command count before merging language bridges, when different.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpp_commands: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_input: Option<atlas_common::source_input::SourceInput>,
     /// `cpp`, or `c` when every translation unit is C
@@ -169,6 +174,64 @@ pub struct BuildReport {
     /// Reported `atlas_clang_abi_version()` (`0` for standard host `libclang`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libclang_abi: Option<u32>,
+}
+
+impl Default for BuildReport {
+    fn default() -> Self {
+        Self {
+            tool_version: Some(env!("CARGO_PKG_VERSION").into()),
+            cpp_commands: None,
+            source_input: Default::default(),
+            lang: Default::default(),
+            compile_commands: Default::default(),
+            cmake_build_dir: Default::default(),
+            targets_from: Default::default(),
+            targets_note: Default::default(),
+            targets: Default::default(),
+            translation_units: Default::default(),
+            skipped_units: Default::default(),
+            unit_coverage: Default::default(),
+            skipped_unit_files: Default::default(),
+            jobs: Default::default(),
+            failed_units: Default::default(),
+            units_with_errors: Default::default(),
+            units_with_ir: Default::default(),
+            ir_eligible_units: Default::default(),
+            ir_skipped_for_errors: Default::default(),
+            targets_collected: Default::default(),
+            ir_error_count: Default::default(),
+            ir_errors: Default::default(),
+            ir_skipped: Default::default(),
+            ir_complete: Default::default(),
+            error_categories: Default::default(),
+            errors: Default::default(),
+            files: Default::default(),
+            functions: Default::default(),
+            template_functions: Default::default(),
+            edges: Default::default(),
+            inferred_edges: Default::default(),
+            inferred_edge_ratio: Default::default(),
+            call_sites: Default::default(),
+            unresolved_call_ratio: Default::default(),
+            unresolved_call_sites: Default::default(),
+            commands: Default::default(),
+            summary_missing: Default::default(),
+            hub_threshold: Default::default(),
+            hubs: Default::default(),
+            config_missing_roots: Default::default(),
+            unreached: Default::default(),
+            adapters: Default::default(),
+            tests_api: Default::default(),
+            indirect: Default::default(),
+            cache: Default::default(),
+            refs_op_unknown: Default::default(),
+            timings: Default::default(),
+            peak_rss_bytes: Default::default(),
+            worker_peak_rss_bytes: Default::default(),
+            libclang_path: Default::default(),
+            libclang_abi: Default::default(),
+        }
+    }
 }
 
 fn is_zero_usize(v: &usize) -> bool {

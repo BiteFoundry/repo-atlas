@@ -1,10 +1,17 @@
 //! `repo-atlas update`: a warm full Rust or C/C++ build of the working tree, written as the
 //! `repo-atlas-delta/1` patch against a base atlas. `repo-atlas mcp --delta` applies it.
 
-use crate::Failure;
-use anyhow::Context;
+use crate::{
+    Failure,
+    output_guard::{StagedSet, check_cdb, preflight},
+};
+use anyhow::{Context, bail, ensure};
+use atlas_cpp::{
+    parse::Scope,
+    vfs::{include_root_prefix, parse_include_roots},
+};
 use atlas_model::Atlas;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -29,9 +36,15 @@ pub(crate) struct UpdateArgs {
     /// 변경 파일 목록 (JSON 문자열 배열, -면 표준 입력)
     #[arg(long, conflicts_with = "changed_files")]
     changed_files_json: Option<PathBuf>,
-    /// C/C++: 번역 단위와 헤더 의존성을 포함한 빌드 보고서
-    #[arg(long)]
+    /// WRITE: C/C++ 번역 단위와 헤더 의존성을 포함한 빌드 보고서
+    #[arg(long, visible_alias = "report-out")]
     report: Option<PathBuf>,
+    /// READ: 0.5.3 이하 레거시 기준 atlas의 전체 build --report JSON. 기준 atlas와 같은 빌드의 보고서를 지정할 것
+    #[arg(long, value_name = "PATH")]
+    base_report: Option<PathBuf>,
+    /// 기존 출력 파일과 보고서 덮어쓰기
+    #[arg(long)]
+    overwrite: bool,
     /// C/C++: Git 호출 생략
     #[arg(long)]
     no_git: bool,
@@ -73,7 +86,28 @@ pub(crate) struct UpdateArgs {
 
 pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let start = std::time::Instant::now();
-    let (base, mut head, cache) = base_and_head(&mut a)?;
+    let mut inputs = vec![
+        a.base.clone(),
+        a.config
+            .clone()
+            .unwrap_or_else(|| a.repo.join("atlas.toml")),
+    ];
+    inputs.extend(a.base_report.iter().chain(&a.compile_commands).cloned());
+    inputs.extend(
+        a.changed_files
+            .iter()
+            .chain(&a.changed_files_json)
+            .filter(|p| p.as_os_str() != "-")
+            .cloned(),
+    );
+    preflight(
+        Some(&a.out),
+        a.report.as_deref(),
+        None,
+        &inputs,
+        a.overwrite,
+    )?;
+    let (base, mut head, report) = base_and_head(&mut a)?;
     if let Some(list) = a.changed_files.as_ref().or(a.changed_files_json.as_ref()) {
         check_changed_files(list, &head, a.changed_files_json.is_some())?;
     }
@@ -81,11 +115,21 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
         // compared as the base was stored, so an unchanged function is not a change
         crate::build::strip_code(&mut head);
     }
+    let checked = atlas_model::validate::validate_atlas(&head);
+    if !checked.ok() {
+        eprint!("{}", crate::text_report(&checked));
+        return Err(Failure::Data);
+    }
     let delta = atlas_engine::compute_delta(&base, &head, a.label);
-    write_atomic(&a.out, &delta)?;
+    let mut staged = StagedSet::default();
+    staged.write(&a.out, |w| Ok(serde_json::to_writer(w, &delta)?))?;
+    if let (Some(path), Some(r)) = (&a.report, &report) {
+        staged.write(path, |w| Ok(serde_json::to_writer(w, r)?))?;
+    }
+    staged.commit()?;
     let shown = std::path::absolute(&a.out).unwrap_or(a.out);
     let mut s = format!("{}\n", shown.display());
-    if let Some(c) = &cache {
+    if let Some(c) = report.and_then(|r| r.cache) {
         s.push_str(&format!("캐시: 적중 {}, 파싱 {}\n", c.hits, c.parsed));
     }
     s.push_str(&format!(
@@ -99,17 +143,16 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
     Ok(())
 }
 
-/// The base and the working tree indexed the way the base was, with what the C/C++ parse cache
-/// did.
+/// The base and the working tree indexed the way the base was, with its C/C++ report.
 fn base_and_head(
     a: &mut UpdateArgs,
-) -> Result<(Atlas, Atlas, Option<atlas_cpp::cache::Stats>), Failure> {
+) -> Result<(Atlas, Atlas, Option<atlas_cpp::BuildReport>), Failure> {
     let repo = base_repo(&a.base)?;
     let lang = repo.lang();
     if lang == atlas_model::schema::Lang::Rust {
-        if a.no_git || a.no_cmake || a.report.is_some() {
+        if a.no_git || a.no_cmake || a.report.is_some() || a.base_report.is_some() {
             return Err(Failure::Other(anyhow::anyhow!(
-                "--no-git, --no-cmake, --report는 C/C++ update 전용"
+                "--no-git, --no-cmake, --report, --base-report는 C/C++ update 전용"
             )));
         }
         let base = crate::read_checked(&a.base)?;
@@ -117,14 +160,21 @@ fn base_and_head(
             crate::build::rust_snapshot_for_update(&a.repo, &base, a.config.as_deref(), a.no_ir)?;
         Ok((base, head, None))
     } else if lang.is_c_family() {
+        let config = crate::load_config(&a.repo, a.config.as_deref())?;
+        check_cdb(
+            &a.repo,
+            a.compile_commands.as_deref(),
+            &config,
+            Some(&a.out),
+            a.report.as_deref(),
+        )?;
         crate::rerun_with_found_libclang()?;
-        let built = cpp_head(a, &repo)?;
+        let scope = unit_scope(a, &config)?;
+        let built = cpp_head(a, &repo, &config)?;
         // read after the parse, so that the base and the parse do not hold memory at once
         let base = crate::read_checked(&a.base)?;
-        if let Some(report) = &a.report {
-            write_atomic(report, &built.report)?;
-        }
-        Ok((base, built.atlas, built.report.cache))
+        check_units(&base, a.base_report.as_deref(), &built, &scope)?;
+        Ok((base, built.atlas, Some(built.report)))
     } else {
         Err(Failure::Other(anyhow::anyhow!(
             "update는 Rust와 C/C++ 데이터만 지원합니다"
@@ -199,7 +249,9 @@ fn check_changed_files(list: &Path, head: &atlas_model::Atlas, json: bool) -> an
     };
     let functions = &head.base.functions;
     let indexed: HashSet<&str> = functions.iter().map(|f| f.file.as_str()).collect();
-    for line in changed_paths(&text, json)? {
+    for line in
+        changed_paths(&text, json).with_context(|| format!("{} 변경 목록", list.display()))?
+    {
         let file = line.replace('\\', "/");
         let file = file.strip_prefix("./").unwrap_or(&file);
         if !indexed.contains(file) {
@@ -215,8 +267,8 @@ fn check_changed_files(list: &Path, head: &atlas_model::Atlas, json: bool) -> an
 fn cpp_head(
     a: &mut UpdateArgs,
     base: &atlas_model::schema::Repo,
+    config: &atlas_common::config::Config,
 ) -> anyhow::Result<atlas_cpp::Built> {
-    let config = crate::load_config(&a.repo, a.config.as_deref())?;
     let worker = crate::cpp_build::spawn_worker()?;
     let cache = atlas_cpp::cache::Cache::open(
         &(a.cache_dir.take()).unwrap_or_else(atlas_cpp::cache::Cache::default_dir),
@@ -239,7 +291,7 @@ fn cpp_head(
                 library: base.library,
             },
             commit: crate::run_build::head_commit_if(&a.repo, a.no_git),
-            config: &config,
+            config,
         },
         &atlas_cpp::Extra {
             no_git: a.no_git,
@@ -263,29 +315,131 @@ fn cpp_head(
     )
 }
 
-/// Writes `value` as JSON beside `out` as it is serialized, and renames over it, so a reader
-/// (`mcp --delta`) never sees half a file.
-fn write_atomic(out: &Path, value: &impl serde::Serialize) -> anyhow::Result<()> {
-    let mut tmp = out.as_os_str().to_owned();
-    tmp.push(format!(".tmp.{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    std::fs::File::create(&tmp)
-        .and_then(|file| {
-            let mut w = std::io::BufWriter::with_capacity(128 * 1024, file);
-            serde_json::to_writer(&mut w, value)?;
-            w.flush()
+fn unit_scope(a: &UpdateArgs, config: &atlas_common::config::Config) -> anyhow::Result<Scope> {
+    let cpp = config.cpp.as_ref();
+    let keep = a
+        .symlinks
+        .as_deref()
+        .or_else(|| cpp.and_then(|c| c.symlinks.as_deref()))
+        == Some("keep");
+    let mut roots = cpp.map(|c| c.include_roots.clone()).unwrap_or_default();
+    roots.extend_from_slice(&a.include_root);
+    let mut scope = Scope {
+        symlinks_keep: keep,
+        include_roots: parse_include_roots(&roots, keep)?,
+        ..Default::default()
+    };
+    scope.root = scope.normalize(&a.repo);
+    scope.overlay = a.overlay.as_deref().map(|p| scope.normalize(p));
+    Ok(scope)
+}
+
+fn legacy_units(path: &Path, base: &Atlas) -> anyhow::Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Report {
+        lang: String,
+        targets_from: String,
+        translation_units: usize,
+        unit_coverage: Vec<Unit>,
+        functions: Option<usize>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Unit {
+        unit: String,
+    }
+    let r: Report = serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(
+        matches!(r.lang.as_str(), "cpp" | "c")
+            && !r.targets_from.trim().is_empty()
+            && !r.unit_coverage.is_empty()
+            && r.unit_coverage.iter().all(|u| !u.unit.trim().is_empty())
+            && r.translation_units == r.unit_coverage.len()
+            && (base.base.functions.is_empty() || r.functions.unwrap_or_default() > 0),
+        "기준 atlas와 같은 전체 C/C++ build --report가 필요함"
+    );
+    Ok(r.unit_coverage.into_iter().map(|u| u.unit).collect())
+}
+
+fn counts(units: &[String]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for unit in units {
+        *counts.entry(unit.as_str()).or_default() += 1;
+    }
+    counts
+}
+
+fn check_units(
+    base: &Atlas,
+    report: Option<&Path>,
+    built: &atlas_cpp::Built,
+    scope: &Scope,
+) -> anyhow::Result<()> {
+    let r = &built.report;
+    if let Some(unit) = r.failed_units.first().or_else(|| {
+        r.unit_coverage
+            .iter()
+            .find(|u| u.status == "failed")
+            .map(|u| &u.unit)
+    }) {
+        bail!("{unit} 파싱 실패 (failed). 전체 CDB와 소스 파일을 확인할 것");
+    }
+    let legacy = report
+        .map(|p| {
+            legacy_units(p, base)
+                .with_context(|| format!("--base-report {}: 전체 build 보고서 필요", p.display()))
         })
-        .and_then(|()| {
-            // a destination some reader holds open cannot be replaced on Windows: remove, retry
-            std::fs::rename(&tmp, out).or_else(|_| {
-                std::fs::remove_file(out)?;
-                std::fs::rename(&tmp, out)
-            })
-        })
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-        .with_context(|| format!("{} 쓰기 실패", out.display()))
+        .transpose()?;
+    let baseline = base
+        .compile_config
+        .as_ref()
+        .map(|c| c.units.as_slice())
+        .filter(|u| !u.is_empty())
+        .or(legacy.as_deref())
+        .context("compileConfig.units 없음. 기준 atlas를 다시 빌드하거나 --base-report 지정")?;
+    let config = built
+        .atlas
+        .compile_config
+        .as_ref()
+        .context("전체 CDB 필요")?;
+    let head = counts(&config.units);
+    for (unit, n) in counts(baseline) {
+        let remaining = head.get(unit).copied().unwrap_or_default();
+        if remaining >= n {
+            continue;
+        }
+        ensure!(
+            remaining == 0,
+            "{unit} 컴파일 구성 감소 ({n} -> {remaining}). 전체 CDB 필요"
+        );
+        if let Some(dir) = &scope.overlay {
+            require_deleted(&dir.join(unit))?;
+        }
+        require_deleted(&scope.root.join(unit))?;
+        if let Some((prefix, rel)) = unit.split_once('/').filter(|(p, _)| p.starts_with('@')) {
+            let mut roots = scope
+                .include_roots
+                .iter()
+                .filter(|(label, dir)| include_root_prefix(label.as_deref(), dir) == prefix)
+                .peekable();
+            ensure!(
+                roots.peek().is_some(),
+                "{prefix} 외부 루트 누락. --include-root 지정 필요"
+            );
+            for (_, dir) in roots {
+                require_deleted(&dir.join(rel))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_deleted(path: &Path) -> anyhow::Result<()> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("{} 삭제 확인 실패", path.display())),
+        Ok(_) => bail!("{} 번역 단위 누락. 전체 CDB 필요", path.display()),
+    }
 }
 
 #[cfg(test)]
@@ -330,7 +484,11 @@ mod tests {
         // over a file there, nothing left beside it
         let out = dir.join("delta.json");
         std::fs::write(&out, "old").unwrap();
-        super::write_atomic(&out, &repo).unwrap();
+        let mut staged = super::StagedSet::default();
+        staged
+            .write(&out, |w| Ok(serde_json::to_writer(w, &repo)?))
+            .unwrap();
+        staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), repo.to_string());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
