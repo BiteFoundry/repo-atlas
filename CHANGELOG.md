@@ -2,6 +2,32 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.3 (2026-12-22)
+
+Helix Core 2025.2 `-ztag -Mj`에서 `OutputInfo`(`level`+`data`) 레코드가 파일 레코드로 오인되어 부분 매핑 루트의 `plan --full`이 `missing P4 local path` / `config_invalid`로 중단되던 결함을 수정하고, 명령별 로컬 경로 해석·실패 단계·확정 매핑 보존과 `--redact` 강화를 담은 패치 릴리스(`R1–R7` + 실제 `p4d 2025.2` 회귀 검증). `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`) 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` 및 `baseline.json` 스냅샷 지문 계산 유지. `atlas-harness plan --format json` 실패 진단에 `p4_local_path_unresolved`와 `baseline_inspection_failed` 코드 및 `details` 메타데이터(`stage`, `command`, `queryScope`, `scopeCount`, `recordIndex`, `recordKind`, `presentFields`, `mappingResolved`)를 추가
+- **파싱 캐시**: `repo-atlas-cpp-cache/24` **유지**
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.5.3` 버전 bump에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.3`**으로 동기화
+
+### 주요 변경 사항
+
+- **Helix Core 2025.2 `-ztag -Mj` `OutputInfo` 분류 & `WhereFiles` 활성 매핑 귀속 (`p4.rs`)**:
+  - `reconcile -n` 등에서 정상 파일 레코드와 섞여 나오는 `OutputInfo`(`{"data": "...", "level": N}` 및 `code: "info"` — 예: `#have < #head` `must sync/resolve`, `also opened by`, 0바이트 `empty, assuming text.`, `unreadable, assuming text.`)를 파일 레코드와 분리해 `missing P4 local path` 오탐을 제거
+  - `code`/`generic`/`severity`/`has_file_keys`를 공통 기준으로 분류해 `level`+`generic=6/36/38`, 낮은 `severity`의 `not in client view`, `severity=1` 파일 레코드, 비정상 `code`를 누락 없이 보존하며, `WhereFiles` 혼합 배치에서는 서버 순서 `apply_where_rows`를 먼저 적용해 `UnsupportedView` 우선순위와 정확한 누락 depot 귀속을 보장
+  - `P4Client::connect()`의 `info`/`client`/`active_root` 실패를 타입화된 `P4Error`로 반환
+- **명령별 2-pass 경로 해석, 행 단위 검증 & 확정 매핑 보존 (`baseline.rs`, `workspace.rs`)**:
+  - `have`·`opened`·`reconcile -n`의 로컬 절대 `path`/로컬 `clientFile`/`//client/...`·`by_depot`·`depotFile` 단독 레코드(배치 `WhereFiles` + `resolve_where_by_depot` 유일성 검증)를 교차 검증하고, Windows UNC `active_root`·`//client/` 중첩 모호성, 대소문자 동치 키(`by_local_key`), `Opened.action` 및 `reconcile add`/`have` 충돌을 fail-closed로 차단
+  - `files`·`fstat`(선택 `clientFile` 대조 포함)·`verify_where`를 원본 응답 순서에서 검증하고 실패 시 `p4_local_path_unresolved` 또는 `p4_indeterminate`에 `stage`·`command`·`queryScope`(분할 `reconcile` 범위 포함)·`recordIndex`·`recordKind`·`presentFields`·`mappingResolved`와 확정 `mapping`을 보존
+  - `config_invalid`를 실제 설정 파일·TOML·버전·스키마 검증 경계로 한정하고, 매핑 전/후 경로 I/O 및 검사 실패는 `baseline_inspection_failed` 또는 해당 `p4_*` 코드와 `stage`로 분리
+- **`--redact` 강화 · 문서 · 회귀 테스트 (`workspace.rs`, `docs/P4-RSI-GUIDE.md`, `tests/e2e/p4_rsi.rs`)**:
+  - `plan --redact`에서 `stage`·`command`·`recordKind`와 표준 P4 태그(`presentFields` allowlist)·표준 `fileType` 문법만 원문 유지하고 비표준 키(`field1`)·비표준 타입(`type1`)·`queryScope`·`stderr`를 일관 치환
+  - `docs/P4-RSI-GUIDE.md` 실패 코드 표 갱신, `R1–R7` E2E 인수 테스트 추가, `optional_real_p4d_smoke`에 실제 Helix Core 2025.2 부분 매핑·`level: 1`/`level: 34`·`--redact` 회귀 검증 추가
+
 ## v0.5.2 (2026-12-22)
 
 공통 부모 아래 복수 하위 모듈·개별 파일·`-` 제외·재매핑이 혼재하는 **Perforce 부분 매핑 View 지원(`S1–S7`)**, Helix Core 2025.2 `-ztag -Mj` 정밀 오류·권한 분류, 외부 링크 체인 일괄 진단, 외부 공유용 관계 보존 치환(`atlas-harness plan --redact`), 외부 배치 빌드 격리 가이드 및 2라운드 채택·기각/`prepared` 선별 복사 예제를 담은 패치 릴리스. `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`) 호환성은 모두 유지한다.
