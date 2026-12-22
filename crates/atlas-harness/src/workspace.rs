@@ -557,12 +557,15 @@ impl Redactor {
                         }
                     }
                     "build" | "test" | "benchmark" | "argv" | "cwd" | "buildRoot" => self.arg(s),
-                    "queryScopes" | "scope" if s.ends_with("/...") || s.contains('%') => {
-                        self.path(&p4::unescape_p4_depot(s))
-                    }
+                    "queryScope" | "queryScopes" | "scope" => self.path(&p4::unescape_p4_depot(s)),
+                    "presentFields" if is_standard_p4_field(s) => return,
+                    "presentFields" => self.id("field", s),
+                    "fileType" if is_standard_p4_file_type(s) => return,
+                    "fileType" => self.id("type", s),
                     "otherOpen" | "shelvesDetected" => self.id("seg", s),
-                    "code" | "reason" | "fix" | "status" | "kind" | "fileType" | "action"
-                    | "lineEnd" | "sandbox" | "cost" => return,
+                    "stage" | "command" | "recordKind" => return,
+                    "code" | "reason" | "fix" | "status" | "kind" | "action" | "lineEnd"
+                    | "sandbox" | "cost" => return,
                     "sha256" | "digest" | "createdAt" | "snapshotId" | "hash" | "viewHash"
                     | "haveHash" | "openedHash" | "reconcileHash" => return,
                     _ => self.path(s),
@@ -571,6 +574,45 @@ impl Redactor {
             _ => (),
         }
     }
+}
+
+fn is_standard_p4_field(s: &str) -> bool {
+    match s {
+        "depotFile" | "clientFile" | "path" | "haveRev" | "headRev" | "headType" | "headAction"
+        | "headChange" | "headTime" | "headModTime" | "action" | "type" | "workRev" | "rev"
+        | "change" | "client" | "user" | "movedFile" | "movedRev" | "syncTime" | "digest"
+        | "fileSize" | "ourLock" | "isMapped" | "shelved" | "resolved" | "unresolved" | "data"
+        | "level" | "severity" | "generic" | "code" | "unmap" | "overlay" | "andmap" | "time"
+        | "desc" | "status" | "localFile" | "depotRev" => true,
+        _ => matches!(
+            s.trim_end_matches(|c: char| c.is_ascii_digit()),
+            "otherOpen" | "otherAction" | "otherChange" | "otherLock"
+        ),
+    }
+}
+
+fn is_standard_p4_file_type(s: &str) -> bool {
+    let (base, mods) = match s.split_once('+') {
+        Some((_, "")) => return false,
+        Some(parts) => parts,
+        None => (s, ""),
+    };
+    match base {
+        "text" | "binary" | "symlink" | "apple" | "resource" | "unicode" | "utf8" | "utf16"
+        | "ctext" | "cxtext" | "ktext" | "kxtext" | "ltext" | "tempobj" | "ubinary"
+        | "uresource" | "uxbinary" | "xbinary" | "xltext" | "xtempobj" | "xtext" | "xunicode"
+        | "xutf8" | "xutf16" => (),
+        _ => return false,
+    }
+    let mut mods = mods.chars().peekable();
+    while let Some(m) = mods.next() {
+        match m {
+            'w' | 'x' | 'l' | 'k' | 'o' | 'C' | 'm' | 'D' | 'F' | 'X' => (),
+            'S' => while mods.next_if(char::is_ascii_digit).is_some() {},
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -2569,6 +2611,82 @@ mod tests {
         assert_eq!(unc, format!("<EXT_ROOT_1>/{path}"));
         assert_eq!(unc, r.path("//host/share/lib/foo.h"));
         assert_ne!(unc, r.path("//host/other/lib/foo.h"));
+    }
+
+    #[test]
+    fn redact_p4_record_scopes_and_fields() {
+        let mut r = Redactor::default();
+        r.roots.push(("C:/client".into(), "<CLIENT_ROOT>".into()));
+        let scopes = [
+            "C:/client/src/...",
+            "C:/client/single.h",
+            "C:/client/a%40b.cc",
+        ];
+        let mut plan = json!({
+            "mapping": {"queryScopes": scopes},
+            "diagnostics": scopes.map(|scope| json!({"details": {
+                "stage": "collect_reconcile", "command": "reconcile -n", "recordKind": "file",
+                "queryScope": scope,
+                "presentFields": ["depotFile", "clientFile", "otherOpen0", "otherAction12",
+                    "otherChange3", "otherLock", "corp_secret_key", "otherLock１", "otherOpen0x"]
+            }}))
+        });
+        r.apply(&mut plan);
+        for (i, path) in ["src/...", "single.h", "a@b.cc"].iter().enumerate() {
+            let details = &plan["diagnostics"][i]["details"];
+            assert_eq!(details["stage"], "collect_reconcile");
+            assert_eq!(details["command"], "reconcile -n");
+            assert_eq!(details["recordKind"], "file");
+            assert_eq!(details["queryScope"], plan["mapping"]["queryScopes"][i]);
+            assert_eq!(
+                details["queryScope"],
+                format!("<CLIENT_ROOT>/{}", r.path(path))
+            );
+            assert_eq!(
+                details["presentFields"],
+                json!([
+                    "depotFile",
+                    "clientFile",
+                    "otherOpen0",
+                    "otherAction12",
+                    "otherChange3",
+                    "otherLock",
+                    "field1",
+                    "field2",
+                    "field3"
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn redact_p4_file_types() {
+        let mut r = Redactor::default();
+        for t in [
+            "text",
+            "text+k",
+            "binary+lS16",
+            "symlink",
+            "ubinary+x",
+            "xutf16+SxS1",
+        ] {
+            let mut file = json!({"fileType": t});
+            r.apply(&mut file);
+            assert_eq!(file["fileType"], t);
+        }
+        for (t, token) in [
+            ("binary+corp_secret", "type1"),
+            ("custom_type", "type2"),
+            ("text+", "type3"),
+            ("text+x1", "type4"),
+            ("binary+S１", "type5"),
+            ("text+k+x", "type6"),
+            ("binary+corp_secret", "type1"),
+        ] {
+            let mut file = json!({"fileType": t});
+            r.apply(&mut file);
+            assert_eq!(file["fileType"], token, "{t}");
+        }
     }
 
     #[test]
