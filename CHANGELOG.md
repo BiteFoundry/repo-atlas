@@ -2,6 +2,35 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.0 (2026-12-22)
+
+Rust와 C/C++ 저장소의 런타임·메모리 성능을 자율적으로 반복 개선하는 폐루프 **RSI(Recursive Self-Improvement) 하네스(`atlas-harness`)** 1~4단계 구현, `samply`/Firefox Profiler 및 Valgrind DHAT 2축 프로파일 수집(`repo-atlas ingest-profile`), 그리고 `repo-atlas` 자체 도그푸딩으로 검증된 검증·패킹·그래프 비교 성능 개선을 담은 마이너 릴리스. `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·C/C++ 파싱 캐시 `FORMAT 24`·번들 `libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1` 유지. `repo-atlas-metrics/1`에 선택 필드 `memorySource`, `memory` (`allocBytes`, `allocPct`, `totalAllocPct?`, `peakLiveBytes?`, `peakLivePct?`, `blocks?`, `ambiguous?`), `memoryStats`를 추가함(읽는 데 필요한 가장 낮은 판: **`v0.5.0`**; 새 필드가 없는 기존 사이드카는 그대로 호환됨)
+- **파싱 캐시**: `repo-atlas-cpp-cache/24` **유지**(실행 파일 해시가 캐시 키에 포함되어 새 버전 항목과 자동 분리됨)
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.5.0` 버전 bump 및 `atlas-model`/`atlas-engine` 개선에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지** — 재빌드·재다운로드 불필요
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.0`**으로 동기화
+
+### 주요 변경 사항
+
+- **폐루프 RSI 하네스 — Rust & C/C++ 런타임·메모리 최적화 (`atlas-harness`)**:
+  - `atlas-harness run <repo> --config <rsi.toml>`(및 `--beam-width`, `--scope`, `--corpus`, `--control-bin`) 기반 다중 라운드 폐루프 최적화 엔진을 추가: 워크로드별 출력 바이트 동등성 골든 오라클, `hyperfine` + `perf stat` 명령어 수/벽시계 시간 및 `peak_rss` 다축 통계 게이트(`Mann-Whitney U`·부호 검정·Pareto 판정), 라운드 간 자동 재프로파일링, 실패·커밋 이력 레저(`log.jsonl`) 및 중단 복구(`--resume`)
+  - **Macro 클러스터 계획 & Beam Search 토너먼트·스태킹 (`macro_plan.rs`, `beam.rs`)**: 호출 체인·모듈 클러스터·중복 함수군을 아우르는 Macro 후보 계획(`--scope micro|macro|hybrid`), 독립 git worktree 병렬 후보 평가(Beam Search 토너먼트)와 승자 기준선 위 비중첩 후보 연쇄 스태킹, 순환 복잡도/중첩 깊이/매개변수 회귀를 막는 복잡도 래칫 게이트 추가
+  - **C/C++ RSI 지원 (`cpp.rs`, `gate.rs`, `beam.rs`)**: 암(arm)별 격리 CMake 빌드 디렉터리, 공유 빌드 경로 사전 거부, `ctest` 선택/전체 실행, `--no-ir` 델타 검증 및 정적 기준선 검증 추가
+  - **과적합 방지 Holdout·격리 최종 검증·진단 고도화 (Phase 4)**:
+    - 학습 워크로드와 분리된 비공개 Holdout 워크로드(`holdout = true`, `HOLDOUT_FAILED`)를 추가하고, 에이전트 프롬프트·재시도 피드백·레저에서 Holdout 세부 정보를 완전 차단하며 `workloads.json` 역할 고정 및 스태킹 재검증을 적용
+    - `gate.final_verify` 격리 최종 검증을 추가해 `round0-bin` 대비 최종 HEAD를 새 프로세스 환경에서 재측정하고, `--resume` 시 `verify_fingerprint`가 일치하는 최신 검증 결과만 재빌드 없이 재생하며 `report`에 `timeMetric`, `## Workload details`, `## Final verification` 섹션을 출력
+    - 직접 명령 `argv` 파싱과 `hyperfine` 셸 인용(Windows/POSIX)을 통일하고, 에이전트 비정상 종료 시 Stage 0 재시도, 2단계 누적 재시도 피드백(실행 완료 vs 지연 테스트 구분), 레저 `verify` 제외·연속 실패 `(×N)` 중복 제거·`strategy` 태그를 추가
+    - 호출자 미귀속 CPU(`unattributed_cpu_pct`) 및 DHAT 할당 churn(`avgBytes`, `totalAllocPct`) 진단, 라운드 간 삭제 함수를 포함한 `ProfileDiff`를 컨텍스트 팩에 주입하고, CPU 트리아지 및 Macro 계획에서 직접 `self_pct > 0` 핫스팟을 `self_pct == 0` 래퍼보다 우선 정렬하도록 보정
+- **2축 프로파일 수집 확장 (`atlas-cli`, `atlas-engine`)**:
+  - `repo-atlas ingest-profile`에 `--format firefox`(`samply`/Firefox Profiler JSON), gzip 입력, 다중 `--input` 채널 평균, `dhat-rs`·Valgrind DHAT 힙 프로파일(`memory` 채널 및 중첩 C++ 소스 스팬/빌드 경로 정규화)을 추가하고, `atlas-cli`에 선택적 `dhat-heap` Cargo feature(`ATLAS_DHAT_OUT`)를 추가
+- **`repo-atlas` 자체 성능 개선 (RSI 도그푸딩 반영 — `atlas-model`, `atlas-engine`, `atlas-pack`, `atlas-cli`)**:
+  - 타입 기반 스트리밍 JSON 검증(`format.rs`, `diff_data.rs`, `mcp/tools/diff.rs`)과 `read_json_text` 불필요 복사 제거(`format.rs`, `build/snapshot.rs`, `run_build.rs`, `packed.rs`)
+  - `Edge.sites` 역직렬화 초기 용량 축소(`Vec::with_capacity(1)`), `atlas-pack` gzip 워커 동시성 상한, `atlas_engine::graph_diff::edges_only` 핫패스 최적화
+
 ## v0.4.1 (2026-12-21)
 
 `v0.4.0` 안정화 및 메모리·샤드 재사용 개선 릴리스. Windows VS 18(`MSVC 14.52+`) `STL1000` 호환성 수정, `--pch-warm` 이후 `--shard`·증분 빌드의 영구 PCH 재사용(신규 재빌드 0건), 단명 워커 기반 PCH 빌드와 유계 병렬 `Gather`를 통한 부모 프로세스 `pRss` 대폭 절감, 미사용 `S1`(`pch_bundle.rs`) 코드 제거 및 파싱 캐시 `FORMAT 24` 승격을 담았다. `libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3)와 `atlas-data`·`delta`·`packed` v4 외부 스키마는 그대로 유지한다.
