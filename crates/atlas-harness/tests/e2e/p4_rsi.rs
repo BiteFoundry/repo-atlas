@@ -892,6 +892,30 @@ fn a04_symlinks_external_inputs_and_isolation() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a04_bwrap_kernel_isolation() {
+    match Command::new("bwrap")
+        .args([
+            "--unshare-net",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "/bin/true",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            eprintln!(
+                "bwrap unavailable on this kernel/host: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return;
+        }
+        Err(e) => {
+            eprintln!("bwrap not installed: {e}");
+            return;
+        }
+    }
     let mut p = Project::new("isolate");
     let bin = slash(&p.dir.join("bin"));
     p.config = p.config.replace(
