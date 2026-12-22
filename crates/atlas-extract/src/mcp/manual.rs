@@ -1,4 +1,5 @@
 use super::*;
+use crate::syntax::spans::Spanned;
 
 /// A tool route written by hand: `ToolRoute::new_dyn(Tool::new("x", "…", schema), |c| …)`,
 /// `with_route((tool, Self::x))`, `with_route(Self::x.name("x").description("…"))`.
@@ -131,7 +132,7 @@ impl<'ast> Manual<'ast, '_> {
         span_pos(self.lines, lc)
     }
 
-    fn range(&self, e: &impl syn::spanned::Spanned) -> Range {
+    fn range(&self, e: &syn::Expr) -> Range {
         let s = e.span();
         Range {
             start: self.pos(s.start()),
@@ -244,7 +245,6 @@ impl<'ast> syn::visit::Visit<'ast> for Manual<'ast, '_> {
             pat = &t.pat;
         }
         if let (syn::Pat::Ident(id), Some(init)) = (pat, &l.init) {
-            use syn::spanned::Spanned;
             let at = self.pos(l.span().end());
             if let Some(m) = self.lets.last_mut() {
                 m.entry(id.ident.to_string())

@@ -2,7 +2,7 @@ use crate::defs::{STD_DERIVE_TRAITS, TypeKey, desc_prefix_key};
 use crate::index::Pos;
 use crate::report::{BuildReport, CallSites, UnresolvedCallBreakdown, ratio};
 use crate::sites::{SiteInputs, site_cfg_context};
-use crate::symbol::Symbol;
+use crate::symbol::{Symbol, package_of};
 use crate::traits::trait_name;
 use crate::{DerivedCalls, cfg, symbol, syntax};
 use std::collections::{HashMap, HashSet};
@@ -77,8 +77,8 @@ pub(super) fn count_calls(
                 // a constructor: `Some(x)`, `Wrapper(x)`
                 Some(raw) if !raw.ends_with(").") => continue,
                 Some(raw)
-                    if !Symbol::parse(raw)
-                        .is_some_and(|s| members.contains(s.package.as_str())) =>
+                    if !package_of(raw).is_some_and(|p| members.contains(p))
+                        || Symbol::parse(raw).is_none() =>
                 {
                     c.external += 1;
                     None

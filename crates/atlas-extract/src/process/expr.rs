@@ -63,10 +63,9 @@ impl Lower<'_, '_> {
         let parsed = self.symbol(at).and_then(ProcessSymbol::parse);
         let symbol = parsed.as_ref();
         let verified = symbol.is_some_and(|s| s.command_exec(&name));
-        let external =
-            symbol.is_none_or(|s| !self.facts.members.contains(s.symbol.package.as_str()));
+        let external = self.facts.external(symbol);
         let product = self.body.rule == Rule::CurrentExe;
-        if is_exec(&name) && m.args.is_empty() && (verified || (!product && external)) {
+        if m.args.is_empty() && self.facts.runs(symbol, &name, product) {
             self.record_exec(at, recv.flow, verified, product);
             return vec![];
         }

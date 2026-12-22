@@ -6,8 +6,8 @@ use crate::cfg::{self, CfgExpr};
 use crate::index::{Pos, Range};
 use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
 use quote::ToTokens;
+use spans::Spanned;
 use std::collections::{HashMap, HashSet};
-use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 mod attrs;
@@ -21,6 +21,7 @@ mod ranges;
 mod select;
 mod shapes;
 mod signatures;
+pub(crate) mod spans;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -141,13 +142,19 @@ impl Syntax {
     /// the whole `impl` block around it. rust-analyzer does that for methods an attribute macro
     /// rewrites (`#[async_trait]`, which tonic's service traits use).
     pub fn narrow(&self, at: Pos, outer: Range) -> Option<Range> {
-        let i = self.fn_items.partition_point(|(p, _)| *p < at);
-        let &(_, item) = self.fn_items.get(i).filter(|(p, _)| *p == at)?;
+        let item = self.fn_item_at(at)?;
         let covers_impl = self.impl_ranges.find(item.start, |i| {
             let b = self.impl_blocks[i];
             item.end <= b.end && outer.start <= b.start && b.end <= outer.end
         });
         (covers_impl.is_some() && item != outer).then_some(item)
+    }
+
+    /// The item range of the function named at `at`.
+    pub(crate) fn fn_item_at(&self, at: Pos) -> Option<Range> {
+        let i = self.fn_items.partition_point(|(p, _)| *p < at);
+        let (_, item) = self.fn_items.get(i).filter(|(p, _)| *p == at)?;
+        Some(*item)
     }
 
     pub(crate) fn fn_sig_at(&self, at: Pos) -> Option<&FnSig> {

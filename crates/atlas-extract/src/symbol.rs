@@ -23,26 +23,29 @@ pub struct Symbol {
 }
 
 fn name(s: &str) -> Option<(String, &str)> {
-    if let Some(rest) = s.strip_prefix('`') {
+    if let Some(mut rest) = s.strip_prefix('`') {
         let mut out = String::new();
-        let mut chars = rest.char_indices();
-        while let Some((i, c)) = chars.next() {
-            if c == '`' {
-                if rest[i + 1..].starts_with('`') {
-                    out.push('`');
-                    chars.next();
-                } else {
-                    return Some((out, &rest[i + 1..]));
-                }
-            } else {
-                out.push(c);
-            }
+        loop {
+            // two backticks are one in the name
+            let (part, after) = rest.split_once('`')?;
+            out.push_str(part);
+            let Some(more) = after.strip_prefix('`') else {
+                return Some((out, after));
+            };
+            out.push('`');
+            rest = more;
         }
-        return None;
     }
-    let end = s
-        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '+' | '-' | '$')))
+    let other = |c: char| !(c.is_alphanumeric() || matches!(c, '_' | '+' | '-' | '$'));
+    // nearly every name is ASCII, and ends at an ASCII character
+    let ascii = s
+        .bytes()
+        .position(|b| !b.is_ascii() || other(char::from(b)))
         .unwrap_or(s.len());
+    let end = match s.as_bytes().get(ascii) {
+        Some(b) if !b.is_ascii() => s[ascii..].find(other).map_or(s.len(), |i| ascii + i),
+        _ => ascii,
+    };
     (end > 0).then(|| (s[..end].to_string(), &s[end..]))
 }
 
@@ -84,6 +87,11 @@ fn descriptors(mut s: &str) -> Option<Vec<Desc>> {
     Some(out)
 }
 
+/// The package of a symbol that [`Symbol::parse`] reads, without reading the descriptors.
+pub fn package_of(s: &str) -> Option<&str> {
+    s.split(' ').nth(2)
+}
+
 impl Symbol {
     /// `None` for local symbols and anything not in the shape rust-analyzer writes.
     pub fn parse(s: &str) -> Option<Self> {
@@ -109,7 +117,7 @@ impl Symbol {
         let i = self
             .descriptors
             .iter()
-            .position(|d| *d == Desc::Type("impl".into()))?;
+            .position(|d| matches!(d, Desc::Type(t) if t == "impl"))?;
         match &self.descriptors[i + 1..] {
             [
                 Desc::TypeParam(ty),
@@ -301,6 +309,11 @@ mod tests {
             (h.path(), h.display()),
             ("svc_web::admin::restock".into(), "restock".into())
         );
+        // names beyond ASCII, and a backtick in an escaped one
+        assert_eq!(name("한글a_1가/x"), Some(("한글a_1가".into(), "/x")));
+        assert_eq!(name("ab→c"), Some(("ab".into(), "→c")));
+        assert_eq!(name("`a``한 b`#"), Some(("a`한 b".into(), "#")));
+        assert_eq!((name("`a``"), name("→"), name("")), (None, None, None));
         // #[proc_macro_derive(DebugNoInline)] and #[proc_macro_attribute] functions
         let d = p("rust-analyzer cargo uv-macros 0.0.99 DebugNoInline:");
         assert_eq!(

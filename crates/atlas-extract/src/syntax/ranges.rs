@@ -46,7 +46,16 @@ impl RangeIndex {
                 .or_else(|| visit(index, at, limit, 2 * node, first, half, accept))
         }
         let limit = self.starts.partition_point(|&(start, _)| start <= at);
-        visit(self, at, limit, 1, 0, self.max_end.len() / 2, &mut accept)
+        let leaves = self.max_end.len() / 2;
+        // most often it is the latest of them all: no need to come down the tree to it
+        let last = limit.checked_sub(1)?;
+        if self.max_end[leaves + last] > at {
+            let i = self.starts[last].1;
+            if accept(i) {
+                return Some(i);
+            }
+        }
+        visit(self, at, last, 1, 0, leaves, &mut accept)
     }
 
     pub(crate) fn matches(&self, at: Pos) -> Vec<usize> {
@@ -64,10 +73,13 @@ impl Walker<'_> {
     pub(super) fn pos(&self, lc: LineColumn) -> Pos {
         let line = lc.line.saturating_sub(1);
         let text = self.lines.get(line).copied().unwrap_or("");
-        let col = text
-            .char_indices()
-            .nth(lc.column)
-            .map_or(text.len(), |(b, _)| b);
+        let col = match text.as_bytes().get(..lc.column) {
+            Some(before) if before.is_ascii() => lc.column,
+            _ => text
+                .char_indices()
+                .nth(lc.column)
+                .map_or(text.len(), |(b, _)| b),
+        };
         Pos {
             line: line as u32,
             col: col as u32,
@@ -121,4 +133,26 @@ impl Walker<'_> {
             }
         }
     }
+}
+
+#[test]
+fn ranges_are_found_latest_start_first() {
+    let at = |col| Pos { line: 0, col };
+    let range = |(start, end)| Range {
+        start: at(start),
+        end: at(end),
+    };
+    let ranges = [(0, 9), (1, 3), (1, 8), (4, 5), (6, 7)].map(range);
+    let index = RangeIndex::new(ranges);
+    for col in 0..10 {
+        let mut seen = Vec::new();
+        index.find(at(col), |i| {
+            seen.push(i);
+            false
+        });
+        let holds = |&i: &usize| ranges[i].contains(at(col));
+        assert_eq!(seen, (0..5).rev().filter(holds).collect::<Vec<_>>());
+        assert_eq!(index.find(at(col), |_| true), seen.first().copied());
+    }
+    assert_eq!(RangeIndex::default().find(at(0), |_| true), None);
 }

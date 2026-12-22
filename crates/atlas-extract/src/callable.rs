@@ -25,7 +25,7 @@
 
 use crate::adapters;
 use crate::index::{Pos, Range};
-use crate::symbol::Symbol;
+use crate::symbol::{Symbol, package_of};
 use crate::syntax::{
     BindPat, CallArgs, CallableBind, CallableExpr, CallableFieldAssign, ClosureInfo, IndirectCall,
     MacroClosure, Syntax,

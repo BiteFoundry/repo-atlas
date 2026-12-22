@@ -1,4 +1,5 @@
 use super::{ExampleDocs, docs::is_example_target};
+use crate::ids::BySymbol;
 use crate::index::{Range, Sym};
 use crate::symbol::{Desc, Symbol};
 use crate::{
@@ -259,7 +260,7 @@ fn example_definitions(
 struct ExampleIndex<'a> {
     defs: &'a [ExDef],
     per_doc: HashMap<usize, Vec<usize>>,
-    by_symbol: HashMap<&'a str, Vec<usize>>,
+    by_symbol: BySymbol<'a>,
     ranges: HashMap<usize, syntax::RangeIndex>,
     roots: HashSet<usize>,
 }

@@ -1,6 +1,16 @@
 use super::*;
 use crate::syntax::parse;
 
+/// What the bodies lowered on demand give is what all of them give.
+pub(super) fn assert_same(got: &ProcessResult, all: &ProcessResult) {
+    let edges = |r: &ProcessResult| format!("{:?} {:?}", r.test_edges, r.product_edges);
+    assert_eq!(edges(got), edges(all));
+    assert_eq!(got.exec_sites, all.exec_sites);
+    assert_eq!(got.test_dispatch, all.test_dispatch);
+    assert_eq!(got.unresolved, all.unresolved);
+    assert_eq!(got.unresolved_tests, all.unresolved_tests);
+}
+
 #[test]
 fn scip_symbol_predicates_accept_only_evidenced_symbols() {
     let parsed = |raw: &'static str| ProcessSymbol::parse(raw).unwrap();
@@ -144,4 +154,49 @@ fn cmd_factory_and_mut_binding_parser() {
     )
     .unwrap();
     assert!(spawns_inside.cmd_factories.is_empty());
+}
+
+#[test]
+fn text_without_items_keeps_lines_and_columns() {
+    let text = "/// 가\nfn a() {\n    x\n} fn b() { fn c() {} } /* 나 */ fn d() {} fn e() {}\nmod m {\n    fn f() {\n        fn g() {}\n    }\n    fn h() {}\n}\n";
+    let without = |wanted: &[&str]| {
+        let syntax = parse(text).expect("parses");
+        let lines: Vec<_> = text.lines().collect();
+        let name = |at: Pos| &lines[at.line as usize][at.col as usize..][..1];
+        let items = syntax.fn_items.iter();
+        let items = items.map(|&(at, range)| (range, wanted.contains(&name(at))));
+        let offset = |at: Pos| {
+            let before = text.split_inclusive('\n').take(at.line as usize);
+            before.map(str::len).sum::<usize>() + at.col as usize
+        };
+        lower::without_items(text, items.collect(), offset)
+    };
+    assert_eq!(without(&["a", "b", "d", "e", "f", "h"]), text);
+    assert_eq!(
+        without(&["b", "e"]),
+        "\n\n\n  fn b() { fn c() {} } /* 나 */           fn e() {}\nmod m {\n    \n\n     \n             \n}\n"
+    );
+    // an item around a wanted one stays, the others in it go
+    assert_eq!(
+        without(&["g"]),
+        "\n\n\n                       /* 나 */                    \nmod m {\n    fn f() {\n        fn g() {}\n    }\n             \n}\n"
+    );
+    // the places of what stays are the same
+    let kept = parse(&without(&["d", "g"])).expect("parses");
+    let whole = parse(text).expect("parses");
+    assert_eq!(kept.fn_items.len(), 3);
+    assert!(kept.fn_items.iter().all(|i| whole.fn_items.contains(i)));
+}
+
+#[test]
+fn names_of_methods_that_run_are_whole_words() {
+    let at = |line, col| Pos { line, col };
+    assert_eq!(
+        lower::exec_names("가.output().status;\nrespawn(); outputs; spawn"),
+        [
+            (at(0, 4), "output"),
+            (at(0, 13), "status"),
+            (at(1, 20), "spawn")
+        ]
+    );
 }
