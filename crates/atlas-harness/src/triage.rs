@@ -272,6 +272,7 @@ pub fn rsi_candidates_with_scope(
 
     let rank = |memory: bool| {
         let mut rows = Vec::new();
+        let mut unattributed_rows = Vec::new();
         if let Some(s) = sidecar {
             for &f in view.snapshot.functions.values() {
                 let id = f.id.as_str();
@@ -310,15 +311,14 @@ pub fn rsi_candidates_with_scope(
                             ", totalPct={total:.1}, unattributedPct={unattr:.1}"
                         ));
                     }
-                    rows.push((f, "profile", p.self_pct + unattr, 0.0, reason));
+                    if p.self_pct > 0.0 {
+                        rows.push((f, "profile", p.self_pct, unattr, reason));
+                    } else {
+                        unattributed_rows.push((f, "profile", unattr, 0.0, reason));
+                    }
                 }
             }
         }
-        rows.sort_by(|a, b| {
-            b.2.total_cmp(&a.2)
-                .then_with(|| b.3.total_cmp(&a.3))
-                .then_with(|| a.0.id.cmp(&b.0.id))
-        });
         let mut smell_rows = Vec::new();
         for i in &loops {
             if !memory || i.kind == SmellKind::LoopHotOp {
@@ -326,11 +326,19 @@ pub fn rsi_candidates_with_scope(
                 smell_rows.push((f, i.kind.as_str(), i.score, 0.0, i.reason.clone()));
             }
         }
-        for group in [&mut rows, &mut smell_rows] {
+        for group in [&mut rows, &mut unattributed_rows] {
+            group.sort_by(|a, b| {
+                b.2.total_cmp(&a.2)
+                    .then_with(|| b.3.total_cmp(&a.3))
+                    .then_with(|| a.0.id.cmp(&b.0.id))
+            });
+        }
+        for group in [&mut rows, &mut unattributed_rows, &mut smell_rows] {
             group.retain(|(f, ..)| eligible(f));
             // Rank by cached reach before computing kinship and test paths for the selected IDs.
             group.sort_by_key(|(f, ..)| view.reached(&f.id) != Some(Reached::Command));
         }
+        rows.extend(unattributed_rows);
         (rows.into_iter(), smell_rows.into_iter())
     };
     let mut tiers = match objective {
@@ -739,12 +747,33 @@ mod tests {
         let caller = &a.base.functions[0];
         assert_eq!(unattributed_cpu_pct(&view, &s, caller), 11.0);
         assert_eq!(unattributed_cpu_pct(&view, &s, &a.base.functions[2]), 0.0);
-        let top = &ranked(&a, &s, Objective::Runtime, 1)[0];
-        assert_eq!((top.id.as_str(), top.score), ("a", 11.0));
+        // Self-time hotspots rank first; zero-self unattributed callers follow as a secondary tier.
+        let all = ranked(&a, &s, Objective::Runtime, 10);
         assert_eq!(
-            top.reason,
+            ids(&all),
+            [
+                ("c", "profile"),
+                ("d", "profile"),
+                ("b", "profile"),
+                ("e", "profile"),
+                ("a", "profile"),
+            ]
+        );
+        let fallback = &all[4];
+        assert_eq!((fallback.id.as_str(), fallback.score), ("a", 11.0));
+        assert_eq!(
+            fallback.reason,
             "selfPct=0, loopDepth=0, totalPct=25.0, unattributedPct=11.0"
         );
+        // A low-self wrapper with high unexplained inclusive share never outranks a real self hotspot.
+        s.profile.get_mut("caller").unwrap().self_pct = 0.5;
+        s.profile.get_mut("caller").unwrap().total_pct = Some(55.0);
+        let wrapped = ranked(&a, &s, Objective::Runtime, 5);
+        assert_eq!(wrapped[0].id, "c");
+        assert_eq!(wrapped[4].id, "a");
+        assert_eq!(wrapped[4].score, 0.5);
+        s.profile.get_mut("caller").unwrap().self_pct = 0.0;
+        s.profile.get_mut("caller").unwrap().total_pct = Some(25.0);
         let clusters = macro_plan::discover(
             &a,
             &view,
@@ -754,14 +783,14 @@ mod tests {
             &[],
             |_| false,
         );
-        // Sum self (14) and unexplained (11 for a and 2 for b).
+        // Sum self (14) and zero-self unexplained share (11 for a; b already has self_pct > 0).
         assert_eq!(
             clusters
                 .iter()
                 .find(|c| c.id == "macro:chain:a")
                 .unwrap()
                 .score,
-            27.0
+            25.0
         );
         s.profile_source = Some("dhat".into());
         assert_eq!(unattributed_cpu_pct(&view, &s, caller), 0.0);
