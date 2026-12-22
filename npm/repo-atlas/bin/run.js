@@ -100,6 +100,28 @@ function envWithBinDir(binPath) {
   return env;
 }
 
+function diagnoseLaunchError(binPath, err) {
+  const message = `failed to launch ${binPath}: ${err.message}`;
+  if (err.code !== 'EACCES') return message;
+  if (process.platform === 'win32') {
+    return `${message}\nCheck Windows file permissions (ACLs) and security policy, or reinstall @bitefoundry/repo-atlas.`;
+  }
+  let mode;
+  try {
+    mode = fs.statSync(binPath).mode;
+  } catch (statError) {
+    return `${message}\nCould not stat the binary: ${statError.message}`;
+  }
+  const quoted = `'${binPath.replaceAll("'", "'\\''")}'`;
+  if (!(mode & 0o111)) {
+    return `${message}\nMissing execute bits. Reinstall @bitefoundry/repo-atlas or run chmod u+x ${quoted}`;
+  }
+  return (
+    `${message}\nExecute bits are set. Check for a noexec mount (findmnt -T ${quoted}), ` +
+    `ownership (ls -ld ${quoted}), and SELinux or AppArmor policy.`
+  );
+}
+
 function run(binName) {
   const resolved = resolveBinary(binName);
   if (resolved.error) {
@@ -117,9 +139,7 @@ function run(binName) {
   process.off('SIGINT', ignoreSigint);
 
   if (res.error) {
-    process.stderr.write(
-      `@bitefoundry/repo-atlas: failed to launch ${resolved.binPath}: ${res.error.message}\n`
-    );
+    process.stderr.write(`@bitefoundry/repo-atlas: ${diagnoseLaunchError(resolved.binPath, res.error)}\n`);
     process.exit(1);
   }
   if (res.signal) {
@@ -129,6 +149,7 @@ function run(binName) {
 }
 
 module.exports = run;
+module.exports.diagnoseLaunchError = diagnoseLaunchError;
 module.exports.resolveBinary = resolveBinary;
 module.exports.resolveBundledClang = resolveBundledClang;
 module.exports.envWithBinDir = envWithBinDir;
