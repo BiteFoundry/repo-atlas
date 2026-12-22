@@ -69,6 +69,19 @@ enum Cmd {
         mode: Mode,
         #[command(flatten)]
         queue: Queue,
+        #[arg(long, value_name = "PREFIX")]
+        include_prefix: Vec<String>,
+        /// Read paths, one per line, from a file or stdin (-).
+        #[arg(long, value_name = "PATH")]
+        files_from: Option<PathBuf>,
+        #[arg(long, value_name = "SPEC")]
+        seed: Vec<String>,
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        depth: usize,
+        #[arg(long, default_value = "both")]
+        direction: triage::SeedDirection,
+        #[arg(long, value_name = "SECS")]
+        time_budget: Option<u64>,
     },
     /// Run in a Git worktree (version = 1) or without Git using Perforce have or prepared files (version = 2).
     ///
@@ -81,10 +94,20 @@ enum Cmd {
         config: PathBuf,
         #[arg(long, default_value = "auto")]
         vcs: VcsArg,
-        #[arg(long, default_value = "text")]
+        #[arg(
+            long,
+            default_value = "text",
+            default_value_if("check_execution", "true", "json")
+        )]
         format: PlanFormat,
         #[arg(long)]
         full: bool,
+        /// Inspect execution requirements without running user commands.
+        #[arg(long)]
+        check_execution: bool,
+        /// Export all inspected external links as JSONL (P4 requires --full).
+        #[arg(long, value_name = "PATH")]
+        external_links_out: Option<PathBuf>,
         /// Replace identifying paths and names in plan output and diagnostics
         #[arg(long)]
         redact: bool,
@@ -101,7 +124,7 @@ enum Cmd {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
 pub enum AgentPreset {
     /// claude -p, repo-atlas MCP 서버 연결
     Claude,
@@ -161,6 +184,9 @@ const DEFAULT_ATLAS_CMD: &str = "repo-atlas build .";
 pub struct RunArgs {
     /// Git repository (v1) or analysis path for a Perforce have or prepared snapshot (v2)
     pub repo: PathBuf,
+    /// Build, test and measure S0, then stop before optimization (v2).
+    #[arg(long)]
+    pub baseline_only: bool,
     /// RSI TOML configuration. Use version = 1 for Git worktrees or version = 2 for isolated copies
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -191,11 +217,11 @@ pub struct RunArgs {
         long,
         value_enum,
         conflicts_with = "agent_cmd",
-        required_unless_present = "agent_cmd"
+        required_unless_present_any = ["agent_cmd", "baseline_only"]
     )]
     pub agent: Option<AgentPreset>,
     /// 에이전트 명령. 셸(sh -c, Windows는 cmd /C)로 worktree에서 실행하고 프롬프트를 표준 입력으로 준다: "claude -p", "codex exec -"
-    #[arg(long, conflicts_with = "agent", required_unless_present = "agent")]
+    #[arg(long, conflicts_with = "agent", required_unless_present_any = ["agent", "baseline_only"])]
     pub agent_cmd: Option<String>,
     /// --agent 프리셋에 넘길 모델 이름
     // clap drops a requirement whose target conflicts with what was given, so both are said
@@ -327,11 +353,45 @@ fn main() -> anyhow::Result<()> {
             atlas,
             mode,
             mut queue,
+            include_prefix,
+            files_from,
+            seed,
+            depth,
+            direction,
+            time_budget,
         } => {
             queue.mode = mode;
             let atlas = load_atlas(&atlas)?;
-            let found = triage::candidates(&atlas, &queue, queue.sidecar()?.as_ref(), &[], None)?;
-            println!("{}", serde_json::to_string_pretty(&found)?);
+            let mut scope = triage::TriageScope {
+                include_prefix,
+                seeds: seed,
+                depth,
+                direction,
+                time_budget_secs: time_budget,
+                ..triage::TriageScope::with_default_depth()
+            };
+            if let Some(path) = files_from {
+                let text = if path == Path::new("-") {
+                    std::io::read_to_string(std::io::stdin())?
+                } else {
+                    read(&path)?
+                };
+                scope.files_from = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(str::to_owned)
+                    .collect();
+            }
+            match triage::pick_scoped(&atlas, &queue, queue.sidecar()?.as_ref(), &[], &scope)? {
+                triage::TriageOutcome::Complete(found) => {
+                    println!("{}", serde_json::to_string_pretty(&found)?)
+                }
+                triage::TriageOutcome::TimedOut(info) => {
+                    println!("{}", serde_json::to_string(&info)?);
+                    std::process::exit(1)
+                }
+            }
             Ok(())
         }
         Cmd::Run(mut args) => {
@@ -371,6 +431,7 @@ fn main() -> anyhow::Result<()> {
                     return workspace::run_v2(args, cfg);
                 }
             }
+            anyhow::ensure!(!args.baseline_only, "--baseline-only requires version = 2");
             if let Some(cfg) = args.load_config(m)? {
                 return ratchet::run_rsi(args, cfg);
             }
@@ -383,7 +444,20 @@ fn main() -> anyhow::Result<()> {
             format,
             full,
             redact,
-        } => workspace::run_plan(&path, &config, vcs, format, full, redact),
+            check_execution,
+            external_links_out,
+        } => workspace::run_plan(
+            &path,
+            &config,
+            vcs,
+            format,
+            workspace::PlanOptions {
+                full,
+                redact,
+                check_execution,
+                external_links_out,
+            },
+        ),
         Cmd::Report { path, run, format } => report::show(&path, run.as_deref(), format),
     }
 }

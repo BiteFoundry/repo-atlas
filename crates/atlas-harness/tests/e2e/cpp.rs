@@ -50,7 +50,7 @@ pub(super) fn cpp_case(
     let at = |file: &str| case.side.join(file).display().to_string();
     let (file, script) = if cfg!(windows) {
         let script = format!(
-            "@echo off\r\nset \"dest=%~7\"\r\n:args\r\nif \"%~1\"==\"\" goto done\r\n\
+            "@echo off\r\nif \"%~2\"==\"--help\" exit /b 0\r\n>\"%~7\" echo {{}}\r\nset \"dest=%~9\"\r\n:args\r\nif \"%~1\"==\"\" goto done\r\n\
              >>\"{}\" echo(%~1\r\nshift\r\ngoto args\r\n:done\r\ncopy /y \"{}\" \"%dest%\" >nul\r\n",
             at("update-args.txt"),
             at("delta.json")
@@ -58,7 +58,7 @@ pub(super) fn cpp_case(
         ("repo-atlas.cmd", script)
     } else {
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{}\"\ncp \"{}\" \"$7\"\n",
+            "#!/bin/sh\nif [ \"$2\" = --help ]; then exit 0; fi\necho '{{}}' > \"$7\"\nprintf '%s\\n' \"$@\" >> \"{}\"\ncp \"{}\" \"$9\"\n",
             at("update-args.txt"),
             at("delta.json")
         );
@@ -162,10 +162,21 @@ fn cpp_struct_mode_builds_with_cmake_falls_back_to_every_ctest_test_and_applies_
         ".",
         "--compile-commands",
         cdb.to_str().unwrap(),
-        "--out",
-        delta_path.to_str().unwrap(),
+        "--report",
     ];
-    assert_eq!(args, want.repeat(2));
+    assert_eq!(args.len(), 18);
+    for call in args.as_chunks::<9>().0 {
+        assert_eq!(&call[..6], want);
+        assert!(call[6].starts_with(&format!(
+            "{}.pending.",
+            case.state("update-report.json").display()
+        )));
+        assert_eq!(call[7], "--out");
+        assert!(call[8].starts_with(&format!("{}.pending.", delta_path.display())));
+        assert!(!Path::new(call[6]).exists() && !Path::new(call[8]).exists());
+    }
+    assert_ne!(args[8], args[17]);
+    assert!(delta_path.is_file() && case.state("update-report.json").is_file());
     let calls = fs::read_to_string(case.worktree().join("build/ctest.log")).unwrap();
     assert_eq!(
         calls.lines().collect::<Vec<_>>(),
@@ -175,6 +186,7 @@ fn cpp_struct_mode_builds_with_cmake_falls_back_to_every_ctest_test_and_applies_
     let base: Value =
         serde_json::from_str(&fs::read_to_string(case.state("base.json")).unwrap()).unwrap();
     assert_eq!(base["repo"]["lang"], "cpp");
+    assert!(base["compileConfig"].get("units").is_none());
     assert_eq!(base["base"]["functions"], moved["base"]["functions"]);
     let third = case.prompt(3);
     let (name, line) = if log[2]["candidate"] == "demo::double" {
@@ -290,4 +302,191 @@ fn cpp_excludes_submodule_candidates_and_restores_dirty_files_after_rejection() 
     assert!(!wt.join("product.txt").exists());
     let _ = fs::remove_dir_all(case.repo.parent().unwrap());
     let _ = fs::remove_dir_all(dependency.repo.parent().unwrap());
+}
+
+#[test]
+fn e01_cli_scopes_and_timeout() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let c = Case::new("triage-scope", &[]);
+    let path = c.side.join("base.json");
+    let mut a: Value = serde_json::from_str(&atlas(0, true)).unwrap();
+    a["base"]["functions"][1]["file"] = json!("include/help.rs");
+    fs::write(&path, a.to_string()).unwrap();
+    let run = |args: &[&str], code| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_atlas-harness"))
+            .arg("triage")
+            .arg(&path)
+            .args(["--mode", "struct"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if args.contains(&"-") {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"\n  # src/lib.rs\n include/help.rs \r\n")
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let all = run(&[], 0);
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    let src = run(&["--include-prefix", "src"], 0);
+    assert_eq!(src, json!([all[1]]));
+    let header = run(&["--files-from", "-"], 0);
+    assert_eq!(header, json!([all[0]]));
+    assert_eq!(
+        run(
+            &[
+                "--include-prefix",
+                "src",
+                "--files-from",
+                "-",
+                "--seed",
+                "helper",
+                "--depth",
+                "1",
+                "--direction",
+                "callers"
+            ],
+            0
+        ),
+        all
+    );
+    assert_eq!(
+        run(&["--seed", "helper", "--direction", "callees"], 0),
+        header
+    );
+    assert_eq!(run(&["--seed", "demo::double", "--depth", "0"], 0), src);
+    let timeout = run(&["--time-budget", "0"], 1);
+    assert_eq!(timeout["incomplete"], true);
+    assert_eq!(timeout["reason"], "time_budget_exceeded");
+    let out = c.run(&["--mode", "struct", "--baseline-only"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("version = 2"));
+}
+
+#[test]
+fn a04_v1_promotion_remembers_new_translation_units() {
+    let entry = |file: &str| json!({"directory":".","file":file,"arguments":["clang++","-c",file]});
+    let initial = json!([entry("main.cpp")]).to_string();
+    let expanded = json!([entry("main.cpp"), entry("extra.cpp")]).to_string();
+    let mut c = Case::new(
+        "cpp-new-tu",
+        &[
+            vec![Op::Write("compile_commands.json", expanded)],
+            vec![Op::Write("compile_commands.json", initial.clone())],
+        ],
+    );
+    fs::write(
+        c.repo.join("main.cpp"),
+        "int foo(int n){return n+1;}\nint main(){return foo(2);}\n",
+    )
+    .unwrap();
+    fs::write(c.repo.join("extra.cpp"), "// no functions\n").unwrap();
+    fs::write(c.repo.join("compile_commands.json"), initial).unwrap();
+    git(&c.repo, &["add", "-A"]);
+    git(&c.repo, &["commit", "-qm", "cpp sources"]);
+    let control = super::p4_rsi::control();
+    let path = std::env::var_os("PATH").unwrap();
+    c.env.push((
+        "PATH",
+        std::env::join_paths(
+            std::iter::once(control.parent().unwrap().to_owned())
+                .chain(std::env::split_paths(&path)),
+        )
+        .unwrap(),
+    ));
+    let out = Command::new(control)
+        .current_dir(&c.repo)
+        .args([
+            "build",
+            ".",
+            "--lang",
+            "cpp",
+            "--no-ir",
+            "--no-cmake",
+            "--out",
+        ])
+        .arg(c.side.join("base.json"))
+        .arg("--overwrite")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let flags = [
+        "--mode",
+        "struct",
+        "--build-cmd",
+        "echo ok",
+        "--test-cmd",
+        "echo ok",
+        "--limit",
+        "2",
+        "--max-attempts",
+        "1",
+        "--compile-commands",
+        "compile_commands.json",
+    ];
+    let out = c.run(&flags);
+    assert!(out.status.success(), "{out:?}");
+    let log = c.log();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0]["outcome"], "commit", "{log:?}");
+    assert_eq!(log[1]["stage"], 3, "{log:?}");
+    assert!(
+        log[1]["reason"].as_str().unwrap().contains("extra.cpp"),
+        "{log:?}"
+    );
+    let base = c.state("base.json");
+    let data = fs::read(&base).unwrap();
+    let v: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(
+        v["compileConfig"]["units"],
+        json!(["extra.cpp", "main.cpp"])
+    );
+    assert!(fs::read_dir(c.state("")).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".pending.")
+    }));
+    let mut legacy = v;
+    legacy.as_object_mut().unwrap().remove("compileConfig");
+    fs::write(&base, legacy.to_string()).unwrap();
+    let out = c.run(&["--mode", "struct", "--resume"]);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("rebuild base atlas"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(base).unwrap(), legacy.to_string());
+}
+
+#[test]
+fn a04_v1_checks_the_import_before_replacing_base() {
+    let Some(c) = cpp_case("reject-modern", &[], &[], "Demo.doubles", Value::Null) else {
+        return;
+    };
+    let path = c.side.join("base.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data["compileConfig"] = json!({"units":["main.cpp"]});
+    fs::write(path, data.to_string()).unwrap();
+    fs::create_dir_all(c.state("")).unwrap();
+    fs::write(c.state("base.json"), "previous").unwrap();
+    let out = c.run(&["--mode", "struct"]);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("upgrade --control-bin"),
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(c.state("base.json")).unwrap(),
+        "previous"
+    );
 }

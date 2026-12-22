@@ -74,13 +74,66 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
+pub fn control_supports_compile_units(bin: &Path) -> anyhow::Result<bool> {
+    let help = crate::gate::run(Command::new(bin).args(["update", "--help"]))
+        .map_err(anyhow::Error::msg)?;
+    Ok(help.contains("--base-report"))
+}
+
+fn has_units(base: &Atlas) -> bool {
+    base.compile_config
+        .as_ref()
+        .is_some_and(|c| !c.units.is_empty())
+}
+
+pub fn check_cpp_base_compat(base: &Atlas, supports_compile_units: bool) -> anyhow::Result<()> {
+    if is_cpp(base) {
+        match (supports_compile_units, has_units(base)) {
+            (true, false) => anyhow::bail!("rebuild base atlas with 0.5.4+ or omit --atlas"),
+            (false, true) => anyhow::bail!(
+                "upgrade --control-bin to 0.5.4+ or rebuild base atlas with the matching version"
+            ),
+            (false, false) | (true, true) => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_update(
+    base: &Atlas,
+    delta: &str,
+    report: &crate::cdb_remap::Coverage,
+) -> Result<Atlas, String> {
+    let mut head = apply(base, delta)?;
+    if has_units(base) {
+        let mut units: Vec<_> = report
+            .unit_coverage
+            .iter()
+            .map(|u| u.unit.clone())
+            .collect();
+        if units.is_empty() || units.iter().any(String::is_empty) {
+            return Err("missing unitCoverage in update report".into());
+        }
+        units.sort();
+        head.compile_config.get_or_insert_default().units = units;
+    }
+    Ok(head)
+}
+
 /// The shell command that writes the delta of the worktree (the current folder) against `base`.
-pub fn update(base: &Path, compile_commands: &Path, out: &Path, no_ir: bool) -> String {
+pub fn update(
+    base: &Path,
+    compile_commands: &Path,
+    out: &Path,
+    report: &Path,
+    no_ir: bool,
+) -> String {
     let flags = if no_ir { " --no-ir" } else { "" };
     format!(
-        "repo-atlas update \"{}\" . --compile-commands \"{}\"{flags} --out \"{}\"",
+        "repo-atlas update \"{}\" . --compile-commands \"{}\"{flags} --report \"{}\" --out \"{}\"",
         base.display(),
         compile_commands.display(),
+        report.display(),
         out.display()
     )
 }
@@ -263,9 +316,10 @@ mod tests {
                 Path::new("base.json"),
                 &compile_commands(&run),
                 Path::new("delta.json"),
+                Path::new("report"),
                 false
             ),
-            r#"repo-atlas update "base.json" . --compile-commands "cdb.json" --out "delta.json""#
+            r#"repo-atlas update "base.json" . --compile-commands "cdb.json" --report "report" --out "delta.json""#
         );
     }
 
@@ -281,8 +335,14 @@ mod tests {
         );
         assert_eq!(args(&build), ["--build", "out"]);
         assert_eq!(
-            update(Path::new("base"), Path::new("db"), Path::new("delta"), true),
-            r#"repo-atlas update "base" . --compile-commands "db" --no-ir --out "delta""#
+            update(
+                Path::new("base"),
+                Path::new("db"),
+                Path::new("delta"),
+                Path::new("report"),
+                true
+            ),
+            r#"repo-atlas update "base" . --compile-commands "db" --no-ir --report "report" --out "delta""#
         );
     }
 

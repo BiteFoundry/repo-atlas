@@ -89,6 +89,40 @@ pub fn run(c: &mut Command) -> Result<String, String> {
     Err(format!("{c:?}: {}\n{}", out.status, &all[from..]))
 }
 
+/// The CLI requires a fresh output name. Publish only after the child succeeds.
+pub(crate) struct Pending<'a> {
+    pub path: PathBuf,
+    dest: &'a Path,
+}
+
+impl<'a> Pending<'a> {
+    pub fn new(dest: &'a Path) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let mut name = dest.as_os_str().to_owned();
+            name.push(format!(
+                ".pending.{}.{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let path = PathBuf::from(name);
+            if path.symlink_metadata().is_err() {
+                return Self { path, dest };
+            }
+        }
+    }
+    pub fn publish(self) -> Result<(), String> {
+        fs::rename(&self.path, self.dest).map_err(|e| format!("{}: {e}", self.dest.display()))
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub struct Gate<'a> {
     /// the worktree every command runs in
     pub wt: &'a Path,
@@ -362,6 +396,22 @@ pub fn complexity_gate(base: &Atlas, head: &Atlas, limits: &ComplexityGate) -> R
 }
 
 impl Gate<'_> {
+    fn control_supports_compile_units(&self) -> anyhow::Result<bool> {
+        if self.control_bin_dir.is_some() {
+            return cpp::control_supports_compile_units(&Self::control_bin_exe(self.run_state));
+        }
+        let help =
+            run(&mut self.at(shell("repo-atlas update --help"))).map_err(anyhow::Error::msg)?;
+        Ok(help.contains("--base-report"))
+    }
+
+    pub fn check_base(&self, base: &Atlas) -> anyhow::Result<()> {
+        if cpp::is_cpp(base) {
+            cpp::check_cpp_base_compat(base, self.control_supports_compile_units()?)?;
+        }
+        Ok(())
+    }
+
     fn at(&self, mut c: Command) -> Command {
         c.current_dir(self.wt);
         if let Some(dir) = &self.target_dir {
@@ -495,10 +545,13 @@ impl Gate<'_> {
                 self.resolved_compile_commands().display()
             ));
         }
-        cmd.push_str(&format!(" --out \"{}\"", out.display()));
+        let tmp = Pending::new(out);
+        cmd.push_str(&format!(" --out \"{}\"", tmp.path.display()));
         run(&mut self.at(shell(&cmd)))?;
-        let text = std::fs::read_to_string(out).map_err(|e| format!("{}: {e}", out.display()))?;
-        Atlas::from_json(&text).map_err(|e| format!("{}: {e}", out.display()))
+        let atlas = crate::load_atlas(&tmp.path).map_err(|e| format!("{e:#}"))?;
+        self.check_base(&atlas).map_err(|e| e.to_string())?;
+        tmp.publish()?;
+        Ok(atlas)
     }
 
     /// The atlas of a C or C++ worktree: `repo-atlas update` against the harness's `base.json` (the
@@ -511,12 +564,24 @@ impl Gate<'_> {
             .atlas_cmd
             .split_whitespace()
             .any(|t| t == "--no-ir");
-        let cmd = cpp::update(&self.state.join("base.json"), &cdb, &delta, no_ir);
+        let report = self.state.join("update-report.json");
+        let delta = Pending::new(&delta);
+        let report = Pending::new(&report);
+        let cmd = cpp::update(
+            &self.state.join("base.json"),
+            &cdb,
+            &delta.path,
+            &report.path,
+            no_ir,
+        );
         run(&mut self.at(shell(&cmd)))?;
-        let read = std::fs::read_to_string(&delta).map_err(|e| format!("{}: {e}", delta.display()));
-        let head = cpp::apply(base, &read?)?;
-        let json = serde_json::to_string(&head).map_err(|e| e.to_string())?;
-        std::fs::write(out, json).map_err(|e| format!("{}: {e}", out.display()))?;
+        let read = |p: &Path| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+        let coverage = serde_json::from_str(&read(&report.path)?).map_err(|e| e.to_string())?;
+        let head = cpp::apply_update(base, &read(&delta.path)?, &coverage)?;
+        report.publish()?;
+        delta.publish()?;
+        let json = serde_json::to_vec(&head).map_err(|e| e.to_string())?;
+        crate::export::atomic(out, &json).map_err(|e| e.to_string())?;
         Ok(head)
     }
 
@@ -1623,11 +1688,24 @@ mod tests {
                 assert_eq!(std::path::Path::new(&a[6]), std::env::current_dir().unwrap().join("target/rel/compile_commands.json"));
                 assert_eq!(a[7], "--out");
                 std::fs::copy("source.json",&a[8]).unwrap();
+                if std::path::Path::new("fail").exists() { std::process::exit(9); }
             }
         "#,
         );
         gate.control_bin_dir = Some(Gate::freeze_control_bin(&dir, Some(&mock)).unwrap());
-        gate.snapshot(&dir.join("snapshot.json")).unwrap();
+        let out = dir.join("snapshot.json");
+        fs::write(&out, "previous").unwrap();
+        fs::write(dir.join("fail"), "").unwrap();
+        assert!(gate.snapshot(&out).is_err());
+        assert_eq!(fs::read_to_string(&out).unwrap(), "previous");
+        assert!(fs::read_dir(&dir).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".pending.")
+        }));
+        fs::remove_file(dir.join("fail")).unwrap();
+        gate.snapshot(&out).unwrap();
         args.compile_commands = Some("{state}/other.json".into());
         assert_eq!(
             test_gate(&dir, &args).resolved_compile_commands(),
