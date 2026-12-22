@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -58,7 +60,11 @@ pub struct Atlas {
     pub base: Base,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commits: Option<Vec<Commit>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_tests",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tests: Option<Vec<Test>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub couplings: Option<Vec<Coupling>>,
@@ -72,6 +78,22 @@ pub struct Atlas {
 
 impl Atlas {
     pub fn from_json(text: &str) -> Result<Self, LoadError> {
+        Self::read(text, false)
+    }
+
+    /// [`Self::from_json`] for a comparison of call graphs, which looks at neither the bodies nor
+    /// the tests: every `code` is empty, and `tests` and `base.tests` are absent. What is left out
+    /// is still checked while it is read, so the same texts are refused.
+    pub fn graph_from_json(text: &str) -> Result<Self, LoadError> {
+        Self::read(text, true)
+    }
+
+    fn read(text: &str, graph_only: bool) -> Result<Self, LoadError> {
+        let _guard = Reading {
+            text_len: text.len(),
+            graph_only,
+        }
+        .enter();
         Self::check(serde_json::from_str(text)?)
     }
 
@@ -91,6 +113,122 @@ impl Atlas {
 
     pub fn commits(&self) -> &[Commit] {
         self.commits.as_deref().unwrap_or_default()
+    }
+}
+
+/// What [`Atlas::read`] tells the field readers below, which serde calls with the field alone.
+/// Records read any other way find no text length and keep every field.
+#[derive(Clone, Copy)]
+struct Reading {
+    text_len: usize,
+    /// see [`Atlas::graph_from_json`]
+    graph_only: bool,
+}
+
+thread_local! {
+    static READING: Cell<Reading> = const {
+        Cell::new(Reading { text_len: 0, graph_only: false })
+    };
+}
+
+impl Reading {
+    /// This thread reads this way until the guard is dropped.
+    fn enter(self) -> ReadingGuard {
+        ReadingGuard(READING.replace(self))
+    }
+}
+
+struct ReadingGuard(Reading);
+
+impl Drop for ReadingGuard {
+    fn drop(&mut self) {
+        READING.set(self.0);
+    }
+}
+
+/// A list of `base`, starting with space for a record in every `bytes` of the text. JSON does not
+/// say how long a list is, and growing the longest two step by step leaves more than their size
+/// behind in outgrown blocks. The guess need not be right: a longer list still grows, and the
+/// space a shorter one never touched is given back.
+fn read_records<'de, D, T>(de: D, bytes: usize) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let mut records = Vec::with_capacity(READING.get().text_len / bytes);
+    Vec::deserialize_in_place(de, &mut records)?;
+    records.shrink_to_fit();
+    Ok(records)
+}
+
+/// A built file has about 2 KB for each function, counting its body, its edges and the tests.
+fn read_functions<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Function>, D::Error> {
+    read_records(de, 2048)
+}
+
+fn read_edges<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Edge>, D::Error> {
+    read_records(de, 512)
+}
+
+fn read_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    if READING.get().graph_only {
+        SkipStr::deserialize(de)?;
+        return Ok(String::new());
+    }
+    String::deserialize(de)
+}
+
+fn read_tests<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<Test>>, D::Error> {
+    if READING.get().graph_only {
+        Option::<SkipList<SkipTest>>::deserialize(de)?;
+        return Ok(None);
+    }
+    Option::deserialize(de)
+}
+
+/// A string that is read like any other and not kept.
+struct SkipStr;
+
+impl<'de> Deserialize<'de> for SkipStr {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = SkipStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E>(self, _: &str) -> Result<SkipStr, E> {
+                Ok(SkipStr)
+            }
+        }
+
+        de.deserialize_str(Visitor)
+    }
+}
+
+/// A list whose items are read as `T` one after another and not kept.
+struct SkipList<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for SkipList<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = SkipList<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<SkipList<T>, A::Error> {
+                while seq.next_element::<T>()?.is_some() {}
+                Ok(SkipList(self.0))
+            }
+        }
+
+        de.deserialize_seq(Visitor(PhantomData))
     }
 }
 
@@ -325,12 +463,18 @@ record!(Base {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_coverage: Option<Vec<TestPackage>>,
     pub commit: BaseCommit,
+    #[serde(deserialize_with = "read_functions")]
     pub functions: Vec<Function>,
+    #[serde(deserialize_with = "read_edges")]
     pub edges: Vec<Edge>,
     pub commands: Vec<Command>,
     /// Commit-0 tests when history records per-commit test deltas (absent for single snapshots
     /// and legacy atlases without commit-scoped test history).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_tests",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tests: Option<Vec<Test>>,
 });
 
@@ -360,6 +504,7 @@ record!(Function {
     /// the first paragraph of the doc comment, when it says more than `summary`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
+    #[serde(deserialize_with = "read_code")]
     pub code: String,
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -748,6 +893,45 @@ record!(Test {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
 });
+
+/// The fields of a [`Test`], as [`Atlas::graph_from_json`] checks them. The two must agree:
+/// tests/schema.rs compares what they take.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SkipTest {
+    id: Option<SkipStr>,
+    name: SkipStr,
+    #[serde(rename = "crate")]
+    krate: Option<SkipStr>,
+    kind: Option<SkipStr>,
+    framework: Option<SkipStr>,
+    entry: Option<SkipList<SkipStr>>,
+    deps: Option<SkipList<SkipTestDep>>,
+    entry_ctx: Option<SkipList<SkipTestEntryCtx>>,
+    unresolved: Option<SkipList<SkipStr>>,
+    input_files: Option<SkipList<SkipStr>>,
+    since: Option<SkipStr>,
+}
+
+/// The fields of a [`TestDep`].
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkipTestDep {
+    id: SkipStr,
+    kind: TestDepKind,
+    hash: SkipStr,
+}
+
+/// The fields of a [`TestEntryCtx`].
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkipTestEntryCtx {
+    entry: SkipStr,
+    ctx: SkipList<SkipStr>,
+}
 
 impl Test {
     /// Stable identity key for matching the same test across commits and targets.

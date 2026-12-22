@@ -47,14 +47,11 @@ fn parse_atlas(path: &Path, text: &str) -> anyhow::Result<Atlas> {
         .with_context(|| format!("{} 데이터 읽기 실패", path.display()))
 }
 
-/// A file-to-file graph diff compares hashes and never consults the test index.
-/// Free these allocations before constructing the two snapshots and their report.
-fn graph_input(mut atlas: Atlas) -> Atlas {
-    atlas.tests = None;
-    for f in &mut atlas.base.functions {
-        f.code = String::new();
-    }
-    atlas
+/// A file-to-file graph diff compares hashes and never consults the test index, so the bodies
+/// and the tests are only checked. What this reader refuses goes through [`parse_atlas`], which
+/// takes duplicate fields and says what is wrong with the rest.
+fn parse_graph(path: &Path, text: &str) -> anyhow::Result<Atlas> {
+    Atlas::graph_from_json(text).or_else(|_| parse_atlas(path, text))
 }
 
 /// Overlap decoding the base with reading and decoding the head. Keep small inputs
@@ -62,8 +59,8 @@ fn graph_input(mut atlas: Atlas) -> Atlas {
 pub(super) fn read_graph_pair(base: &Path, head: &Path) -> anyhow::Result<(Atlas, Atlas)> {
     let text = read_json_text(base)?;
     let small = text.len() < 256 * 1024;
-    let decode = move || parse_atlas(base, &text).map(graph_input);
-    let read_head = || read_atlas(head).map(graph_input);
+    let decode = move || parse_graph(base, &text);
+    let read_head = || parse_graph(head, &read_json_text(head)?);
     if small || !head.is_file() {
         return Ok((decode()?, read_head()?));
     }
