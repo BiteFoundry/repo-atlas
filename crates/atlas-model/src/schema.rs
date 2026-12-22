@@ -5,6 +5,7 @@
 //! field table as the validator's `field_unknown`. Optional fields stay `Option` so that reading
 //! and writing a file gives back the same JSON.
 
+use crate::json::read::{Reader, SKIPPED};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -95,6 +96,18 @@ impl Atlas {
         }
         .enter();
         Self::check(serde_json::from_str(text)?)
+    }
+
+    /// [`Self::graph_from_json`] of the `len` bytes of text in `input`, which are read piece by
+    /// piece and never in memory together. `None` when the text is not a plain atlas: read as a
+    /// whole it may still be one, and then the error says what is wrong.
+    pub fn graph_from_input(input: &mut dyn std::io::Read, len: usize) -> Option<Self> {
+        let _guard = Reading {
+            text_len: len,
+            graph_only: true,
+        }
+        .enter();
+        Self::check(Reader::new(input).read().ok()?).ok()
     }
 
     pub fn from_value(value: serde_json::Value) -> Result<Self, LoadError> {
@@ -193,7 +206,7 @@ impl<'de> Deserialize<'de> for SkipStr {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         struct Visitor;
 
-        impl serde::de::Visitor<'_> for Visitor {
+        impl<'de> serde::de::Visitor<'de> for Visitor {
             type Value = SkipStr;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a string")
@@ -201,9 +214,16 @@ impl<'de> Deserialize<'de> for SkipStr {
             fn visit_str<E>(self, _: &str) -> Result<SkipStr, E> {
                 Ok(SkipStr)
             }
+            fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+                self,
+                de: D,
+            ) -> Result<SkipStr, D::Error> {
+                de.deserialize_str(self)
+            }
         }
 
-        de.deserialize_str(Visitor)
+        // By this name the reader of this crate knows that it need not put the string together.
+        de.deserialize_newtype_struct(SKIPPED, Visitor)
     }
 }
 

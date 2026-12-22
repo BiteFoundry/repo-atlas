@@ -3,10 +3,10 @@ use crate::output_guard::{StagedSet, preflight};
 use anyhow::Context;
 use atlas_common::par;
 use atlas_model::validate::validate_atlas;
-use atlas_model::{Atlas, Report, validate};
+use atlas_model::{Atlas, Report, json, validate};
 use atlas_pack as pack;
 use serde_json::Value;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Exit codes: 0 ok, 1 the data has errors, 2 usage or I/O problem.
@@ -54,17 +54,32 @@ fn parse_graph(path: &Path, text: &str) -> anyhow::Result<Atlas> {
     Atlas::graph_from_json(text).or_else(|_| parse_atlas(path, text))
 }
 
-/// Overlap decoding the base with reading and decoding the head. Keep small inputs
-/// and streams sequential, and report base errors first even if the head fails.
-pub(super) fn read_graph_pair(base: &Path, head: &Path) -> anyhow::Result<(Atlas, Atlas)> {
-    let text = read_json_text(base)?;
-    let small = text.len() < 256 * 1024;
-    let decode = move || parse_graph(base, &text);
-    let read_head = || parse_graph(head, &read_json_text(head)?);
-    if small || !head.is_file() {
-        return Ok((decode()?, read_head()?));
+/// The graph in `path`. A file is decoded while it is read, so its text is never in memory as a
+/// whole. What that refuses, and a pipe, which can be read only once, is read as text first.
+fn read_graph(path: &Path) -> anyhow::Result<Atlas> {
+    if let Some(len) = file_len(path)
+        && let Ok(mut file) = std::fs::File::open(path)
+        && let Some(atlas) = Atlas::graph_from_input(&mut file, len)
+    {
+        return Ok(atlas);
     }
-    let (first, second) = par::both(decode, read_head);
+    parse_graph(path, &read_json_text(path)?)
+}
+
+/// The size of a regular file.
+fn file_len(path: &Path) -> Option<usize> {
+    let meta = path.metadata().ok().filter(|meta| meta.is_file())?;
+    usize::try_from(meta.len()).ok()
+}
+
+/// Read the base and the head side by side. Keep small inputs and streams sequential, and
+/// report base errors first even if the head fails.
+pub(super) fn read_graph_pair(base: &Path, head: &Path) -> anyhow::Result<(Atlas, Atlas)> {
+    let small = file_len(base).is_none_or(|len| len < 256 * 1024);
+    if small || file_len(head).is_none() {
+        return Ok((read_graph(base)?, read_graph(head)?));
+    }
+    let (first, second) = par::both(|| read_graph(base), || read_graph(head));
     Ok((first?, second?))
 }
 
@@ -169,31 +184,20 @@ pub(super) fn text_report(r: &Report) -> String {
 }
 
 /// JSON with one-space indentation, like `JSON.stringify(v, null, 1)`.
-fn pretty_bytes<T: serde::Serialize + ?Sized>(v: &T) -> serde_json::Result<Vec<u8>> {
+fn pretty_bytes<T: serde::Serialize + ?Sized>(v: &T) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    write_pretty(&mut buf, v)?;
+    json::write(&mut buf, v, usize::MAX)?;
     Ok(buf)
 }
 
-fn write_pretty(
-    writer: impl Write,
-    value: &(impl serde::Serialize + ?Sized),
-) -> serde_json::Result<()> {
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
-    value.serialize(&mut serde_json::Serializer::with_formatter(
-        writer, formatter,
-    ))
-}
-
-/// A graph diff can be as large as the input. Keep only a buffer of its formatted bytes.
+/// A graph diff can be as large as the input, so it is written while it is formatted.
 pub(super) fn write_pretty_line(
-    writer: impl Write,
+    mut writer: impl Write,
     value: &impl serde::Serialize,
 ) -> std::io::Result<()> {
-    let mut out = BufWriter::with_capacity(128 * 1024, writer);
-    write_pretty(&mut out, value)?;
-    out.write_all(b"\n")?;
-    out.flush()
+    json::write(&mut writer, value, usize::MAX)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 pub(super) fn json_pretty(r: &Report) -> String {
@@ -210,116 +214,17 @@ pub(super) fn json_value_pretty(v: &Value) -> String {
 /// Pretty JSON with one-space indentation up to depth 4 (root -> base -> functions/edges ->
 /// record fields), keeping deeper nested structures (`sites`, `meta`, `ctx`) compact on one line
 /// so large C++ atlases do not bloat with per-site whitespace.
-struct DepthFormatter<'a> {
-    whitespace: &'a mut usize,
-    depth: usize,
-    has_value: bool,
-}
-
-impl<'a> DepthFormatter<'a> {
-    const MAX_PRETTY_DEPTH: usize = 4;
-    fn new(whitespace: &'a mut usize) -> Self {
-        Self {
-            whitespace,
-            depth: 0,
-            has_value: false,
-        }
-    }
-    fn indent<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
-        let indent = &b"\n    "[..=self.depth];
-        *self.whitespace += indent.len();
-        w.write_all(indent)
-    }
-}
-
-impl serde_json::ser::Formatter for DepthFormatter<'_> {
-    fn begin_array<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.depth += 1;
-        self.has_value = false;
-        w.write_all(b"[")
-    }
-    fn end_array<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
-        let was_pretty = self.depth <= Self::MAX_PRETTY_DEPTH;
-        self.depth -= 1;
-        if was_pretty && self.has_value {
-            self.indent(w)?;
-        }
-        w.write_all(b"]")
-    }
-    fn begin_array_value<W: Write + ?Sized>(
-        &mut self,
-        w: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if !first {
-            w.write_all(b",")?;
-        }
-        if self.depth <= Self::MAX_PRETTY_DEPTH {
-            self.indent(w)?;
-        }
-        Ok(())
-    }
-    fn end_array_value<W: Write + ?Sized>(&mut self, _w: &mut W) -> std::io::Result<()> {
-        self.has_value = true;
-        Ok(())
-    }
-    fn begin_object<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.depth += 1;
-        self.has_value = false;
-        w.write_all(b"{")
-    }
-    fn end_object<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
-        let was_pretty = self.depth <= Self::MAX_PRETTY_DEPTH;
-        self.depth -= 1;
-        if was_pretty && self.has_value {
-            self.indent(w)?;
-        }
-        w.write_all(b"}")
-    }
-    fn begin_object_key<W: Write + ?Sized>(
-        &mut self,
-        w: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if !first {
-            w.write_all(b",")?;
-        }
-        if self.depth <= Self::MAX_PRETTY_DEPTH {
-            self.indent(w)?;
-        }
-        Ok(())
-    }
-    fn begin_object_value<W: Write + ?Sized>(&mut self, w: &mut W) -> std::io::Result<()> {
-        w.write_all(if self.depth <= Self::MAX_PRETTY_DEPTH {
-            *self.whitespace += 1;
-            b": "
-        } else {
-            b":"
-        })
-    }
-    fn end_object_value<W: Write + ?Sized>(&mut self, _w: &mut W) -> std::io::Result<()> {
-        self.has_value = true;
-        Ok(())
-    }
-}
-
+///
 /// Returns the number of formatting bytes, including the trailing newline.
 /// Whitespace within strings is part of the data and never counted here.
 pub(super) fn write_json_value<T: serde::Serialize + ?Sized>(
     mut writer: impl Write,
     value: &T,
 ) -> std::io::Result<usize> {
-    let mut whitespace = 1;
-    serde::Serialize::serialize(
-        value,
-        &mut serde_json::Serializer::with_formatter(
-            &mut writer,
-            DepthFormatter::new(&mut whitespace),
-        ),
-    )?;
+    let whitespace = json::write(&mut writer, value, 4)?;
     writer.write_all(b"\n")?;
     writer.flush()?;
-    Ok(whitespace)
+    Ok(whitespace + 1)
 }
 
 impl StagedSet {
@@ -462,7 +367,7 @@ impl Write for MatchInput<'_> {
 
 fn matched_minified_len(text: &str, atlas: &Atlas) -> Option<usize> {
     let mut input = MatchInput(text.as_bytes());
-    let whitespace = write_json_value(std::io::BufWriter::new(&mut input), atlas).ok()?;
+    let whitespace = write_json_value(&mut input, atlas).ok()?;
     input.0.is_empty().then(|| text.len() - whitespace)
 }
 
