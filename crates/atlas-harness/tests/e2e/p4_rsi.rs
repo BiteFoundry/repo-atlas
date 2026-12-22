@@ -36,11 +36,12 @@ fn forbidden(name: &str) -> ! {
 }
 fn p4(args: &[String], dir: &Path, mode: &str) {
     let a: Vec<_> = args.iter().map(String::as_str).collect();
-    let a = a.strip_prefix(&["-c", "demo"]).unwrap_or(&a);
+    let client = if mode == "corp" { "corp_secret_client" } else { "demo" };
+    let a = a.strip_prefix(&["-c", client]).unwrap_or(&a);
     let op = match a {
         ["-ztag", "-Mj", "info"] => "info",
         ["-ztag", "-Mj", "client", "-o"] => "client",
-        ["-ztag", "-Mj", "changes", "-s", "shelved", "-c", "demo"] => "changes",
+        ["-ztag", "-Mj", "changes", "-s", "shelved", "-c", c] if *c == client => "changes",
         [
             "-ztag",
             "-Mj",
@@ -67,13 +68,22 @@ fn p4(args: &[String], dir: &Path, mode: &str) {
         exit(1)
     }
     let response = match op {
-        "where" if !paths.starts_with("//depot/") => "scope",
+        "where" if paths.trim_end().ends_with("/...") => "scope",
         "reconcile" if again && mode == "drift" => "drift",
         _ => op,
     };
-    io::stdout()
-        .write_all(&fs::read(dir.join(response)).unwrap())
-        .unwrap();
+    if response == "where" && dir.join("where-filter").exists() {
+        for row in read(dir.join("where")).lines() {
+            if paths.lines().any(|d| row.contains(&format!("\"depotFile\":\"{d}\""))) {
+                println!("{row}");
+            }
+        }
+    } else {
+        io::stdout().write_all(&fs::read(dir.join(response)).unwrap()).unwrap();
+    }
+    if response == "where" && dir.join("where-exit").exists() {
+        exit(1);
+    }
 }
 fn isolated() {
     let root = PathBuf::from(env::var("ORIGINAL").unwrap());
@@ -582,13 +592,18 @@ impl Project {
                 "product/core/move.cc",
             ])
         }
-        if self.mode != "modules" {
+        if !matches!(self.mode.as_str(), "modules" | "union") {
             names.push("product/public/x.h");
         }
         for (i, name) in names.iter().enumerate() {
             let depot = format!("//depot/{name}");
             let path = self.root.join(name);
-            let rev = (i + 1).to_string();
+            let rev = if self.mode == "union" {
+                UNION.iter().find(|(_, file, _)| file == name).unwrap().2
+            } else {
+                i + 1
+            }
+            .to_string();
             let ty = if name.ends_with(".bin") {
                 "binary"
             } else {
@@ -1404,7 +1419,8 @@ fn optional_real_p4d_smoke() {
                 c.env_remove(key);
             }
         }
-        c.env("P4PORT", &port)
+        c.env_remove("PWD")
+            .env("P4PORT", &port)
             .env("P4CLIENT", "demo")
             .env("P4USER", "tester")
             .env("P4CONFIG", "__disabled__")
@@ -1440,46 +1456,97 @@ fn optional_real_p4d_smoke() {
     }
     assert!(server.0.try_wait().unwrap().is_none());
     success(cli().arg("info").output().unwrap());
-    let mut form = cli()
-        .args(["client", "-i"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writeln!(
-        form.stdin.take().unwrap(),
-        "Client: demo\nRoot: {}\nLineEnd: unix\nView:\n\t//depot/product/... //demo/product/...",
-        p.root.display()
-    )
-    .unwrap();
-    success(form.wait_with_output().unwrap());
-    success(
-        cli()
-            .args(["add", SOURCE, "product/public/x.h"])
-            .output()
-            .unwrap(),
-    );
-    success(
-        cli()
-            .args(["submit", "-d", "local test fixture"])
-            .output()
-            .unwrap(),
-    );
-    for action in ["plan", "run"] {
-        let mut cmd = p.cmd(action, &["--vcs", "p4"]);
-        configure(&mut cmd);
-        if action == "plan" {
-            cmd.args(["--full", "--format", "json"]);
+    let set_view = |rules: &[&str]| {
+        let mut form = cli()
+            .args(["client", "-i"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = form.stdin.take().unwrap();
+        let root = p.root.display();
+        writeln!(input, "Client: demo\nRoot: {root}\nLineEnd: unix\nView:").unwrap();
+        for rule in rules {
+            writeln!(input, "\t//depot/product/{rule} //demo/product/{rule}").unwrap();
         }
-        let out = success(p.execute(cmd));
-        if action == "plan" {
-            assert_eq!(
-                serde_json::from_str::<Value>(&out).unwrap()["p4Verified"],
-                true
+        drop(input);
+        success(form.wait_with_output().unwrap());
+    };
+    let perforce = |args: &[&str]| success(cli().args(args).output().unwrap());
+    let run = |p: &Project| {
+        let mut cmd = p.cmd("run", &["--vcs", "p4"]);
+        configure(&mut cmd);
+        success(p.execute(cmd));
+    };
+    let plan = |p: &Project, args: &[&str], ok| {
+        let mut cmd = p.cmd("plan", &["--vcs", "p4", "--format", "json"]);
+        configure(cmd.args(args));
+        let endpoint = format!(":{}", addr.port());
+        Project::plan_json(p.execute(cmd), args, ok, &[&port, &endpoint])
+    };
+    set_view(&["..."]);
+    perforce(&["add", SOURCE, "product/public/x.h"]);
+    perforce(&["submit", "-d", "local test fixture"]);
+    assert_eq!(plan(&p, FULL, true)["p4Verified"], true);
+    run(&p);
+    assert_eq!(p.report()["p4Verified"], true);
+
+    perforce(&["sync", "product/public/x.h#none"]);
+    set_view(&["core/...", "group/model/...", ".clang-format"]);
+    let model = "product/group/model/m.cc";
+    let format = "product/.clang-format";
+    let path = p.root.join(model);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "// revision one\n").unwrap();
+    fs::write(p.root.join(format), "IndentWidth: 4\n").unwrap();
+    perforce(&["add", model, format]);
+    perforce(&["submit", "-d", "partial view"]);
+    let clean = plan(&p, FULL, true);
+    partial(&clean);
+    assert_eq!(
+        revisions(&clean),
+        BTreeMap::from([SOURCE, model, format].map(|f| (f.into(), (format!("//depot/{f}"), 1))))
+    );
+    perforce(&["edit", model]);
+    fs::write(&path, "// revision two\n").unwrap();
+    perforce(&["submit", "-d", "advance model"]);
+    perforce(&["sync", &format!("{model}#1")]);
+    let empty = path.with_file_name("empty.txt");
+    fs::write(&empty, "").unwrap();
+    fs::set_permissions(&path, empty.metadata().unwrap().permissions()).unwrap();
+    let config = p.config.clone();
+    for action in ["edit", "delete"] {
+        if action == "edit" {
+            fs::write(&path, "// unopened edit\n").unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        let preview = perforce(&["-ztag", "-Mj", "reconcile", "-n", "product/group/model/..."]);
+        let rows = json_lines(&preview);
+        for (level, msg) in [(1, "must sync/resolve #2"), (34, "empty, assuming text.")] {
+            assert!(
+                rows.iter()
+                    .any(|r| r["level"] == level && r["data"].as_str().unwrap().contains(msg)),
+                "{preview}"
             );
         }
+        let state = || [perforce(&["have"]), perforce(&["opened"])];
+        let before = state();
+        p.config = config.replace("/export\"", &format!("/export-{action}\""));
+        let err = plan(&p, FULL, false);
+        check_error(&err, "unopened_changes", "mapped");
+        assert_eq!(err["diagnostics"][0]["details"]["action"], action);
+        p.config = restore_have(&p.config);
+        partial(&plan(&p, REDACT, true));
+        run(&p);
+        let report = value(p.dir.join(format!("export-{action}/report.json")));
+        let id = report["runId"].as_str().unwrap();
+        let snapshot = p
+            .dir
+            .join(format!("state/runs/{id}/private/snapshots/s0/src"));
+        assert_eq!(read(snapshot.join(model)), "// revision one\n");
+        assert_eq!(state(), before);
     }
-    assert_eq!(p.report()["p4Verified"], true);
 }
 
 impl Project {
@@ -1504,12 +1571,22 @@ impl Project {
         let mut cmd = self.cmd("plan", &["--format", "json"]);
         cmd.args(args);
         let out = self.execute(cmd);
+        assert!(!self.dir.join("state").exists() && !self.dir.join("export").exists());
+        Self::plan_json(out, args, ok, &[])
+    }
+
+    fn plan_json(out: Output, args: &[&str], ok: bool, secrets: &[&str]) -> Value {
         let stdout = String::from_utf8(out.stdout).unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.success(), ok, "{stdout} {stderr}");
-        assert!(!self.dir.join("state").exists() && !self.dir.join("export").exists());
+        let v: Value = serde_json::from_str(&stdout).unwrap();
         if args.contains(&"--redact") {
+            assert_eq!(v["redacted"], true);
             for raw in [
+                "tester",
+                "127.0.0.1",
+                "modA",
+                "keep.h",
                 "demo",
                 "corp_secret",
                 "localhost",
@@ -1524,14 +1601,16 @@ impl Project {
                 "w5-",
                 "private space",
                 "alias.h",
-            ] {
+            ]
+            .into_iter()
+            .chain(secrets.iter().copied())
+            {
                 assert!(
                     !stdout.contains(raw) && !stderr.contains(raw),
                     "{raw}: {stdout} {stderr}"
                 );
             }
         }
-        let v: Value = serde_json::from_str(&stdout).unwrap();
         if !ok {
             assert!(v["diagnostics"][0]["code"].is_string());
             if args.contains(&"--redact") {
@@ -2012,4 +2091,406 @@ fn r1_plan_redact_stdout_and_stderr() {
         true
     );
     assert!(!String::from_utf8_lossy(&out.stderr).contains("cfg.toml"));
+}
+
+const UNION: [(&str, &str, usize); 5] = [
+    ("core/...", SOURCE, 7),
+    ("group/model/...", "product/group/model/m.cc", 4),
+    ("group/include/...", "product/group/include/i.h", 12),
+    ("group/api/...", "product/group/api/a.h", 3),
+    (".clang-format", "product/.clang-format", 8),
+];
+const FULL: &[&str] = &["--full"];
+const REDACT: &[&str] = &["--full", "--redact"];
+
+const UNRESOLVED: &str = "p4_local_path_unresolved";
+const INDETERMINATE: &str = "p4_indeterminate";
+
+fn restore_have(config: &str) -> String {
+    config.replace("[vcs]", "[vcs]\nunopened_changes=\"restore-have\"")
+}
+
+fn json_lines(text: &str) -> Vec<Value> {
+    text.lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+fn check_error(v: &Value, code: &str, status: &str) {
+    assert_eq!(v["diagnostics"][0]["code"], code, "{v}");
+    assert_eq!(v["mapping"]["status"], status, "{v}");
+    assert_ne!(v["p4Verified"], true);
+    assert_ne!(v["baseline"]["p4Verified"], true);
+}
+
+fn partial(v: &Value) {
+    assert_eq!(v["mapping"]["status"], "mapped");
+    assert_eq!(v["mapping"]["directRootMapped"], false);
+    assert_eq!(v["baseline"]["p4Verified"], true);
+}
+
+impl Project {
+    fn rows(&self, op: &str) -> Vec<Value> {
+        json_lines(&read(self.dir.join(op)))
+    }
+    fn reply(&self, op: &str, rows: &[Value]) {
+        let text = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+        fs::write(self.dir.join(op), text).unwrap();
+    }
+    fn mapped_error(&self, code: &str) -> Value {
+        let v = self.plan(FULL, false);
+        check_error(&v, code, "mapped");
+        v["diagnostics"][0]["details"].clone()
+    }
+}
+
+#[test]
+fn r1_v053_partial_view_clean_full_union() {
+    let mut p = Project::new("union");
+    for (_, file, _) in UNION {
+        let path = p.root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "// synced").unwrap();
+    }
+    p.responses(UNION.iter().map(|r| r.1).collect());
+    p.mapping(&UNION.map(|r| r.0));
+    fs::write(p.dir.join("where-filter"), "").unwrap();
+    let all = p.plan(FULL, true);
+    partial(&all);
+    let mappings = p.rows("where");
+    let mut union = BTreeMap::new();
+    let config = p.config.clone();
+    for (scope, file, rev) in UNION {
+        p.analysis = file.rsplit_once('/').unwrap().0;
+        p.config = config.replace("\"product\"", &format!("\"{}\"", p.analysis));
+        p.responses(vec![file]);
+        p.mapping(&[scope]);
+        p.reply("where", &mappings);
+        let one = revisions(&p.plan(FULL, true));
+        assert_eq!(one[file], (format!("//depot/{file}"), rev as u64));
+        union.extend(one);
+    }
+    assert_eq!(revisions(&all), union);
+}
+
+#[test]
+fn r2_v053_command_shapes_and_info_records() {
+    let mut p = Project::new("stack");
+    let src = p.root.join(SOURCE);
+    let notice = |level: i32, data: &str| json!({"level":level,"data":data});
+    let empty = p.root.join("product/public/empty.txt");
+    fs::write(&empty, "").unwrap();
+    let preview = [
+        notice(1, "//depot/a - must sync/resolve #2 before submitting"),
+        json!({"severity":1,"clientFile":src,"action":"edit"}),
+        notice(34, "/ws/empty.txt - empty, assuming text."),
+        json!({"clientFile": empty,"action":"add"}),
+        json!({"code":"info","data":"server notice"}),
+        notice(34, "/ws/no permission.txt - empty, assuming text."),
+    ];
+    p.reply("reconcile", &preview);
+    assert_eq!(p.mapped_error("unopened_changes")["action"], "edit");
+    p.config = restore_have(&p.config);
+    let v = p.plan(FULL, true);
+    assert_eq!(v["baseline"]["readonlyFiles"], json!(["core/hot path.cc"]));
+    let unknown = "Client 'ws' unknown - use 'client' command to create it.";
+    p.reply("reconcile", &[notice(1, unknown)]);
+    p.mapped_error("p4_connection");
+    for row in [
+        json!({"level":1,"generic":6,"data":"denied"}),
+        notice(1, "//d/a - permission denied - contact administrator"),
+    ] {
+        p.reply("reconcile", &[row]);
+        p.mapped_error("p4_permission");
+    }
+    let unmapped = "//depot/x - not in client view";
+    for row in [
+        json!({"code":"info","severity":1,"data":unmapped}),
+        json!({"severity":2,"generic":4,"data":"no file(s) to reconcile"}),
+        json!({"severity":2,"generic":0,"data":"exclusive lock"}),
+        json!({"code":"text","data":"x"}),
+    ] {
+        p.reply("reconcile", &[row]);
+        p.mapped_error(INDETERMINATE);
+    }
+    for op in ["reconcile", "opened", "have"] {
+        p.responses(vec![SOURCE]);
+        p.reply(op, &[notice(1, unmapped)]);
+        p.mapped_error(INDETERMINATE);
+    }
+
+    p.responses(vec![SOURCE, "product/core/other.cc"]);
+    fs::write(p.dir.join("where-filter"), "").unwrap();
+    let mut have = p.rows("have");
+    have[1]["clientFile"] = have[1].as_object_mut().unwrap().remove("path").unwrap();
+    have[2] = json!({"depotFile":have[2]["depotFile"],"haveRev":3});
+    p.reply("have", &have);
+    let mut stat = p.rows("fstat");
+    stat[0]["clientFile"] = json!(src);
+    p.reply("fstat", &stat);
+    assert_eq!(revisions(&p.plan(FULL, true)).len(), 3);
+    stat[0]["clientFile"] = have[1]["clientFile"].clone();
+    p.reply("fstat", &stat);
+    let d = p.mapped_error(UNRESOLVED);
+    assert_eq!(d["stage"], "collect_fstat");
+    assert_eq!(d["command"], "fstat");
+}
+
+#[test]
+fn r3_v053_unresolved_local_path_diagnostics() {
+    let p = Project::new("plan");
+    // Reverse depot order so verify_where must report the original have index.
+    let mut have = p.rows("have");
+    have.reverse();
+    let [a, b] = [&have[0], &have[1]];
+    let depot = |r: &Value| json!({"depotFile":r["depotFile"],"haveRev":r["haveRev"]});
+    let missing = json!({"severity":3,"data":format!("//depot/{SOURCE} - not in client view")});
+    let unmap = json!({"depotFile":b["depotFile"],"path":b["path"],"unmap":""});
+    let second = json!({"depotFile":b["depotFile"],"path":p.root.join("product/public/y.h")});
+    let check_b = |stage| {
+        let d = p.mapped_error(UNRESOLVED);
+        assert_eq!(d["stage"], stage);
+        assert_eq!(d["recordIndex"], 1);
+        assert_eq!(d["depotFile"], b["depotFile"]);
+        assert_eq!(d["mappingResolved"], true);
+    };
+    let batch = [depot(a), depot(b)];
+    p.reply("have", &batch);
+    p.reply("where", &[a.clone(), missing.clone()]);
+    check_b("collect_have");
+    let log = read(p.dir.join("calls"));
+    let batch_line = log
+        .lines()
+        .find(|l| l.starts_with("where //depot/"))
+        .unwrap();
+    assert!(batch_line.contains(SOURCE) && batch_line.contains("public/x.h"));
+    let exit = p.dir.join("where-exit");
+    fs::write(&exit, "").unwrap();
+    check_b("collect_have");
+    fs::remove_file(exit).unwrap();
+    let mixed = [a.clone(), b.clone(), unmap.clone(), missing.clone()];
+    p.reply("where", &mixed);
+    check_b("collect_have");
+    for extra in [unmap, second] {
+        p.reply("where", &[a.clone(), b.clone(), extra]);
+        p.reply("have", &batch);
+        check_b("collect_have");
+        p.reply("have", &have);
+        check_b("verify_where");
+    }
+    let c_path = p.root.join("product/core/c.cc");
+    let c = json!({"depotFile":"//depot/product/core/c.cc","path":c_path,"haveRev":1});
+    let overlay = json!({"depotFile":"+//other/c.cc","path":c["path"]});
+    p.reply("have", &[depot(a), depot(b), depot(&c)]);
+    p.reply("where", &[a.clone(), missing, c, overlay]);
+    p.mapped_error("p4_unsupported_view");
+
+    p.reply("where", &have);
+    p.reply("have", &have);
+    for mut row in [
+        json!({"path":a["path"],"clientFile":b["clientFile"]}),
+        json!({"path":123}),
+        json!({"path":""}),
+        json!({"clientFile":p.dir.join("outside.cc")}),
+        json!({"clientFile":"//demo/other/a.cc"}),
+    ] {
+        row["depotFile"] = a["depotFile"].clone();
+        row["action"] = json!("edit");
+        p.reply("opened", &[row]);
+        assert_eq!(p.mapped_error(UNRESOLVED)["stage"], "collect_opened");
+    }
+    p.reply("opened", &[json!({"data":"unexpected"})]);
+    let d = p.mapped_error(UNRESOLVED);
+    assert_eq!(d["recordKind"], "message");
+    assert_eq!(d["presentFields"], json!(["data"]));
+    for mut row in [json!({}), json!({"action":42}), json!({"action":"unknown"})] {
+        row["clientFile"] = a["clientFile"].clone();
+        p.reply("opened", &[row]);
+        for args in [&[][..], FULL] {
+            let v = p.plan(args, false);
+            check_error(&v, INDETERMINATE, "mapped");
+            assert_eq!(v["diagnostics"][0]["details"]["stage"], "collect_opened");
+        }
+    }
+    p.reply("opened", &[]);
+    let add = json!({"action":"add","clientFile":b["path"]});
+    p.reply("reconcile", &[add]);
+    assert_eq!(p.mapped_error(INDETERMINATE)["stage"], "collect_reconcile");
+}
+
+#[test]
+fn r4_v053_post_mapping_preserves_mapping_not_config_invalid() {
+    let mut p = Project::new("plan");
+    p.mapping(&["core/...", "public/..."]);
+    let good = p.plan(FULL, true);
+    partial(&good);
+    for key in ["rules", "queryScopes"] {
+        assert_eq!(good["mapping"][key].as_array().unwrap().len(), 2);
+    }
+    let check = |p: &Project, code: &str, status: &str, stage: &str| {
+        let v = p.plan(FULL, false);
+        check_error(&v, code, status);
+        if status == "mapped" {
+            assert_eq!(v["mapping"], good["mapping"]);
+        }
+        let d = &v["diagnostics"][0]["details"];
+        assert_eq!(d["stage"], stage);
+        assert_eq!(d["mappingResolved"], status == "mapped");
+    };
+    let invalid = |op: &str, rows: &[Value]| {
+        let original = p.rows(op);
+        p.reply(op, rows);
+        check(&p, INDETERMINATE, "mapped", &format!("collect_{op}"));
+        p.reply(op, &original);
+    };
+    for (op, key) in [
+        ("have", "haveRev"),
+        ("files", "rev"),
+        ("files", "type"),
+        ("fstat", "headRev"),
+    ] {
+        let mut rows = p.rows(op);
+        rows[1].as_object_mut().unwrap().remove(key);
+        invalid(op, &rows);
+    }
+    for op in ["opened", "reconcile"] {
+        invalid(op, &[json!({"path":p.root.join(SOURCE)})]);
+    }
+    p.config = p.config.replace("shared/support", "shared/missing");
+    check(&p, "baseline_inspection_failed", "mapped", "walk_workspace");
+    p.reply("scope", &[json!({"generic":6,"data":"denied"})]);
+    check(&p, "p4_permission", "indeterminate", "discover_mapping");
+    let mut root = value(p.dir.join("client"));
+    root["Root"] = json!(p.dir.join("home"));
+    p.reply("client", &[root]);
+    check(&p, "p4_unmapped", "unmapped", "connect");
+    let info = json!({"userName":"u","serverAddress":"localhost"});
+    p.reply("info", &[info]);
+    check(&p, INDETERMINATE, "indeterminate", "connect");
+    p.analysis = "missing";
+    check(&p, "baseline_inspection_failed", "indeterminate", "connect");
+    let mut p = Project::new("plan");
+    p.config = "version = [".into();
+    check_error(&p.plan(FULL, false), "config_invalid", "indeterminate");
+}
+
+#[test]
+fn r5_v053_opened_edit_and_stale_have_invariants() {
+    for action in ["edit", "delete"] {
+        let mut p = Project::new("adjacent");
+        p.mapping(&["core/...", "public/..."]);
+        let path = p.root.join("product/core/local.cc");
+        if action == "delete" {
+            fs::remove_file(&path).unwrap();
+        }
+        p.reply("reconcile", &[
+            json!({"level":1,"data":"//depot/product/core/local.cc - must sync/resolve #12 before submitting"}),
+            json!({"clientFile":path,"action":action}),
+        ]);
+        let server = || ["have", "opened", "reconcile"].map(|op| read(p.dir.join(op)));
+        let before = server();
+        assert_eq!(p.mapped_error("unopened_changes")["action"], action);
+        p.config = restore_have(&p.config).replace("max_rounds=1", "max_rounds=0");
+        let plan = p.plan(FULL, true);
+        partial(&plan);
+        let files = ["core/local.cc", "core/math.c", "public/open.h"];
+        assert_eq!(plan["baseline"]["readonlyFiles"], json!(files));
+        p.run();
+        let src = p.private().join("snapshots/s0/src/product");
+        let have = revisions(&plan);
+        for (file, rev) in files.into_iter().zip([4, 2, 3]) {
+            assert_eq!(have[&format!("product/{file}")].1, rev);
+            assert_eq!(read(src.join(file)), "// depot\n");
+        }
+        assert_eq!(server(), before);
+    }
+}
+
+#[test]
+fn r6_v053_partial_view_external_link_preserved() {
+    let p = Project::new("plan");
+    p.mapping(&["core/...", "public/..."]);
+    let dir = p.root.join("product/public");
+    if !link("../../../outside", dir.join("escape"), false) {
+        return;
+    }
+    let empty = dir.join("empty.txt");
+    fs::write(&empty, "").unwrap();
+    let info = json!({"data":format!("{} - empty, assuming text.",empty.display()),"level":34});
+    p.reply(
+        "reconcile",
+        &[info, json!({"action":"add","clientFile":empty})],
+    );
+    let d = p.mapped_error("external_link");
+    assert_eq!(d["items"][0]["logicalPath"], "product/public/escape");
+    assert!(read(p.dir.join("calls")).contains("reconcile "));
+}
+
+#[test]
+fn r7_v053_redacted_diagnostics_and_filetype() {
+    let mut p = Project::modules();
+    let keep = "product/modA/src/gen/keep.h";
+    let path = p.root.join(keep);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "// keep").unwrap();
+    p.responses(vec![MOD_A, keep]);
+    p.mapping(&["modA/...", "-modA/src/gen/...", "modA/src/gen/keep.h"]);
+    p.mode = "corp".into();
+    for op in ["client", "scope", "have", "where", "files", "fstat"] {
+        let f = p.dir.join(op);
+        let data = read(&f).replace("//demo/", "//corp_secret_client/");
+        fs::write(f, data.replace("//depot/", "//corp_secret_depot/")).unwrap();
+    }
+    let info = json!({"clientName":"corp_secret_client", "userName":"corp_secret_user",
+        "serverAddress":"corp_secret_server"});
+    p.reply("info", &[info]);
+    let redacted = |code, field: &str, status| {
+        let v = p.plan(REDACT, false);
+        check_error(&v, code, status);
+        assert_eq!(v["diagnostics"][0]["field"], field);
+        v
+    };
+    let original = p.rows("files");
+    let mut rows = original.clone();
+    for (ty, display) in [("binary+corp_secret", "type1"), ("text+k", "text+k")] {
+        rows[0]["type"] = json!(ty);
+        p.reply("files", &rows);
+        let v = redacted("unsupported_p4_type", "vcs.view", "mapped");
+        assert_eq!(v["diagnostics"][0]["details"]["fileType"], display);
+    }
+    p.reply("files", &original);
+    let conflict = json!({
+        "path":path, "clientFile":"//corp_secret_client/product/modA/corp_secret_path",
+        "depotFile":format!("//corp_secret_depot/{keep}"), "action":"edit", "corp_secret_key":"corp_secret_value"
+    });
+    p.reply("reconcile", &[conflict]);
+    let v = redacted(UNRESOLVED, "vcs.unopened_changes", "mapped");
+    let d = &v["diagnostics"][0]["details"];
+    assert_eq!(d["stage"], "collect_reconcile");
+    assert_eq!(d["command"], "reconcile -n");
+    assert_eq!(d["recordKind"], "file");
+    assert_eq!(d["recordIndex"], 0);
+    assert_eq!(d["mappingResolved"], true);
+    assert_eq!(
+        d["presentFields"],
+        json!(["action", "clientFile", "field1", "depotFile", "path"])
+    );
+    assert_eq!(d["scopeCount"], 2);
+    let depot = &v["mapping"]["rules"][2]["depot"];
+    assert_eq!(d["depotFile"], *depot);
+    let tail = depot.as_str().unwrap().splitn(4, '/').last().unwrap();
+    assert_eq!(d["queryScope"], format!("<CLIENT_ROOT>/{tail}"));
+    let log = read(p.dir.join("calls"));
+    let expected = format!("reconcile {} {}", slash(&p.root.join(MOD_A)), slash(&path));
+    assert!(log.lines().any(|l| l.trim_end() == expected), "{log}");
+    let denied = json!({"generic":36,"data":"corp_secret_server"});
+    let missing = json!({"userName":"corp_secret_user"});
+    for (row, code) in [(denied, "p4_connection"), (missing, INDETERMINATE)] {
+        p.reply("info", &[row]);
+        let v = redacted(code, "vcs.p4", "indeterminate");
+        let d = &v["diagnostics"][0]["details"];
+        assert_eq!(d["stage"], "connect");
+        assert_eq!(d["command"], "info");
+        assert_eq!(d["mappingResolved"], false);
+    }
 }
