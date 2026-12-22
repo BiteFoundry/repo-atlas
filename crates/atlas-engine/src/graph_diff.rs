@@ -20,10 +20,15 @@ pub struct GraphDiffOptions {
 /// Reached functions listed per command in `commands.reachabilityChanged`.
 const SAMPLE: usize = 10;
 
-/// Compare by the shared node numbers, then by the spelling of the kind.
-type NumberedEdge<'a> = (usize, usize, &'a Edge);
+/// Compare by the shared node numbers, then by the spelling of the kind. Numbers kept for every
+/// edge have four bytes.
+type NumberedEdge<'a> = (u32, u32, &'a Edge);
 
-fn edge_key(&(from, to, e): &NumberedEdge<'_>) -> (usize, usize, &'static str) {
+fn small(n: usize) -> u32 {
+    u32::try_from(n).expect("fewer than 2^32 nodes and edges")
+}
+
+fn edge_key(&(from, to, e): &NumberedEdge<'_>) -> (u32, u32, &'static str) {
     (from, to, e.kind.as_str())
 }
 
@@ -207,8 +212,8 @@ enum Violation<'a> {
 
 /// Edges are already ordered by source. Each node's successors occupy a single slice.
 struct Adjacent {
-    offsets: Vec<usize>,
-    targets: Vec<usize>,
+    offsets: Vec<u32>,
+    targets: Vec<u32>,
 }
 
 fn adjacent(edges: &[NumberedEdge<'_>], nodes: usize, direct_only: bool) -> Adjacent {
@@ -216,11 +221,11 @@ fn adjacent(edges: &[NumberedEdge<'_>], nodes: usize, direct_only: bool) -> Adja
     let mut targets = Vec::with_capacity(edges.len());
     for &(u, v, e) in edges {
         if !direct_only || e.conf.is_none() {
-            offsets.resize(u + 1, targets.len());
+            offsets.resize(u as usize + 1, small(targets.len()));
             targets.push(v);
         }
     }
-    offsets.resize(nodes + 1, targets.len());
+    offsets.resize(nodes + 1, small(targets.len()));
     Adjacent { offsets, targets }
 }
 
@@ -228,7 +233,8 @@ impl Adjacent {
     fn walk(&self, start: usize, mut visit: impl FnMut(usize) -> bool) {
         let mut stack = vec![start];
         while let Some(u) = stack.pop() {
-            for &v in &self.targets[self.offsets[u]..self.offsets[u + 1]] {
+            let [from, to] = [u, u + 1].map(|i| self.offsets[i] as usize);
+            for v in self.targets[from..to].iter().map(|&v| v as usize) {
                 if visit(v) {
                     stack.push(v);
                 }
@@ -391,12 +397,15 @@ fn number_graphs<'a>(
         let mut edges = Vec::with_capacity(s.edges.values().map(Vec::len).sum());
         for list in s.edges.values() {
             let Some(first) = list.first() else { continue };
-            let from = number(&first.from);
+            let from = small(number(&first.from));
+            let start = edges.len();
             for &e in list {
-                edges.push((from, number(&e.to), e));
+                edges.push((from, small(number(&e.to)), e));
             }
+            edges[start..].sort_by_key(edge_key);
         }
-        // Stable sorting keeps the first snapshot record for duplicate keys.
+        // The sources mostly come in the order of their numbers, so with each list in order the
+        // whole nearly is. Stable sorting keeps the first snapshot record for duplicate keys.
         edges.sort_by_key(edge_key);
         edges.dedup_by_key(|e| edge_key(e));
         let roots = s
@@ -563,8 +572,8 @@ fn edges_only<'a>(
             }
         };
         if changed {
-            diff.touched[u] = true;
-            diff.touched[v] = true;
+            diff.touched[u as usize] = true;
+            diff.touched[v as usize] = true;
         }
     }
     diff
@@ -600,8 +609,11 @@ pub fn compare_graphs<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions
     let graph = number_graphs(&b, &h, &bf, &hf, &matches.of_head);
     let changes = edges_only(&graph.base_edges, &graph.head_edges, graph.ids.len());
 
-    let files = |fs: &[&'a Function]| -> FxHashSet<&'a str> {
-        fs.iter().map(|f| f.file.as_str()).collect()
+    // A file has many functions: collecting would make room for one file each.
+    let files = |fs: &[&'a Function]| {
+        let mut files = FxHashSet::default();
+        fs.iter().for_each(|f| _ = files.insert(f.file.as_str()));
+        files
     };
     let (b_files, h_files) = (files(&bf), files(&hf));
     let nodes = graph.ids.len();

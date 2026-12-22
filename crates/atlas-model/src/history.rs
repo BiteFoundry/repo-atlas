@@ -140,9 +140,11 @@ impl<'a> History<'a> {
         for f in &atlas.base.functions {
             functions.insert(f.id.as_str(), f);
         }
-        let mut edges: FxIndexMap<&'a str, Vec<&'a Edge>> = FxIndexMap::default();
         // The edges of one source mostly follow each other: look a source up once per run.
-        for run in (atlas.base.edges).chunk_by(|a, b| a.from == b.from) {
+        let runs = || (atlas.base.edges).chunk_by(|a, b| a.from == b.from);
+        let mut edges: FxIndexMap<&'a str, Vec<&'a Edge>> =
+            FxIndexMap::with_capacity_and_hasher(runs().count(), Default::default());
+        for run in runs() {
             edges.entry(&run[0].from).or_default().extend(run);
         }
         let tests = atlas.base.tests.as_ref().map(|ts| {

@@ -8,6 +8,7 @@ use atlas_model::Atlas;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::path::Path;
 
 /// `base` with the delta in `path` applied. A delta made against another base is a usage problem
@@ -120,6 +121,8 @@ pub(crate) fn run(
         }
         None => crate::read_graph_pair(base, head.context("head 파일이나 --delta가 필요")?)?,
     };
+    // The process ends after this command: leave the records to it instead of freeing each string.
+    let (base, head) = (ManuallyDrop::new(base), ManuallyDrop::new(head));
     // The report borrows its records from the inputs and is written straight from them.
     let d = compare_graphs(&base, &head, &o);
     match format {

@@ -5,6 +5,7 @@
 //! - [`schema`]: typed records, read after validation passes
 //! - [`history`]: replays commit deltas onto the base snapshot
 //! - [`fx`]: the fast hash the id maps use
+//! - [`json`]: the files' JSON text, read and written faster than serde_json does for any data
 //! - [`packed`]: the binary form `repo-atlas pack` puts into the page
 //!
 //! scripts/lib/hash.mjs is the JS body hash (for making check cases); fixtures/hash pins both to the
@@ -15,6 +16,7 @@ pub mod fx;
 pub mod hash;
 pub mod history;
 mod js;
+pub mod json;
 pub mod packed;
 pub mod schema;
 pub mod validate;
