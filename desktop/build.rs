@@ -11,8 +11,10 @@ fn main() {
         "viewer/dist/app.js",
         "viewer/dist/atlas.wasm",
         "vendor/fonts/JetBrainsMono-latin.woff2",
+        "crates/atlas-pack/build.rs",
         "crates/atlas-pack/src/lib.rs",
         "crates/atlas-pack/src/gzip.rs",
+        "crates/atlas-pack/src/deflate.rs",
     ] {
         let path = root.join(p);
         println!("cargo:rerun-if-changed={}", path.display());
