@@ -2,6 +2,34 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.5 (2026-12-23)
+
+`atlas-harness` Self-RSI(4라운드 누적 9개 최적화 커밋)를 통합해 **`build`(SCIP/추출)·`diff-data`·`pack`(오프라인 HTML 압축)**의 CPU 명령 수, 실측 실행 시간 및 Peak RSS를 대규모로 절감한 성능 패치 릴리스. 모든 JSON·`diff-data` 출력 바이트와 `pack` 압축 페이로드의 비트 동등성을 유지하며, 외부 크레이트 추가 없이 `#![forbid(unsafe_code)]`를 그대로 지킨다. `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`)/Perforce(`version = 2`) 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` 유지
+- **파싱 캐시**: `repo-atlas-cpp-cache/24` **유지**
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.5.5` 및 모델·엔진 성능 개선에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.5`**로 동기화
+
+### 주요 변경 사항
+
+- **`atlas-pack` 병렬 청크 압축·제자리 버퍼 재사용·자체 `deflate` 구현 (`crates/atlas-pack/src/{lib,gzip,deflate}.rs`, `crates/atlas-cli/src/format.rs`)**:
+  - `atlas-data` 입력 JSON 버퍼를 검증 후 해제하지 않고 메타데이터·코드 청크 압축기·워커 스크래치 공간의 단일 아레나로 재사용하며, HTML 페이지를 `StagedSet` 임시 파일로 직접 스트리밍(`built.page.write_to`)해 `A03` 원자적 게시를 유지하면서 Peak RSS를 대폭 절감
+  - `zlib-rs 0.6.8` 기반 순수 안전한 Rust(`#![forbid(unsafe_code)]`) `deflate.rs`와 병렬 코드 청크 압축기를 도입하고 `atlas-pack/build.rs`·`desktop/build.rs`에 `rerun-if-changed`를 보강
+- **`atlas-model` 경량 스트리밍 JSON 리더/라이터 & `CallGraph::read` (`crates/atlas-model/src/{callgraph,json,packed,schema,history}.rs`)**:
+  - `Atlas`/`CallGraph` 경로에 스트리밍 JSON 파서·직렬화기(`json/read.rs`, `json/write.rs`)와 코드 본문을 건너뛰는 경량 `CallGraph::read`를 도입하고, 비표준 입력 시 `serde_json`으로 안전 폴백하며 `packed::structure_into`의 중간 할당을 제거
+- **`atlas-engine` `graph_diff` 경량화 (`crates/atlas-engine/src/graph_diff.rs`, `crates/atlas-cli/src/diff_data.rs`)**:
+  - `diff-data`가 전체 `Atlas` 대신 경량 `CallGraph`를 직접 읽고, 엣지 목록 조립·JSON 직렬화 경로의 임시 할당과 문자열 복사를 제거
+- **`atlas-extract` 구문 범위(`spans.rs`) 및 lowering 최적화 (`crates/atlas-extract/src/{syntax/spans.rs,process/lower.rs,symbol.rs}`)**:
+  - SCIP 심볼·구문 범위 조회와 `lower.rs` 처리 경로의 반복 탐색·할당을 줄여 Rust SCIP 인덱싱 명령 수와 실행 시간을 단축
+- **실측 A/B 개선 결과 (Linux x86-64, `v0.5.4` 대비 `hyperfine 2.0` 8쌍 중앙값)**:
+  - `engine-diff-data`: 실측 Wall-clock **-68.1% (3.13×)**, CPU instructions **-58.9% (2.43×)**, Peak RSS **-66.6%** (`95.5 → 31.9 MiB`)
+  - `pack-html` / `holdout-v041-pack`: 실측 Wall-clock **-20.3% / -19.8% (1.25×)**, CPU instructions **-53.2% / -53.9% (2.14–2.17×)**, Peak RSS **-45.4% / -43.1%**
+  - `rust-scip-build` / `holdout-v041-build`: 실측 Wall-clock **-18.7% / -14.7% (1.17–1.23×)**, CPU instructions **-42.3% / -40.8% (1.69–1.73×)**, Peak RSS **-2.6% / -0.3%**
+
 ## v0.5.4 (2026-12-22)
 
 대규모 Perforce C/C++ 실사용에서 확인된 설치 직후 `EACCES`, `bwrap` 외부 P4 심볼릭 링크 차단 오류, `--report` 방향 혼동·기존 결과 덮어쓰기, 축소 CDB 기반 가짜 삭제 delta를 근본 해결하고, 실행 노드 사전 점검(`plan --check-execution`), 외부 링크 전수 JSONL 내보내기(`plan --external-links-out`), 전역 문맥 보존 스코프 `triage`, 기준본 단독 검증(`run --baseline-only`→`--resume`) 및 `gate` 버전·브리지 보고서 동기화를 추가한 패치 릴리스(`A01–A04`, `B01`, `B03-1`, `E01`, `E04-1`, `F01`). `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`) 호환성은 모두 유지한다.
