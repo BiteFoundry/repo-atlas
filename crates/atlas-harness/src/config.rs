@@ -766,13 +766,16 @@ pub struct ConfigDiagnostic {
 }
 
 // Resolve existing ancestors too when the output directory has yet to be created.
-fn normalized(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalized(path: &Path) -> Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         if part == std::path::Component::ParentDir {
             resolved.pop();
         } else {
             resolved.push(part);
+            if matches!(part, std::path::Component::Prefix(_)) {
+                continue;
+            }
             match resolved.canonicalize() {
                 Ok(real) => resolved = real,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

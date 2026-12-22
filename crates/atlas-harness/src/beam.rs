@@ -196,8 +196,10 @@ struct Stack {
 }
 
 fn score(p: &Passed, objective: Objective) -> f64 {
-    p.evidence
-        .workloads
+    score_workloads(&p.evidence.workloads, objective)
+}
+pub fn score_workloads(workloads: &serde_json::Value, objective: Objective) -> f64 {
+    workloads
         .as_array()
         .into_iter()
         .flatten()

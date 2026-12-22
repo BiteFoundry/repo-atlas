@@ -329,7 +329,43 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Run(mut args) => {
-            if let Some(cfg) = args.load_config(matches.subcommand_matches("run").unwrap())? {
+            let m = matches.subcommand_matches("run").unwrap();
+            if let Some(file) = &args.config {
+                let text = read(file)?;
+                if config::version(&text)? == 2 {
+                    let mut cfg = config::load_v2(&text, &args.repo, args.vcs, Some(m))?;
+                    let explicit =
+                        |name| m.value_source(name) == Some(clap::parser::ValueSource::CommandLine);
+                    if explicit("limit") {
+                        cfg.rsi.candidates_per_round = args.queue.limit;
+                    }
+                    if explicit("max_attempts") {
+                        cfg.rsi.max_attempts = args.max_attempts;
+                    }
+                    for id in [
+                        "build_cmd",
+                        "build_dir",
+                        "compile_commands",
+                        "target_dir",
+                        "test_cmd",
+                        "extra_check",
+                        "atlas_cmd",
+                    ] {
+                        anyhow::ensure!(
+                            !explicit(id),
+                            "remove --{} for version = 2",
+                            id.replace('_', "-")
+                        );
+                    }
+                    cfg.workspace
+                        .readonly
+                        .extend(args.readonly_prefix.iter().cloned());
+                    args.queue.mode = Mode::Perf;
+                    args.queue.limit = cfg.rsi.candidates_per_round;
+                    return workspace::run_v2(args, cfg);
+                }
+            }
+            if let Some(cfg) = args.load_config(m)? {
                 return ratchet::run_rsi(args, cfg);
             }
             ratchet::run(args)
@@ -340,42 +376,8 @@ fn main() -> anyhow::Result<()> {
             vcs,
             format,
             full,
-        } => {
-            let _ = (format, full);
-            let text = read(&config)?;
-            if config::version(&text)? == 2 {
-                config::load_v2(&text, &path, vcs, None)?;
-            } else {
-                anyhow::ensure!(vcs != VcsArg::P4, "--vcs p4 requires version = 2");
-            }
-            anyhow::bail!("plan not yet implemented (Wave 2)")
-        }
-        Cmd::Report {
-            path,
-            run,
-            format: ReportFormat::Json,
-        } => {
-            let file = if path.is_dir() {
-                path.join(".atlas-harness/log.jsonl")
-            } else {
-                path
-            };
-            let mut rows = report::rows(&read(&file)?);
-            if let Some(id) = run.or_else(|| report::last_run(&rows).map(str::to_owned)) {
-                rows.retain(|r| r["run"] == id);
-            }
-            anyhow::ensure!(!rows.is_empty(), "no matching run");
-            println!("{}", serde_json::to_string_pretty(&rows)?);
-            Ok(())
-        }
-        Cmd::Report {
-            path,
-            run,
-            format: ReportFormat::Md,
-        } => {
-            print!("{}", report::report(&path, run.as_deref())?);
-            Ok(())
-        }
+        } => workspace::run_plan(&path, &config, vcs, format, full),
+        Cmd::Report { path, run, format } => report::show(&path, run.as_deref(), format),
     }
 }
 

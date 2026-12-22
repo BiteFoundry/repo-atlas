@@ -1,9 +1,30 @@
+//! Version 2 RSI. Candidates work on copies. Only the host can advance current.json.
 use crate::{
-    baseline::Manifest, cdb_remap::CandidateIdentity, config::ConfigV2, patch::PatchStats,
+    PlanFormat, RunArgs, agent,
+    baseline::{self, Manifest},
+    cdb_remap::{self, CandidateIdentity, Coverage, RemapPaths},
+    config::{self, CmdSpec, ConfigV2, OracleV2, Sandbox, VcsArg, WorkloadV2},
+    context, cpp, export, gate, load_atlas,
+    measure::{self, MeasureTimeMetric, WorkloadBench},
+    p4::P4Client,
+    patch::{self, PatchStats, Tree},
+    report,
+    sandbox::{self, Invocation, Mount, RunOutput, Stage},
+    test_runner::{self, TestOutcome, TestReport},
+    triage::{self, Candidate},
 };
-use anyhow::Result;
+use anyhow::{Context, Error, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,32 +74,2176 @@ pub struct FrozenSource {
     pub unified_diff: Vec<u8>,
     pub stats: PatchStats,
 }
+
+fn discover(cfg: &ConfigV2, path: &Path, vcs: VcsArg) -> Result<(PathBuf, Option<P4Client>)> {
+    let path = path.canonicalize()?;
+    let client = if cfg.vcs.baseline == config::Baseline::Have {
+        Some(P4Client::connect(&path).context("P4 client not found")?)
+    } else {
+        None
+    };
+    config::resolve_vcs(
+        vcs,
+        Some(&cfg.vcs),
+        path.ancestors().any(|d| d.join(".git").exists()),
+        client.is_some(),
+    )?;
+    let root = client
+        .as_ref()
+        .map(|c| &c.active_root)
+        .or(cfg.vcs.prepared_dir.as_ref())
+        .context("missing prepared_dir")?
+        .canonicalize()?;
+    if let Some(d) = cfg.diagnostics(&root)?.into_iter().next() {
+        bail!("{}: {}", d.field, d.fix);
+    }
+    Ok((root, client))
+}
+
+pub(crate) fn run_plan(
+    path: &Path,
+    file: &Path,
+    vcs: VcsArg,
+    format: PlanFormat,
+    full: bool,
+) -> Result<()> {
+    let text = crate::read(file)?;
+    let show = |v: Value| -> Result<()> {
+        match format {
+            PlanFormat::Json => println!("{}", serde_json::to_string_pretty(&v)?),
+            PlanFormat::Text => {
+                for (k, x) in v.as_object().unwrap() {
+                    println!("{k} = {x}");
+                }
+            }
+        }
+        Ok(())
+    };
+    let mut errors = match toml::from_str::<ConfigV2>(&text) {
+        Ok(cfg) => {
+            let mut errors = cfg.diagnostics(path)?;
+            if let Some(p) = &cfg.vcs.prepared_dir
+                && !p.is_dir()
+            {
+                errors.push(config::ConfigDiagnostic {
+                    field: "vcs.prepared_dir".into(),
+                    fix: "select an existing prepared directory".into(),
+                });
+            }
+            if cfg.cpp.cdb_cmd.is_none()
+                && cfg
+                    .cpp
+                    .compile_commands
+                    .as_ref()
+                    .is_some_and(|p| !p.is_file())
+            {
+                errors.push(config::ConfigDiagnostic {
+                    field: "cpp.compile_commands".into(),
+                    fix: "supply an existing file or cpp.cdb_cmd".into(),
+                });
+            }
+            errors
+        }
+        Err(e) => vec![config::ConfigDiagnostic {
+            field: "config".into(),
+            fix: format!("correct TOML: {e}"),
+        }],
+    };
+    if vcs == VcsArg::Git {
+        errors.push(config::ConfigDiagnostic {
+            field: "--vcs".into(),
+            fix: "use auto or p4 for version = 2".into(),
+        });
+    }
+    if !errors.is_empty() {
+        show(json!({"diagnostics":errors}))?;
+        bail!("invalid configuration");
+    }
+    ensure!(config::version(&text)? == 2, "plan requires version = 2");
+    let cfg = config::load_v2(&text, path, vcs, None)?;
+    let (root, client) = match discover(&cfg, path, vcs) {
+        Ok(v) => v,
+        Err(e) => {
+            show(
+                json!({"diagnostics":[config::ConfigDiagnostic{field:"workspace".into(),fix:format!("{e:#}")}]}),
+            )?;
+            return Err(e);
+        }
+    };
+    let m = baseline::inspect(&cfg, client.as_ref(), full)?;
+    show(json!({
+        "activeRoot":root,"analysisRoot":root.join(&cfg.workspace.source_subdir),
+        "view":client.as_ref().map(|c|&c.view),"sandbox":cfg.execution.sandbox,"p4Verified":m.p4_verified,
+        "unopenedChanges":{"status":if full{"checked"}else{"unknown"},"scope":cfg.workspace.source_subdir,
+            "cost":"--full scans have, files, fstat and reconcile -n for the analysis tree","hash":m.reconcile_hash},
+        "baseline":m,"rsi":cfg.rsi,"output":cfg.output,"diagnostics":errors
+    }))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn sha(data: &[u8]) -> String {
+    hex(&Sha256::digest(data))
+}
+fn digest(path: &Path) -> Result<String> {
+    Ok(sha(
+        &fs::read(path).with_context(|| path.display().to_string())?
+    ))
+}
+fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    Ok(serde_json::from_str(&crate::read(path)?)?)
+}
+fn save(path: &Path, v: &impl Serialize) -> Result<()> {
+    export::atomic(path, &serde_json::to_vec_pretty(v)?)
+}
+fn string(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+fn simple(name: &str) -> bool {
+    Path::new(name).file_name().is_some_and(|n| n == name) && !name.contains(['\\', '/'])
+}
+
+// Keep links and directories in the comparison, but only diff regular files.
+#[derive(Default)]
+struct TreeData {
+    shape: BTreeMap<String, (String, u32)>,
+    files: Tree,
+}
+impl TreeData {
+    fn read(root: &Path) -> Result<Self> {
+        let mut t = Self::default();
+        let mut dirs = vec![root.to_owned()];
+        ensure!(
+            root.symlink_metadata()?.is_dir(),
+            "invalid tree {}",
+            root.display()
+        );
+        while let Some(d) = dirs.pop() {
+            for e in fs::read_dir(d)? {
+                let p = e?.path();
+                let name = p
+                    .strip_prefix(root)?
+                    .to_str()
+                    .context("invalid filename")?
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                let meta = p.symlink_metadata()?;
+                let bits = 0;
+                #[cfg(unix)]
+                let mut bits = bits;
+                let kind = if meta.is_dir() {
+                    dirs.push(p.clone());
+                    "dir".into()
+                } else if meta.is_symlink() {
+                    format!(
+                        "link:{}",
+                        fs::read_link(&p)?.to_str().context("invalid link")?
+                    )
+                } else {
+                    ensure!(meta.is_file(), "unexpected type {name}");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        bits = meta.mode() & 0o111;
+                    }
+                    t.files.insert(name.clone(), fs::read(&p)?);
+                    "file".into()
+                };
+                t.shape.insert(name, (kind, bits));
+            }
+        }
+        Ok(t)
+    }
+    fn seal_dirs(&self, root: &Path) -> Result<()> {
+        #[cfg(unix)]
+        for (name, (kind, _)) in self.shape.iter().rev() {
+            if kind == "dir" {
+                permissions(&root.join(name), 0o555)?;
+            }
+        }
+        permissions(root, 0o555)
+    }
+    fn hash(&self) -> Result<String> {
+        let mut h = Sha256::new();
+        h.update(serde_json::to_vec(&self.shape)?);
+        for bytes in self.files.values() {
+            h.update(Sha256::digest(bytes));
+        }
+        Ok(hex(&h.finalize()))
+    }
+    fn write(&self, root: &Path, editable: impl Fn(&str) -> bool) -> Result<()> {
+        fs::create_dir(root)?;
+        for (name, (kind, exec)) in &self.shape {
+            let p = root.join(name);
+            if kind == "dir" {
+                fs::create_dir(p)?;
+            } else if let Some(target) = kind.strip_prefix("link:") {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, p)?;
+                #[cfg(windows)]
+                if self
+                    .shape
+                    .get(&crate::p4::slash(&string(
+                        crate::beam::lex_norm(&p.parent().unwrap().join(target))
+                            .strip_prefix(root)?,
+                    )))
+                    .is_some_and(|(kind, _)| kind == "dir")
+                {
+                    std::os::windows::fs::symlink_dir(target, p)?;
+                } else {
+                    std::os::windows::fs::symlink_file(target, p)?;
+                }
+            } else {
+                fs::write(&p, &self.files[name])?;
+                permissions(&p, if editable(name) { 0o644 } else { 0o444 } | exec)?;
+            }
+        }
+        Ok(())
+    }
+}
+fn permissions(path: &Path, mode: u32) -> Result<()> {
+    let mut p = path.metadata()?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.set_mode(mode);
+    }
+    #[cfg(windows)]
+    p.set_readonly(mode & 0o200 == 0);
+    Ok(fs::set_permissions(path, p)?)
+}
+
+fn editable<'a>(cfg: &ConfigV2, m: &'a Manifest) -> BTreeMap<&'a str, &'a str> {
+    m.files
+        .iter()
+        .filter_map(|f| {
+            let a = f.analysis_rel.as_deref()?;
+            let matches = |s: &String| triage::matches_readonly_prefix(a, s);
+            (cfg.workspace.editable.iter().any(matches)
+                && !m.effective_readonly.iter().any(matches)
+                && !m.symlinks.contains_key(&f.workspace_rel))
+            .then_some((f.workspace_rel.as_str(), a))
+        })
+        .collect()
+}
+
 impl FsWorkspace {
-    pub fn prepare_candidate(
-        &self,
-        _parent: &Current,
-        _slot_id: &str,
-        _attempt: u32,
-    ) -> Result<Slot> {
-        anyhow::bail!("not yet implemented (Wave 2)")
+    fn private(&self) -> PathBuf {
+        self.run_dir.join("private")
+    }
+    fn snapshot(&self, parent: &Current) -> PathBuf {
+        self.private()
+            .join("snapshots")
+            .join(parent.chain.last().unwrap())
+    }
+    fn id(&self) -> &str {
+        self.run_dir.file_name().unwrap().to_str().unwrap()
+    }
+    fn control(&self) -> PathBuf {
+        self.private().join(format!(
+            "control-bin/repo-atlas{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+    }
+    fn slot(&self, id: &str, attempt: u32) -> Result<Slot> {
+        ensure!(simple(id), "invalid slot");
+        let work = self.run_dir.join("work").join(id);
+        let host = self.private().join("work-host").join(id);
+        for p in [&work, &host] {
+            ensure!(config::normalized(p)? == *p, "slot path escapes run");
+            fs::create_dir(p)?;
+        }
+        Ok(Slot {
+            work,
+            host,
+            attempt,
+            tainted: false,
+        })
+    }
+    pub fn prepare_candidate(&self, parent: &Current, slot_id: &str, attempt: u32) -> Result<Slot> {
+        let slot = self.slot(slot_id, attempt)?;
+        let m = load(&self.private().join("baseline.json"))?;
+        let allowed = editable(&self.config, &m);
+        TreeData::read(&self.snapshot(parent).join("src"))?
+            .write(&slot.work.join("src"), |p| allowed.contains_key(p))?;
+        Ok(slot)
     }
     pub fn collect_and_freeze(
         &self,
-        _parent: &Current,
-        _slot: &Slot,
-        _baseline: &Manifest,
+        parent: &Current,
+        slot: &Slot,
+        baseline: &Manifest,
     ) -> Result<FrozenSource> {
-        anyhow::bail!("not yet implemented (Wave 2)")
+        self.freeze(parent, slot, baseline, false)
     }
-    pub fn promote(
+    fn freeze(
         &self,
-        _parent: &Current,
-        _slot: &Slot,
-        _identity: &CandidateIdentity,
-    ) -> Result<Current> {
-        anyhow::bail!("not yet implemented (Wave 2)")
+        parent: &Current,
+        slot: &Slot,
+        m: &Manifest,
+        is_macro: bool,
+    ) -> Result<FrozenSource> {
+        let mut base = TreeData::read(&self.snapshot(parent).join("src"))?;
+        let edited = TreeData::read(&slot.work.join("src"))?;
+        ensure!(
+            base.shape == edited.shape,
+            "creation, deletion, link, type or executable bit changed"
+        );
+        let allowed = editable(&self.config, m);
+        let mut changed_files = Vec::new();
+        for (name, bytes) in &edited.files {
+            let old = &base.files[name];
+            if old != bytes {
+                ensure!(
+                    !bytes.contains(&0) && !old.contains(&0),
+                    "binary edit {name}"
+                );
+                changed_files.push(
+                    allowed
+                        .get(name.as_str())
+                        .with_context(|| format!("read-only edit {name}"))?
+                        .to_string(),
+                );
+            }
+        }
+        ensure!(!changed_files.is_empty(), "no changes");
+        let (unified_diff, stats) = patch::diff_trees(&base.files, &edited.files)?;
+        if let Some(limit) = self
+            .config
+            .gate
+            .complexity
+            .as_ref()
+            .and_then(|c| c.loc_limit(is_macro))
+        {
+            ensure!(
+                stats.added + stats.deleted <= limit,
+                "max_changed_loc exceeded"
+            );
+        }
+        base.files = edited.files;
+        base.write(&slot.src(), |_| false)?;
+        base.seal_dirs(&slot.src())?;
+        Ok(FrozenSource {
+            source_sha256: base.hash()?,
+            changed_files,
+            unified_diff,
+            stats,
+        })
     }
-    pub fn discard(&self, _slot: &Slot) -> Result<()> {
-        anyhow::bail!("not yet implemented (Wave 2)")
+    pub fn discard(&self, slot: &Slot) -> Result<()> {
+        for (path, dir) in [(&slot.host, "private/work-host"), (&slot.work, "work")] {
+            ensure!(
+                path.parent() == Some(self.run_dir.join(dir).as_path()),
+                "foreign slot"
+            );
+            remove_tree(path)?;
+        }
+        Ok(())
+    }
+}
+
+fn remove_tree(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if root.symlink_metadata()?.is_dir() {
+        let mut dirs = vec![root.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            permissions(&dir, 0o755)?;
+            for entry in fs::read_dir(dir)? {
+                let e = entry?;
+                if e.file_type()?.is_dir() {
+                    dirs.push(e.path());
+                }
+            }
+        }
+    }
+    Ok(fs::remove_dir_all(root)?)
+}
+impl Slot {
+    fn attempt(&self) -> PathBuf {
+        self.host.join(format!("attempt-{}", self.attempt))
+    }
+    fn reports(&self) -> PathBuf {
+        self.work.join(format!("reports/attempt-{}", self.attempt))
+    }
+    fn src(&self) -> PathBuf {
+        self.work.join(if self.attempt == 0 {
+            "src"
+        } else {
+            "frozen-src"
+        })
+    }
+    fn bin(&self) -> PathBuf {
+        self.work.join(if self.attempt == 0 {
+            "release-bin"
+        } else {
+            "frozen-bin/app"
+        })
+    }
+    fn cdb(&self) -> PathBuf {
+        if self.attempt == 0 {
+            &self.work
+        } else {
+            &self.host
+        }
+        .join("cdb")
+    }
+    fn init(&self) -> Result<()> {
+        for d in [
+            self.attempt(),
+            self.reports(),
+            self.work.join("tmp"),
+            self.work.join("build"),
+            self.work.join("gen"),
+            self.work.join("frozen-bin"),
+        ] {
+            fs::create_dir_all(d)?;
+        }
+        Ok(())
+    }
+    fn vars(&self) -> Vars {
+        BTreeMap::from([
+            ("workspace", self.src()),
+            ("build_dir", self.work.join("build")),
+            ("tmp", self.work.join("tmp")),
+            ("gen_dir", self.work.join("gen")),
+            ("cdb", self.cdb()),
+            ("reports", self.reports()),
+            ("cdb_out", self.reports().join("raw-cdb.json")),
+            ("test_report", self.reports().join("tests.json")),
+            ("bin", self.bin()),
+        ])
+    }
+}
+type Vars = BTreeMap<&'static str, PathBuf>;
+fn render(s: &str, vars: &Vars) -> String {
+    vars.iter().fold(s.to_owned(), |s, (k, v)| {
+        s.replace(&format!("{{{k}}}"), &string(v))
+    })
+}
+fn bind(inv: &mut Invocation, src: &Path, dest: &Path, writable: bool) {
+    inv.mounts.push(Mount {
+        source: src.into(),
+        target: dest.into(),
+        writable,
+    });
+}
+fn invoke(cfg: &ConfigV2, stage: Stage, cmd: &CmdSpec, v: &Vars) -> Result<Invocation> {
+    let cwd = v["workspace"].join(render(cmd.cwd().unwrap_or(&cfg.execution.cwd), v));
+    let mut inv = Invocation {
+        cwd,
+        argv: cmd.argv().iter().map(|a| render(a, v)).collect(),
+        env: ["TMPDIR", "TEMP", "TMP"]
+            .map(|k| (k.into(), string(&v["tmp"])))
+            .into(),
+        stage,
+        mounts: vec![],
+        stdin: vec![],
+    };
+    for key in [
+        "workspace",
+        "gen_dir",
+        "cdb",
+        "build_dir",
+        "bin",
+        "corpus",
+        "tmp",
+        "reports",
+    ] {
+        let Some(p) = v.get(key) else { continue };
+        let writable = match key {
+            "workspace" => matches!(inv.stage, Stage::Agent),
+            "gen_dir" => matches!(inv.stage, Stage::Generate),
+            "build_dir" => matches!(inv.stage, Stage::Build),
+            "reports" | "tmp" => true,
+            _ => false,
+        };
+        if matches!(inv.stage, Stage::Agent) && !matches!(key, "workspace" | "tmp") {
+            continue;
+        }
+        if matches!(inv.stage, Stage::Generate) && !matches!(key, "workspace" | "gen_dir" | "tmp") {
+            continue;
+        }
+        if key == "bin" && v.contains_key("after_bin") {
+            continue;
+        }
+        if p.exists() {
+            bind(&mut inv, p, p, writable);
+        }
+    }
+    if let Some(prog) = inv.argv.first().map(PathBuf::from)
+        && prog.is_absolute()
+        && prog.is_file()
+        && !inv.mounts.iter().any(|m| prog.starts_with(&m.target))
+    {
+        bind(&mut inv, &prog, &prog, false);
+    }
+    Ok(inv)
+}
+fn execute(cfg: &ConfigV2, inv: &Invocation) -> Result<RunOutput> {
+    let out = sandbox::run(&cfg.execution, inv)?;
+    ensure!(!out.timed_out, "{:?} timed out", inv.stage);
+    ensure!(
+        out.exit_code == Some(0),
+        "{:?} failed {:?}: {}",
+        inv.stage,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out)
+}
+impl FsWorkspace {
+    fn generate(&self, s: &Slot) -> Result<String> {
+        let cfg = &self.config;
+        let v = s.vars();
+        if let Some(cmd) = &cfg.cpp.gen_cmd {
+            execute(cfg, &invoke(cfg, Stage::Generate, cmd, &v)?)?;
+        }
+        let mut paths = RemapPaths {
+            original_root: self.original_root.clone(),
+            workspace: s.src(),
+            gen_dir: v["gen_dir"].clone(),
+            input: v["cdb_out"].clone(),
+            cdb_dir: s.cdb(),
+        };
+        let generated = TreeData::read(&paths.gen_dir)?;
+        ensure!(
+            generated
+                .shape
+                .values()
+                .all(|(k, _)| !k.starts_with("link:")),
+            "generated symlink"
+        );
+        let mut headers = Vec::new();
+        for path in generated.files.keys() {
+            let p = paths.gen_dir.join(path);
+            permissions(&p, 0o444)?;
+            headers.push(p);
+        }
+        generated.seal_dirs(&paths.gen_dir)?;
+        for p in &cfg.workspace.static_generated_inputs {
+            let dir = s.src().join(p);
+            if dir.is_dir() {
+                headers.extend(TreeData::read(&dir)?.files.keys().map(|n| dir.join(n)));
+            } else {
+                headers.push(dir);
+            }
+        }
+        cdb_remap::check_generated(&paths, &headers)?;
+        if let Some(cmd) = &cfg.cpp.cdb_cmd {
+            measure::clear_output(&paths.input).map_err(Error::msg)?;
+            execute(cfg, &invoke(cfg, Stage::Cdb, cmd, &v)?)?;
+        } else {
+            paths.input = cfg.cpp.compile_commands.clone().context("missing CDB")?;
+        }
+        cdb_remap::remap(cfg, &paths)
+    }
+    fn build(&self, s: &Slot) -> Result<()> {
+        let cfg = &self.config;
+        let v = s.vars();
+        let bin = PathBuf::from(
+            render(&cfg.execution.release_bin, &v).replace('/', std::path::MAIN_SEPARATOR_STR),
+        );
+        ensure!(
+            bin.starts_with(&v["build_dir"]) && !bin.try_exists()?,
+            "release_bin must be fresh under build_dir"
+        );
+        execute(
+            cfg,
+            &invoke(cfg, Stage::Build, cfg.execution.build.as_ref().unwrap(), &v)?,
+        )?;
+        ensure!(
+            bin.symlink_metadata()?.is_file()
+                && bin
+                    .canonicalize()?
+                    .starts_with(v["build_dir"].canonicalize()?),
+            "invalid release_bin"
+        );
+        fs::copy(bin, s.bin())?;
+        permissions(&s.bin(), 0o555)
+    }
+    fn tests(&self, s: &Slot) -> Result<TestReport> {
+        let cfg = &self.config;
+        let v = s.vars();
+        if let Some(cmd) = &cfg.execution.extra_check {
+            execute(cfg, &invoke(cfg, Stage::Test, cmd, &v)?)?;
+        }
+        let inv = invoke(cfg, Stage::Test, cfg.execution.test.as_ref().unwrap(), &v)?;
+        match test_runner::run(&cfg.execution, &inv, &v["test_report"])? {
+            TestOutcome::Completed(t) => Ok(t),
+            TestOutcome::RunnerError(e) => bail!("{e}"),
+        }
+    }
+    fn index(&self, s: &Slot, id: &str, parent: Option<&Path>) -> Result<(PathBuf, Coverage)> {
+        let mut c = Command::new(self.control());
+        let cfg = &self.config.cpp;
+        let src = s.src().join(&self.config.workspace.source_subdir);
+        let v = s.vars();
+        let out;
+        let report;
+        if let Some(base) = parent {
+            out = s.attempt().join("delta.json");
+            report = s.attempt().join("update-report.json");
+            c.arg("update")
+                .arg(base.join("base.json"))
+                .arg(src)
+                .arg("--changed-files-json")
+                .arg(s.attempt().join("changed-files.json"));
+        } else {
+            out = s.attempt().join("build.json");
+            report = s.host.join("build-report.json");
+            c.arg("build")
+                .arg(src)
+                .args(["--lang", "cpp", "--snapshot-id", id]);
+        }
+        c.current_dir(&s.host)
+            .args(["--no-git", "--no-cmake", "--compile-commands"])
+            .arg(s.cdb().join("compile_commands.json"))
+            .arg("--cache-dir")
+            .arg(s.host.join("atlas-cache"))
+            .arg("--report")
+            .arg(&report)
+            .arg("--out")
+            .arg(&out)
+            .arg("--symlinks")
+            .arg(if cfg.symlinks == config::Symlinks::Keep {
+                "keep"
+            } else {
+                "resolve"
+            });
+        if cfg.no_ir {
+            c.arg("--no-ir");
+        }
+        for (flag, values) in [
+            ("--include-root", &cfg.include_roots),
+            ("--path-map", &cfg.path_map),
+        ] {
+            for x in values {
+                c.arg(flag).arg(render(x, &v));
+            }
+        }
+        gate::run(&mut c).map_err(Error::msg)?;
+        Ok((out, load(&report)?))
+    }
+}
+
+struct Bench<'a> {
+    fs: &'a FsWorkspace,
+    slot: &'a Slot,
+    before: PathBuf,
+    corpus: &'a Path,
+    clock: Option<&'a Clock>,
+}
+impl Bench<'_> {
+    fn trial(
+        &self,
+        w: &WorkloadV2,
+        after: bool,
+        seq: usize,
+        metric: Option<MeasureTimeMetric>,
+    ) -> Result<Option<measure::RunMetrics>> {
+        if let Some(clock) = self.clock {
+            clock.check(self.fs)?;
+        }
+        let cfg = &self.fs.config;
+        let s = self.slot;
+        let dir = s.reports().join(format!("trial-{}-{seq}", w.name));
+        fs::create_dir(&dir)?;
+        let mut v = s.vars();
+        let golden = self
+            .fs
+            .private()
+            .join("baseline")
+            .join(format!("{}.out", w.name));
+        let mut mounts = Vec::new();
+        for (key, path, alias) in [
+            ("before_bin", self.before.clone(), "/bench/before-bin"),
+            ("after_bin", s.bin(), "/bench/after-bin"),
+        ] {
+            let target = if cfg.execution.sandbox == Sandbox::Bwrap {
+                PathBuf::from(alias)
+            } else {
+                path.clone()
+            };
+            v.insert(key, target.clone());
+            if !mounts.iter().any(|m: &Mount| m.target == target) {
+                mounts.push(Mount {
+                    source: path,
+                    target,
+                    writable: false,
+                });
+            }
+        }
+        v.extend([
+            (
+                "bin",
+                v[if after { "after_bin" } else { "before_bin" }].clone(),
+            ),
+            ("corpus", self.corpus.into()),
+            ("reports", dir.clone()),
+            ("out", dir.join("out")),
+            ("actual", dir.join("out")),
+            ("expected", golden.clone()),
+        ]);
+        let argv: Vec<_> = measure::parse_direct_cmd(&w.cmd)
+            .map_err(Error::msg)?
+            .iter()
+            .map(|x| render(x, &v))
+            .collect();
+        let json = dir.join("argv.json");
+        let metrics = dir.join("metrics.json");
+        let run = |stage, cmd: &CmdSpec| -> Result<RunOutput> {
+            let compare = matches!(stage, Stage::Compare);
+            let mut inv = invoke(cfg, stage, cmd, &v)?;
+            if cmd.cwd().is_none()
+                && let Some(cwd) = &w.cwd
+            {
+                inv.cwd = v["workspace"].join(render(cwd, &v));
+            }
+            for a in &mut inv.argv {
+                *a = measure::render_workload(a, &w.name, &argv, &json, &metrics);
+            }
+            for m in &mounts {
+                bind(&mut inv, &m.source, &m.target, false);
+            }
+            if compare {
+                bind(&mut inv, &golden, &golden, false);
+            }
+            execute(cfg, &inv)
+        };
+        let out = &v["out"];
+        if seq == 0 {
+            let result = run(Stage::Measure, &CmdSpec::Args(argv.clone()))?;
+            let bytes = if w.oracle == OracleV2::StdoutEqual {
+                result.stdout
+            } else {
+                ensure!(out.symlink_metadata()?.is_file(), "invalid oracle output");
+                fs::read(out)?
+            };
+            if metric.is_none() {
+                export::atomic(&golden, &bytes)?;
+            } else if w.oracle == OracleV2::Custom {
+                ensure!(
+                    measure::run_custom_comparator(&s.src(), w, |cmd| run(Stage::Compare, cmd))?,
+                    "custom oracle failed"
+                );
+            } else {
+                measure::compare_oracle_bytes(&w.name, &fs::read(golden)?, &bytes)
+                    .map_err(Error::msg)?;
+            }
+            return Ok(None);
+        }
+        measure::write_workload_argv_json(&json, &argv)?;
+        let rss = cfg.rsi.objective != config::Objective::Runtime;
+        let output = (w.oracle != OracleV2::StdoutEqual).then_some(out.as_path());
+        let m = if let Some(cmd) = &cfg.execution.benchmark {
+            measure::run_custom_measure_trial(&metrics, output, metric, rss, || {
+                run(Stage::Measure, cmd)
+            })?
+        } else {
+            let cmd = CmdSpec::Args(
+                [
+                    "hyperfine",
+                    "--runs",
+                    "1",
+                    "--shell=none",
+                    "--metrics",
+                    if cfg!(windows) {
+                        "time_wall_clock"
+                    } else {
+                        "time_wall_clock,memory_peak_resident"
+                    },
+                    "--export-json",
+                    "{measure_out}",
+                    "{workload_cmd}",
+                ]
+                .map(str::to_owned)
+                .into(),
+            );
+            measure::run_hyperfine_trial(&metrics, output, metric, rss, || {
+                run(Stage::Measure, &cmd)
+            })?
+        };
+        Ok(Some(m))
+    }
+    fn measure(&self, initial: bool) -> Result<Vec<WorkloadBench>> {
+        let cfg = &self.fs.config;
+        let file = self.fs.private().join("baseline/metrics.json");
+        let mut locks: BTreeMap<String, bool> = if initial {
+            BTreeMap::new()
+        } else {
+            load(&file)?
+        };
+        let requested = if cfg.gate.time_metric == config::TimeMetric::Wall {
+            MeasureTimeMetric::Wall
+        } else {
+            MeasureTimeMetric::Instructions
+        };
+        let (obj, t) = gate::thresholds(cfg.rsi.objective, &cfg.gate);
+        let mut train = Vec::new();
+        let mut hold = Vec::new();
+        for w in &cfg.workloads {
+            if initial {
+                self.trial(w, true, 0, None)?;
+                let m = self.trial(w, true, 1, None)?.unwrap();
+                locks.insert(
+                    w.name.clone(),
+                    measure::locked_metric(requested, m)? == MeasureTimeMetric::Instructions,
+                );
+                continue;
+            }
+            let lock = if locks[&w.name] {
+                MeasureTimeMetric::Instructions
+            } else {
+                MeasureTimeMetric::Wall
+            };
+            self.trial(w, true, 0, Some(lock))?;
+            let mut seq = 0;
+            let b = measure::measure_pairs(
+                &w.name,
+                lock,
+                cfg.gate.ab_pairs,
+                obj != measure::MeasureObjective::Runtime,
+                |after| {
+                    seq += 1;
+                    self.trial(w, after, seq, Some(lock))
+                        .map(Option::unwrap)
+                        .map_err(|e| format!("{e:#}"))
+                },
+            )
+            .map_err(Error::msg)?;
+            if w.holdout {
+                hold.push(b);
+            } else {
+                train.push(b);
+            }
+        }
+        if initial {
+            save(&file, &locks)?;
+        } else {
+            measure::pareto_verdict(obj, &t, &train).map_err(Error::msg)?;
+            measure::check_regressions(obj, &t, &hold)
+                .map_err(Error::msg)
+                .context("holdout check failed")?;
+        }
+        train.extend(hold);
+        Ok(train)
+    }
+}
+
+fn tree_hash(dir: &Path) -> Result<String> {
+    TreeData::read(dir)?.hash()
+}
+fn tuple(dir: &Path) -> Result<Value> {
+    Ok(
+        json!({"source":tree_hash(&dir.join("src"))?,"gen":tree_hash(&dir.join("gen"))?,"cdb":tree_hash(&dir.join("cdb"))?,
+        "binary":digest(&dir.join("release-bin"))?,"atlas":digest(&dir.join("base.json"))?,"coverage":digest(&dir.join("coverage.json"))?,"tests":digest(&dir.join("tests.json"))?}),
+    )
+}
+fn program(name: &Path) -> Result<PathBuf> {
+    if name.is_file() {
+        return Ok(name.canonicalize()?);
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .flat_map(|d| {
+            [
+                d.join(name),
+                d.join(format!(
+                    "{}{}",
+                    name.display(),
+                    std::env::consts::EXE_SUFFIX
+                )),
+            ]
+        })
+        .find(|p| p.is_file())
+        .with_context(|| format!("program not found {}", name.display()))
+}
+impl FsWorkspace {
+    fn append(&self, v: &Value) -> Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.private().join("log.jsonl"))?;
+        writeln!(f, "{v}")?;
+        Ok(f.sync_all()?)
+    }
+    fn s0(&self) -> Slot {
+        Slot {
+            work: self.private().join("snapshots/s0"),
+            host: self.private().join("work-host/s0"),
+            attempt: 0,
+            tainted: false,
+        }
+    }
+    fn fingerprint(
+        &self,
+        a: &RunArgs,
+        m: &Manifest,
+        control: &Path,
+        corpus: &Path,
+    ) -> Result<Value> {
+        let cfg = &self.config;
+        let s = self.s0();
+        let v = s.vars();
+        let mut hashes = BTreeMap::from([
+            ("control_bin".into(), digest(control)?),
+            ("frozenControl".into(), digest(&self.control())?),
+            (
+                "golden".into(),
+                tree_hash(&self.private().join("baseline"))?,
+            ),
+        ]);
+        let mut validator = |key: String, cmd: &CmdSpec| -> Result<()> {
+            let inv = invoke(cfg, Stage::Compare, cmd, &v)?;
+            let exe = Path::new(inv.argv.first().context("empty validator")?);
+            let file = inv.cwd.join(exe);
+            let file = if file.is_file() {
+                file
+            } else if let Some(path) = cfg.execution.env.get("PATH") {
+                std::env::split_paths(path)
+                    .map(|d| d.join(exe))
+                    .find(|p| p.is_file())
+                    .context("validator missing on execution PATH")?
+            } else {
+                program(exe)?
+            };
+            hashes.insert(key, digest(&file)?);
+            Ok(())
+        };
+        validator("test".into(), cfg.execution.test.as_ref().unwrap())?;
+        if !cfg.workloads.is_empty() {
+            validator(
+                "benchmark".into(),
+                cfg.execution
+                    .benchmark
+                    .as_ref()
+                    .unwrap_or(&CmdSpec::Args(vec!["hyperfine".into()])),
+            )?;
+        }
+        for w in &cfg.workloads {
+            if w.oracle == OracleV2::Custom {
+                validator(
+                    format!("comparator.{}", w.name),
+                    w.comparator.as_ref().unwrap(),
+                )?;
+            }
+        }
+        let mut roles = BTreeMap::new();
+        for w in &cfg.workloads {
+            roles.insert(
+                w.name.clone(),
+                if w.holdout { "holdout" } else { "train" }.into(),
+            );
+            if w.oracle == OracleV2::Custom {
+                let version = measure::verify_custom_comparator_version(&s.src(), w, |cmd| {
+                    execute(cfg, &invoke(cfg, Stage::Compare, cmd, &v)?)
+                })?;
+                hashes.insert(format!("comparatorVersion.{}", w.name), version);
+            }
+        }
+        if let Some(cdb) = &cfg.cpp.compile_commands
+            && cfg.cpp.cdb_cmd.is_none()
+        {
+            hashes.insert("inputCdb".into(), digest(cdb)?);
+            hashes.insert(
+                "inputCdbAndRsp".into(),
+                cdb_remap::mapped_digest(
+                    cfg,
+                    &RemapPaths {
+                        original_root: self.original_root.clone(),
+                        workspace: s.src(),
+                        gen_dir: s.work.join("gen"),
+                        input: cdb.clone(),
+                        cdb_dir: s.cdb(),
+                    },
+                )?,
+            );
+        }
+        for (key, file) in [("atlas", &a.atlas), ("metrics", &a.queue.metrics)] {
+            if let Some(path) = file {
+                hashes.insert(key.into(), digest(path)?);
+            }
+        }
+        let settings = json!([
+            cfg,
+            self.original_root,
+            a.target,
+            a.agent_cmd,
+            format!("{:?}", a.agent),
+            a.model,
+            a.queue.exclude_prefix,
+            a.atlas,
+            a.queue.metrics,
+            corpus
+        ]);
+        Ok(serde_json::to_value(RunFingerprint {
+            s0_snapshot_id: baseline::s0_snapshot_id(m)?,
+            baseline_json_sha256: digest(&self.private().join("baseline.json"))?,
+            config_sha256: sha(&serde_json::to_vec(&settings)?),
+            cdb_and_rsp_sha256: tree_hash(&s.cdb())?,
+            generated_inputs_sha256: tree_hash(&s.work.join("gen"))?,
+            corpus_sha256: tree_hash(corpus)?,
+            workload_roles: roles,
+            validator_digests: hashes,
+        })?)
+    }
+    fn initialize(
+        &self,
+        a: &RunArgs,
+        client: Option<&P4Client>,
+        control: &Path,
+        corpus: &Path,
+    ) -> Result<()> {
+        let p = self.private();
+        let s = self.s0();
+        fs::create_dir_all(p.join("baseline"))?;
+        fs::create_dir_all(p.join("control-bin"))?;
+        fs::create_dir(self.run_dir.join("work"))?;
+        fs::copy(control, self.control())?;
+        permissions(&self.control(), 0o555)?;
+        let m = baseline::collect(&self.config, client, &s.src())?;
+        save(&p.join("baseline.json"), &m)?;
+        let tree = TreeData::read(&s.src())?;
+        for file in tree.files.keys() {
+            let path = s.src().join(file);
+            let mut perm = path.metadata()?.permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(path, perm)?;
+        }
+        tree.seal_dirs(&s.src())?;
+        drop(tree);
+        s.init()?;
+        self.generate(&s)?;
+        let (built, cov) = self.index(&s, &m.snapshot_id, None)?;
+        let base = load_atlas(a.atlas.as_deref().unwrap_or(&built))?;
+        ensure!(
+            base.snapshot
+                .as_ref()
+                .is_some_and(|v| v.id == m.snapshot_id),
+            "S0 snapshot.id mismatch"
+        );
+        save(&s.work.join("base.json"), &base)?;
+        save(&s.work.join("coverage.json"), &cov)?;
+        self.build(&s)?;
+        let tests = self.tests(&s)?;
+        save(&s.work.join("tests.json"), &tests)?;
+        save(&p.join("baseline/tests.json"), &tests)?;
+        Bench {
+            clock: None,
+            fs: self,
+            slot: &s,
+            before: s.bin(),
+            corpus,
+        }
+        .measure(true)?;
+        let meta = s.work.join("meta.json");
+        save(
+            &meta,
+            &json!({"snapshotId":m.snapshot_id,"tuple":tuple(&s.work)?}),
+        )?;
+        save(
+            &p.join("run_fingerprint.json"),
+            &self.fingerprint(a, &m, control, corpus)?,
+        )?;
+        save(&p.join("budget.json"), &Budget { elapsed_seconds: 0 })?;
+        self.append(&json!({"run":self.id(),"outcome":"baseline","snapshotId":m.snapshot_id}))?;
+        save(
+            &p.join("current.json"),
+            &Current {
+                snapshot_id: m.snapshot_id,
+                parent_id: None,
+                chain: vec!["s0".into()],
+                meta_sha256: digest(&meta)?,
+            },
+        )
+    }
+    // The chain is durable before appending the ledger. Resume can replay the last record.
+    pub fn promote(&self, parent: &Current, s: &Slot, id: &CandidateIdentity) -> Result<Current> {
+        let mut chain = parent.chain.clone();
+        let name = format!("s{}", chain.len());
+        let dir = self.private().join("snapshots").join(&name);
+        chain.push(name);
+        let tmp = dir.with_extension("tmp");
+        fs::create_dir(&tmp)?;
+        let mut cdb = TreeData::read(&s.cdb())?;
+        let mut hash = Sha256::new();
+        for data in cdb.files.values() {
+            hash.update(data);
+        }
+        ensure!(
+            hex(&hash.finalize()) == id.cdb_sha256,
+            "CDB changed after validation"
+        );
+        let replacements = [
+            (s.src(), dir.join("src")),
+            (s.work.join("gen"), dir.join("gen")),
+            (s.cdb(), dir.join("cdb")),
+        ];
+        for (name, data) in &mut cdb.files {
+            let mut text = String::from_utf8(std::mem::take(data))?;
+            for (old, new) in &replacements {
+                let escape = |p: &Path| {
+                    if name.ends_with(".json") {
+                        string(p).replace('\\', "\\\\")
+                    } else {
+                        string(p)
+                    }
+                };
+                let (from, to) = (escape(old), escape(new));
+                let mapped = text.replace(&from, &to);
+                ensure!(
+                    mapped.replace(&to, &from) == text,
+                    "non-reproducible CDB {name}"
+                );
+                text = mapped;
+            }
+            ensure!(
+                !text.contains(&string(&s.work)) && !text.contains(&string(&s.host)),
+                "transient path in CDB {name}"
+            );
+            *data = text.into_bytes();
+        }
+        cdb.write(&tmp.join("cdb"), |_| false)?;
+        for (from, key) in [
+            (s.src(), "src"),
+            (s.work.join("gen"), "gen"),
+            (s.bin(), "release-bin"),
+        ] {
+            // Moving a directory across parents updates its .. entry on Unix.
+            let directory = from.is_dir();
+            if directory {
+                permissions(&from, 0o755)?;
+            }
+            fs::rename(from, tmp.join(key))?;
+            if directory {
+                permissions(&tmp.join(key), 0o555)?;
+            }
+        }
+        for key in ["base.json", "coverage.json", "tests.json"] {
+            fs::copy(s.attempt().join(key), tmp.join(key))?;
+        }
+        let hashes = tuple(&tmp)?;
+        ensure!(
+            hashes["source"] == id.source_sha256
+                && hashes["gen"] == id.gen_sha256
+                && hashes["binary"] == id.binary_sha256
+                && id.parent_snapshot_id == parent.snapshot_id,
+            "candidate changed"
+        );
+        let mut row: Value = load(&s.attempt().join("row.json"))?;
+        row["outcome"] = json!("commit");
+        let meta = tmp.join("meta.json");
+        save(
+            &meta,
+            &json!({"snapshotId":id.candidate_id,"identity":id,"tuple":hashes,"parentMeta":parent.meta_sha256,"record":row}),
+        )?;
+        let current = Current {
+            snapshot_id: id.candidate_id.clone(),
+            parent_id: Some(parent.snapshot_id.clone()),
+            chain,
+            meta_sha256: digest(&meta)?,
+        };
+        fs::rename(tmp, dir)?;
+        save(&self.private().join("current.json"), &current)?;
+        self.append(&row)?;
+        Ok(current)
+    }
+    fn resume(&self, fingerprint: Value) -> Result<Current> {
+        let p = self.private();
+        ensure!(
+            load::<Value>(&p.join("run_fingerprint.json"))? == fingerprint,
+            "run fingerprint mismatch"
+        );
+        let current: Current = load(&p.join("current.json"))?;
+        let dir = p.join("snapshots");
+        let mut expected = current.meta_sha256.clone();
+        let mut id = current.snapshot_id.clone();
+        let mut record = Value::Null;
+        ensure!(!current.chain.is_empty(), "empty chain");
+        for (i, n) in current.chain.iter().enumerate().rev() {
+            ensure!(n == &format!("s{i}"), "broken chain");
+            let meta = dir.join(n).join("meta.json");
+            ensure!(digest(&meta)? == expected, "meta hash mismatch {n}");
+            let v: Value = load(&meta)?;
+            ensure!(
+                v["snapshotId"] == id && v["tuple"] == tuple(&dir.join(n))?,
+                "snapshot mismatch {n}"
+            );
+            if i + 1 == current.chain.len() {
+                record = v["record"].clone();
+                ensure!(
+                    record["parentId"] == json!(current.parent_id),
+                    "invalid current parent"
+                );
+            }
+            if i > 0 {
+                expected = serde_json::from_value(v["parentMeta"].clone())?;
+                id = serde_json::from_value(v["identity"]["parentSnapshotId"].clone())?;
+            }
+        }
+        ensure!(fingerprint["s0SnapshotId"] == id, "different S0");
+        let log = match fs::read_to_string(p.join("log.jsonl")) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        if !record.is_null()
+            && !report::rows(&log)
+                .iter()
+                .any(|r| r["outcome"] == "commit" && r["snapshotId"] == current.snapshot_id)
+        {
+            if !log.ends_with('\n') {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(p.join("log.jsonl"))?
+                    .write_all(b"\n")?;
+            }
+            self.append(&record)?;
+        }
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            let n = string(Path::new(&e.file_name()));
+            if !current.chain.contains(&n)
+                && n.trim_end_matches(".tmp")
+                    .strip_prefix('s')
+                    .is_some_and(|s| s.parse::<usize>().is_ok())
+            {
+                remove_tree(&e.path())?;
+            }
+        }
+        Ok(current)
+    }
+}
+
+struct Round<'a> {
+    fs: &'a FsWorkspace,
+    args: &'a RunArgs,
+    manifest: &'a Manifest,
+    parent: &'a Current,
+    corpus: &'a Path,
+    clock: &'a Clock,
+    round: u32,
+}
+struct Pass {
+    slot: Slot,
+    identity: CandidateIdentity,
+    patch: Vec<u8>,
+    candidate: Candidate,
+    score: f64,
+}
+impl Round<'_> {
+    fn agent(&self, s: &Slot, c: &Candidate) -> Result<()> {
+        let cfg = &self.fs.config;
+        let src = s.work.join("src");
+        let parent = self.fs.snapshot(self.parent);
+        let base = load_atlas(&parent.join("base.json"))?;
+        let pack = context::pack(
+            &base,
+            &parent.join("src").join(&cfg.workspace.source_subdir),
+            c,
+            None,
+        )?;
+        let mut prompt = format!(
+            "Optimize {:?} in {} {}:{} (analysis root {}). Preserve behavior, calls and tests. Edit existing writable files only. Arm {}.\n{}",
+            cfg.rsi.objective,
+            c.id,
+            c.file,
+            c.line,
+            cfg.workspace.source_subdir.display(),
+            s.work.file_name().unwrap().to_string_lossy(),
+            pack.map(|p| p.text).unwrap_or_default()
+        );
+        let host = s.attempt();
+        let inside = if cfg.execution.sandbox == Sandbox::Bwrap {
+            Path::new("/atlas")
+        } else {
+            &host
+        };
+        let bin = inside.join("bin/repo-atlas");
+        if agent::has_mcp(self.args.agent) {
+            prompt.push_str(agent::MCP_GUIDE);
+            if inside == host {
+                fs::create_dir(host.join("bin"))?;
+                fs::copy(self.fs.control(), &bin)?;
+                fs::copy(parent.join("base.json"), host.join("base.json"))?;
+            }
+        }
+        let (cmd, stdin) = agent::command_paths(self.args, inside, &src, Some(&bin), &host)?;
+        #[cfg(unix)]
+        let argv = vec!["sh".into(), "-c".into(), cmd];
+        #[cfg(windows)]
+        let argv = vec!["cmd".into(), "/C".into(), cmd];
+        let mut vars = s.vars();
+        vars.insert("workspace", src.clone());
+        let mut inv = invoke(cfg, Stage::Agent, &CmdSpec::Args(argv), &vars)?;
+        inv.cwd = src.clone();
+        if stdin {
+            inv.stdin = prompt.into_bytes();
+        } else {
+            let prompt_file = host.join("prompt.md");
+            fs::write(&prompt_file, prompt)?;
+            let target = s.work.join("tmp/prompt.md");
+            *inv.argv.last_mut().unwrap() = inv
+                .argv
+                .last()
+                .unwrap()
+                .replace(&string(&inside.join("prompt.md")), &string(&target));
+            fs::copy(prompt_file, target)?;
+        }
+        if agent::has_mcp(self.args.agent) {
+            let config = host.join("mcp-config.json");
+            if !config.exists() {
+                save(
+                    &config,
+                    &json!({"mcpServers":{"repo_atlas":{"command":bin,"args":["mcp",inside.join("base.json")]}}}),
+                )?;
+            }
+            for (from, to) in [
+                (self.fs.control(), bin),
+                (parent.join("base.json"), inside.join("base.json")),
+                (config, inside.join("mcp-config.json")),
+            ] {
+                bind(&mut inv, &from, &to, false);
+            }
+        }
+        let allowed = editable(cfg, self.manifest);
+        let ws = &cfg.workspace;
+        let mut protected = Vec::new();
+        for name in ws
+            .external_inputs
+            .iter()
+            .chain(&ws.static_generated_inputs)
+            .map(PathBuf::from)
+            .chain(
+                self.manifest
+                    .effective_readonly
+                    .iter()
+                    .map(|p| ws.source_subdir.join(p)),
+            )
+            .chain(
+                self.manifest
+                    .files
+                    .iter()
+                    .filter(|f| !allowed.contains_key(f.workspace_rel.as_str()))
+                    .map(|f| PathBuf::from(&f.workspace_rel)),
+            )
+        {
+            let path = src.join(name);
+            if path.starts_with(&src) && path.symlink_metadata().is_ok_and(|m| !m.is_symlink()) {
+                protected.push(path);
+            }
+        }
+        protected.sort();
+        let mut last = None;
+        for p in protected {
+            if last.as_ref().is_none_or(|q: &PathBuf| !p.starts_with(q)) {
+                bind(&mut inv, &p, &p, false);
+                last = Some(p);
+            }
+        }
+        execute(cfg, &inv)?;
+        Ok(())
+    }
+    fn prepare(
+        &self,
+        s: &Slot,
+        c: &Candidate,
+        patch: Option<&[u8]>,
+    ) -> Result<(FrozenSource, CandidateIdentity)> {
+        s.init()?;
+        if let Some(diff) = patch {
+            let src = s.work.join("src");
+            let tree = TreeData::read(&src)?;
+            for (file, bytes) in patch::apply_patch(&tree.files, diff)? {
+                if tree.files[&file] != bytes {
+                    fs::write(src.join(file), bytes)?;
+                }
+            }
+        } else {
+            self.agent(s, c)?;
+        }
+        let frozen = self
+            .fs
+            .freeze(self.parent, s, self.manifest, !c.members.is_empty())?;
+        self.clock.check(self.fs)?;
+        let cdb = self.fs.generate(s)?;
+        let generated = tree_hash(&s.work.join("gen"))?;
+        self.clock.check(self.fs)?;
+        self.fs.build(s)?;
+        let id = CandidateIdentity::compute(
+            &self.parent.snapshot_id,
+            &frozen.source_sha256,
+            &generated,
+            &cdb,
+            &digest(&s.bin())?,
+        );
+        Ok((frozen, id))
+    }
+    fn verify(
+        &self,
+        s: &Slot,
+        frozen: &FrozenSource,
+        id: &CandidateIdentity,
+        row: &mut Value,
+    ) -> Result<()> {
+        let p = self.fs.snapshot(self.parent);
+        let host = s.attempt();
+        let bench = Bench {
+            clock: Some(self.clock),
+            fs: self.fs,
+            slot: s,
+            before: p.join("release-bin"),
+            corpus: self.corpus,
+        };
+        row["workloads"] = json!(bench.measure(false)?);
+        self.clock.check(self.fs)?;
+        let tests = self.fs.tests(s)?;
+        test_runner::compare(
+            &load(&self.fs.private().join("baseline/tests.json"))?,
+            &load(&p.join("tests.json"))?,
+            &tests,
+        )?;
+        save(&host.join("tests.json"), &tests)?;
+        save(&host.join("changed-files.json"), &frozen.changed_files)?;
+        self.clock.check(self.fs)?;
+        let base = load_atlas(&p.join("base.json"))?;
+        let parent = load(&p.join("coverage.json"))?;
+        let check = |cov: &Coverage| cdb_remap::check_coverage(&parent, cov, &frozen.changed_files);
+        let (delta, mut cov) = self.fs.index(s, &id.candidate_id, Some(&p))?;
+        let mut head = if check(&cov).is_err() {
+            let full = self.fs.index(s, &id.candidate_id, None)?;
+            cov = full.1;
+            check(&cov)?;
+            load_atlas(&full.0)?
+        } else {
+            cpp::apply(&base, &crate::read(&delta)?).map_err(Error::msg)?
+        };
+        head.snapshot = Some(atlas_model::schema::SnapshotMeta {
+            id: id.candidate_id.clone(),
+            label: Some(format!("s{}", self.parent.chain.len())),
+            tool_version: None,
+        });
+        row["graphCheck"] = json!("verified");
+        gate::graph_gate(&base, &head, true).map_err(Error::msg)?;
+        row["graphPreserved"] = json!(true);
+        if let Some(limits) = &self.fs.config.gate.complexity {
+            gate::complexity_gate(&base, &head, limits).map_err(Error::msg)?;
+        }
+        save(&host.join("base.json"), &head)?;
+        save(&host.join("coverage.json"), &cov)
+    }
+    // Build in parallel, then measure one pair at a time to avoid competing benchmarks.
+    fn batch(&self, jobs: &[Candidate], attempt: u32, patch: Option<&[u8]>) -> Result<Vec<Pass>> {
+        let mut slots = Vec::new();
+        let seq = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        for i in 0..jobs.len() {
+            slots.push(self.fs.prepare_candidate(
+                self.parent,
+                &format!("slot-{i}-{seq}"),
+                attempt,
+            )?);
+        }
+        disjoint(&slots)?;
+        let mut passes = Vec::new();
+        std::thread::scope(|scope| -> Result<()> {
+            let threads = slots
+                .into_iter()
+                .zip(jobs)
+                .map(|(s, c)| {
+                    scope.spawn(move || {
+                        let result = self.prepare(&s, c, patch);
+                        (s, c, result)
+                    })
+                })
+                .collect::<Vec<_>>();
+            for thread in threads {
+                let (mut s, c, prepared) = thread
+                    .join()
+                    .map_err(|_| Error::msg("beam worker panicked"))?;
+                let mut row = json!({
+                    "run":self.fs.id(),"round":self.round,"attempt":attempt,"candidate":c,
+                    "parentId":self.parent.snapshot_id,"graphCheck":"unverified",
+                    "graphPreserved":false,"stack":patch.is_some(),"slot":s.work.file_name().and_then(|n|n.to_str())
+                });
+                let result = prepared.and_then(|(f, id)| {
+                    row["identity"] = json!(id);
+                    row["snapshotId"] = json!(id.candidate_id);
+                    row["changedFiles"] = json!(f.changed_files);
+                    row["stats"] = json!(f.stats);
+                    self.verify(&s, &f, &id, &mut row)?;
+                    Ok((f, id))
+                });
+                match result {
+                    Ok((f, id)) => {
+                        let score = crate::beam::score_workloads(
+                            &row["workloads"],
+                            self.fs.config.rsi.objective,
+                        );
+                        row["outcome"] = json!("pass");
+                        save(&s.attempt().join("row.json"), &row)?;
+                        passes.push(Pass {
+                            slot: s,
+                            identity: id,
+                            patch: f.unified_diff,
+                            candidate: c.clone(),
+                            score,
+                        });
+                    }
+                    Err(e) => {
+                        let reason = format!("{e:#}");
+                        s.tainted |= reason.contains("timed out");
+                        row["tainted"] = json!(s.tainted);
+                        row["outcome"] = json!("reject");
+                        row["reason"] = json!(reason);
+                        self.fs.append(&row)?;
+                    }
+                }
+                self.clock.save(self.fs, self.round)?;
+            }
+            Ok(())
+        })?;
+        passes.sort_by(|a, b| b.score.total_cmp(&a.score));
+        Ok(passes)
+    }
+}
+fn disjoint(slots: &[Slot]) -> Result<()> {
+    let mut paths = Vec::new();
+    for s in slots {
+        for dir in [
+            "src",
+            "frozen-src",
+            "gen",
+            "frozen-bin",
+            "build",
+            "tmp",
+            "reports",
+        ]
+        .map(|k| s.work.join(k))
+        .into_iter()
+        .chain([s.cdb(), s.host.join("atlas-cache")])
+        {
+            let p = config::normalized(&dir)?;
+            ensure!(
+                paths
+                    .iter()
+                    .all(|q: &PathBuf| !q.starts_with(&p) && !p.starts_with(q)),
+                "slot overlap {}",
+                p.display()
+            );
+            paths.push(p);
+        }
+    }
+    Ok(())
+}
+
+struct Clock {
+    start: Instant,
+    previous: u64,
+}
+impl Clock {
+    fn elapsed(&self) -> u64 {
+        self.previous + self.start.elapsed().as_secs()
+    }
+    fn check(&self, fs: &FsWorkspace) -> Result<()> {
+        ensure!(
+            self.elapsed() < fs.config.rsi.max_wall_seconds,
+            "max_wall_seconds"
+        );
+        Ok(())
+    }
+    fn save(&self, ws: &FsWorkspace, round: u32) -> Result<()> {
+        save(
+            &ws.private().join("budget.json"),
+            &json!({"elapsedSeconds":self.elapsed(),"round":round}),
+        )
+    }
+}
+impl FsWorkspace {
+    fn queue(
+        &self,
+        a: &RunArgs,
+        m: &Manifest,
+        parent: &Current,
+        corpus: &Path,
+        round: u32,
+    ) -> Result<Vec<Candidate>> {
+        let p = self.snapshot(parent);
+        let atlas = load_atlas(&p.join("base.json"))?;
+        let allowed = editable(&self.config, m);
+        let files = allowed
+            .values()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        let mut queue = a.queue.clone();
+        for f in &atlas.base.functions {
+            if !files.contains(f.file.as_str()) {
+                queue.exclude_prefix.push(f.file.clone());
+            }
+        }
+        let profile = &self.config.profile;
+        let mut merge = false;
+        let out = self.private().join(format!("metrics-{round}.json"));
+        for (label, cmds) in [("cpu", &profile.cpu_cmd), ("mem", &profile.mem_cmd)] {
+            if cmds.is_empty() {
+                continue;
+            }
+            let s = self.slot(
+                &format!(
+                    "profile-{round}-{label}-{}",
+                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+                ),
+                1,
+            )?;
+            s.init()?;
+            let mut v = s.vars();
+            v.extend([
+                ("workspace", p.join("src")),
+                ("gen_dir", p.join("gen")),
+                ("cdb", p.join("cdb")),
+                ("bin", p.join("release-bin")),
+                ("profile_bin", p.join("release-bin")),
+                ("corpus", corpus.into()),
+            ]);
+            let mut ingest = Command::new(self.control());
+            ingest.arg("ingest-profile").arg(p.join("base.json"));
+            for (i, cmd) in cmds.iter().enumerate() {
+                let raw = s.reports().join(format!("profile-{i}.json"));
+                v.insert("out", raw.clone());
+                v.insert("profile_out", raw.clone());
+                execute(
+                    &self.config,
+                    &invoke(&self.config, Stage::Profile, cmd, &v)?,
+                )?;
+                ensure!(raw.symlink_metadata()?.is_file(), "invalid profile");
+                ingest.arg("--input").arg(raw);
+            }
+            for prefix in &profile.strip_prefix {
+                ingest.arg("--strip-prefix").arg(render(prefix, &v));
+            }
+            ingest
+                .arg("--strip-prefix")
+                .arg(p.join("src").join(&self.config.workspace.source_subdir));
+            if merge {
+                ingest.arg("--merge").arg(&out);
+            }
+            gate::run(ingest.arg("--out").arg(&out)).map_err(Error::msg)?;
+            merge = true;
+            queue.metrics = Some(out.clone());
+        }
+        let r = &self.config.rsi;
+        triage::rsi_candidates_with_scope(
+            &atlas,
+            &queue,
+            r.objective,
+            queue.sidecar()?.as_ref(),
+            &m.effective_readonly,
+            &Default::default(),
+            &Default::default(),
+            a.target.as_deref(),
+            r.scope,
+            &p.join("src").join(&self.config.workspace.source_subdir),
+        )
+    }
+    fn optimize(
+        &self,
+        a: &RunArgs,
+        m: &Manifest,
+        current: &mut Current,
+        corpus: &Path,
+        clock: &Clock,
+        first: u32,
+    ) -> Result<&'static str> {
+        let r = &self.config.rsi;
+        let expired = || clock.elapsed() >= r.max_wall_seconds;
+        for round in first..=r.max_rounds {
+            clock.save(self, round)?;
+            if expired() {
+                return Ok("max_wall_seconds");
+            }
+            let path = self.private().join(format!("round-{round}.json"));
+            let candidates: Vec<Candidate> = if path.is_file() {
+                load(&path)?
+            } else {
+                let list = self.queue(a, m, current, corpus, round)?;
+                save(&path, &list)?;
+                list
+            };
+            if candidates.is_empty() {
+                return Ok("no_candidates");
+            }
+            let rows = report::rows(&crate::read(&self.private().join("log.jsonl"))?);
+            let mut won = rows
+                .iter()
+                .any(|v| v["round"] == round && v["outcome"] == "commit");
+            for group in candidates.chunks(r.beam_width) {
+                for attempt in 1..=r.max_attempts {
+                    let mut jobs = group.to_vec();
+                    jobs.retain(|c| {
+                        !rows.iter().any(|v| {
+                            v["round"] == round
+                                && v["candidate"]["id"] == c.id
+                                && (v["outcome"] == "commit" || v["attempt"] == attempt)
+                        })
+                    });
+                    if jobs.is_empty() {
+                        continue;
+                    }
+                    if expired() {
+                        return Ok("max_wall_seconds");
+                    }
+                    let tournament = group.len() == 1;
+                    if tournament {
+                        jobs.resize(r.beam_width, jobs[0].clone());
+                    }
+                    let ctx = Round {
+                        clock,
+                        fs: self,
+                        args: a,
+                        manifest: m,
+                        parent: current,
+                        corpus,
+                        round,
+                    };
+                    let mut passes = ctx.batch(&jobs, attempt, None)?.into_iter();
+                    let Some(best) = passes.next() else {
+                        if expired() {
+                            return Ok("max_wall_seconds");
+                        }
+                        continue;
+                    };
+                    if expired() {
+                        return Ok("max_wall_seconds");
+                    }
+                    *current = self.promote(current, &best.slot, &best.identity)?;
+                    won = true;
+                    if !tournament {
+                        for next in passes {
+                            if expired() {
+                                return Ok("max_wall_seconds");
+                            }
+                            let ctx = Round {
+                                clock,
+                                fs: self,
+                                args: a,
+                                manifest: m,
+                                parent: current,
+                                corpus,
+                                round,
+                            };
+                            if let Some(pass) = ctx
+                                .batch(&[next.candidate], attempt, Some(&next.patch))?
+                                .pop()
+                            {
+                                if expired() {
+                                    return Ok("max_wall_seconds");
+                                }
+                                *current = self.promote(current, &pass.slot, &pass.identity)?;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            clock.save(self, round.saturating_add(1))?;
+            if expired() {
+                return Ok("max_wall_seconds");
+            }
+            if !won {
+                return Ok("no_winner");
+            }
+            if a.target.is_some() {
+                return Ok("target");
+            }
+        }
+        Ok("max_rounds")
+    }
+    fn final_verify(&self, current: &Current, corpus: &Path) -> Result<Vec<WorkloadBench>> {
+        let dir = self.private().join("final-verify");
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        let mut before = PathBuf::new();
+        for (name, src) in [("s0", self.s0().work), ("final", self.snapshot(current))] {
+            let s = Slot {
+                work: dir.join(name),
+                host: dir.join(format!("{name}-host")),
+                attempt: 0,
+                tainted: false,
+            };
+            fs::create_dir_all(&s.work)?;
+            for sub in ["src", "gen", "cdb"] {
+                let mut tree = TreeData::read(&src.join(sub))?;
+                if sub == "cdb" {
+                    for bytes in tree.files.values_mut() {
+                        *bytes = String::from_utf8(std::mem::take(bytes))?
+                            .replace(&string(&src), &string(&s.work))
+                            .into_bytes();
+                    }
+                }
+                tree.write(&s.work.join(sub), |_| false)?;
+            }
+            s.init()?;
+            self.build(&s)?;
+            if name == "final" {
+                return Bench {
+                    clock: None,
+                    fs: self,
+                    slot: &s,
+                    before,
+                    corpus,
+                }
+                .measure(false);
+            }
+            before = s.bin();
+        }
+        unreachable!()
+    }
+    fn finish(
+        &self,
+        m: Manifest,
+        current: &Current,
+        output: &Path,
+        reason: &str,
+        verification: Value,
+    ) -> Result<()> {
+        let drift = baseline::inspect(&self.config, m.client.as_ref(), true)
+            .ok()
+            .is_none_or(|v| {
+                v.have_hash != m.have_hash
+                    || v.view_hash != m.view_hash
+                    || v.opened_hash != m.opened_hash
+                    || v.reconcile_hash != m.reconcile_hash
+                    || (!v.snapshot_id.is_empty() && v.snapshot_id != m.snapshot_id)
+            });
+        let rows = report::rows(&crate::read(&self.private().join("log.jsonl"))?);
+        let base = TreeData::read(&self.s0().src())?;
+        let head = TreeData::read(&self.snapshot(current).join("src"))?;
+        let (accepted_patch, stats) = patch::diff_trees(&base.files, &head.files)?;
+        let changes: Vec<_> = base
+            .files
+            .iter()
+            .filter(|(k, b)| head.files[*k] != **b)
+            .map(|(k, b)| json!({"path":k,"before":sha(b),"after":sha(&head.files[k])}))
+            .collect();
+        let report_json = json!({
+            "runId":self.id(),"s0SnapshotId":m.snapshot_id,"snapshotId":current.snapshot_id,
+            "chain":current.chain,"sandbox":self.config.execution.sandbox,"p4Verified":m.p4_verified,
+            "originalClientDrifted":drift,"stopReason":reason,
+            "finalVerify":verification,"stats":stats,"rows":rows
+        });
+        let report_md = report::markdown(&report_json);
+        save(&self.private().join("report.json"), &report_json)?;
+        ensure!(
+            base.shape == head.shape
+                && patch::apply_patch(&base.files, &accepted_patch)? == head.files,
+            "export patch mismatch"
+        );
+        export::publish(
+            output,
+            self.id(),
+            &export::Bundle {
+                baseline: m,
+                accepted_patch,
+                changes: json!(changes),
+                report_json,
+                report_md,
+            },
+        )?;
+        println!("{}", output.join("report.json").display());
+        Ok(())
+    }
+}
+
+pub fn run_v2(a: RunArgs, mut config: ConfigV2) -> Result<()> {
+    let start = Instant::now();
+    for arg in [&a.target, &a.agent_cmd, &a.model].into_iter().flatten() {
+        ensure!(
+            !arg.trim().is_empty(),
+            "empty target, agent command or model"
+        );
+    }
+    let (original_root, client) = discover(&config, &a.repo, a.vcs)?;
+    let r = &config.rsi;
+    ensure!(
+        r.beam_width > 0
+            && r.max_attempts > 0
+            && r.candidates_per_round > 0
+            && config.gate.ab_pairs > 0,
+        "beam width, limit, attempts and ab_pairs must be positive"
+    );
+    for p in &config.workspace.readonly {
+        ensure!(
+            Path::new(p).components().all(|c| matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )),
+            "invalid readonly path {p}"
+        );
+    }
+    let mut names = std::collections::HashSet::new();
+    for w in &config.workloads {
+        ensure!(
+            simple(&w.name) && names.insert(&w.name),
+            "invalid or duplicate workload name {}",
+            w.name
+        );
+    }
+    sandbox::preflight(&config.execution, &original_root)?;
+    let state = config::normalized(&config.workspace.state_root)?;
+    let output = config::normalized(Path::new(
+        &config
+            .output
+            .directory
+            .replace("{state}", &string(&config.workspace.state_root)),
+    ))?;
+    let runs = state.join("runs");
+    ensure!(
+        config::normalized(&runs)? == runs && !output.starts_with(&runs),
+        "invalid runs or output path"
+    );
+    let control = program(a.control_bin.as_deref().unwrap_or(Path::new("repo-atlas")))?;
+    let corpus = a.corpus.as_ref().map(fs::canonicalize).transpose()?;
+    if let Some(c) = &corpus {
+        ensure!(
+            c.is_dir() && !state.starts_with(c) && !c.starts_with(&runs),
+            "invalid corpus"
+        );
+    }
+    config.workspace.state_root = state.clone();
+    let run_dir = if a.resume {
+        report::latest(&state, None)?
+    } else {
+        runs.join(format!(
+            "{:020}-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+            std::process::id()
+        ))
+    };
+    let ws = FsWorkspace {
+        run_dir,
+        config,
+        original_root,
+    };
+    let p = ws.private();
+    for dir in [
+        &p,
+        &p.join("snapshots"),
+        &p.join("work-host"),
+        &ws.run_dir.join("work"),
+    ] {
+        ensure!(config::normalized(dir)? == *dir, "invalid run directory");
+    }
+    for ro in &ws.config.execution.ro_paths {
+        let path = config::normalized(ro)?;
+        ensure!(
+            !p.starts_with(&path) && !path.starts_with(&p),
+            "ro_paths exposes private directory"
+        );
+    }
+    let corpus = corpus.unwrap_or_else(|| p.join("corpus"));
+    let current_path = p.join("current.json");
+    let mut current;
+    if a.resume {
+        let m = load(&p.join("baseline.json"))?;
+        current = ws.resume(ws.fingerprint(&a, &m, &control, &corpus)?)?;
+        export::recover(&output, ws.id())?;
+    } else {
+        export::recover(&output, ws.id())?;
+        fs::create_dir_all(&runs)?;
+        fs::create_dir(&ws.run_dir)?;
+        fs::create_dir(&p)?;
+        if a.corpus.is_none() {
+            fs::create_dir(&corpus)?;
+        }
+        ws.initialize(&a, client.as_ref(), &control, &corpus)?;
+        current = load(&current_path)?;
+    }
+    let budget: Value = load(&p.join("budget.json"))?;
+    let clock = Clock {
+        start,
+        previous: budget["elapsedSeconds"]
+            .as_u64()
+            .context("invalid budget")?,
+    };
+    let m = load(&p.join("baseline.json"))?;
+    let reason = if let Some(reason) = budget["stopReason"].as_str() {
+        reason.to_owned()
+    } else {
+        ws.optimize(
+            &a,
+            &m,
+            &mut current,
+            &corpus,
+            &clock,
+            budget["round"].as_u64().unwrap_or(1) as u32,
+        )?
+        .into()
+    };
+    let mut budget: Value = load(&p.join("budget.json"))?;
+    budget["stopReason"] = json!(reason);
+    budget["elapsedSeconds"] = json!(clock.elapsed());
+    save(&p.join("budget.json"), &budget)?;
+    let verify = if ws.config.gate.final_verify {
+        match ws.final_verify(&current, &corpus) {
+            Ok(w) => json!({"passed":true,"workloads":w}),
+            Err(e) => json!({"passed":false,"reason":format!("{e:#}")}),
+        }
+    } else {
+        Value::Null
+    };
+    ws.finish(m, &current, &output, &reason, verify)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::temp;
+
+    fn setup(name: &str) -> Result<(FsWorkspace, Manifest, Current)> {
+        let run_dir = config::normalized(&temp(name))?;
+        let mut config = ConfigV2::default();
+        config.workspace.source_subdir = "product".into();
+        config.workspace.editable = vec!["core/".into()];
+        let ws = FsWorkspace {
+            original_root: run_dir.join("original"),
+            run_dir,
+            config,
+        };
+        let s = ws.s0();
+        fs::create_dir_all(s.src().join("product/core"))?;
+        fs::create_dir_all(s.src().join("shared"))?;
+        fs::create_dir_all(ws.run_dir.join("work"))?;
+        s.init()?;
+        let mut m = Manifest {
+            snapshot_id: "S0".into(),
+            effective_readonly: vec!["core/locked.h".into()],
+            ..Default::default()
+        };
+        for path in [
+            "product/core/f.cpp",
+            "product/core/locked.h",
+            "product/other.cpp",
+            "shared/data",
+        ] {
+            fs::write(s.src().join(path), b"old\r\n")?;
+            m.files.push(baseline::ManifestEntry {
+                workspace_rel: path.into(),
+                analysis_rel: path.strip_prefix("product/").map(str::to_owned),
+                ..Default::default()
+            });
+        }
+        save(&ws.private().join("baseline.json"), &m)?;
+        let parent = Current {
+            chain: vec!["s0".into()],
+            snapshot_id: m.snapshot_id.clone(),
+            parent_id: None,
+            meta_sha256: String::new(),
+        };
+        Ok((ws, m, parent))
+    }
+
+    #[test]
+    fn stage_zero_checks_whole_tree_and_freezes_independent_bytes() -> Result<()> {
+        let (ws, m, parent) = setup("stage-zero")?;
+        let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
+        let src = s.work.join("src");
+        for path in ["product/core/locked.h", "product/other.cpp", "shared/data"] {
+            let file = src.join(path);
+            assert!(file.metadata()?.permissions().readonly());
+            permissions(&file, 0o644)?;
+            fs::write(&file, "changed")?;
+            assert!(ws.collect_and_freeze(&parent, &s, &m).is_err());
+            fs::write(file, b"old\r\n")?;
+        }
+        let file = src.join("product/core/f.cpp");
+        fs::write(&file, b"text\0")?;
+        assert!(ws.collect_and_freeze(&parent, &s, &m).is_err());
+        fs::write(&file, b"new\r\n")?;
+        fs::write(src.join("extra"), "")?;
+        assert!(ws.collect_and_freeze(&parent, &s, &m).is_err());
+        fs::remove_file(src.join("extra"))?;
+        #[cfg(unix)]
+        {
+            permissions(&file, 0o755)?;
+            assert!(ws.collect_and_freeze(&parent, &s, &m).is_err());
+            permissions(&file, 0o644)?;
+            std::os::unix::fs::symlink("shared", src.join("link"))?;
+            assert!(ws.collect_and_freeze(&parent, &s, &m).is_err());
+            fs::remove_file(src.join("link"))?;
+        }
+        let frozen = ws.collect_and_freeze(&parent, &s, &m)?;
+        assert_eq!(frozen.changed_files, ["core/f.cpp"]);
+        fs::write(file, "later")?;
+        assert_eq!(fs::read(s.src().join("product/core/f.cpp"))?, b"new\r\n");
+        assert_eq!(
+            fs::read(ws.s0().src().join("product/core/f.cpp"))?,
+            b"old\r\n"
+        );
+        ws.discard(&s)?;
+        remove_tree(&ws.run_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn beam_rejects_contained_host_and_work_paths() -> Result<()> {
+        let (ws, _, _) = setup("beam-paths")?;
+        let mut slots = [ws.slot("slot-0", 1)?, ws.slot("slot-1", 1)?];
+        disjoint(&slots)?;
+        slots[1].host = slots[0].work.join("build/nested");
+        assert!(disjoint(&slots).is_err());
+        remove_tree(&ws.run_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn promotion_recovery_validates_ancestors_and_repairs_once() -> Result<()> {
+        let (ws, m, mut parent) = setup("promote-recover")?;
+        let p = ws.private();
+        let s0 = ws.s0();
+        fs::create_dir(s0.cdb())?;
+        fs::write(s0.bin(), "baseline")?;
+        for name in ["base.json", "coverage.json", "tests.json"] {
+            save(&s0.work.join(name), &json!({}))?;
+        }
+        let meta = s0.work.join("meta.json");
+        save(&meta, &json!({"snapshotId":"S0","tuple":tuple(&s0.work)?}))?;
+        parent.meta_sha256 = digest(&meta)?;
+        let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
+        s.init()?;
+        fs::write(s.work.join("src/product/core/f.cpp"), "new")?;
+        let frozen = ws.collect_and_freeze(&parent, &s, &m)?;
+        fs::create_dir(s.cdb())?;
+        fs::write(s.bin(), "candidate")?;
+        let id = CandidateIdentity::compute(
+            "S0",
+            &frozen.source_sha256,
+            &tree_hash(&s.work.join("gen"))?,
+            &sha(b""),
+            &digest(&s.bin())?,
+        );
+        for name in ["base.json", "coverage.json", "tests.json"] {
+            save(&s.attempt().join(name), &json!({}))?;
+        }
+        save(
+            &s.attempt().join("row.json"),
+            &json!({"snapshotId":id.candidate_id,"parentId":"S0"}),
+        )?;
+        let fingerprint = json!({"s0SnapshotId":"S0"});
+        save(&p.join("run_fingerprint.json"), &fingerprint)?;
+        ws.promote(&parent, &s, &id)?;
+        let log = p.join("log.jsonl");
+        fs::write(&log, "")?;
+        fs::create_dir(p.join("snapshots/s2.tmp"))?;
+        fs::create_dir(p.join("snapshots/s2"))?;
+        assert!(ws.resume(json!({})).is_err());
+        assert!(p.join("snapshots/s2").exists());
+        for _ in 0..2 {
+            assert_eq!(ws.resume(fingerprint.clone())?.chain, ["s0", "s1"]);
+        }
+        assert_eq!(report::rows(&crate::read(&log)?).len(), 1);
+        assert_eq!(fs::read_dir(p.join("snapshots"))?.count(), 2);
+        fs::write(meta, "corrupt")?;
+        assert!(ws.resume(fingerprint).is_err());
+        remove_tree(&ws.run_dir)?;
+        Ok(())
     }
 }

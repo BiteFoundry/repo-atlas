@@ -30,6 +30,15 @@ pub fn command_with_control(
     wt: &Path,
     control_repo_atlas: Option<&Path>,
 ) -> std::io::Result<(String, bool)> {
+    command_paths(a, state, wt, control_repo_atlas, state)
+}
+pub fn command_paths(
+    a: &RunArgs,
+    state: &Path,
+    wt: &Path,
+    control_repo_atlas: Option<&Path>,
+    host: &Path,
+) -> std::io::Result<(String, bool)> {
     let Some(preset) = a.agent else {
         // the command line has --agent-cmd whenever it has no --agent
         return Ok((a.agent_cmd.clone().unwrap_or_default(), true));
@@ -46,7 +55,7 @@ pub fn command_with_control(
             let cfg = state.join("mcp-config.json");
             let servers = json!({"mcpServers": {"repo_atlas":
                 {"command": control, "args": ["mcp", base.display().to_string()]}}});
-            std::fs::write(&cfg, servers.to_string())?;
+            std::fs::write(host.join("mcp-config.json"), servers.to_string())?;
             let cmd = format!(
                 "claude -p --permission-mode bypassPermissions --no-session-persistence \
                  --strict-mcp-config --mcp-config \"{}\"{}",
