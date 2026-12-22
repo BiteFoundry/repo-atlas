@@ -2,6 +2,39 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.4 (2026-12-22)
+
+대규모 Perforce C/C++ 실사용에서 확인된 설치 직후 `EACCES`, `bwrap` 외부 P4 심볼릭 링크 차단 오류, `--report` 방향 혼동·기존 결과 덮어쓰기, 축소 CDB 기반 가짜 삭제 delta를 근본 해결하고, 실행 노드 사전 점검(`plan --check-execution`), 외부 링크 전수 JSONL 내보내기(`plan --external-links-out`), 전역 문맥 보존 스코프 `triage`, 기준본 단독 검증(`run --baseline-only`→`--resume`) 및 `gate` 버전·브리지 보고서 동기화를 추가한 패치 릴리스(`A01–A04`, `B01`, `B03-1`, `E01`, `E04-1`, `F01`). `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`) 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1` `compileConfig`에 선택 필드 `units`(정렬된 TU 목록, 다중성 유지)를 추가하고, `build --report`에 `toolVersion`·`cppCommands`를 추가함(비어 있으면 생략되어 기존 소비자와 호환). `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` 유지
+- **파싱 캐시**: `repo-atlas-cpp-cache/24` **유지**
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.5.4` 및 `atlas-engine` 변경에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **CLI 덮어쓰기 정책**: `repo-atlas build`/`update`/`pack`은 기존 출력 파일이 있으면 기본적으로 쓰기 전에 종료 코드 2로 거부하며, 교체가 의도된 경우 `--overwrite`를 지정해야 한다. `repo-atlas update`는 C/C++ 기준본에 대해 전체 CDB를 요구하며, `0.5.3` 이하 레거시 기준 atlas는 `--base-report <PATH>`로 전체 빌드 보고서를 함께 지정하거나 `0.5.4+`로 재빌드해야 한다
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.4`**로 동기화
+
+### 주요 변경 사항
+
+- **Linux npm `0755` 실행 비트 보장 및 `run.js` `EACCES` 진단 (`A01`, `scripts/stage-npm.mjs`, `npm/repo-atlas/bin/run.js`, `.github/workflows/release.yml`)**:
+  - `stage-npm.mjs --pack`에 표준 준수 TAR 모드 파서·정규화기(`ustar` prefix, PAX `x`/`g`, GNU `L`, 체크섬·잘린 블록·미지원 typeflag 검증)를 추가해 Unix 바이너리·메타 CLI 엔트리의 `0755` 모드(`run.js`는 `0644` 유지)를 검증 후 `tarballs.json`을 생성하고, `release.yml`에서 검증된 `.tgz` 직접 게시와 임시 prefix 절대경로 신규·업그레이드 스모크를 실행
+  - `npm/repo-atlas/bin/run.js`가 `EACCES` 발생 시 OS별로 실행 비트 누락과 `noexec`/소유권/LSM/ACL 원인을 구분해 안내(자동 `chmod`/`sudo` 미수행)
+- **`bwrap` 외부·중간 링크·단일 파일·usrmerge P4 안전 마스킹 (`A02`, `crates/atlas-harness/src/sandbox.rs`)**:
+  - `bwrap` 마운트 순서(`--tmpfs /tmp`/`/home`, `/dev`/`/proc`, `SYSTEM`+`ro_paths`, `inv.mounts`)를 반영한 `MountTable`과 `join_nonempty`·가상 상위 디렉터리·단계별 링크 해석을 도입해 외부 다단계 심볼릭 링크·중간 디렉터리 링크·단일 파일 복수 Bind·usrmerge(`/usr`+`/bin`)·`--tmpfs /tmp` 하위 마운트의 모든 노출 `p4`를 전 Stage에서 마스킹하고 구조화 `SandboxError`로 보고
+- **`--report` 방향 표기, 전체 입력 보호 및 스테이징 게시 (`A03`, `crates/atlas-cli/src/output_guard.rs`, `crates/atlas-harness/src/{gate,workspace}.rs`)**:
+  - `build`/`update`의 `--report`(`--report-out`, `WRITE:`)와 `gate`/`mcp`의 `--report`(`--report-in`, `READ:`) 방향을 명시하고 `--overwrite`를 추가
+  - 파싱·색인 전에 명시 입력과 자동 탐색·종속 입력(`compile_commands.json`, `atlas.toml`, `pack` 템플릿/`dist`, `statechart` 파일) 충돌 및 `--out`=`--report` 충돌(Unix `(dev, ino)` / Windows 대소문자 무시 정규화·최심 조상 정규화)을 종료 코드 2로 차단하고, `StagedSet`(`create_new` 임시 파일 + 검증 후 단일 `rename`)으로 게시. `atlas-harness`의 `snapshot`/`updated`/`index`도 `.pending.<pid>.<seq>` 임시 경로 게시로 전환
+- **전체 CDB TU 다중성 검증, 레거시 `--base-report` 및 제어 바이너리 4-조합 호환 (`A04`, `atlas-model`, `atlas-cpp`, `atlas-cli/src/update.rs`, `atlas-harness`)**:
+  - `CompileConfig.units`에 정렬된 TU 다중성을 기록하고 `update`에서 디스크에 살아 있는 TU 누락, 복수 컴파일 구성 축소(`-DA/-DB`→`-DA`), 미등록 `@` 외부 루트, `status == "failed"` 파싱 실패를 차단(실제 삭제는 `overlay`+루트+외부 루트 `NotFound` 확인 시 허용)
+  - `0.5.3` 이하 레거시 atlas용 `--base-report` 엄격 검증(부분 `--shard`/`--pch-warm` 보고서 차단)과 `atlas-harness` 전 진입점의 실제 제어 바이너리 `update --help` 프로브·4-조합 호환성 검사·승격 시 `units` 동기화를 추가
+- **실행 노드 준비 점검 · 외부 링크 전수 JSONL · 스코프 `triage` · `--baseline-only` · `gate` 보고서 동기화 (`B01`, `B03-1`, `E01`, `E04-1`, `F01`)**:
+  - `atlas-harness plan --check-execution`: 3단계 분리 평가로 매핑·링크 실패 뒤에도 `sandbox`/`cdb`(`cdb_cmd` 우선·빈 명령 `cdb_cmd_empty`·정적 CDB 메모리 드라이런)/`build`/`test`/`workload` 준비 상태와 9개 Stage `budgetScope`를 무실행·무쓰기로 보고(`--redact` 지원)
+  - `atlas-harness plan --external-links-out <PATH>`: 50건 상세 상한을 넘는 전체 외부 링크 위반을 `targetGroup` 포함 JSONL로 원자적 내보내기(`--redact` 일관 적용, `prepared_manifest`·원본·입력 충돌 차단, `UnopenedChanges`/`Inspection` 후속 실패 시에도 완료된 검사 결과 게시)
+  - `atlas-harness triage` + `atlas-engine`: `--include-prefix`, `--files-from` (`-` stdin), `--seed`/`--depth`/`--direction`, `--time-budget` 추가. 전체 `View` 순위 동등성을 보존하며 선형 비구체화 문맥 전이·`entry_ctx` 사전 인덱싱·최적 방향(`min(K, |R|)`) 개수 전용 집계로 대규모 그래프 성능을 개선
+  - `atlas-harness run <REPO> --baseline-only`: 에이전트 없이 S0 수집·CDB·인덱싱·빌드·테스트·측정 후 `private/baseline-summary.json`과 `report.json` `baselineSummary`를 기록하고 종료. 분할 `RunFingerprint`(`s0_config_sha256` / `agent_config_sha256`)로 중단 안전하게 `--resume --agent-cmd` 1라운드로 전환
+  - `gate --format json`: `--snapshot-id` 없는 atlas에서 `report["toolVersion"]` 폴백과 `gateToolVersion`을 출력(기존 `--prev` 비교 유지)하고, `cpp_snapshot()` 말미에 Tcl/Py/TS 브리지 병합 후 `report.functions`/`report.commands`(`cppCommands` 보존)를 동기화
+
 ## v0.5.3 (2026-12-22)
 
 Helix Core 2025.2 `-ztag -Mj`에서 `OutputInfo`(`level`+`data`) 레코드가 파일 레코드로 오인되어 부분 매핑 루트의 `plan --full`이 `missing P4 local path` / `config_invalid`로 중단되던 결함을 수정하고, 명령별 로컬 경로 해석·실패 단계·확정 매핑 보존과 `--redact` 강화를 담은 패치 릴리스(`R1–R7` + 실제 `p4d 2025.2` 회귀 검증). `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`) 호환성은 모두 유지한다.
