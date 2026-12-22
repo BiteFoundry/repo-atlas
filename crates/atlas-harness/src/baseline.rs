@@ -1,12 +1,12 @@
 use crate::{
-    config::{Baseline, ConfigV2, UnopenedChanges},
+    config::{Baseline, ConfigDiagnostic, ConfigV2, UnopenedChanges},
     p4::{
         DirTraversal, MappingStatus, P4Client, P4Error, P4ErrorKind, P4ReadCmd::*, P4Response,
-        ScopeMapping, ScopeMappingSummary, field, filespec, indexed, local_key, number,
-        resolve_where, slash, unescape_p4_depot,
+        ScopeMapping, ScopeMappingSummary, base, field, filespec, indexed, local_key, number,
+        resolve_where_by_depot, slash, under, unescape_p4_depot,
     },
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -82,9 +82,44 @@ pub struct LinkReport {
     pub items: Vec<LinkIssue>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P4RecordDetail {
+    pub stage: String,
+    pub command: String,
+    pub query_scope: Option<String>,
+    pub scope_count: usize,
+    pub record_index: usize,
+    pub record_kind: String,
+    pub present_fields: Vec<String>,
+    pub mapping_resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depot_file: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum BaselineError {
+    P4LocalPathUnresolved {
+        field: &'static str,
+        reason: &'static str,
+        fix: &'static str,
+        detail: P4RecordDetail,
+        mapping: Option<ScopeMappingSummary>,
+    },
+    P4RecordInvalid {
+        field: &'static str,
+        reason: &'static str,
+        fix: &'static str,
+        detail: P4RecordDetail,
+        mapping: Option<ScopeMappingSummary>,
+    },
+    Inspection {
+        stage: &'static str,
+        reason: String,
+        mapping: Option<ScopeMappingSummary>,
+    },
     P4 {
+        stage: &'static str,
         error: P4Error,
         mapping: Option<ScopeMappingSummary>,
     },
@@ -136,7 +171,10 @@ impl std::fmt::Display for BaselineError {
             Self::UnsupportedFileType {
                 file_type, path, ..
             } => write!(f, "unsupported P4 type {file_type} at {path}"),
-            Self::Drift { reason, .. } => write!(f, "{reason}"),
+            Self::P4LocalPathUnresolved { reason, .. } | Self::P4RecordInvalid { reason, .. } => {
+                write!(f, "{reason}")
+            }
+            Self::Inspection { reason, .. } | Self::Drift { reason, .. } => write!(f, "{reason}"),
         }
     }
 }
@@ -262,10 +300,13 @@ fn relative(raw: &str) -> Result<PathBuf> {
 fn name(path: &Path) -> Result<String> {
     Ok(slash(path.to_str().context("non-UTF8 path")?))
 }
-fn entries(rows: Vec<Value>) -> Result<BTreeMap<String, Value>> {
-    rows.into_iter()
-        .map(|r| Ok((field(&r, "depotFile")?.to_owned(), r)))
-        .collect()
+fn opt_str_field<'a>(r: &'a Value, key: &str) -> Result<Option<&'a str>, &'static str> {
+    match &r[key] {
+        Value::Null => Ok(None),
+        Value::String(s) if !s.is_empty() => Ok(Some(s)),
+        Value::String(_) => Err("empty P4 field"),
+        _ => Err("non-string P4 field"),
+    }
 }
 fn rows_hash(rows: &[Value]) -> Result<String> {
     let mut lines = rows
@@ -421,6 +462,8 @@ impl LinkCollector {
 }
 
 struct Snapshot<'a> {
+    stage: &'static str,
+    by_local_key: BTreeMap<String, PathBuf>,
     cfg: &'a ConfigV2,
     root: PathBuf,
     source: PathBuf,
@@ -436,10 +479,32 @@ struct Snapshot<'a> {
     m: Manifest,
 }
 
-fn with_mapping(e: anyhow::Error, mapping: Option<ScopeMappingSummary>) -> anyhow::Error {
+pub(crate) fn with_mapping(
+    mut e: Error,
+    mapping: Option<ScopeMappingSummary>,
+    stage: &'static str,
+) -> Error {
+    use BaselineError::*;
+    if let Some(err) = e.downcast_mut::<BaselineError>() {
+        match err {
+            P4 { mapping: m, .. }
+            | P4LocalPathUnresolved { mapping: m, .. }
+            | P4RecordInvalid { mapping: m, .. }
+            | Inspection { mapping: m, .. }
+            | Drift { mapping: m, .. }
+            | ExternalLinks { mapping: m, .. }
+            | UnopenedChanges { mapping: m, .. }
+            | UnsupportedFileType { mapping: m, .. } => *m = m.take().or(mapping),
+            NoHaveFiles { .. } => {}
+        }
+        return e;
+    }
     match e.downcast::<P4Error>() {
         Ok(error) => {
             let mapping = mapping.or_else(|| {
+                if stage == "connect" {
+                    return None;
+                }
                 Some(ScopeMappingSummary {
                     status: if error.kind == P4ErrorKind::Unmapped {
                         MappingStatus::Unmapped
@@ -451,13 +516,38 @@ fn with_mapping(e: anyhow::Error, mapping: Option<ScopeMappingSummary>) -> anyho
                     query_scopes: vec![],
                 })
             });
-            BaselineError::P4 { error, mapping }.into()
+            P4 {
+                error,
+                mapping,
+                stage,
+            }
+            .into()
         }
-        Err(e) => e,
+        Err(e) if e.is::<ConfigDiagnostic>() => e,
+        Err(e) => Inspection {
+            stage,
+            reason: format!("{e:#}"),
+            mapping,
+        }
+        .into(),
     }
 }
 
+pub(crate) fn validate_paths(cfg: &ConfigV2, path: &Path) -> Result<Vec<ConfigDiagnostic>> {
+    cfg.diagnostics(path)
+        .map_err(|e| with_mapping(e, None, "validate_paths"))
+}
+
 fn snapshot(
+    cfg: &ConfigV2,
+    client: Option<&P4Client>,
+    dest: Option<&Path>,
+    full: bool,
+) -> Result<Manifest> {
+    snapshot_inner(cfg, client, dest, full).map_err(|e| with_mapping(e, None, "validate_root"))
+}
+
+fn snapshot_inner(
     cfg: &ConfigV2,
     client: Option<&P4Client>,
     dest: Option<&Path>,
@@ -477,11 +567,11 @@ fn snapshot(
         }
         Baseline::Submitted => bail!("submitted unsupported"),
     };
-    for e in cfg.diagnostics(root)? {
+    for e in validate_paths(cfg, root)? {
         if (e.field == "workspace.state_root" && !cfg.workspace.state_root.as_os_str().is_empty())
             || (e.field == "output.directory" && !cfg.output.directory.is_empty())
         {
-            bail!("{}: {}", e.field, e.fix);
+            return Err(e.into());
         }
     }
     let root = root.canonicalize()?;
@@ -494,6 +584,8 @@ fn snapshot(
         analysis.display()
     );
     let mut s = Snapshot {
+        stage: "validate_root",
+        by_local_key: BTreeMap::new(),
         cfg,
         root,
         source,
@@ -523,10 +615,29 @@ fn snapshot(
             "source_subdir differs from P4 analysis root"
         );
         s.have(c, full)
-            .map_err(|e| with_mapping(e, s.m.mapping.clone()))?;
+            .map_err(|e| with_mapping(e, s.m.mapping.clone(), s.stage))?;
         if !full {
             return Ok(s.m);
         }
+    }
+    walk_workspace(&mut s, client, dest)
+        .map_err(|e| with_mapping(e, s.m.mapping.clone(), s.stage))?;
+    let result = s.materialize(dest, client);
+    if result.is_err()
+        && let Some(dir) = dest
+        && let Err(err) = fs::remove_dir_all(dir)
+    {
+        eprintln!(
+            "warning: failed to discard inconsistent snapshot {}: {err}",
+            dir.display()
+        );
+    }
+    result
+}
+
+fn walk_workspace(s: &mut Snapshot, client: Option<&P4Client>, dest: Option<&Path>) -> Result<()> {
+    s.stage = "walk_workspace";
+    if client.is_some() {
         s.walk(s.source.clone(), false, None)?;
     } else {
         s.walk(PathBuf::new(), true, None)?;
@@ -537,6 +648,7 @@ fn snapshot(
         }
     }
     if let Some(dir) = dest {
+        s.stage = "prepare_destination";
         let mut parent = std::path::absolute(dir)?;
         while !parent.try_exists()? {
             ensure!(parent.pop(), "missing destination ancestor");
@@ -550,16 +662,7 @@ fn snapshot(
         }
         fs::create_dir(dir).with_context(|| format!("create fresh snapshot {}", dir.display()))?;
     }
-    let summary = s.m.mapping.clone();
-    let result = s
-        .materialize(dest, client)
-        .map_err(|e| with_mapping(e, summary));
-    if result.is_err()
-        && let Some(dir) = dest
-    {
-        fs::remove_dir_all(dir).context("discard inconsistent snapshot")?;
-    }
-    result
+    Ok(())
 }
 
 impl Snapshot<'_> {
@@ -576,29 +679,261 @@ impl Snapshot<'_> {
         )
     }
 
-    fn local(source: &Path, c: &P4Client, r: &Value) -> Result<PathBuf> {
-        let raw = slash(
-            r["path"]
-                .as_str()
-                .or_else(|| r["clientFile"].as_str())
-                .context("missing P4 local path")?,
+    fn prefixes(&self) -> (String, String) {
+        let root = slash(&self.root.to_string_lossy());
+        let client = &self.m.client.as_ref().unwrap().client_name;
+        let active = format!("{}/", root.trim_end_matches('/'));
+        (local_key(&active), local_key(&format!("//{client}/")))
+    }
+
+    fn query_scope(&self, scopes: &[String], r: &Value) -> Option<String> {
+        if let [s] = scopes {
+            return Some(s.clone());
+        }
+        let depot = field(r, "depotFile").ok();
+        let known = depot.and_then(|d| self.by_depot.get(d));
+        let absolute = |p: &PathBuf| local_key(&self.root.join(p).to_string_lossy());
+        let origin = matches!(
+            self.stage,
+            "collect_files" | "collect_fstat" | "verify_where"
         );
-        let client = format!("//{}/", c.client_name);
-        let path = if local_key(&raw).starts_with(&local_key(&client)) {
-            relative(&unescape_p4_depot(&raw[client.len()..]))?
+        let path = if let Some(p) = known.filter(|_| origin) {
+            absolute(p)
+        } else if let Ok(p) = field(r, "path") {
+            local_key(p)
+        } else if let Ok(cf) = field(r, "clientFile") {
+            let (root, client) = self.prefixes();
+            let k = local_key(cf);
+            match (k.starts_with(&root), k.starts_with(&client)) {
+                (true, false) => k,
+                (false, true) => {
+                    local_key(&(root + &unescape_p4_depot(&slash(cf)[client.len()..])))
+                }
+                _ => return None,
+            }
+        } else if let Some(p) = known {
+            absolute(p)
         } else {
-            let prefix = format!("{}/", name(&c.active_root)?.trim_end_matches('/'));
-            ensure!(
-                local_key(&raw).starts_with(&local_key(&prefix)),
-                "P4 file outside active root {raw}"
-            );
-            relative(&raw[prefix.len()..])?
+            let d = depot?;
+            let map = self.mapping.as_ref()?;
+            let mut found = BTreeSet::new();
+            for rule in map.0.rules.iter().filter(|r| r.active) {
+                let prefix = base(&rule.depot);
+                let mut rel = PathBuf::from(&rule.local_rel);
+                if rule.recursive && under(d, prefix) {
+                    rel.push(unescape_p4_depot(&d[prefix.len() + 1..]));
+                } else if rule.depot != d {
+                    continue;
+                }
+                if map.eval_file(&name(&rel).ok()?).ok()?.as_deref() == Some(d) {
+                    found.insert(absolute(&self.source.join(rel)));
+                }
+            }
+            (found.len() == 1).then(|| found.pop_first().unwrap())?
         };
-        let rel = local_relative(&path, source).context("P4 path outside analysis root")?;
-        Ok(source.join(rel))
+        let mut matches = vec![];
+        for s in scopes {
+            let k = local_key(&unescape_p4_depot(s));
+            let recursive = k.ends_with("/...");
+            if (recursive && under(&path, base(&k))) || (!recursive && k == path) {
+                matches.push((base(&k).len(), s));
+            }
+        }
+        matches.sort_unstable();
+        let (best, s) = matches.pop()?;
+        matches
+            .last()
+            .is_none_or(|(n, _)| *n != best)
+            .then(|| s.clone())
+    }
+
+    fn record_error(&self, i: usize, r: &Value, path: bool, reason: &'static str) -> Error {
+        use BaselineError::*;
+        let mapping = self.m.mapping.clone();
+        let scopes = &mapping.as_ref().unwrap().query_scopes;
+        let (command, field, scopes) = match self.stage {
+            "collect_have" => ("have", "vcs.have", scopes),
+            "collect_files" => ("files", "vcs.have", scopes),
+            "collect_fstat" => ("fstat", "vcs.have", scopes),
+            "verify_where" => ("where", "vcs.have", scopes),
+            "collect_opened" => ("opened", "vcs.opened", scopes),
+            _ => ("reconcile -n", "vcs.unopened_changes", &self.reconcile),
+        };
+        let present_fields: Vec<_> = r.as_object().unwrap().keys().cloned().collect();
+        let file = |k: &String| {
+            matches!(
+                k.as_str(),
+                "depotFile" | "path" | "clientFile" | "action" | "haveRev" | "rev" | "workRev"
+            )
+        };
+        let kind = match (present_fields.iter().any(file), r.get("data")) {
+            (true, _) => "file",
+            (_, Some(_)) => "message",
+            _ => "unknown",
+        };
+        let detail = P4RecordDetail {
+            command: command.into(),
+            stage: self.stage.into(),
+            query_scope: self.query_scope(scopes, r),
+            scope_count: scopes.len(),
+            record_index: i,
+            record_kind: kind.into(),
+            present_fields,
+            mapping_resolved: true,
+            depot_file: crate::p4::field(r, "depotFile").ok().map(String::from),
+        };
+        let fix = "check P4 file records and client mapping";
+        if path {
+            anyhow!(P4LocalPathUnresolved {
+                field,
+                reason,
+                fix,
+                detail,
+                mapping
+            })
+        } else {
+            anyhow!(P4RecordInvalid {
+                field,
+                reason,
+                fix,
+                detail,
+                mapping
+            })
+        }
+    }
+
+    fn resolve_local(&self, r: &Value, raw: Option<&str>) -> Result<Option<PathBuf>, &'static str> {
+        let (root, client) = self.prefixes();
+        let depot = opt_str_field(r, "depotFile")?;
+        let parse = |s: &str| {
+            let p = relative(s).ok()?;
+            Some(self.source.join(self.analysis_rel(&p)?))
+        };
+        let parse_direct_local = |s: &str| {
+            local_key(s).strip_prefix(&root)?;
+            parse(&slash(s)[root.len()..])
+        };
+        let parse_client_syntax = |s: &str| parse(&unescape_p4_depot(&slash(s)[client.len()..]));
+        let key = |p: &PathBuf| local_key(&p.to_string_lossy());
+        let parse_client_file_candidates = |cf: &str| {
+            let k = local_key(cf);
+            let (active, syntax) = (k.starts_with(&root), k.starts_with(&client));
+            if !active && !syntax {
+                return Err("P4 clientFile is outside active client root");
+            }
+            let a = parse_direct_local(cf);
+            let b = syntax.then(|| parse_client_syntax(cf)).flatten();
+            let mut paths: Vec<_> = a.into_iter().chain(b).collect();
+            paths.dedup_by_key(|p| key(p));
+            if paths.is_empty() {
+                return Err("P4 clientFile is outside analysis root");
+            }
+            Ok(paths)
+        };
+        let mut paths = match opt_str_field(r, "clientFile")? {
+            Some(cf) => parse_client_file_candidates(cf)?,
+            None => vec![],
+        };
+        if let Some(p) = raw.or(opt_str_field(r, "path")?) {
+            let p = parse_direct_local(p).ok_or("P4 path outside analysis root")?;
+            if !paths.is_empty() && !paths.iter().any(|a| key(a) == key(&p)) {
+                return Err("P4 path and clientFile conflict");
+            }
+            paths = vec![p];
+        }
+        if let Some(known) = depot.and_then(|d| self.by_depot.get(d)) {
+            if !paths.is_empty() && !paths.iter().any(|a| key(a) == key(known)) {
+                return Err("P4 record path conflicts with verified have mapping");
+            }
+            return Ok(Some(known.clone()));
+        }
+        if paths.is_empty() {
+            let missing = "Cannot resolve a unique local path for a P4 record";
+            return depot.map(|_| None).ok_or(missing);
+        }
+        let map = self.mapping.as_ref().unwrap();
+        let verify_mapping = |p: &PathBuf| {
+            let d = map.eval_file(&self.analysis_rel(p).unwrap()).ok().flatten();
+            d.is_some() && (depot.is_none() || depot == d.as_deref())
+        };
+        paths.retain(verify_mapping);
+        let mut p = paths.pop().ok_or("scope depot mismatch")?;
+        if !paths.is_empty() {
+            return Err("ambiguous P4 clientFile matches both active root and client syntax");
+        }
+        if let Some(canonical) = self.by_local_key.get(&key(&p)) {
+            let entry = self.files.get(canonical);
+            let have = entry.and_then(|e| e.depot_file.as_deref());
+            if depot.is_some() && (have != depot || !verify_mapping(canonical)) {
+                return Err("P4 record conflicts with case-equivalent have file");
+            }
+            p = canonical.clone()
+        }
+        Ok(Some(p))
+    }
+
+    fn resolve_record_paths(&self, c: &P4Client, rows: &[Value]) -> Result<Vec<PathBuf>> {
+        let fail = |i, e| self.record_error(i, &rows[i], true, e);
+        let mut paths = vec![PathBuf::new(); rows.len()];
+        let mut batch = vec![];
+        for (i, r) in rows.iter().enumerate() {
+            match self.resolve_local(r, None).map_err(|e| fail(i, e))? {
+                Some(p) => paths[i] = p,
+                None => batch.push((i, field(r, "depotFile")?)),
+            }
+        }
+        if !batch.is_empty() {
+            for (i, raw) in self.where_paths(c, rows, batch)? {
+                let local = self.resolve_local(&rows[i], Some(&raw));
+                paths[i] = local.map_err(|e| fail(i, e))?.unwrap();
+            }
+        }
+        Ok(paths)
+    }
+
+    fn where_paths(
+        &self,
+        c: &P4Client,
+        rows: &[Value],
+        batch: Vec<(usize, &str)>,
+    ) -> Result<Vec<(usize, String)>> {
+        let fail = |i, e| self.record_error(i, &rows[i], true, e);
+        let unmapped = "P4 depotFile is unmapped in client view";
+        let multiple = "P4 depotFile resolves to multiple local paths";
+        let mut seen = BTreeSet::new();
+        let mut deps = vec![];
+        for &(_, d) in &batch {
+            if seen.insert(d) {
+                deps.push(d.to_owned());
+            }
+        }
+        let result = c.records(WhereFiles(deps.clone()));
+        let paths = result.and_then(|r| resolve_where_by_depot(&deps, &r));
+        let paths = paths.map_err(|e| {
+            if let Some(err) = e.downcast_ref::<P4Error>()
+                && err.kind == P4ErrorKind::Unmapped
+            {
+                if let Some(&(i, _)) = batch.iter().find(|(_, d)| Some(*d) == err.path.as_deref()) {
+                    return fail(i, unmapped);
+                }
+                let msg = "cannot attribute unmapped where batch";
+                return P4Error::new(P4ErrorKind::Indeterminate, "where", msg).into();
+            }
+            e
+        })?;
+        let mut out = vec![];
+        for (i, d) in batch {
+            match paths.get(d).map(Vec::as_slice).unwrap_or_default() {
+                [p] => out.push((i, p.clone())),
+                [] => return Err(fail(i, unmapped)),
+                _ => return Err(fail(i, multiple)),
+            }
+        }
+        Ok(out)
     }
 
     fn have(&mut self, c: &P4Client, full: bool) -> Result<()> {
+        self.stage = "discover_mapping";
         let mapping =
             ScopeMapping::discover(c, &self.root.join(&self.source), &name(&self.source)?)?;
         let scope = mapping.0.query_scopes.clone();
@@ -612,9 +947,10 @@ impl Snapshot<'_> {
             return Err(P4Error::new(kind, "where", "no effective mapping").into());
         }
         self.mapping = Some(mapping);
-        let by_depot = &mut self.by_depot;
         if full {
+            self.stage = "verify_view";
             self.m.view_hash = Some(view_hash(c, &self.m)?);
+            self.stage = "collect_have";
             let have = c.records(Have(scope.to_vec()))?;
             if have.is_empty() {
                 return Err(BaselineError::NoHaveFiles {
@@ -624,47 +960,59 @@ impl Snapshot<'_> {
             }
             self.m.have_hash = Some(rows_hash(&have)?);
             let mut requests = vec![];
-            for r in &have {
-                let depot = field(r, "depotFile")?;
-                let rev = number(r, "haveRev")?;
-                let path = Self::local(&self.source, c, r)?;
-                if self
-                    .mapping
-                    .as_ref()
-                    .unwrap()
-                    .eval_file(&name(path.strip_prefix(&self.source)?)?)?
-                    .as_deref()
-                    != Some(depot)
+            let paths = self.resolve_record_paths(c, &have)?;
+            let mut have_index = BTreeMap::new();
+            for (i, (r, path)) in have.iter().zip(paths).enumerate() {
+                let invalid = |_| self.record_error(i, r, false, "invalid P4 have record");
+                let depot = field(r, "depotFile").map_err(invalid)?;
+                let rev = number(r, "haveRev").map_err(invalid)?;
+                let key = local_key(&name(&path)?);
+                if have_index.insert(depot, i).is_some()
+                    || self.by_local_key.insert(key, path.clone()).is_some()
                 {
-                    return Err(P4Error::new(
-                        P4ErrorKind::Indeterminate,
-                        "have",
-                        "scope depot mismatch",
-                    )
-                    .into());
+                    return Err(self.record_error(i, r, false, "duplicate P4 have record"));
                 }
-                ensure!(
-                    by_depot.insert(depot.to_owned(), path).is_none(),
-                    "duplicate P4 have record {depot}"
-                );
+                self.by_depot.insert(depot.to_owned(), path);
                 requests.push(format!("{depot}#{rev}"));
             }
-            let files = entries(c.records(FilesAtRevs(requests.clone()))?)?;
-            let stats = entries(c.records(FstatAtRevs(requests))?)?;
-            let paths = by_depot.keys().cloned().collect::<Vec<_>>();
-            let mapping = resolve_where(&paths, &c.records(WhereFiles(paths.clone()))?)?;
-            for (depot, path) in by_depot.iter() {
-                let local = local_key(&name(&self.root.join(path))?);
-                if mapping.get(&local) != Some(depot) {
-                    return Err(P4Error::new(
-                        P4ErrorKind::Indeterminate,
-                        "where",
-                        &format!("mapping mismatch at {local}"),
-                    )
-                    .into());
+            self.stage = "collect_files";
+            let file_rows = c.records(FilesAtRevs(requests.clone()))?;
+            let mut files = BTreeMap::new();
+            let mut pending = BTreeSet::from_iter(requests.clone());
+            for (i, file) in file_rows.iter().enumerate() {
+                let invalid = |_| self.record_error(i, file, false, "invalid P4 files record");
+                let depot = field(file, "depotFile").map_err(invalid)?;
+                let rev = number(file, "rev").map_err(invalid)?;
+                let ty = field(file, "type").map_err(invalid)?;
+                let action = field(file, "action").map_err(invalid)?;
+                if !pending.remove(&format!("{depot}#{rev}")) {
+                    return Err(self.record_error(i, file, false, "unexpected P4 files record"));
                 }
-                let file = &files[depot];
-                let stat = &stats[depot];
+                files.insert(depot, (rev, ty, action));
+            }
+            let missing = |cmd: &str, pending: BTreeSet<String>| -> Result<()> {
+                if let Some(p) = pending.first() {
+                    let msg = format!("missing p4 {cmd} response for {p}");
+                    return Err(P4Error::new(P4ErrorKind::Indeterminate, cmd, &msg).into());
+                }
+                Ok(())
+            };
+            missing("files", pending)?;
+            self.stage = "collect_fstat";
+            let mut pending = BTreeSet::from_iter(requests.clone());
+            let stat_rows = c.records(FstatAtRevs(requests))?;
+            for (i, stat) in stat_rows.iter().enumerate() {
+                let invalid = |_| self.record_error(i, stat, false, "invalid P4 fstat record");
+                let depot = field(stat, "depotFile").map_err(invalid)?;
+                let rev = number(stat, "haveRev").map_err(invalid)?;
+                let head_rev = number(stat, "headRev").map_err(invalid)?;
+                if !pending.remove(&format!("{depot}#{rev}")) {
+                    return Err(self.record_error(i, stat, false, "unexpected P4 fstat record"));
+                }
+                self.resolve_local(stat, None)
+                    .map_err(|e| self.record_error(i, stat, true, e))?;
+                let path = &self.by_depot[depot];
+                let (rev, ty, action) = files[depot];
                 let mut other_open = indexed(stat, "otherOpen");
                 if other_open.is_empty()
                     && let Some(v) = stat.get("otherOpen")
@@ -680,56 +1028,85 @@ impl Snapshot<'_> {
                     }
                 }
                 let entry = ManifestEntry {
-                    depot_file: Some(depot.clone()),
-                    have_rev: Some(number(file, "rev")?),
-                    file_type: Some(field(file, "type")?.into()),
-                    action: Some(field(file, "action")?.into()),
-                    head_rev: Some(number(stat, "headRev")?),
+                    depot_file: Some(depot.to_owned()),
+                    have_rev: Some(rev),
+                    file_type: Some(ty.into()),
+                    action: Some(action.into()),
+                    head_rev: Some(head_rev),
                     digest: stat["digest"].as_str().map(String::from),
                     other_open,
                     ..Default::default()
                 };
-                ensure!(
-                    self.files.insert(path.clone(), entry).is_none(),
-                    "duplicate mapping {local}"
-                );
+                self.files.insert(path.clone(), entry);
+            }
+            missing("fstat", pending)?;
+            self.stage = "verify_where";
+            let batch: Vec<_> = have_index.into_iter().map(|(d, i)| (i, d)).collect();
+            for (i, raw) in self.where_paths(c, &have, batch)? {
+                let r = &have[i];
+                let path = &self.by_depot[field(r, "depotFile")?];
+                if local_key(&raw) != local_key(&name(&self.root.join(path))?) {
+                    return Err(self.record_error(i, r, true, "P4 where mapping mismatch"));
+                }
             }
         } else {
             self.m
                 .warnings
                 .push("unknown: have revisions and unopened changes (use --full)".into());
         }
+        self.stage = "collect_opened";
         let opened = c.records(Opened(scope.to_vec()))?;
         self.m.opened_hash = Some(rows_hash(&opened)?);
-        let changes = if full {
-            self.reconcile = self.collect_reconcile_scopes()?;
-            let rows = self.preview(c)?;
-            self.m.reconcile_hash = Some(rows_hash(&rows)?);
-            rows
-        } else {
-            vec![]
-        };
         let mut restore = BTreeSet::new();
-        for r in opened {
-            let path = self.record_path(c, &r)?;
+        let paths = self.resolve_record_paths(c, &opened)?;
+        for (i, (r, path)) in opened.iter().zip(paths).enumerate() {
             if let Some(rel) = self.analysis_rel(&path) {
                 self.m.readonly_files.push(rel);
             }
+            let invalid = |reason| self.record_error(i, r, false, reason);
+            let action =
+                field(r, "action").map_err(|_| invalid("missing or invalid P4 opened action"))?;
+            let add = match action {
+                "edit" | "delete" | "move/delete" | "integrate" => false,
+                "add" | "move/add" | "branch" => true,
+                _ => return Err(invalid("unexpected P4 opened action")),
+            };
+            if !full {
+                continue;
+            }
             if self.files.contains_key(&path) {
+                ensure!(
+                    !add,
+                    invalid("opened add conflicts with existing have file")
+                );
                 restore.insert(path);
             } else {
+                ensure!(
+                    add,
+                    invalid("opened tracked file missing from have baseline")
+                );
                 self.excluded.insert(path);
             }
         }
+        self.stage = "collect_shelves";
         // A rejected collection has no manifest. Include the observed shelf IDs in its diagnostic.
         for r in c.records(ShelvedChanges(c.client_name.clone()))? {
             self.m
                 .shelves_detected
                 .push(number(&r, "change")?.to_string());
         }
-        for r in changes {
-            let path = self.record_path(c, &r)?;
-            let action = field(&r, "action")?;
+        if !full {
+            self.protect();
+            return Ok(());
+        }
+        self.stage = "collect_reconcile";
+        self.reconcile = self.collect_reconcile_scopes()?;
+        let changes = self.preview(c)?;
+        self.m.reconcile_hash = Some(rows_hash(&changes)?);
+        let paths = self.resolve_record_paths(c, &changes)?;
+        for (i, (r, path)) in changes.iter().zip(paths).enumerate() {
+            let action = field(r, "action")
+                .map_err(|_| self.record_error(i, r, false, "invalid reconcile action"))?;
             let reject = self.cfg.vcs.unopened_changes == UnopenedChanges::Reject;
             if reject
                 && (!matches!(action, "add" | "move/add") || self.editable(&path)?)
@@ -742,22 +1119,26 @@ impl Snapshot<'_> {
                     mapping: self.m.mapping.clone(),
                 })
             }
+            let invalid = |reason| self.record_error(i, r, false, reason);
             match action {
                 "edit" | "delete" | "move/delete" => {
                     ensure!(
                         self.files.contains_key(&path),
-                        "missing have: {}",
-                        path.display()
+                        invalid("reconcile change missing from have baseline")
                     );
                     restore.insert(path);
                 }
                 "add" | "move/add" => {
+                    ensure!(
+                        !self.files.contains_key(&path),
+                        invalid("reconcile add conflicts with existing have file")
+                    );
                     self.excluded.insert(path.clone());
                     self.m
                         .warnings
                         .push(format!("excluded {action}: {}", path.display()));
                 }
-                _ => bail!("unexpected reconcile action {action}"),
+                _ => return Err(invalid("unexpected reconcile action")),
             }
         }
         for (path, e) in &self.files {
@@ -819,19 +1200,6 @@ impl Snapshot<'_> {
             .extend_from_slice(&self.m.readonly_files);
         self.m.effective_readonly.sort();
         self.m.effective_readonly.dedup();
-    }
-
-    fn record_path(&self, c: &P4Client, row: &Value) -> Result<PathBuf> {
-        let path = match row["depotFile"].as_str().and_then(|d| self.by_depot.get(d)) {
-            Some(p) => p.clone(),
-            None => Self::local(&self.source, c, row)?,
-        };
-        let rel = self.analysis_rel(&path).unwrap();
-        ensure!(
-            self.mapping.as_ref().unwrap().eval_file(&rel)?.is_some(),
-            "unmapped P4 path {rel}"
-        );
-        Ok(path)
     }
 
     fn preview(&self, c: &P4Client) -> Result<Vec<Value>> {
@@ -1003,6 +1371,15 @@ impl Snapshot<'_> {
     }
 
     fn materialize(mut self, dest: Option<&Path>, client: Option<&P4Client>) -> Result<Manifest> {
+        self.materialize_inner(dest, client)
+            .map_err(|e| with_mapping(e, self.m.mapping.clone(), self.stage))
+    }
+    fn materialize_inner(
+        &mut self,
+        dest: Option<&Path>,
+        client: Option<&P4Client>,
+    ) -> Result<Manifest> {
+        self.stage = "restore_print";
         let mut printed = BTreeMap::new();
         if dest.is_some()
             && let Some(c) = client
@@ -1035,6 +1412,7 @@ impl Snapshot<'_> {
         if let Some(e) = self.rejected.take() {
             return Err(e.into());
         }
+        self.stage = "materialize";
         let mut disk = BTreeMap::new();
         for (path, mut entry) in std::mem::take(&mut self.files) {
             let src = self.root.join(&path);
@@ -1124,6 +1502,7 @@ impl Snapshot<'_> {
         }
         if let Some(c) = client {
             if dest.is_some() {
+                self.stage = "verify_drift";
                 let scope = &self.mapping.as_ref().unwrap().0.query_scopes;
                 for (label, changed) in [
                     ("view", Some(view_hash(c, &self.m)?) != self.m.view_hash),
@@ -1145,13 +1524,12 @@ impl Snapshot<'_> {
                     }
                 }
                 self.check_links()?;
+                self.stage = "verify_reconcile_drift";
                 let rows = self.preview(c)?;
                 if Some(rows_hash(&rows)?) != self.m.reconcile_hash {
                     return Err(self.drift("reconcile -n"));
                 }
-                for row in &rows {
-                    self.record_path(c, row)?;
-                }
+                self.resolve_record_paths(c, &rows)?;
             }
         } else if let Some(path) = &self.cfg.vcs.prepared_manifest {
             verify_prepared(&self.m, path)?;
@@ -1171,7 +1549,7 @@ impl Snapshot<'_> {
         if dest.is_some() || self.restore.is_empty() {
             self.m.snapshot_id = s0_snapshot_id(&self.m)?;
         }
-        Ok(self.m)
+        Ok(std::mem::take(&mut self.m))
     }
 }
 
@@ -1300,6 +1678,91 @@ mod tests {
     }
 
     #[test]
+    fn unc_client_overlap_and_case_equivalent_have() -> Result<()> {
+        let root = PathBuf::from("//host/share");
+        let cfg = ConfigV2::default();
+        let mapping = ScopeMapping::build(
+            &root,
+            "//host",
+            crate::p4::WhereScopeOutput {
+                rows: vec![json!({"depotFile":"//d/...","path":"//host/share/..."})],
+                ..Default::default()
+            },
+            &[],
+        )?;
+        let mut s = Snapshot {
+            cfg: &cfg,
+            stage: "collect_opened",
+            source: PathBuf::new(),
+            inputs: vec![],
+            files: BTreeMap::new(),
+            by_depot: BTreeMap::new(),
+            by_local_key: BTreeMap::new(),
+            restore: BTreeMap::new(),
+            excluded: BTreeSet::new(),
+            reconcile: vec![],
+            rejected: None,
+            links: LinkCollector::default(),
+            m: Manifest {
+                client: Some(P4Client {
+                    client_name: "host".into(),
+                    active_root: root.clone(),
+                    ..Default::default()
+                }),
+                mapping: Some(mapping.summary()),
+                ..Default::default()
+            },
+            mapping: Some(mapping),
+            root,
+        };
+        let resolve = |s: &Snapshot, r: Value| s.resolve_local(&r, None);
+        let row = json!({"clientFile":"//host/share/a.cc"});
+        assert!(resolve(&s, row.clone()).unwrap_err().contains("ambiguous"));
+        let mut direct = row.clone();
+        direct["path"] = json!("//host/share/a.cc");
+        assert_eq!(resolve(&s, direct).unwrap(), Some("a.cc".into()));
+        let mut by_depot = row.clone();
+        by_depot["depotFile"] = json!("//d/share/a.cc");
+        assert_eq!(resolve(&s, by_depot).unwrap(), Some("share/a.cc".into()));
+        assert_eq!(
+            resolve(&s, json!({"clientFile":"//host/a %2540"})).unwrap(),
+            Some("a %40".into())
+        );
+        for path in [json!(""), json!(3), json!("//host/share/b.cc")] {
+            assert!(resolve(&s, json!({"path":path,"clientFile":"//host/a.cc"})).is_err());
+        }
+        let canonical = PathBuf::from("a.cc");
+        s.by_local_key.insert(local_key("a.cc"), canonical.clone());
+        s.files.insert(
+            canonical.clone(),
+            ManifestEntry {
+                depot_file: Some("//d/a.cc".into()),
+                ..Default::default()
+            },
+        );
+        s.by_depot.insert("//d/a.cc".into(), canonical.clone());
+        assert!(resolve(&s, row).is_err());
+        let mut opened = json!({"action":"edit","clientFile":"//host/A.cc"});
+        let expected = if cfg!(windows) {
+            canonical
+        } else {
+            "A.cc".into()
+        };
+        assert_eq!(resolve(&s, opened.clone()).unwrap(), Some(expected));
+        opened["depotFile"] = json!("//d/A.cc");
+        assert_eq!(resolve(&s, opened).is_err(), cfg!(windows));
+        s.source = "product".into();
+        assert!(
+            resolve(
+                &s,
+                json!({"clientFile":"//host/other/a.cc","depotFile":"//d/a.cc"})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn deep_exclusions_jump_and_missing_have() -> Result<()> {
         let tmp = temp("scopes");
         let cfg = config(&tmp);
@@ -1328,6 +1791,8 @@ mod tests {
         )?;
         assert_eq!(mapping.0.query_scopes.len(), 2);
         let mut s = Snapshot {
+            stage: "collect_reconcile",
+            by_local_key: BTreeMap::new(),
             cfg: &cfg,
             source: "product".into(),
             inputs: vec![],
@@ -1368,6 +1833,48 @@ mod tests {
         .map(|p| filespec(&analysis, p, false));
         expected.sort();
         assert_eq!(scopes, expected);
+        s.reconcile = scopes.clone();
+        s.m.mapping = Some(s.mapping.as_ref().unwrap().summary());
+        s.m.client = Some(P4Client {
+            client_name: "ws".into(),
+            active_root: s.root.clone(),
+            ..Default::default()
+        });
+        let keep = "modA/src/gen/keep.h";
+        for row in [
+            json!({"path":analysis.join(keep)}),
+            json!({"clientFile":format!("//ws/product/{keep}")}),
+            json!({"depotFile":format!("//d/{keep}")}),
+        ] {
+            let err = s
+                .record_error(2, &row, true, "conflict")
+                .downcast::<BaselineError>()
+                .unwrap();
+            let BaselineError::P4LocalPathUnresolved { detail, .. } = err else {
+                panic!("{err}")
+            };
+            assert_eq!(detail.query_scope, Some(filespec(&analysis, keep, false)));
+            assert_eq!(detail.scope_count, scopes.len());
+            assert_eq!(detail.record_index, 2);
+            assert_eq!(detail.command, "reconcile -n");
+        }
+        let single = filespec(&analysis, "single.h", false);
+        let row = json!({"clientFile":"//ws/product/single.h","depotFile":"//d/modA/src/missing"});
+        assert_eq!(s.query_scope(&scopes, &row), Some(single));
+        s.stage = "collect_fstat";
+        let scopes_have = &s.m.mapping.as_ref().unwrap().query_scopes;
+        assert_eq!(
+            s.query_scope(scopes_have, &row),
+            Some(filespec(&analysis, "modA", true))
+        );
+        let recursive = filespec(&analysis, "modA/src", true);
+        let mut overlap = vec![filespec(&analysis, "modA", true), recursive.clone()];
+        let file = filespec(&analysis, "modA/src/a #.h", false);
+        let r = json!({"path":analysis.join("modA/src/a #.h")});
+        assert_eq!(s.query_scope(&overlap, &r), Some(recursive));
+        overlap.push(file.clone());
+        assert_eq!(s.query_scope(&overlap, &r), Some(file));
+
         s.walk(s.source.clone(), false, None)?;
         s.check_links()?;
         fs::write(analysis.join("modA/src/new"), "")?;
@@ -1624,10 +2131,131 @@ mod tests {
         assert!(
             matches!(error,BaselineError::NoHaveFiles{mapping} if mapping.status==MappingStatus::Mapped)
         );
-        write("have", have)?;
-        write("where", mappings)?;
+        write("have", have.clone())?;
+        write("where", mappings.clone())?;
         write("files", files.clone())?;
+        stats[1]["clientFile"] = json!("//ws/product/b");
+        write("fstat", stats.clone())?;
+        let failure = |full| {
+            inspect(&cfg, Some(&c), full)
+                .unwrap_err()
+                .downcast::<BaselineError>()
+                .unwrap()
+        };
+        let opened = fs::read(tmp.join("opened"))?;
+        for row in [
+            json!({"clientFile":"//ws/product/a"}),
+            json!({"clientFile":"//ws/product/a","action":""}),
+            json!({"clientFile":"//ws/product/a","action":12}),
+            json!({"clientFile":"//ws/product/a","action":"unknown"}),
+        ] {
+            write("opened", vec![row])?;
+            for full in [false, true] {
+                let err = failure(full);
+                assert!(
+                    matches!(&err,BaselineError::P4RecordInvalid{detail,mapping:Some(_),..} if detail.stage=="collect_opened" && detail.record_index==0),
+                    "{err}"
+                );
+            }
+        }
+        for (file, action) in [("new", "edit"), ("a", "add"), ("b", "branch")] {
+            write(
+                "opened",
+                vec![json!({"clientFile":format!("//ws/product/{file}"),"action":action})],
+            )?;
+            assert!(
+                matches!(failure(true),BaselineError::P4RecordInvalid{detail,..} if detail.stage=="collect_opened")
+            );
+        }
+        fs::write(tmp.join("opened"), opened)?;
+        write(
+            "reconcile",
+            vec![json!({"clientFile":"//ws/product/a","action":"add"})],
+        )?;
+        assert!(
+            matches!(failure(true),BaselineError::P4RecordInvalid{detail,..} if detail.stage=="collect_reconcile")
+        );
+        let check_path = |stage: &str, index: usize| {
+            let err = failure(true);
+            let BaselineError::P4LocalPathUnresolved {
+                detail,
+                mapping: Some(mapping),
+                ..
+            } = err
+            else {
+                panic!("{err}")
+            };
+            assert_eq!(detail.stage, stage);
+            assert_eq!(detail.record_index, index);
+            assert_eq!(detail.depot_file.as_deref(), Some("//d/b"));
+            assert_eq!(mapping.status, MappingStatus::Mapped);
+        };
+        let mut conflicting = stats.clone();
+        conflicting[1]["clientFile"] = json!("//ws/product/c");
+        conflicting.swap(1, 2);
+        write("fstat", conflicting)?;
+        check_path("collect_fstat", 2);
+        write("fstat", stats[..2].to_vec())?;
+        let missing = failure(true);
+        assert!(
+            missing
+                .to_string()
+                .contains("missing p4 fstat response for //d/c#4")
+        );
+        assert!(matches!(
+            missing,
+            BaselineError::P4 {
+                stage: "collect_fstat",
+                mapping: Some(_),
+                ..
+            }
+        ));
         write("fstat", stats)?;
+        let mut unattributed = mappings.clone();
+        unattributed.push(json!({"data":"not in client view","level":1}));
+        write("where", unattributed)?;
+        assert!(matches!(
+            failure(true),
+            BaselineError::P4 { stage: "verify_where", error, .. }
+                if error.kind == P4ErrorKind::Indeterminate && error.command == "where"
+        ));
+        let mut multiple = mappings.clone();
+        multiple.push(json!({"depotFile":"//d/b","path":product.join("other")}));
+        write("where", multiple)?;
+        check_path("verify_where", 1);
+        let mut depot_only = have.clone();
+        for row in &mut depot_only {
+            row.as_object_mut().unwrap().remove("clientFile");
+        }
+        write("have", depot_only)?;
+        check_path("collect_have", 1);
+        write("where", vec![mappings[0].clone(), mappings[2].clone()])?;
+        check_path("collect_have", 1);
+        write("where", mappings)?;
+        write("reconcile", vec![])?;
+        let before = fs::read_to_string(tmp.join("log"))?.len();
+        assert!(inspect(&cfg, Some(&c), true)?.p4_verified);
+        let calls = fs::read_to_string(tmp.join("log"))?;
+        assert_eq!(
+            &calls[before..],
+            "where\nclient\nhave\nwhere\nfiles\nfstat\nwhere\nopened\nchanges\nreconcile\n"
+        );
+        let mut duplicate = have.clone();
+        duplicate.push(have[0].clone());
+        write("have", duplicate)?;
+        assert!(matches!(
+            failure(true),
+            BaselineError::P4RecordInvalid { detail, .. }
+                if detail.stage == "collect_have" && detail.record_index == 3
+        ));
+        write("have", have)?;
+        let mut duplicate = files.clone();
+        duplicate[2] = duplicate[0].clone();
+        write("files", duplicate)?;
+        assert!(
+            matches!(failure(true),BaselineError::P4RecordInvalid{detail,..} if detail.stage=="collect_files" && detail.record_index==2)
+        );
+        write("files", files.clone())?;
         write(
             "reconcile",
             vec![
