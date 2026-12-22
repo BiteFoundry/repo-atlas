@@ -34,8 +34,8 @@ command_timeout_seconds = 60
 objective = "runtime"
 scope = "micro"
 beam_width = 1
-max_rounds = 1
-candidates_per_round = 1
+max_rounds = 2
+candidates_per_round = 2
 max_attempts = 1
 max_wall_seconds = 300
 

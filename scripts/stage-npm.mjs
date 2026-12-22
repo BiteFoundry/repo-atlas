@@ -157,8 +157,10 @@ function stageMeta({ outDir, version, clangVer }) {
   const pkgDir = path.join(outDir, 'repo-atlas');
   const binDir = path.join(pkgDir, 'bin');
   const skillDir = path.join(pkgDir, 'skills', 'repo-atlas');
+  const docsDir = path.join(pkgDir, 'docs');
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(skillDir, { recursive: true });
+  fs.mkdirSync(docsDir, { recursive: true });
 
   const srcBin = path.join(root, 'npm', 'repo-atlas', 'bin');
   for (const file of ['run.js', 'repo-atlas.js', 'atlas-harness.js']) {
@@ -171,6 +173,7 @@ function stageMeta({ outDir, version, clangVer }) {
   fs.copyFileSync(path.join(root, 'LICENSE'), path.join(pkgDir, 'LICENSE'));
   fs.copyFileSync(path.join(root, 'THIRD-PARTY-NOTICES.md'), path.join(pkgDir, 'THIRD-PARTY-NOTICES.md'));
   fs.copyFileSync(path.join(root, 'docs', 'skills', 'repo-atlas', 'SKILL.md'), path.join(skillDir, 'SKILL.md'));
+  fs.copyFileSync(path.join(root, 'docs', 'P4-RSI-GUIDE.md'), path.join(docsDir, 'P4-RSI-GUIDE.md'));
 
   const optionalDependencies = {
     ...Object.fromEntries(PLATFORMS.map((p) => [p.pkg, version])),
@@ -185,7 +188,7 @@ function stageMeta({ outDir, version, clangVer }) {
       'repo-atlas': 'bin/repo-atlas.js',
       'atlas-harness': 'bin/atlas-harness.js',
     },
-    files: ['bin/', 'skills/', 'LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.md'],
+    files: ['bin/', 'skills/', 'docs/', 'LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.md'],
     engines: { node: '>=18.0.0' },
     optionalDependencies,
     keywords: ['repo-atlas', 'call-graph', 'mcp', 'rust', 'cpp', 'static-analysis', 'refactoring', 'bitefoundry'],

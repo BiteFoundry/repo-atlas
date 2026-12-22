@@ -1,0 +1,38 @@
+version = 2
+
+[vcs]
+kind = "p4"
+baseline = "prepared"
+prepared_dir = "prepared"
+prepared_manifest = "prepared-manifest.json"
+
+[workspace]
+state_root = "rsi-state"
+source_subdir = "product"
+editable = ["core/"]
+readonly = ["inc/"]
+external_inputs = ["external_shared"]
+
+[cpp]
+compile_commands = "prepared/compile_commands.json"
+path_map = ["/prepared={workspace}"]
+symlinks = "resolve"
+no_ir = true
+
+[execution]
+sandbox = "bwrap"
+build = ["g++", "-std=c++17", "-Iproduct/inc", "product/core/main.cc", "-o", "{build_dir}/sample"]
+release_bin = "{build_dir}/sample"
+test = ["/bin/sh", "-c", '''
+status=pass
+"$1" || status=fail
+printf '{"tests":[{"name":"shared-constant","status":"%s"}]}\n' "$status" > "$2"
+[ "$status" = pass ]
+''', "test", "{bin}", "{test_report}"]
+test_format = "json"
+
+[rsi]
+max_rounds = 0
+
+[output]
+directory = "{state}/export"
