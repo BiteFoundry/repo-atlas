@@ -278,6 +278,124 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
     ))
 }
 
+pub fn latest(state: &Path, run: Option<&str>) -> anyhow::Result<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    for e in std::fs::read_dir(state.join("runs"))? {
+        let e = e?;
+        if e.file_type()?.is_dir() && run.is_none_or(|id| e.file_name() == id) {
+            dirs.push(e.path());
+        }
+    }
+    dirs.into_iter().max().context("no matching run")
+}
+
+pub fn markdown(data: &Value) -> String {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let final_check = &data["finalVerify"];
+    let result = match final_check["passed"].as_bool() {
+        Some(true) => "passed",
+        Some(false) => "failed",
+        None => "disabled",
+    };
+    let mut md = format!(
+        "# RSI {}\n\nSnapshot `{}` · {} · sandbox {}\n\nFinal verification {result} {}\n\n",
+        text(&data["runId"]),
+        text(&data["snapshotId"]),
+        text(&data["stopReason"]),
+        text(&data["sandbox"]),
+        text(&final_check["reason"])
+    );
+    if data["originalClientDrifted"] == true {
+        md.push_str("**originalClientDrifted**\n\n");
+    }
+    for row in data["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(final_check))
+    {
+        if row["outcome"].is_string() {
+            let _ = writeln!(
+                md,
+                "- **{}** {} {} {}",
+                text(&row["outcome"]),
+                text(&row["candidate"]["id"]),
+                text(&row["snapshotId"]),
+                text(&row["reason"])
+            );
+        } else if row["workloads"].is_array() {
+            md.push_str("\n## Cumulative measurements\n");
+        }
+        for w in workloads(row) {
+            let _ = writeln!(
+                md,
+                "  - {} · {}% speedup ({}, p = {})",
+                text(&w["name"]),
+                w["speedupPct"],
+                text(&w["timeMetric"]),
+                w["pTime"]
+            );
+        }
+    }
+    md
+}
+
+pub fn show(path: &Path, run: Option<&str>, format: crate::ReportFormat) -> anyhow::Result<()> {
+    let mut file = path.to_owned();
+    if path.is_dir() {
+        file = path.join(".atlas-harness/log.jsonl");
+        if !file.is_file() {
+            file = path.join("export/report.json");
+            if !file.is_file() {
+                file = path.join("report.json");
+            }
+            if path.join("runs").is_dir() {
+                let dir = latest(path, run)?.join("private");
+                file = dir.join("report.json");
+                if !file.exists() {
+                    file = dir.join("log.jsonl");
+                }
+            }
+        }
+    }
+    let text = crate::read(&file)?;
+    if file.extension().is_some_and(|e| e == "json") {
+        let data: Value = serde_json::from_str(&text)?;
+        anyhow::ensure!(run.is_none_or(|r| data["runId"] == r), "no matching run");
+        match format {
+            crate::ReportFormat::Json => println!("{text}"),
+            crate::ReportFormat::Md => print!("{}", markdown(&data)),
+        }
+    } else if matches!(format, crate::ReportFormat::Md) {
+        let entries = rows(&text);
+        if entries.first().is_some_and(|r| r["outcome"] == "baseline") {
+            let id = last_run(&entries).context("missing run")?;
+            anyhow::ensure!(run.is_none_or(|r| r == id), "no matching run");
+            let snapshot = entries
+                .iter()
+                .rev()
+                .find(|r| matches!(r["outcome"].as_str(), Some("baseline" | "commit")))
+                .unwrap();
+            print!(
+                "{}",
+                markdown(
+                    &serde_json::json!({"runId":id,"snapshotId":snapshot["snapshotId"],"rows":entries})
+                )
+            );
+        } else {
+            print!("{}", report(&file, run)?);
+        }
+    } else {
+        let mut rows = rows(&text);
+        if let Some(id) = run.or_else(|| last_run(&rows)).map(str::to_owned) {
+            rows.retain(|r| r["run"] == id);
+        }
+        anyhow::ensure!(!rows.is_empty(), "no matching run");
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

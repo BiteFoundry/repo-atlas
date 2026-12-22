@@ -32,12 +32,17 @@ pub struct Stage2Bench {
 }
 
 fn bench_limits(cfg: &Config) -> (MeasureObjective, ParetoThresholds) {
-    let objective = match cfg.target.objective {
+    thresholds(cfg.target.objective, &cfg.gate)
+}
+pub fn thresholds(
+    objective: Objective,
+    g: &crate::config::Gate,
+) -> (MeasureObjective, ParetoThresholds) {
+    let objective = match objective {
         Objective::Runtime => MeasureObjective::Runtime,
         Objective::Memory => MeasureObjective::Memory,
         Objective::Pareto => MeasureObjective::Pareto,
     };
-    let g = &cfg.gate;
     (
         objective,
         ParetoThresholds {

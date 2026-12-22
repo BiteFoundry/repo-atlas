@@ -313,8 +313,7 @@ impl Database {
     }
 }
 
-/// Return the digest of the remapped database and response files.
-pub fn remap(config: &ConfigV2, paths: &RemapPaths) -> Result<String> {
+fn mapped(config: &ConfigV2, paths: &RemapPaths) -> Result<Database> {
     let input = std::path::absolute(&paths.input)?;
     ensure!(
         input.symlink_metadata()?.is_file(),
@@ -353,8 +352,22 @@ pub fn remap(config: &ConfigV2, paths: &RemapPaths) -> Result<String> {
         "compile_commands.json".into(),
         serde_json::to_vec_pretty(&entries)?,
     );
+    Ok(db)
+}
+
+pub(crate) fn mapped_digest(config: &ConfigV2, paths: &RemapPaths) -> Result<String> {
     let mut hash = Sha256::new();
-    let source = input.canonicalize()?;
+    for data in mapped(config, paths)?.files.values() {
+        hash.update(data);
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+/// Return the digest of the remapped database and response files.
+pub fn remap(config: &ConfigV2, paths: &RemapPaths) -> Result<String> {
+    let db = mapped(config, paths)?;
+    let mut hash = Sha256::new();
+    let source = paths.input.canonicalize()?;
     for (name, data) in db.files {
         let target = db.dir.join(name);
         db.original.check("CDB output", &target)?;
