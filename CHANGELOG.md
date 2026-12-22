@@ -2,6 +2,33 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.1 (2026-12-22)
+
+Git 저장소나 P4 서버 쓰기 없이 Perforce(`have`) 또는 독립 준비(`prepared`) 기준본에서 비-CMake C/C++ 저장소의 반복 성능·구조 개선 루프를 실행하고 검증된 누적 패치와 보고서를 내보내는 **무-Git Perforce C/C++ RSI (`version = 2`)** 지원 릴리스. 기존 Git(`version = 1`) 동작과 `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·C/C++ 파싱 캐시 `FORMAT 24`·번들 `libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` 유지. `build --report` / `update --report`에 선택 필드 `unitCoverage`, `skippedUnitFiles`를 추가함(비어 있으면 생략되어 기존 소비자 그대로 호환)
+- **파싱 캐시**: `repo-atlas-cpp-cache/24` **유지**
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.5.1` 버전 bump에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.1`**으로 동기화
+
+### 주요 변경 사항
+
+- **읽기 전용 Perforce 어댑터 & 실행 계획 (`atlas-harness plan`, `p4.rs`, `baseline.rs`)**:
+  - 10개 읽기 명령만 허용하는 `P4ReadCmd` 화이트리스트(`info`, `client -o`, `where`, `have`, `files`, `fstat`, `opened`, `changes -s shelved`, `reconcile -n`, `-ztag -G -x - print`)를 구현해 원본 client·P4 서버 쓰기를 타입 수준에서 차단
+  - `atlas-harness plan <path> --config <v2.toml> [--vcs auto|p4] [--format text|json] [--full]` 추가: 디스크·서버 쓰기 0건으로 `activeRoot`, `view`, `analysisRoot`, `buildRoot`, `editable`/`readonly`/`externalInputs`, `writeScope`, 미오픈 변경 상태(`unknown` / `--full` `checked`) 및 누락 설정 진단을 stdout 출력
+  - 파일별 `#have` 리비전(`have`)과 독립 사본(`prepared` + 선택 SHA-256 manifest) 기준본을 지원(`submitted`는 명시 오류); `opened` 파일 자동 제외·순수 `#have` 무손실 복원(비UTF-8 포함)·수집 사후 `reconcile -n` 재검증으로 혼합 스냅샷 차단
+- **파일시스템 격리 작업공간, CDB 재매핑 & 비-CMake 빌드/테스트/측정 (`workspace.rs`, `sandbox.rs`, `cdb_remap.rs`, `test_runner.rs`, `measure.rs`)**:
+  - `private/`(하네스 전용)와 `work/slot-*`(후보 격리)를 분리하고, Linux 최소 루트 `bwrap --unshare-net --unshare-pid` + `P4*`/바이너리 마스킹 및 사용자 격리 실행기(`sandbox = "custom"`), 프로세스 그룹 타임아웃·슬롯 taint를 구현
+  - 공유 `atlas-common::cdb_path` 기반으로 CDB, 중첩 `@rsp`, MSVC `/I`/`/FI`, `gen_cmd` 생성 헤더의 원본 경로 누출을 빌드 전에 차단하고, 후보 `CandidateIdentity`를 인덱스·MCP·빌드·보고서에 일관 연결
+  - 비-CMake `{ argv, cwd }` 빌드·테스트·측정·비교기 래퍼, 이름별 테스트 비교(`json`/`junit`/`ctest`; `Fail -> Timeout`/`SEGFAULT` 무조건 기각), `before_bin`/`after_bin` 읽기전용 A/B 측정·지표 잠금, 불변 `run_fingerprint.json` vs 가변 `current.json` `--resume` 복구 및 Beam 토너먼트/스태킹 구현
+- **원자적 패치 Export & 문서·예제 (`export.rs`, `patch.rs`, `docs/P4-RSI-GUIDE.md`, `examples/p4-cpp-rsi/`)**:
+  - `unsafe`-free `.bundles/<seq>` + 원자적 `current` 포인터 교체로 원본 client 외부에 `baseline.json`, 자가 검증된 `accepted.patch`, P0-6 메타데이터 `changes.json`, `report.md`, `report.json`을 출력하고 기존 사용자 파일을 보존
+  - `repo-atlas build`/`update`에 `--no-git`, `--no-cmake`, `--report`, `--changed-files-json`과 전 경로 TU 의존성 coverage 보고를 추가(`atlas-cpp`, `atlas-cli`)
+  - 인수 테스트 `A01–A12`(실제 `repo-atlas`, `git`/`cmake` 0회 카나리아, 실 Linux `bwrap`, `patch -p1 --dry-run`), 비-CMake C++ 예제(`examples/p4-cpp-rsi/`), 운영 가이드(`docs/P4-RSI-GUIDE.md`) 추가
+
 ## v0.5.0 (2026-12-22)
 
 Rust와 C/C++ 저장소의 런타임·메모리 성능을 자율적으로 반복 개선하는 폐루프 **RSI(Recursive Self-Improvement) 하네스(`atlas-harness`)** 1~4단계 구현, `samply`/Firefox Profiler 및 Valgrind DHAT 2축 프로파일 수집(`repo-atlas ingest-profile`), 그리고 `repo-atlas` 자체 도그푸딩으로 검증된 검증·패킹·그래프 비교 성능 개선을 담은 마이너 릴리스. `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·C/C++ 파싱 캐시 `FORMAT 24`·번들 `libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 호환성은 모두 유지한다.
