@@ -6,13 +6,57 @@ use crate::{
     macro_plan,
 };
 use atlas_engine::{
-    Engine, HotspotOptions, HotspotSort, MetricsSidecar, Reached, SmellKind, SmellOptions, View,
-    compute_static_metrics, hotspots, smells, tests_for,
+    Engine, HotspotOptions, HotspotSort, MetricsSidecar, Node, Reached, SmellKind, SmellOptions,
+    StaticTestReach, View, compute_static_metrics, hotspots, smells, static_test_count_for,
 };
 use atlas_model::{Atlas, schema::Function};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum SeedDirection {
+    #[default]
+    Both,
+    Callers,
+    Callees,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TriageScope {
+    pub include_prefix: Vec<String>,
+    pub files_from: Vec<String>,
+    pub seeds: Vec<String>,
+    pub depth: usize,
+    pub direction: SeedDirection,
+    pub time_budget_secs: Option<u64>,
+}
+
+impl TriageScope {
+    pub fn with_default_depth() -> Self {
+        Self {
+            depth: 1,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncompleteTriage {
+    pub incomplete: bool,
+    pub reason: String,
+    pub elapsed_ms: u64,
+    pub scanned: usize,
+    pub scored: usize,
+}
+
+#[derive(Debug)]
+pub enum TriageOutcome {
+    Complete(Vec<Candidate>),
+    TimedOut(IncompleteTriage),
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,6 +163,73 @@ fn excluded(file: &str, queue: &Queue, readonly: &[String]) -> bool {
         || readonly.iter().any(|p| matches_readonly_prefix(file, p))
 }
 
+fn resolve_seed(view: &View<'_>, seed: &str) -> anyhow::Result<Node> {
+    let functions = &view.snapshot.functions;
+    if let Some(n) = functions.get_index_of(seed) {
+        return Ok(n as Node);
+    }
+    let matching = |matches: &dyn Fn(&Function) -> bool| {
+        functions
+            .iter()
+            .filter_map(|(&id, f)| matches(f).then_some(id))
+            .collect::<Vec<_>>()
+    };
+    let mut ids = matching(&|f| f.symbol.as_deref() == Some(seed));
+    if ids.is_empty() {
+        ids = matching(&|f| f.name == seed);
+    }
+    match ids.as_slice() {
+        [] => anyhow::bail!("seed not found in atlas: {seed}"),
+        [id] => Ok(view.graph.node(id).unwrap()),
+        _ => anyhow::bail!(
+            "ambiguous seed {seed}, specify an id from {}",
+            ids.join(", ")
+        ),
+    }
+}
+
+fn seed_nodes(
+    view: &View<'_>,
+    scope: &TriageScope,
+    expired: impl Fn() -> bool,
+) -> anyhow::Result<Option<HashSet<Node>>> {
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    for seed in &scope.seeds {
+        if expired() {
+            return Ok(None);
+        }
+        let node = resolve_seed(view, seed)?;
+        if seen.insert(node) {
+            queue.push_back((node, 0));
+        }
+    }
+    while let Some((node, depth)) = queue.pop_front() {
+        if expired() {
+            return Ok(None);
+        }
+        if depth == scope.depth {
+            break;
+        }
+        let mut visit = |n| {
+            if seen.insert(n) {
+                queue.push_back((n, depth + 1));
+            }
+        };
+        if scope.direction != SeedDirection::Callers {
+            for (to, _) in view.graph.out(node) {
+                visit(to);
+            }
+        }
+        if scope.direction != SeedDirection::Callees {
+            for (from, ..) in view.graph.arcs_into(node) {
+                visit(from);
+            }
+        }
+    }
+    Ok(Some(seen))
+}
+
 /// At most `limit` functions, each once. `struct`: god_function, then hub, then duplicate smells, then
 /// the top hotspots; functions a command reaches come first, then those a test reaches. `perf`: the
 /// sidecar's profiled functions by self time, then nested_loop and loop_hot_op smells; functions a command reaches
@@ -130,11 +241,15 @@ pub fn candidates(
     readonly: &[String],
     target: Option<&str>,
 ) -> anyhow::Result<Vec<Candidate>> {
-    let engine = Engine::new(atlas)?;
-    let view = engine.view(0);
-    let excluded = |file: &str| excluded(file, queue, readonly);
-    let out = ranked_candidates(atlas, &view, queue, sidecar, excluded);
-    select_target(atlas, &view, out, excluded, target)
+    let scope = &TriageScope::with_default_depth();
+    let result = match target {
+        None => pick_scoped(atlas, queue, sidecar, readonly, scope),
+        Some(_) => ranked_candidates(atlas, queue, sidecar, readonly, scope, target),
+    }?;
+    match result {
+        TriageOutcome::Complete(out) => Ok(out),
+        TriageOutcome::TimedOut(t) => anyhow::bail!("{}", t.reason),
+    }
 }
 
 fn select_target(
@@ -400,13 +515,30 @@ fn candidate(
     score: f64,
     reason: String,
 ) -> Candidate {
-    let id = f.id.as_str();
+    with_counts(
+        f,
+        kind,
+        score,
+        reason,
+        view.command_count_for(&f.id),
+        static_test_count_for(atlas, view, &f.id),
+    )
+}
+
+fn with_counts(
+    f: &Function,
+    kind: String,
+    score: f64,
+    reason: String,
+    commands: usize,
+    tests: usize,
+) -> Candidate {
     Candidate {
-        commands: view.kinship(id).len(),
-        tests: tests_for(atlas, view, &[id], None).tests.len(),
+        commands,
+        tests,
         file: f.file.clone(),
         line: f.line,
-        id: id.into(),
+        id: f.id.clone(),
         kind,
         score,
         reason,
@@ -415,15 +547,67 @@ fn candidate(
     }
 }
 
-fn ranked_candidates(
+/// Rank in the full view. File selectors form a union, intersected with the seed neighborhood.
+pub fn pick_scoped(
     atlas: &Atlas,
-    view: &View<'_>,
     queue: &Queue,
     sidecar: Option<&MetricsSidecar>,
-    excluded: impl Fn(&str) -> bool,
-) -> Vec<Candidate> {
+    readonly: &[String],
+    scope: &TriageScope,
+) -> anyhow::Result<TriageOutcome> {
+    ranked_candidates(atlas, queue, sidecar, readonly, scope, None)
+}
+
+fn ranked_candidates(
+    atlas: &Atlas,
+    queue: &Queue,
+    sidecar: Option<&MetricsSidecar>,
+    readonly: &[String],
+    scope: &TriageScope,
+    target: Option<&str>,
+) -> anyhow::Result<TriageOutcome> {
+    let start = Instant::now();
+    let expired = || {
+        scope
+            .time_budget_secs
+            .is_some_and(|s| start.elapsed().as_secs() >= s)
+    };
+    let timeout = |scanned, scored| {
+        Ok(TriageOutcome::TimedOut(IncompleteTriage {
+            incomplete: true,
+            reason: "time_budget_exceeded".into(),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            scanned,
+            scored,
+        }))
+    };
+    if expired() {
+        return timeout(0, 0);
+    }
+    let view = &Engine::new(atlas)?.view(0);
+    let Some(seeds) = seed_nodes(view, scope, expired)? else {
+        return timeout(0, 0);
+    };
+    let normalize = |p: &str| p.replace('\\', "/").trim_start_matches("./").to_owned();
+    let files: HashSet<_> = scope.files_from.iter().map(|p| normalize(p)).collect();
+    let in_scope = |node, file: &str| {
+        (scope.seeds.is_empty() || seeds.contains(&node))
+            && ((files.is_empty() && scope.include_prefix.is_empty())
+                || (!files.is_empty() && files.contains(&normalize(file)))
+                || scope
+                    .include_prefix
+                    .iter()
+                    .any(|p| matches_exclude_prefix(file, p)))
+    };
+    if expired() {
+        return timeout(0, 0);
+    }
     let (mode, limit) = (queue.mode, queue.limit);
     let index = compute_static_metrics(atlas, view);
+    let scanned = index.by_id.len();
+    if expired() {
+        return timeout(scanned, 0);
+    }
     let (kinds, sort_by): (&[SmellKind], _) = match mode {
         Mode::Struct => (
             &[SmellKind::GodFunction, SmellKind::Hub, SmellKind::Duplicate],
@@ -436,6 +620,9 @@ fn ranked_candidates(
     };
     // the kinds in the order above (their scores do not compare), each in the engine's order
     let mut smelly = smells(atlas, view, &index, None, &SmellOptions::default()).items;
+    if expired() {
+        return timeout(scanned, 0);
+    }
     smelly.retain(|i| kinds.contains(&i.kind));
     smelly.sort_by_key(|i| kinds.iter().position(|k| *k == i.kind));
     let smelly = smelly.into_iter();
@@ -445,19 +632,15 @@ fn ranked_candidates(
         let id = id.unwrap_or(&i.target).to_string();
         (id, i.kind.as_str().to_string(), i.score, i.reason)
     });
-    let smelly = smelly.filter(|(id, ..)| {
-        view.snapshot
-            .functions
-            .get(id.as_str())
-            .is_some_and(|f| !excluded(&f.file))
-    });
     let options = HotspotOptions {
         sort_by,
         ..HotspotOptions::default()
     };
     let hot = hotspots(atlas, view, &index, sidecar, &options).rows;
-    let hot = hot.into_iter().filter(|r| !excluded(&r.file));
-    let rows = hot.filter_map(|r| {
+    if expired() {
+        return timeout(scanned, 0);
+    }
+    let rows = hot.into_iter().filter_map(|r| {
         let m = r.metrics;
         match (mode, &r.profile) {
             (Mode::Perf, Some(p)) if p.self_pct > 0.0 => {
@@ -473,24 +656,56 @@ fn ranked_candidates(
             }
         }
     });
-    let rows = rows.take(limit);
-    let found: Vec<(String, String, f64, String)> = match mode {
-        Mode::Struct => smelly.chain(rows).collect(),
-        Mode::Perf => rows.chain(smelly).collect(),
+    let found: Box<dyn Iterator<Item = _>> = match mode {
+        Mode::Struct => Box::new(smelly.chain(rows)),
+        Mode::Perf => Box::new(rows.chain(smelly)),
     };
 
+    let tests = StaticTestReach::new(atlas, view);
+    let tested = (mode == Mode::Struct).then(|| tests.functions_reached_by_any_test());
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (id, kind, score, reason) in found {
-        if let Some(f) = view.snapshot.functions.get(id.as_str())
-            && seen.insert(id)
+        if expired() {
+            return timeout(scanned, out.len());
+        }
+        if let Some((n, _, &f)) = view.snapshot.functions.get_full(id.as_str())
+            && !excluded(&f.file, queue, readonly)
+            && in_scope(n as Node, &f.file)
+            && seen.insert(n)
         {
-            out.push(candidate(atlas, view, f, kind, score, reason));
+            let key = (
+                view.reached(&id) != Some(Reached::Command),
+                tested.as_ref().is_some_and(|t| !t[n]),
+            );
+            out.push((key, n as Node, f, kind, score, reason));
         }
     }
-    out.sort_by_key(|c| (c.commands == 0, mode == Mode::Struct && c.tests == 0));
+    let scored = out.len();
+    out.sort_by_key(|r| r.0);
     out.truncate(limit);
-    out
+    let nodes: Vec<_> = out.iter().map(|r| r.1).collect();
+    if expired() {
+        return timeout(scanned, scored);
+    }
+    let Some(commands) = view.command_counts_while(&nodes, || !expired()) else {
+        return timeout(scanned, scored);
+    };
+    let Some(counts) = tests.counts_while(&nodes, || !expired()) else {
+        return timeout(scanned, scored);
+    };
+    let winners = out
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, _, f, kind, score, reason))| {
+            with_counts(f, kind, score, reason, commands[i], counts[i])
+        })
+        .collect();
+    if expired() {
+        return timeout(scanned, scored);
+    }
+    let excluded = |file: &str| excluded(file, queue, readonly);
+    select_target(atlas, view, winners, excluded, target).map(TriageOutcome::Complete)
 }
 
 #[cfg(test)]
@@ -649,6 +864,247 @@ mod tests {
 
     fn ids(found: &[Candidate]) -> Vec<(&str, &str)> {
         (found.iter().map(|c| (c.id.as_str(), c.kind.as_str()))).collect()
+    }
+
+    fn scoped(
+        a: &Atlas,
+        queue: &Queue,
+        sidecar: Option<&MetricsSidecar>,
+        scope: &TriageScope,
+    ) -> Vec<Candidate> {
+        let TriageOutcome::Complete(found) = pick_scoped(a, queue, sidecar, &[], scope).unwrap()
+        else {
+            panic!("unexpected timeout")
+        };
+        found
+    }
+
+    #[test]
+    fn e01_3_files_preserve_global_scores_order_and_outside_reach() {
+        let (mut a, s) = paired();
+        for (f, file) in
+            a.base
+                .functions
+                .iter_mut()
+                .zip(["lib2/a.rs", r"lib\b.rs", "lib/c.rs", "extra/d.rs"])
+        {
+            f.file = file.into();
+        }
+        a.base.functions[0].end_line = Some(210);
+        a.base.functions[2].end_line = Some(150);
+        a.tests.as_mut().unwrap()[0].entry = Some(vec!["a".into()]);
+        let mut q = crate::fixture::run_args(&["--limit", "1000000"]).queue;
+        for mode in [Mode::Struct, Mode::Perf] {
+            q.mode = mode;
+            let full = candidates(&a, &q, Some(&s), &[], None).unwrap();
+            assert_eq!(full.len(), 4);
+            let b = full.iter().find(|c| c.id == "b").unwrap();
+            assert_eq!((b.commands, b.tests), (1, 1));
+            assert_eq!(full[0].id, "a");
+            for (prefix, files, keep) in [
+                (vec![r"lib\".into()], vec![], "bc"),
+                (
+                    vec![],
+                    vec!["./lib/b.rs".into(), r"extra\d.rs".into()],
+                    "bd",
+                ),
+                (vec!["lib/".into()], vec!["extra/d.rs".into()], "bcd"),
+            ] {
+                let scope = TriageScope {
+                    include_prefix: prefix,
+                    files_from: files,
+                    ..TriageScope::default()
+                };
+                let expected: Vec<_> = full
+                    .iter()
+                    .filter(|c| keep.contains(&c.id))
+                    .cloned()
+                    .collect();
+                assert_eq!(scoped(&a, &q, Some(&s), &scope), expected);
+                let mut one = q.clone();
+                one.limit = 1;
+                assert_eq!(scoped(&a, &one, Some(&s), &scope), expected[..1]);
+            }
+        }
+        let scope = TriageScope {
+            include_prefix: vec!["lib".into()],
+            ..TriageScope::default()
+        };
+        q.exclude_prefix.push("lib/b.rs".into());
+        let TriageOutcome::Complete(found) =
+            pick_scoped(&a, &q, Some(&s), &["lib/c".into()], &scope).unwrap()
+        else {
+            panic!("unexpected timeout")
+        };
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn e01_3_seed_directions_depth_intersection_and_resolution_order() {
+        let mut a = atlas(
+            &[
+                ("a", 1, ""),
+                ("b", 2, ""),
+                ("c", 3, ""),
+                ("d", 4, ""),
+                ("e", 5, ""),
+            ],
+            &[
+                ("a", "b", 0),
+                ("b", "c", 0),
+                ("c", "d", 0),
+                ("d", "c", 0),
+                ("e", "d", 0),
+            ],
+            &["a"],
+            &["a"],
+        );
+        let f = &mut a.base.functions;
+        f[0].name = "shared".into();
+        f[0].symbol = Some("b".into());
+        f[1].symbol = Some("usr".into());
+        f[1].name = "unique".into();
+        f[2].name = "usr".into();
+        f[2].symbol = Some("collision".into());
+        f[2].file = "other/c.rs".into();
+        f[3].name = "shared".into();
+        f[3].symbol = Some("collision".into());
+        let q = crate::fixture::run_args(&[]).queue;
+        let mut scope = TriageScope {
+            seeds: vec!["b".into()],
+            ..TriageScope::with_default_depth()
+        };
+        let check = |scope: &TriageScope, expected: &[&str]| {
+            let found = scoped(&a, &q, None, scope);
+            let mut ids = found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>();
+            ids.sort();
+            assert_eq!(ids, expected);
+        };
+        check(&scope, &["a", "b", "c"]);
+        scope.direction = SeedDirection::Callers;
+        check(&scope, &["a", "b"]);
+        scope.direction = SeedDirection::Callees;
+        check(&scope, &["b", "c"]);
+        scope.depth = 2;
+        check(&scope, &["b", "c", "d"]);
+        scope.direction = SeedDirection::Both;
+        scope.depth = 3;
+        check(&scope, &["a", "b", "c", "d", "e"]);
+        scope.direction = SeedDirection::Callees;
+        scope.include_prefix = vec!["src".into()];
+        check(&scope, &["b", "d"]);
+        scope.include_prefix.clear();
+        scope.files_from = vec!["other/c.rs".into(), "unrelated".into()];
+        check(&scope, &["c"]);
+        scope.files_from.clear();
+        scope.depth = 0;
+        for seed in ["b", "usr", "unique"] {
+            scope.seeds = vec![seed.into()];
+            check(&scope, &["b"]);
+        }
+        scope.seeds.extend(["b".into(), "e".into()]);
+        check(&scope, &["b", "e"]);
+        for (seed, message) in [
+            ("collision", "c, d"),
+            ("shared", "a, d"),
+            ("absent", "not found"),
+        ] {
+            scope.seeds = vec![seed.into()];
+            let error = pick_scoped(&a, &q, None, &[], &scope)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(seed) && error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn e01_3_rank_reach_before_limiting_even_when_the_hottest_row_is_unreached() {
+        let (mut a, mut s) = paired();
+        a.base.commands.remove(0);
+        a.base.functions[0].end_line = Some(99);
+        s.profile.get_mut("a").unwrap().self_pct = 98.0;
+        let mut q = crate::fixture::run_args(&["--limit", "1"]).queue;
+        for mode in [Mode::Struct, Mode::Perf] {
+            q.mode = mode;
+            let one = candidates(&a, &q, Some(&s), &[], None).unwrap();
+            assert_eq!(one.len(), 1);
+            assert_eq!(one[0].commands, 1);
+            let full = triage(&a, mode, Some(&s), 1_000_000).unwrap();
+            assert_eq!(one, full[..1]);
+        }
+    }
+
+    #[test]
+    fn e01_3_guarded_call_is_uncovered_even_when_its_command_reaches_it() {
+        use atlas_model::schema::{EdgeContext, TestEntryCtx};
+        let mut a = atlas(
+            &[
+                ("entry", 1, "fn entry() {}"),
+                ("guarded", 2, "fn guarded() {}"),
+                ("plain", 3, "fn plain() {}"),
+            ],
+            &[("entry", "guarded", 0), ("entry", "plain", 0)],
+            &["entry"],
+            &["entry"],
+        );
+        a.base.functions[0].file = "driver.rs".into();
+        a.base.functions[1].end_line = Some(200);
+        a.base.edges[0].ctx = Some(vec![EdgeContext {
+            from: Some("run".into()),
+            to: None,
+        }]);
+        a.tests.as_mut().unwrap()[0].entry_ctx = Some(vec![TestEntryCtx {
+            entry: "entry".into(),
+            ctx: vec!["version".into()],
+        }]);
+        let mut q = crate::fixture::run_args(&["--exclude-prefix", "driver.rs"]).queue;
+        let all = candidates(&a, &q, None, &[], None).unwrap();
+        assert_eq!(
+            ids(&all),
+            [("plain", "hotspot"), ("guarded", "god_function")]
+        );
+        assert_eq!((all[0].tests, all[1].tests), (1, 0));
+        assert_eq!((all[0].commands, all[1].commands), (1, 1));
+        q.limit = 1;
+        assert_eq!(candidates(&a, &q, None, &[], None).unwrap(), all[..1]);
+        let explicit = candidates(&a, &q, None, &[], Some("guarded")).unwrap();
+        assert_eq!(ids(&explicit), [("guarded", "target")]);
+        assert_eq!((explicit[0].commands, explicit[0].tests), (1, 0));
+        assert!(candidates(&a, &q, None, &[], Some("entry")).is_err());
+    }
+
+    #[test]
+    fn e01_4_large_graph_and_zero_budget() {
+        let names: Vec<_> = (0..10_001).map(|n| format!("f{n}")).collect();
+        let functions: Vec<_> = names
+            .iter()
+            .map(|id| (id.as_str(), 1, "fn f() {}"))
+            .collect();
+        let edges: Vec<_> = names
+            .windows(2)
+            .map(|p| (p[0].as_str(), p[1].as_str(), 0))
+            .collect();
+        let a = atlas(&functions, &edges, &["f9990"], &["f0"]);
+        let q = crate::fixture::run_args(&["--limit", "5"]).queue;
+        let start = Instant::now();
+        let found = scoped(&a, &q, None, &TriageScope::default());
+        eprintln!("10,001-function triage took {:?}", start.elapsed());
+        assert_eq!(found.len(), 5);
+        assert!(found.iter().all(|c| (c.commands, c.tests) == (1, 1)));
+        let scope = TriageScope {
+            time_budget_secs: Some(0),
+            ..TriageScope::default()
+        };
+        let TriageOutcome::TimedOut(t) = pick_scoped(&a, &q, None, &[], &scope).unwrap() else {
+            panic!("zero budget must not return candidates")
+        };
+        assert_eq!(
+            serde_json::to_value(&t).unwrap(),
+            serde_json::json!({
+                "incomplete": true, "reason": "time_budget_exceeded", "elapsedMs": t.elapsed_ms,
+                "scanned": 0, "scored": 0
+            })
+        );
     }
 
     #[test]

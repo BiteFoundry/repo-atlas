@@ -275,8 +275,7 @@ fn test_entry_ctx_separates_shared_entry_handles_unmaterialized_cli_guard_and_ro
     );
 }
 
-#[test]
-fn tests_for_follows_entry_contexts_and_ignores_non_function_targets() {
+fn entry_context_atlas() -> Atlas {
     let functions = vec![
         func("app::driver_step"),
         func("app::dispatch"),
@@ -338,7 +337,12 @@ fn tests_for_follows_entry_contexts_and_ignores_non_function_targets() {
         ),
         test_entry("test_cli_plain", &["app::cli_main"]),
     ];
-    let atlas = base_atlas(functions, edges, Vec::new(), tests, Vec::new());
+    base_atlas(functions, edges, Vec::new(), tests, Vec::new())
+}
+
+#[test]
+fn tests_for_follows_entry_contexts_and_ignores_non_function_targets() {
+    let atlas = entry_context_atlas();
     let engine = Engine::new(&atlas).expect("engine");
     let view = engine.view(0);
     let found = |target: &str| -> Vec<(String, Option<usize>)> {
@@ -382,4 +386,194 @@ fn tests_for_follows_entry_contexts_and_ignores_non_function_targets() {
         names(&[("test_cli_plain", 0), ("test_cli_version", 0)])
     );
     assert_eq!(found("ext::log"), Vec::new());
+}
+
+fn check_counts(atlas: &Atlas, view: &View<'_>) {
+    let graph = &view.graph;
+    let nodes = (0..graph.len() as Node).collect::<Vec<_>>();
+    let any = atlas_engine::functions_reached_by_any_test(atlas, view);
+    let tests = atlas_engine::static_test_counts_batch(atlas, view, &nodes);
+    let commands = view.command_counts_batch(&nodes);
+    for (i, &node) in nodes.iter().enumerate() {
+        let id = graph.id(node);
+        let expected = atlas_engine::tests_for(atlas, view, &[id], None).static_count;
+        assert_eq!(any[i], expected > 0, "prepass: {id}");
+        assert_eq!(tests[i], expected, "forward: {id}");
+        assert_eq!(
+            atlas_engine::static_test_count_for(atlas, view, id),
+            expected,
+            "reverse: {id}"
+        );
+        let kin = view.kinship(id).len();
+        assert_eq!(commands[i], kin, "command batch: {id}");
+        assert_eq!(view.command_count_for(id), kin, "command reverse: {id}");
+    }
+    let reach = atlas_engine::StaticTestReach::new(atlas, view);
+    for k in [0, 1, nodes.len()] {
+        let mut passes = 0;
+        let actual = reach
+            .counts_while(&nodes[..k], || {
+                passes += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(actual, tests[..k]);
+        assert_eq!(passes, k.min(atlas.tests.as_ref().map_or(0, Vec::len)));
+        let mut passes = 0;
+        let actual = view
+            .command_counts_while(&nodes[..k], || {
+                passes += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(actual, commands[..k]);
+        let roots: HashSet<_> = view
+            .snapshot
+            .commands
+            .iter()
+            .filter_map(|c| graph.node(&c.root))
+            .collect();
+        assert_eq!(passes, k.min(roots.len()));
+    }
+}
+
+#[test]
+fn e01_1_all_nodes_match_static_tests_for_with_and_without_other_entries() {
+    let mut atlas = entry_context_atlas();
+    for (parse, run) in [(2, 1), (1, 0)] {
+        if parse == 1 {
+            atlas
+                .tests
+                .as_mut()
+                .unwrap()
+                .retain(|t| t.name == "test_cli_version");
+        }
+        let view = Engine::new(&atlas).unwrap().view(0);
+        check_counts(&atlas, &view);
+        let count = |id| atlas_engine::static_test_count_for(&atlas, &view, id);
+        assert_eq!(count("app::parse_flags"), parse);
+        assert_eq!(count("app::run_app"), run);
+        assert_eq!(count("absent"), 0);
+    }
+}
+
+#[test]
+fn e01_2_shared_chain_diamond_cycle_and_context_fanout() {
+    let mut functions: Vec<_> = [
+        "entry", "choose", "left", "right", "join", "blocked", "leaf",
+    ]
+    .into_iter()
+    .map(func)
+    .collect();
+    let mut outputs: Vec<_> = (0..40)
+        .map(|i| rule(None, Some(&format!("ctx{i}"))))
+        .collect();
+    outputs.push(outputs[0].clone());
+    let mut edges = vec![
+        edge("entry", "choose", EdgeKind::Call, Some(outputs)),
+        edge(
+            "entry",
+            "blocked",
+            EdgeKind::Call,
+            Some(vec![rule(Some("blocked_ctx"), None)]),
+        ),
+        edge(
+            "choose",
+            "left",
+            EdgeKind::Call,
+            Some(vec![rule(Some("ctx0"), None)]),
+        ),
+        edge(
+            "choose",
+            "right",
+            EdgeKind::Call,
+            Some(vec![rule(Some("ctx39"), None)]),
+        ),
+        edge("left", "join", EdgeKind::Call, None),
+        edge("right", "join", EdgeKind::Call, None),
+        edge("join", "left", EdgeKind::Call, None),
+    ];
+    for i in 0..128 {
+        let next = format!("chain{i}");
+        let prev = if i == 0 {
+            "join".into()
+        } else {
+            format!("chain{}", i - 1)
+        };
+        functions.push(func(&next));
+        edges.push(edge(&prev, &next, EdgeKind::Call, None));
+    }
+    let commands = (0..256).map(|i| cmd(&format!("cmd{i}"), "entry")).collect();
+    let mut tests: Vec<_> = (0..48)
+        .map(|i| {
+            test_entry_with_ctx(
+                &format!("shared{i}"),
+                &["entry"],
+                &[
+                    ("entry", &["shared", "shared"]),
+                    ("entry", &["blocked_ctx"]),
+                ],
+            )
+        })
+        .collect();
+    tests.push(test_entry_with_ctx(
+        "multi",
+        &["left", "right", "entry", "missing"],
+        &[("entry", &["shared"]), ("left", &["plain"]), ("right", &[])],
+    ));
+    tests.push(test_entry_with_ctx(
+        "zero",
+        &["leaf"],
+        &[("leaf", &["a", "b", "c"])],
+    ));
+    tests.push(test_entry_with_ctx(
+        "first_empty",
+        &["entry"],
+        &[("entry", &[]), ("entry", &["shared"])],
+    ));
+    let atlas = base_atlas(functions, edges, commands, tests, vec![]);
+    let view = Engine::new(&atlas).unwrap().view(0);
+    check_counts(&atlas, &view);
+    let count = |id| atlas_engine::static_test_count_for(&atlas, &view, id);
+    assert_eq!(count("chain127"), 50);
+    assert_eq!(count("blocked"), 1);
+    assert_eq!(count("leaf"), 1);
+    assert_eq!(view.command_count_for("join"), 256);
+    let reach = atlas_engine::StaticTestReach::new(&atlas, &view);
+    let nodes: Vec<_> = view.graph.functions().collect();
+    for targets in [&nodes[..2], &nodes] {
+        let mut started = false;
+        assert_eq!(
+            reach.counts_while(targets, || !std::mem::replace(&mut started, true)),
+            None
+        );
+    }
+    assert_eq!(view.command_counts_while(&nodes, || false), None);
+}
+
+#[test]
+fn e01_2_zero_outgoing_contexts_and_hidden_edges() {
+    let mut atlas = entry_context_atlas();
+    atlas.tests = Some(vec![test_entry_with_ctx(
+        "leaf",
+        &["app::run_app"],
+        &[("app::run_app", &["missing", "other", "third"])],
+    )]);
+    let view = Engine::new(&atlas).unwrap().view(0);
+    check_counts(&atlas, &view);
+    assert_eq!(
+        atlas_engine::static_test_count_for(&atlas, &view, "app::run_app"),
+        1
+    );
+
+    let mut atlas = entry_context_atlas();
+    atlas.base.commands = vec![
+        cmd("cli", "app::cli_main"),
+        cmd("driver", "app::driver_step"),
+    ];
+    let snapshot = Engine::new(&atlas).unwrap().view(0).snapshot;
+    let hidden = View::with_hidden(snapshot, |e| {
+        matches!(e.to.as_str(), "app::parse_flags" | "app::ImplA::run")
+    });
+    check_counts(&atlas, &hidden);
 }
