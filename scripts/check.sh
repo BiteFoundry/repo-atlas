@@ -66,7 +66,7 @@ time (
   mkdir -p "$oracle"
   cargo build -p atlas-cli --bin repo-atlas --target-dir "$root/target"
   export CARGO_TARGET_DIR="$oracle/cargo"
-  "$root/target/debug/repo-atlas" build "$root" --out "$oracle/atlas.json" > "$oracle/build.log" 2>&1
+  "$root/target/debug/repo-atlas" build "$root" --overwrite --out "$oracle/atlas.json" > "$oracle/build.log" 2>&1
   awk '
     /(^|, )추출 [0-9]+([.][0-9]+)?초/ {
       sub(/^.*추출 /, ""); sub(/초.*$/, "")

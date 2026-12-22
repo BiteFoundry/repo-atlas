@@ -1,7 +1,6 @@
 use super::{
-    BuildArgs, Failure, Lang, build, head_commit, load_config, merge, text_report, write_json_file,
+    BuildArgs, Failure, Lang, build, head_commit, load_config, merge, output_guard::StagedSet,
 };
-use anyhow::Context;
 use atlas_model::validate::validate_atlas;
 use std::io::Write;
 use std::path::Path;
@@ -14,7 +13,7 @@ pub(super) fn build_script_lang(
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let config = load_config(dir, args.config.as_deref())?;
-    let out = args.out.as_deref().unwrap_or(Path::new("atlas-data.json"));
+    let out = args.output().to_owned();
     let (display, language) = match lang {
         Lang::Tcl => ("Tcl", "tcl"),
         Lang::Ts => ("TS/JS", "typescript"),
@@ -89,7 +88,7 @@ pub(super) fn build_script_lang(
             (built.atlas, built.files)
         }
     };
-    write_script(atlas, files, display, args.no_code, out, stdout)
+    write_script(atlas, files, display, args.no_code, &out, stdout)
 }
 
 fn write_script(
@@ -106,17 +105,12 @@ fn write_script(
     let b = &atlas.base;
     let (functions, edges, commands) = (b.functions.len(), b.edges.len(), b.commands.len());
     let checked = validate_atlas(&atlas);
-    write_json_file(out, &atlas)?;
+    let mut staged = StagedSet::default();
+    staged.atlas(out, &atlas)?;
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let s = format!(
-        "{}\n{display} 파일 {files}개, 함수 {functions}개, 엣지 {edges}개, 커맨드 {commands}개\n{}",
+        "{}\n{display} 파일 {files}개, 함수 {functions}개, 엣지 {edges}개, 커맨드 {commands}개\n",
         shown.display(),
-        text_report(&checked)
     );
-    stdout.write_all(s.as_bytes()).context("출력 실패")?;
-    if checked.ok() {
-        Ok(())
-    } else {
-        Err(Failure::Data)
-    }
+    staged.finish(&checked, s, stdout)
 }

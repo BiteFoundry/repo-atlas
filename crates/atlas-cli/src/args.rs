@@ -73,8 +73,8 @@ pub(super) enum Command {
         /// 이름 붙인 atlas-data (여러 번 가능). 도구의 snapshot 인자로 고르고, 첫 번째가 기본값. --report, --delta, --coverage, --metrics는 첫 번째에만 적용
         #[arg(long = "data", value_name = "NAME=PATH")]
         data: Vec<String>,
-        /// repo-atlas build --report로 만든 JSON 보고서 파일 (선택)
-        #[arg(long)]
+        /// READ: repo-atlas build --report로 만든 JSON 보고서 파일 (선택)
+        #[arg(long, visible_alias = "report-in")]
         report: Option<PathBuf>,
         /// repo-atlas update로 만든 개인 작업 공간 delta (선택). 파일이 바뀌면 다음 호출에서 다시 읽고, 아직 없으면 기준 데이터만 보임
         #[arg(long)]
@@ -114,6 +114,9 @@ pub(super) enum Command {
         /// 출력 파일
         #[arg(long, default_value = "repo-atlas.html")]
         out: PathBuf,
+        /// 기존 출력 파일 덮어쓰기
+        #[arg(long)]
+        overwrite: bool,
         /// 데이터를 넣는 방식
         #[arg(long, value_enum, default_value_t = pack::Encoding::Packed)]
         encoding: pack::Encoding,
@@ -147,9 +150,12 @@ pub(super) struct BuildArgs {
     /// 외부 커맨드가 없는 라이브러리로 색인 (cmd_none을 경고로 낮춤)
     #[arg(long)]
     pub(super) library: bool,
-    /// 수치 보고서를 JSON으로 함께 쓸 파일
-    #[arg(long)]
+    /// WRITE: 수치 보고서를 JSON으로 함께 쓸 파일
+    #[arg(long, visible_alias = "report-out")]
     pub(super) report: Option<PathBuf>,
+    /// 기존 출력 파일과 보고서 덮어쓰기
+    #[arg(long)]
+    pub(super) overwrite: bool,
     /// rust-analyzer 명령. 인자를 붙여도 됨: "rustup run 1.99.1 rust-analyzer" (기본: rust-analyzer, 툴체인에 없으면 rustup에서 찾음)
     #[arg(long)]
     pub(super) rust_analyzer: Option<String>,

@@ -195,6 +195,7 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
         tool_version: Some("0.2.0".into()),
     });
     atlas.compile_config = Some(atlas_model::schema::CompileConfig {
+        units: vec!["src/main.cpp".into()],
         target: Some("x86_64-linux-gnu".into()),
         stds: Some(vec!["cpp:c++17".into()]),
         defines: Some(vec!["NDEBUG".into()]),

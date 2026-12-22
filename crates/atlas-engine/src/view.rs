@@ -2,7 +2,9 @@
 
 use crate::graph::{Graph, Ids, Node, Reach, Toward};
 use crate::search::{SearchHit, SearchIndex};
+use crate::tests_for::{Start, UnmatCache};
 use atlas_model::Snapshot;
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::{Command, Edge, EdgeKind, Function};
 use std::cell::{OnceCell, RefCell};
 
@@ -198,6 +200,66 @@ impl<'a> View<'a> {
         }
         out.sort_by(|a, b| a.d.cmp(&b.d).then(a.ind.cmp(&b.ind)));
         out
+    }
+
+    /// Number of commands reaching a target, without reconstructing their paths.
+    pub fn command_count_for(&self, id: &str) -> usize {
+        let Some(n) = self.graph.node(id) else {
+            return 0;
+        };
+        let t = self.graph.toward(&[n]);
+        self.snapshot
+            .commands
+            .iter()
+            .filter_map(|c| self.graph.node(&c.root))
+            .filter(|&root| t.hops[root as usize] != u32::MAX)
+            .count()
+    }
+
+    fn command_roots(&self) -> FxHashMap<Node, usize> {
+        let mut roots = FxHashMap::default();
+        for c in &self.snapshot.commands {
+            if let Some(root) = self.graph.node(&c.root) {
+                *roots.entry(root).or_default() += 1;
+            }
+        }
+        roots
+    }
+
+    /// One forward search per distinct handler, weighted by command multiplicity.
+    pub fn command_counts_batch(&self, targets: &[Node]) -> Vec<usize> {
+        self.count_from_roots(targets, self.command_roots(), || true)
+            .unwrap()
+    }
+
+    fn count_from_roots(
+        &self,
+        targets: &[Node],
+        roots: FxHashMap<Node, usize>,
+        proceed: impl FnMut() -> bool,
+    ) -> Option<Vec<usize>> {
+        let sources = roots
+            .into_iter()
+            .map(|(root, weight)| (weight, std::iter::once(Start::State(root))));
+        self.graph
+            .counts_from_starts(targets, sources, &UnmatCache::default(), proceed)
+    }
+
+    /// Search from the smaller side, stopping before a search if `proceed` returns false.
+    pub fn command_counts_while(
+        &self,
+        targets: &[Node],
+        mut proceed: impl FnMut() -> bool,
+    ) -> Option<Vec<usize>> {
+        let roots = self.command_roots();
+        if targets.len() <= roots.len() {
+            targets
+                .iter()
+                .map(|&n| proceed().then(|| self.command_count_for(self.graph.id(n))))
+                .collect()
+        } else {
+            self.count_from_roots(targets, roots, proceed)
+        }
     }
 
     /// For each command in order: how many functions its shortest paths reach (the handler included)

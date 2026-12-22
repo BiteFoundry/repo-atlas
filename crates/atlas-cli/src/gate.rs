@@ -14,8 +14,8 @@ use std::path::PathBuf;
 pub(crate) struct GateArgs {
     /// atlas-data JSON 파일
     atlas: PathBuf,
-    /// repo-atlas build --report로 만든 JSON 보고서
-    #[arg(long)]
+    /// READ: repo-atlas build --report로 만든 JSON 보고서
+    #[arg(long, visible_alias = "report-in")]
     report: PathBuf,
     /// 비교할 이전 atlas-data JSON 파일
     #[arg(long)]
@@ -203,6 +203,10 @@ pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> 
     let version = |x: &Atlas| x.snapshot.as_ref().and_then(|s| s.tool_version.clone());
     let tool_version = match (version(&atlas), prev.as_ref().map(version)) {
         (Some(cur), None) => cur,
+        (None, None) => report["toolVersion"]
+            .as_str()
+            .unwrap_or("unavailable")
+            .into(),
         (Some(cur), Some(Some(old))) if cur == old => "same".into(),
         (Some(cur), Some(Some(old))) => format!("changed: {old} -> {cur}"),
         _ => "unavailable".into(),
@@ -217,6 +221,7 @@ pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> 
         Format::Json => crate::json_value_pretty(&json!({
             "passed": passed,
             "toolVersion": tool_version,
+            "gateToolVersion": env!("CARGO_PKG_VERSION"),
             "checks": checks,
             "summary": {"functions": functions, "edges": edges, "commands": commands},
         })),

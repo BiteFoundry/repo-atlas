@@ -611,11 +611,11 @@ for (const t of targets) {
       r.times.fetch = (performance.now() - t1) / 1000;
       r.prepared = prepared;
       // 3. index, extract, check
-      for (const f of [dataFile, reportFile, stamp]) fs.rmSync(f, { force: true });
+      fs.rmSync(stamp, { force: true });
       r.jobs = opt.jobs ?? t.jobs ?? 4;
-      const args = ['build', repoDir, '--lang', 'cpp', '--compile-commands', ccFile, '--out', dataFile, '--report', reportFile, '--name', t.name, '--jobs', String(r.jobs)];
+      const args = ['build', '--overwrite', repoDir, '--lang', 'cpp', '--compile-commands', ccFile, '--out', dataFile, '--report', reportFile, '--name', t.name, '--jobs', String(r.jobs)];
       if (t.config) args.push('--config', path.join(repoDir, t.config));
-      const b = step('repo-atlas build', await runMeasured(bin, args, { cwd: repoDir, env, log, timeoutMin: limitOf(t).minutes }), [0, 1]);
+      const b = step('repo-atlas build', await runMeasured(bin, args, { cwd: repoDir, env, log, timeoutMin: limitOf(t).minutes }));
       r.times.build = b.secs;
       r.mem = b.mem;
       r.load = b.load;
@@ -633,10 +633,10 @@ for (const t of targets) {
       const locked = t.locked !== false && fs.existsSync(path.join(wsDir, 'Cargo.lock'));
       r.times.fetch = step('cargo fetch', run('cargo', ['fetch', ...(locked ? ['--locked'] : [])], { cwd: wsDir, env, log, timeoutMin: 20 })).secs;
       // 3. index, extract, check
-      for (const f of [dataFile, reportFile, stamp]) fs.rmSync(f, { force: true });
-      const args = ['build', wsDir, '--out', dataFile, '--report', reportFile, '--name', t.name];
+      fs.rmSync(stamp, { force: true });
+      const args = ['build', '--overwrite', wsDir, '--out', dataFile, '--report', reportFile, '--name', t.name];
       if (t.config) args.push('--config', path.join(repoDir, t.config));
-      const b = step('repo-atlas build', await runMeasured(bin, args, { cwd: wsDir, env, log, timeoutMin: limitOf(t).minutes }), [0, 1]);
+      const b = step('repo-atlas build', await runMeasured(bin, args, { cwd: wsDir, env, log, timeoutMin: limitOf(t).minutes }));
       r.times.build = b.secs;
       r.mem = b.mem;
       r.load = b.load;

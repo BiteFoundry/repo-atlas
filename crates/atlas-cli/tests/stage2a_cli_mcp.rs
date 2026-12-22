@@ -254,6 +254,7 @@ fn gate_json_has_every_field_and_compares_tool_versions() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["passed"], true);
     assert_eq!(v["toolVersion"], "unavailable");
+    assert_eq!(v["gateToolVersion"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         v["summary"],
         json!({"functions": 6, "edges": 5, "commands": 1})
@@ -279,6 +280,11 @@ fn gate_json_has_every_field_and_compares_tool_versions() {
         assert_eq!(code, 0, "{out}{err}");
         serde_json::from_str::<Value>(&out).unwrap()["toolVersion"].clone()
     };
+    // T-F01-1. The report fills only the standalone version, never a --prev comparison.
+    write_json(&report, &json!({"toolVersion": "0.1.5"}));
+    let current = atlas_path.to_str().unwrap();
+    assert_eq!(tool_version(current, None), "0.1.5");
+    assert_eq!(tool_version(current, Some(&old)), "unavailable");
     assert_eq!(tool_version(&new, None), "0.2.0");
     assert_eq!(tool_version(&new, Some(&new)), "same");
     assert_eq!(tool_version(&new, Some(&old)), "changed: 0.1.0 -> 0.2.0");
@@ -521,7 +527,7 @@ fn commandless_cpp_library_builds_validates_packs_and_serves_smells() {
         "--no-ir",
     ]);
     std::fs::write(dir.join("atlas.toml"), "[repo]\nlibrary = true\n").unwrap();
-    cli(&["build", ".", "--lang", "cpp", "--no-ir"]);
+    cli(&["build", ".", "--lang", "cpp", "--no-ir", "--overwrite"]);
     assert!(cli(&["validate", "atlas-data.json"]).contains("cmd_none"));
 }
 
@@ -603,6 +609,9 @@ fn update_writes_a_delta_of_the_working_tree() {
 
     // the second run replaces the first's file
     for round in 0..2 {
+        if round == 1 {
+            update.push(os("--overwrite"));
+        }
         let out = run(&update);
         let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
         assert!(out.status.success(), "{stdout}{stderr}");

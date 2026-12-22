@@ -37,7 +37,7 @@ fn find_rust_analyzer() -> Option<String> {
 
 fn run_atlas<S: AsRef<OsStr>>(args: &[S], env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
-    cmd.args(args);
+    cmd.args(args).arg("--overwrite");
     cmd.env_remove("REPO_ATLAS_SCIP_CACHE");
     for (k, v) in env {
         cmd.env(k, v);

@@ -116,7 +116,13 @@ fn no_code_atlas_validates_packs_and_serves_mcp() {
     let (full, stripped, html) = (tmp("full.json"), tmp("no-code.json"), tmp("no-code.html"));
     let src = fixture("py-core");
     ok(&atlas(&[
-        &"build", &src, &"--lang", &"python", &"--out", &full,
+        &"build",
+        &src,
+        &"--lang",
+        &"python",
+        &"--out",
+        &full,
+        &"--overwrite",
     ]));
     ok(&atlas(&[
         &"build",
@@ -124,6 +130,7 @@ fn no_code_atlas_validates_packs_and_serves_mcp() {
         &"--lang",
         &"python",
         &"--no-code",
+        &"--overwrite",
         &"--out",
         &stripped,
     ]));
@@ -152,7 +159,13 @@ fn no_code_atlas_validates_packs_and_serves_mcp() {
     ok(&checked);
     let text = String::from_utf8_lossy(&checked.stdout);
     assert!(text.contains("PASS") && !text.contains("ERROR"), "{text}");
-    ok(&atlas(&[&"pack", &stripped, &"--out", &html]));
+    ok(&atlas(&[
+        &"pack",
+        &stripped,
+        &"--out",
+        &html,
+        &"--overwrite",
+    ]));
     assert!(std::fs::metadata(&html).unwrap().len() > 0);
 
     // the tools answer as on the data with code: same hotspot metrics, the stored signature

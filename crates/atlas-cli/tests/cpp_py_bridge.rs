@@ -43,6 +43,7 @@ fn build_cpp(dir: &Path, src: &str) -> (Atlas, String) {
             "--compile-commands",
             cc_path.to_str().unwrap(),
             "--no-cache",
+            "--overwrite",
             "--jobs",
             "1",
             "--out",

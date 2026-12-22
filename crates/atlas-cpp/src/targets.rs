@@ -155,10 +155,10 @@ pub(super) fn compile_config_of(units: &[(String, Unit)]) -> Option<CompileConfi
         .filter(|v| !v.is_empty());
     let define_sets = any_defines.then_some(define_sets.len() as u32);
 
-    if target.is_none() && stds.is_none() && defines.is_none() && define_sets.is_none() {
-        return None;
-    }
+    let mut units: Vec<_> = units.iter().map(|(rel, _)| rel.clone()).collect();
+    units.sort();
     Some(CompileConfig {
+        units,
         target,
         stds,
         defines,
