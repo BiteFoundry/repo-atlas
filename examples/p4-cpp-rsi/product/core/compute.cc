@@ -2,15 +2,30 @@
 #include "support/math.h"
 #include <stdio.h>
 
-static long long prefix(int n) {
-    long long sum = 0;
-    for (int j = 1; j <= n; ++j) sum += j;
+// Keep the repeated additions measurable even under -O2.
+static long long repeat(int count, int value) {
+    volatile long long sum = 0;
+    for (int j = 0; j < count; ++j) sum += value;
     return sum;
 }
 
-long long compute(int n) {
+long long check_guard() {
+    long long guard = 0;
+    for (int i = 1; i <= 3; ++i) guard += repeat(i, 1);
+    return guard;
+}
+
+long long prefix_sum(int n) {
+    if (n <= 1) return repeat(n, 1);
     long long total = 0;
-    for (int i = 1; i <= n; ++i) total += prefix(i);
+    for (int i = 1; i <= n; ++i) total += repeat(i, 1);
+    return total;
+}
+
+long long weighted_sum(int n) {
+    if (n <= 1) return repeat(n, n);
+    long long total = 0;
+    for (int i = 1; i <= n; ++i) total += repeat(i, i);
     return total;
 }
 
@@ -22,6 +37,6 @@ int main(int argc, char **argv) {
     int count = fscanf(input, "%d", &n);
     fclose(input);
     if (count != 1 || n < 0 || n > max_input) return 2;
-    printf("%lld\n", compute(n));
+    printf("%lld %lld %lld\n", check_guard(), prefix_sum(n), weighted_sum(n));
     return 0;
 }

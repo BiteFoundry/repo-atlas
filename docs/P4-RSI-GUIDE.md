@@ -4,6 +4,8 @@
 
 ## 1. 기준본과 도구 선택
 
+npm 패키지에는 이 가이드가 동봉된다. 아래 `examples/` 링크와 저장소 루트 기준 명령은 같은 버전의 [소스 저장소](https://github.com/bitefoundry/repo-atlas/tree/main/examples)에서 사용한다.
+
 - **P4 없이 시작**하려면 [실행 예제](../examples/p4-cpp-rsi/README.md)의 명령을 순서대로 따른다. [완전한 설정](../examples/p4-cpp-rsi/atlas-rsi.toml)은 `version = 2`, `baseline = "prepared"`, `prepared_dir = "."`를 쓴다. 그 디렉터리 전체가 입력이다. 빌드 캐시, 인증 파일, VCS 메타데이터와 비공개 평가 자료를 제외한 소스 사본을 준비한다. 명령을 실행한 디렉터리가 상대 설정 경로의 기준이다.
 - **Perforce**에서는 읽기 가능한 Helix Core `p4` 2025.2 이상, 유효한 로그인과 client가 필요하다. `p4d`는 로컬 통합 시험에만 쓴다. 예제에서 `baseline = "have"`로 바꾸고 `prepared_dir`을 제거한다. `source_subdir`, 분석할 실제 경로, CDB와 외부 입력을 해당 client에 맞춘다. `state_root`와 결과 경로를 client 밖에 둔다.
 - **공통**으로 같은 빌드의 `atlas-harness`와 `repo-atlas`, libclang, 프로젝트 컴파일러와 실행 가능한 래퍼를 준비한다. 저장소에서 `cargo build --locked -p atlas-harness -p atlas-cli`로 빌드할 수 있다. `repo-atlas`는 PATH 또는 `--control-bin`으로 지정한다. Git과 CMake는 v2 내부 인덱싱에 필요 없다. 사용자가 지정한 빌드도 이를 호출하지 않아야 완전히 독립적으로 동작한다.
@@ -55,7 +57,57 @@ v2에서 `--mode`, `--bench-bin`, `--bench-args`, `--bench-cmd`, `--gbench`, `--
 | `run` + prepared | 로컬 파일과 선택 manifest 검사, 격리 실행 | 같은 전용 경로. P4 호출 없음 |
 | `report` | state_root, report.json, log.jsonl 또는 기존 Git 저장소 조회 | stdout만 |
 
-P4 어댑터의 읽기 명령은 `info`, `client -o`, `where`, `have`, `files`, `fstat`, `opened`, `changes -s shelved`, `reconcile -n`, `print`다. 일반 응답은 `-ztag -Mj`, 복원은 `-ztag -G -x - print`를 사용한다. 최종 View가 중복되는 overlay, 누락 응답, severity 3 이상, 비정상 종료나 stderr는 중단 사유다. 진단에는 서버 원문 대신 명령과 상태 또는 배치 범위를 표시한다.
+P4 어댑터의 읽기 명령은 `info`, `client -o`, `where`, `have`, `files`, `fstat`, `opened`, `changes -s shelved`, `reconcile -n`, `print`다. 일반 응답은 `-ztag -Mj`, 복원은 `-ztag -G -x - print`를 사용한다.
+
+### 부분 매핑 View 점검 (v0.5.2)
+
+`baseline = "have"`에서 분석 루트 전체를 한 번에 매핑할 필요는 없다. 예를 들어 `product` 아래의 서로 다른 depot 경로를 다음처럼 연결할 수 있다. 여기서 `dev`는 client 이름이다.
+
+```text
+//lib/a/...         //dev/product/modA/...
+//lib/b/...         //dev/product/modB/...
+//api/public.h      //dev/product/single.h
+-//lib/a/gen/...    //dev/product/modA/gen/...
+//api/keep.h        //dev/product/modA/gen/keep.h
+```
+
+빠른 `plan --format json`에서 최상위 `mapping`을 먼저 본다. `rules`는 서버 순서대로 `order`, `kind`, `localRel`, `recursive`, `depot`, `active`를 기록한다. 뒤의 제외·재포함·재매핑까지 적용한 뒤 유효한 포함 규칙에서 중복 범위를 덜어낸 목록이 `queryScopes`다. 미매핑 부모로 합치지 않는다. `--full`에서는 `baseline.mapping`과 파일별 `depotFile`, `haveRev`도 대조한다.
+
+| 사례 | 확인할 결과 |
+|---|---|
+| S1 · 루트 직접 매핑 | 루트 전체가 매핑되면 `status="mapped"`, `directRootMapped=true`다. |
+| S2 · 위 View의 첫 두 줄 | 부모에서 `mapped`이고 `directRootMapped=false`다. `queryScopes`는 두 모듈이다. `--full`에서 하위 모듈을 개별 조회한 결과와 같은 파일·리비전을 얻는다. |
+| S3 · 다섯 줄 모두 | `single.h`와 재포함한 `modA/gen/keep.h`가 남는다. `reconcile -n`은 제외 트리를 재귀 조회하지 않고 재포함 파일을 직접 조회한다. 제외 파일과 미매핑 `local_only/`의 링크는 검사·수정 대상에서 빠진다. |
+| S4 · 오류 구분 | 아래 표의 코드로 연결, 권한, 미지원 규칙, 매핑 없음, 동기화 파일 없음을 구분한다. |
+| S5 · 모듈별 리비전과 로컬 변경 | 수집 전후에 같은 매핑으로 have·opened와 분할한 reconcile 범위를 검사한다. 열린 파일과 `restore-have` 복원 파일은 정확한 파일명으로 보호한다. `math.c` 보호가 `math.cpp`까지 막지 않는다. |
+| S6 · 복수 링크 위반 | 유효 범위에서 발견한 링크 위반을 §2.1에 따라 모아서 보고한다. 미오픈 add가 함께 있어도 링크 진단이 먼저 나온다. |
+| S7 · 부분 매핑에서 실행 | `run`도 같은 매핑 규칙을 쓴다. 매핑된 파일 중 `editable`과 보호 규칙이 허용한 파일만 변경할 수 있다. 여러 라운드의 승격을 합친 패치를 S0 사본에서 검증한다(§4). |
+
+### 실패 JSON과 지원 문의 (v0.5.2)
+
+`plan --format json`은 실패해도 stdout에 JSON 한 건을 쓰고 **비0으로 종료**한다. `diagnostics[]`의 `field`, `code`, `reason`, `fix`와 제공되는 `details`를 확인한다. 매핑 판정 뒤에 실패했다면 확정한 `mapping`을 보존한다. `mapped`만으로 실행 가능 여부를 판단하지 않는다.
+
+| 코드 | 판단과 조치 |
+|---|---|
+| `p4_unmapped` | `unmapped`. 유효한 매핑이 없다. client와 분석 경로를 확인한다. |
+| `p4_connection` | 판정 중이면 `indeterminate`. 서버 주소와 연결을 확인한다. |
+| `p4_permission` | 판정 중이면 `indeterminate`. 로그인과 조회 권한을 확인한다. |
+| `p4_unsupported_view` | `indeterminate`. `&` ditto, `*` 패턴, 같은 로컬 경로에 다른 depot 파일이 겹치는 모호한 `+` overlay 등을 확인한다. |
+| `p4_no_have_files` | `--full`에서 매핑은 `mapped`인데 have가 0건이다. `field="vcs.have"`이며 해당 client의 동기화 상태를 확인한다. |
+| `external_link` | 링크 위반이나 검사 상한을 확인하고 입력을 재구성한다(§2.1). |
+| `vcs_ambiguous` | auto에서 Git과 P4가 함께 발견됐다. P4가 맞으면 `--vcs p4`로 지정한다. |
+| `config_invalid` | 설정 파일 경로·버전·TOML과 지적된 필드를 점검한다. |
+
+외부 지원 문의에는 다음처럼 **`plan` 출력만** 치환해 수집한다. 빠른 진단에는 `--full`을 생략한다.
+
+```sh
+atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 \
+  --full --format json --redact > plan.json 2> plan.err
+```
+
+`redacted=true`를 확인한다. 성공·실패 모두 stdout과 stderr에 원래 서버·사용자·client 이름, 절대경로, depot명, 파일명, 동적 workload 이름을 노출하지 않는다. 예를 들어 `<CLIENT_ROOT>`, `<STATE_ROOT>`와 외부 루트별 토큰을 쓰고, `output.directory`가 `state_root` 안이면 같은 `<STATE_ROOT>` 아래에 둔다. 밖이면 `<OUTPUT_DIR>`로 구분한다. View 양쪽 경로, 두 위치의 mapping, 링크 맵의 키와 값, 명령 인자와 `workloads.wl1.comparator` 같은 진단 필드도 일관되게 치환한다.
+
+포함·상대 관계, placeholder, 해시, 리비전과 파일 타입은 남으므로 공유 전에 내용을 검토한다. 치환은 표시용 사본에만 적용한다. 실행 상태, 패치, 원본 TOML과 별도로 만든 로그에는 적용되지 않는다.
 
 ## 2. v2 TOML 필드
 
@@ -90,7 +142,13 @@ P4 어댑터의 읽기 명령은 `info`, `client -o`, `where`, `have`, `files`, 
 | [[workloads]] | `comparator`, `comparator_version`, `comparator_version_cmd` | custom 비교기와 버전 문자열 또는 버전 CmdSpec |
 | output | `directory` 필수 | 예를 들어 `"{state}/export"`. runs 하위 금지 |
 
-### 입력과 수정 경계
+### 2.1 외부 입력과 링크 진단
+
+| 설정 | 기준 경로 | 절대경로 | 적용 단계 | 동작과 제약 |
+|---|---|---|---|---|
+| `workspace.external_inputs` | 작업공간 루트(`active_root` 또는 `prepared_dir`) 기준 상대경로 | 불가 | S0 수집 · Stage 0 변경 검사 · 샌드박스 | 선택한 실체를 복사하고 SHA-256을 기록한다. 쓰기 비트를 제거하고(`chmod a-w`) bwrap에서 읽기 전용으로 마운트한다. 후보가 수정할 수 없다. |
+| `execution.ro_paths` | 호스트 | 필수 | Linux bwrap **전 단계(에이전트 포함)** | 최소 루트에 `--ro-bind`를 추가한다. 원본 client, `$HOME`, `P4TICKETS`, `private/`와 겹치면 거부한다. **에이전트에 숨길 빌드 전용 참조 루트에는 사용하지 않는다.** |
+| `cpp.allowed_external_prefixes` | 호스트 경로 | 권장, 현재 형식 강제 검증 없음 | v2 스키마 선언 | 현재 `cdb_remap`은 재매핑 후 남은 원본 client 경로를 거부하고 그 밖의 경로는 이 목록으로 제한하지 않는다. 이 필드로 마운트 권한이나 원본 경로 예외를 부여할 수 없다. |
 
 `state_root`와 출력은 원본 client 또는 prepared_dir와 같거나 상하위 관계이면 안 된다. `source_subdir="product"`일 때 `editable=["core/"]`는 `product/core`를 가리킨다. `product/support -> ../shared/support` 같은 상대 링크는 실제 대상을 `external_inputs=["shared/support"]`에 선언한다. 링크 교체, 경로 이탈, 파일 추가·삭제와 실행 비트 변경은 허용하지 않는다.
 
@@ -101,6 +159,46 @@ prepared_manifest는 모든 일반 파일의 workspace 상대 경로와 SHA-256�
 ```json
 {"files":[{"workspaceRel":"product/core/a.cc","sha256":"<sha256>"}],"symlinks":{}}
 ```
+
+#### 링크 위반을 읽는 법 (v0.5.2)
+
+`plan --full --format json`에서 `code="external_link"`인 진단의 `details`를 확인한다. 아래는 검사 대상과 결과를 읽는 순서다.
+
+| 필드 | 의미 |
+|---|---|
+| `items[].logicalPath`, `linkTarget` | 발견한 링크 경로와 링크에 기록된 대상 |
+| `items[].intermediateLinks`, `finalTarget` | 중간에 거친 링크와 추적한 최종 대상. 디렉터리 링크 다음의 `..`는 그 링크를 펼친 뒤 해석한다. |
+| `items[].reason` | 예를 들어 `absolute_target`, `escapes_workspace`, `intermediate_symlink_escapes_workspace`, `outside_external_inputs`, `editable_symlink`, `external_input_root_is_symlink`, `broken_target`, `permission_denied`, `symlink_loop`, `hop_limit_exceeded`(40홉 초과) |
+| `totalFound`, `shown`, `omittedDetails`, `truncated` | 발견한 위반 중 최대 50건만 표시한다. 생략 수는 `totalFound - shown`이다. 생략이 있으면 `truncated=true`이고 검사는 계속한다. |
+| `scanTruncated` | 링크 검사 상한 50,000건에 도달해 검사를 완료하지 못했다. 이 경우에도 기준본을 거부한다. |
+
+`--full`은 복원용 `p4 print`를 실행하지 않는다. 따라서 복원할 링크 중 검사하지 못한 경로는 `baseline.uncheckedRestoredSymlinks`에 남기고 실제 수집 시 복원 내용을 검사한다. 선언한 입력의 루트·조상·내부 링크도 확인한다.
+
+client 밖 공유 트리를 쓰려면 [선별 복사 예제](../examples/p4-cpp-rsi-prepared-links/README.md)처럼 필요한 일반 파일만 `prepared/external_shared/`에 복사한다. 소스 쪽 링크가 중간 링크 없이 복사본을 직접 가리키게 만들고 `external_inputs = ["external_shared"]`로 선언한다. CDB도 복사본을 사용해야 한다.
+
+### 2.2 외부 배치 빌드 실행기와 격리 경계
+
+`execution.env`는 대소문자와 무관하게 `P4*` 키를 거부한다. 원본 P4 인증 자료와 서버·client 정보가 후보나 에이전트로 넘어가는 것을 막기 위해서다. 원본 조회는 harness에 맡긴다. bwrap은 로컬 자식의 네트워크를 분리하며 원격 컴파일 노드의 파일시스템이나 접근 정책은 관리하지 않는다.
+
+빌드에만 참조 루트나 원격 노드 접속이 필요하면 `sandbox = "custom"`으로 단계별 접근을 강제한다. 다음은 현장 래퍼용 인터페이스 예시다. 실제 경로로 바꾸고 §3의 테스트 설정도 추가한다.
+
+```toml
+[cpp]
+gen_cmd = ["/opt/site/gen", "{workspace}", "{gen_dir}"]
+cdb_cmd = ["/opt/site/cdb", "{workspace}", "{gen_dir}", "{cdb_out}"]
+
+[execution]
+sandbox = "custom"
+sandbox_cmd = ["/opt/site/isolate", "--src", "{workspace}", "--gen", "{gen_dir}", "--build", "{build_dir}", "--tmp", "{tmp}", "--"]
+build = ["/opt/site/build-sync", "{workspace}", "{gen_dir}", "{cdb}/compile_commands.json", "{build_dir}"]
+release_bin = "{build_dir}/app"
+command_timeout_seconds = 1800
+```
+
+1. **단계 구분**. `sandbox_cmd`는 첫 실행 파일 뒤에서 위 네 경로만 치환하고 실제 명령 argv를 덧붙인다. 단계 ID를 따로 전달하지 않는다. 신뢰하는 래퍼가 진입점과 인자, 후보 경로를 확인한 뒤 권한을 정한다. 에이전트에는 허용한 소스 사본과 임시 공간만 열고 빌드 전용 경로·인증 자료·원격 연결을 차단한다. 빌드 권한은 승인한 빌드 진입점에만 준다.
+2. **입력과 출력**. 생성부터 동결된 `{workspace}`를 읽기 전용으로 제공한다. 생성기는 `{gen_dir}`에만 헤더를 만들고 CDB 래퍼는 `{cdb_out}`에 원시 DB를 쓴다. 중첩 `@rsp`도 변환 시 읽을 수 있게 준비한다. 빌드에는 변환된 `{cdb}/compile_commands.json`과 생성 헤더를 읽기 전용으로 제공한다. 후보별 `{build_dir}`에 obj, 링크 중간물, 로그와 출력을 분리하고 `release_bin` 위치에 새 일반 실행 파일을 회수한다.
+3. **원격 실행**. 현장 래퍼와 배치 시스템이 원격에서도 후보별 경로 분리, 입력 읽기 전용, 참조 루트·접속 권한 제한과 정리를 책임진다. 원본 client나 공유 쓰기 캐시를 작업 디렉터리로 쓰지 않는다.
+4. **완료와 측정**. 제출 명령이 0으로 끝나도 작업은 대기 중일 수 있다. 동기 래퍼는 실제 빌드 성공과 산출물 회수를 확인한 뒤에만 0으로 종료하고 실패는 비0으로 전달한다. 큐 대기·회수까지 포함해 시간 제한을 정한다. 취소·시간 초과 시 원격 작업 ID로 취소와 회수를 처리하고 강제 종료에 대비해 배치 시스템에도 만료 정책을 둔다. 벤치마크는 노드를 확보한 뒤 워크로드 실행만 재고 큐 대기와 전송 시간은 제외한다.
 
 ## 3. 래퍼 계약
 
@@ -169,14 +267,7 @@ S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정
 
 기본 bwrap은 에이전트도 네트워크와 PID 네임스페이스를 분리하고 호스트 홈, 원본 경로, P4 티켓을 노출하지 않는다. `ro_paths`에 추가 도구와 SDK를 절대 경로로 지정하되 원본, HOME, P4TICKETS, private과 겹치지 않게 한다. 자식 환경에서 P4 키는 제거하고 `P4CONFIG=__atlas_harness_disabled__`, `P4PORT=disabled:0`, `P4CLIENT=__disabled__`, `P4TICKETS=/nonexistent`로 재설정한다. 다른 환경변수는 상속될 수 있으므로 비밀값이 없는 환경에서 시작한다.
 
-```toml
-[execution]
-sandbox = "custom"
-sandbox_cmd = ["/opt/site/sandbox", "--src", "{workspace}", "--build", "{build_dir}", "--gen", "{gen_dir}", "--tmp", "{tmp}", "--"]
-# 같은 테이블에 build, release_bin, test, test_format 등의 설정도 넣는다.
-```
-
-custom은 위 argv 뒤에 실제 프로그램과 인자를 그대로 붙인다. `--`는 래퍼가 구분자로 요구할 때 명시한다. 별도 JSON 봉투나 자동 마운트는 없다. 실행 cwd는 대상 명령이 결정한다. 첫 실행 파일 뒤의 인자에서 위 네 변수를 치환한다. 표준 입출력과 종료 상태를 전달한다. 래퍼는 현장 정책으로 원본·private·인증 자료와 P4 접근을 차단하고 단계별 쓰기 범위를 강제해야 한다. 수정은 에이전트의 허용 소스, 생성 단계의 gen, 빌드 단계의 build, 각 명령의 임시·결과 경로에 한정한다. 동결 소스, 두 실행 파일, 정답과 corpus는 읽기 전용으로 제공한다. 원격 에이전트에는 필요한 목적지만 허용한다. 단순 전달 스크립트는 격리를 제공하지 않는다.
+§2.2의 custom 래퍼에서 `--`는 구분자가 필요할 때 명시한다. 별도 JSON 봉투나 자동 마운트는 없다. 실행 cwd는 대상 명령이 결정한다. 표준 입출력과 종료 상태를 전달한다. 원본·private·인증 자료와 P4 접근을 차단하고 각 명령에 필요한 임시·결과 경로만 쓰도록 한다. 두 실행 파일, 정답과 corpus는 읽기 전용으로 제공한다. 원격 에이전트에는 필요한 목적지만 허용한다. 단순 전달 스크립트는 격리를 제공하지 않는다.
 
 ## 4. 재개, 검토와 로컬 검증
 

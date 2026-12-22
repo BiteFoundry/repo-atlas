@@ -70,6 +70,8 @@ atlas-harness run /work/dev/product --vcs p4 --config atlas-rsi.toml --agent-cmd
 atlas-harness report /path/to/repo
 ```
 
+For Git-free C/C++ runs with Perforce or a prepared workspace, see the bundled Korean guide at `docs/P4-RSI-GUIDE.md` inside `@bitefoundry/repo-atlas`.
+
 ## External Tooling Requirements
 
 The binaries themselves require no Rust toolchain to install or run. Depending on the target language you index:

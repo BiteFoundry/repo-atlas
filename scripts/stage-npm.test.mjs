@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Verifies scripts/stage-npm.mjs + scripts/stage-npm-clang.mjs packaging layout, npm pack dry-run,
+// Verifies scripts/stage-npm.mjs + scripts/stage-npm-clang.mjs packaging layout, npm pack,
 // and npm/repo-atlas/bin/run.js shim behavior (including bundled @bitefoundry/repo-atlas-clang-*).
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -47,20 +47,25 @@ function makeClangArchive(distDir, tag, p) {
   execFileSync('tar', ['-czf', archive, '-C', stageDir, '.']);
 }
 
-function runNpmPackDryRun(pkgDir) {
+function runNpmPack(pkgDir, dryRun = true) {
+  const args = dryRun ? ['pack', '--dry-run', '--json'] : ['pack', '--json'];
   const res =
     process.platform === 'win32'
-      ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm pack --dry-run --json'], {
+      ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm', ...args], {
           cwd: pkgDir,
           encoding: 'utf8',
         })
-      : spawnSync('npm', ['pack', '--dry-run', '--json'], {
+      : spawnSync('npm', args, {
           cwd: pkgDir,
           encoding: 'utf8',
         });
   assert.equal(res.status, 0, `npm pack failed in ${pkgDir}: ${res.stderr}`);
   const parsed = JSON.parse(res.stdout);
   const entry = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
+  if (!dryRun) {
+    const listing = execFileSync('tar', ['-tzf', entry.filename], { cwd: pkgDir, encoding: 'utf8' });
+    return listing.split(/\r?\n/).map((name) => name.replace(/^package\//, ''));
+  }
   return entry.files.map((f) => f.path);
 }
 
@@ -239,18 +244,22 @@ try {
     else assert.equal(cp.libc, undefined);
   }
 
-  const metaFiles = runNpmPackDryRun(path.join(outDir, 'repo-atlas'));
-  for (const want of ['bin/run.js', 'bin/repo-atlas.js', 'bin/atlas-harness.js', 'skills/repo-atlas/SKILL.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'README.md']) {
+  const metaDir = path.join(outDir, 'repo-atlas');
+  const guide = 'docs/P4-RSI-GUIDE.md';
+  assert.ok(meta.files.includes('docs/'));
+  assert.deepEqual(fs.readFileSync(path.join(metaDir, guide)), fs.readFileSync(path.join(root, guide)));
+  const metaFiles = runNpmPack(metaDir, false);
+  for (const want of ['bin/run.js', 'bin/repo-atlas.js', 'bin/atlas-harness.js', 'skills/repo-atlas/SKILL.md', guide, 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'README.md']) {
     assert.ok(metaFiles.includes(want), `meta tarball missing ${want}`);
   }
   const host = PLATFORMS.find((p) => p.os === process.platform && p.cpu === process.arch);
   const hostClang = CLANG_PLATFORMS.find((p) => p.os === process.platform && p.cpu === process.arch);
-  const platFiles = runNpmPackDryRun(path.join(outDir, host.dir));
+  const platFiles = runNpmPack(path.join(outDir, host.dir));
   const exe = process.platform === 'win32' ? '.exe' : '';
   for (const want of [`bin/repo-atlas${exe}`, `bin/atlas-harness${exe}`, 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'README.md']) {
     assert.ok(platFiles.includes(want), `platform tarball missing ${want}`);
   }
-  const clangFiles = runNpmPackDryRun(path.join(clangOutDir, hostClang.dir));
+  const clangFiles = runNpmPack(path.join(clangOutDir, hostClang.dir));
   for (const want of [hostClang.libRel, 'lib/clang/21/include/stddef.h', 'LICENSE', 'LLVM-LICENSE.txt', 'README.md']) {
     assert.ok(clangFiles.includes(want), `clang platform tarball missing ${want}`);
   }
