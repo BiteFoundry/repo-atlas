@@ -159,7 +159,15 @@ impl P4Client {
                 &self.line_end,
             )?));
         }
-        let rows = parse_json(&output.stdout).with_context(|| format!("p4 {}", args[0]))?;
+        let rows = parse_json(&output.stdout).with_context(|| match paths {
+            Some(batch) => format!(
+                "p4 {} ({} paths, starting at {})",
+                args[0],
+                batch.len(),
+                batch[0]
+            ),
+            None => format!("p4 {} in {}", args[0], self.orig_analysis_root.display()),
+        })?;
         match &cmd {
             Where(paths) => {
                 resolve_where(paths, &rows)?;
@@ -211,12 +219,15 @@ fn parse_json(data: &[u8]) -> Result<Vec<Value>> {
     let mut rows = vec![];
     for row in serde_json::Deserializer::from_slice(data).into_iter::<Value>() {
         let mut r = row.map_err(|_| anyhow::anyhow!("invalid P4 JSON"))?;
-        ensure!(
-            r.is_object()
-                && r["code"] != "error"
-                && (r.get("severity").is_none() || number(&r, "severity")? < 3),
-            "P4 error record"
-        );
+        if r.get("severity").is_some() {
+            let severity = number(&r, "severity")?;
+            ensure!(
+                severity < 3,
+                "P4 error record (severity {severity}, generic {})",
+                number(&r, "generic").map_or_else(|_| "unknown".into(), |n| n.to_string())
+            );
+        }
+        ensure!(r.is_object() && r["code"] != "error", "P4 error record");
         if r.get("severity").is_none() || r.get("depotFile").is_some() {
             r.sort_all_objects();
             rows.push(r);

@@ -1,0 +1,205 @@
+# Git 없는 C/C++ RSI 운영 가이드
+
+`atlas-harness`는 기준본(S0)을 별도 디렉터리에 고정하고 후보마다 소스, 생성물, 빌드와 측정을 분리한다. 통과한 후보는 스냅샷 s1, s2 등으로 누적한다. 보고서의 `commit`은 스냅샷 승격을 뜻한다. 검토할 결과물은 `accepted.patch`와 `changes.json`이다. 원본 client에 패치를 적용하거나 P4 changelist를 만들지 않는다.
+
+## 1. 기준본과 도구 선택
+
+- **P4 없이 시작**하려면 [실행 예제](../examples/p4-cpp-rsi/README.md)의 명령을 순서대로 따른다. [완전한 설정](../examples/p4-cpp-rsi/atlas-rsi.toml)은 `version = 2`, `baseline = "prepared"`, `prepared_dir = "."`를 쓴다. 그 디렉터리 전체가 입력이다. 빌드 캐시, 인증 파일, VCS 메타데이터와 비공개 평가 자료를 제외한 소스 사본을 준비한다. 명령을 실행한 디렉터리가 상대 설정 경로의 기준이다.
+- **Perforce**에서는 읽기 가능한 Helix Core `p4` 2025.2 이상, 유효한 로그인과 client가 필요하다. `p4d`는 로컬 통합 시험에만 쓴다. 예제에서 `baseline = "have"`로 바꾸고 `prepared_dir`을 제거한다. `source_subdir`, 분석할 실제 경로, CDB와 외부 입력을 해당 client에 맞춘다. `state_root`와 결과 경로를 client 밖에 둔다.
+- **공통**으로 같은 빌드의 `atlas-harness`와 `repo-atlas`, libclang, 프로젝트 컴파일러와 실행 가능한 래퍼를 준비한다. 저장소에서 `cargo build --locked -p atlas-harness -p atlas-cli`로 빌드할 수 있다. `repo-atlas`는 PATH 또는 `--control-bin`으로 지정한다. Git과 CMake는 v2 내부 인덱싱에 필요 없다. 사용자가 지정한 빌드도 이를 호출하지 않아야 완전히 독립적으로 동작한다.
+- Linux/WSL2에서는 사용자 네임스페이스와 `bwrap`이 필요하다. Windows 네이티브나 네트워크를 쓰는 원격 에이전트는 현장 격리 래퍼를 준비한다. 측정에는 아래 지표 JSON을 지원하는 `hyperfine` 또는 사용자 측정기가 필요하다. `perf` 등은 명령어 수나 프로파일을 수집하는 래퍼에서 사용한다. 카운터 접근 권한을 해당 격리 환경에서 확인한다. 예제는 g++, POSIX sh, Python 3의 경과 시간 측정기를 쓴다.
+
+### P4 실행 순서
+
+아래는 client 루트가 `/work/dev`, 분석 대상이 `product`, 설정의 `state_root`가 `/scratch/rsi`인 경우다. 상위 `.p4config` 사용 시 `P4CONFIG=.p4config`를 설정한다. `--agent-cmd`의 실행 파일은 샌드박스에서도 보이도록 설치한다.
+
+```sh
+atlas-harness plan /work/dev/product --config atlas-rsi.toml --format json
+atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 --full
+atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 \
+  --corpus /data/corpus --control-bin /usr/local/bin/repo-atlas \
+  --agent-cmd '/usr/local/bin/local-agent'
+atlas-harness report /scratch/rsi --format md
+atlas-harness report /scratch/rsi --format json
+```
+
+먼저 `activeRoot`, `view`와 `analysisRoot`를 점검한다. `buildRoot`는 후보에서 펼쳐질 작업 디렉터리 템플릿이다. `editable`, `readonly`, `externalInputs`와 `writeScope`를 확인한다. 빠른 P4 계획에서 최상위 `p4Verified=true`는 client와 매핑 확인을 나타낸다. `unopenedChanges.status=unknown`이고 `baseline.p4Verified=false`다. `--full`에서 `checked`, `baseline.reconcileHash`와 검증한 have 정보를 확인한다. 복원 바이트를 읽지 않은 계획에서는 snapshot ID가 비어 있을 수 있다. prepared는 두 검증 플래그가 모두 false다.
+
+### VCS 결정과 우선순위
+
+| 설정 | `--vcs` | 발견 상태 | 결과 |
+|---|---|---|---|
+| 설정 없음 또는 v1 | 생략·auto·git | Git | 기존 worktree 모드. 설정이 없으면 `--mode` 지정 |
+| 설정 없음 또는 v1 | p4 | 모두 | v2 설정 필요 오류 |
+| v2 | git | 모두 | v1을 사용하라는 오류 |
+| v2, kind=git 또는 baseline=submitted | 모두 | 모두 | 지원 범위 오류 |
+| v2, prepared | auto·p4 | 모두 | prepared_dir에서 시작. P4와 Git 호출 없음 |
+| v2, have | auto | P4만 | P4 실행 |
+| v2, have | auto | Git과 P4 | 모호함 오류. P4를 선택하려면 `--vcs p4` |
+| v2, have | p4 | P4 있음 | 상위 .git 유무와 무관하게 P4 실행 |
+| v2, have | auto·p4 | P4 없음·연결 실패 | 중단. Git 자동 전환 없음 |
+
+`plan`은 `--config`로 v2 파일을 지정한다. `--format text|json`을 지원한다. `run`은 `--agent claude|codex|agy`와 `--agent-cmd` 중 하나를 받는다. `--model`은 프리셋 전용이다. 사용자 에이전트는 소스 루트에서 프롬프트를 표준 입력으로 받는다. Unix는 `sh -c`, Windows는 `cmd /S /C`로 실행한다.
+
+명시한 `--beam-width`, `--scope`, `--limit`, `--max-attempts`가 각각 rsi의 beam_width, scope, candidates_per_round, max_attempts를 덮어쓴다. `--readonly-prefix`는 금지 목록에 추가한다. `--exclude-prefix`는 후보에서 제외하며 `--target`은 함수 ID 하나를 지정한다. `--metrics`는 프로파일 sidecar, `--atlas`는 S0와 snapshot.id가 일치하는 atlas JSON이다. `--corpus` 생략 시 빈 전용 디렉터리를 쓴다.
+
+v2에서 `--mode`, `--bench-bin`, `--bench-args`, `--bench-cmd`, `--gbench`, `--min-speedup-pct`, `--max-rss-pct`, `--build-cmd`, `--build-dir`, `--compile-commands`, `--target-dir`, `--test-cmd`, `--extra-check`, `--atlas-cmd`를 명시하면 충돌한다. 해당 항목은 TOML에 둔다.
+
+### 명령별 부작용
+
+| 명령 | 읽기와 실행 | 쓰기 |
+|---|---|---|
+| `plan` | 설정, 경로, P4 info/client/where/opened/changes 또는 prepared 트리 | stdout과 오류 진단만. state, 캐시 생성 없음 |
+| `plan --full` | 추가로 have/files/fstat/where, reconcile 미리보기, 파일 검사. 복원용 print와 빌드 생략 | 빠른 계획과 동일 |
+| `run --vcs p4` + have | 위 검사와 필요 시 print, 사후 재검사, 격리 실행 | state_root와 지정 export. 원본과 서버에 변경 명령 없음 |
+| `run` + prepared | 로컬 파일과 선택 manifest 검사, 격리 실행 | 같은 전용 경로. P4 호출 없음 |
+| `report` | state_root, report.json, log.jsonl 또는 기존 Git 저장소 조회 | stdout만 |
+
+P4 어댑터의 읽기 명령은 `info`, `client -o`, `where`, `have`, `files`, `fstat`, `opened`, `changes -s shelved`, `reconcile -n`, `print`다. 일반 응답은 `-ztag -Mj`, 복원은 `-ztag -G -x - print`를 사용한다. 최종 View가 중복되는 overlay, 누락 응답, severity 3 이상, 비정상 종료나 stderr는 중단 사유다. 진단에는 서버 원문 대신 명령과 상태 또는 배치 범위를 표시한다.
+
+## 2. v2 TOML 필드
+
+최상위 `version = 2`를 지정한다. 알 수 없는 키는 오류다. 목록은 별도 표시가 없으면 빈 배열이다. `CmdSpec`은 `["program", "arg"]` 또는 `{ argv = ["program", "arg"], cwd = "{workspace}" }`이다. argv 항목을 개별 인자로 넘긴다. 셸이 필요한 명령은 셸을 명시한다. 상대 cwd는 후보 workspace 기준이다.
+
+| 테이블 | 필드와 기본값 | 의미 |
+|---|---|---|
+| vcs | `kind="p4"`, `baseline="have"` | have 또는 prepared |
+| vcs | `unopened_changes="reject"` | reject 또는 restore-have |
+| vcs | `prepared_dir`, `prepared_manifest` | prepared는 디렉터리 필수, 전수 해시 목록 선택 |
+| workspace | `state_root` 필수, `source_subdir="."` | 원본 밖 실행 상태, 원본 루트 기준 분석 디렉터리 |
+| workspace | `editable` 필수, `readonly` | 분석 루트 기준 접두사 배열. 금지 규칙 우선 |
+| workspace | `external_inputs`, `static_generated_inputs` | workspace 루트 기준 실제 경로. 고정 의존성과 미리 생성한 입력을 복사·해시하고 읽기 전용으로 유지 |
+| cpp | `compile_commands`, `cdb_cmd` | 하나 이상 필수. 둘 다 있으면 후보별 cdb_cmd 산출물 사용 |
+| cpp | `gen_cmd` | CDB보다 먼저 실행하는 헤더 생성 CmdSpec |
+| cpp | `path_map`, `include_roots` | `"/work/dev={workspace}"`, `"support={workspace}/shared/support"` 같은 매핑 문자열 배열 |
+| cpp | `symlinks="resolve"`, `no_ir=false` | resolve 또는 keep, IR 분석 생략 여부 |
+| cpp | `allowed_external_prefixes` | SDK 경로 배열. 원본 경로 예외나 샌드박스 마운트 권한을 주지 않는다 |
+| execution | `cwd="{workspace}"`, `env={}` | 기본 작업 경로와 문자열 환경변수 맵. P4로 시작하는 키 금지 |
+| execution | `sandbox="bwrap"`, `sandbox_cmd`, `ro_paths` | bwrap 또는 custom. custom은 격리 CmdSpec 필수. ro_paths는 bwrap의 추가 절대 경로 |
+| execution | `build`, `release_bin` | 필수 CmdSpec과 새 실행 파일 경로 |
+| execution | `test`, `test_format`, `extra_check` | 필수 테스트 CmdSpec과 json/junit/ctest. 선택 검사 CmdSpec을 먼저 실행 |
+| execution | `benchmark`, `command_timeout_seconds=600` | 측정 CmdSpec 생략 시 hyperfine. 명령별 제한 시간 |
+| rsi | `objective="runtime"`, `scope="micro"` | runtime/memory/pareto, micro/macro/hybrid |
+| rsi | `beam_width=1`, `max_rounds=2`, `candidates_per_round=2`, `max_attempts=1`, `max_wall_seconds=3600` | 병렬 폭, 라운드, 후보 수, 시도 수, 누적 시간 예산 |
+| profile | `cpu_cmd`, `mem_cmd`, `strip_prefix` | 채널별 CmdSpec 배열과 프로파일 경로에서 제거할 접두사 배열 |
+| gate | `time_metric="instructions"`, `ab_pairs=8`, `final_verify=false` | instructions/wall, A/B 쌍 수, 마지막 S0 대 Sn 재검증 |
+| gate | `min_speedup_pct=3.0`, `min_rss_reduction_pct=3.0` | 목적별 최소 개선율(%) |
+| gate | `max_speed_regression_pct=2.0`, `max_rss_regression_pct=2.0` | 허용하는 최악의 회귀율(%) |
+| gate.complexity | `max_changed_loc`, `max_macro_changed_loc`, `max_fn_lines`, `max_fn_cyclomatic`, `max_fn_nesting` | 선택 정수 한도. 변경 줄, macro 변경 줄, 함수 줄, 순환 복잡도, 중첩 |
+| [[workloads]] | `name`, `cmd`, `oracle` 필수, `cwd` 선택, `holdout=false` | 고유한 단일 파일명, 직접 실행할 명령 문자열, 출력 비교 방식과 역할 |
+| [[workloads]] | `comparator`, `comparator_version`, `comparator_version_cmd` | custom 비교기와 버전 문자열 또는 버전 CmdSpec |
+| output | `directory` 필수 | 예를 들어 `"{state}/export"`. runs 하위 금지 |
+
+### 입력과 수정 경계
+
+`state_root`와 출력은 원본 client 또는 prepared_dir와 같거나 상하위 관계이면 안 된다. `source_subdir="product"`일 때 `editable=["core/"]`는 `product/core`를 가리킨다. `product/support -> ../shared/support` 같은 상대 링크는 실제 대상을 `external_inputs=["shared/support"]`에 선언한다. 링크 교체, 경로 이탈, 파일 추가·삭제와 실행 비트 변경은 허용하지 않는다.
+
+have는 파일별 `#have`를 사용한다. 열린 파일은 default와 numbered changelist 모두 수정 대상에서 빼고 해당 리비전을 복원한다. shelf는 `shelvesDetected`에 번호만 기록한다. 미오픈 edit/delete/move-delete와 수정 영역의 add는 기본적으로 중단한다. `restore-have`는 추적 파일을 복원하고 로컬 추가 파일은 제외한다. 수집 후 View, have, opened, reconcile과 복사한 파일 해시를 다시 확인한다. 원본이 변했으면 안정된 상태에서 새 실행을 시작한다.
+
+prepared_manifest는 모든 일반 파일의 workspace 상대 경로와 SHA-256을 대조한다. 다음 구조 또는 `{"product/core/a.cc":"<sha256>"}` 형식의 맵을 사용한다. 해시는 실제 64자리 소문자 16진수로 채운다. `symlinks`를 제공하면 전체 링크 맵도 일치해야 한다. manifest 자체는 입력 트리 밖에 둔다.
+
+```json
+{"files":[{"workspaceRel":"product/core/a.cc","sha256":"<sha256>"}],"symlinks":{}}
+```
+
+## 3. 래퍼 계약
+
+각 명령은 완료까지 기다려야 한다. 큐에 제출한 뒤 바로 0을 반환하면 다음 단계가 새 결과 파일을 찾지 못한다. 배치 환경에서는 래퍼가 실제 작업의 종료, 산출물 수집과 취소까지 책임진다. 테스트의 명시적 예외를 제외하면 성공 종료 코드는 0이다. 시간 초과 시 Unix는 프로세스 그룹에 TERM을 보내고 최대 5초 뒤 KILL을 보낸다. Windows는 `taskkill /T /F`로 트리를 회수한다. 시간 초과 후보는 `tainted=true`로 기록한다.
+
+### 소스, CDB와 빌드
+
+`{workspace}`는 복사된 트리의 루트다. 에이전트는 수정 가능한 원본 사본에서 실행한다. 검사 후 동결한 소스로 아래 단계를 수행한다. `{tmp}`는 임시 공간, `{reports}`는 시도별 결과 디렉터리다. Windows에서 확장된 절대 경로가 `\\?\`로 시작할 수 있으므로 경로를 이어 붙일 때 네이티브 구분자를 쓴다. TOML 리터럴 문자열 `'{build_dir}\app.exe'`를 사용할 수 있다.
+
+1. `cpp.gen_cmd`가 있으면 `{gen_dir}`에 후보별 헤더를 쓴다. 생성된 파일에 원본 절대 경로를 포함하는 include를 남기지 않는다. 고정 헤더는 `static_generated_inputs`로 제공한다.
+2. `cpp.cdb_cmd`는 `{cdb_out}`에 JSON 배열을 쓴다. 예를 들면 `[{"directory":"/src","file":"product/core/a.cc","arguments":["clang++","-c","product/core/a.cc"]}]`와 `path_map=["/src={workspace}"]`를 함께 사용한다. `arguments` 대신 `command`도 가능하다. 상대 경로는 각 항목의 directory에서 해석한다. `@rsp`와 중첩 response 파일은 변환 시 읽을 수 있어야 한다. `/I`, `/FI`, include, compiler, directory, file 등에 원본 경로가 남거나 rsp를 찾지 못하면 빌드 전에 중단한다. 변환한 DB는 `{cdb}/compile_commands.json`에 있다.
+3. `execution.build`는 `{build_dir}` 아래에 새 일반 파일 `release_bin`을 만든다. 예제의 `tools/build.sh`처럼 빌드 디렉터리를 인자로 받으면 된다. 테스트와 측정에서 `{bin}`은 동결한 실행 파일이다.
+4. 분석은 실행 시작 시 복사한 `repo-atlas`로 수행한다. build와 update에 `--no-git --no-cmake --report`를 전달한다. 변경 목록은 `--changed-files-json` 문자열 배열로 보낸다. 수정 TU 또는 헤더 영향 TU의 coverage가 불충분하면 전체 분석을 재시도한다. 누락·실패가 계속되거나 그래프 검사가 실패하면 승격하지 않는다.
+5. 프로파일 명령은 `{profile_bin}` 또는 `{bin}`으로 현재 실행 파일을 사용하고 `{profile_out}` 또는 `{out}`에 `repo-atlas ingest-profile --input`이 읽을 프로파일을 쓴다. CPU와 메모리 채널을 함께 주면 합친다. 후보가 없으면 보고서의 `no_candidates`, 분석 범위, 프로파일과 함수 ID를 확인한다.
+
+### 전체 테스트
+
+`extra_check`가 있으면 먼저 실행한다. 테스트 래퍼는 매번 `{test_report}`에 새 일반 파일을 작성한다. `test_format="json"`의 최소 형태는 아래와 같다.
+
+```json
+{"tests":[{"suite":"math","classname":"Compute","name":"T1","status":"pass"}]}
+```
+
+`suite`와 `classname`은 생략하면 빈 문자열이다. `name`은 공백일 수 없다. 상태는 `pass`, `fail`, `timeout`, `error`, `skip`, `disabled` 중 하나다. 빈 배열, 중복 (suite, classname, name), 파싱 실패, 누락된 보고서, 프로세스 신호 종료는 실행 오류다. 비0 종료라도 유효한 보고서에 fail/timeout/error가 있으면 해당 결과를 수집한다. 기존 실패를 포함한 S0도 이 방식으로 기록한다. 종료 코드만 쓰는 `exit-code`는 허용하지 않는다.
+
+`junit`과 `ctest`는 JUnit XML을 읽는다. CTest라면 `ctest --test-dir "{build_dir}" --output-junit "{test_report}"`를 argv로 전달한다. 예시는 다음과 같다.
+
+```xml
+<testsuite name="math">
+  <testcase classname="Compute" name="T1"><failure message="Failed"/></testcase>
+  <testcase classname="Compute" name="T2"/>
+</testsuite>
+```
+
+`notrun`과 SEGFAULT 등 비정상 종료는 error, Timeout이나 `***Timeout`은 timeout으로 처리한다. 후보에 timeout/error가 하나라도 있으면 탈락한다. fail은 S0와 현재 부모 **양쪽에서 같은 키가 fail**일 때만 허용한다. 기존 키의 누락, pass에서 skip/disabled로의 후퇴도 기각한다. 새 실패와 기존 실패의 총수가 같아도 결과는 같다.
+
+### 워크로드, 비교기와 성능
+
+각 `[[workloads]]`의 `cmd`는 인자 단위로 분리한 뒤 변수를 치환한다. 셸 파이프나 리다이렉션은 드라이버 파일에 둔다. 실행 디렉터리는 개별 명령 cwd, workload cwd, execution.cwd 순으로 정한다. `{corpus}`는 `--corpus` 입력이고 `{out}`은 매 실행의 전용 출력 파일이다.
+
+- `stdout-equal`은 표준 출력 바이트, `file-equal`은 `{out}` 바이트를 S0 정답과 비교한다. 공백과 개행도 포함한다.
+- `custom`은 `{out}`을 만들고 workspace 외부에 있는 비교기를 실행한다. `{expected}`는 읽기 전용 S0 정답, `{actual}`은 이번 출력이다. 종료 0만 일치다. `comparator_version`을 고정하거나 `comparator_version_cmd`를 실행해 종료 0과 비어 있지 않은 UTF-8 표준 출력을 제공한다.
+
+```toml
+[[workloads]]
+name = "image"
+cmd = '"{bin}" "{corpus}/sample" "{out}"'
+oracle = "custom"
+comparator = { argv = ["/opt/tools/check", "{expected}", "{actual}"], cwd = "{workspace}" }
+comparator_version_cmd = ["/opt/tools/check", "--version"]
+```
+
+`execution.benchmark`는 한 번의 측정을 담당한다. `{workload}`는 이름이고 `{workload_argv_json}`은 완전히 치환된 **JSON 문자열 배열 파일의 경로**다. 예를 들어 `["/bench/after-bin","/data/in put","/run/out"]`을 argv 그대로 실행한다. `{workload_cmd}`는 hyperfine 호환 인용 문자열이다. `{before_bin}`과 `{after_bin}`은 읽기 전용이며 bwrap에서는 각각 `/bench/before-bin`과 `/bench/after-bin`이다. 이번 시행에 사용할 `{bin}`은 harness가 선택한다.
+
+측정기는 작업의 종료 코드를 확인하고 `{measure_out}`에 새 JSON 일반 파일을 쓴다. 파일 비교 모드에서는 매 시행에 `{out}`도 생성한다. [예제 측정기](../examples/p4-cpp-rsi/tools/measure.sh)는 표준 출력 비교용이다.
+
+```json
+{"time_wall_clock":0.031,"instructions":1200000,"memory_peak_resident":8388608}
+```
+
+`time_wall_clock`(초)은 필수다. `instructions`는 명령어 수, `memory_peak_resident`는 최대 RSS(바이트)다. memory와 pareto는 RSS가 필요하다. 모든 제공 수치는 유한한 양수여야 하며 빠진 선택 지표는 키를 생략한다. 기본 hyperfine 경로는 `--shell=none --runs 1 --metrics ... --export-json`을 사용하고 `results[0].measurements[0].time_wall_clock.value` 등 지표별 value를 읽는다. 이 형식을 지원하지 않는 환경에서는 측정기를 지정한다.
+
+S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정된다. instructions로 고정한 뒤에는 누락 시 기각한다. A/B 쌍은 개선율과 양측 Wilcoxon 부호순위 검정에 사용한다. train에서 목적에 맞는 개선이 하나 이상이고 p < 0.05여야 한다. `ab_pairs`는 6 이상을 권장한다. holdout은 승자를 고르는 점수에 넣지 않고 회귀 한도를 검사한다. instructions 기준이어도 wall 회귀를 함께 본다.
+
+### 샌드박스
+
+기본 bwrap은 에이전트도 네트워크와 PID 네임스페이스를 분리하고 호스트 홈, 원본 경로, P4 티켓을 노출하지 않는다. `ro_paths`에 추가 도구와 SDK를 절대 경로로 지정하되 원본, HOME, P4TICKETS, private과 겹치지 않게 한다. 자식 환경에서 P4 키는 제거하고 `P4CONFIG=__atlas_harness_disabled__`, `P4PORT=disabled:0`, `P4CLIENT=__disabled__`, `P4TICKETS=/nonexistent`로 재설정한다. 다른 환경변수는 상속될 수 있으므로 비밀값이 없는 환경에서 시작한다.
+
+```toml
+[execution]
+sandbox = "custom"
+sandbox_cmd = ["/opt/site/sandbox", "--src", "{workspace}", "--build", "{build_dir}", "--gen", "{gen_dir}", "--tmp", "{tmp}", "--"]
+# 같은 테이블에 build, release_bin, test, test_format 등의 설정도 넣는다.
+```
+
+custom은 위 argv 뒤에 실제 프로그램과 인자를 그대로 붙인다. `--`는 래퍼가 구분자로 요구할 때 명시한다. 별도 JSON 봉투나 자동 마운트는 없다. 실행 cwd는 대상 명령이 결정한다. 첫 실행 파일 뒤의 인자에서 위 네 변수를 치환한다. 표준 입출력과 종료 상태를 전달한다. 래퍼는 현장 정책으로 원본·private·인증 자료와 P4 접근을 차단하고 단계별 쓰기 범위를 강제해야 한다. 수정은 에이전트의 허용 소스, 생성 단계의 gen, 빌드 단계의 build, 각 명령의 임시·결과 경로에 한정한다. 동결 소스, 두 실행 파일, 정답과 corpus는 읽기 전용으로 제공한다. 원격 에이전트에는 필요한 목적지만 허용한다. 단순 전달 스크립트는 격리를 제공하지 않는다.
+
+## 4. 재개, 검토와 로컬 검증
+
+`beam_width`가 2 이상이고 한 후보만 남으면 같은 함수의 여러 대안을 비교해 하나만 승격한다. 다른 함수들이 병렬로 통과하면 최상위 후보를 먼저 승격하고 나머지 패치는 새 부모 위에서 다시 검증한다. 재검증이 실패하면 직전 승자를 유지한다.
+
+중단 시 **동일한 run 명령에 `--resume`**을 추가한다. `state_root/runs/<id>/private`의 `run_fingerprint.json`으로 S0, 설정, CDB와 rsp, 생성 입력, corpus, 비교기 버전, 검증 실행 파일 등을 확인한다. `current.json`의 조상 체인과 해시를 확인한 뒤 누락된 마지막 승격을 `log.jsonl`에 한 번만 복구한다. `budget.json`의 누적 시간과 라운드를 이어 간다. 지문이 달라졌다면 기존 기록을 유지하고 새 상태·출력 경로로 실행한다.
+
+`report <state_root> --run <id> --format md|json`으로 특정 실행을 조회한다. 결과 디렉터리에는 `baseline.json`, `accepted.patch`, `changes.json`, `report.md`, `report.json`이 있다. 기존 사용자 파일은 유지한다. 다른 실행 소유의 결과나 소유 표시 없는 예약 이름(`current`, `.bundles`, 결과 파일 등)이 있으면 덮어쓰기를 거부하므로 새 출력 경로를 쓴다.
+
+1. `stopReason`, `chain`, 후보별 `reason`, `finalVerify`를 확인한다. 최종 재검증 실패는 보고서에 남고 기존 승격을 취소하지 않는다.
+2. `originalClientDrifted`가 참이면 현재 client와 기준본 차이를 먼저 조사한다. `changes.json`의 action, path, depotFile, haveRev, beforeSha256, afterSha256, acceptedRound, acceptedCandidate를 확인한다. prepared에서 P4 메타데이터는 null이다.
+3. **별도의 깨끗한 S0 복사본 루트**에서 `patch -p1 --dry-run < /scratch/rsi/export/accepted.patch`로 검사한다. 실제 적용과 리뷰, P4 등록은 사용자가 별도로 관리한다.
+
+### 로컬 p4d 시험
+
+PATH에서 `p4 -V`와 `p4d -V`를 확인한 뒤 저장소 루트에서 실행한다.
+
+```sh
+cargo test --locked -p atlas-harness --test e2e p4_rsi::optional_real_p4d_smoke -- --nocapture
+```
+
+둘 중 하나라도 없으면 스킵 메시지를 출력한다. 시험은 임시 데이터베이스와 loopback 포트에서 `p4d`를 실행하고 그 서버에만 시험용 client와 초기 리비전을 만든다. 이후 `plan --full`과 `max_rounds=0`인 have 실행으로 실제 수집을 확인하고 서버를 종료한다. 기존 client나 서버를 준비할 필요가 없다. 전체 인수 검사는 같은 명령에서 테스트 필터를 `p4_rsi`로 바꿔 실행한다.
+
+### P0 범위
+
+기존 일반 텍스트 파일의 편집만 내보낸다. 사전 준비한 P4 client 풀, 비동기 제출·조회·취소·회수 어댑터, P4 changelist·shelve 전달, submitted 또는 pending·shelf 기준본, 파일 추가·삭제·이동, 실행 비트·키워드 확장·독점 잠금·바이너리 편집, 여러 View를 넘나드는 이력 매핑은 P1/P2 범위다.

@@ -1,0 +1,61 @@
+version = 2
+
+[vcs]
+kind = "p4"
+baseline = "prepared"       # For a synced client use "have" and remove prepared_dir.
+prepared_dir = "."          # Run from this example directory.
+unopened_changes = "reject"
+
+[workspace]
+state_root = "../rsi-state" # With P4, set this outside the entire client.
+source_subdir = "product"
+editable = ["core/"]
+readonly = ["public/"]
+external_inputs = ["shared/support", "tools"]
+
+[cpp]
+compile_commands = "compile_commands.json"
+# The CDB uses a virtual checkout prefix, independent of the install directory.
+path_map = ["/example={workspace}"]
+symlinks = "resolve"
+no_ir = true
+
+[execution]
+sandbox = "bwrap"
+cwd = "{workspace}"
+build = { argv = ["/bin/sh", "tools/build.sh", "{build_dir}"], cwd = "{workspace}" }
+release_bin = "{build_dir}/compute"
+test = ["/bin/sh", "tools/test.sh", "{bin}", "{test_report}"]
+test_format = "json"
+benchmark = ["/bin/sh", "tools/measure.sh", "{workload_argv_json}", "{measure_out}"]
+command_timeout_seconds = 60
+
+[rsi]
+objective = "runtime"
+scope = "micro"
+beam_width = 1
+max_rounds = 1
+candidates_per_round = 1
+max_attempts = 1
+max_wall_seconds = 300
+
+[gate]
+time_metric = "wall"
+min_speedup_pct = 5.0
+max_speed_regression_pct = 2.0
+ab_pairs = 8
+final_verify = true
+
+[[workloads]]
+name = "train"
+cmd = '"{bin}" "{corpus}/train.in"'
+oracle = "stdout-equal"
+
+[[workloads]]
+name = "validation"
+cmd = '"{bin}" "{corpus}/holdout.in"'
+oracle = "stdout-equal"
+holdout = true
+
+[output]
+directory = "{state}/export"

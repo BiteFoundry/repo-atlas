@@ -1,0 +1,7 @@
+[
+  {
+    "directory": "/example",
+    "file": "product/core/compute.cc",
+    "arguments": ["g++", "-std=c++17", "-O2", "-Iproduct/public", "-Ishared", "-c", "product/core/compute.cc"]
+  }
+]
