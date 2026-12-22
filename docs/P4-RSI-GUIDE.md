@@ -17,7 +17,7 @@ npm 패키지에는 이 가이드가 동봉된다. 아래 `examples/` 링크와 
 
 ```sh
 atlas-harness plan /work/dev/product --config atlas-rsi.toml --format json
-atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 --full
+atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 --full --check-execution --format json
 atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 \
   --corpus /data/corpus --control-bin /usr/local/bin/repo-atlas \
   --agent-cmd '/usr/local/bin/local-agent'
@@ -26,6 +26,12 @@ atlas-harness report /scratch/rsi --format json
 ```
 
 먼저 `activeRoot`, `view`와 `analysisRoot`를 점검한다. `buildRoot`는 후보에서 펼쳐질 작업 디렉터리 템플릿이다. `editable`, `readonly`, `externalInputs`와 `writeScope`를 확인한다. 빠른 P4 계획에서 최상위 `p4Verified=true`는 client와 매핑 확인을 나타낸다. `unopenedChanges.status=unknown`이고 `baseline.p4Verified=false`다. `--full`에서 `checked`, `baseline.reconcileHash`와 검증한 have 정보를 확인한다. 복원 바이트를 읽지 않은 계획에서는 snapshot ID가 비어 있을 수 있다. prepared는 두 검증 플래그가 모두 false다.
+
+### v0.5.4 실행 전 점검
+
+`--check-execution`은 `readiness`와 `budgetScope`를 추가한다. 매핑이나 링크 검사에 실패해도 샌드박스 사전 검사와 고정 실행 파일 확인을 계속한다. `cpp.cdb_cmd`가 있으면 그 명령을 우선하고, 빈 명령은 `cdb_cmd_empty`로 실패한다. 명령이 없으면 정적 CDB와 응답 파일의 경로 치환을 메모리에서 검사한다. 기본 측정기는 `hyperfine`이다. 사용자의 빌드·테스트·에이전트는 실행하지 않는다. 계획 실패나 `fail` 항목이 있으면 종료 코드는 1이다. 실행 시 결정되는 경로, 에이전트, 스냅샷 호환성 등은 `not_checked`로 표시한다.
+
+C/C++ 실행과 재개 시 고정한 제어 바이너리의 `update --help`로 호환성을 확인한다. 0.5.4 이상에서는 `compileConfig.units`가 있는 기준 atlas를 사용한다. 구버전 atlas라면 0.5.4 이상으로 다시 만들거나 `--atlas`를 생략한다. 0.5.3 이하 도구와 구버전 atlas 조합도 쓸 수 있다. 매 라운드 전체 CDB를 제공한다. 0.5.4부터 승격 시 검증된 보고서에서 번역 단위별 컴파일 구성 수를 갱신한다. 다음 라운드에서 디스크에 남은 파일이나 컴파일 구성이 CDB에서 누락되면 거부된다.
 
 ### VCS 결정과 우선순위
 
@@ -41,7 +47,7 @@ atlas-harness report /scratch/rsi --format json
 | v2, have | p4 | P4 있음 | 상위 .git 유무와 무관하게 P4 실행 |
 | v2, have | auto·p4 | P4 없음·연결 실패 | 중단. Git 자동 전환 없음 |
 
-`plan`은 `--config`로 v2 파일을 지정한다. `--format text|json`을 지원한다. `run`은 `--agent claude|codex|agy`와 `--agent-cmd` 중 하나를 받는다. `--model`은 프리셋 전용이다. 사용자 에이전트는 소스 루트에서 프롬프트를 표준 입력으로 받는다. Unix는 `sh -c`, Windows는 `cmd /S /C`로 실행한다.
+`plan`은 `--config`로 v2 파일을 지정한다. `--format text|json`을 지원한다. `--baseline-only` 생략 시 `run`은 `--agent claude|codex|agy`와 `--agent-cmd` 중 하나를 받는다. `--model`은 프리셋 전용이다. 사용자 에이전트는 소스 루트에서 프롬프트를 표준 입력으로 받는다. Unix는 `sh -c`, Windows는 `cmd /S /C`로 실행한다.
 
 명시한 `--beam-width`, `--scope`, `--limit`, `--max-attempts`가 각각 rsi의 beam_width, scope, candidates_per_round, max_attempts를 덮어쓴다. `--readonly-prefix`는 금지 목록에 추가한다. `--exclude-prefix`는 후보에서 제외하며 `--target`은 함수 ID 하나를 지정한다. `--metrics`는 프로파일 sidecar, `--atlas`는 S0와 snapshot.id가 일치하는 atlas JSON이다. `--corpus` 생략 시 빈 전용 디렉터리를 쓴다.
 
@@ -53,6 +59,8 @@ v2에서 `--mode`, `--bench-bin`, `--bench-args`, `--bench-cmd`, `--gbench`, `--
 |---|---|---|
 | `plan` | 설정, 경로, P4 info/client/where/opened/changes 또는 prepared 트리 | stdout과 오류 진단만. state, 캐시 생성 없음 |
 | `plan --full` | 추가로 have/files/fstat/where, reconcile 미리보기, 파일 검사. 복원용 print와 빌드 생략 | 빠른 계획과 동일 |
+| `plan --check-execution` | 도구·샌드박스와 CDB 점검 | 기본 계획과 동일 |
+| `plan --external-links-out <PATH>` | 링크 검사 완료 시 위반 내역 수집 | 지정 JSONL 파일 교체 |
 | `run --vcs p4` + have | 위 검사와 필요 시 print, 사후 재검사, 격리 실행 | state_root와 지정 export. 원본과 서버에 변경 명령 없음 |
 | `run` + prepared | 로컬 파일과 선택 manifest 검사, 격리 실행 | 같은 전용 경로. P4 호출 없음 |
 | `report` | state_root, report.json, log.jsonl 또는 기존 Git 저장소 조회 | stdout만 |
@@ -104,7 +112,7 @@ P4 어댑터의 읽기 명령은 `info`, `client -o`, `where`, `have`, `files`, 
 
 `p4 -ztag -Mj`의 `OutputInfo` 안내 메시지(`level` + `data`)는 걸러내고 권한·연결·인증·매핑 오류는 보고한다. `recordIndex`는 안내 메시지를 거른 뒤 남은 레코드에서 0부터 센다. `verify_where` 단계에서는 원래 `have` 응답의 순번이다.
 
-외부 지원 문의에는 다음처럼 **`plan` 출력만** 치환해 수집한다. 빠른 진단에는 `--full`을 생략한다.
+외부 지원 문의에는 다음처럼 `--redact`로 계획과 링크 내보내기 결과를 치환한다. 빠른 진단에는 `--full`을 생략한다.
 
 ```sh
 atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 \
@@ -177,6 +185,8 @@ prepared_manifest는 모든 일반 파일의 workspace 상대 경로와 SHA-256�
 | `items[].reason` | 예를 들어 `absolute_target`, `escapes_workspace`, `intermediate_symlink_escapes_workspace`, `outside_external_inputs`, `editable_symlink`, `external_input_root_is_symlink`, `broken_target`, `permission_denied`, `symlink_loop`, `hop_limit_exceeded`(40홉 초과) |
 | `totalFound`, `shown`, `omittedDetails`, `truncated` | 발견한 위반 중 최대 50건만 표시한다. 생략 수는 `totalFound - shown`이다. 생략이 있으면 `truncated=true`이고 검사는 계속한다. |
 | `scanTruncated` | 링크 검사 상한 50,000건에 도달해 검사를 완료하지 못했다. 이 경우에도 기준본을 거부한다. |
+
+표시 한도 50건을 넘는 위반까지 수집하려면 `--external-links-out /scratch/links.jsonl`을 추가한다. have 모드에서는 `--full`이 필수다(생략 시 종료 코드 2). 각 행의 `targetGroup`은 대상의 상위 경로다. `exportedCount`와 `exportedPath`는 `external_link` 진단에 표시된다. `scanTruncated=true`면 검사한 범위만 내보내고 실패한다. 검사 완료 후 위반이 0건이면 후속 진단이 있어도 빈 파일을 쓴다. 검사 전 연결·매핑 실패 시 파일을 만들지 않는다. 출력은 client·prepared 트리 밖에 두고 설정, CDB, prepared manifest와 다른 경로를 지정한다.
 
 `--full`은 복원용 `p4 print`를 실행하지 않는다. 따라서 복원할 링크 중 검사하지 못한 경로는 `baseline.uncheckedRestoredSymlinks`에 남기고 실제 수집 시 복원 내용을 검사한다. 선언한 입력의 루트·조상·내부 링크도 확인한다.
 
@@ -276,6 +286,17 @@ S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정
 §2.2의 custom 래퍼에서 `--`는 구분자가 필요할 때 명시한다. 별도 JSON 봉투나 자동 마운트는 없다. 실행 cwd는 대상 명령이 결정한다. 표준 입출력과 종료 상태를 전달한다. 원본·private·인증 자료와 P4 접근을 차단하고 각 명령에 필요한 임시·결과 경로만 쓰도록 한다. 두 실행 파일, 정답과 corpus는 읽기 전용으로 제공한다. 원격 에이전트에는 필요한 목적지만 허용한다. 단순 전달 스크립트는 격리를 제공하지 않는다.
 
 ## 4. 재개, 검토와 로컬 검증
+
+v2에서는 에이전트 없이 S0부터 검증할 수 있다.
+
+```sh
+atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 --baseline-only
+atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 --resume --agent-cmd local-agent
+```
+
+첫 명령은 수집·CDB 생성·인덱싱·빌드·테스트·측정 후 `stopReason="baseline_only"`로 종료한다. `private/baseline-summary.json`과 `report.json`의 `baselineSummary`에 단계별 시간(ms), 테스트 통과·실패 수, 지표·첫 측정값·oracle 해시가 남는다. 개별 실패는 비교 기준에 포함한다. 빌드·테스트 실행기·측정 실패 시 중단되며 비공개 요약에서 `failedPhase`를 확인한다. 두 번째 명령은 S0 설정과 입력을 그대로 유지한 채 1라운드부터 시작하고 누적 시간을 이어 간다. 한 번 기록된 에이전트, 모델과 대상은 재개할 때도 같아야 한다.
+
+후보를 따로 좁혀 볼 때는 `atlas-harness triage base.json --mode struct --include-prefix core/ --seed main --direction callees --depth 2`를 쓴다. 반복한 접두사와 `--files-from <PATH>`의 파일 목록을 합친 뒤 시드 탐색 결과와 교차한다. `-`는 표준 입력이며 빈 줄과 `#` 주석은 무시한다. 시드는 여러 개 지정할 수 있고 기본 방향은 `both`, 깊이는 1이다. `--time-budget <초>` 초과 시 `incomplete=true` 객체 하나를 출력하고 코드 1로 종료한다.
 
 `beam_width`가 2 이상이고 한 후보만 남으면 같은 함수의 여러 대안을 비교해 하나만 승격한다. 다른 함수들이 병렬로 통과하면 최상위 후보를 먼저 승격하고 나머지 패치는 새 부모 위에서 다시 검증한다. 재검증이 실패하면 직전 승자를 유지한다.
 

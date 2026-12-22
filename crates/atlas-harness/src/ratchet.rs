@@ -232,12 +232,17 @@ fn initial_atlas(gate: &Gate, base_file: &Path) -> anyhow::Result<Atlas> {
         _ if gate.args.resume => {
             // what the interrupted attempt left; base.json is the atlas of the run's last commit
             rollback(gate)?;
-            load_atlas(base_file)
+            let base = load_atlas(base_file)?;
+            gate.check_base(&base)?;
+            Ok(base)
         }
         Some(path) => {
             // base.json is the atlas of the last commit: what repo-atlas update compares with
-            fs::copy(path, base_file).with_context(|| path.display().to_string())?;
-            load_atlas(path)
+            let bytes = crate::read(path)?;
+            let base = Atlas::from_json(&bytes).with_context(|| path.display().to_string())?;
+            gate.check_base(&base)?;
+            crate::export::atomic(base_file, bytes.as_bytes())?;
+            Ok(base)
         }
         None => gate.snapshot(base_file).map_err(Error::msg),
     }
@@ -552,7 +557,15 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     let marker = state.join("base.head");
     let marker_matches = a.resume && fs::read_to_string(&marker).is_ok_and(|s| s.trim() == sha);
     // An interrupted publish can leave a partial atlas for a different HEAD.
-    let saved = marker_matches.then(|| load_atlas(&base_file)).transpose()?;
+    let saved = if marker_matches {
+        let base = load_atlas(&base_file)?;
+        setup.check_base(&base)?;
+        Some(base)
+    } else if !a.resume && a.atlas.is_some() {
+        Some(initial_atlas(&setup, &base_file)?)
+    } else {
+        None
+    };
     let hint = saved.as_ref().map(cpp::is_cpp).or_else(|| {
         if a.resume && base_file.is_file() {
             load_atlas(&base_file).ok().as_ref().map(cpp::is_cpp)
@@ -609,16 +622,13 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     if !a.resume {
         fs::copy(&release, config::round0_bin(&state))?;
         fs::write(state.join("round0.head"), &sha)?;
-    }
-    let mut base = if let Some(base) = saved {
-        base
-    } else if a.resume {
-        gate.snapshot(&base_file).map_err(Error::msg)?
-    } else {
         gate.capture_rsi_baselines(&cfg, &corpus, &before)
             .map_err(Error::msg)?;
         fs::write(&roles_file, serde_json::to_vec(&roles)?)?;
-        initial_atlas(&gate, &base_file)?
+    }
+    let mut base = match saved {
+        Some(base) => base,
+        None => gate.snapshot(&base_file).map_err(Error::msg)?,
     };
     fs::write(marker, sha)?;
     if !a.resume {

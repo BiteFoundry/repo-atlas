@@ -48,6 +48,14 @@ fn main() {
             }
         }
         "build" | "update" => {
+            if last == "--help" {
+                if side.join("probe-fail").exists() {
+                    eprintln!("probe failed");
+                    std::process::exit(9);
+                }
+                if side.join("modern").exists() { println!("--base-report"); }
+                return;
+            }
             let update = a[1] == "update";
             let db = if wt.join("CMakeLists.txt").exists() {
                 target().join("rel/compile_commands.json")
@@ -56,6 +64,8 @@ fn main() {
             };
             assert!(db.is_file(), "{db:?}");
             if update {
+                let report = a.iter().position(|x|x=="--report").unwrap();
+                fs::write(&a[report+1],r#"{"unitCoverage":[{"unit":"left.cpp","status":"ok","includes":[]},{"unit":"right.cpp","status":"ok","includes":[]}]}"#).unwrap();
                 assert_eq!(a[3..5], [".","--compile-commands"]);
                 assert_eq!(Path::new(&a[5]), db);
                 assert_eq!(a[6]=="--no-ir",side.join("no-ir").exists());
@@ -63,7 +73,7 @@ fn main() {
             } else {
                 assert_eq!(a[2..6], [".","--lang","cpp","--compile-commands"]);
                 assert_eq!(Path::new(&a[6]), db);
-                if Path::new(last).ends_with("head.json") {
+                if last.contains("head.json.pending.") {
                     // The fallback build must already reflect the fast-forwarded sources.
                     let app = fs::read_to_string(target().join("rel/app")).unwrap().replace("\r\n", "\n");
                     for file in ["left.cpp", "right.cpp"] {
@@ -449,4 +459,126 @@ file(WRITE "$ENV{CARGO_TARGET_DIR}/rel/app" "${left}${right}")
         .into_owned();
     assert!(shared.join(format!("run-{stamp}/rel/app")).is_file());
     fs::remove_dir_all(c.repo.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a04_rsi_control_matrix_and_resume_use_the_frozen_binary() {
+    let modern = super::p4_rsi::control();
+    for (name, modern_control, units) in [
+        ("old-old", false, false),
+        ("old-new", false, true),
+        ("new-old", true, false),
+        ("new-new", true, true),
+    ] {
+        let Some(mut c) = setup(name, PROJECT, CONFIG) else {
+            return;
+        };
+        let stub = c.side.join(format!("repo-atlas{EXE_SUFFIX}"));
+        let atlas = c.side.join("atlas.json");
+        let mut base: Value = serde_json::from_str(&read(&atlas)).unwrap();
+        if units {
+            base["compileConfig"] = json!({"units":["left.cpp","right.cpp"]});
+            fs::write(&atlas, base.to_string()).unwrap();
+        }
+        let matching = modern_control == units;
+        if !modern_control {
+            let path = &mut c.env.iter_mut().find(|(k, _)| *k == "PATH").unwrap().1;
+            *path = env::join_paths(
+                std::iter::once(modern.parent().unwrap().to_owned()).chain(env::split_paths(path)),
+            )
+            .unwrap();
+        }
+        let pin = if modern_control && !units {
+            modern
+        } else {
+            &stub
+        };
+        if modern_control && units {
+            fs::write(c.side.join("modern"), "").unwrap();
+        }
+        let out = run(
+            &c,
+            &[
+                "--control-bin",
+                pin.to_str().unwrap(),
+                "--atlas",
+                atlas.to_str().unwrap(),
+            ],
+        );
+        let reject = |out: Output, why: &str| {
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(why),
+                "{out:?}"
+            );
+        };
+        if !matching {
+            reject(
+                out,
+                if units {
+                    "upgrade --control-bin"
+                } else {
+                    "rebuild base atlas"
+                },
+            );
+            for d in fs::read_dir(c.state("runs")).unwrap() {
+                assert!(!d.unwrap().path().join("base.json").exists());
+            }
+            continue;
+        }
+        success(out);
+        assert_eq!(
+            c.log().iter().filter(|r| r["outcome"] == "commit").count(),
+            2
+        );
+        let saved = state(&c).join("base.json");
+        let mut data: Value = serde_json::from_str(&read(&saved)).unwrap();
+        assert_eq!(data["compileConfig"]["units"].is_array(), units);
+        success(run(&c, &["--resume"]));
+        fs::write(c.side.join("probe-fail"), "").unwrap();
+        let before = read(&saved);
+        reject(run(&c, &["--resume"]), "probe failed");
+        assert_eq!(read(&saved), before);
+        fs::remove_file(c.side.join("probe-fail")).unwrap();
+        if units {
+            data.as_object_mut().unwrap().remove("compileConfig");
+        } else {
+            data["compileConfig"] = json!({"units":["left.cpp"]});
+        }
+        fs::write(&saved, data.to_string()).unwrap();
+        reject(
+            run(&c, &["--resume"]),
+            if units {
+                "rebuild base atlas"
+            } else {
+                "upgrade --control-bin"
+            },
+        );
+        assert_eq!(read(saved), data.to_string());
+    }
+}
+
+#[test]
+fn a04_rsi_unlaunchable_control_is_an_error() {
+    let Some(c) = setup("cannot-probe", PROJECT, CONFIG) else {
+        return;
+    };
+    let path = c.side.join("invalid");
+    fs::write(&path, "not an executable").unwrap();
+    let out = run(
+        &c,
+        &[
+            "--control-bin",
+            path.to_str().unwrap(),
+            "--atlas",
+            c.side.join("atlas.json").to_str().unwrap(),
+        ],
+    );
+    let msg = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && msg.contains("--help") && msg.contains("update"),
+        "{out:?}"
+    );
+    for d in fs::read_dir(c.state("runs")).unwrap() {
+        assert!(!d.unwrap().path().join("base.json").exists());
+    }
 }

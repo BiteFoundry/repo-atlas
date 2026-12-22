@@ -54,23 +54,27 @@ pub struct Manifest {
     pub effective_readonly: Vec<String>,
     pub shelves_detected: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    pub link_outcome: Option<LinkOutcome>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntermediateLink {
     pub path: String,
     pub target: String,
 }
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkIssue {
     pub logical_path: String,
     pub link_target: String,
     pub intermediate_links: Vec<IntermediateLink>,
     pub final_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_group: Option<String>,
     pub reason: String,
 }
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkReport {
     pub total_found: usize,
@@ -98,6 +102,13 @@ pub struct P4RecordDetail {
 }
 
 #[derive(Debug)]
+pub struct LinkOutcome {
+    pub completed: bool,
+    pub report: LinkReport,
+    pub all_items: Vec<LinkIssue>,
+}
+
+#[derive(Debug)]
 pub enum BaselineError {
     P4LocalPathUnresolved {
         field: &'static str,
@@ -114,6 +125,7 @@ pub enum BaselineError {
         mapping: Option<ScopeMappingSummary>,
     },
     Inspection {
+        link_outcome: Option<LinkOutcome>,
         stage: &'static str,
         reason: String,
         mapping: Option<ScopeMappingSummary>,
@@ -127,24 +139,41 @@ pub enum BaselineError {
         mapping: ScopeMappingSummary,
     },
     ExternalLinks {
+        link_outcome: Option<LinkOutcome>,
         report: LinkReport,
         mapping: Option<ScopeMappingSummary>,
     },
     UnopenedChanges {
+        link_outcome: Option<LinkOutcome>,
         action: String,
         path: String,
         shelves_detected: Vec<String>,
         mapping: Option<ScopeMappingSummary>,
     },
     UnsupportedFileType {
+        link_outcome: Option<LinkOutcome>,
         file_type: String,
         path: String,
         mapping: Option<ScopeMappingSummary>,
     },
     Drift {
+        link_outcome: Option<LinkOutcome>,
         reason: String,
         mapping: Option<ScopeMappingSummary>,
     },
+}
+impl BaselineError {
+    pub(crate) fn links(&mut self) -> Option<&mut Option<LinkOutcome>> {
+        use BaselineError::*;
+        match self {
+            ExternalLinks { link_outcome, .. }
+            | UnopenedChanges { link_outcome, .. }
+            | UnsupportedFileType { link_outcome, .. }
+            | Drift { link_outcome, .. }
+            | Inspection { link_outcome, .. } => Some(link_outcome),
+            _ => None,
+        }
+    }
 }
 impl std::error::Error for BaselineError {}
 impl std::fmt::Display for BaselineError {
@@ -255,11 +284,11 @@ pub fn editable_baseline_files<'a>(
 }
 
 pub fn inspect(cfg: &ConfigV2, client: Option<&P4Client>, full: bool) -> Result<Manifest> {
-    snapshot(cfg, client, None, full)
+    snapshot(cfg, client, None, full, false)
 }
 
 pub fn collect(cfg: &ConfigV2, client: Option<&P4Client>, dest: &Path) -> Result<Manifest> {
-    snapshot(cfg, client, Some(dest), true)
+    snapshot(cfg, client, Some(dest), true, false)
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -328,6 +357,7 @@ fn view_hash(c: &P4Client, m: &Manifest) -> Result<String> {
             && field(&spec, "LineEnd")? == c.line_end
             && field(&spec, "Options")? == c.options,
         BaselineError::Drift {
+            link_outcome: None,
             reason: "P4 client changed since connect".into(),
             mapping: m.mapping.clone()
         }
@@ -340,6 +370,8 @@ const MAX_SYMLINK_CHECKS: usize = 50_000;
 #[derive(Default)]
 struct LinkCollector {
     checked: BTreeSet<PathBuf>,
+    collect_all: bool,
+    all_items: Vec<LinkIssue>,
     report: LinkReport,
 }
 fn io_reason(e: std::io::Error) -> &'static str {
@@ -450,8 +482,17 @@ impl LinkCollector {
             }
         };
         report.total_found += 1;
+        issue.reason = reason.into();
+        if self.collect_all {
+            let target = issue.final_target.as_deref().unwrap_or(&issue.link_target);
+            issue.target_group = Some(
+                Path::new(target)
+                    .parent()
+                    .map_or_else(|| target.to_owned(), |p| slash(&p.to_string_lossy())),
+            );
+            self.all_items.push(issue.clone());
+        }
         if report.items.len() < MAX_LINK_DETAILS {
-            issue.reason = reason.into();
             report.items.push(issue);
         }
         report.shown = report.items.len();
@@ -525,6 +566,7 @@ pub(crate) fn with_mapping(
         }
         Err(e) if e.is::<ConfigDiagnostic>() => e,
         Err(e) => Inspection {
+            link_outcome: None,
             stage,
             reason: format!("{e:#}"),
             mapping,
@@ -538,13 +580,15 @@ pub(crate) fn validate_paths(cfg: &ConfigV2, path: &Path) -> Result<Vec<ConfigDi
         .map_err(|e| with_mapping(e, None, "validate_paths"))
 }
 
-fn snapshot(
+pub(crate) fn snapshot(
     cfg: &ConfigV2,
     client: Option<&P4Client>,
     dest: Option<&Path>,
     full: bool,
+    collect_all: bool,
 ) -> Result<Manifest> {
-    snapshot_inner(cfg, client, dest, full).map_err(|e| with_mapping(e, None, "validate_root"))
+    snapshot_inner(cfg, client, dest, full, collect_all)
+        .map_err(|e| with_mapping(e, None, "validate_root"))
 }
 
 fn snapshot_inner(
@@ -552,6 +596,7 @@ fn snapshot_inner(
     client: Option<&P4Client>,
     dest: Option<&Path>,
     full: bool,
+    collect_all: bool,
 ) -> Result<Manifest> {
     let (client, root) = match cfg.vcs.baseline {
         Baseline::Prepared => (
@@ -592,7 +637,10 @@ fn snapshot_inner(
         inputs: input_paths(cfg)?,
         mapping: None,
         reconcile: vec![],
-        links: LinkCollector::default(),
+        links: LinkCollector {
+            collect_all,
+            ..Default::default()
+        },
         rejected: None,
         files: BTreeMap::new(),
         by_depot: BTreeMap::new(),
@@ -1113,6 +1161,7 @@ impl Snapshot<'_> {
                 && self.rejected.is_none()
             {
                 self.rejected = Some(BaselineError::UnopenedChanges {
+                    link_outcome: None,
                     action: action.into(),
                     path: name(&path)?,
                     shelves_detected: self.m.shelves_detected.clone(),
@@ -1152,6 +1201,7 @@ impl Snapshot<'_> {
                     || editable && matches!(base, "binary" | "xbinary"))
             {
                 return Err(BaselineError::UnsupportedFileType {
+                    link_outcome: None,
                     file_type: ty.into(),
                     path: name(path)?,
                     mapping: self.m.mapping.clone(),
@@ -1173,6 +1223,7 @@ impl Snapshot<'_> {
 
     fn drift(&self, label: &str) -> anyhow::Error {
         BaselineError::Drift {
+            link_outcome: None,
             reason: format!("P4 {label} changed during collection"),
             mapping: self.m.mapping.clone(),
         }
@@ -1181,9 +1232,15 @@ impl Snapshot<'_> {
 
     fn check_links(&mut self) -> Result<()> {
         let mut report = std::mem::take(&mut self.links.report);
+        report.unchecked_restored_symlinks = self.m.unchecked_restored_symlinks.clone();
+        self.m.link_outcome = Some(LinkOutcome {
+            completed: true,
+            report: report.clone(),
+            all_items: std::mem::take(&mut self.links.all_items),
+        });
         if report.total_found > 0 || report.scan_truncated {
-            report.unchecked_restored_symlinks = self.m.unchecked_restored_symlinks.clone();
             return Err(BaselineError::ExternalLinks {
+                link_outcome: self.m.link_outcome.take(),
                 report,
                 mapping: self.m.mapping.clone(),
             }
@@ -1371,8 +1428,17 @@ impl Snapshot<'_> {
     }
 
     fn materialize(mut self, dest: Option<&Path>, client: Option<&P4Client>) -> Result<Manifest> {
-        self.materialize_inner(dest, client)
-            .map_err(|e| with_mapping(e, self.m.mapping.clone(), self.stage))
+        self.materialize_inner(dest, client).map_err(|e| {
+            let mut e = with_mapping(e, self.m.mapping.clone(), self.stage);
+            if let Some(slot) = e
+                .downcast_mut::<BaselineError>()
+                .and_then(BaselineError::links)
+                && slot.is_none()
+            {
+                *slot = self.m.link_outcome.take();
+            }
+            e
+        })
     }
     fn materialize_inner(
         &mut self,
@@ -1877,6 +1943,16 @@ mod tests {
 
         s.walk(s.source.clone(), false, None)?;
         s.check_links()?;
+        s.links.report.scan_truncated = true;
+        let err = s.check_links().unwrap_err();
+        let Some(BaselineError::ExternalLinks {
+            link_outcome: Some(scan),
+            ..
+        }) = err.downcast_ref()
+        else {
+            panic!("{err}")
+        };
+        assert!(scan.completed && scan.report.scan_truncated && scan.all_items.is_empty());
         fs::write(analysis.join("modA/src/new"), "")?;
         assert_ne!(s.collect_reconcile_scopes()?, scopes);
         fs::remove_dir_all(tmp)?;

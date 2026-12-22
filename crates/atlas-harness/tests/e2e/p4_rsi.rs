@@ -86,6 +86,13 @@ fn p4(args: &[String], dir: &Path, mode: &str) {
     }
 }
 fn isolated() {
+    #[cfg(unix)] {
+        use std::os::unix::fs::FileTypeExt;
+        let dir=PathBuf::from(env::var("FIXTURE").unwrap());
+        for path in ["bin/p4","bin/middle/p4","bin/multi/p4","single/p4"] {
+            assert!(fs::metadata(dir.join(path)).unwrap().file_type().is_char_device(),"{path}");
+        }
+    }
     let root = PathBuf::from(env::var("ORIGINAL").unwrap());
     assert!(
         fs::File::options()
@@ -115,6 +122,14 @@ fn main() {
         "git" | "cmake" => forbidden(&a[0]),
         "p4" => return p4(&a[1..], &dir, mode),
         _ => (),
+    }
+    if mode=="probe" && matches!(a[1].as_str(),"build"|"update") && a[0].ends_with(&format!("repo-atlas{}",env::consts::EXE_SUFFIX)) {
+        if a[2]=="--help" {
+            if env::current_exe().unwrap().parent().unwrap()==dir.join("bin") || dir.join("legacy").exists() {return}
+            println!("--base-report");
+            return;
+        }
+        exit(Command::new(env::var_os("REAL_CONTROL").unwrap()).args(&a[1..]).status().unwrap().code().unwrap());
     }
     if a[1] == "launch" {
         // Dispatch fixture commands in-process to keep paired trials cheap on Windows.
@@ -196,6 +211,10 @@ fn main() {
             data.push_str(&format!(" // gain {mark}"));
             fs::write(path, data).unwrap();
         }
+        "cdb" => {
+            let db=if read(src).matches("gain fast").count()==1 {"expanded.json"} else {"compile_commands.json"};
+            fs::copy(dir.join(db),&a[2]).unwrap();
+        }
         "gen" => fs::write(
             &a[2],
             if mode == "leak" {
@@ -209,6 +228,7 @@ fn main() {
         )
         .unwrap(),
         "build" => {
+            if mode=="build-error" {exit(6)}
             if mode == "isolate" {
                 isolated()
             } else {
@@ -226,6 +246,7 @@ fn main() {
             fs::write(dir.join("escaped"), "").unwrap();
         }
         "test" => {
+            if mode=="runner-error" {exit(5)}
             let cost = read(&a[2]);
             let changed = cost != "100";
             if changed && mode == "timeout" {
@@ -264,6 +285,7 @@ fn main() {
             }
         }
         "measure" => {
+            if mode=="measure-error" {exit(4)}
             let mut cost = read(&a[2]);
             for p in [&a[3], &a[4]] {
                 assert!(fs::metadata(p).unwrap().permissions().readonly());
@@ -317,7 +339,7 @@ fn success(out: Output) -> String {
 fn exe(name: &str) -> String {
     format!("{name}{}", env::consts::EXE_SUFFIX)
 }
-fn control() -> &'static Path {
+pub(super) fn control() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let bin = env::current_exe()
@@ -697,8 +719,12 @@ impl Project {
                 .args(["--config", "cfg.toml"]);
         }
         if action == "run" {
-            c.args(["--agent-cmd", "fixture agent", "--control-bin"])
-                .arg(control());
+            if !args.contains(&"--baseline-only") && !args.contains(&"--agent-cmd") {
+                c.args(["--agent-cmd", "fixture agent"]);
+            }
+            if !args.contains(&"--control-bin") {
+                c.arg("--control-bin").arg(control());
+            }
         }
         let path = env::join_paths(
             std::iter::once(self.dir.join("bin"))
@@ -992,9 +1018,20 @@ fn a04_bwrap_kernel_isolation() {
     }
     let mut p = Project::new("isolate");
     let bin = slash(&p.dir.join("bin"));
+    let single = slash(&p.dir.join("single"));
+    fs::create_dir(&single).unwrap();
+    fs::copy(p.dir.join("bin/p4"), p.dir.join("single/p4")).unwrap();
+    std::os::unix::fs::symlink("../single", p.dir.join("bin/middle")).unwrap();
+    fs::create_dir(p.dir.join("bin/multi")).unwrap();
+    std::os::unix::fs::symlink("../hop", p.dir.join("bin/multi/p4")).unwrap();
+    std::os::unix::fs::symlink("../single/p4", p.dir.join("bin/hop")).unwrap();
     p.config = p.config.replace(
         "sandbox=\"custom\"",
-        &format!("sandbox=\"bwrap\"\nro_paths=[\"{bin}\"]"),
+        &format!("sandbox=\"bwrap\"\nro_paths=[\"{bin}\",\"{single}/p4\"]\nenv={{PATH=\"{bin}:{bin}/middle:{bin}/multi:{single}:/usr/bin:/bin\"}}"),
+    );
+    assert_eq!(
+        p.plan(CHECK, true)["readiness"]["sandbox"]["status"],
+        "pass"
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut cmd = p.cmd("run", &[]);
@@ -2493,4 +2530,506 @@ fn r7_v053_redacted_diagnostics_and_filetype() {
         assert_eq!(d["command"], "info");
         assert_eq!(d["mappingResolved"], false);
     }
+}
+
+const CHECK: &[&str] = &["--full", "--check-execution"];
+
+#[test]
+fn b01_readiness_after_failed_inspection_and_discovery() {
+    let mut p = Project::new("links");
+    let missing = p.dir.join("corp_secret_build");
+    p.config = p.config.replace(
+        &format!(
+            "\"{}\",\"build\"",
+            slash(&p.dir.join("bin").join(exe("fixture")))
+        ),
+        &format!("\"{}\",\"build\"", slash(&missing)),
+    );
+    if link("../../outside", p.root.join("product/escape"), false) {
+        let v = p.plan(CHECK, false);
+        assert_eq!(v["diagnostics"][0]["code"], "external_link");
+        let r = &v["readiness"];
+        assert_eq!(r.as_object().unwrap().len(), 9);
+        assert_eq!(r["mapping"]["status"], "pass");
+        assert_eq!(r["baseline"]["status"], "fail");
+        assert_eq!(r["build"]["status"], "fail");
+        assert_eq!(r["test"]["status"], "pass");
+        assert_eq!(r["cdb"]["status"], "pass");
+        assert_eq!(r["agent"]["status"], "not_checked");
+        assert_eq!(r["snapshotCompatibility"]["status"], "not_checked");
+        p.plan(&["--full", "--check-execution", "--redact"], false);
+    }
+    let p = Project::new("offline");
+    let v = p.plan(CHECK, false);
+    assert_eq!(v["readiness"]["mapping"]["status"], "fail");
+    assert_eq!(v["readiness"]["cdb"]["status"], "not_checked");
+    assert_eq!(v["readiness"]["build"]["status"], "pass");
+}
+
+#[test]
+fn b01_cdb_priority_and_sandbox_preflight() {
+    let mut p = Project::new("plan");
+    let config = p.config.clone();
+    let db = p.dir.join("compile_commands.json");
+    let line = format!("compile_commands=\"{}\"", slash(&db));
+    let tool = slash(&p.dir.join("bin").join(exe("fixture")));
+    let mut entries = value(&db);
+    entries[0]["arguments"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(format!("-I{}/product/public", slash(&p.root))));
+    fs::write(&db, entries.to_string()).unwrap();
+    p.config = config
+        .lines()
+        .filter(|l| !l.starts_with("path_map="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let leak = p.plan(&["--full", "--check-execution", "--redact"], false);
+    assert_eq!(leak["readiness"]["cdb"]["code"], "cdb_remap_failed");
+    p.config = config.clone();
+    fs::write(&db, "bad database").unwrap();
+    let v = p.plan(CHECK, false);
+    assert_eq!(v["readiness"]["cdb"]["code"], "cdb_remap_failed");
+    for (cmd, ok, status) in [
+        (
+            format!("[\"{tool}\",\"build\",\"{{cdb_out}}\"]"),
+            true,
+            "pass",
+        ),
+        (r#"["{workspace}/gen"]"#.into(), true, "not_checked"),
+        (r#"["corp_secret_missing"]"#.into(), false, "fail"),
+    ] {
+        p.config = config.replace("[cpp]", &format!("[cpp]\ncdb_cmd={cmd}"));
+        let v = p.plan(CHECK, ok);
+        assert_eq!(v["readiness"]["cdb"]["status"], status);
+    }
+    for with_db in [false, true] {
+        for empty in ["[]", r#"["  "]"#] {
+            p.config = config.replace(
+                &line,
+                &format!("{}\ncdb_cmd={empty}", if with_db { &line } else { "" }),
+            );
+            let v = p.plan(CHECK, false);
+            assert_eq!(v["readiness"]["cdb"]["code"], "cdb_cmd_empty");
+            for k in ["build", "test", "sandbox", "workload"] {
+                assert_eq!(v["readiness"][k]["status"], "pass");
+            }
+            assert!(!v["diagnostics"].as_array().unwrap().is_empty());
+        }
+    }
+    p.config = config.replace(&line, "");
+    assert_eq!(
+        p.plan(CHECK, false)["readiness"]["cdb"]["code"],
+        "cdb_missing"
+    );
+    p.config = config.replace(
+        &format!("\"{tool}\",\"launch\""),
+        "\"corp_secret_launcher\"",
+    );
+    let v = p.plan(&["--full", "--check-execution", "--redact"], false);
+    let sb = &v["readiness"]["sandbox"];
+    assert_eq!(sb["code"], "sandbox_preflight_failed");
+    assert_eq!(sb["evidence"]["code"], sb["code"]);
+    assert_eq!(sb["evidence"]["stage"], "preflight");
+    assert!(!p.dir.join("built").exists());
+}
+
+#[test]
+fn b01_readonly_redaction_and_workload_placeholders() {
+    let mut p = Project::new("plan");
+    p.prepared();
+    p.config = p
+        .config
+        .replace("name=\"train\"", "name=\"corp_secret_wl\"")
+        .replace(
+            &format!(
+                "\"{}\" oracle",
+                slash(&p.dir.join("bin").join(exe("fixture")))
+            ),
+            "\"{bin}\" \"{corpus}/corp_secret\"",
+        );
+    let relative = exe("local-build");
+    fs::copy(
+        p.dir.join("bin").join(exe("fixture")),
+        p.root.join("product/core").join(&relative),
+    )
+    .unwrap();
+    p.config = p
+        .config
+        .lines()
+        .map(|line| {
+            if line.starts_with("build=") {
+                format!(
+                    r#"build={{argv=["./{relative}","build"],cwd="{{workspace}}/product/core"}}"#
+                )
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for ok in [true, false] {
+        if !ok {
+            p.config = p.config.replace("file-equal", "custom")
+                + "\ncomparator=[\"corp_secret_compare\"]\ncomparator_version=\"1\"\n";
+        }
+        let cmd = p.cmd("plan", &["--check-execution", "--redact"]);
+        let before = inventory(&p.dir);
+        let v = Project::plan_json(p.execute(cmd), &["--redact"], ok, &[]);
+        assert_eq!(inventory(&p.dir), before);
+        assert_eq!(
+            v["readiness"]["workload"]["status"],
+            if ok { "pass" } else { "fail" }
+        );
+        assert_eq!(
+            v["budgetScope"]["commandTimeoutAppliesTo"],
+            json!([
+                "preflight",
+                "agent",
+                "generate",
+                "cdb",
+                "build",
+                "test",
+                "measure",
+                "profile",
+                "compare"
+            ])
+        );
+    }
+}
+
+#[test]
+fn b03_all_links_and_redaction_share_aliases() {
+    let p = Project::new("links");
+    for i in 0..65 {
+        if !link(
+            "../../corp_secret/alias.h",
+            p.root.join(format!("product/alias{i}.h")),
+            false,
+        ) {
+            return;
+        }
+    }
+    let plain = p.plan(FULL, false);
+    assert!(plain.get("readiness").is_none() && plain.get("budgetScope").is_none());
+    let details = &plain["diagnostics"][0]["details"];
+    assert_eq!(details["totalFound"], 65);
+    assert!(
+        details.get("exportedCount").is_none() && details["items"][0].get("targetGroup").is_none()
+    );
+    let filename = "corp_secret.jsonl";
+    for redact in [false, true] {
+        let mut args = vec![
+            "--full",
+            "--external-links-out",
+            filename,
+            "--check-execution",
+        ];
+        if redact {
+            args.push("--redact");
+        }
+        let v = p.plan(&args, false);
+        let d = &v["diagnostics"][0]["details"];
+        assert_eq!(d["shown"], 50);
+        assert_eq!(d["omittedDetails"], 15);
+        assert_eq!(d["exportedCount"], 65);
+        assert_eq!(d["exportedPath"] != filename, redact);
+        let raw = read(p.dir.join(filename));
+        assert_eq!(raw.contains("corp_secret"), !redact);
+        let all = json_lines(&raw);
+        assert_eq!(all.len(), 65);
+        assert_eq!(&all[..50], d["items"].as_array().unwrap());
+        assert!(
+            all.iter()
+                .all(|i| i["targetGroup"].is_string() && i["reason"] == "escapes_workspace")
+        );
+    }
+}
+
+#[test]
+fn b03_completed_scan_only_and_input_collisions() {
+    let args = ["--full", "--external-links-out", "links.jsonl"];
+    let p = Project::new("dirty");
+    let out = p.execute(p.cmd("plan", &args[1..]));
+    assert_eq!(out.status.code(), Some(2));
+    let links = p.dir.join("links.jsonl");
+    assert!(!links.exists());
+    assert_eq!(
+        p.plan(&args, false)["diagnostics"][0]["code"],
+        "unopened_changes"
+    );
+    assert_eq!(fs::read(links).unwrap(), b"");
+    let p = Project::new("unmapped");
+    fs::write(
+        p.dir.join("scope"),
+        r#"{"severity":3,"data":"not in client view"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        p.plan(&args, false)["diagnostics"][0]["code"],
+        "p4_unmapped"
+    );
+    assert!(!p.dir.join("links.jsonl").exists());
+    let mut p = Project::new("plan");
+    p.prepared();
+    let v = p.plan(&[], true);
+    let exported = p.plan(&args[1..], true);
+    assert_eq!(
+        v["baseline"]["snapshotId"],
+        exported["baseline"]["snapshotId"]
+    );
+    assert_eq!(fs::read(p.dir.join("links.jsonl")).unwrap(), b"");
+    let manifest = p.dir.join("prepared.json");
+    fs::write(&manifest, "{}").unwrap();
+    let digest = sha(manifest.clone());
+    p.config = p
+        .config
+        .replace("[vcs]", "[vcs]\nprepared_manifest=\"prepared.json\"");
+    fs::write(p.dir.join("links.jsonl"), "old").unwrap();
+    assert_eq!(
+        p.plan(&args, false)["diagnostics"][0]["code"],
+        "baseline_inspection_failed"
+    );
+    assert_eq!(fs::read(p.dir.join("links.jsonl")).unwrap(), b"");
+    let mut files = vec![
+        "cfg.toml",
+        "compile_commands.json",
+        "prepared.json",
+        "work/dev/product/link.json",
+    ];
+    if link("work/dev", p.dir.join("alias"), true) {
+        files.push("alias/new.json");
+    }
+    if link("prepared.json", p.dir.join("indirect"), false) {
+        files.push("indirect");
+    }
+    if link("../../../", p.root.join("product/outside"), true) {
+        files.push("work/dev/product/outside/out.json");
+    }
+    for path in files {
+        let before = inventory(&p.dir);
+        let v = p.plan(&["--external-links-out", path], false);
+        assert_eq!(
+            v["diagnostics"].as_array().unwrap().last().unwrap()["field"],
+            "--external-links-out"
+        );
+        assert_eq!(sha(manifest.clone()), digest);
+        assert_eq!(inventory(&p.dir), before, "{path}");
+    }
+}
+
+#[test]
+fn e04_baseline_only_summary_and_resume() {
+    let p = Project::new("plan");
+    success(p.execute(p.cmd("run", &["--baseline-only"])));
+    let private = p.private();
+    p.chain(0);
+    let report = p.report();
+    assert_eq!(report["stopReason"], "baseline_only");
+    assert!(report["finalVerify"].is_null());
+    let summary = &report["baselineSummary"];
+    assert_eq!(*summary, value(private.join("baseline-summary.json")));
+    for phase in [
+        "collect_s0",
+        "generate_cdb",
+        "index",
+        "build",
+        "tests",
+        "measure_baseline",
+    ] {
+        assert!(summary["durationsMs"][phase].is_number(), "{summary}");
+    }
+    assert_eq!(
+        summary["tests"],
+        json!({"outcome":"completed","pass":1,"fail":0})
+    );
+    let w = &summary["workloads"][0];
+    assert_eq!(w["initialTrial"]["timeWall"], 100.0);
+    assert!(w["metric"].is_string());
+    assert_eq!(w["oracleSha256"], sha(private.join("baseline/train.out")));
+    assert!(!private.join("round-1.json").exists());
+    let fp = private.join("run_fingerprint.json");
+    let saved = value(&fp);
+    assert!(saved["agentConfigSha256"].is_null());
+    let budget = private.join("budget.json");
+    let mut b = value(&budget);
+    b["elapsedSeconds"] = json!(123);
+    fs::write(&budget, b.to_string()).unwrap();
+    failure(
+        p.execute(p.cmd("run", &["--resume", "--exclude-prefix", "other"])),
+        "fingerprint mismatch",
+    );
+    assert_eq!(saved, value(&fp));
+    p.resume();
+    p.chain(1);
+    assert_ne!(p.report()["stopReason"], "baseline_only");
+    assert_eq!(p.report()["baselineSummary"], *summary);
+    assert!(value(&budget)["elapsedSeconds"].as_u64().unwrap() >= 123);
+    let new = value(&fp);
+    assert_eq!(new["s0ConfigSha256"], saved["s0ConfigSha256"]);
+    assert!(new["agentConfigSha256"].is_string());
+    failure(
+        p.execute(p.cmd("run", &["--resume", "--agent-cmd", "other"])),
+        "fingerprint mismatch",
+    );
+}
+
+#[test]
+fn e04_resume_interrupted_agent_transition() {
+    let p = Project::new("plan");
+    success(p.execute(p.cmd("run", &["--baseline-only"])));
+    let fp = p.private().join("run_fingerprint.json");
+    let mut saved = value(&fp);
+    let args = json!([null, "fixture agent", null, null]);
+    saved["agentConfigSha256"] = json!(
+        Sha256::digest(args.to_string().as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    fs::write(&fp, saved.to_string()).unwrap();
+    failure(
+        p.execute(p.cmd("run", &["--resume", "--agent-cmd", "other"])),
+        "fingerprint mismatch",
+    );
+    assert_eq!(
+        value(p.private().join("budget.json"))["stopReason"],
+        "baseline_only"
+    );
+    assert_eq!(value(&fp), saved);
+    p.resume();
+    p.chain(1);
+    assert_eq!(value(&fp), saved);
+}
+
+#[test]
+fn e04_baseline_phase_errors_and_completed_failures() {
+    for (mode, phase) in [
+        ("build-error", "build"),
+        ("runner-error", "tests"),
+        ("measure-error", "measure_baseline"),
+    ] {
+        let p = Project::new(mode);
+        let out = p.execute(p.cmd("run", &["--baseline-only"]));
+        assert!(!out.status.success());
+        let summary = value(p.private().join("baseline-summary.json"));
+        assert_eq!(summary["failedPhase"], phase);
+        if phase == "tests" {
+            assert_eq!(summary["tests"]["outcome"], "runnerError");
+        }
+        assert!(!p.dir.join("export/report.json").exists());
+    }
+    let mut p = Project::new("ctest-swap");
+    p.config = p
+        .config
+        .replace("test_format=\"json\"", "test_format=\"ctest\"");
+    success(p.execute(p.cmd("run", &["--baseline-only"])));
+    assert_eq!(
+        p.report()["baselineSummary"]["tests"],
+        json!({"outcome":"completed","pass":1,"fail":1})
+    );
+}
+
+#[test]
+fn a04_v2_reports_new_units_and_rejects_their_later_omission() {
+    let mut p = Project::new("units");
+    let extra = "product/core/extra.cpp";
+    fs::write(p.root.join(extra), "// extra translation unit\n").unwrap();
+    p.responses(vec![SOURCE, extra]);
+    let mut db = value(p.dir.join("compile_commands.json"));
+    for flag in ["-DA", "-DB"] {
+        db.as_array_mut().unwrap().push(json!({
+            "directory":slash(&p.root),"file":slash(&p.root.join(extra)),
+            "arguments":["clang++","-c",extra,flag]
+        }));
+    }
+    fs::write(p.dir.join("expanded.json"), db.to_string()).unwrap();
+    let tool = slash(&p.dir.join("bin").join(exe("fixture")));
+    p.config = p
+        .config
+        .replace(
+            "[cpp]",
+            &format!("[cpp]\ncdb_cmd=[\"{tool}\",\"cdb\",\"{{cdb_out}}\"]"),
+        )
+        .replace("max_rounds=1", "max_rounds=2");
+    p.run();
+    let r = p.report();
+    assert_eq!(r["chain"], json!(["s0", "s1"]), "{r}");
+    let base = value(p.private().join("snapshots/s1/base.json"));
+    assert_eq!(
+        base["compileConfig"]["units"],
+        json!(["core/extra.cpp", "core/extra.cpp", "core/hot path.cc"])
+    );
+    assert_eq!(r["rows"][2]["outcome"], "reject", "{r}");
+    assert!(
+        r["rows"][2]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("extra.cpp"),
+        "{r}"
+    );
+}
+
+#[test]
+fn a04_v2_incompatible_import_never_published() {
+    let p = Project::new("plan");
+    let mut base: Value = serde_json::from_str(&super::workspace::atlas(0, true)).unwrap();
+    base["repo"]["lang"] = json!("c");
+    fs::write(p.dir.join("legacy.json"), base.to_string()).unwrap();
+    failure(
+        p.execute(p.cmd("run", &["--baseline-only", "--atlas", "legacy.json"])),
+        "rebuild base atlas",
+    );
+    assert!(!p.private().join("snapshots/s0/base.json").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a02_plan_and_run_report_the_same_unmaskable_link() {
+    let mut p = Project::new("plan");
+    p.prepared();
+    let tools = p.dir.join("corp_secret");
+    fs::create_dir(&tools).unwrap();
+    std::os::unix::fs::symlink("p4", tools.join("p4")).unwrap();
+    let dir = slash(&tools);
+    p.config = p.config.replace(
+        "sandbox=\"custom\"",
+        &format!("sandbox=\"bwrap\"\nro_paths=[\"{dir}\"]\nenv={{PATH=\"{dir}:/usr/bin\"}}"),
+    );
+    let v = p.plan(CHECK, false);
+    let item = &v["readiness"]["sandbox"];
+    assert_eq!(item["code"], "p4_isolation_failed");
+    assert_eq!(item["evidence"]["stage"], "preflight");
+    assert_eq!(item["evidence"]["pathKind"], "symlink");
+    assert_eq!(item["evidence"]["path"], format!("{dir}/p4"));
+    failure(
+        p.execute(p.cmd("run", &["--baseline-only"])),
+        item["code"].as_str().unwrap(),
+    );
+    let redacted = p.plan(&["--check-execution", "--redact"], false);
+    assert_eq!(redacted["readiness"]["sandbox"]["code"], item["code"]);
+}
+
+#[test]
+fn a04_v2_rechecks_pinned_control_before_transition() {
+    let p = Project::new("probe");
+    let stub = p.dir.join("bin").join(exe("fixture"));
+    fs::copy(&stub, p.dir.join("bin").join(exe("repo-atlas"))).unwrap();
+    let run = |mode| {
+        let mut c = p.cmd("run", &[mode, "--control-bin", stub.to_str().unwrap()]);
+        c.env("REAL_CONTROL", control());
+        p.execute(c)
+    };
+    success(run("--baseline-only"));
+    let private = p.private();
+    let saved = private.join("snapshots/s0/base.json");
+    let before = sha(saved.clone());
+    fs::write(p.dir.join("legacy"), "").unwrap();
+    failure(run("--resume"), "upgrade --control-bin");
+    assert_eq!(sha(saved), before);
+    assert!(value(private.join("run_fingerprint.json"))["agentConfigSha256"].is_null());
+    assert_eq!(
+        value(private.join("budget.json"))["stopReason"],
+        "baseline_only"
+    );
 }

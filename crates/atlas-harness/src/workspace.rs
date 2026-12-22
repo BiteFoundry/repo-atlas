@@ -31,7 +31,8 @@ use std::{
 pub struct RunFingerprint {
     pub s0_snapshot_id: String,
     pub baseline_json_sha256: String,
-    pub config_sha256: String,
+    pub s0_config_sha256: String,
+    pub agent_config_sha256: Option<String>,
     pub cdb_and_rsp_sha256: String,
     pub generated_inputs_sha256: String,
     pub corpus_sha256: String,
@@ -75,7 +76,12 @@ pub struct FrozenSource {
     pub stats: PatchStats,
 }
 
-fn discover(cfg: &ConfigV2, path: &Path, vcs: VcsArg) -> Result<(PathBuf, Option<P4Client>)> {
+fn discover_root(
+    cfg: &ConfigV2,
+    path: &Path,
+    vcs: VcsArg,
+    check: bool,
+) -> Result<(PathBuf, Option<P4Client>)> {
     let connect = |e| baseline::with_mapping(e, None, "connect");
     let path = path.canonicalize().map_err(|e| connect(e.into()))?;
     let client = if cfg.vcs.baseline == config::Baseline::Have {
@@ -101,7 +107,10 @@ fn discover(cfg: &ConfigV2, path: &Path, vcs: VcsArg) -> Result<(PathBuf, Option
         .canonicalize()
         .map_err(|e| baseline::with_mapping(e.into(), None, "validate_root"))?;
     let diags = baseline::validate_paths(cfg, &root)?;
-    if let Some(d) = diags.into_iter().next() {
+    if let Some(d) = diags
+        .into_iter()
+        .find(|d| !check || d.field != "cpp.compile_commands")
+    {
         return Err(d.into());
     }
     Ok((root, client))
@@ -129,6 +138,7 @@ impl From<Error> for PlanFailure {
         } else {
             use BaselineError::*;
             let unknown = Inspection {
+                link_outcome: None,
                 stage: "unknown",
                 reason: String::new(),
                 mapping: None,
@@ -176,7 +186,9 @@ impl From<Error> for PlanFailure {
                     "sync target modules in P4 or narrow workspace.source_subdir",
                     Some(json!({"stage":"collect_have","command":"have","mappingResolved":true})),
                 ),
-                ExternalLinks { report, mapping } => (
+                ExternalLinks {
+                    report, mapping, ..
+                } => (
                     mapping.as_ref(),
                     "workspace.external_inputs",
                     "external_link",
@@ -189,6 +201,7 @@ impl From<Error> for PlanFailure {
                     path,
                     shelves_detected,
                     mapping,
+                    ..
                 } => (
                     mapping.as_ref(),
                     "vcs.unopened_changes",
@@ -201,6 +214,7 @@ impl From<Error> for PlanFailure {
                     file_type,
                     path,
                     mapping,
+                    ..
                 } => (
                     mapping.as_ref(),
                     "vcs.view",
@@ -274,16 +288,82 @@ impl PlanFailure {
     }
 }
 
+pub(crate) struct PlanOptions {
+    pub full: bool,
+    pub redact: bool,
+    pub check_execution: bool,
+    pub external_links_out: Option<PathBuf>,
+}
+
 pub(crate) fn run_plan(
     path: &Path,
     file: &Path,
     vcs: VcsArg,
     format: PlanFormat,
-    full: bool,
-    redact: bool,
+    options: PlanOptions,
 ) -> Result<()> {
+    let PlanOptions {
+        full,
+        redact,
+        check_execution: check,
+        external_links_out,
+    } = options;
     let mut display = redact.then(Redactor::default);
-    let (mut v, mut stderr) = match plan_inner(path, file, vcs, full, display.as_mut()) {
+    let mut parsed = None;
+    let mut discovered = None;
+    let mut links = None;
+    let mut errors = vec![];
+    let plan = (|| -> Result<Value, PlanFailure> {
+        let cfg = parsed.insert(parse_plan_config(file)?);
+        if external_links_out.is_some() && !full && cfg.vcs.baseline == config::Baseline::Have {
+            eprintln!("--external-links-out requires --full for P4");
+            std::process::exit(2);
+        }
+        if let Some(r) = &mut display {
+            let state = p4::slash(&string(&cfg.workspace.state_root));
+            let output = p4::slash(&cfg.output.directory.replace("{state}", &state));
+            r.register_output(state, output);
+            for w in &cfg.workloads {
+                r.id("wl", &w.name);
+            }
+        }
+        errors = plan_diagnostics(cfg, path, vcs, check)?;
+        if errors
+            .iter()
+            .any(|d| !check || !d.field.starts_with("cpp."))
+        {
+            return Err(PlanFailure {
+                stderr: errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                diagnostics: std::mem::take(&mut errors),
+                ..Default::default()
+            });
+        }
+        let (root, client) = discovered.insert(discover_root(cfg, path, vcs, check)?);
+        if let Some(r) = &mut display {
+            r.roots
+                .push((p4::slash(&string(root)), "<CLIENT_ROOT>".into()));
+        }
+        let mut result = baseline::snapshot(
+            cfg,
+            client.as_ref(),
+            None,
+            full,
+            external_links_out.is_some(),
+        );
+        links = match &mut result {
+            Ok(m) => m.link_outcome.take(),
+            Err(e) => e
+                .downcast_mut::<BaselineError>()
+                .and_then(BaselineError::links)
+                .and_then(Option::take),
+        };
+        Ok(inspect_baseline(cfg, root, client.as_ref(), full, result?))
+    })();
+    let (mut v, mut stderr) = match plan {
         Ok(plan) => (plan, None),
         Err(f) => {
             let mapping = f.mapping.map(|m| json!(m)).unwrap_or_else(
@@ -295,6 +375,46 @@ pub(crate) fn run_plan(
             )
         }
     };
+    if let Some(cfg) = parsed {
+        let root = discovered.as_ref().map(|(p, _)| p.as_path());
+        if check {
+            check_execution(&cfg, root, path, full, &mut v, &mut errors);
+        }
+        if let (Some(out), Some(root), Some(scan)) =
+            (external_links_out, root, links.filter(|l| l.completed))
+        {
+            match export_links(
+                &cfg,
+                root,
+                path,
+                file,
+                &out,
+                &scan.all_items,
+                display.as_mut(),
+            ) {
+                Ok(()) if v["diagnostics"][0]["code"] == "external_link" => {
+                    let details = &mut v["diagnostics"][0]["details"];
+                    details["exportedPath"] = json!(out);
+                    details["exportedCount"] = json!(scan.all_items.len());
+                }
+                Ok(()) => (),
+                Err(e) => {
+                    stderr = Some(format!("{e:#}"));
+                    errors.push(ConfigDiagnostic::invalid(
+                        "--external-links-out",
+                        "choose a writable file outside the source tree and input files",
+                    ));
+                }
+            }
+        }
+        if !errors.is_empty() {
+            stderr.get_or_insert_with(|| errors[0].to_string());
+            v["diagnostics"]
+                .as_array_mut()
+                .unwrap()
+                .extend(errors.into_iter().map(|e| json!(e)));
+        }
+    }
     if let Some(mut display) = display {
         display.apply(&mut v);
         if let Some(msg) = &mut stderr {
@@ -317,28 +437,296 @@ pub(crate) fn run_plan(
     Ok(())
 }
 
-fn plan_inner(
+fn executable(cfg: &ConfigV2, path: &Path) -> bool {
+    let valid = |p: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            p.is_file() || (p.extension().is_none() && p.with_extension("exe").is_file())
+        }
+    };
+    if path.components().count() > 1 {
+        return valid(path);
+    }
+    let search = cfg
+        .execution
+        .env
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    std::env::split_paths(&search).any(|d| valid(&d.join(path)))
+}
+
+fn check_execution(
+    cfg: &ConfigV2,
+    root: Option<&Path>,
     path: &Path,
-    file: &Path,
-    vcs: VcsArg,
     full: bool,
-    mut display: Option<&mut Redactor>,
-) -> Result<Value, PlanFailure> {
+    v: &mut Value,
+    errors: &mut Vec<ConfigDiagnostic>,
+) {
+    let pass = |e: Value| json!({"status":"pass","reason":"check passed","fix":"","evidence":e});
+    let skip =
+        |reason: &str| json!({"status":"not_checked","reason":reason,"fix":"","evidence":{}});
+    let fail = |code: &str, reason: &str, fix: &str, e: Value| json!({"status":"fail","code":code,"reason":reason,"fix":fix,"evidence":e});
+    let cmd = |args: &[String], cwd: Option<&str>, empty: &str| {
+        let Some(exe) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            return fail(empty, "empty command", "set an executable", json!({}));
+        };
+        let evidence = json!({"executable":exe,"argv":args});
+        // Resolve relative program paths against the same cwd as invoke().
+        let relative = Path::new(exe).is_relative() && Path::new(exe).components().count() > 1;
+        let cwd = cwd.unwrap_or(&cfg.execution.cwd);
+        let resolved = if relative {
+            root.map(|root| {
+                let cwd = cwd
+                    .replace("{workspace}", &string(root))
+                    .replace('/', std::path::MAIN_SEPARATOR_STR);
+                root.join(cwd)
+                    .join(exe.replace('/', std::path::MAIN_SEPARATOR_STR))
+            })
+        } else {
+            Some(PathBuf::from(exe))
+        };
+        let Some(resolved) = resolved.filter(|p| !p.to_string_lossy().contains('{')) else {
+            let mut item = skip("executable resolved at run time");
+            item["evidence"] = evidence;
+            return item;
+        };
+        if executable(cfg, &resolved) {
+            pass(evidence)
+        } else {
+            fail(
+                "executable_missing",
+                "executable unavailable",
+                "check the path and execute permission",
+                evidence,
+            )
+        }
+    };
+    let command = |spec: Option<&CmdSpec>| {
+        cmd(
+            spec.map_or(&[], CmdSpec::argv),
+            spec.and_then(CmdSpec::cwd),
+            "command_empty",
+        )
+    };
+    let mapping = if cfg.vcs.baseline == config::Baseline::Prepared {
+        skip("prepared workspace")
+    } else if v["mapping"]["status"] == "mapped" {
+        pass(json!({"status":"mapped"}))
+    } else {
+        fail(
+            "mapping_failed",
+            "mapping unavailable",
+            "check client mapping",
+            json!({"status":v["mapping"]["status"]}),
+        )
+    };
+    let baseline = if root.is_none() {
+        skip("workspace unavailable")
+    } else if v["baseline"].is_null() {
+        fail(
+            "baseline_failed",
+            "inspection failed",
+            "resolve baseline diagnostics",
+            json!({}),
+        )
+    } else if !full && cfg.vcs.baseline == config::Baseline::Have {
+        skip("requires --full")
+    } else {
+        pass(json!({"snapshotId":v["baseline"]["snapshotId"]}))
+    };
+    let sandbox = match sandbox::preflight(&cfg.execution, root.unwrap_or(path)) {
+        Ok(()) => pass(json!({"sandbox":cfg.execution.sandbox})),
+        Err(e) => {
+            let err = e
+                .downcast_ref::<sandbox::SandboxError>()
+                .expect("typed preflight error");
+            fail(err.code, &err.reason, &err.fix, json!(err))
+        }
+    };
+    let cdb = if let Some(spec) = &cfg.cpp.cdb_cmd {
+        cmd(spec.argv(), spec.cwd(), "cdb_cmd_empty")
+    } else if let Some(input) = &cfg.cpp.compile_commands
+        && input.is_file()
+    {
+        if let Some(root) = root {
+            let slot = cfg.workspace.state_root.join("plan");
+            let paths = RemapPaths {
+                original_root: root.into(),
+                workspace: slot.join("src"),
+                gen_dir: slot.join("gen"),
+                cdb_dir: slot.join("cdb"),
+                input: input.clone(),
+            };
+            match cdb_remap::mapped_digest(cfg, &paths) {
+                Ok(digest) => pass(json!({"path":input,"digest":digest})),
+                Err(_) => fail(
+                    "cdb_remap_failed",
+                    "CDB remap failed",
+                    "check CDB entries, response files and path_map",
+                    json!({"path":input}),
+                ),
+            }
+        } else {
+            skip("workspace unavailable")
+        }
+    } else {
+        fail(
+            "cdb_missing",
+            "missing CDB",
+            "provide a CDB or cdb_cmd",
+            json!({"path":cfg.cpp.compile_commands}),
+        )
+    };
+    let mut checks = vec![];
+    if !cfg.workloads.is_empty() {
+        checks.push(match &cfg.execution.benchmark {
+            Some(spec) => command(Some(spec)),
+            None => cmd(&["hyperfine".into()], None, "command_empty"),
+        });
+    }
+    for w in &cfg.workloads {
+        checks.push(cmd(
+            &measure::parse_direct_cmd(&w.cmd).unwrap_or_default(),
+            w.cwd.as_deref(),
+            "invalid_workload",
+        ));
+        if w.oracle == OracleV2::Custom {
+            checks.push(command(w.comparator.as_ref()));
+            if let Some(spec) = &w.comparator_version_cmd {
+                checks.push(command(Some(spec)));
+            }
+        }
+    }
+    let workload = if checks.is_empty() {
+        skip("no workloads")
+    } else if checks.iter().any(|c| c["status"] == "fail") {
+        fail(
+            "workload_failed",
+            "workload command unavailable",
+            "check workload, benchmark and comparator commands",
+            json!({"checks":checks}),
+        )
+    } else {
+        pass(json!({"checks":checks}))
+    };
+    let readiness = json!({"mapping":mapping,"baseline":baseline,"snapshotCompatibility":skip("requires a base atlas"),
+        "sandbox":sandbox,"cdb":cdb,"build":command(cfg.execution.build.as_ref()),"test":command(cfg.execution.test.as_ref()),
+        "workload":workload,"agent":skip("agent selected at run time")});
+    if errors.is_empty()
+        && v["diagnostics"][0].is_null()
+        && let Some((field, item)) = readiness
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, i)| i["status"] == "fail")
+    {
+        errors.push(ConfigDiagnostic {
+            field: field.clone(),
+            code: item["code"].as_str().map(str::to_owned),
+            reason: item["reason"].as_str().map(str::to_owned),
+            fix: item["fix"].as_str().unwrap_or_default().into(),
+            details: None,
+        });
+    }
+    v["readiness"] = readiness;
+    v["budgetScope"] = json!({"commandTimeoutSeconds":cfg.execution.command_timeout_seconds,"maxWallSeconds":cfg.rsi.max_wall_seconds,
+        "commandTimeoutAppliesTo":["preflight","agent","generate","cdb","build","test","measure","profile","compare"]});
+}
+
+fn export_links(
+    cfg: &ConfigV2,
+    root: &Path,
+    original: &Path,
+    file: &Path,
+    out: &Path,
+    items: &[baseline::LinkIssue],
+    mut redactor: Option<&mut Redactor>,
+) -> Result<()> {
+    let dest = config::normalized(out)?;
+    let absolute = std::path::absolute(out)?;
+    let parent = absolute.parent().context("missing output parent")?;
+    let analysis = root.join(&cfg.workspace.source_subdir);
+    for dir in [
+        Some(root),
+        Some(original),
+        cfg.vcs.prepared_dir.as_deref(),
+        Some(&analysis),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let dir = config::normalized(dir)?;
+        ensure!(
+            !dest.starts_with(&dir) && !dir.starts_with(&dest),
+            "export overlaps workspace"
+        );
+        // Check the directory entry too, including a symlink inside the client pointing out.
+        for ancestor in parent.ancestors().filter(|p| p.is_absolute()) {
+            ensure!(
+                !config::normalized(ancestor)?.starts_with(&dir),
+                "export inside workspace"
+            );
+        }
+    }
+    for input in [
+        Some(file),
+        cfg.cpp.compile_commands.as_deref(),
+        cfg.vcs.prepared_manifest.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(dest != config::normalized(input)?, "export overlaps input");
+        #[cfg(unix)]
+        if let (Ok(a), Ok(b)) = (out.metadata(), input.metadata()) {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                (a.dev(), a.ino()) != (b.dev(), b.ino()),
+                "export aliases input"
+            );
+        }
+    }
+    let tmp = gate::Pending::new(out);
+    let mut f = std::io::BufWriter::new(fs::File::create_new(&tmp.path)?);
+    for item in items {
+        let mut item = json!(item);
+        if let Some(r) = &mut redactor {
+            r.visit("", &mut item);
+        }
+        writeln!(f, "{item}")?;
+    }
+    f.flush()?;
+    drop(f);
+    tmp.publish().map_err(Error::msg)
+}
+
+fn parse_plan_config(file: &Path) -> Result<ConfigV2> {
     let invalid = |field, fix| Error::new(ConfigDiagnostic::invalid(field, fix));
     let text =
         crate::read(file).map_err(|_| invalid("config", "supply a readable configuration file"))?;
     if config::version(&text).ok() != Some(2) {
-        return Err(invalid("version", "set version = 2").into());
+        return Err(invalid("version", "set version = 2"));
     }
-    let cfg = toml::from_str::<ConfigV2>(&text)
-        .map_err(|_| invalid("config", "fix TOML syntax and configuration fields"))?;
-    // Register aliases before checks that can fail. Only run_plan transforms the output.
-    if let Some(r) = display.as_deref_mut() {
-        for workload in &cfg.workloads {
-            r.id("wl", &workload.name);
-        }
-    }
-    let mut errors = baseline::validate_paths(&cfg, path)?;
+    toml::from_str::<ConfigV2>(&text)
+        .map_err(|_| invalid("config", "fix TOML syntax and configuration fields"))
+}
+
+fn plan_diagnostics(
+    cfg: &ConfigV2,
+    path: &Path,
+    vcs: VcsArg,
+    check: bool,
+) -> Result<Vec<ConfigDiagnostic>> {
+    let mut errors = baseline::validate_paths(cfg, path)?;
     if cfg.vcs.prepared_dir.as_ref().is_some_and(|p| !p.is_dir()) {
         errors.push(ConfigDiagnostic::invalid(
             "vcs.prepared_dir",
@@ -363,23 +751,26 @@ fn plan_inner(
             "use auto or p4 for version = 2",
         ));
     }
-    if !errors.is_empty() {
-        return Err(PlanFailure {
-            stderr: errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n"),
-            diagnostics: errors,
-            ..Default::default()
-        });
+    if check
+        && let Some(cmd) = &cfg.cpp.cdb_cmd
+        && cmd.argv().first().is_none_or(|s| s.trim().is_empty())
+    {
+        errors.retain(|d| d.field != "cpp.compile_commands");
+        errors.push(ConfigDiagnostic::invalid(
+            "cpp.cdb_cmd",
+            "provide an executable",
+        ));
     }
-    let (root, client) = discover(&cfg, path, vcs)?;
-    if let Some(r) = display {
-        r.roots
-            .push((p4::slash(&string(&root)), "<CLIENT_ROOT>".into()));
-    }
-    let m = baseline::inspect(&cfg, client.as_ref(), full)?;
+    Ok(errors)
+}
+
+fn inspect_baseline(
+    cfg: &ConfigV2,
+    root: &Path,
+    client: Option<&P4Client>,
+    full: bool,
+    m: Manifest,
+) -> Value {
     let resolved_output = cfg
         .output
         .directory
@@ -388,7 +779,7 @@ fn plan_inner(
         || json!(cfg.workspace.source_subdir),
         |m| json!(m.query_scopes),
     );
-    Ok(json!({
+    json!({
         "mapping":m.mapping,"workloads":cfg.workloads.iter().map(|w|json!({"name":w.name})).collect::<Vec<_>>(),
         "activeRoot":root,"analysisRoot":root.join(&cfg.workspace.source_subdir),
         "buildRoot":cfg.execution.cwd,"view":client.as_ref().map(|c|&c.view),
@@ -406,8 +797,8 @@ fn plan_inner(
         "sandbox":cfg.execution.sandbox,"p4Verified":client.is_some(),
         "unopenedChanges":{"status":if full{"checked"}else{"unknown"},"scope":scope,
             "cost":"--full scans have, files, fstat and reconcile -n for the analysis tree","hash":m.reconcile_hash},
-        "baseline":m,"rsi":cfg.rsi,"output":cfg.output,"diagnostics":errors
-    }))
+        "baseline":m,"rsi":cfg.rsi,"output":cfg.output,"diagnostics":[]
+    })
 }
 
 // Transform only the presentation copy. Keep independent namespaces for unrelated identities.
@@ -417,14 +808,15 @@ struct Redactor {
     ids: BTreeMap<&'static str, BTreeMap<String, usize>>,
 }
 impl Redactor {
+    fn register_output(&mut self, state: String, output: String) {
+        self.roots.extend([
+            (state, "<STATE_ROOT>".into()),
+            (output, "<OUTPUT_DIR>".into()),
+        ]);
+    }
     fn apply(&mut self, plan: &mut Value) {
         if let Some(paths) = plan["writeScope"].as_array() {
-            let state = p4::slash(paths[0].as_str().unwrap());
             let output = p4::slash(paths[1].as_str().unwrap());
-            self.roots.push((state.clone(), "<STATE_ROOT>".into()));
-            if !baseline::matches_path_prefix(&output, &state) {
-                self.roots.push((output.clone(), "<OUTPUT_DIR>".into()));
-            }
             plan["output"]["directory"] = json!(output);
         }
         self.visit("", plan);
@@ -556,7 +948,7 @@ impl Redactor {
     fn visit(&mut self, key: &str, v: &mut Value) {
         match v {
             // RSI consists exclusively of numeric limits and enums (including scope).
-            Value::Object(_) if key == "rsi" => (),
+            Value::Object(_) if matches!(key, "rsi" | "budgetScope") => (),
             Value::Object(map) if key == "symlinks" => {
                 for (path, target) in std::mem::take(map) {
                     map.insert(self.path(&path), json!(self.path(target.as_str().unwrap())));
@@ -601,14 +993,15 @@ impl Redactor {
                             "excluded unopened addition".into()
                         }
                     }
-                    "build" | "test" | "benchmark" | "argv" | "cwd" | "buildRoot" => self.arg(s),
+                    "build" | "test" | "benchmark" | "executable" | "argv" | "cwd"
+                    | "buildRoot" => self.arg(s),
                     "queryScope" | "queryScopes" | "scope" => self.path(&p4::unescape_p4_depot(s)),
                     "presentFields" if is_standard_p4_field(s) => return,
                     "presentFields" => self.id("field", s),
                     "fileType" if is_standard_p4_file_type(s) => return,
                     "fileType" => self.id("type", s),
                     "otherOpen" | "shelvesDetected" => self.id("seg", s),
-                    "stage" | "command" | "recordKind" => return,
+                    "stage" | "command" | "recordKind" | "pathKind" => return,
                     "code" | "reason" | "fix" | "status" | "kind" | "action" | "lineEnd"
                     | "sandbox" | "cost" => return,
                     "sha256" | "digest" | "createdAt" | "snapshotId" | "hash" | "viewHash"
@@ -1130,7 +1523,7 @@ impl FsWorkspace {
         fs::copy(bin, s.bin())?;
         permissions(&s.bin(), 0o555)
     }
-    fn tests(&self, s: &Slot) -> Result<TestReport> {
+    fn tests(&self, s: &Slot, summary: Option<&mut Value>) -> Result<TestReport> {
         let cfg = &self.config;
         let v = s.vars();
         if let Some(cmd) = &cfg.execution.extra_check {
@@ -1138,9 +1531,29 @@ impl FsWorkspace {
         }
         let inv = invoke(cfg, Stage::Test, cfg.execution.test.as_ref().unwrap(), &v)?;
         match test_runner::run(&cfg.execution, &inv, &v["test_report"])? {
-            TestOutcome::Completed(t) => Ok(t),
-            TestOutcome::RunnerError(e) => bail!("{e}"),
+            TestOutcome::Completed(t) => {
+                if let Some(v) = summary {
+                    let count = |status| t.tests.iter().filter(|t| t.status == status).count();
+                    v["tests"] = json!({"outcome":"completed","pass":count(test_runner::TestStatus::Pass),"fail":count(test_runner::TestStatus::Fail)});
+                }
+                Ok(t)
+            }
+            TestOutcome::RunnerError(e) => {
+                if let Some(v) = summary {
+                    v["tests"] = json!({"outcome":"runnerError","reason":e});
+                }
+                bail!("{e}")
+            }
         }
+    }
+    fn check_base(&self, base: &atlas_model::Atlas) -> Result<()> {
+        if cpp::is_cpp(base) {
+            cpp::check_cpp_base_compat(
+                base,
+                cpp::control_supports_compile_units(&self.control())?,
+            )?;
+        }
+        Ok(())
     }
     fn index(&self, s: &Slot, id: &str, parent: Option<&Path>) -> Result<(PathBuf, Coverage)> {
         let mut c = Command::new(self.control());
@@ -1164,15 +1577,17 @@ impl FsWorkspace {
                 .arg(src)
                 .args(["--lang", "cpp", "--snapshot-id", id]);
         }
+        let tmp = gate::Pending::new(&out);
+        let report = gate::Pending::new(&report);
         c.current_dir(&s.host)
             .args(["--no-git", "--no-cmake", "--compile-commands"])
             .arg(s.cdb().join("compile_commands.json"))
             .arg("--cache-dir")
             .arg(s.host.join("atlas-cache"))
             .arg("--report")
-            .arg(&report)
+            .arg(&report.path)
             .arg("--out")
-            .arg(&out)
+            .arg(&tmp.path)
             .arg("--symlinks")
             .arg(if cfg.symlinks == config::Symlinks::Keep {
                 "keep"
@@ -1191,7 +1606,10 @@ impl FsWorkspace {
             }
         }
         gate::run(&mut c).map_err(Error::msg)?;
-        Ok((out, load(&report)?))
+        let coverage = load(&report.path)?;
+        report.publish().map_err(Error::msg)?;
+        tmp.publish().map_err(Error::msg)?;
+        Ok((out, coverage))
     }
 }
 
@@ -1334,32 +1752,37 @@ impl Bench<'_> {
         };
         Ok(Some(m))
     }
-    fn measure(&self, initial: bool) -> Result<Vec<WorkloadBench>> {
+    fn measure_baseline(&self) -> Result<Vec<Value>> {
         let cfg = &self.fs.config;
-        let file = self.fs.private().join("baseline/metrics.json");
-        let mut locks: BTreeMap<String, bool> = if initial {
-            BTreeMap::new()
-        } else {
-            load(&file)?
-        };
+        let dir = self.fs.private().join("baseline");
+        let mut locks = BTreeMap::new();
+        let mut trials = vec![];
         let requested = if cfg.gate.time_metric == config::TimeMetric::Wall {
             MeasureTimeMetric::Wall
         } else {
             MeasureTimeMetric::Instructions
         };
+        for w in &cfg.workloads {
+            self.trial(w, true, 0, None)?;
+            let m = self.trial(w, true, 1, None)?.unwrap();
+            let instructions =
+                measure::locked_metric(requested, m)? == MeasureTimeMetric::Instructions;
+            locks.insert(w.name.clone(), instructions);
+            trials.push(json!({"name":w.name, "metric":if instructions {"instructions"} else {"wall"},
+                "initialTrial":{"timeWall":m.time_wall,"instructions":m.instructions,"rssBytes":m.rss_bytes},
+                "oracleSha256":digest(&dir.join(format!("{}.out",w.name)))?}));
+        }
+        save(&dir.join("metrics.json"), &locks)?;
+        Ok(trials)
+    }
+
+    fn measure(&self) -> Result<Vec<WorkloadBench>> {
+        let cfg = &self.fs.config;
+        let locks: BTreeMap<String, bool> = load(&self.fs.private().join("baseline/metrics.json"))?;
         let (obj, t) = gate::thresholds(cfg.rsi.objective, &cfg.gate);
         let mut train = Vec::new();
         let mut hold = Vec::new();
         for w in &cfg.workloads {
-            if initial {
-                self.trial(w, true, 0, None)?;
-                let m = self.trial(w, true, 1, None)?.unwrap();
-                locks.insert(
-                    w.name.clone(),
-                    measure::locked_metric(requested, m)? == MeasureTimeMetric::Instructions,
-                );
-                continue;
-            }
             let lock = if locks[&w.name] {
                 MeasureTimeMetric::Instructions
             } else {
@@ -1386,14 +1809,10 @@ impl Bench<'_> {
                 train.push(b);
             }
         }
-        if initial {
-            save(&file, &locks)?;
-        } else {
-            measure::pareto_verdict(obj, &t, &train).map_err(Error::msg)?;
-            measure::check_regressions(obj, &t, &hold)
-                .map_err(Error::msg)
-                .context("holdout check failed")?;
-        }
+        measure::pareto_verdict(obj, &t, &train).map_err(Error::msg)?;
+        measure::check_regressions(obj, &t, &hold)
+            .map_err(Error::msg)
+            .context("holdout check failed")?;
         train.extend(hold);
         Ok(train)
     }
@@ -1535,10 +1954,6 @@ impl FsWorkspace {
         let settings = json!([
             cfg,
             self.original_root,
-            a.target,
-            a.agent_cmd,
-            format!("{:?}", a.agent),
-            a.model,
             a.queue.exclude_prefix,
             a.atlas,
             a.queue.metrics,
@@ -1547,7 +1962,12 @@ impl FsWorkspace {
         Ok(serde_json::to_value(RunFingerprint {
             s0_snapshot_id: baseline::s0_snapshot_id(m)?,
             baseline_json_sha256: digest(&self.private().join("baseline.json"))?,
-            config_sha256: sha(&serde_json::to_vec(&settings)?),
+            s0_config_sha256: sha(&serde_json::to_vec(&settings)?),
+            agent_config_sha256: (!a.baseline_only).then(|| {
+                sha(json!([a.target, a.agent_cmd, a.agent, a.model])
+                    .to_string()
+                    .as_bytes())
+            }),
             cdb_and_rsp_sha256: tree_hash(&s.cdb())?,
             generated_inputs_sha256: tree_hash(&s.work.join("gen"))?,
             corpus_sha256: tree_hash(corpus)?,
@@ -1569,7 +1989,28 @@ impl FsWorkspace {
         fs::create_dir(self.run_dir.join("work"))?;
         fs::copy(control, self.control())?;
         permissions(&self.control(), 0o555)?;
-        let m = baseline::collect(&self.config, client, &s.src())?;
+        let mut summary = json!({"durationsMs":{}});
+        let summary_file = p.join("baseline-summary.json");
+        macro_rules! timed {
+            ($name:literal, $work:expr) => {{
+                let start = Instant::now();
+                let result = $work;
+                summary["durationsMs"][$name] = json!(start.elapsed().as_millis());
+                if result.is_err() {
+                    summary["failedPhase"] = json!($name);
+                    save(&summary_file, &summary)?;
+                }
+                result?
+            }};
+        }
+        let supplied = a.atlas.as_deref().map(load_atlas).transpose()?;
+        if let Some(base) = &supplied {
+            self.check_base(base)?;
+        }
+        let m = timed!(
+            "collect_s0",
+            baseline::collect(&self.config, client, &s.src())
+        );
         save(&p.join("baseline.json"), &m)?;
         let tree = TreeData::read(&s.src())?;
         for file in tree.files.keys() {
@@ -1581,9 +2022,15 @@ impl FsWorkspace {
         tree.seal_dirs(&s.src())?;
         drop(tree);
         s.init()?;
-        self.generate(&s)?;
-        let (built, cov) = self.index(&s, &m.snapshot_id, None)?;
-        let base = load_atlas(a.atlas.as_deref().unwrap_or(&built))?;
+        timed!("generate_cdb", self.generate(&s));
+        let (built, cov) = timed!("index", self.index(&s, &m.snapshot_id, None));
+        let base = if let Some(base) = supplied {
+            base
+        } else {
+            let base = load_atlas(&built)?;
+            self.check_base(&base)?;
+            base
+        };
         ensure!(
             base.snapshot
                 .as_ref()
@@ -1592,18 +2039,23 @@ impl FsWorkspace {
         );
         save(&s.work.join("base.json"), &base)?;
         save(&s.work.join("coverage.json"), &cov)?;
-        self.build(&s)?;
-        let tests = self.tests(&s)?;
+        timed!("build", self.build(&s));
+        let tests = timed!("tests", self.tests(&s, Some(&mut summary)));
         save(&s.work.join("tests.json"), &tests)?;
         save(&p.join("baseline/tests.json"), &tests)?;
-        Bench {
-            clock: None,
-            fs: self,
-            slot: &s,
-            before: s.bin(),
-            corpus,
-        }
-        .measure(true)?;
+        let workloads = timed!(
+            "measure_baseline",
+            Bench {
+                clock: None,
+                fs: self,
+                slot: &s,
+                before: s.bin(),
+                corpus,
+            }
+            .measure_baseline()
+        );
+        summary["workloads"] = json!(workloads);
+        save(&summary_file, &summary)?;
         let meta = s.work.join("meta.json");
         save(
             &meta,
@@ -1720,12 +2172,13 @@ impl FsWorkspace {
         self.append(&row)?;
         Ok(current)
     }
-    fn resume(&self, fingerprint: Value) -> Result<Current> {
+    fn resume(&self, fingerprint: &Value, transition: bool) -> Result<Current> {
         let p = self.private();
-        ensure!(
-            load::<Value>(&p.join("run_fingerprint.json"))? == fingerprint,
-            "run fingerprint mismatch"
-        );
+        let mut saved: Value = load(&p.join("run_fingerprint.json"))?;
+        if transition && saved.get("agentConfigSha256") == Some(&Value::Null) {
+            saved["agentConfigSha256"] = fingerprint["agentConfigSha256"].clone();
+        }
+        ensure!(saved == *fingerprint, "run fingerprint mismatch");
         let current: Current = load(&p.join("current.json"))?;
         let dir = p.join("snapshots");
         let mut expected = current.meta_sha256.clone();
@@ -1969,9 +2422,9 @@ impl Round<'_> {
             before: p.join("release-bin"),
             corpus: self.corpus,
         };
-        row["workloads"] = json!(bench.measure(false)?);
+        row["workloads"] = json!(bench.measure()?);
         self.clock.check(self.fs)?;
-        let tests = self.fs.tests(s)?;
+        let tests = self.fs.tests(s, None)?;
         test_runner::compare(
             &load(&self.fs.private().join("baseline/tests.json"))?,
             &load(&p.join("tests.json"))?,
@@ -1990,7 +2443,7 @@ impl Round<'_> {
             check(&cov)?;
             load_atlas(&full.0)?
         } else {
-            cpp::apply(&base, &crate::read(&delta)?).map_err(Error::msg)?
+            cpp::apply_update(&base, &crate::read(&delta)?, &cov).map_err(Error::msg)?
         };
         head.snapshot = Some(atlas_model::schema::SnapshotMeta {
             id: id.candidate_id.clone(),
@@ -2381,7 +2834,7 @@ impl FsWorkspace {
                     before,
                     corpus,
                 }
-                .measure(false);
+                .measure();
             }
             before = s.bin();
         }
@@ -2447,6 +2900,7 @@ impl FsWorkspace {
             "runId":self.id(),"s0SnapshotId":m.snapshot_id,"snapshotId":current.snapshot_id,
             "chain":current.chain,"sandbox":self.config.execution.sandbox,"p4Verified":m.p4_verified,
             "originalClientDrifted":drift,"stopReason":reason,
+            "baselineSummary":load::<Value>(&self.private().join("baseline-summary.json"))?,
             "finalVerify":verification,"stats":stats,"rows":rows
         });
         let report_md = report::markdown(&report_json);
@@ -2480,7 +2934,7 @@ pub fn run_v2(a: RunArgs, mut config: ConfigV2) -> Result<()> {
             "empty target, agent command or model"
         );
     }
-    let (original_root, client) = discover(&config, &a.repo, a.vcs)?;
+    let (original_root, client) = discover_root(&config, &a.repo, a.vcs, false)?;
     let r = &config.rsi;
     ensure!(
         r.beam_width > 0
@@ -2563,7 +3017,17 @@ pub fn run_v2(a: RunArgs, mut config: ConfigV2) -> Result<()> {
     let mut current;
     if a.resume {
         let m = load(&p.join("baseline.json"))?;
-        current = ws.resume(ws.fingerprint(&a, &m, &control, &corpus)?)?;
+        let mut budget: Value = load(&p.join("budget.json"))?;
+        let transition = budget["stopReason"] == "baseline_only" && !a.baseline_only;
+        let fingerprint = ws.fingerprint(&a, &m, &control, &corpus)?;
+        current = ws.resume(&fingerprint, transition)?;
+        ws.check_base(&load_atlas(&ws.snapshot(&current).join("base.json"))?)?;
+        if transition {
+            save(&p.join("run_fingerprint.json"), &fingerprint)?;
+            budget["stopReason"] = Value::Null;
+            budget["round"] = json!(1);
+            save(&p.join("budget.json"), &budget)?;
+        }
         export::recover(&output, ws.id())?;
     } else {
         export::recover(&output, ws.id())?;
@@ -2584,7 +3048,9 @@ pub fn run_v2(a: RunArgs, mut config: ConfigV2) -> Result<()> {
             .context("invalid budget")?,
     };
     let m = load(&p.join("baseline.json"))?;
-    let reason = if let Some(reason) = budget["stopReason"].as_str() {
+    let reason = if a.baseline_only {
+        "baseline_only".to_owned()
+    } else if let Some(reason) = budget["stopReason"].as_str() {
         reason.to_owned()
     } else {
         ws.optimize(
@@ -2601,7 +3067,7 @@ pub fn run_v2(a: RunArgs, mut config: ConfigV2) -> Result<()> {
     budget["stopReason"] = json!(reason);
     budget["elapsedSeconds"] = json!(clock.elapsed());
     save(&p.join("budget.json"), &budget)?;
-    let verify = if ws.config.gate.final_verify {
+    let verify = if !a.baseline_only && ws.config.gate.final_verify {
         if current.chain.len() <= 1 {
             json!({"passed":null,"skipped":true,"reason":"no_winner"})
         } else {
@@ -2633,6 +3099,7 @@ mod tests {
             "mapping":{"rules":[{"depot":"//secret/lib with spaces/..."}]},
             "rsi":{"scope":"hybrid"}
         });
+        r.register_output("C:/state".into(), "C:/state2/reports".into());
         r.apply(&mut plan);
         assert_eq!(plan["output"]["directory"], "<OUTPUT_DIR>");
         assert_eq!(plan["rsi"]["scope"], "hybrid");
@@ -2740,6 +3207,7 @@ mod tests {
         let d: ConfigDiagnostic = serde_json::from_value(legacy.clone())?;
         assert_eq!(json!(d), legacy);
         let failure = PlanFailure::from(Error::new(BaselineError::UnsupportedFileType {
+            link_outcome: None,
             file_type: "binary".into(),
             path: "secret".into(),
             mapping: None,
@@ -2894,15 +3362,15 @@ mod tests {
         fs::write(&log, "")?;
         fs::create_dir(p.join("snapshots/s2.tmp"))?;
         fs::create_dir(p.join("snapshots/s2"))?;
-        assert!(ws.resume(json!({})).is_err());
+        assert!(ws.resume(&json!({}), false).is_err());
         assert!(p.join("snapshots/s2").exists());
         for _ in 0..2 {
-            assert_eq!(ws.resume(fingerprint.clone())?.chain, ["s0", "s1"]);
+            assert_eq!(ws.resume(&fingerprint, false)?.chain, ["s0", "s1"]);
         }
         assert_eq!(report::rows(&crate::read(&log)?).len(), 1);
         assert_eq!(fs::read_dir(p.join("snapshots"))?.count(), 2);
         fs::write(meta, "corrupt")?;
-        assert!(ws.resume(fingerprint).is_err());
+        assert!(ws.resume(&fingerprint, false).is_err());
         remove_tree(&ws.run_dir)?;
         Ok(())
     }
