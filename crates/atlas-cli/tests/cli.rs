@@ -100,6 +100,7 @@ fn pack(out: &Path, extra: &[&str]) -> Output {
     let mut args: Vec<OsString> = vec![
         "pack".into(),
         fixture("strata/atlas-data.json").into(),
+        "--overwrite".into(),
         "--out".into(),
         out.into(),
     ];
@@ -158,6 +159,9 @@ fn commit_files(dir: &Path, title: &str, files: &[(&str, &str)]) -> String {
 
 fn build_in(dir: &Path, extra: &[&str]) -> Output {
     let mut args: Vec<OsString> = vec!["build".into(), dir.into()];
+    if extra.contains(&"--out") {
+        args.push("--overwrite".into());
+    }
     args.extend(extra.iter().map(OsString::from));
     run(&args)
 }
@@ -181,6 +185,7 @@ fn build_in_tmp(dir: &Path, extra: &[&str], tmp: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
         .arg("build")
         .arg(dir)
+        .arg("--overwrite")
         .args(extra)
         .env("TMPDIR", tmp)
         .env("TMP", tmp)

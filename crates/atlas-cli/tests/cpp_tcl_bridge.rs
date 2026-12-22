@@ -43,6 +43,8 @@ fn build_cpp(dir: &Path, src: &str) -> Atlas {
             "--compile-commands",
             cc_path.to_str().unwrap(),
             "--no-cache",
+            "--report-out",
+            root.join("report.json").to_str().unwrap(),
             "--jobs",
             "1",
             "--out",
@@ -179,6 +181,30 @@ button .b2 -text "Save" -command {store write}
         "proc separate {} {return 1}\nbutton .b -text Unrelated -command separate\n",
     );
     let atlas = build_cpp(&dir, "src/engine.cpp");
+    // T-F01-2. One native main command, followed by the Tcl registrations and UI.
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    let gate = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "gate",
+            "atlas-data.json",
+            "--report-in",
+            "report.json",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(gate.status.success(), "{gate:?}");
+    let gate: serde_json::Value = serde_json::from_slice(&gate.stdout).unwrap();
+    assert!(atlas.snapshot.is_none());
+    assert_eq!(report["toolVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(gate["toolVersion"], report["toolVersion"]);
+    assert_eq!(report["functions"], atlas.base.functions.len());
+    assert_eq!(report["commands"], gate["summary"]["commands"]);
+    assert_eq!(report["cppCommands"], 1);
+    assert!(atlas.base.commands.len() > 1);
     assert!(
         !atlas
             .base

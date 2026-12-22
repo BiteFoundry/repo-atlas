@@ -1,4 +1,5 @@
 use super::{args::*, build, chart, cpp_build, format::*, script_build};
+use crate::output_guard::{StagedSet, preflight, same_file};
 use anyhow::Context;
 use atlas_model::validate::validate_atlas;
 use std::io::Write;
@@ -38,27 +39,72 @@ pub(super) fn head_commit_if(dir: &Path, no_git: bool) -> atlas_model::schema::B
     }
 }
 
-/// `repo-atlas build`: index the repository, write the data and the report, check the data.
+impl BuildArgs {
+    pub(super) fn output(&self) -> &Path {
+        self.out
+            .as_deref()
+            .or(self.append.as_deref())
+            .or(self.data.as_deref())
+            .unwrap_or(Path::new("atlas-data.json"))
+    }
+
+    fn check_outputs(&self, out: bool, report: bool) -> anyhow::Result<()> {
+        let mut inputs: Vec<_> = self
+            .scip
+            .iter()
+            .chain(&self.compile_commands)
+            .cloned()
+            .collect();
+        if let Some(dir) = &self.dir {
+            inputs.push(
+                self.config
+                    .clone()
+                    .unwrap_or_else(|| dir.join("atlas.toml")),
+            );
+        }
+        if let Some(dir) = &self.statechart {
+            inputs.extend(["SPEC.tla", "graph.dot", "trace.json"].map(|name| dir.join(name)));
+            inputs.extend(
+                ["SPEC.cfg", "report.md"]
+                    .map(|name| dir.join(name))
+                    .into_iter()
+                    .filter(|p| p.exists()),
+            );
+        }
+        preflight(
+            out.then(|| self.output()),
+            self.report.as_deref().filter(|_| report),
+            self.append.as_deref().or(self.data.as_deref()),
+            &inputs,
+            self.overwrite,
+        )
+    }
+}
+
+/// `repo-atlas build`: index the repository, validate and publish data and report.
 pub(super) fn run_build(mut args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
-    if let Some(data) = args.data {
-        let sc = args.statechart.context("--statechart")?;
+    if let Some(data) = &args.data {
+        args.check_outputs(true, true)?;
+        let sc = args.statechart.as_deref().context("--statechart")?;
         return chart_onto(
-            &data,
-            &sc,
+            data,
+            sc,
             args.out.as_deref(),
             args.report.as_deref(),
             stdout,
         );
     }
-    let dir = args.dir.take().context("cargo workspace 폴더")?;
+    let dir = args.dir.as_deref().context("cargo workspace 폴더")?;
     let lang = args
         .lang
-        .unwrap_or_else(|| detect_lang(&dir, args.compile_commands.is_some()));
+        .unwrap_or_else(|| detect_lang(dir, args.compile_commands.is_some()));
     let history = args.commits.is_some() || args.last.is_some() || args.append.is_some();
     let shard = args.shard.as_deref().map(parse_shard).transpose()?;
     // the builds that only fill the cache
     let cache_only = (shard.map(|_| "--shard는")).or(args.pch_warm.then_some("--pch-warm은"));
     check_snapshot_options(lang, history, cache_only, args.no_cache, &args.cpp)?;
+    args.check_outputs(cache_only.is_none(), matches!(lang, Lang::Rust | Lang::Cpp))?;
+    let dir = args.dir.take().unwrap();
     match lang {
         Lang::Cpp => cpp_build::build_cpp(&dir, args, shard, stdout),
         Lang::Rust => build_rust(dir, args, stdout),
@@ -105,9 +151,9 @@ fn check_snapshot_options(
 }
 
 fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
+    let out = args.output().to_owned();
     let BuildArgs {
         compile_commands,
-        out,
         scip,
         name,
         report,
@@ -139,9 +185,6 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
             "--no-cache는 C/C++ 빌드(--lang cpp)에만 씀"
         )));
     }
-    let out = out
-        .or_else(|| append.clone())
-        .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
     let outcome = build::run(&build::Options {
         dir,
         scip,
@@ -194,10 +237,14 @@ pub(super) fn up_to_date(
         from.display(),
         to.unwrap_or("HEAD")
     );
-    if std::path::absolute(out).context("출력 경로")?
-        != std::path::absolute(&from).context("기존 데이터 경로")?
-    {
-        std::fs::copy(&from, out).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    if !same_file(&from, out) {
+        // Rust history skips validation when there is no new commit.
+        read_checked(&from)?;
+        let mut staged = StagedSet::default();
+        staged.write(out, |w| {
+            std::io::copy(&mut std::fs::File::open(&from)?, w).map(|_| ())
+        })?;
+        staged.commit()?;
         s.push_str(&format!("{}에 그대로 복사함\n", out.display()));
     }
     stdout.write_all(s.as_bytes()).context("출력 실패")?;
@@ -219,32 +266,28 @@ fn write_rust(
         build::strip_code(&mut built.atlas);
     }
     let chart_report = chart::report(&built.atlas)?;
+    let mut staged = StagedSet::default();
     let (checked, written) = atlas_common::par::both(
         || validate_atlas(&built.atlas),
-        || write_json_file(&out, &built.atlas),
+        || staged.atlas(&out, &built.atlas),
     );
     written?;
     if let Some(path) = report {
-        write_rust_report(&built, chart_report.as_ref(), &path)?;
+        write_rust_report(&built, chart_report.as_ref(), &path, &mut staged)?;
     }
     let shown = std::path::absolute(&out).unwrap_or(out);
     let mut s = format!("{}\n{}", shown.display(), build::text(&built));
     if let Some(c) = &chart_report {
         s.push_str(&chart::text(c));
     }
-    s.push_str(&text_report(&checked));
-    stdout.write_all(s.as_bytes()).context("출력 실패")?;
-    if checked.ok() {
-        Ok(())
-    } else {
-        Err(Failure::Data)
-    }
+    staged.finish(&checked, s, stdout)
 }
 
 fn write_rust_report(
     built: &build::Built,
     chart_report: Option<&atlas_engine::ChartReport>,
     path: &Path,
+    staged: &mut StagedSet,
 ) -> anyhow::Result<()> {
     let r = match (chart_report, &built.atlas.index, &built.rust_analyzer) {
         (None, None, None) => serde_json::to_string_pretty(&built.report),
@@ -263,5 +306,5 @@ fn write_rust_report(
         }
     }
     .context("보고서 직렬화")?;
-    std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))
+    staged.bytes(path, (r + "\n").as_bytes())
 }

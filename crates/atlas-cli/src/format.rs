@@ -1,4 +1,5 @@
 use super::{Format, chart, diff};
+use crate::output_guard::{StagedSet, preflight};
 use anyhow::Context;
 use atlas_common::par;
 use atlas_model::validate::validate_atlas;
@@ -321,15 +322,28 @@ pub(super) fn write_json_value<T: serde::Serialize + ?Sized>(
     Ok(whitespace)
 }
 
-pub(super) fn write_json_file<T: serde::Serialize + ?Sized>(
-    out: &Path,
-    data: &T,
-) -> anyhow::Result<()> {
-    std::fs::File::create(out)
-        .and_then(|file| {
-            write_json_value(std::io::BufWriter::with_capacity(256 * 1024, file), data).map(|_| ())
-        })
-        .with_context(|| format!("{} 쓰기 실패", out.display()))
+impl StagedSet {
+    pub(super) fn atlas(&mut self, out: &Path, atlas: &Atlas) -> anyhow::Result<()> {
+        self.write(out, |w| write_json_value(w, atlas).map(|_| ()))
+    }
+
+    pub(super) fn finish(
+        self,
+        checked: &Report,
+        mut summary: String,
+        stdout: &mut impl Write,
+    ) -> Result<(), Failure> {
+        summary.push_str(&text_report(checked));
+        if checked.ok() {
+            self.commit()?;
+        }
+        stdout.write_all(summary.as_bytes()).context("출력 실패")?;
+        if checked.ok() {
+            Ok(())
+        } else {
+            Err(Failure::Data)
+        }
+    }
 }
 
 /// `build --data <파일> --statechart <폴더>`: the chart put into data made before, without indexing.
@@ -349,21 +363,16 @@ pub(super) fn chart_onto(
     text.push(b'\n');
     let checked = validate_atlas(&atlas);
     let out = out.unwrap_or(data);
-    std::fs::write(out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    let mut staged = StagedSet::default();
+    staged.bytes(out, &text)?;
     if let Some(path) = report {
         let r = serde_json::to_string_pretty(&serde_json::json!({ "statechart": chart_report }))
             .context("보고서 직렬화")?;
-        std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))?;
+        staged.bytes(path, (r + "\n").as_bytes())?;
     }
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
-    let mut s = format!("{}\n{}", shown.display(), chart::text(&chart_report));
-    s.push_str(&text_report(&checked));
-    stdout.write_all(s.as_bytes()).context("출력 실패")?;
-    if checked.ok() {
-        Ok(())
-    } else {
-        Err(Failure::Data)
-    }
+    let s = format!("{}\n{}", shown.display(), chart::text(&chart_report));
+    staged.finish(&checked, s, stdout)
 }
 
 /// Writes the summary JSON an `ingest-*` command returns.
@@ -523,8 +532,16 @@ pub(super) fn run_pack(
     out: PathBuf,
     encoding: pack::Encoding,
     template: Option<&Path>,
+    overwrite: bool,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
+    let mut inputs = vec![file.to_owned()];
+    if let Some(path) = template {
+        inputs.push(path.to_owned());
+        let dist = path.with_file_name("dist");
+        inputs.extend(["engine.js", "app.js", "atlas.wasm"].map(|name| dist.join(name)));
+    }
+    preflight(Some(&out), None, None, &inputs, overwrite)?;
     let text = read_json_text(file)?;
     let built = if let Some(path) = template {
         // Preserve error precedence: validate the input before reading a custom template.
@@ -535,7 +552,9 @@ pub(super) fn run_pack(
             Ok::<_, Failure>(checked_pack(file, text, encoding, stdout)??)
         })?
     };
-    std::fs::write(&out, &built.html).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    let mut staged = StagedSet::default();
+    staged.bytes(&out, built.html.as_bytes())?;
+    staged.commit()?;
     let shown = std::path::absolute(&out).unwrap_or(out);
     writeln!(stdout, "{}  {}", shown.display(), built.summary(encoding)).context("출력 실패")?;
     Ok(())

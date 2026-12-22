@@ -1,4 +1,5 @@
 use super::{BuildArgs, build, chart, format::*, load_config, merge, run_build};
+use crate::output_guard::{StagedSet, check_cdb};
 use anyhow::Context;
 use atlas_common::par;
 use atlas_model::validate::validate_atlas;
@@ -60,6 +61,11 @@ pub(super) fn cpp_snapshot(
     if ran_bridge {
         b.times
             .push(("브리지", bridge_start.elapsed().as_secs_f64()));
+    }
+    b.report.functions = b.atlas.base.functions.len();
+    if b.report.commands != b.atlas.base.commands.len() {
+        b.report.cpp_commands = Some(b.report.commands);
+        b.report.commands = b.atlas.base.commands.len();
     }
     Ok(b)
 }
@@ -228,8 +234,15 @@ pub(super) fn build_cpp(
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     check_cpp_options(&args)?;
-    rerun_with_found_libclang()?;
     let config = load_config(dir, args.config.as_deref())?;
+    check_cdb(
+        dir,
+        args.compile_commands.as_deref(),
+        &config,
+        (shard.is_none() && !args.pch_warm).then(|| args.output()),
+        args.report.as_deref(),
+    )?;
+    rerun_with_found_libclang()?;
     let name = match args.name.take() {
         Some(n) => n,
         None => std::path::absolute(dir)
@@ -279,11 +292,8 @@ fn index_cpp(
     shard: Option<(usize, usize)>,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
+    let out = args.output().to_owned();
     let append = args.append;
-    let out = args
-        .out
-        .or_else(|| append.clone())
-        .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
     let range = history_range(args.commits, args.last, &append, &args.to)?;
     let report = args.report.as_deref();
     let statechart = args.statechart.as_deref();
@@ -364,40 +374,36 @@ fn write_cpp(
     let chart_report = chart::report(&built.atlas)?;
     let mut laps = atlas_cpp::Laps::new("cpp_build");
     // checked while it is written; the write ends first, and its failure goes before the check's
+    let mut staged = StagedSet::default();
     let (checked, written) = par::both(
         || validate_atlas(&built.atlas),
-        || write_json_file(out, &built.atlas),
+        || staged.atlas(out, &built.atlas),
     );
     written?;
     laps.lap("validate_write");
     if let Some(path) = report {
-        write_cpp_report(path, &built.report, chart_report.as_ref())?;
+        write_cpp_report(path, &built.report, chart_report.as_ref(), &mut staged)?;
     }
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let mut s = format!("{}\n{summary}", shown.display());
     if let Some(c) = &chart_report {
         s.push_str(&chart::text(c));
     }
-    s.push_str(&text_report(&checked));
-    stdout.write_all(s.as_bytes()).context("출력 실패")?;
-    if checked.ok() {
-        Ok(())
-    } else {
-        Err(Failure::Data)
-    }
+    staged.finish(&checked, s, stdout)
 }
 
 fn write_cpp_report(
     path: &Path,
     report: &atlas_cpp::BuildReport,
     chart_report: Option<&atlas_engine::ChartReport>,
+    staged: &mut StagedSet,
 ) -> anyhow::Result<()> {
     let mut v = serde_json::to_value(report).context("보고서 직렬화")?;
     if let Some(c) = chart_report {
         v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
     }
     let r = serde_json::to_string_pretty(&v).context("보고서 직렬화")?;
-    std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))
+    staged.bytes(path, (r + "\n").as_bytes())
 }
 
 /// Factory for `cpp-worker` subprocesses: single-threaded libclang inside each worker (the worker
@@ -471,7 +477,9 @@ fn build_shard(
     let shard_report = atlas_cpp::build_with(options, extra)?.report;
     if let Some(path) = report {
         let r = serde_json::to_string_pretty(&shard_report).context("보고서 직렬화")?;
-        std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))?;
+        let mut staged = StagedSet::default();
+        staged.bytes(path, (r + "\n").as_bytes())?;
+        staged.commit()?;
     }
     writeln!(
         stdout,
