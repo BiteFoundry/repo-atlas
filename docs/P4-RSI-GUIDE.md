@@ -83,7 +83,7 @@ P4 어댑터의 읽기 명령은 `info`, `client -o`, `where`, `have`, `files`, 
 | S6 · 복수 링크 위반 | 유효 범위에서 발견한 링크 위반을 §2.1에 따라 모아서 보고한다. 미오픈 add가 함께 있어도 링크 진단이 먼저 나온다. |
 | S7 · 부분 매핑에서 실행 | `run`도 같은 매핑 규칙을 쓴다. 매핑된 파일 중 `editable`과 보호 규칙이 허용한 파일만 변경할 수 있다. 여러 라운드의 승격을 합친 패치를 S0 사본에서 검증한다(§4). |
 
-### 실패 JSON과 지원 문의 (v0.5.2)
+### 실패 JSON과 지원 문의 (v0.5.3)
 
 `plan --format json`은 실패해도 stdout에 JSON 한 건을 쓰고 **비0으로 종료**한다. `diagnostics[]`의 `field`, `code`, `reason`, `fix`와 제공되는 `details`를 확인한다. 매핑 판정 뒤에 실패했다면 확정한 `mapping`을 보존한다. `mapped`만으로 실행 가능 여부를 판단하지 않는다.
 
@@ -94,9 +94,15 @@ P4 어댑터의 읽기 명령은 `info`, `client -o`, `where`, `have`, `files`, 
 | `p4_permission` | 판정 중이면 `indeterminate`. 로그인과 조회 권한을 확인한다. |
 | `p4_unsupported_view` | `indeterminate`. `&` ditto, `*` 패턴, 같은 로컬 경로에 다른 depot 파일이 겹치는 모호한 `+` overlay 등을 확인한다. |
 | `p4_no_have_files` | `--full`에서 매핑은 `mapped`인데 have가 0건이다. `field="vcs.have"`이며 해당 client의 동기화 상태를 확인한다. |
+| `p4_local_path_unresolved` | P4 레코드의 로컬 경로를 하나로 확정할 수 없다. `details`에서 `stage`, `command`, 조회 범위(`queryScope`)와 범위 수(`scopeCount`)를 확인한다. `mappingResolved=true`이면 `recordIndex`, `recordKind`, `presentFields`로 찾은 레코드를 보존된 `mapping`과 대조한다. |
+| `baseline_inspection_failed` | 설정을 읽은 뒤 작업공간이나 prepared 기준본 검사에 실패했다. `details.stage`에서 실패한 단계를 확인하고 `details.mappingResolved=true`이면 보존된 `mapping`을 점검한다. |
 | `external_link` | 링크 위반이나 검사 상한을 확인하고 입력을 재구성한다(§2.1). |
 | `vcs_ambiguous` | auto에서 Git과 P4가 함께 발견됐다. P4가 맞으면 `--vcs p4`로 지정한다. |
 | `config_invalid` | 설정 파일 경로·버전·TOML과 지적된 필드를 점검한다. |
+
+`p4_*` 진단의 `details`에는 실패 단계(`stage`), 명령(`command`), 매핑 확정 여부(`mappingResolved`)가 들어간다. P4 명령 오류에는 `severity`와 `generic`도 기록한다.
+
+`p4 -ztag -Mj`의 `OutputInfo` 안내 메시지(`level` + `data`)는 걸러내고 권한·연결·인증·매핑 오류는 보고한다. `recordIndex`는 안내 메시지를 거른 뒤 남은 레코드에서 0부터 센다. `verify_where` 단계에서는 원래 `have` 응답의 순번이다.
 
 외부 지원 문의에는 다음처럼 **`plan` 출력만** 치환해 수집한다. 빠른 진단에는 `--full`을 생략한다.
 
@@ -107,7 +113,7 @@ atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 \
 
 `redacted=true`를 확인한다. 성공·실패 모두 stdout과 stderr에 원래 서버·사용자·client 이름, 절대경로, depot명, 파일명, 동적 workload 이름을 노출하지 않는다. 예를 들어 `<CLIENT_ROOT>`, `<STATE_ROOT>`와 외부 루트별 토큰을 쓰고, `output.directory`가 `state_root` 안이면 같은 `<STATE_ROOT>` 아래에 둔다. 밖이면 `<OUTPUT_DIR>`로 구분한다. View 양쪽 경로, 두 위치의 mapping, 링크 맵의 키와 값, 명령 인자와 `workloads.wl1.comparator` 같은 진단 필드도 일관되게 치환한다.
 
-포함·상대 관계, placeholder, 해시, 리비전과 파일 타입은 남으므로 공유 전에 내용을 검토한다. 치환은 표시용 사본에만 적용한다. 실행 상태, 패치, 원본 TOML과 별도로 만든 로그에는 적용되지 않는다.
+`presentFields`의 비표준 태그와 비표준 `fileType`은 각각 `field1`, `type1` 같은 토큰으로 치환한다. 포함·상대 관계, placeholder, 해시, 리비전과 표준 파일 타입은 남으므로 공유 전에 내용을 검토한다. 치환은 표시용 사본에만 적용한다. 실행 상태, 패치, 원본 TOML과 별도로 만든 로그에는 적용되지 않는다.
 
 ## 2. v2 TOML 필드
 
