@@ -40,7 +40,11 @@ pub fn discover(
     for (&id, &f) in functions {
         if !excluded(&f.file) {
             let (cpu, mem) = shares(sidecar, f);
-            let cpu = cpu + crate::triage::unattributed_cpu_pct(view, sidecar, f);
+            let cpu = if cpu > 0.0 {
+                cpu
+            } else {
+                crate::triage::unattributed_cpu_pct(view, sidecar, f)
+            };
             scores.insert(
                 id,
                 match objective {
