@@ -65,7 +65,8 @@ use placement::{Near, pick_definition};
 use report::phase;
 
 pub use report::{
-    Adapters, BuildReport, CallSites, IrSkipped, Laps, PhaseTiming, parse_proc_status_vmhwm, text,
+    Adapters, BuildReport, CallSites, IrSkipped, Laps, PhaseTiming, UnitCoverage,
+    parse_proc_status_vmhwm, text,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -274,6 +275,9 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
 /// configured when the caller ran the configure (history) and gives its compile commands.
 #[derive(Default)]
 pub struct Extra<'a> {
+    pub no_git: bool,
+    pub no_cmake: bool,
+    pub collect_coverage: bool,
     pub cache: Option<&'a cache::Cache>,
     pub cmake_build: Option<PathBuf>,
     pub snapshot_id: Option<String>,

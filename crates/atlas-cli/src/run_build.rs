@@ -23,12 +23,19 @@ pub(super) fn load_config(
 
 /// The HEAD commit of `dir`, or a stand-in for an uncommitted work tree.
 pub(crate) fn head_commit(dir: &Path) -> atlas_model::schema::BaseCommit {
-    atlas_common::git::commit(dir, "HEAD").unwrap_or_else(|_| atlas_model::schema::BaseCommit {
+    head_commit_if(dir, false)
+}
+
+pub(super) fn head_commit_if(dir: &Path, no_git: bool) -> atlas_model::schema::BaseCommit {
+    if !no_git && let Ok(commit) = atlas_common::git::commit(dir, "HEAD") {
+        return commit;
+    }
+    atlas_model::schema::BaseCommit {
         sha: "worktree".into(),
         title: Some("커밋되지 않은 작업 트리".into()),
         pr: None,
         merged_at: None,
-    })
+    }
 }
 
 /// `repo-atlas build`: index the repository, write the data and the report, check the data.
@@ -91,7 +98,7 @@ fn check_snapshot_options(
         || (lang != Lang::Cpp && (cpp_only || (no_ir && lang != Lang::Rust)))
     {
         return Err(Failure::Other(anyhow::anyhow!(
-            "--snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir, --fast-pch는 히스토리 없는 C/C++ 빌드(--lang cpp)에만, --no-ir는 히스토리 없는 Rust나 C/C++ 빌드에만 씀"
+            "--no-git, --no-cmake, --snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir, --fast-pch는 히스토리 없는 C/C++ 빌드(--lang cpp)에만, --no-ir는 히스토리 없는 Rust나 C/C++ 빌드에만 씀"
         )));
     }
     Ok(())

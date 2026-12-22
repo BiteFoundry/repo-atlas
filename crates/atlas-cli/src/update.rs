@@ -26,6 +26,18 @@ pub(crate) struct UpdateArgs {
     /// 바꾼 파일 목록(한 줄에 하나, #은 주석), -면 표준 입력. 색인에 없는 파일을 경고함
     #[arg(long)]
     changed_files: Option<PathBuf>,
+    /// 변경 파일 목록 (JSON 문자열 배열, -면 표준 입력)
+    #[arg(long, conflicts_with = "changed_files")]
+    changed_files_json: Option<PathBuf>,
+    /// C/C++: 번역 단위와 헤더 의존성을 포함한 빌드 보고서
+    #[arg(long)]
+    report: Option<PathBuf>,
+    /// C/C++: Git 호출 생략
+    #[arg(long)]
+    no_git: bool,
+    /// C/C++: CMake configure 생략
+    #[arg(long)]
+    no_cmake: bool,
     /// delta에 적을 이름 (MCP 답의 snapshot.overlay.label)
     #[arg(long)]
     label: Option<String>,
@@ -62,8 +74,8 @@ pub(crate) struct UpdateArgs {
 pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let start = std::time::Instant::now();
     let (base, mut head, cache) = base_and_head(&mut a)?;
-    if let Some(list) = &a.changed_files {
-        check_changed_files(list, &head)?;
+    if let Some(list) = a.changed_files.as_ref().or(a.changed_files_json.as_ref()) {
+        check_changed_files(list, &head, a.changed_files_json.is_some())?;
     }
     if base.no_code == Some(true) {
         // compared as the base was stored, so an unchanged function is not a change
@@ -95,6 +107,11 @@ fn base_and_head(
     let repo = base_repo(&a.base)?;
     let lang = repo.lang();
     if lang == atlas_model::schema::Lang::Rust {
+        if a.no_git || a.no_cmake || a.report.is_some() {
+            return Err(Failure::Other(anyhow::anyhow!(
+                "--no-git, --no-cmake, --report는 C/C++ update 전용"
+            )));
+        }
         let base = crate::read_checked(&a.base)?;
         let head =
             crate::build::rust_snapshot_for_update(&a.repo, &base, a.config.as_deref(), a.no_ir)?;
@@ -104,6 +121,9 @@ fn base_and_head(
         let built = cpp_head(a, &repo)?;
         // read after the parse, so that the base and the parse do not hold memory at once
         let base = crate::read_checked(&a.base)?;
+        if let Some(report) = &a.report {
+            write_atomic(report, &built.report)?;
+        }
         Ok((base, built.atlas, built.report.cache))
     } else {
         Err(Failure::Other(anyhow::anyhow!(
@@ -155,7 +175,19 @@ fn base_repo(path: &Path) -> anyhow::Result<atlas_model::schema::Repo> {
     }
 }
 
-fn check_changed_files(list: &Path, head: &atlas_model::Atlas) -> anyhow::Result<()> {
+fn changed_paths(text: &str, json: bool) -> anyhow::Result<Vec<String>> {
+    if json {
+        return Ok(serde_json::from_str(text)?);
+    }
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .map(str::to_owned)
+        .collect())
+}
+
+fn check_changed_files(list: &Path, head: &atlas_model::Atlas, json: bool) -> anyhow::Result<()> {
     let text = if list.as_os_str() == "-" {
         let mut s = String::new();
         std::io::stdin()
@@ -167,10 +199,10 @@ fn check_changed_files(list: &Path, head: &atlas_model::Atlas) -> anyhow::Result
     };
     let functions = &head.base.functions;
     let indexed: HashSet<&str> = functions.iter().map(|f| f.file.as_str()).collect();
-    for line in text.lines().map(str::trim) {
+    for line in changed_paths(&text, json)? {
         let file = line.replace('\\', "/");
         let file = file.strip_prefix("./").unwrap_or(&file);
-        if !line.is_empty() && !line.starts_with('#') && !indexed.contains(file) {
+        if !indexed.contains(file) {
             eprintln!(
                 "WARN  {file}: 색인된 함수가 없는 파일. 이 파일의 변경은 delta에 들어가지 않음"
             );
@@ -206,10 +238,13 @@ fn cpp_head(
                 lang: None,
                 library: base.library,
             },
-            commit: crate::head_commit(&a.repo),
+            commit: crate::run_build::head_commit_if(&a.repo, a.no_git),
             config: &config,
         },
         &atlas_cpp::Extra {
+            no_git: a.no_git,
+            no_cmake: a.no_cmake,
+            collect_coverage: a.report.is_some(),
             cache: Some(&cache),
             cmake_build: None,
             snapshot_id: None,
@@ -255,6 +290,22 @@ fn write_atomic(out: &Path, value: &impl serde::Serialize) -> anyhow::Result<()>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changed_paths_preserve_json_names() {
+        assert_eq!(
+            super::changed_paths(r##"["#a.cc"," b.cc"]"##, true).unwrap(),
+            ["#a.cc", " b.cc"]
+        );
+        assert_eq!(
+            super::changed_paths("#a.cc\n b.cc\n[dir]/c.cc", false).unwrap(),
+            ["b.cc", "[dir]/c.cc"]
+        );
+        assert_eq!(
+            crate::run_build::head_commit_if(std::path::Path::new("."), true).sha,
+            "worktree"
+        );
+    }
+
     /// `repo` is found wherever it is among the fields, the read stopping there; data without it,
     /// or not JSON before it, is an error.
     #[test]

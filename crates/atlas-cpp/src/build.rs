@@ -22,13 +22,12 @@ fn select_units(
     all: Vec<Unit>,
     scope: &Scope,
     build: Option<&Path>,
+    mut skipped_files: Option<&mut Vec<String>>,
 ) -> (Vec<(String, Unit)>, usize) {
     let total = all.len();
     let build = build.map(|b| scope.normalize(b));
-    let mut out: Vec<(String, Unit)> = all
-        .into_iter()
-        .filter(|u| build.as_ref().is_none_or(|b| !paths::within(&u.file, b)))
-        .filter(|u| {
+    let supported =
+        |u: &Unit| {
             if !u
                 .file
                 .extension()
@@ -46,8 +45,24 @@ fn select_units(
                 language,
                 Some("c" | "c++" | "c-header" | "c++-header" | "cpp-output" | "c++-cpp-output")
             )
+        };
+    let mut out: Vec<_> = all
+        .into_iter()
+        .filter_map(|u| {
+            if build.as_ref().is_none_or(|b| !paths::within(&u.file, b))
+                && supported(&u)
+                && let Some(r) = scope.relative(&u.file)
+            {
+                return Some((r, u));
+            }
+            if let Some(files) = skipped_files.as_mut() {
+                files.push(
+                    paths::relative_to(&scope.root, &u.file)
+                        .unwrap_or_else(|| paths::normalize(&u.file.to_string_lossy())),
+                );
+            }
+            None
         })
-        .filter_map(|u| scope.relative(&u.file).map(|r| (r, u)))
         .collect();
     out.sort_by(|a, b| {
         (&a.0, &a.1.args, &a.1.outputs, &a.1.dir).cmp(&(&b.0, &b.1.args, &b.1.outputs, &b.1.dir))
@@ -64,6 +79,9 @@ pub(super) struct Inputs {
     api_dir: Option<PathBuf>,
     units: Vec<(String, Unit)>,
     skipped: usize,
+    skipped_unit_files: Vec<String>,
+    collect_coverage: bool,
+    no_cmake: bool,
     cpp: CppConfig,
     libclang: LibclangInfo,
 }
@@ -166,6 +184,7 @@ impl Inputs {
             .or_else(|| cpp.compile_commands.as_ref().map(|c| root.join(c)));
         let (cc, cmake_build) = match compdb::find(root, given.as_deref())? {
             Some(p) => (p, extra.cmake_build.clone()),
+            None if extra.no_cmake => bail!("--no-cmake: compile_commands.json 필요"),
             None if root.join("CMakeLists.txt").is_file() => {
                 let build = compdb::build_dir(root, cpp.build_dir.as_deref().map(Path::new))?;
                 let cc = compdb::cmake_configure(root, &build, &cpp.cmake_args)?;
@@ -180,7 +199,13 @@ impl Inputs {
         // the File API reply next to the compile commands (CMake's build folder)
         let build_of_cc = cc.parent().map(Path::to_path_buf);
         let api_dir = cmake_build.clone().or(build_of_cc);
-        let (units, skipped) = select_units(units, &scope, cmake_build.as_deref());
+        let mut skipped_unit_files = Vec::new();
+        let (units, skipped) = select_units(
+            units,
+            &scope,
+            cmake_build.as_deref(),
+            extra.collect_coverage.then_some(&mut skipped_unit_files),
+        );
         if units.is_empty() {
             bail!(
                 "{}에 이 저장소({})의 파일을 컴파일하는 명령이 없음",
@@ -197,6 +222,9 @@ impl Inputs {
             api_dir,
             units,
             skipped,
+            skipped_unit_files,
+            collect_coverage: extra.collect_coverage,
+            no_cmake: extra.no_cmake,
             cpp,
             libclang,
         })
@@ -252,11 +280,13 @@ impl Inputs {
             translation_units: plain.len(),
             compile_commands: cc.display().to_string(),
             skipped_units: skipped,
+            skipped_unit_files: self.skipped_unit_files,
             jobs,
             ..Default::default()
         };
         let t = Instant::now();
         let mut session = cache.session(&scope, cmake_build.as_deref());
+        session.collect_coverage = self.collect_coverage;
         let mut heads: Vec<Option<ReplyHead>> = (0..plain.len()).map(|_| None).collect();
         let worker_rss = cache::parse_cached_with_plan(
             Some(&mut session),
@@ -270,11 +300,22 @@ impl Inputs {
                 to_plan: &shard_to_all,
             }),
             Out::Heads(&mut |i, mut h| {
-                h.includes = Vec::new();
+                if !self.collect_coverage {
+                    h.includes = Vec::new();
+                }
                 heads[i] = Some(h);
             }),
         )?;
         for h in heads.into_iter().flatten() {
+            if self.collect_coverage {
+                report.unit_coverage.push(crate::UnitCoverage::new(
+                    &scope.root,
+                    &h.file,
+                    &h.includes,
+                    h.failed.is_some(),
+                    h.error_count > 0 || h.missing_include,
+                ));
+            }
             count_failures_fields(
                 &mut report,
                 &h.file,
@@ -322,6 +363,7 @@ impl Inputs {
             translation_units: units.len(),
             compile_commands: self.cc.display().to_string(),
             skipped_units: self.skipped,
+            skipped_unit_files: self.skipped_unit_files,
             jobs: o.jobs.max(1),
             timings,
             peak_rss_bytes: current_peak_rss_bytes(),
@@ -354,7 +396,9 @@ impl Inputs {
             )
         };
         let mut targets_note = None;
-        let targets = if cmake_build.is_some() {
+        let targets = if self.no_cmake {
+            folders()
+        } else if cmake_build.is_some() {
             let api = api.map_err(|e| anyhow::anyhow!("{e:#}"))?;
             match api.map(|a| a.targets(symlinks_keep)).transpose()? {
                 Some(list) if !list.is_empty() => Targets::from_cmake(list, scope),
@@ -446,7 +490,8 @@ impl Inputs {
         let snapshot = snapshot_of(extra);
         let root_ref = scope.root.as_path();
         let ((mut atlas, tcl, py, mut report), git) = std::thread::scope(|s| {
-            let git_handle = s.spawn(|| atlas_common::source_input::git_state(root_ref));
+            let git_handle = (!extra.no_git)
+                .then(|| s.spawn(|| atlas_common::source_input::git_state(root_ref)));
             let built = assemble(
                 o,
                 AssemblyInput {
@@ -460,7 +505,7 @@ impl Inputs {
                 snapshot,
             );
             let git = git_handle
-                .join()
+                .and_then(|h| h.join().ok())
                 .unwrap_or((None, atlas_common::source_input::GitState::Unknown));
             (built, git)
         });
@@ -473,6 +518,7 @@ impl Inputs {
         report.source_input = Some(src_input);
         report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
         report.skipped_units = skipped;
+        report.skipped_unit_files = self.skipped_unit_files;
         report.targets_note = targets_note;
         report.jobs = jobs;
         report.cache = cache_stats;
@@ -535,8 +581,13 @@ impl Inputs {
             1
         };
         let mut session = cache.map(|c| c.session(scope, cmake_build.as_deref()));
+        if let Some(s) = session.as_mut() {
+            s.collect_coverage = self.collect_coverage;
+        }
+        let coverage_root = self.collect_coverage.then(|| scope.root.clone());
         let parse = |take: cache::Done<'_>| {
             let mut order = cache::InOrder::in_runs(runs, units.len(), take);
+            order.collect_coverage = self.collect_coverage;
             let out = Out::InOrder(&mut order);
             cache::parse_cached(
                 session.as_mut(),
@@ -555,10 +606,14 @@ impl Inputs {
                     groups.clone(),
                     multi_variant_files.clone(),
                 )
+                .with_coverage(coverage_root.clone())
             };
             gather::in_runs(runs, units.len(), new, parse)?
         } else {
-            gather::one_run(Gather::new(unit_owners, groups, multi_variant_files), parse)?
+            gather::one_run(
+                Gather::new(unit_owners, groups, multi_variant_files).with_coverage(coverage_root),
+                parse,
+            )?
         };
         let cache_stats = session.map(|s| s.stats);
         drop(plain);
