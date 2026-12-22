@@ -70,7 +70,9 @@ enum Cmd {
         #[command(flatten)]
         queue: Queue,
     },
-    /// 후보마다 git worktree에서 에이전트를 돌리고, 게이트를 통과한 변경만 커밋한다
+    /// Run in a Git worktree (version = 1) or without Git using Perforce have or prepared files (version = 2).
+    ///
+    /// For v2, inspect with atlas-harness plan, then use atlas-harness run <REPO> --config <v2.toml> to export a patch and reports.
     Run(RunArgs),
     /// Inspect an isolated RSI configuration without writing to the workspace.
     Plan {
@@ -83,6 +85,9 @@ enum Cmd {
         format: PlanFormat,
         #[arg(long)]
         full: bool,
+        /// Replace identifying paths and names in plan output and diagnostics
+        #[arg(long)]
+        redact: bool,
     },
     /// .atlas-harness/log.jsonl 실행 결과를 Markdown 표로 요약한다
     Report {
@@ -154,11 +159,12 @@ const DEFAULT_ATLAS_CMD: &str = "repo-atlas build .";
 
 #[derive(Args)]
 pub struct RunArgs {
-    /// 대상 git 저장소 (cargo workspace, 또는 repo.lang이 cpp인 데이터의 cmake 저장소). HEAD에서 worktree를 만들어 그 안에서만 고친다
+    /// Git repository (v1) or analysis path for a Perforce have or prepared snapshot (v2)
     pub repo: PathBuf,
-    /// RSI 설정 파일. 명시한 경우에만 읽는다
+    /// RSI TOML configuration. Use version = 1 for Git worktrees or version = 2 for isolated copies
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    /// Select git (v1) or p4 (v2). Specify p4 for a Perforce client inside a Git tree
     #[arg(long, default_value = "auto")]
     pub vcs: VcsArg,
     /// RSI에서 동시에 평가할 후보 수
@@ -376,7 +382,8 @@ fn main() -> anyhow::Result<()> {
             vcs,
             format,
             full,
-        } => workspace::run_plan(&path, &config, vcs, format, full),
+            redact,
+        } => workspace::run_plan(&path, &config, vcs, format, full, redact),
         Cmd::Report { path, run, format } => report::show(&path, run.as_deref(), format),
     }
 }

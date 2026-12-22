@@ -121,7 +121,11 @@ fn main() {
             )
         }
     }
-    let src = "product/core/hot path.cc";
+    let src = match mode {
+        "modules" => "product/modA/hot path.cc",
+        "adjacent" => "product/core/math.cpp",
+        _ => "product/core/hot path.cc",
+    };
     let other = "product/core/other.cc";
     match a[1].as_str() {
         "agent" => {
@@ -134,14 +138,27 @@ fn main() {
                 assert_eq!(read("product/support/math.h"), "// external");
                 #[cfg(unix)]
                 assert_eq!(read("shared/support/alias.h"), "// external");
+                #[cfg(windows)]
+                fs::remove_dir("product/support").unwrap();
+                #[cfg(unix)]
                 fs::remove_file("product/support").unwrap();
                 return;
             }
-            if mode == "external" {
-                let p = "shared/support/math.h";
-                let mut perm = fs::metadata(p).unwrap().permissions();
+            if mode == "unmapped" {
+                fs::create_dir_all("product/local_only").unwrap();
+                fs::write("product/local_only/new.cc", "changed").unwrap();
+                return;
+            }
+            if matches!(mode, "external" | "locked" | "via-link") {
+                let p = match mode {
+                    "locked" => "product/public/x.h",
+                    "via-link" => "product/public/alias.h",
+                    _ => "shared/support/math.h",
+                };
+                let target = if mode == "via-link" { "shared/support/math.h" } else { p };
+                let mut perm = fs::metadata(target).unwrap().permissions();
                 perm.set_readonly(false);
-                fs::set_permissions(p, perm).unwrap();
+                fs::set_permissions(target, perm).unwrap();
                 fs::write(p, "changed").unwrap();
                 return;
             }
@@ -272,6 +289,12 @@ fn read(p: impl AsRef<Path>) -> String {
 fn value(p: impl AsRef<Path>) -> Value {
     serde_json::from_str(&read(p)).unwrap()
 }
+fn sha(file: PathBuf) -> String {
+    Sha256::digest(fs::read(file).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 fn success(out: Output) -> String {
     assert!(
         out.status.success(),
@@ -287,6 +310,16 @@ fn exe(name: &str) -> String {
 fn control() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
+        let bin = env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(exe("repo-atlas"));
+        if bin.is_file() {
+            return bin;
+        }
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -393,6 +426,7 @@ oracle="file-equal"
 "#;
 
 struct Project {
+    analysis: &'static str,
     dir: PathBuf,
     root: PathBuf,
     mode: String,
@@ -403,8 +437,11 @@ fn slash(p: &Path) -> String {
 }
 impl Project {
     fn new(mode: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let raw = env::temp_dir().join(format!(
-            "w5-{}-{}",
+            "w5-{}-{}-{}",
+            NEXT.fetch_add(1, Ordering::Relaxed),
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -442,7 +479,11 @@ impl Project {
         fs::write(root.join("shared/support/math.h"), "// external").unwrap();
         fs::write(root.join("product/public/x.h"), "// API").unwrap();
         let mut entries = vec![];
-        let mut names = vec![SOURCE];
+        let mut names = vec![match mode {
+            "modules" => MOD_A,
+            "adjacent" => "product/core/math.cpp",
+            _ => SOURCE,
+        }];
         if mode.starts_with("stack") {
             names.push("product/core/other.cc")
         }
@@ -455,6 +496,7 @@ impl Project {
             } else {
                 code
             };
+            fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
             fs::write(root.join(name), code).unwrap();
             entries.push(json!({"directory":slash(&root),"file":slash(&root.join(name)),"arguments":["clang++","-c",name]}));
         }
@@ -475,6 +517,7 @@ impl Project {
             .replace("@T", &slash(&dir.join("bin").join(exe("fixture"))))
             .replace("@D", &slash(&dir));
         let p = Self {
+            analysis: "product",
             dir,
             root,
             config,
@@ -520,9 +563,16 @@ impl Project {
             s.push('\n')
         };
         let mut print = Vec::new();
-        let mixed = self.mode == "mixed";
+        let adjacent = self.mode == "adjacent";
+        let mixed = self.mode == "mixed" || adjacent;
         let dirty = self.mode == "dirty";
-        if mixed {
+        if adjacent {
+            names.extend([
+                "product/core/math.c",
+                "product/public/open.h",
+                "product/core/local.cc",
+            ]);
+        } else if mixed {
             names.extend(["product/core/open.cc", "product/public/data.bin"])
         }
         if dirty {
@@ -532,7 +582,9 @@ impl Project {
                 "product/core/move.cc",
             ])
         }
-        names.push("product/public/x.h");
+        if self.mode != "modules" {
+            names.push("product/public/x.h");
+        }
         for (i, name) in names.iter().enumerate() {
             let depot = format!("//depot/{name}");
             let path = self.root.join(name);
@@ -557,19 +609,19 @@ impl Project {
                 push("where", json!({"depotFile":"+//alt/hot.cc","path":path}));
             }
             if i > 0 && i < names.len() - 1 && (mixed || dirty) {
-                if mixed {
+                if mixed && !(adjacent && i == 3) {
                     fs::write(path, "pending").unwrap();
                     push(
                         "opened",
                         json!({"depotFile":depot,"clientFile":format!("//demo/{name}"),"action":"edit","change":if i==1{"default"}else{"42"}}),
                     );
                 } else {
-                    if i == 1 {
+                    if i == 1 || adjacent {
                         fs::write(path, "local").unwrap()
                     }
                     push(
                         "reconcile",
-                        json!({"depotFile":depot,"action":(["","edit","delete","move/delete"][i])}),
+                        json!({"depotFile":depot,"action":(if adjacent {"edit"}else{["","edit","delete","move/delete"][i]})}),
                     );
                 }
                 let data: &[u8] = if ty == "binary" {
@@ -626,7 +678,7 @@ impl Project {
         if action == "report" {
             c.arg(self.dir.join("state"));
         } else {
-            c.arg(self.root.join("product"))
+            c.arg(self.root.join(self.analysis))
                 .args(["--config", "cfg.toml"]);
         }
         if action == "run" {
@@ -881,7 +933,7 @@ fn a04_symlinks_external_inputs_and_isolation() {
     let p = Project::new("link");
     #[cfg(windows)]
     if let Err(e) =
-        std::os::windows::fs::symlink_dir("../shared/support", p.root.join("product/support"))
+        std::os::windows::fs::symlink_dir(r"..\shared\support", p.root.join("product/support"))
     {
         if e.raw_os_error() == Some(1314) {
             eprintln!("symlink privilege unavailable");
@@ -1140,12 +1192,6 @@ fn a07b_round2_failure_resume_and_patch_verify() {
         p.report()["rows"][2]["candidate"]["id"]
     );
     let snap = |n| private.join(format!("snapshots/s{n}/src")).join(SOURCE);
-    let sha = |p| {
-        Sha256::digest(fs::read(p).unwrap())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
     assert_eq!(e["beforeSha256"], sha(snap(0)));
     assert_eq!(e["afterSha256"], sha(snap(2)));
     for fmt in ["md", "json"] {
@@ -1434,4 +1480,535 @@ fn optional_real_p4d_smoke() {
         }
     }
     assert_eq!(p.report()["p4Verified"], true);
+}
+
+impl Project {
+    fn mapping(&self, rules: &[&str]) {
+        let mut spec = value(self.dir.join("client"));
+        let mut rows = String::new();
+        for (i, rule) in rules.iter().enumerate() {
+            let rel = rule.trim_start_matches(['-', '+', '&']);
+            let sign = &rule[..rule.len() - rel.len()];
+            let depot = format!("{sign}//depot/product/{rel}");
+            spec[format!("View{i}")] = json!(format!("\"{depot}\" \"//demo/product/{rel}\""));
+            rows.push_str(&format!(
+                "{}\n",
+                json!({"depotFile":depot,"path":self.root.join("product").join(rel)})
+            ));
+        }
+        fs::write(self.dir.join("client"), spec.to_string()).unwrap();
+        fs::write(self.dir.join("scope"), rows).unwrap();
+    }
+
+    fn plan(&self, args: &[&str], ok: bool) -> Value {
+        let mut cmd = self.cmd("plan", &["--format", "json"]);
+        cmd.args(args);
+        let out = self.execute(cmd);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.success(), ok, "{stdout} {stderr}");
+        assert!(!self.dir.join("state").exists() && !self.dir.join("export").exists());
+        if args.contains(&"--redact") {
+            for raw in [
+                "demo",
+                "corp_secret",
+                "localhost",
+                "//depot",
+                "product",
+                "hot path",
+                "/support",
+                "shared",
+                "math.h",
+                "compile_commands",
+                "fixture",
+                "w5-",
+                "private space",
+                "alias.h",
+            ] {
+                assert!(
+                    !stdout.contains(raw) && !stderr.contains(raw),
+                    "{raw}: {stdout} {stderr}"
+                );
+            }
+        }
+        let v: Value = serde_json::from_str(&stdout).unwrap();
+        if !ok {
+            assert!(v["diagnostics"][0]["code"].is_string());
+            if args.contains(&"--redact") {
+                assert!(stderr.contains(v["diagnostics"][0]["field"].as_str().unwrap()));
+            }
+        }
+        v
+    }
+    fn modules() -> Self {
+        let mut p = Project::new("modules");
+        p.config = p.config.replace("core/", "modA/");
+        p
+    }
+    fn check_batches(&self, op: &str, expected: &[&str]) {
+        let calls = read(self.dir.join("calls"));
+        let batches = calls
+            .lines()
+            .filter_map(|s| s.strip_prefix(&format!("{op} ")))
+            .map(str::trim_end)
+            .collect::<Vec<_>>();
+        let expected = expected
+            .iter()
+            .map(|rel| slash(&self.root.join("product").join(rel)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Initial snapshot, consistency check and final drift inspection.
+        assert_eq!(batches, [&expected; 3], "{calls}");
+    }
+}
+
+#[test]
+fn s1_direct_mapped_root() {
+    let p = Project::new("plan");
+    for args in [&[][..], &["--full"]] {
+        let v = p.plan(args, true);
+        assert_eq!(v["mapping"]["status"], "mapped");
+        assert_eq!(v["mapping"]["directRootMapped"], true);
+        assert_eq!(v["mapping"], v["baseline"]["mapping"]);
+        assert_eq!(v["unopenedChanges"]["scope"], v["mapping"]["queryScopes"]);
+    }
+}
+
+const MOD_A: &str = "product/modA/hot path.cc";
+fn revisions(v: &Value) -> BTreeMap<String, (String, u64)> {
+    v["baseline"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| {
+            Some((
+                f["workspaceRel"].as_str()?.to_owned(),
+                (f["depotFile"].as_str()?.to_owned(), f["haveRev"].as_u64()?),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn s2_partial_parent_submodules() {
+    let mut p = Project::modules();
+    fs::create_dir(p.root.join("product/modB")).unwrap();
+    fs::write(p.root.join("product/modB/b.cc"), "// b").unwrap();
+    p.responses(vec![MOD_A, "product/modB/b.cc"]);
+    let scopes = ["modA/...", "modB/..."];
+    p.mapping(&scopes);
+    let fast = p.plan(&[], true);
+    assert_eq!(fast["mapping"]["directRootMapped"], false);
+    assert_eq!(fast["mapping"]["queryScopes"].as_array().unwrap().len(), 2);
+    let full = p.plan(&["--full"], true);
+    assert_eq!(fast["mapping"], full["mapping"]);
+    let files = revisions(&full);
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        files["product/modB/b.cc"],
+        ("//depot/product/modB/b.cc".into(), 2)
+    );
+    p.analysis = "product/modA";
+    p.config = p.config.replace(
+        "source_subdir=\"product\"",
+        "source_subdir=\"product/modA\"",
+    );
+    p.responses(vec![MOD_A]);
+    p.mapping(&scopes[..1]);
+    let direct = p.plan(&["--full"], true);
+    assert_eq!(direct["mapping"]["directRootMapped"], true);
+    assert_eq!(files[MOD_A], revisions(&direct)[MOD_A]);
+    p.analysis = "product";
+    p.config = p.config.replace("product/modA\"", "product\"");
+    p.responses(vec![MOD_A, "product/modB/b.cc"]);
+    p.mapping(&scopes);
+    p.run();
+    for op in ["have", "opened", "reconcile"] {
+        p.check_batches(op, &scopes);
+    }
+}
+
+fn link(target: &str, path: PathBuf, dir: bool) -> bool {
+    #[cfg(windows)]
+    let result = if dir {
+        std::os::windows::fs::symlink_dir(target.replace('/', "\\"), path)
+    } else {
+        std::os::windows::fs::symlink_file(target.replace('/', "\\"), path)
+    };
+    #[cfg(unix)]
+    let result = {
+        let _ = dir;
+        std::os::unix::fs::symlink(target, path)
+    };
+    if cfg!(windows)
+        && result
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(1314))
+    {
+        eprintln!("symlink privilege unavailable");
+        return false;
+    }
+    result.unwrap();
+    true
+}
+
+#[test]
+fn s3_single_file_exclude_reinclusion_and_local_dir() {
+    let p = Project::modules();
+    let root = p.root.join("product");
+    for dir in ["modA/src/gen", "local_only"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("ignored.h"), "ignored").unwrap();
+        link("../../../outside", root.join(dir).join("outside.h"), false);
+    }
+    for file in ["single.h", "modA/src/gen/keep.h"] {
+        fs::write(root.join(file), "// mapped").unwrap();
+    }
+    p.responses(vec![
+        MOD_A,
+        "product/single.h",
+        "product/modA/src/gen/keep.h",
+    ]);
+    p.mapping(&[
+        "modA/...",
+        "-modA/src/gen/...",
+        "modA/src/gen/keep.h",
+        "single.h",
+    ]);
+    let files = revisions(&p.plan(&["--full"], true));
+    assert_eq!(files.len(), 3);
+    assert!(
+        files.contains_key("product/single.h") && files.contains_key("product/modA/src/gen/keep.h")
+    );
+    fs::write(p.dir.join("calls"), "").unwrap();
+    p.run();
+    p.chain(1);
+    for op in ["have", "opened"] {
+        p.check_batches(op, &["modA/...", "single.h"]);
+    }
+    p.check_batches(
+        "reconcile",
+        &["modA/hot path.cc", "modA/src/gen/keep.h", "single.h"],
+    );
+    let src = p.private().join("snapshots/s0/src/product");
+    assert!(!src.join("local_only").exists() && !src.join("modA/src/gen/ignored.h").exists());
+}
+
+#[test]
+fn s4_error_diagnostics_and_zero_have() {
+    for (mode, code, status) in [
+        ("unmapped", "p4_unmapped", "unmapped"),
+        ("offline", "p4_connection", "indeterminate"),
+        ("protect", "p4_permission", "indeterminate"),
+        ("generic", "p4_permission", "indeterminate"),
+        ("ditto", "p4_unsupported_view", "indeterminate"),
+        ("wild", "p4_unsupported_view", "indeterminate"),
+        ("plus", "p4_unsupported_view", "indeterminate"),
+        ("spec", "p4_unsupported_view", "indeterminate"),
+        ("empty", "p4_no_have_files", "mapped"),
+        ("denied", "p4_permission", "mapped"),
+        ("unknown", "p4_indeterminate", "indeterminate"),
+    ] {
+        let p = Project::new(mode);
+        let scope = p.dir.join("scope");
+        match mode {
+            "unmapped" => {
+                fs::write(scope, r#"{"severity":3,"data":"not in client view"}"#).unwrap()
+            }
+            "protect" => fs::write(
+                scope,
+                r#"{"severity":2,"generic":17,"data":"no permission for operation"}"#,
+            )
+            .unwrap(),
+            "generic" => fs::write(scope, r#"{"severity":3,"generic":6,"data":"denied"}"#).unwrap(),
+            "ditto" => p.mapping(&["&..."]),
+            "wild" => p.mapping(&["*.cc"]),
+            "plus" | "spec" => {
+                p.mapping(&["...", "+..."]);
+                for file in ["client", "scope"] {
+                    let path = p.dir.join(file);
+                    let sign = if mode == "spec" && file == "scope" {
+                        ""
+                    } else {
+                        "+"
+                    };
+                    fs::write(
+                        &path,
+                        read(&path).replace("+//depot", &format!("{sign}//other")),
+                    )
+                    .unwrap();
+                }
+            }
+            "empty" => fs::write(p.dir.join("have"), "").unwrap(),
+            "unknown" => fs::write(scope, "").unwrap(),
+            _ => (),
+        }
+        let v = p.plan(&["--full"], false);
+        assert_eq!(v["diagnostics"][0]["code"], code, "{mode} {v}");
+        assert_eq!(v["mapping"]["status"], status, "{mode} {v}");
+        if mode == "empty" {
+            assert_eq!(v["diagnostics"][0]["field"], "vcs.have");
+        }
+    }
+}
+
+#[test]
+fn s5_per_module_revs_opened_unopened_and_adjacent_names() {
+    let mut p = Project::new("adjacent");
+    p.mapping(&["core/...", "public/..."]);
+    let preview = p.dir.join("reconcile");
+    let edit = read(&preview);
+    let new = p.root.join("product/core/new.cc");
+    fs::write(&new, "unopened").unwrap();
+    let add = json!({"path":new,"action":"add"});
+    fs::write(&preview, add.to_string()).unwrap();
+    let v = p.plan(&["--full"], false);
+    assert_eq!(v["diagnostics"][0]["code"], "unopened_changes");
+    assert_eq!(v["diagnostics"][0]["details"]["action"], "add");
+    assert_eq!(v["mapping"]["status"], "mapped");
+    fs::write(preview, format!("{edit}{add}")).unwrap();
+    let v = p.plan(&["--full"], false);
+    assert_eq!(
+        v["diagnostics"][0]["details"]["shelvesDetected"],
+        json!(["71"])
+    );
+    assert_eq!(v["diagnostics"][0]["details"]["action"], "edit");
+    p.config = p
+        .config
+        .replace("[vcs]", "[vcs]\nunopened_changes=\"restore-have\"");
+    let server = || ["have", "opened", "changes", "reconcile"].map(|file| read(p.dir.join(file)));
+    let before = server();
+    let plan = p.plan(&["--full"], true);
+    let revs = revisions(&plan);
+    assert_eq!(revs["product/core/math.c"].1, 2);
+    assert_eq!(revs["product/public/open.h"].1, 3);
+    assert_eq!(
+        plan["baseline"]["readonlyFiles"],
+        json!(["core/local.cc", "core/math.c", "public/open.h"])
+    );
+    p.run();
+    p.chain(1);
+    assert_eq!(before, server());
+    let snap = p.private().join("snapshots/s1/src/product");
+    assert_eq!(read(snap.join("core/math.c")), "// depot\n");
+    assert_eq!(read(snap.join("core/local.cc")), "// depot\n");
+    assert!(read(snap.join("core/math.cpp")).contains("gain"));
+    assert!(!snap.join("core/new.cc").exists());
+}
+
+#[test]
+fn s6_external_link_batch_diagnostics_and_readonly_links() {
+    let mut p = Project::new("links");
+    let root = p.root.join("product");
+    if !link("../../", p.root.join("bridge"), true) {
+        return;
+    }
+    assert!(link("../bridge/secret", root.join("escape"), false));
+    assert!(link("shared/support", p.root.join("alias"), true));
+    p.config = p
+        .config
+        .replace("[\"shared/support\"]", "[\"shared/support\",\"alias\"]");
+    let new = root.join("core/new.cc");
+    fs::write(&new, "new").unwrap();
+    fs::write(
+        p.dir.join("reconcile"),
+        json!({"action":"add","path":new}).to_string(),
+    )
+    .unwrap();
+    let v = p.plan(&["--full"], false);
+    let items = v["diagnostics"][0]["details"]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["reason"] == "external_input_root_is_symlink")
+    );
+    let escape = items
+        .iter()
+        .find(|i| i["logicalPath"] == "product/escape")
+        .unwrap();
+    assert_eq!(escape["reason"], "intermediate_symlink_escapes_workspace");
+    assert_eq!(escape["intermediateLinks"][0]["path"], "bridge");
+    assert!(escape["finalTarget"].is_string());
+    for i in 0..53 {
+        assert!(link(
+            "../../outside",
+            root.join(format!("escape{i}")),
+            false
+        ));
+    }
+    let v = p.plan(&["--full"], false);
+    assert_eq!(v["mapping"]["status"], "mapped");
+    let d = &v["diagnostics"][0];
+    assert_eq!(d["code"], "external_link");
+    assert_eq!(d["details"]["shown"], 50);
+    assert_eq!(d["details"]["items"].as_array().unwrap().len(), 50);
+    assert!(d["details"]["omittedDetails"].as_u64().unwrap() > 0);
+    assert_eq!(d["details"]["truncated"], true);
+    failure(p.execute(p.cmd("run", &[])), "invalid links");
+    let p = Project::new("via-link");
+    assert!(link(
+        "../../shared/support/math.h",
+        p.root.join("product/public/alias.h"),
+        false
+    ));
+    let v = p.plan(&["--full"], true);
+    assert!(
+        v["readonly"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("public/alias.h"))
+    );
+    p.reject("read-only edit");
+}
+
+#[test]
+fn s7_partial_parent_two_round_run_and_patch_verify() {
+    let mut p = Project::new("partial");
+    let scopes = ["core/...", "public/..."];
+    p.mapping(&scopes);
+    p.config = p.config.replace("max_rounds=1", "max_rounds=2");
+    let plan = p.plan(&["--full"], true);
+    assert_eq!(plan["mapping"]["directRootMapped"], false);
+    p.run();
+    p.chain(2);
+    let export = p.dir.join("export");
+    assert_eq!(
+        plan["mapping"],
+        value(export.join("baseline.json"))["mapping"]
+    );
+    let changes = value(export.join("changes.json"));
+    assert_eq!(changes.as_array().unwrap().len(), 1);
+    assert_eq!(changes[0]["path"], SOURCE);
+    assert_eq!(changes[0]["acceptedRound"], 2);
+    let check = p.dir.join("check");
+    fs::create_dir_all(check.join("product/core")).unwrap();
+    let snapshots = p.private().join("snapshots");
+    fs::copy(snapshots.join("s0/src").join(SOURCE), check.join(SOURCE)).unwrap();
+
+    assert_eq!(
+        changes[0]["afterSha256"],
+        sha(snapshots.join("s2/src").join(SOURCE))
+    );
+    // finish() checks the built-in patch application on every platform.
+    if cfg!(unix) || Command::new("patch").arg("--version").output().is_ok() {
+        success(
+            Command::new("patch")
+                .current_dir(&check)
+                .args(["--binary", "-p1", "-i"])
+                .arg(export.join("accepted.patch"))
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(changes[0]["afterSha256"], sha(check.join(SOURCE)));
+    }
+    for (mode, reason) in [
+        ("locked", "read-only edit"),
+        ("unmapped", "creation, deletion"),
+    ] {
+        let p = Project::new(mode);
+        p.mapping(&scopes);
+        p.reject(reason);
+    }
+}
+
+#[test]
+fn r1_plan_redact_stdout_and_stderr() {
+    let mut p = Project::new("mixed");
+    p.config = p.config.replace("train", "corp_secret_wl").replace(
+        &format!("{}/export", slash(&p.dir)),
+        "{state}/corp_secret_output",
+    );
+    p.mapping(&["...", "private space/..."]);
+    fs::write(
+        p.dir.join("info"),
+        r#"{"clientName":"demo","userName":"corp_secret_user","serverAddress":"localhost:1666"}"#,
+    )
+    .unwrap();
+    let files = p.dir.join("files");
+    fs::write(&files, read(&files).replace("\"binary\"", "\"symlink\"")).unwrap();
+    let linked = link(
+        "../../shared/support/math.h",
+        p.root.join("product/public/alias.h"),
+        false,
+    );
+    for args in [&["--redact"][..], &["--full", "--redact"]] {
+        let v = p.plan(args, true);
+        assert_eq!(v["redacted"], true);
+        assert_eq!(v["mapping"], v["baseline"]["mapping"]);
+        assert_eq!(v["mapping"]["queryScopes"], v["unopenedChanges"]["scope"]);
+        assert_eq!(v["activeRoot"], "<CLIENT_ROOT>");
+        assert_eq!(v["output"]["directory"], v["writeScope"][1]);
+        assert!(
+            v["writeScope"][1]
+                .as_str()
+                .unwrap()
+                .starts_with("<STATE_ROOT>/seg")
+        );
+        assert_eq!(v["workloads"][0]["name"], "wl1");
+        assert_eq!(v["view"], v["baseline"]["client"]["view"]);
+        assert!(
+            v["view"][1]
+                .as_str()
+                .unwrap()
+                .contains("/... //<P4_CLIENT>/")
+        );
+        if args.contains(&"--full") {
+            let m = &v["baseline"];
+            let raw = p.plan(&["--full"], true);
+            assert_eq!(m["haveHash"], raw["baseline"]["haveHash"]);
+            let path = &m["uncheckedRestoredSymlinks"][0];
+            assert!(path.as_str().unwrap().ends_with(".bin"));
+            assert!(
+                m["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["workspaceRel"] == *path && f["fileType"] == "symlink")
+            );
+            if linked {
+                let (key, target) = m["symlinks"].as_object().unwrap().iter().next().unwrap();
+                assert!(key.ends_with(".h"));
+                assert!(target.as_str().unwrap().starts_with(&format!(
+                    "../../{}/",
+                    v["externalInputs"][0].as_str().unwrap()
+                )));
+            }
+        }
+    }
+    if linked {
+        assert!(link(
+            "../../corp_secret_dir/alias.h",
+            p.root.join("product/secret"),
+            false
+        ));
+        let v = p.plan(&["--full", "--redact"], false);
+        assert_eq!(v["diagnostics"][0]["code"], "external_link");
+        assert!(
+            v["diagnostics"][0]["details"]["items"][0]["linkTarget"]
+                .as_str()
+                .unwrap()
+                .starts_with("../../seg")
+        );
+    }
+    p.mapping(&["&..."]);
+    let v = p.plan(&["--redact"], false);
+    assert_eq!(v["diagnostics"][0]["code"], "p4_unsupported_view");
+    p.config = p.config.replace("file-equal", "custom");
+    let v = p.plan(&["--redact"], false);
+    assert_eq!(v["diagnostics"][0]["field"], "workloads.wl1.comparator");
+    assert_eq!(
+        v["diagnostics"][1]["field"],
+        "workloads.wl1.comparator_version"
+    );
+    p.config = "corp_secret_toml = [".into();
+    p.plan(&["--redact"], false);
+    let cmd = p.cmd("plan", &["--redact", "--format", "json"]);
+    fs::remove_file(p.dir.join("cfg.toml")).unwrap();
+    let out = p.execute(cmd);
+    assert!(!out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["redacted"],
+        true
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cfg.toml"));
 }

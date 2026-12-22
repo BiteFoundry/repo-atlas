@@ -754,16 +754,45 @@ pub fn resolve_vcs(cli: VcsArg, vcs: Option<&Vcs>, git: bool, p4: bool) -> Resul
     ensure!(p4, "P4 client not found: select a client or use prepared");
     ensure!(
         !git || cli == VcsArg::P4,
-        "ambiguous Git + P4: specify --vcs p4"
+        ConfigDiagnostic {
+            code: Some("vcs_ambiguous".into()),
+            ..ConfigDiagnostic::invalid("--vcs", "ambiguous Git + P4: specify --vcs p4")
+        }
     );
     Ok(ResolvedVcs::Have)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConfigDiagnostic {
     pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub fix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
+
+impl ConfigDiagnostic {
+    pub(crate) fn invalid(field: &str, fix: &str) -> Self {
+        Self {
+            field: field.into(),
+            code: Some("config_invalid".into()),
+            reason: Some("invalid configuration".into()),
+            fix: fix.into(),
+            details: None,
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.field, self.fix)
+    }
+}
+impl std::error::Error for ConfigDiagnostic {}
 
 // Resolve existing ancestors too when the output directory has yet to be created.
 pub(crate) fn normalized(path: &Path) -> Result<PathBuf> {
@@ -793,10 +822,7 @@ impl ConfigV2 {
         let mut errors = Vec::new();
         let mut require = |ok: bool, field: &str, fix: &str| {
             if !ok {
-                errors.push(ConfigDiagnostic {
-                    field: field.into(),
-                    fix: fix.into(),
-                });
+                errors.push(ConfigDiagnostic::invalid(field, fix));
             }
         };
         require(self.version == 2, "version", "set version = 2");
