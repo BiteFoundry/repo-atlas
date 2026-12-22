@@ -189,7 +189,10 @@ fn write_pretty(
 }
 
 /// A graph diff can be as large as the input. Keep only a buffer of its formatted bytes.
-pub(super) fn write_pretty_line(writer: impl Write, value: &Value) -> std::io::Result<()> {
+pub(super) fn write_pretty_line(
+    writer: impl Write,
+    value: &impl serde::Serialize,
+) -> std::io::Result<()> {
     let mut out = BufWriter::with_capacity(128 * 1024, writer);
     write_pretty(&mut out, value)?;
     out.write_all(b"\n")?;

@@ -36,7 +36,7 @@ pub use diff::{
     SelectedTest, SkippedTest, Verdict, changes,
 };
 pub use graph::{Graph, Ids, Nearest, Node, Reach, Step, Toward};
-pub use graph_diff::{GraphDiffOptions, extract_signature, graph_diff};
+pub use graph_diff::{GraphDiff, GraphDiffOptions, compare_graphs, extract_signature, graph_diff};
 pub use hotspots::{
     HotspotFactor, HotspotOptions, HotspotRow, HotspotSort, HotspotWeights, HotspotsResult,
     StaticMetrics, StaticMetricsIndex, compute_static_metrics, hotspots,

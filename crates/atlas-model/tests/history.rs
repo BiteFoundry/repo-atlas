@@ -85,6 +85,7 @@ fn deferred_removal_matches_step_by_step() {
         step.apply(c);
         assert_eq!(h.snapshot(i + 1), step, "commit {}", c.sha);
     }
+    assert_eq!(History::new(&atlas).into_last(), step);
     let last = h.snapshot(h.len() - 1);
     let into: Vec<&str> = last
         .edges

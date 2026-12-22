@@ -3,7 +3,7 @@
 
 use crate::{Failure, Format, read_atlas};
 use anyhow::{Context, bail};
-use atlas_engine::{AtlasDelta, DeltaApplyOutcome, GraphDiffOptions, apply_delta, graph_diff};
+use atlas_engine::{AtlasDelta, DeltaApplyOutcome, GraphDiffOptions, apply_delta, compare_graphs};
 use atlas_model::Atlas;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -120,15 +120,17 @@ pub(crate) fn run(
         }
         None => crate::read_graph_pair(base, head.context("head 파일이나 --delta가 필요")?)?,
     };
-    let d = graph_diff(&base, &head, &o);
-    // The diff owns its records. Release the decoded inputs before formatting it.
-    drop((base, head));
+    // The report borrows its records from the inputs and is written straight from them.
+    let d = compare_graphs(&base, &head, &o);
     match format {
-        Format::Text => stdout.write_all(text(&d).as_bytes()),
+        Format::Text => {
+            let d = serde_json::to_value(&d).context("비교 결과")?;
+            stdout.write_all(text(&d).as_bytes())
+        }
         Format::Json => crate::write_pretty_line(stdout, &d),
     }
     .context("출력 실패")?;
-    if d["refactorCheck"]["ok"] == false {
+    if d.refactor_failed() {
         return Err(Failure::Data);
     }
     Ok(())
@@ -137,6 +139,7 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atlas_engine::graph_diff;
     use serde_json::json;
 
     /// An atlas file of functions f, a, b (and `extra`) with the edges `(from, to)`.

@@ -3,9 +3,10 @@
 //! calls changed. Each atlas is read at its last snapshot. Nothing here does I/O.
 
 use atlas_model::fx::{FxHashMap, FxHashSet};
-use atlas_model::schema::{Atlas, Edge, Function};
+use atlas_model::schema::{Atlas, CallSite, Confidence, Edge, EdgeKind, Function, SnapshotMeta};
 use atlas_model::{History, Snapshot};
-use serde_json::{Value, json};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,9 +33,176 @@ pub fn extract_signature(code: &str) -> String {
     head.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn last(atlas: &Atlas) -> Snapshot<'_> {
-    let h = History::new(atlas);
-    h.snapshot(h.len() - 1)
+/// What [`compare_graphs`] found, ready to be written: the records stay in the two atlases, so a
+/// line of the report costs a word or two until it is serialized. Fields are in the order of the JSON.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphDiff<'a> {
+    base: Side<'a>,
+    head: Side<'a>,
+    common_file_count: usize,
+    edge_metadata_changed: usize,
+    functions: FunctionLists<'a>,
+    edges: EdgeLists<'a>,
+    commands: CommandLists<'a>,
+    has_sem_hash: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refactor_check: Option<RefactorCheck<'a>>,
+}
+
+impl GraphDiff<'_> {
+    /// Whether the refactoring check ran and found a violation.
+    pub fn refactor_failed(&self) -> bool {
+        self.refactor_check.as_ref().is_some_and(|c| !c.ok)
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Side<'a> {
+    snapshot: &'a Option<SnapshotMeta>,
+    commit: &'a str,
+    function_count: usize,
+    edge_count: usize,
+    file_count: usize,
+    crates: Vec<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FunctionLists<'a> {
+    added: Vec<FunctionLine<'a>>,
+    removed: Vec<FunctionLine<'a>>,
+    body_changed: Vec<FunctionLine<'a>>,
+    semantic_only: Vec<FunctionLine<'a>>,
+    #[serde(flatten)]
+    hashed: Option<HashLists<'a>>,
+}
+
+/// The lists that need `semHash` on both sides.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HashLists<'a> {
+    sem_changed: Vec<FunctionLine<'a>>,
+    dep_changed: Vec<FunctionLine<'a>>,
+    cosmetic_only: Vec<FunctionLine<'a>>,
+}
+
+#[derive(Debug)]
+struct FunctionLine<'a> {
+    function: &'a Function,
+    variants: usize,
+}
+
+impl Serialize for FunctionLine<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Fields<'a> {
+            id: &'a str,
+            name: &'a str,
+            file: &'a str,
+            line: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            variants: Option<usize>,
+        }
+        let f = self.function;
+        Fields {
+            id: &f.id,
+            name: &f.name,
+            file: &f.file,
+            line: f.line,
+            variants: (self.variants > 1).then_some(self.variants),
+        }
+        .serialize(s)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct EdgeLists<'a> {
+    added: Vec<EdgeLine<'a>>,
+    removed: Vec<EdgeLine<'a>>,
+}
+
+/// An edge as the report lists it: the record without its `cond` and `ctx`.
+#[derive(Debug)]
+struct EdgeLine<'a>(&'a Edge);
+
+impl Serialize for EdgeLine<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Fields<'a> {
+            from: &'a str,
+            to: &'a str,
+            kind: EdgeKind,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            via: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            conf: Option<Confidence>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sites: Option<&'a [CallSite]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            candidates: Option<u32>,
+        }
+        // Every field by name: a new one has to be listed here or left out on purpose.
+        let Edge {
+            from,
+            to,
+            kind,
+            cond: _,
+            via,
+            conf,
+            ctx: _,
+            sites,
+            candidates,
+        } = self.0;
+        Fields {
+            from,
+            to,
+            kind: *kind,
+            via: via.as_deref(),
+            conf: *conf,
+            sites: sites.as_deref(),
+            candidates: *candidates,
+        }
+        .serialize(s)
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandLists<'a> {
+    added: Vec<&'a str>,
+    removed: Vec<&'a str>,
+    reachability_changed: Vec<ReachChange<'a>>,
+}
+
+/// A command of both sides whose reach differs, with the first few functions of each difference.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReachChange<'a> {
+    command: &'a str,
+    added_count: usize,
+    removed_count: usize,
+    added: Vec<&'a str>,
+    removed: Vec<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct RefactorCheck<'a> {
+    checked: &'static str,
+    ok: bool,
+    violations: Vec<Violation<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Violation<'a> {
+    Reach {
+        from: &'a str,
+        to: &'a str,
+        only: &'static str,
+    },
+    Command(ReachChange<'a>),
 }
 
 /// Edges are already ordered by source. Each node's successors occupy a single slice.
@@ -250,7 +418,7 @@ fn number_graphs<'a>(
     }
 }
 
-impl Numbered<'_> {
+impl<'a> Numbered<'a> {
     // per command of both sides: what its reach gained and lost, over the edges of adj and the
     // nodes keep passes
     fn reach_changes(
@@ -258,15 +426,15 @@ impl Numbered<'_> {
         ba: &Adjacent,
         ha: &Adjacent,
         keep: &dyn Fn(&usize) -> bool,
-    ) -> Vec<Value> {
+    ) -> Vec<ReachChange<'a>> {
         let (bc, hc, ids) = (&self.base_commands, &self.head_commands, &self.ids);
         let mut out = Vec::new();
         // Each bit records a visit on one side. Reset only the nodes reached by this command.
         let mut seen = vec![0u8; ids.len()];
         let mut visited = Vec::new();
         let (mut added, mut removed) = (Vec::new(), Vec::new());
-        for (c, &br) in bc {
-            let Some(&hr) = hc.get(c) else { continue };
+        for (&command, &br) in bc {
+            let Some(&hr) = hc.get(command) else { continue };
             for (adj, root, bit) in [(ba, br, 1), (ha, hr, 2)] {
                 let mut visit = |v: usize| {
                     if seen[v] == 0 {
@@ -298,16 +466,19 @@ impl Numbered<'_> {
                 first.iter().map(|&n| ids[n]).collect::<Vec<_>>()
             };
             if !added.is_empty() || !removed.is_empty() {
-                out.push(json!({
-                    "command": c, "addedCount": added.len(), "removedCount": removed.len(),
-                    "added": sample(&mut added), "removed": sample(&mut removed),
-                }));
+                out.push(ReachChange {
+                    command,
+                    added_count: added.len(),
+                    removed_count: removed.len(),
+                    added: sample(&mut added),
+                    removed: sample(&mut removed),
+                });
             }
         }
         out
     }
 
-    fn refactor_check(&self, matches: &Matches) -> Value {
+    fn refactor_check(&self, matches: &Matches) -> RefactorCheck<'a> {
         let ids = &self.ids;
         let of_base = &matches.of_base;
         let (nb, nh) = (of_base.len(), matches.of_head.len());
@@ -324,22 +495,27 @@ impl Numbered<'_> {
             let now: BTreeSet<usize> = ha.reach(u, new).into_iter().filter(kept).collect();
             for v in was.symmetric_difference(&now) {
                 let only = if was.contains(v) { "base" } else { "head" };
-                violations.push(json!({"from": ids[u], "to": ids[*v], "only": only}));
+                violations.push(Violation::Reach {
+                    from: ids[u],
+                    to: ids[*v],
+                    only,
+                });
             }
         }
-        violations.extend(self.reach_changes(&ba, &ha, &kept));
-        json!({
-            "checked": "call-graph (direct edges)",
-            "ok": violations.is_empty(),
-            "violations": violations,
-        })
+        let commands = self.reach_changes(&ba, &ha, &kept);
+        violations.extend(commands.into_iter().map(Violation::Command));
+        RefactorCheck {
+            checked: "call-graph (direct edges)",
+            ok: violations.is_empty(),
+            violations,
+        }
     }
 }
 
 #[derive(Default)]
 struct EdgeDiff<'a> {
-    added: Vec<&'a Edge>,
-    removed: Vec<&'a Edge>,
+    added: Vec<EdgeLine<'a>>,
+    removed: Vec<EdgeLine<'a>>,
     metadata_changed: usize,
     touched: Vec<bool>,
 }
@@ -366,13 +542,13 @@ fn edges_only<'a>(
             Ordering::Less => {
                 let (u, v, e) = base[0];
                 base = &base[1..];
-                diff.removed.push(e);
+                diff.removed.push(EdgeLine(e));
                 (u, v, e.conf.is_none())
             }
             Ordering::Greater => {
                 let (u, v, e) = head[0];
                 head = &head[1..];
-                diff.added.push(e);
+                diff.added.push(EdgeLine(e));
                 (u, v, e.conf.is_none())
             }
             Ordering::Equal => {
@@ -394,23 +570,6 @@ fn edges_only<'a>(
     diff
 }
 
-fn edge_list(edges: Vec<&Edge>) -> Value {
-    Value::Array(
-        edges
-            .into_iter()
-            .map(|e| {
-                let mut v = json!(e);
-                if e.cond.is_some() || e.ctx.is_some() {
-                    let obj = v.as_object_mut().expect("an edge");
-                    obj.shift_remove("cond");
-                    obj.shift_remove("ctx");
-                }
-                v
-            })
-            .collect(),
-    )
-}
-
 /// `head` against `base`. Functions are matched by `renames`, then by (symbol or id, file, crate),
 /// then by (symbol, file); several records of one key (build variants) pair in line order. An edge is its (from, to, kind);
 /// a change of `conf`, `via` or `ctx` alone is only counted. `semanticOnly` lists the functions with
@@ -424,127 +583,120 @@ fn edge_list(edges: Vec<&Edge>) -> Value {
 /// With `expect_refactor`, `refactorCheck` says whether every matched function reaches the same
 /// matched functions over direct edges once the paths through removed (base) or added (head)
 /// functions are contracted, and whether each command still reaches the same matched functions.
-pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) -> Value {
-    let (b, h) = (last(base), last(head));
-    let bf: Vec<&Function> = b.functions.values().copied().collect();
-    let hf: Vec<&Function> = h.functions.values().copied().collect();
-    let (nb, nh) = (bf.len(), hf.len());
+pub fn graph_diff(base: &Atlas, head: &Atlas, o: &GraphDiffOptions) -> Value {
+    serde_json::to_value(compare_graphs(base, head, o)).expect("a report is plain JSON")
+}
+
+/// [`graph_diff`] before it is made into JSON, for a caller that writes it out once.
+pub fn compare_graphs<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) -> GraphDiff<'a> {
+    let (b, h) = (
+        History::new(base).into_last(),
+        History::new(head).into_last(),
+    );
+    let bf: Vec<&'a Function> = b.functions.values().copied().collect();
+    let hf: Vec<&'a Function> = h.functions.values().copied().collect();
 
     let matches = match_functions(&bf, &hf, o);
-    let Matches {
-        of_base,
-        of_head,
-        b_variants,
-        h_variants,
-    } = &matches;
-    let graph = number_graphs(&b, &h, &bf, &hf, of_head);
-    let (be, he) = (&graph.base_edges, &graph.head_edges);
-    let (bc, hc) = (&graph.base_commands, &graph.head_commands);
-    let changes = edges_only(be, he, graph.ids.len());
-    let gone = |n: usize| n < nb && of_base[n].is_none();
+    let graph = number_graphs(&b, &h, &bf, &hf, &matches.of_head);
+    let changes = edges_only(&graph.base_edges, &graph.head_edges, graph.ids.len());
 
-    let function = |f: &Function, variants: usize| {
-        let mut fields = serde_json::Map::with_capacity(4 + usize::from(variants > 1));
-        fields.insert("id".into(), Value::from(f.id.as_str()));
-        fields.insert("name".into(), Value::from(f.name.as_str()));
-        fields.insert("file".into(), Value::from(f.file.as_str()));
-        fields.insert("line".into(), Value::from(f.line));
-        if variants > 1 {
-            fields.insert("variants".into(), Value::from(variants));
-        }
-        Value::Object(fields)
-    };
-    let listed = |keep: &dyn Fn(usize, usize) -> bool| -> Vec<Value> {
-        (matches
-            .pairs()
-            .filter(|&(i, j)| keep(i, j))
-            .map(|(_, j)| function(hf[j], h_variants[j])))
-        .collect()
-    };
     let files = |fs: &[&'a Function]| -> FxHashSet<&'a str> {
         fs.iter().map(|f| f.file.as_str()).collect()
     };
     let (b_files, h_files) = (files(&bf), files(&hf));
-    let header = |a: &Atlas, s: &Snapshot<'_>, functions: usize, files: usize| {
-        json!({
-            "snapshot": a.snapshot,
-            "commit": a.commits().last().map_or(&a.base.commit.sha, |c| &c.sha),
-            "functionCount": functions,
-            "edgeCount": s.edges.values().map(Vec::len).sum::<usize>(),
-            "fileCount": files,
-            "crates": a.crates.iter().map(|c| &c.id).collect::<Vec<_>>(),
-        })
+    let nodes = graph.ids.len();
+    let commands = CommandLists {
+        added: only_in(&graph.head_commands, &graph.base_commands),
+        removed: only_in(&graph.base_commands, &graph.head_commands),
+        reachability_changed: graph.reach_changes(
+            &adjacent(&graph.base_edges, nodes, false),
+            &adjacent(&graph.head_edges, nodes, false),
+            &|_| true,
+        ),
     };
-    let commands = |a: &BTreeMap<&'a str, usize>, b: &BTreeMap<&'a str, usize>| -> Vec<&'a str> {
-        a.keys().filter(|c| !b.contains_key(*c)).copied().collect()
-    };
-    let mut out = json!({
-        "base": header(base, &b, nb, b_files.len()),
-        "head": header(head, &h, nh, h_files.len()),
-        "commonFileCount": b_files.intersection(&h_files).count(),
-        "edgeMetadataChanged": changes.metadata_changed,
-        "functions": {},
-        "edges": {},
-        "commands": {
-            "added": commands(hc, bc),
-            "removed": commands(bc, hc),
+    let functions = function_lists(&bf, &hf, &matches, &changes.touched);
+    GraphDiff {
+        base: side(base, &b, b_files.len()),
+        head: side(head, &h, h_files.len()),
+        common_file_count: b_files.intersection(&h_files).count(),
+        edge_metadata_changed: changes.metadata_changed,
+        has_sem_hash: functions.hashed.is_some(),
+        functions,
+        edges: EdgeLists {
+            added: changes.added,
+            removed: changes.removed,
         },
-    });
-    out["commands"]["reachabilityChanged"] = Value::Array(graph.reach_changes(
-        &adjacent(be, graph.ids.len(), false),
-        &adjacent(he, graph.ids.len(), false),
-        &|_| true,
-    ));
-    let check = o.expect_refactor.then(|| graph.refactor_check(&matches));
-    drop((graph, b, h));
+        commands,
+        refactor_check: o.expect_refactor.then(|| graph.refactor_check(&matches)),
+    }
+}
 
-    // Move the completed records into the report. Interpolating a Vec<Value> into
-    // json! would serialize every object and its nested call sites a second time.
-    let functions = &mut out["functions"];
-    functions["added"] = Value::Array(
-        (0..nh)
-            .filter(|&j| of_head[j].is_none())
-            .map(|j| function(hf[j], h_variants[j]))
-            .collect(),
-    );
-    functions["removed"] = Value::Array(
-        (0..nb)
-            .filter(|&i| gone(i))
-            .map(|i| function(bf[i], b_variants[i]))
-            .collect(),
-    );
-    functions["bodyChanged"] = Value::Array(listed(&|i, j| bf[i].hash != hf[j].hash));
-    functions["semanticOnly"] = Value::Array(listed(&|i, j| {
-        changes.touched[i] && bf[i].hash == hf[j].hash
-    }));
-    out["edges"]["added"] = edge_list(changes.added);
-    out["edges"]["removed"] = edge_list(changes.removed);
+fn side<'a>(a: &'a Atlas, s: &Snapshot<'a>, file_count: usize) -> Side<'a> {
+    Side {
+        snapshot: &a.snapshot,
+        commit: a.commits().last().map_or(&a.base.commit.sha, |c| &c.sha),
+        function_count: s.functions.len(),
+        edge_count: s.edges.values().map(Vec::len).sum(),
+        file_count,
+        crates: a.crates.iter().map(|c| c.id.as_str()).collect(),
+    }
+}
+
+/// The commands of `a` that `b` does not have.
+fn only_in<'a>(a: &BTreeMap<&'a str, usize>, b: &BTreeMap<&'a str, usize>) -> Vec<&'a str> {
+    a.keys().filter(|c| !b.contains_key(*c)).copied().collect()
+}
+
+fn function_lists<'a>(
+    bf: &[&'a Function],
+    hf: &[&'a Function],
+    matches: &Matches,
+    touched: &[bool],
+) -> FunctionLists<'a> {
+    let unmatched = |fs: &[&'a Function], of: &[Option<usize>], variants: &[usize]| {
+        (0..fs.len())
+            .filter(|&i| of[i].is_none())
+            .map(|i| FunctionLine {
+                function: fs[i],
+                variants: variants[i],
+            })
+            .collect()
+    };
+    let listed = |keep: &dyn Fn(&Function, &Function, usize) -> bool| -> Vec<FunctionLine<'a>> {
+        (matches.pairs())
+            .filter(|&(i, j)| keep(bf[i], hf[j], i))
+            .map(|(_, j)| FunctionLine {
+                function: hf[j],
+                variants: matches.h_variants[j],
+            })
+            .collect()
+    };
     let has_sem_hash = matches
         .pairs()
         .any(|(i, j)| bf[i].sem_hash.is_some() && hf[j].sem_hash.is_some());
-    out["hasSemHash"] = json!(has_sem_hash);
-    if has_sem_hash {
-        let sem = |i: usize, j: usize| differs(&bf[i].sem_hash, &hf[j].sem_hash);
-        let dep = |i: usize, j: usize| differs(&bf[i].dep_hash, &hf[j].dep_hash);
-        out["functions"]["semChanged"] = Value::Array(listed(&sem));
-        out["functions"]["depChanged"] = Value::Array(listed(&dep));
-        out["functions"]["cosmeticOnly"] = Value::Array(listed(&|i, j| {
-            bf[i].hash != hf[j].hash
-                && bf[i].sem_hash.is_some()
-                && bf[i].sem_hash == hf[j].sem_hash
-                && !dep(i, j)
-        }));
+    FunctionLists {
+        added: unmatched(hf, &matches.of_head, &matches.h_variants),
+        removed: unmatched(bf, &matches.of_base, &matches.b_variants),
+        body_changed: listed(&|b, h, _| b.hash != h.hash),
+        semantic_only: listed(&|b, h, i| touched[i] && b.hash == h.hash),
+        hashed: has_sem_hash.then(|| HashLists {
+            sem_changed: listed(&|b, h, _| differs(&b.sem_hash, &h.sem_hash)),
+            dep_changed: listed(&|b, h, _| differs(&b.dep_hash, &h.dep_hash)),
+            cosmetic_only: listed(&|b, h, _| {
+                b.hash != h.hash
+                    && b.sem_hash.is_some()
+                    && b.sem_hash == h.sem_hash
+                    && !differs(&b.dep_hash, &h.dep_hash)
+            }),
+        }),
     }
-    if let Some(check) = check {
-        out["refactorCheck"] = check;
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
     /// Functions `(id, line, code)` in src/a.cc of crate app (the symbol is the id up to a `#`), edges
     /// `(from, to, inferred)` and one command per root.
@@ -684,6 +836,29 @@ mod tests {
         assert_eq!(
             d["commands"]["reachabilityChanged"][0]["added"],
             json!(["a"])
+        );
+    }
+
+    #[test]
+    fn a_listed_edge_is_its_record_without_cond_and_ctx() {
+        let base = atlas(&BODIES, &[], &["f"]);
+        let mut head = atlas(&BODIES, &[("f", "a", true)], &["f"]);
+        let mut record = json!({
+            "from": "f", "to": "a", "kind": "dyn", "cond": "x > 0", "via": "macro:CALL",
+            "conf": "inferred", "ctx": [{"from": "p", "to": "q"}],
+            "sites": [{"line": 3, "col": 7, "loopDepth": 1, "cond": "[y]"}], "candidates": 2,
+        });
+        head.base.edges[0] = serde_json::from_value(record.clone()).expect("edge");
+        let o = GraphDiffOptions::default();
+        let fields = record.as_object_mut().expect("object");
+        fields.shift_remove("cond");
+        fields.shift_remove("ctx");
+        let d = graph_diff(&base, &head, &o);
+        assert_eq!(d["edges"]["added"], json!([record]));
+        // written straight from the records, the report has the same bytes
+        assert_eq!(
+            serde_json::to_string(&compare_graphs(&base, &head, &o)).expect("json"),
+            d.to_string()
         );
     }
 
