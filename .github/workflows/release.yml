@@ -220,18 +220,42 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Stage npm packages
-        run: node scripts/stage-npm.mjs --dist dist --out dist-npm --tag "$TAG"
-      - name: Verify staged packages and Linux x64 shim
+        run: node scripts/stage-npm.mjs --dist dist --out dist-npm --tag "$TAG" --pack
+      - name: Verify tarball modes and Linux x64 clean install and upgrade
         run: |
           set -euo pipefail
-          for dir in $(node -p "JSON.parse(require('fs').readFileSync('dist-npm/publish-order.json','utf8')).join(' ')"); do
-            (cd "dist-npm/$dir" && npm pack --dry-run --json > /dev/null)
+          cd dist-npm
+          tarballs=$(node -p "require('./tarballs.json').map(t => [t.dir, t.pkg, t.version, t.file].join(' ')).join('\n')")
+          while read -r dir pkg version file; do
+            echo "$pkg@$version platform=${dir#repo-atlas-} file=$file"
+            tar -tvzf "$file"
+            case "$dir" in
+              repo-atlas-linux-x64) platform="./$file" ;;
+              repo-atlas) meta="./$file"; expected="$version" ;;
+            esac
+          done <<< "$tarballs"
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir "$tmp/package"
+          cat > "$tmp/package/package.json" <<'JSON'
+          {"name":"@bitefoundry/repo-atlas","version":"0.0.0","bin":{"repo-atlas":"old.js","atlas-harness":"old.js"}}
+          JSON
+          printf '#!/usr/bin/env node\nprocess.exit(1)\n' > "$tmp/package/old.js"
+          tar -czf "$tmp/stub.tgz" -C "$tmp" package
+          export NPM_CONFIG_CACHE="$tmp/cache"
+          for scenario in clean upgrade; do
+            echo "Linux x64 npm smoke test ($scenario)"
+            TMP_PREFIX="$tmp/$scenario"
+            export NPM_CONFIG_PREFIX="$TMP_PREFIX"
+            if [ "$scenario" = upgrade ]; then
+              npm install -g --offline "$tmp/stub.tgz"
+            fi
+            npm install -g --offline "$platform" "$meta"
+            "$TMP_PREFIX/bin/repo-atlas" --version | grep -F "$expected"
+            "$TMP_PREFIX/bin/atlas-harness" --version | grep -F "$expected"
+            "$TMP_PREFIX/bin/atlas-harness" --help > /dev/null
           done
-          mkdir -p dist-npm/repo-atlas/node_modules/@bitefoundry
-          cp -r dist-npm/repo-atlas-linux-x64 dist-npm/repo-atlas/node_modules/@bitefoundry/repo-atlas-linux-x64
-          node dist-npm/repo-atlas/bin/repo-atlas.js --version
-          node dist-npm/repo-atlas/bin/atlas-harness.js --help > /dev/null
-          rm -rf dist-npm/repo-atlas/node_modules
       - name: Ensure npm supports Trusted Publishing (>= 11.5.1)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -248,13 +272,14 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
-          for dir in $(node -p "JSON.parse(require('fs').readFileSync('dist-npm/publish-order.json','utf8')).join(' ')"); do
-            pkg=$(node -p "const p=require('./dist-npm/$dir/package.json'); p.name + '@' + p.version")
+          cd dist-npm
+          tarballs=$(node -p "require('./tarballs.json').map(t => t.pkg + '@' + t.version + ' ' + t.file).join('\n')")
+          while read -r pkg file; do
             if npm view "$pkg" version >/dev/null 2>&1; then
               echo "skipping already published $pkg"
             else
               echo "publishing $pkg"
               # Private GitHub repository: OIDC auth works, provenance must be disabled (requires public repo).
-              (cd "dist-npm/$dir" && npm publish --provenance=false --access public)
+              npm publish "./$file" --provenance=false --access public
             fi
-          done
+          done <<< "$tarballs"
