@@ -76,9 +76,10 @@ pub struct FrozenSource {
 }
 
 fn discover(cfg: &ConfigV2, path: &Path, vcs: VcsArg) -> Result<(PathBuf, Option<P4Client>)> {
-    let path = path.canonicalize()?;
+    let connect = |e| baseline::with_mapping(e, None, "connect");
+    let path = path.canonicalize().map_err(|e| connect(e.into()))?;
     let client = if cfg.vcs.baseline == config::Baseline::Have {
-        Some(P4Client::connect(&path).context("P4 client not found")?)
+        Some(P4Client::connect(&path).map_err(connect)?)
     } else {
         None
     };
@@ -87,14 +88,20 @@ fn discover(cfg: &ConfigV2, path: &Path, vcs: VcsArg) -> Result<(PathBuf, Option
         Some(&cfg.vcs),
         path.ancestors().any(|d| d.join(".git").exists()),
         client.is_some(),
-    )?;
+    )
+    .map_err(|e| {
+        e.downcast::<ConfigDiagnostic>()
+            .unwrap_or_else(|e| ConfigDiagnostic::invalid("--vcs", &e.to_string()))
+    })?;
     let root = client
         .as_ref()
         .map(|c| &c.active_root)
         .or(cfg.vcs.prepared_dir.as_ref())
         .context("missing prepared_dir")?
-        .canonicalize()?;
-    if let Some(d) = cfg.diagnostics(&root)?.into_iter().next() {
+        .canonicalize()
+        .map_err(|e| baseline::with_mapping(e.into(), None, "validate_root"))?;
+    let diags = baseline::validate_paths(cfg, &root)?;
+    if let Some(d) = diags.into_iter().next() {
         return Err(d.into());
     }
     Ok((root, client))
@@ -117,16 +124,57 @@ impl From<Error> for PlanFailure {
         let d;
         if let Some(diag) = e.downcast_ref::<ConfigDiagnostic>() {
             d = diag.clone();
-        } else if let Some(err) = e.downcast_ref::<BaselineError>() {
+        } else if let Some(error) = e.downcast_ref::<P4Error>() {
+            return failure.p4(error, None, "connect");
+        } else {
             use BaselineError::*;
+            let unknown = Inspection {
+                stage: "unknown",
+                reason: String::new(),
+                mapping: None,
+            };
+            let err = e.downcast_ref::<BaselineError>().unwrap_or(&unknown);
             let (mapping, field, code, reason, fix, details) = match err {
+                P4LocalPathUnresolved {
+                    field,
+                    reason,
+                    fix,
+                    detail,
+                    mapping,
+                }
+                | P4RecordInvalid {
+                    field,
+                    reason,
+                    fix,
+                    detail,
+                    mapping,
+                } => (
+                    mapping.as_ref(),
+                    *field,
+                    if matches!(err, P4RecordInvalid { .. }) {
+                        "p4_indeterminate"
+                    } else {
+                        "p4_local_path_unresolved"
+                    },
+                    *reason,
+                    *fix,
+                    Some(json!(detail)),
+                ),
+                Inspection { stage, mapping, .. } => (
+                    mapping.as_ref(),
+                    "workspace",
+                    "baseline_inspection_failed",
+                    "baseline inspection failed",
+                    "inspect workspace files and P4 client state",
+                    Some(json!({"stage":stage,"mappingResolved":mapping.is_some()})),
+                ),
                 NoHaveFiles { mapping } => (
                     Some(mapping),
                     "vcs.have",
                     "p4_no_have_files",
                     "mapped P4 scope contains 0 synced (#have) files",
                     "sync target modules in P4 or narrow workspace.source_subdir",
-                    None,
+                    Some(json!({"stage":"collect_have","command":"have","mappingResolved":true})),
                 ),
                 ExternalLinks { report, mapping } => (
                     mapping.as_ref(),
@@ -169,7 +217,11 @@ impl From<Error> for PlanFailure {
                     "retry on a stable client",
                     None,
                 ),
-                P4 { error, mapping } => return failure.p4(error, mapping.clone()),
+                P4 {
+                    error,
+                    mapping,
+                    stage,
+                } => return failure.p4(error, mapping.clone(), stage),
             };
             failure.mapping = mapping.cloned();
             d = ConfigDiagnostic {
@@ -179,13 +231,6 @@ impl From<Error> for PlanFailure {
                 fix: fix.into(),
                 details,
             };
-        } else if let Some(error) = e.downcast_ref::<P4Error>() {
-            return failure.p4(error, None);
-        } else {
-            d = ConfigDiagnostic::invalid(
-                "config",
-                "check the configuration file and workspace paths",
-            );
         }
         failure.diagnostics.push(d);
         failure
@@ -193,7 +238,7 @@ impl From<Error> for PlanFailure {
 }
 
 impl PlanFailure {
-    fn p4(mut self, error: &P4Error, mapping: Option<ScopeMappingSummary>) -> Self {
+    fn p4(mut self, error: &P4Error, mapping: Option<ScopeMappingSummary>, stage: &str) -> Self {
         use P4ErrorKind::*;
         let (code, field, reason) = match error.kind {
             Unmapped => (
@@ -221,7 +266,9 @@ impl PlanFailure {
             code: Some(code.into()),
             reason: Some(reason.into()),
             fix: "check P4 access and client mapping".into(),
-            details: Some(json!({"severity":error.severity,"generic":error.generic})),
+            details: Some(json!({"stage":stage, "command":error.command,
+                "mappingResolved":self.mapping.as_ref().is_some_and(|m|m.status==MappingStatus::Mapped),
+                "severity":error.severity,"generic":error.generic})),
         });
         self
     }
@@ -277,22 +324,21 @@ fn plan_inner(
     full: bool,
     mut display: Option<&mut Redactor>,
 ) -> Result<Value, PlanFailure> {
-    let text = crate::read(file)?;
-    if config::version(&text)? != 2 {
-        return Err(Error::new(ConfigDiagnostic::invalid(
-            "version",
-            "plan requires version = 2",
-        ))
-        .into());
+    let invalid = |field, fix| Error::new(ConfigDiagnostic::invalid(field, fix));
+    let text =
+        crate::read(file).map_err(|_| invalid("config", "supply a readable configuration file"))?;
+    if config::version(&text).ok() != Some(2) {
+        return Err(invalid("version", "set version = 2").into());
     }
-    let cfg = toml::from_str::<ConfigV2>(&text).map_err(Error::from)?;
+    let cfg = toml::from_str::<ConfigV2>(&text)
+        .map_err(|_| invalid("config", "fix TOML syntax and configuration fields"))?;
     // Register aliases before checks that can fail. Only run_plan transforms the output.
     if let Some(r) = display.as_deref_mut() {
         for workload in &cfg.workloads {
             r.id("wl", &workload.name);
         }
     }
-    let mut errors = cfg.diagnostics(path)?;
+    let mut errors = baseline::validate_paths(&cfg, path)?;
     if cfg.vcs.prepared_dir.as_ref().is_some_and(|p| !p.is_dir()) {
         errors.push(ConfigDiagnostic::invalid(
             "vcs.prepared_dir",
@@ -328,7 +374,6 @@ fn plan_inner(
             ..Default::default()
         });
     }
-    let cfg = config::load_v2(&text, path, vcs, None)?;
     let (root, client) = discover(&cfg, path, vcs)?;
     if let Some(r) = display {
         r.roots
