@@ -1,12 +1,12 @@
 //! Version 2 RSI. Candidates work on copies. Only the host can advance current.json.
 use crate::{
     PlanFormat, RunArgs, agent,
-    baseline::{self, Manifest},
+    baseline::{self, BaselineError, Manifest},
     cdb_remap::{self, CandidateIdentity, Coverage, RemapPaths},
-    config::{self, CmdSpec, ConfigV2, OracleV2, Sandbox, VcsArg, WorkloadV2},
+    config::{self, CmdSpec, ConfigDiagnostic, ConfigV2, OracleV2, Sandbox, VcsArg, WorkloadV2},
     context, cpp, export, gate, load_atlas,
     measure::{self, MeasureTimeMetric, WorkloadBench},
-    p4::P4Client,
+    p4::{self, MappingStatus, P4Client, P4Error, P4ErrorKind, ScopeMappingSummary},
     patch::{self, PatchStats, Tree},
     report,
     sandbox::{self, Invocation, Mount, RunOutput, Stage},
@@ -95,9 +95,136 @@ fn discover(cfg: &ConfigV2, path: &Path, vcs: VcsArg) -> Result<(PathBuf, Option
         .context("missing prepared_dir")?
         .canonicalize()?;
     if let Some(d) = cfg.diagnostics(&root)?.into_iter().next() {
-        bail!("{}: {}", d.field, d.fix);
+        return Err(d.into());
     }
     Ok((root, client))
+}
+
+#[derive(Default)]
+struct PlanFailure {
+    mapping: Option<ScopeMappingSummary>,
+    fallback_status: Option<MappingStatus>,
+    diagnostics: Vec<ConfigDiagnostic>,
+    stderr: String,
+}
+
+impl From<Error> for PlanFailure {
+    fn from(e: Error) -> Self {
+        let mut failure = Self {
+            stderr: format!("{e:#}"),
+            ..Default::default()
+        };
+        let d;
+        if let Some(diag) = e.downcast_ref::<ConfigDiagnostic>() {
+            d = diag.clone();
+        } else if let Some(err) = e.downcast_ref::<BaselineError>() {
+            use BaselineError::*;
+            let (mapping, field, code, reason, fix, details) = match err {
+                NoHaveFiles { mapping } => (
+                    Some(mapping),
+                    "vcs.have",
+                    "p4_no_have_files",
+                    "mapped P4 scope contains 0 synced (#have) files",
+                    "sync target modules in P4 or narrow workspace.source_subdir",
+                    None,
+                ),
+                ExternalLinks { report, mapping } => (
+                    mapping.as_ref(),
+                    "workspace.external_inputs",
+                    "external_link",
+                    "invalid workspace links",
+                    "remove unsafe links or declare supported inputs",
+                    Some(json!(report)),
+                ),
+                UnopenedChanges {
+                    action,
+                    path,
+                    shelves_detected,
+                    mapping,
+                } => (
+                    mapping.as_ref(),
+                    "vcs.unopened_changes",
+                    "unopened_changes",
+                    "unopened changes detected",
+                    "review changes or select restore-have",
+                    Some(json!({"action":action,"path":path,"shelvesDetected":shelves_detected})),
+                ),
+                UnsupportedFileType {
+                    file_type,
+                    path,
+                    mapping,
+                } => (
+                    mapping.as_ref(),
+                    "vcs.view",
+                    "unsupported_p4_type",
+                    "unsupported P4 file type",
+                    "exclude unsupported files",
+                    Some(json!({"fileType":file_type,"path":path})),
+                ),
+                Drift { mapping, .. } => (
+                    mapping.as_ref(),
+                    "workspace",
+                    "baseline_drift",
+                    "client changed during inspection",
+                    "retry on a stable client",
+                    None,
+                ),
+                P4 { error, mapping } => return failure.p4(error, mapping.clone()),
+            };
+            failure.mapping = mapping.cloned();
+            d = ConfigDiagnostic {
+                field: field.into(),
+                code: Some(code.into()),
+                reason: Some(reason.into()),
+                fix: fix.into(),
+                details,
+            };
+        } else if let Some(error) = e.downcast_ref::<P4Error>() {
+            return failure.p4(error, None);
+        } else {
+            d = ConfigDiagnostic::invalid(
+                "config",
+                "check the configuration file and workspace paths",
+            );
+        }
+        failure.diagnostics.push(d);
+        failure
+    }
+}
+
+impl PlanFailure {
+    fn p4(mut self, error: &P4Error, mapping: Option<ScopeMappingSummary>) -> Self {
+        use P4ErrorKind::*;
+        let (code, field, reason) = match error.kind {
+            Unmapped => (
+                "p4_unmapped",
+                "vcs.view",
+                "scope is outside the client view",
+            ),
+            Permission => ("p4_permission", "vcs.p4", "P4 permission denied"),
+            ConnectionOrAuth => (
+                "p4_connection",
+                "vcs.p4",
+                "P4 connection or authentication failed",
+            ),
+            UnsupportedView => ("p4_unsupported_view", "vcs.view", "unsupported P4 view"),
+            Indeterminate => ("p4_indeterminate", "vcs.p4", "cannot determine P4 state"),
+        };
+        self.mapping = mapping;
+        self.fallback_status = Some(if error.kind == Unmapped {
+            MappingStatus::Unmapped
+        } else {
+            MappingStatus::Indeterminate
+        });
+        self.diagnostics.push(ConfigDiagnostic {
+            field: field.into(),
+            code: Some(code.into()),
+            reason: Some(reason.into()),
+            fix: "check P4 access and client mapping".into(),
+            details: Some(json!({"severity":error.severity,"generic":error.generic})),
+        });
+        self
+    }
 }
 
 pub(crate) fn run_plan(
@@ -106,94 +233,118 @@ pub(crate) fn run_plan(
     vcs: VcsArg,
     format: PlanFormat,
     full: bool,
+    redact: bool,
 ) -> Result<()> {
-    let text = crate::read(file)?;
-    let show = |v: Value| -> Result<()> {
-        match format {
-            PlanFormat::Json => println!("{}", serde_json::to_string_pretty(&v)?),
-            PlanFormat::Text => {
-                for (k, x) in v.as_object().unwrap() {
-                    println!("{k} = {x}");
-                }
-            }
+    let mut display = redact.then(Redactor::default);
+    let (mut v, mut stderr) = match plan_inner(path, file, vcs, full, display.as_mut()) {
+        Ok(plan) => (plan, None),
+        Err(f) => {
+            let mapping = f.mapping.map(|m| json!(m)).unwrap_or_else(
+                || json!({"status":f.fallback_status.unwrap_or(MappingStatus::Indeterminate)}),
+            );
+            (
+                json!({"diagnostics":f.diagnostics,"mapping":mapping}),
+                Some(f.stderr),
+            )
         }
-        Ok(())
     };
-    let mut errors = Vec::new();
-    match config::version(&text) {
-        Ok(2) => {}
-        Ok(other) => {
-            errors.push(config::ConfigDiagnostic {
-                field: "version".into(),
-                fix: format!("plan requires version = 2 (found {other})"),
-            });
-            show(json!({"diagnostics":errors}))?;
-            bail!("plan requires version = 2");
-        }
-        Err(e) => {
-            errors.push(config::ConfigDiagnostic {
-                field: "config".into(),
-                fix: format!("correct TOML: {e:#}"),
-            });
-            show(json!({"diagnostics":errors}))?;
-            return Err(e);
+    if let Some(mut display) = display {
+        display.apply(&mut v);
+        if let Some(msg) = &mut stderr {
+            let d = &v["diagnostics"][0];
+            let field = |k: &str| d[k].as_str().unwrap_or_default();
+            *msg = format!("{} {}: {}", field("code"), field("field"), field("reason"));
         }
     }
-    match toml::from_str::<ConfigV2>(&text) {
-        Ok(cfg) => {
-            errors.extend(cfg.diagnostics(path)?);
-            if let Some(p) = &cfg.vcs.prepared_dir
-                && !p.is_dir()
-            {
-                errors.push(config::ConfigDiagnostic {
-                    field: "vcs.prepared_dir".into(),
-                    fix: "select an existing prepared directory".into(),
-                });
-            }
-            if cfg.cpp.cdb_cmd.is_none()
-                && cfg
-                    .cpp
-                    .compile_commands
-                    .as_ref()
-                    .is_some_and(|p| !p.is_file())
-            {
-                errors.push(config::ConfigDiagnostic {
-                    field: "cpp.compile_commands".into(),
-                    fix: "supply an existing file or cpp.cdb_cmd".into(),
-                });
+    match format {
+        PlanFormat::Json => println!("{}", serde_json::to_string_pretty(&v)?),
+        PlanFormat::Text => {
+            for (k, x) in v.as_object().unwrap() {
+                println!("{k} = {x}");
             }
         }
-        Err(e) => errors.push(config::ConfigDiagnostic {
-            field: "config".into(),
-            fix: format!("correct TOML: {e}"),
-        }),
+    }
+    if let Some(msg) = stderr {
+        bail!("{msg}")
+    }
+    Ok(())
+}
+
+fn plan_inner(
+    path: &Path,
+    file: &Path,
+    vcs: VcsArg,
+    full: bool,
+    mut display: Option<&mut Redactor>,
+) -> Result<Value, PlanFailure> {
+    let text = crate::read(file)?;
+    if config::version(&text)? != 2 {
+        return Err(Error::new(ConfigDiagnostic::invalid(
+            "version",
+            "plan requires version = 2",
+        ))
+        .into());
+    }
+    let cfg = toml::from_str::<ConfigV2>(&text).map_err(Error::from)?;
+    // Register aliases before checks that can fail. Only run_plan transforms the output.
+    if let Some(r) = display.as_deref_mut() {
+        for workload in &cfg.workloads {
+            r.id("wl", &workload.name);
+        }
+    }
+    let mut errors = cfg.diagnostics(path)?;
+    if cfg.vcs.prepared_dir.as_ref().is_some_and(|p| !p.is_dir()) {
+        errors.push(ConfigDiagnostic::invalid(
+            "vcs.prepared_dir",
+            "select an existing prepared directory",
+        ));
+    }
+    if cfg.cpp.cdb_cmd.is_none()
+        && cfg
+            .cpp
+            .compile_commands
+            .as_ref()
+            .is_some_and(|p| !p.is_file())
+    {
+        errors.push(ConfigDiagnostic::invalid(
+            "cpp.compile_commands",
+            "supply an existing file or cpp.cdb_cmd",
+        ));
     }
     if vcs == VcsArg::Git {
-        errors.push(config::ConfigDiagnostic {
-            field: "--vcs".into(),
-            fix: "use auto or p4 for version = 2".into(),
-        });
+        errors.push(ConfigDiagnostic::invalid(
+            "--vcs",
+            "use auto or p4 for version = 2",
+        ));
     }
     if !errors.is_empty() {
-        show(json!({"diagnostics":errors}))?;
-        bail!("invalid configuration");
+        return Err(PlanFailure {
+            stderr: errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            diagnostics: errors,
+            ..Default::default()
+        });
     }
     let cfg = config::load_v2(&text, path, vcs, None)?;
-    let (root, client) = match discover(&cfg, path, vcs) {
-        Ok(v) => v,
-        Err(e) => {
-            show(
-                json!({"diagnostics":[config::ConfigDiagnostic{field:"workspace".into(),fix:format!("{e:#}")}]}),
-            )?;
-            return Err(e);
-        }
-    };
+    let (root, client) = discover(&cfg, path, vcs)?;
+    if let Some(r) = display {
+        r.roots
+            .push((p4::slash(&string(&root)), "<CLIENT_ROOT>".into()));
+    }
     let m = baseline::inspect(&cfg, client.as_ref(), full)?;
     let resolved_output = cfg
         .output
         .directory
         .replace("{state}", &string(&cfg.workspace.state_root));
-    show(json!({
+    let scope = m.mapping.as_ref().map_or_else(
+        || json!(cfg.workspace.source_subdir),
+        |m| json!(m.query_scopes),
+    );
+    Ok(json!({
+        "mapping":m.mapping,"workloads":cfg.workloads.iter().map(|w|json!({"name":w.name})).collect::<Vec<_>>(),
         "activeRoot":root,"analysisRoot":root.join(&cfg.workspace.source_subdir),
         "buildRoot":cfg.execution.cwd,"view":client.as_ref().map(|c|&c.view),
         "editable":cfg.workspace.editable,"readonly":m.effective_readonly,
@@ -208,10 +359,218 @@ pub(crate) fn run_plan(
         "writeScope":[cfg.workspace.state_root, resolved_output],
         // Fast plans verify the client and view. Only a full scan verifies baseline revisions.
         "sandbox":cfg.execution.sandbox,"p4Verified":client.is_some(),
-        "unopenedChanges":{"status":if full{"checked"}else{"unknown"},"scope":cfg.workspace.source_subdir,
+        "unopenedChanges":{"status":if full{"checked"}else{"unknown"},"scope":scope,
             "cost":"--full scans have, files, fstat and reconcile -n for the analysis tree","hash":m.reconcile_hash},
         "baseline":m,"rsi":cfg.rsi,"output":cfg.output,"diagnostics":errors
     }))
+}
+
+// Transform only the presentation copy. Keep independent namespaces for unrelated identities.
+#[derive(Default)]
+struct Redactor {
+    roots: Vec<(String, String)>,
+    ids: BTreeMap<&'static str, BTreeMap<String, usize>>,
+}
+impl Redactor {
+    fn apply(&mut self, plan: &mut Value) {
+        if let Some(paths) = plan["writeScope"].as_array() {
+            let state = p4::slash(paths[0].as_str().unwrap());
+            let output = p4::slash(paths[1].as_str().unwrap());
+            self.roots.push((state.clone(), "<STATE_ROOT>".into()));
+            if !baseline::matches_path_prefix(&output, &state) {
+                self.roots.push((output.clone(), "<OUTPUT_DIR>".into()));
+            }
+            plan["output"]["directory"] = json!(output);
+        }
+        self.visit("", plan);
+        plan["redacted"] = json!(true);
+    }
+    fn id(&mut self, kind: &'static str, s: &str) -> String {
+        let map = self.ids.entry(kind).or_default();
+        let next = map.len() + 1;
+        format!("{kind}{}", map.entry(s.into()).or_insert(next))
+    }
+    fn segment(&mut self, s: &str) -> String {
+        if matches!(s, "" | "." | ".." | "...") {
+            return s.into();
+        }
+        let ext = Path::new(s)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        let suffix = match ext.to_ascii_lowercase().as_str() {
+            "h" | "hpp" | "hh" | "c" | "cc" | "cpp" | "cxx" | "inl" | "json" | "toml" | "rsp"
+            | "sh" | "exe" | "dll" | "so" | "bat" | "cmd" | "py" | "txt" | "bin" | "xml" | "a"
+            | "lib" | "o" | "obj" | "md" | "tmp" => &s[s.len() - ext.len() - 1..],
+            _ => "",
+        };
+        format!("{}{suffix}", self.id("seg", &s[..s.len() - suffix.len()]))
+    }
+    fn relative(&mut self, path: &str) -> String {
+        path.split('/')
+            .map(|s| self.segment(s))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+    fn path(&mut self, s: &str) -> String {
+        let path = p4::slash(s);
+        for (root, alias) in &self.roots {
+            if baseline::matches_path_prefix(&path, root) {
+                let rel = &path[root.trim_end_matches('/').len()..];
+                return format!("{}{}", alias.clone(), self.relative(rel));
+            }
+        }
+        // Treat a UNC share, drive or Unix filesystem root as one external anchor.
+        let n = if path.starts_with("//") {
+            4
+        } else if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+            1
+        } else {
+            0
+        };
+        if n == 0 {
+            return self.relative(&path);
+        }
+        let i = path
+            .match_indices('/')
+            .nth(n - 1)
+            .map_or(path.len(), |(i, _)| i);
+        format!(
+            "<{}>{}",
+            self.id("EXT_ROOT_", &path[..i]),
+            self.relative(&path[i..])
+        )
+    }
+    fn p4_path(&mut self, s: &str, client: bool) -> String {
+        let rest = s.trim_start_matches(['+', '-', '&']);
+        let sign = &s[..s.len() - rest.len()];
+        let (name, tail) = rest
+            .trim_start_matches('/')
+            .split_once('/')
+            .unwrap_or((rest, ""));
+        let root = if client {
+            "<P4_CLIENT>".into()
+        } else {
+            format!("<{}>", self.id("DEPOT_", name))
+        };
+        format!(
+            "{sign}//{root}/{}",
+            self.relative(&p4::unescape_p4_depot(tail))
+        )
+    }
+    fn arg(&mut self, s: &str) -> String {
+        let prefix = if let Some((flag, _)) = s.split_once('=')
+            && flag.starts_with("--")
+            && flag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            &s[..=flag.len()]
+        } else {
+            ["-I", "/I", "@"]
+                .into_iter()
+                .find(|p| s.starts_with(p))
+                .unwrap_or("")
+        };
+        let arg = &s[prefix.len()..];
+        let quote = if arg.starts_with('"') && arg.ends_with('"') {
+            "\""
+        } else {
+            ""
+        };
+        let value = arg.trim_matches('"');
+        let path = if let Some((var, tail)) = value.split_once('}')
+            && matches!(
+                var,
+                "{workspace"
+                    | "{gen_dir"
+                    | "{tmp"
+                    | "{reports"
+                    | "{cdb_out"
+                    | "{expected"
+                    | "{actual"
+                    | "{build_dir"
+                    | "{bin"
+                    | "{before_bin"
+                    | "{after_bin"
+                    | "{test_report"
+                    | "{workload_argv_json"
+                    | "{out"
+                    | "{workload"
+                    | "{measure_out"
+                    | "{corpus"
+                    | "{cdb"
+                    | "{state"
+                    | "{profile_bin"
+                    | "{profile_out"
+            ) {
+            format!("{var}}}{}", self.relative(&p4::slash(tail)))
+        } else {
+            self.path(value)
+        };
+        format!("{prefix}{quote}{path}{quote}")
+    }
+    fn visit(&mut self, key: &str, v: &mut Value) {
+        match v {
+            // RSI consists exclusively of numeric limits and enums (including scope).
+            Value::Object(_) if key == "rsi" => (),
+            Value::Object(map) if key == "symlinks" => {
+                for (path, target) in std::mem::take(map) {
+                    map.insert(self.path(&path), json!(self.path(target.as_str().unwrap())));
+                }
+            }
+            Value::Object(map) => {
+                for (k, x) in map {
+                    self.visit(k, x);
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    self.visit(key, x);
+                }
+            }
+            Value::String(s) => {
+                *s = match key {
+                    "userName" => "<P4_USER>".into(),
+                    "clientName" => "<P4_CLIENT>".into(),
+                    "serverAddress" => "<P4_SERVER>".into(),
+                    "view" => p4::split_view_line(s)
+                        .map(|(l, r)| {
+                            format!("{} {}", self.p4_path(&l, false), self.p4_path(&r, true))
+                        })
+                        .unwrap_or_default(),
+                    "depot" | "depotFile" => self.p4_path(s, false),
+                    "name" => self.id("wl", s),
+                    "field" => {
+                        if let Some((name, k)) = s
+                            .strip_prefix("workloads.")
+                            .and_then(|v| v.rsplit_once('.'))
+                        {
+                            format!("workloads.{}.{k}", self.id("wl", name))
+                        } else {
+                            return;
+                        }
+                    }
+                    "warnings" => {
+                        if s.starts_with("unknown:") {
+                            "use --full to verify revisions and changes".into()
+                        } else {
+                            "excluded unopened addition".into()
+                        }
+                    }
+                    "build" | "test" | "benchmark" | "argv" | "cwd" | "buildRoot" => self.arg(s),
+                    "queryScopes" | "scope" if s.ends_with("/...") || s.contains('%') => {
+                        self.path(&p4::unescape_p4_depot(s))
+                    }
+                    "otherOpen" | "shelvesDetected" => self.id("seg", s),
+                    "code" | "reason" | "fix" | "status" | "kind" | "fileType" | "action"
+                    | "lineEnd" | "sandbox" | "cost" => return,
+                    "sha256" | "digest" | "createdAt" | "snapshotId" | "hash" | "viewHash"
+                    | "haveHash" | "openedHash" | "reconcileHash" => return,
+                    _ => self.path(s),
+                }
+            }
+            _ => (),
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -347,20 +706,6 @@ fn permissions(path: &Path, mode: u32) -> Result<()> {
     Ok(fs::set_permissions(path, p)?)
 }
 
-fn editable<'a>(cfg: &ConfigV2, m: &'a Manifest) -> BTreeMap<&'a str, &'a str> {
-    m.files
-        .iter()
-        .filter_map(|f| {
-            let a = f.analysis_rel.as_deref()?;
-            let matches = |s: &String| triage::matches_readonly_prefix(a, s);
-            (cfg.workspace.editable.iter().any(matches)
-                && !m.effective_readonly.iter().any(matches)
-                && !m.symlinks.contains_key(&f.workspace_rel))
-            .then_some((f.workspace_rel.as_str(), a))
-        })
-        .collect()
-}
-
 impl FsWorkspace {
     fn private(&self) -> PathBuf {
         self.run_dir.join("private")
@@ -397,7 +742,7 @@ impl FsWorkspace {
     pub fn prepare_candidate(&self, parent: &Current, slot_id: &str, attempt: u32) -> Result<Slot> {
         let slot = self.slot(slot_id, attempt)?;
         let m = load(&self.private().join("baseline.json"))?;
-        let allowed = editable(&self.config, &m);
+        let allowed = baseline::editable_baseline_files(&self.config, &m)?;
         TreeData::read(&self.snapshot(parent).join("src"))?
             .write(&slot.work.join("src"), |p| allowed.contains_key(p))?;
         Ok(slot)
@@ -423,7 +768,7 @@ impl FsWorkspace {
             base.shape == edited.shape,
             "creation, deletion, link, type or executable bit changed"
         );
-        let allowed = editable(&self.config, m);
+        let allowed = baseline::editable_baseline_files(&self.config, m)?;
         let mut changed_files = Vec::new();
         for (name, bytes) in &edited.files {
             let old = &base.files[name];
@@ -1448,7 +1793,7 @@ impl Round<'_> {
                 bind(&mut inv, &from, &to, false);
             }
         }
-        let allowed = editable(cfg, self.manifest);
+        let allowed = baseline::editable_baseline_files(cfg, self.manifest)?;
         let ws = &cfg.workspace;
         let mut protected = Vec::new();
         for name in ws
@@ -1711,17 +2056,25 @@ impl FsWorkspace {
     ) -> Result<Vec<Candidate>> {
         let p = self.snapshot(parent);
         let atlas = load_atlas(&p.join("base.json"))?;
-        let allowed = editable(&self.config, m);
+        let allowed = baseline::editable_baseline_files(&self.config, m)?;
         let files = allowed
             .values()
             .copied()
             .collect::<std::collections::HashSet<_>>();
         let mut queue = a.queue.clone();
-        for f in &atlas.base.functions {
-            if !files.contains(f.file.as_str()) {
-                queue.exclude_prefix.push(f.file.clone());
-            }
-        }
+        // Use triage's component-aware exclusions for both manifest and indexed paths.
+        // The legacy readonly filter would also exclude math.cpp for a locked math.c.
+        let paths = m
+            .files
+            .iter()
+            .filter_map(|f| f.analysis_rel.as_deref())
+            .chain(atlas.base.functions.iter().map(|f| f.file.as_str()));
+        let excluded = paths
+            .filter(|file| !files.contains(file))
+            .collect::<std::collections::BTreeSet<_>>();
+        queue
+            .exclude_prefix
+            .extend(excluded.into_iter().map(str::to_owned));
         let profile = &self.config.profile;
         let mut merge = false;
         let out = self.private().join(format!("metrics-{round}.json"));
@@ -1778,7 +2131,7 @@ impl FsWorkspace {
             &queue,
             r.objective,
             queue.sidecar()?.as_ref(),
-            &m.effective_readonly,
+            &[],
             &Default::default(),
             &Default::default(),
             a.target.as_deref(),
@@ -2180,6 +2533,67 @@ pub fn run_v2(a: RunArgs, mut config: ConfigV2) -> Result<()> {
 mod tests {
     use super::*;
     use crate::fixture::temp;
+
+    #[test]
+    fn redact_arguments_and_path_relationships() {
+        let mut r = Redactor::default();
+        let mut plan = json!({
+            "writeScope":[r"C:\state", "C:/state2/reports"],
+            "output":{"directory":"C:/state2/reports"},
+            "execution":{"build":{"argv":[r#"-I"C:\state\lib\foo.h""#,"/IC:/state/lib/foo.h","--flag=C:/state/lib/foo.h","@{workspace}/lib/foo.rsp"],"cwd":"{workspace}/lib"}},
+            "symlinks":{"lib/link.h":"../lib/foo.h"},
+            "view":[r#"-"//secret/lib with spaces/..." "//demo/lib with spaces/...""#],
+            "mapping":{"rules":[{"depot":"//secret/lib with spaces/..."}]},
+            "rsi":{"scope":"hybrid"}
+        });
+        r.apply(&mut plan);
+        assert_eq!(plan["output"]["directory"], "<OUTPUT_DIR>");
+        assert_eq!(plan["rsi"]["scope"], "hybrid");
+        let path = r.path("lib/foo.h");
+        let base = format!("<STATE_ROOT>/{path}");
+        let argv = &plan["execution"]["build"]["argv"];
+        assert_eq!(argv[0], format!("-I\"{base}\""));
+        assert_eq!(argv[1], format!("/I{base}"));
+        assert_eq!(argv[2], format!("--flag={base}"));
+        assert_eq!(
+            argv[3],
+            format!("@{{workspace}}/{}", path.replace(".h", ".rsp"))
+        );
+        assert_eq!(plan["symlinks"][r.path("lib/link.h")], format!("../{path}"));
+        let depot = plan["mapping"]["rules"][0]["depot"].as_str().unwrap();
+        assert_eq!(
+            plan["view"][0],
+            format!("-{depot} {}", depot.replace("<DEPOT_1>", "<P4_CLIENT>"))
+        );
+        let unc = r.path(r"\\host\share\lib\foo.h");
+        assert_eq!(unc, format!("<EXT_ROOT_1>/{path}"));
+        assert_eq!(unc, r.path("//host/share/lib/foo.h"));
+        assert_ne!(unc, r.path("//host/other/lib/foo.h"));
+    }
+
+    #[test]
+    fn legacy_diagnostic_round_trip_and_typed_errors() -> Result<()> {
+        let legacy = json!({"field":"vcs.kind","fix":"select p4"});
+        let d: ConfigDiagnostic = serde_json::from_value(legacy.clone())?;
+        assert_eq!(json!(d), legacy);
+        let failure = PlanFailure::from(Error::new(BaselineError::UnsupportedFileType {
+            file_type: "binary".into(),
+            path: "secret".into(),
+            mapping: None,
+        }));
+        assert_eq!(
+            failure.diagnostics[0].code.as_deref(),
+            Some("unsupported_p4_type")
+        );
+        let mut cfg = ConfigV2::default();
+        cfg.vcs.baseline = config::Baseline::Have;
+        let e = config::resolve_vcs(VcsArg::Auto, Some(&cfg.vcs), true, true).unwrap_err();
+        assert_eq!(
+            PlanFailure::from(e).diagnostics[0].code.as_deref(),
+            Some("vcs_ambiguous")
+        );
+        Ok(())
+    }
 
     fn setup(name: &str) -> Result<(FsWorkspace, Manifest, Current)> {
         let run_dir = config::normalized(&temp(name))?;
