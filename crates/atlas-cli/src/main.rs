@@ -15,6 +15,7 @@ mod ingest;
 mod mcp;
 mod merge;
 mod mir;
+mod output_guard;
 mod run_build;
 mod scip_cache;
 mod script_build;
@@ -122,9 +123,10 @@ fn run_data(command: Command, stdout: &mut impl std::io::Write) -> Result<(), Fa
         Command::Pack {
             file,
             out,
+            overwrite,
             encoding,
             template,
-        } => run_pack(&file, out, encoding, template.as_deref(), stdout),
+        } => run_pack(&file, out, encoding, template.as_deref(), overwrite, stdout),
         _ => unreachable!("cdb, cpp-worker and mcp are handled by run"),
     }
 }

@@ -109,6 +109,7 @@ fn root_fields(kind: &str) -> Option<Fields> {
             ("toolVersion", STR, Optional),
         ],
         "compileConfig" => &[
+            ("units", Ty::Arr(&STR), Optional),
             ("target", STR, Optional),
             ("stds", Ty::Arr(&STR), Optional),
             ("defines", Ty::Arr(&STR), Optional),

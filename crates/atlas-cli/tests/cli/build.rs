@@ -19,6 +19,7 @@ fn statechart_onto_data_gives_the_fixture() {
         fixture("statechart-strata/statechart").into(),
         "--report".into(),
         report.clone().into(),
+        "--overwrite".into(),
     ]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(std::fs::read_to_string(&data).unwrap(), want);
@@ -184,6 +185,7 @@ fn build_writes_the_fixed_case() {
         dir.join("index.scip").into(),
         "--out".into(),
         out.clone().into(),
+        "--overwrite".into(),
     ];
     let o = run(&args);
     assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
@@ -290,6 +292,7 @@ fn feature_options_go_to_rust_analyzer_and_into_the_data() {
         c.arg("build").arg(&dir).args(["--rust-analyzer", &ra]);
         c.arg("--out")
             .arg(&out)
+            .arg("--overwrite")
             .arg("--report")
             .arg(&report)
             .args(extra);
@@ -467,6 +470,7 @@ fn cpp_build_is_the_same_with_more_processes() {
             cc_path.as_os_str(),
             OsStr::new("--jobs"),
             OsStr::new(jobs),
+            OsStr::new("--overwrite"),
             OsStr::new("--out"),
             out.as_os_str(),
         ]);
@@ -520,6 +524,7 @@ fn build_report_includes_reachability_breakdown_and_crate_counts() {
         out.into(),
         "--report".into(),
         report.clone().into(),
+        "--overwrite".into(),
     ]);
     assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
     let stdout = text(&o.stdout);

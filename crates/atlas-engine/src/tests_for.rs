@@ -1,10 +1,166 @@
 //! Static + coverage-sidecar test lookup for one or more target function IDs (C7).
 
-use crate::View;
 use crate::sidecar::{CoverageSidecar, CoverageTestEntry};
-use atlas_model::schema::Atlas;
+use crate::{Graph, Node, View};
+use atlas_model::fx::FxHashMap;
+use atlas_model::schema::{Atlas, Test};
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Start<'a> {
+    State(u32),
+    Unmaterialized(Node, &'a str),
+}
+
+pub(crate) type UnmatCache<'a> = FxHashMap<(Node, &'a str), Vec<u32>>;
+
+/// Reuse the entry index and one-step transitions across ranking and exact counts.
+pub struct StaticTestReach<'a> {
+    graph: &'a Graph<'a>,
+    tests: &'a [Test],
+    contexts: FxHashMap<(usize, Node), Vec<Start<'a>>>,
+    unmat_cache: UnmatCache<'a>,
+}
+
+impl<'a> StaticTestReach<'a> {
+    pub fn new(atlas: &'a Atlas, view: &'a View<'_>) -> Self {
+        let graph = &view.graph;
+        let tests = atlas.tests.as_deref().unwrap_or_default();
+        let mut contexts = FxHashMap::default();
+        let mut unmat_cache = UnmatCache::default();
+        for (i, test) in tests.iter().enumerate() {
+            let Some(records) = &test.entry_ctx else {
+                continue;
+            };
+            let mut index = FxHashMap::default();
+            // The first record wins even when its list is empty (unconstrained).
+            for ec in records {
+                index.entry(ec.entry.as_str()).or_insert(ec.ctx.as_slice());
+            }
+            for id in test.entry.iter().flatten() {
+                if let Some(ctxs) = index.remove(id.as_str())
+                    && !ctxs.is_empty()
+                    && let Some(node) = graph.node(id)
+                {
+                    let starts = ctxs
+                        .iter()
+                        .map(|c| graph.test_start(node, c, &mut unmat_cache));
+                    contexts.insert((i, node), starts.collect());
+                }
+            }
+        }
+        Self {
+            graph,
+            tests,
+            contexts,
+            unmat_cache,
+        }
+    }
+
+    fn starts(&self, i: usize) -> impl Iterator<Item = Start<'a>> {
+        self.tests[i]
+            .entry
+            .iter()
+            .flatten()
+            .filter_map(|id| self.graph.node(id))
+            .flat_map(move |n| {
+                let starts = self.contexts.get(&(i, n));
+                starts
+                    .is_none()
+                    .then_some(Start::State(n))
+                    .into_iter()
+                    .chain(starts.into_iter().flatten().copied())
+            })
+    }
+
+    /// Indexed by graph node, excluding non-function targets just like tests_for.
+    pub fn functions_reached_by_any_test(&self) -> Vec<bool> {
+        let mut reached = vec![0; self.graph.len()];
+        self.graph.forward_from_starts(
+            (0..self.tests.len()).flat_map(|i| self.starts(i)),
+            &self.unmat_cache,
+            &mut vec![0; self.graph.state_count()],
+            &mut reached,
+            1,
+        );
+        reached
+            .into_iter()
+            .enumerate()
+            .map(|(n, mark)| mark == 1 && self.graph.is_function(n as Node))
+            .collect()
+    }
+
+    fn count_for(&self, target: Node) -> usize {
+        if !self.graph.is_function(target) {
+            return 0;
+        }
+        let near = self.graph.nearest_states(&[target]);
+        let mut reach_cache = FxHashMap::default();
+        (0..self.tests.len())
+            .filter(|&i| {
+                self.starts(i).any(|start| match start {
+                    Start::State(st) => near.has(st),
+                    Start::Unmaterialized(node, ctx) => {
+                        *reach_cache.entry((node, ctx)).or_insert_with(|| {
+                            #[cfg(test)]
+                            tests::PROBES.update(|n| n + 1);
+                            node == target
+                                || self.unmat_cache[&(node, ctx)]
+                                    .iter()
+                                    .any(|&st| near.has(st))
+                        })
+                    }
+                })
+            })
+            .count()
+    }
+
+    fn counts_batch(&self, targets: &[Node], proceed: impl FnMut() -> bool) -> Option<Vec<usize>> {
+        let sources = (0..self.tests.len()).map(|i| (1, self.starts(i)));
+        let mut counts =
+            self.graph
+                .counts_from_starts(targets, sources, &self.unmat_cache, proceed)?;
+        for (&n, count) in targets.iter().zip(&mut counts) {
+            if !self.graph.is_function(n) {
+                *count = 0;
+            }
+        }
+        Some(counts)
+    }
+
+    /// Search from the smaller side, stopping before a search if `proceed` returns false.
+    pub fn counts_while(
+        &self,
+        targets: &[Node],
+        mut proceed: impl FnMut() -> bool,
+    ) -> Option<Vec<usize>> {
+        if targets.len() <= self.tests.len() {
+            targets
+                .iter()
+                .map(|&n| proceed().then(|| self.count_for(n)))
+                .collect()
+        } else {
+            self.counts_batch(targets, proceed)
+        }
+    }
+}
+
+pub fn functions_reached_by_any_test(atlas: &Atlas, view: &View<'_>) -> Vec<bool> {
+    StaticTestReach::new(atlas, view).functions_reached_by_any_test()
+}
+
+pub fn static_test_count_for(atlas: &Atlas, view: &View<'_>, id: &str) -> usize {
+    view.graph
+        .node(id)
+        .map_or(0, |n| StaticTestReach::new(atlas, view).count_for(n))
+}
+
+pub fn static_test_counts_batch(atlas: &Atlas, view: &View<'_>, targets: &[Node]) -> Vec<usize> {
+    StaticTestReach::new(atlas, view)
+        .counts_batch(targets, || true)
+        .unwrap()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,5 +283,72 @@ pub fn tests_for(
         static_count,
         coverage_count,
         has_coverage_sidecar: coverage.is_some(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(crate) static BUILDS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static PROBES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn e01_2_builds_once_per_pair_and_probes_once_per_pair_per_target() {
+        let functions = ["a", "b", "c"].map(|id| json!({
+            "id": id, "crate": "t", "name": id, "file": "src/lib.rs", "line": 1, "code": "", "hash": id
+        }));
+        let tests: Vec<_> = (0..100)
+            .map(|i| {
+                json!({
+                    "name": format!("test{i}"), "entry": ["a"],
+                    "entryCtx": [{"entry": "a", "ctx": ["shared"]}]
+                })
+            })
+            .collect();
+        let mut rules: Vec<_> = (0..64).map(|i| json!({"to": format!("c{i}")})).collect();
+        rules.push(rules[0].clone());
+        let mut atlas = Atlas::from_value(json!({
+            "schema": atlas_model::SCHEMA, "repo": {"name":"t"}, "crates": [{"id":"t","name":"t"}],
+            "base": {"commit":{"sha":"0"}, "functions": functions, "commands": [],
+                "edges": [{"from":"a","to":"b","kind":"call","ctx":rules}]},
+            "tests": tests
+        }))
+        .unwrap();
+        let view = crate::Engine::new(&atlas).unwrap().view(0);
+        BUILDS.set(0);
+        PROBES.set(0);
+        let index = StaticTestReach::new(&atlas, &view);
+        assert_eq!(index.unmat_cache[&(0, "shared")].len(), 64);
+        assert_eq!(index.functions_reached_by_any_test(), [true, true, false]);
+        assert_eq!(index.counts_batch(&[1, 2], || true).unwrap(), [100, 0]);
+        assert_eq!(index.counts_while(&[1, 2], || true).unwrap(), [100, 0]);
+        assert_eq!(BUILDS.get(), 1);
+        assert_eq!(PROBES.get(), 2);
+
+        // Empty expansions must be cached too, including misses for every target.
+        for test in atlas.tests.iter_mut().flatten() {
+            test.entry = Some(vec!["c".into()]);
+            test.entry_ctx = Some(vec![atlas_model::schema::TestEntryCtx {
+                entry: "c".into(),
+                ctx: vec!["one".into(), "two".into()],
+            }]);
+        }
+        let view = crate::Engine::new(&atlas).unwrap().view(0);
+        BUILDS.set(0);
+        PROBES.set(0);
+        let index = StaticTestReach::new(&atlas, &view);
+        assert_eq!(index.functions_reached_by_any_test(), [false, false, true]);
+        assert_eq!(
+            index.counts_batch(&[0, 1, 2], || true).unwrap(),
+            [0, 0, 100]
+        );
+        assert_eq!(index.counts_while(&[0, 1], || true).unwrap(), [0, 0]);
+        assert_eq!(BUILDS.get(), 2);
+        assert_eq!(PROBES.get(), 4);
     }
 }
