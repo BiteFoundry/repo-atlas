@@ -86,10 +86,14 @@ pub(super) fn read_graph_pair(base: &Path, head: &Path) -> anyhow::Result<(Atlas
 /// Packs `file` with the embedded viewer into the temporary folder, once per run of `tui`.
 fn pack_for_browser(file: &Path) -> anyhow::Result<PathBuf> {
     let data = read_json(file)?;
-    let built = pack::pack(&pack::Viewer::embedded(), &data, pack::Encoding::Packed)?;
+    let viewer = pack::Viewer::embedded();
+    let built = pack::pack(&viewer, &data, pack::Encoding::Packed)?;
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("atlas");
     let out = std::env::temp_dir().join(format!("repo-atlas-{stem}-{}.html", std::process::id()));
-    std::fs::write(&out, &built.html).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    built
+        .page
+        .write_file(&out)
+        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
     Ok(out)
 }
 
@@ -448,17 +452,20 @@ pub(super) fn run_pack(
     }
     preflight(Some(&out), None, None, &inputs, overwrite)?;
     let text = read_json_text(file)?;
+    let viewer;
     let built = if let Some(path) = template {
         // Preserve error precedence: validate the input before reading a custom template.
         let prepared = checked_pack(file, text, encoding, stdout)?;
-        pack::pack_prepared(&pack::Viewer::from_file(path)?, prepared?)?
+        viewer = pack::Viewer::from_file(path)?;
+        pack::pack_prepared(&viewer, prepared?)?
     } else {
-        pack::pack_with(&pack::Viewer::embedded(), || {
+        viewer = pack::Viewer::embedded();
+        pack::pack_with(&viewer, || {
             Ok::<_, Failure>(checked_pack(file, text, encoding, stdout)??)
         })?
     };
     let mut staged = StagedSet::default();
-    staged.bytes(&out, built.html.as_bytes())?;
+    staged.write(&out, |w| built.page.write_to(w))?;
     staged.commit()?;
     let shown = std::path::absolute(&out).unwrap_or(out);
     writeln!(stdout, "{}  {}", shown.display(), built.summary(encoding)).context("출력 실패")?;
