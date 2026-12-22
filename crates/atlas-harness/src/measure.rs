@@ -32,6 +32,230 @@ pub struct RunMetrics {
     pub rss_bytes: Option<f64>,
 }
 
+impl RunMetrics {
+    fn validate(self) -> Result<Self, String> {
+        for (metric, value) in [
+            ("time_wall_clock", Some(self.time_wall)),
+            ("instructions", self.instructions),
+            ("memory_peak_resident", self.rss_bytes),
+        ] {
+            if let Some(x) = value
+                && (!x.is_finite() || x <= 0.0)
+            {
+                return Err(format!("invalid {metric}: {x}"));
+            }
+        }
+        Ok(self)
+    }
+
+    fn require(self, locked: Option<MeasureTimeMetric>, require_rss: bool) -> Result<Self, String> {
+        if locked == Some(MeasureTimeMetric::Instructions) && self.instructions.is_none() {
+            return Err("missing locked instructions".into());
+        }
+        if require_rss && self.rss_bytes.is_none() {
+            return Err("missing peak RSS, use Linux/WSL2 or macOS".into());
+        }
+        Ok(self)
+    }
+}
+
+pub use v2::*;
+
+// The v2 driver supplies sandbox invocations with the trial's mounts and rendered paths.
+#[allow(dead_code, reason = "v2 orchestration lands in W4")]
+mod v2 {
+    use super::*;
+    use crate::config::{CmdSpec, OracleV2, WorkloadV2};
+    use crate::sandbox::RunOutput;
+    use anyhow::{Context, Error, Result, ensure};
+
+    /// Decide once from S0. Pass this value to every strict summary for the workload.
+    pub fn locked_metric(
+        requested: MeasureTimeMetric,
+        preflight: RunMetrics,
+    ) -> Result<MeasureTimeMetric> {
+        preflight.validate().map_err(Error::msg)?;
+        Ok(if preflight.instructions.is_none() {
+            MeasureTimeMetric::Wall
+        } else {
+            requested
+        })
+    }
+
+    pub fn parse_custom_measure_json(json: &str) -> Result<RunMetrics> {
+        let data: serde_json::Value = serde_json::from_str(json)?;
+        let value = |key: &str| {
+            data.get(key)
+                .map(|v| {
+                    v.as_f64()
+                        .with_context(|| format!("expected numeric {key}"))
+                })
+                .transpose()
+        };
+        RunMetrics {
+            time_wall: value("time_wall_clock")?.context("missing time_wall_clock")?,
+            instructions: value("instructions")?,
+            rss_bytes: value("memory_peak_resident")?,
+        }
+        .validate()
+        .map_err(Error::msg)
+    }
+
+    fn success(out: &RunOutput) -> bool {
+        out.exit_code == Some(0) && !out.timed_out
+    }
+
+    pub(super) fn regular_output(path: &Path) -> Result<(), String> {
+        if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            Ok(())
+        } else {
+            Err(format!("expected fresh regular file {}", path.display()))
+        }
+    }
+
+    pub fn run_custom_measure_trial(
+        measure_out: &Path,
+        out: Option<&Path>,
+        locked: Option<MeasureTimeMetric>,
+        require_rss: bool,
+        run: impl FnOnce() -> Result<RunOutput>,
+    ) -> Result<RunMetrics> {
+        run_trial(measure_out, out, run, parse_custom_measure_json)?
+            .require(locked, require_rss)
+            .map_err(Error::msg)
+    }
+
+    pub fn run_hyperfine_trial(
+        measure_out: &Path,
+        out: Option<&Path>,
+        locked: Option<MeasureTimeMetric>,
+        require_rss: bool,
+        run: impl FnOnce() -> Result<RunOutput>,
+    ) -> Result<RunMetrics> {
+        run_trial(measure_out, out, run, |data| {
+            parse_single_hyperfine(data).map_err(Error::msg)
+        })?
+        .require(locked, require_rss)
+        .map_err(Error::msg)
+    }
+
+    fn run_trial(
+        measure_out: &Path,
+        out: Option<&Path>,
+        run: impl FnOnce() -> Result<RunOutput>,
+        parse: impl FnOnce(&str) -> Result<RunMetrics>,
+    ) -> Result<RunMetrics> {
+        let outputs = std::iter::once(measure_out).chain(out);
+        for path in outputs.clone() {
+            clear_output(path).map_err(Error::msg)?;
+        }
+        let result = run()?;
+        ensure!(
+            success(&result),
+            "measurement failed (exit {:?}, timed out {})",
+            result.exit_code,
+            result.timed_out
+        );
+        for path in outputs {
+            regular_output(path).map_err(Error::msg)?;
+        }
+        parse(&fs::read_to_string(measure_out)?)
+    }
+
+    /// Write the fully rendered workload argv on the host, preserving argument boundaries.
+    pub fn write_workload_argv_json(path: &Path, argv: &[String]) -> Result<()> {
+        clear_output(path).map_err(Error::msg)?;
+        serde_json::to_writer(fs::File::create_new(path)?, argv)?;
+        Ok(())
+    }
+
+    /// Use sandbox-visible paths here. Never expand braces inside a substituted argument.
+    pub fn render_workload(
+        template: &str,
+        name: &str,
+        argv: &[String],
+        argv_json: &Path,
+        measure_out: &Path,
+    ) -> String {
+        let cmd = quote_for_hyperfine(argv);
+        let vars = [
+            ("workload}", name),
+            ("workload_cmd}", &cmd),
+            ("workload_argv_json}", &argv_json.to_string_lossy()),
+            ("measure_out}", &measure_out.to_string_lossy()),
+        ];
+        let mut parts = template.split('{');
+        let mut rendered = parts.next().unwrap().to_owned();
+        for part in parts {
+            if let Some((key, value)) = vars.iter().find(|(key, _)| part.starts_with(key)) {
+                rendered.push_str(value);
+                rendered.push_str(&part[key.len()..]);
+            } else {
+                rendered.push('{');
+                rendered.push_str(part);
+            }
+        }
+        rendered
+    }
+
+    pub fn verify_custom_comparator_version(
+        workspace: &Path,
+        workload: &WorkloadV2,
+        run_version: impl FnOnce(&CmdSpec) -> Result<RunOutput>,
+    ) -> Result<String> {
+        ensure!(
+            workload.oracle == OracleV2::Custom,
+            "expected custom oracle"
+        );
+        let comparator = workload.comparator.as_ref().context("missing comparator")?;
+        let program = comparator
+            .argv()
+            .first()
+            .context("empty comparator command")?;
+        let workspace = std::path::absolute(workspace)?;
+        let expand = |s: &str| s.replace("{workspace}", &workspace.to_string_lossy());
+        let cwd = workspace.join(expand(comparator.cwd().unwrap_or(".")));
+        let path = cwd
+            .join(expand(program))
+            .canonicalize()
+            .with_context(|| format!("resolve comparator {program}"))?;
+        ensure!(
+            path.is_file() && !path.starts_with(workspace.canonicalize()?),
+            "comparator must be a file outside the workspace"
+        );
+        if let Some(version) = workload
+            .comparator_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(version.into());
+        }
+        let cmd = workload
+            .comparator_version_cmd
+            .as_ref()
+            .context("missing comparator_version or comparator_version_cmd")?;
+        let output = run_version(cmd)?;
+        ensure!(success(&output), "comparator_version_cmd failed");
+        let version = std::str::from_utf8(&output.stdout)?.trim();
+        ensure!(!version.is_empty(), "empty comparator version");
+        Ok(version.into())
+    }
+
+    /// The caller renders {expected} and {actual} into the sandbox invocation.
+    pub fn run_custom_comparator(
+        workspace: &Path,
+        workload: &WorkloadV2,
+        mut run: impl FnMut(&CmdSpec) -> Result<RunOutput>,
+    ) -> Result<bool> {
+        verify_custom_comparator_version(workspace, workload, &mut run)?;
+        Ok(success(&run(workload
+            .comparator
+            .as_ref()
+            .context("missing comparator")?)?))
+    }
+}
+
 pub const HOLDOUT_FAILED: &str = "holdout check failed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +288,7 @@ pub struct WorkloadBench {
     pub p_rss: Option<f64>,
 }
 
-fn clear_output(path: &Path) -> Result<(), String> {
+pub(crate) fn clear_output(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -198,13 +422,23 @@ pub fn parse_single_hyperfine(json: &str) -> Result<RunMetrics, String> {
     let data: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("hyperfine JSON: {e}"))?;
     let measurement = &data["results"][0]["measurements"][0];
-    let value = |metric: &str| measurement[metric]["value"].as_f64();
-    Ok(RunMetrics {
-        time_wall: value("time_wall_clock")
+    let value = |metric: &str| {
+        measurement
+            .get(metric)
+            .map(|m| {
+                m["value"]
+                    .as_f64()
+                    .ok_or_else(|| format!("hyperfine JSON: invalid {metric}.value"))
+            })
+            .transpose()
+    };
+    RunMetrics {
+        time_wall: value("time_wall_clock")?
             .ok_or("hyperfine JSON: missing time_wall_clock.value")?,
-        instructions: value("instructions"),
-        rss_bytes: value("memory_peak_resident"),
-    })
+        instructions: value("instructions")?,
+        rss_bytes: value("memory_peak_resident")?,
+    }
+    .validate()
 }
 
 pub fn run_once_hyperfine(
@@ -236,6 +470,7 @@ pub fn run_once_hyperfine(
     .arg(scratch_json)
     .arg(cmd);
     capture(wt, &mut c, extra_path)?;
+    regular_output(&json)?;
     let data = fs::read_to_string(&json).map_err(|e| format!("{}: {e}", json.display()))?;
     parse_single_hyperfine(&data)
 }
@@ -292,6 +527,16 @@ pub fn summarize_workload(
     require_rss: bool,
     pairs: &[(RunMetrics, RunMetrics)],
 ) -> Result<WorkloadBench, String> {
+    summarize_workload_strict(name, requested_time, require_rss, pairs, None)
+}
+
+pub fn summarize_workload_strict(
+    name: &str,
+    requested_time: MeasureTimeMetric,
+    require_rss: bool,
+    pairs: &[(RunMetrics, RunMetrics)],
+    lock_metric: Option<MeasureTimeMetric>,
+) -> Result<WorkloadBench, String> {
     if pairs.is_empty() {
         return Err(format!("{name}: no measured pairs"));
     }
@@ -299,37 +544,29 @@ pub fn summarize_workload(
     let mut instructions = Vec::new();
     let mut rss = Vec::new();
     for (i, (b, a)) in pairs.iter().enumerate() {
-        let valid = |x: f64| x.is_finite() && x > 0.0;
-        if !valid(b.time_wall) || !a.time_wall.is_finite() {
-            return Err(format!(
-                "{name} pair {i}: invalid wall time {} -> {}",
-                b.time_wall, a.time_wall
-            ));
+        for trial in [b, a] {
+            trial
+                .validate()
+                .and_then(|m| m.require(lock_metric, require_rss))
+                .map_err(|err| format!("{name} pair {i}: {err}"))?;
         }
         wall.push((b.time_wall, a.time_wall));
-        if let (Some(x), Some(y)) = (b.instructions, a.instructions)
-            && valid(x)
-            && valid(y)
-        {
+        if let (Some(x), Some(y)) = (b.instructions, a.instructions) {
             instructions.push((x, y));
         }
-        match (b.rss_bytes, a.rss_bytes) {
-            (Some(x), Some(y)) if valid(x) && y.is_finite() => rss.push((x, y)),
-            (x, y) if require_rss => {
-                return Err(format!(
-                    "{name} pair {i}: missing or invalid peak RSS {x:?} -> {y:?}, use Linux/WSL2 or macOS"
-                ));
-            }
-            _ => {}
+        if let (Some(x), Some(y)) = (b.rss_bytes, a.rss_bytes) {
+            rss.push((x, y));
         }
     }
     let (before_wall, after_wall, wall_speedup_pct) = medians(&wall);
-    let (metric, time, stats) =
-        if requested_time == MeasureTimeMetric::Instructions && instructions.len() == pairs.len() {
-            ("instructions", &instructions, medians(&instructions))
-        } else {
-            ("wall", &wall, (before_wall, after_wall, wall_speedup_pct))
-        };
+    let (metric, time, stats) = if lock_metric.unwrap_or(requested_time)
+        == MeasureTimeMetric::Instructions
+        && instructions.len() == pairs.len()
+    {
+        ("instructions", &instructions, medians(&instructions))
+    } else {
+        ("wall", &wall, (before_wall, after_wall, wall_speedup_pct))
+    };
     let (before_time, after_time, speedup_pct) = stats;
     let (before_rss, after_rss, rss_reduction_pct, p_rss) = if rss.len() == pairs.len() {
         let (b, a, pct) = medians(&rss);
@@ -500,6 +737,219 @@ mod tests {
     use super::*;
     use crate::fixture::temp;
 
+    #[test]
+    fn strict_metrics_check_both_sides_and_enforce_preflight() {
+        let good = sample(1., 2., 3.);
+        let missing = RunMetrics {
+            instructions: None,
+            ..good
+        };
+        let locked = v2::locked_metric(Instructions, good).unwrap();
+        assert_eq!(locked, Instructions);
+        let wall = v2::locked_metric(Instructions, missing).unwrap();
+        assert_eq!(wall, Wall);
+        let strict = |pairs: &[(RunMetrics, RunMetrics)], metric| {
+            summarize_workload_strict("s", Instructions, false, pairs, Some(metric))
+        };
+        assert!(strict(&[(good, good), (good, missing)], locked).is_err());
+        assert!(strict(&[(missing, good)], locked).is_err());
+        assert_eq!(strict(&[(good, good)], wall).unwrap().time_metric, "wall");
+        assert_eq!(
+            strict(&[(good, good)], locked).unwrap().time_metric,
+            "instructions"
+        );
+        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+            for invalid in [
+                sample(bad, 1., 1.),
+                sample(1., bad, 1.),
+                sample(1., 1., bad),
+            ] {
+                for pair in [(good, invalid), (invalid, good)] {
+                    assert!(strict(&[pair], wall).is_err());
+                    assert!(summarize_workload("s", Wall, false, &[pair]).is_err());
+                }
+            }
+        }
+    }
+
+    fn output(exit_code: Option<i32>, timed_out: bool) -> crate::sandbox::RunOutput {
+        crate::sandbox::RunOutput {
+            exit_code,
+            timed_out,
+            stdout: vec![],
+            stderr: vec![],
+        }
+    }
+
+    #[test]
+    fn custom_measure_requires_fresh_outputs_and_success() {
+        use v2::*;
+        let dir = temp("custom-measure");
+        let path = dir.join("measure_out");
+        let out = dir.join("out");
+        let valid = r#"{"time_wall_clock":1,"instructions":2,"memory_peak_resident":3}"#;
+        for json in [
+            "{}",
+            "bad",
+            r#"{"time_wall_clock":0}"#,
+            r#"{"time_wall_clock":2,"instructions":-1}"#,
+            r#"{"time_wall_clock":2,"memory_peak_resident":null}"#,
+        ] {
+            assert!(parse_custom_measure_json(json).is_err());
+        }
+        fs::write(&path, valid).unwrap();
+        fs::write(&out, "stale").unwrap();
+        assert!(
+            run_custom_measure_trial(&path, Some(&out), None, false, || {
+                assert!(!path.exists() && !out.exists());
+                Ok(output(Some(0), false))
+            })
+            .is_err()
+        );
+        let trial = |code, timeout, write_out| {
+            run_custom_measure_trial(&path, Some(&out), Some(Instructions), true, || {
+                fs::write(&path, valid)?;
+                if write_out {
+                    fs::write(&out, "fresh")?;
+                }
+                Ok(output(code, timeout))
+            })
+        };
+        let m = trial(Some(0), false, true).unwrap();
+        assert_eq!(
+            (m.time_wall, m.instructions, m.rss_bytes),
+            (1., Some(2.), Some(3.))
+        );
+        assert!(trial(Some(1), false, true).is_err());
+        assert!(trial(None, false, true).is_err());
+        assert!(trial(Some(0), true, true).is_err());
+        assert!(trial(Some(0), false, false).is_err());
+        for (metric, rss) in [(Instructions, false), (Wall, true)] {
+            assert!(
+                run_custom_measure_trial(&path, None, Some(metric), rss, || {
+                    fs::write(&path, r#"{"time_wall_clock":1}"#)?;
+                    Ok(output(Some(0), false))
+                })
+                .is_err()
+            );
+        }
+        #[cfg(unix)]
+        {
+            fs::write(&out, valid).unwrap();
+            assert!(
+                run_custom_measure_trial(&path, None, None, false, || {
+                    std::os::unix::fs::symlink(&out, &path)?;
+                    Ok(output(Some(0), false))
+                })
+                .is_err()
+            );
+        }
+        assert!(
+            run_hyperfine_trial(&path, None, None, false, || {
+                fs::write(
+                    &path,
+                    r#"{"results":[{"measurements":[{"time_wall_clock":{"value":-2}}]}]}"#,
+                )?;
+                Ok(output(Some(0), false))
+            })
+            .is_err()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn workload_argv_round_trips_without_recursive_expansion() {
+        let dir = temp("argv-json");
+        let argv = vec![
+            "/bench/before-bin".into(),
+            "it's {workload}".into(),
+            String::new(),
+        ];
+        let path = dir.join("argv.json");
+        v2::write_workload_argv_json(&path, &argv).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&fs::read(path).unwrap()).unwrap(),
+            argv
+        );
+        let render = |s| {
+            v2::render_workload(
+                s,
+                "core",
+                &argv,
+                Path::new("args.json"),
+                Path::new("m.json"),
+            )
+        };
+        assert_eq!(
+            render("{workload}:{workload_argv_json}/{measure_out}/{bin}"),
+            "core:args.json/m.json/{bin}"
+        );
+        assert_eq!(parse_direct_cmd(&render("{workload_cmd}")).unwrap(), argv);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_comparator_boundary_version_and_result() {
+        use crate::config::{CmdSpec, OracleV2, WorkloadV2};
+        use v2::*;
+        let dir = temp("cmp");
+        let workspace = dir.join("work");
+        fs::create_dir(&workspace).unwrap();
+        let outside = dir.join("work-cmp");
+        fs::write(&outside, "tool").unwrap();
+        fs::write(workspace.join("cmp"), "tool").unwrap();
+        let mut w = WorkloadV2 {
+            name: "a".into(),
+            cmd: "a".into(),
+            oracle: OracleV2::Custom,
+            holdout: false,
+            cwd: None,
+            comparator: Some(CmdSpec::Args(vec!["{workspace}/cmp".into()])),
+            comparator_version: Some(" 1 ".into()),
+            comparator_version_cmd: None,
+        };
+        let check = |w: &WorkloadV2| verify_custom_comparator_version(&workspace, w, |_| panic!());
+        assert!(check(&w).unwrap_err().to_string().contains("outside"));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(workspace.join("cmp"), &link).unwrap();
+            w.comparator = Some(CmdSpec::Args(vec![link.display().to_string()]));
+            assert!(check(&w).is_err());
+        }
+        w.comparator = Some(CmdSpec::Args(vec![outside.display().to_string()]));
+        assert_eq!(check(&w).unwrap(), "1");
+        for (code, timeout, expected) in [
+            (Some(0), false, true),
+            (Some(1), false, false),
+            (None, false, false),
+            (Some(0), true, false),
+        ] {
+            assert_eq!(
+                run_custom_comparator(&workspace, &w, |_| Ok(output(code, timeout))).unwrap(),
+                expected
+            );
+        }
+        w.comparator_version = Some(" ".into());
+        assert!(check(&w).is_err());
+        w.comparator_version_cmd = Some(CmdSpec::Args(vec![
+            outside.display().to_string(),
+            "--version".into(),
+        ]));
+        let version = |code, stdout: &str| {
+            verify_custom_comparator_version(&workspace, &w, |cmd| {
+                assert_eq!(cmd.argv()[1], "--version");
+                let mut result = output(Some(code), false);
+                result.stdout = stdout.into();
+                Ok(result)
+            })
+        };
+        assert!(version(0, " \n").is_err());
+        assert!(version(1, "1").is_err());
+        assert_eq!(version(0, "2\n").unwrap(), "2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn hyperfine_clears_both_outputs_and_requires_a_fresh_export() {
@@ -633,10 +1083,12 @@ fi
 
     #[test]
     fn percentages_use_paired_baselines_and_invalid_instructions_select_wall() {
-        let pairs = [
+        let mut pairs = [
             (sample(2., 0., 2.), sample(1., 1., 1.)),
             (sample(8., 1., 8.), sample(8., 2., 8.)),
         ];
+        assert!(summarize_workload("mixed", Instructions, true, &pairs).is_err());
+        pairs[0].0.instructions = None;
         let w = summarize_workload("mixed", Instructions, true, &pairs).unwrap();
         assert_eq!(w.time_metric, "wall");
         assert_eq!(
