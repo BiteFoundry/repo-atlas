@@ -378,13 +378,26 @@ impl Snapshot<'_> {
                 self.excluded.insert(path);
             }
         }
+        // A rejected collection has no manifest. Include the observed shelf IDs in its diagnostic.
+        for r in c.records(ShelvedChanges(c.client_name.clone()))? {
+            self.m
+                .shelves_detected
+                .push(number(&r, "change")?.to_string());
+        }
         for r in changes {
             let path = path_for(&r)?;
             let action = field(&r, "action")?;
             let reject = self.cfg.vcs.unopened_changes == UnopenedChanges::Reject;
+            let unopened = || {
+                format!(
+                    "unopened {action}: {} (shelvesDetected: {:?})",
+                    path.display(),
+                    self.m.shelves_detected
+                )
+            };
             match action {
                 "edit" | "delete" | "move/delete" => {
-                    ensure!(!reject, "unopened {action}: {}", path.display());
+                    ensure!(!reject, "{}", unopened());
                     ensure!(
                         self.files.contains_key(&path),
                         "missing have: {}",
@@ -393,11 +406,7 @@ impl Snapshot<'_> {
                     restore.insert(path);
                 }
                 "add" | "move/add" => {
-                    ensure!(
-                        !reject || !self.editable(&path),
-                        "unopened {action}: {}",
-                        path.display()
-                    );
+                    ensure!(!reject || !self.editable(&path), "{}", unopened());
                     self.excluded.insert(path.clone());
                     self.m
                         .warnings
@@ -405,11 +414,6 @@ impl Snapshot<'_> {
                 }
                 _ => bail!("unexpected reconcile action {action}"),
             }
-        }
-        for r in c.records(ShelvedChanges(c.client_name.clone()))? {
-            self.m
-                .shelves_detected
-                .push(number(&r, "change")?.to_string());
         }
         for (path, e) in &self.files {
             let ty = e.file_type.as_deref().unwrap();

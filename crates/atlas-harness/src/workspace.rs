@@ -206,7 +206,8 @@ pub(crate) fn run_plan(
             "benchmark":cfg.execution.benchmark,
         },
         "writeScope":[cfg.workspace.state_root, resolved_output],
-        "sandbox":cfg.execution.sandbox,"p4Verified":m.p4_verified,
+        // Fast plans verify the client and view. Only a full scan verifies baseline revisions.
+        "sandbox":cfg.execution.sandbox,"p4Verified":client.is_some(),
         "unopenedChanges":{"status":if full{"checked"}else{"unknown"},"scope":cfg.workspace.source_subdir,
             "cost":"--full scans have, files, fstat and reconcile -n for the analysis tree","hash":m.reconcile_hash},
         "baseline":m,"rsi":cfg.rsi,"output":cfg.output,"diagnostics":errors
