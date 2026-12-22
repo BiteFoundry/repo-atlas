@@ -2,9 +2,9 @@
 //! added or removed, which bodies changed, and which functions kept their body while their direct
 //! calls changed. Each atlas is read at its last snapshot. Nothing here does I/O.
 
+use atlas_model::callgraph::{CallGraph, GraphFunction, Id, Paged};
 use atlas_model::fx::{FxHashMap, FxHashSet};
-use atlas_model::schema::{Atlas, CallSite, Confidence, Edge, EdgeKind, Function, SnapshotMeta};
-use atlas_model::{History, Snapshot};
+use atlas_model::schema::{Atlas, Confidence, EdgeKind, SnapshotMeta};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,13 +22,24 @@ const SAMPLE: usize = 10;
 
 /// Compare by the shared node numbers, then by the spelling of the kind. Numbers kept for every
 /// edge have four bytes.
-type NumberedEdge<'a> = (u32, u32, &'a Edge);
+type NumberedEdge = (u32, u32, ListedEdge);
+
+/// Which edge of its graph it is, and what most steps look at.
+#[derive(Clone, Copy)]
+struct ListedEdge {
+    index: u32,
+    kind: EdgeKind,
+    conf: Option<Confidence>,
+}
+
+/// No node: there are fewer.
+const NONE: u32 = u32::MAX;
 
 fn small(n: usize) -> u32 {
     u32::try_from(n).expect("fewer than 2^32 nodes and edges")
 }
 
-fn edge_key(&(from, to, e): &NumberedEdge<'_>) -> (u32, u32, &'static str) {
+fn edge_key(&(from, to, e): &NumberedEdge) -> (u32, u32, &'static str) {
     (from, to, e.kind.as_str())
 }
 
@@ -38,7 +49,7 @@ pub fn extract_signature(code: &str) -> String {
     head.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// What [`compare_graphs`] found, ready to be written: the records stay in the two atlases, so a
+/// What [`compare_graphs`] found, ready to be written: the records stay in the two graphs, so a
 /// line of the report costs a word or two until it is serialized. Fields are in the order of the JSON.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,16 +81,16 @@ struct Side<'a> {
     function_count: usize,
     edge_count: usize,
     file_count: usize,
-    crates: Vec<&'a str>,
+    crates: &'a [String],
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FunctionLists<'a> {
-    added: Vec<FunctionLine<'a>>,
-    removed: Vec<FunctionLine<'a>>,
-    body_changed: Vec<FunctionLine<'a>>,
-    semantic_only: Vec<FunctionLine<'a>>,
+    added: FunctionLines<'a>,
+    removed: FunctionLines<'a>,
+    body_changed: FunctionLines<'a>,
+    semantic_only: FunctionLines<'a>,
     #[serde(flatten)]
     hashed: Option<HashLists<'a>>,
 }
@@ -88,18 +99,16 @@ struct FunctionLists<'a> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HashLists<'a> {
-    sem_changed: Vec<FunctionLine<'a>>,
-    dep_changed: Vec<FunctionLine<'a>>,
-    cosmetic_only: Vec<FunctionLine<'a>>,
+    sem_changed: FunctionLines<'a>,
+    dep_changed: FunctionLines<'a>,
+    cosmetic_only: FunctionLines<'a>,
 }
 
+/// Functions of a graph by their numbers, each with how many variants it has.
 #[derive(Debug)]
-struct FunctionLine<'a> {
-    function: &'a Function,
-    variants: usize,
-}
+struct FunctionLines<'a>(&'a CallGraph, Vec<(u32, u32)>);
 
-impl Serialize for FunctionLine<'_> {
+impl Serialize for FunctionLines<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Fields<'a> {
@@ -108,31 +117,41 @@ impl Serialize for FunctionLine<'_> {
             file: &'a str,
             line: u32,
             #[serde(skip_serializing_if = "Option::is_none")]
-            variants: Option<usize>,
+            variants: Option<u32>,
         }
-        let f = self.function;
-        Fields {
-            id: &f.id,
-            name: &f.name,
-            file: &f.file,
-            line: f.line,
-            variants: (self.variants > 1).then_some(self.variants),
-        }
-        .serialize(s)
+        let Self(g, lines) = self;
+        s.collect_seq(lines.iter().map(|&(f, variants)| {
+            let f = &g.functions[f as usize];
+            Fields {
+                id: g.str(f.id),
+                name: g.str(f.name),
+                file: g.str(f.file),
+                line: f.line,
+                variants: (variants > 1).then_some(variants),
+            }
+        }))
     }
 }
 
 #[derive(Debug, Serialize)]
 struct EdgeLists<'a> {
-    added: Vec<EdgeLine<'a>>,
-    removed: Vec<EdgeLine<'a>>,
+    added: EdgeLines<'a>,
+    removed: EdgeLines<'a>,
 }
 
-/// An edge as the report lists it: the record without its `cond` and `ctx`.
+/// Edges of a graph by their numbers. The report lists them without `cond` and `ctx`.
 #[derive(Debug)]
-struct EdgeLine<'a>(&'a Edge);
+struct EdgeLines<'a>(&'a CallGraph, Vec<u32>);
 
-impl Serialize for EdgeLine<'_> {
+struct SiteLines<'a>(&'a CallGraph, (u32, u32));
+
+impl Serialize for SiteLines<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.sites(self.1))
+    }
+}
+
+impl Serialize for EdgeLines<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Fields<'a> {
@@ -144,32 +163,23 @@ impl Serialize for EdgeLine<'_> {
             #[serde(skip_serializing_if = "Option::is_none")]
             conf: Option<Confidence>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            sites: Option<&'a [CallSite]>,
+            sites: Option<SiteLines<'a>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             candidates: Option<u32>,
         }
-        // Every field by name: a new one has to be listed here or left out on purpose.
-        let Edge {
-            from,
-            to,
-            kind,
-            cond: _,
-            via,
-            conf,
-            ctx: _,
-            sites,
-            candidates,
-        } = self.0;
-        Fields {
-            from,
-            to,
-            kind: *kind,
-            via: via.as_deref(),
-            conf: *conf,
-            sites: sites.as_deref(),
-            candidates: *candidates,
-        }
-        .serialize(s)
+        let &Self(g, ref lines) = self;
+        s.collect_seq(lines.iter().map(|&e| {
+            let e = &g.edges[e as usize];
+            Fields {
+                from: g.str(e.from),
+                to: g.str(e.to),
+                kind: e.kind,
+                via: e.via.map(|via| g.str(via)),
+                conf: e.conf,
+                sites: e.sites.map(|sites| SiteLines(g, sites)),
+                candidates: e.candidates,
+            }
+        }))
     }
 }
 
@@ -216,7 +226,7 @@ struct Adjacent {
     targets: Vec<u32>,
 }
 
-fn adjacent(edges: &[NumberedEdge<'_>], nodes: usize, direct_only: bool) -> Adjacent {
+fn adjacent(edges: &[NumberedEdge], nodes: usize, direct_only: bool) -> Adjacent {
     let mut offsets = Vec::with_capacity(nodes + 1);
     let mut targets = Vec::with_capacity(edges.len());
     for &(u, v, e) in edges {
@@ -250,16 +260,56 @@ impl Adjacent {
     }
 }
 
-/// Whether both sides have the hash and it differs.
-fn differs(a: &Option<String>, b: &Option<String>) -> bool {
-    a.is_some() && b.is_some() && a != b
+/// Two graphs with one numbering of their strings, so that strings compare as numbers.
+struct Pair<'a> {
+    base: &'a CallGraph,
+    head: &'a CallGraph,
+    /// The number of each string of the head: the one it has in the base, or one after those.
+    shared: Vec<u32>,
+}
+
+impl<'a> Pair<'a> {
+    fn new(base: &'a CallGraph, head: &'a CallGraph) -> Self {
+        let number = |id: Id| match base.find(head.str(id)) {
+            Some(same) => small(same.index()),
+            None => small(base.strings() + id.index()),
+        };
+        let shared = (0..head.strings()).map(Id::at).map(number).collect();
+        Self { base, head, shared }
+    }
+
+    fn number(&self, head: bool, id: Id) -> u32 {
+        if head {
+            self.shared[id.index()]
+        } else {
+            small(id.index())
+        }
+    }
+
+    fn str(&self, number: u32) -> &'a str {
+        let (base, head) = (self.base, self.head);
+        match (number as usize).checked_sub(base.strings()) {
+            None => base.str(Id::at(number as usize)),
+            Some(index) => head.str(Id::at(index)),
+        }
+    }
+
+    /// Whether a string of the base and one of the head are the same, or neither is there.
+    fn same(&self, b: Option<Id>, h: Option<Id>) -> bool {
+        b.map(|id| self.number(false, id)) == h.map(|id| self.number(true, id))
+    }
+
+    /// Whether both sides have the hash and it differs.
+    fn differs(&self, b: Option<Id>, h: Option<Id>) -> bool {
+        b.is_some() && h.is_some() && !self.same(b, h)
+    }
 }
 
 struct Matches {
-    of_base: Vec<Option<usize>>,
-    of_head: Vec<Option<usize>>,
-    b_variants: Vec<usize>,
-    h_variants: Vec<usize>,
+    of_base: Vec<Option<u32>>,
+    of_head: Vec<Option<u32>>,
+    b_variants: Vec<u32>,
+    h_variants: Vec<u32>,
 }
 
 impl Matches {
@@ -267,7 +317,7 @@ impl Matches {
         self.of_base
             .iter()
             .enumerate()
-            .filter_map(|(i, j)| j.map(|j| (i, j)))
+            .filter_map(|(i, j)| j.map(|j| (i, j as usize)))
     }
 }
 
@@ -289,7 +339,7 @@ impl Variants {
         }
     }
 
-    fn by_line(&mut self, functions: &[&Function]) -> &[usize] {
+    fn by_line(&mut self, functions: &Paged<GraphFunction>) -> &[usize] {
         match self {
             Self::Empty => &[],
             Self::One(i) => std::slice::from_ref(i),
@@ -301,22 +351,21 @@ impl Variants {
     }
 }
 
-fn match_functions<'a>(bf: &[&'a Function], hf: &[&'a Function], o: &GraphDiffOptions) -> Matches {
+fn match_functions(p: &Pair<'_>, o: &GraphDiffOptions) -> Matches {
+    let (bf, hf) = (&p.base.functions, &p.head.functions);
     let (nb, nh) = (bf.len(), hf.len());
 
     // matching: of_base[i] is base function i's head function, of_head[j] the reverse
     let (mut of_base, mut of_head) = (vec![None; nb], vec![None; nh]);
     let (mut b_variants, mut h_variants) = (vec![0; nb], vec![0; nh]);
     for (i, f) in bf.iter().enumerate() {
-        let to =
-            (f.symbol.as_ref().and_then(|s| o.renames.get(s))).or_else(|| o.renames.get(&f.id));
-        let found = to.and_then(|to| {
-            (0..nh).find(|&j| {
-                of_head[j].is_none() && (hf[j].id == *to || hf[j].symbol.as_ref() == Some(to))
-            })
+        let renamed = |id: Id| o.renames.get(p.base.str(id));
+        let to = f.symbol.and_then(renamed).or_else(|| renamed(f.id));
+        let found = to.and_then(|to| p.head.find(to)).and_then(|to| {
+            (0..nh).find(|&j| of_head[j].is_none() && (hf[j].id == to || hf[j].symbol == Some(to)))
         });
         if let Some(j) = found {
-            (of_base[i], of_head[j]) = (Some(j), Some(i));
+            (of_base[i], of_head[j]) = (Some(small(j)), Some(small(i)));
         }
     }
     // by (symbol or id, file, crate), then what is left by (symbol, file) alone: a function whose
@@ -324,26 +373,27 @@ fn match_functions<'a>(bf: &[&'a Function], hf: &[&'a Function], o: &GraphDiffOp
     let mut groups: FxHashMap<_, [Variants; 2]> =
         FxHashMap::with_capacity_and_hasher(nb.max(nh), Default::default());
     for same_crate in [true, false] {
-        let key = |f: &'a Function| match &f.symbol {
-            Some(s) => Some((s.as_str(), f.file.as_str(), same_crate.then_some(&f.krate))),
-            None => same_crate.then_some((f.id.as_str(), f.file.as_str(), Some(&f.krate))),
+        let key = |f: &GraphFunction, head: bool| {
+            let name = f.symbol.or(same_crate.then_some(f.id))?;
+            let krate = same_crate.then(|| p.number(head, f.krate));
+            Some((p.number(head, name), p.number(head, f.file), krate))
         };
         for (i, f) in bf.iter().enumerate().filter(|(i, _)| of_base[*i].is_none()) {
-            if let Some(k) = key(f) {
+            if let Some(k) = key(f, false) {
                 groups.entry(k).or_default()[0].push(i);
             }
         }
         for (j, f) in hf.iter().enumerate().filter(|(j, _)| of_head[*j].is_none()) {
-            if let Some(k) = key(f) {
+            if let Some(k) = key(f, true) {
                 groups.entry(k).or_default()[1].push(j);
             }
         }
         for (_, [mut bs, mut hs]) in groups.drain() {
             let (bs, hs) = (bs.by_line(bf), hs.by_line(hf));
             for (&i, &j) in bs.iter().zip(hs.iter()) {
-                (of_base[i], of_head[j]) = (Some(j), Some(i));
+                (of_base[i], of_head[j]) = (Some(small(j)), Some(small(i)));
             }
-            let n = bs.len().max(hs.len());
+            let n = small(bs.len().max(hs.len()));
             if n > 1 {
                 bs.iter().for_each(|&i| b_variants[i] = n);
                 hs.iter().for_each(|&j| h_variants[j] = n);
@@ -359,66 +409,64 @@ fn match_functions<'a>(bf: &[&'a Function], hf: &[&'a Function], o: &GraphDiffOp
     }
 }
 
-struct Numbered<'a> {
-    ids: Vec<&'a str>,
-    base_edges: Vec<NumberedEdge<'a>>,
-    head_edges: Vec<NumberedEdge<'a>>,
+struct Numbered<'p, 'a> {
+    pair: &'p Pair<'a>,
+    /// The strings of the nodes, by the numbers of the pair.
+    ids: Vec<u32>,
+    base_edges: Vec<NumberedEdge>,
+    head_edges: Vec<NumberedEdge>,
     base_commands: BTreeMap<&'a str, usize>,
     head_commands: BTreeMap<&'a str, usize>,
 }
 
-fn number_graphs<'a>(
-    b: &Snapshot<'a>,
-    h: &Snapshot<'a>,
-    bf: &[&'a Function],
-    hf: &[&'a Function],
-    of_head: &[Option<usize>],
-) -> Numbered<'a> {
-    let nb = bf.len();
+fn number_graphs<'p, 'a>(pair: &'p Pair<'a>, of_head: &[Option<u32>]) -> Numbered<'p, 'a> {
+    let nb = pair.base.functions.len();
     // nodes: a base function is its index, a head function its base function's or nb + its index,
     // any other id (an edge end that is no function) a number after those
-    let mut ids: Vec<&str> = bf.iter().chain(hf).map(|f| f.id.as_str()).collect();
-    let mut other: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut side = |s: &Snapshot<'a>, head: bool| {
-        let mut number = |id: &'a str| {
-            if let Some(i) = s.functions.get_index_of(id) {
-                if head {
-                    of_head[i].unwrap_or(nb + i)
-                } else {
-                    i
-                }
-            } else {
-                *other.entry(id).or_insert_with(|| {
+    let of_b = pair.base.functions.iter().map(|f| pair.number(false, f.id));
+    let of_h = pair.head.functions.iter().map(|f| pair.number(true, f.id));
+    let mut ids: Vec<u32> = of_b.chain(of_h).collect();
+    let mut other: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut side = |g: &'a CallGraph, head: bool| {
+        // the node of each string of this side that has one so far
+        let mut nodes = vec![NONE; g.strings()];
+        for (i, f) in g.functions.iter().enumerate() {
+            let same = if head { of_head[i] } else { None };
+            nodes[f.id.index()] = same.unwrap_or(small(if head { nb + i } else { i }));
+        }
+        let mut number = |id: Id| {
+            let node = &mut nodes[id.index()];
+            if *node == NONE {
+                let id = pair.number(head, id);
+                *node = *other.entry(id).or_insert_with(|| {
                     ids.push(id);
-                    ids.len() - 1
-                })
+                    small(ids.len() - 1)
+                });
             }
+            *node
         };
-        let mut edges = Vec::with_capacity(s.edges.values().map(Vec::len).sum());
-        for list in s.edges.values() {
-            let Some(first) = list.first() else { continue };
-            let from = small(number(&first.from));
-            let start = edges.len();
-            for &e in list {
-                edges.push((from, small(number(&e.to)), e));
-            }
-            edges[start..].sort_by_key(edge_key);
+        let mut edges: Vec<NumberedEdge> = Vec::with_capacity(g.edges.len());
+        for (index, e) in (0..).zip(g.edges.iter()) {
+            let (from, to, kind, conf) = (number(e.from), number(e.to), e.kind, e.conf);
+            edges.push((from, to, ListedEdge { index, kind, conf }));
+        }
+        for list in edges.chunk_by_mut(|a, b| a.0 == b.0) {
+            list.sort_by_key(edge_key);
         }
         // The sources mostly come in the order of their numbers, so with each list in order the
         // whole nearly is. Stable sorting keeps the first snapshot record for duplicate keys.
         edges.sort_by_key(edge_key);
         edges.dedup_by_key(|e| edge_key(e));
-        let roots = s
-            .commands
-            .iter()
-            .map(|c| (c.id.as_str(), number(&c.root)))
+        let roots = (g.commands.iter())
+            .map(|&(id, root)| (g.str(id), number(root) as usize))
             .collect();
         (edges, roots)
     };
 
-    let (base_edges, base_commands) = side(b, false);
-    let (head_edges, head_commands) = side(h, true);
+    let (base_edges, base_commands) = side(pair.base, false);
+    let (head_edges, head_commands) = side(pair.head, true);
     Numbered {
+        pair,
         ids,
         base_edges,
         head_edges,
@@ -427,7 +475,11 @@ fn number_graphs<'a>(
     }
 }
 
-impl<'a> Numbered<'a> {
+impl<'a> Numbered<'_, 'a> {
+    fn id(&self, node: usize) -> &'a str {
+        self.pair.str(self.ids[node])
+    }
+
     // per command of both sides: what its reach gained and lost, over the edges of adj and the
     // nodes keep passes
     fn reach_changes(
@@ -472,7 +524,7 @@ impl<'a> Numbered<'a> {
                     nodes
                 };
                 first.sort_unstable();
-                first.iter().map(|&n| ids[n]).collect::<Vec<_>>()
+                first.iter().map(|&n| self.id(n)).collect::<Vec<_>>()
             };
             if !added.is_empty() || !removed.is_empty() {
                 out.push(ReachChange {
@@ -505,8 +557,8 @@ impl<'a> Numbered<'a> {
             for v in was.symmetric_difference(&now) {
                 let only = if was.contains(v) { "base" } else { "head" };
                 violations.push(Violation::Reach {
-                    from: ids[u],
-                    to: ids[*v],
+                    from: self.id(u),
+                    to: self.id(*v),
                     only,
                 });
             }
@@ -522,23 +574,20 @@ impl<'a> Numbered<'a> {
 }
 
 #[derive(Default)]
-struct EdgeDiff<'a> {
-    added: Vec<EdgeLine<'a>>,
-    removed: Vec<EdgeLine<'a>>,
+struct EdgeDiff {
+    added: Vec<u32>,
+    removed: Vec<u32>,
     metadata_changed: usize,
     touched: Vec<bool>,
 }
 
 /// Merge the ordered edge lists once. A switch between inferred and direct counts
 /// as a metadata change and also affects both endpoints' direct neighborhoods.
-fn edges_only<'a>(
-    mut base: &[NumberedEdge<'a>],
-    mut head: &[NumberedEdge<'a>],
-    nodes: usize,
-) -> EdgeDiff<'a> {
+fn edges_only(graph: &Numbered<'_, '_>) -> EdgeDiff {
     use std::cmp::Ordering;
+    let (p, mut base, mut head) = (graph.pair, &*graph.base_edges, &*graph.head_edges);
     let mut diff = EdgeDiff {
-        touched: vec![false; nodes],
+        touched: vec![false; graph.ids.len()],
         ..EdgeDiff::default()
     };
     while !base.is_empty() || !head.is_empty() {
@@ -551,13 +600,13 @@ fn edges_only<'a>(
             Ordering::Less => {
                 let (u, v, e) = base[0];
                 base = &base[1..];
-                diff.removed.push(EdgeLine(e));
+                diff.removed.push(e.index);
                 (u, v, e.conf.is_none())
             }
             Ordering::Greater => {
                 let (u, v, e) = head[0];
                 head = &head[1..];
-                diff.added.push(EdgeLine(e));
+                diff.added.push(e.index);
                 (u, v, e.conf.is_none())
             }
             Ordering::Equal => {
@@ -565,7 +614,10 @@ fn edges_only<'a>(
                 let g = head[0].2;
                 base = &base[1..];
                 head = &head[1..];
-                if (e.conf, &e.via, &e.ctx) != (g.conf, &g.via, &g.ctx) {
+                let of_base = &p.base.edges[e.index as usize];
+                let of_head = &p.head.edges[g.index as usize];
+                let same = p.same(of_base.via, of_head.via) && p.same(of_base.ctx, of_head.ctx);
+                if e.conf != g.conf || !same {
                     diff.metadata_changed += 1;
                 }
                 (u, v, e.conf.is_none() != g.conf.is_none())
@@ -593,29 +645,28 @@ fn edges_only<'a>(
 /// matched functions over direct edges once the paths through removed (base) or added (head)
 /// functions are contracted, and whether each command still reaches the same matched functions.
 pub fn graph_diff(base: &Atlas, head: &Atlas, o: &GraphDiffOptions) -> Value {
-    serde_json::to_value(compare_graphs(base, head, o)).expect("a report is plain JSON")
+    let (base, head) = (CallGraph::of(base), CallGraph::of(head));
+    serde_json::to_value(compare_graphs(&base, &head, o)).expect("a report is plain JSON")
 }
 
 /// [`graph_diff`] before it is made into JSON, for a caller that writes it out once.
-pub fn compare_graphs<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) -> GraphDiff<'a> {
-    let (b, h) = (
-        History::new(base).into_last(),
-        History::new(head).into_last(),
-    );
-    let bf: Vec<&'a Function> = b.functions.values().copied().collect();
-    let hf: Vec<&'a Function> = h.functions.values().copied().collect();
-
-    let matches = match_functions(&bf, &hf, o);
-    let graph = number_graphs(&b, &h, &bf, &hf, &matches.of_head);
-    let changes = edges_only(&graph.base_edges, &graph.head_edges, graph.ids.len());
+pub fn compare_graphs<'a>(
+    base: &'a CallGraph,
+    head: &'a CallGraph,
+    o: &GraphDiffOptions,
+) -> GraphDiff<'a> {
+    let pair = Pair::new(base, head);
+    let matches = match_functions(&pair, o);
+    let graph = number_graphs(&pair, &matches.of_head);
+    let changes = edges_only(&graph);
 
     // A file has many functions: collecting would make room for one file each.
-    let files = |fs: &[&'a Function]| {
+    let files = |g: &CallGraph, head: bool| {
         let mut files = FxHashSet::default();
-        fs.iter().for_each(|f| _ = files.insert(f.file.as_str()));
+        (g.functions.iter()).for_each(|f| _ = files.insert(pair.number(head, f.file)));
         files
     };
-    let (b_files, h_files) = (files(&bf), files(&hf));
+    let (b_files, h_files) = (files(base, false), files(head, true));
     let nodes = graph.ids.len();
     let commands = CommandLists {
         added: only_in(&graph.head_commands, &graph.base_commands),
@@ -626,31 +677,31 @@ pub fn compare_graphs<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions
             &|_| true,
         ),
     };
-    let functions = function_lists(&bf, &hf, &matches, &changes.touched);
+    let functions = function_lists(&pair, &matches, &changes.touched);
     GraphDiff {
-        base: side(base, &b, b_files.len()),
-        head: side(head, &h, h_files.len()),
+        base: side(base, b_files.len()),
+        head: side(head, h_files.len()),
         common_file_count: b_files.intersection(&h_files).count(),
         edge_metadata_changed: changes.metadata_changed,
         has_sem_hash: functions.hashed.is_some(),
         functions,
         edges: EdgeLists {
-            added: changes.added,
-            removed: changes.removed,
+            added: EdgeLines(head, changes.added),
+            removed: EdgeLines(base, changes.removed),
         },
         commands,
         refactor_check: o.expect_refactor.then(|| graph.refactor_check(&matches)),
     }
 }
 
-fn side<'a>(a: &'a Atlas, s: &Snapshot<'a>, file_count: usize) -> Side<'a> {
+fn side(g: &CallGraph, file_count: usize) -> Side<'_> {
     Side {
-        snapshot: &a.snapshot,
-        commit: a.commits().last().map_or(&a.base.commit.sha, |c| &c.sha),
-        function_count: s.functions.len(),
-        edge_count: s.edges.values().map(Vec::len).sum(),
+        snapshot: &g.snapshot,
+        commit: &g.commit,
+        function_count: g.functions.len(),
+        edge_count: g.edges.len(),
         file_count,
-        crates: a.crates.iter().map(|c| c.id.as_str()).collect(),
+        crates: &g.crates,
     }
 }
 
@@ -659,46 +710,38 @@ fn only_in<'a>(a: &BTreeMap<&'a str, usize>, b: &BTreeMap<&'a str, usize>) -> Ve
     a.keys().filter(|c| !b.contains_key(*c)).copied().collect()
 }
 
-fn function_lists<'a>(
-    bf: &[&'a Function],
-    hf: &[&'a Function],
-    matches: &Matches,
-    touched: &[bool],
-) -> FunctionLists<'a> {
-    let unmatched = |fs: &[&'a Function], of: &[Option<usize>], variants: &[usize]| {
-        (0..fs.len())
+fn function_lists<'a>(p: &Pair<'a>, matches: &Matches, touched: &[bool]) -> FunctionLists<'a> {
+    let (bf, hf) = (&p.base.functions, &p.head.functions);
+    let unmatched = |of: &[Option<u32>], variants: &[u32]| {
+        (0..of.len())
             .filter(|&i| of[i].is_none())
-            .map(|i| FunctionLine {
-                function: fs[i],
-                variants: variants[i],
-            })
+            .map(|i| (small(i), variants[i]))
             .collect()
     };
-    let listed = |keep: &dyn Fn(&Function, &Function, usize) -> bool| -> Vec<FunctionLine<'a>> {
-        (matches.pairs())
-            .filter(|&(i, j)| keep(bf[i], hf[j], i))
-            .map(|(_, j)| FunctionLine {
-                function: hf[j],
-                variants: matches.h_variants[j],
-            })
-            .collect()
+    let listed = |keep: &dyn Fn(&GraphFunction, &GraphFunction, usize) -> bool| {
+        let lines = (matches.pairs())
+            .filter(|&(i, j)| keep(&bf[i], &hf[j], i))
+            .map(|(_, j)| (small(j), matches.h_variants[j]))
+            .collect();
+        FunctionLines(p.head, lines)
     };
+    let same_body = |b: &GraphFunction, h: &GraphFunction| p.same(Some(b.hash), Some(h.hash));
     let has_sem_hash = matches
         .pairs()
         .any(|(i, j)| bf[i].sem_hash.is_some() && hf[j].sem_hash.is_some());
     FunctionLists {
-        added: unmatched(hf, &matches.of_head, &matches.h_variants),
-        removed: unmatched(bf, &matches.of_base, &matches.b_variants),
-        body_changed: listed(&|b, h, _| b.hash != h.hash),
-        semantic_only: listed(&|b, h, i| touched[i] && b.hash == h.hash),
+        added: FunctionLines(p.head, unmatched(&matches.of_head, &matches.h_variants)),
+        removed: FunctionLines(p.base, unmatched(&matches.of_base, &matches.b_variants)),
+        body_changed: listed(&|b, h, _| !same_body(b, h)),
+        semantic_only: listed(&|b, h, i| touched[i] && same_body(b, h)),
         hashed: has_sem_hash.then(|| HashLists {
-            sem_changed: listed(&|b, h, _| differs(&b.sem_hash, &h.sem_hash)),
-            dep_changed: listed(&|b, h, _| differs(&b.dep_hash, &h.dep_hash)),
+            sem_changed: listed(&|b, h, _| p.differs(b.sem_hash, h.sem_hash)),
+            dep_changed: listed(&|b, h, _| p.differs(b.dep_hash, h.dep_hash)),
             cosmetic_only: listed(&|b, h, _| {
-                b.hash != h.hash
+                !same_body(b, h)
                     && b.sem_hash.is_some()
-                    && b.sem_hash == h.sem_hash
-                    && !differs(&b.dep_hash, &h.dep_hash)
+                    && p.same(b.sem_hash, h.sem_hash)
+                    && !p.differs(b.dep_hash, h.dep_hash)
             }),
         }),
     }
@@ -868,8 +911,9 @@ mod tests {
         let d = graph_diff(&base, &head, &o);
         assert_eq!(d["edges"]["added"], json!([record]));
         // written straight from the records, the report has the same bytes
+        let (b, h) = (CallGraph::of(&base), CallGraph::of(&head));
         assert_eq!(
-            serde_json::to_string(&compare_graphs(&base, &head, &o)).expect("json"),
+            serde_json::to_string(&compare_graphs(&b, &h, &o)).expect("json"),
             d.to_string()
         );
     }

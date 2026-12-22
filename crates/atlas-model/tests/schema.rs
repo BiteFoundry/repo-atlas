@@ -2,7 +2,7 @@
 mod common;
 
 use atlas_model::schema::{Test, TestDep, TestDepKind, TestEntryCtx};
-use atlas_model::{Atlas, LoadError};
+use atlas_model::{Atlas, CallGraph, LoadError};
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -114,13 +114,16 @@ fn graph_reader_leaves_out_only_bodies_and_tests() {
 }
 
 /// What the graph reader leaves out is checked as before: each field of a test that has them all
-/// is removed, renamed or given values of other types, and the two readers take the same ones.
+/// is removed, renamed or given values of other types, and the two readers take the same ones. So
+/// does the reader of the call graph, which has records of its own.
 #[test]
 fn graph_reader_refuses_what_the_full_reader_refuses() {
     fn same(v: &serde_json::Value) -> bool {
         let text = v.to_string();
         let full = Atlas::from_json(&text).is_ok();
         assert_eq!(Atlas::graph_from_json(&text).is_ok(), full, "{text}");
+        let graph = CallGraph::read(&mut text.as_bytes(), text.len());
+        assert_eq!(graph.is_some(), full, "{text}");
         full
     }
     let s = |s: &str| s.to_string();
@@ -147,6 +150,18 @@ fn graph_reader_refuses_what_the_full_reader_refuses() {
     let mut v = common::read_json("strata/atlas-data.json");
     v["tests"] = serde_json::json!([test]);
     v["base"]["tests"] = v["tests"].clone();
+    v["base"]["testCoverage"] = serde_json::Value::Null;
+    v["base"]["edges"][0] = serde_json::json!({
+        "from": "a", "to": "b", "kind": "call", "cond": null, "via": null, "conf": null,
+        "ctx": null, "candidates": null,
+        "sites": [{"line": 1, "col": null, "loopDepth": null, "cond": null}],
+    });
+    for k in "doc hub note libTrait endLine unresolvedCalls indirectCalls unindexedCalls meta \
+        externalCalls partial semHash semLines depHash signature metrics"
+        .split_whitespace()
+    {
+        v["base"]["functions"][0][k] = serde_json::Value::Null;
+    }
     assert!(same(&v));
 
     let at = |v: &serde_json::Value, p: &str| v.pointer(p).unwrap().as_object().unwrap().clone();
@@ -157,6 +172,10 @@ fn graph_reader_refuses_what_the_full_reader_refuses() {
         "/tests/0/entryCtx/0",
         "/base/tests/0",
         "/base/functions/0",
+        "/base/edges/0",
+        "/base/edges/0/sites/0",
+        "/base",
+        "",
     ] {
         for k in at(&v, p).keys() {
             let mut variants = vec![at(&v, p), at(&v, p)];
