@@ -292,13 +292,18 @@ pub(crate) fn active_root(spec: &Value, path: &Path) -> Result<PathBuf> {
     let path = local_key(&path.to_string_lossy());
     std::iter::once(field(spec, "Root")?.to_owned())
         .chain(indexed(spec, "AltRoots"))
-        .filter(|root| {
-            let r = local_key(root);
+        .filter_map(|root| {
+            let resolved = std::fs::canonicalize(&root)
+                .ok()
+                .map(|p| slash(&p.to_string_lossy()))
+                .unwrap_or_else(|| slash(&root));
+            let r = local_key(&resolved);
             path.strip_prefix(r.trim_end_matches('/'))
                 .is_some_and(|s| s.is_empty() || s.starts_with('/'))
+                .then_some(resolved)
         })
         .max_by_key(String::len)
-        .map(|s| PathBuf::from(slash(&s)))
+        .map(PathBuf::from)
         .context("analysis root outside P4 Root and AltRoots")
 }
 

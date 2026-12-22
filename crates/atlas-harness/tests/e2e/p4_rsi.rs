@@ -403,7 +403,7 @@ fn slash(p: &Path) -> String {
 }
 impl Project {
     fn new(mode: &str) -> Self {
-        let dir = env::temp_dir().join(format!(
+        let raw = env::temp_dir().join(format!(
             "w5-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -411,6 +411,13 @@ impl Project {
                 .unwrap()
                 .as_nanos()
         ));
+        fs::create_dir_all(&raw).unwrap();
+        let real = raw.canonicalize().unwrap();
+        let dir = real
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .unwrap_or(real);
         let root = dir.join("work/dev");
         for sub in [
             "bin",
