@@ -128,24 +128,37 @@ impl P4Client {
 
     pub fn connect(orig_analysis_root: &Path) -> Result<Self> {
         let mut c = Self {
-            orig_analysis_root: std::path::absolute(orig_analysis_root)?,
+            orig_analysis_root: std::path::absolute(orig_analysis_root)
+                .map_err(|e| P4Error::new(P4ErrorKind::Indeterminate, "info", &e.to_string()))?,
             ..Self::default()
         };
         let info = c.one(P4ReadCmd::Info)?;
-        c.server_address = field(&info, "serverAddress")?.into();
-        c.user_name = field(&info, "userName")?.into();
-        c.client_name = field(&info, "clientName")?.into();
+        c.server_address = command_field("info", &info, "serverAddress")?.into();
+        c.user_name = command_field("info", &info, "userName")?.into();
+        c.client_name = command_field("info", &info, "clientName")?.into();
         let spec = c.one(P4ReadCmd::ClientOut)?;
         c.active_root = active_root(&spec, &c.orig_analysis_root)?;
         c.view = indexed(&spec, "View");
-        c.line_end = field(&spec, "LineEnd")?.into();
-        c.options = field(&spec, "Options")?.into();
+        c.line_end = command_field("client", &spec, "LineEnd")?.into();
+        c.options = command_field("client", &spec, "Options")?.into();
         Ok(c)
     }
 
     pub(crate) fn one(&self, cmd: P4ReadCmd) -> Result<Value> {
+        let command = match cmd {
+            P4ReadCmd::Info => "info",
+            P4ReadCmd::ClientOut => "client",
+            _ => unreachable!(),
+        };
         let mut rows = self.records(cmd)?;
-        ensure!(rows.len() == 1, "expected one P4 record");
+        ensure!(
+            rows.len() == 1,
+            P4Error::new(
+                P4ErrorKind::Indeterminate,
+                command,
+                "expected one P4 record"
+            )
+        );
         Ok(rows.remove(0))
     }
 
@@ -230,7 +243,8 @@ impl P4Client {
             Ok((output, write.join().unwrap()))
         })
         .map_err(connection)?;
-        let failed = !output.status.success() || !output.stderr.is_empty() || written.is_err();
+        let clean_io = output.stderr.is_empty() && written.is_ok();
+        let failed = !output.status.success() || !clean_io;
         if let PrintBatchRaw(paths) = &cmd {
             if failed {
                 return Err(error(P4ErrorKind::ConnectionOrAuth, "command failed").into());
@@ -241,19 +255,18 @@ impl P4Client {
         }
         let parsed = classify_mj_records(&cmd, &output.stdout, error);
         if failed {
+            use P4ErrorKind::*;
             match &parsed {
                 Err(e)
-                    if e.downcast_ref::<P4Error>()
-                        .is_some_and(|e| e.kind != P4ErrorKind::Indeterminate) => {}
-                Ok(s)
-                    if s.had_not_in_view
-                        && s.rows.is_empty()
-                        && output.stderr.is_empty()
-                        && written.is_ok() =>
-                {
-                    return Err(error(P4ErrorKind::Unmapped, "not in client view").into());
+                    if e.downcast_ref::<P4Error>().is_some_and(|e| match e.kind {
+                        Permission | ConnectionOrAuth | UnsupportedView => true,
+                        Unmapped => clean_io,
+                        Indeterminate => false,
+                    }) => {}
+                Ok(s) if s.had_not_in_view && s.rows.is_empty() && clean_io => {
+                    return Err(error(Unmapped, "not in client view").into());
                 }
-                _ => return Err(error(P4ErrorKind::ConnectionOrAuth, "command failed").into()),
+                _ => return Err(error(ConnectionOrAuth, "command failed").into()),
             }
         }
         let result = parsed?;
@@ -261,45 +274,9 @@ impl P4Client {
             return Ok(P4Response::Scope(result));
         }
         let rows = result.rows;
-        let validate = || -> Result<()> {
-            match &cmd {
-                WhereFiles(paths) => {
-                    resolve_where(paths, &rows)?;
-                }
-                FilesAtRevs(paths) | FstatAtRevs(paths) => {
-                    let mut pending: BTreeSet<_> = paths.iter().collect();
-                    ensure!(pending.len() == paths.len(), "duplicate revision requests");
-                    for row in &rows {
-                        let depot = field(row, "depotFile")?;
-                        let rev = number(
-                            row,
-                            if matches!(cmd, FilesAtRevs(_)) {
-                                "rev"
-                            } else {
-                                "haveRev"
-                            },
-                        )?;
-                        ensure!(
-                            pending.remove(&format!("{depot}#{rev}")),
-                            "unexpected {} response for {depot}#{rev}",
-                            args[0]
-                        );
-                    }
-                    if let Some(path) = pending.first() {
-                        bail!("missing p4 {} response for {path}", args[0]);
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        };
-        validate().map_err(|e| {
-            if e.is::<P4Error>() {
-                e
-            } else {
-                error(P4ErrorKind::Indeterminate, &e.to_string()).into()
-            }
-        })?;
+        if let WhereFiles(paths) = &cmd {
+            resolve_where_entries(paths, &rows)?;
+        }
         Ok(P4Response::Records(rows))
     }
 }
@@ -310,12 +287,92 @@ pub(crate) fn field<'a>(r: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .with_context(|| format!("missing P4 {key}"))
 }
+fn command_field<'a>(command: &str, row: &'a Value, key: &str) -> Result<&'a str> {
+    field(row, key)
+        .map_err(|e| P4Error::new(P4ErrorKind::Indeterminate, command, &e.to_string()).into())
+}
 pub(crate) fn number(r: &Value, key: &str) -> Result<u32> {
     r[key]
         .as_u64()
         .and_then(|n| n.try_into().ok())
         .or_else(|| r[key].as_str()?.parse().ok())
         .with_context(|| format!("invalid P4 {key}"))
+}
+
+const FILE_STAT_KEYS: [&str; 7] = [
+    "depotFile",
+    "clientFile",
+    "path",
+    "action",
+    "haveRev",
+    "rev",
+    "workRev",
+];
+
+fn has_file_keys(r: &Value) -> bool {
+    FILE_STAT_KEYS.iter().any(|key| r.get(*key).is_some())
+}
+
+fn has_int_level(r: &Value) -> bool {
+    let level = &r["level"];
+    level.is_i64()
+        || level.is_u64()
+        || level.as_str().is_some_and(|s| {
+            let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn is_permission_text(msg: &str) -> bool {
+    [
+        "no permission",
+        "don't have permission",
+        "not permitted",
+        "protected namespace",
+        "access denied",
+        "permission denied",
+    ]
+    .iter()
+    .any(|s| msg.contains(s))
+}
+
+fn is_connection_text(msg: &str) -> bool {
+    [
+        "connect to server failed",
+        "session has expired",
+        "perforce password",
+        "not logged in",
+        "invalid client",
+        "unknown - use 'client'",
+    ]
+    .iter()
+    .any(|s| msg.contains(s))
+}
+
+fn is_benign_file_info_suffix(msg: &str) -> bool {
+    msg.rsplit_once(" - ").is_some_and(|(_, rhs)| {
+        let rhs = rhs.trim_end_matches(['\r', '\n']);
+        matches!(rhs, "empty, assuming text." | "unreadable, assuming text.")
+            || rhs.starts_with("must sync/resolve ")
+            || rhs.starts_with("also opened by ")
+    })
+}
+
+fn is_empty_result_text(cmd: &P4ReadCmd, msg: &str, generic: Option<u32>) -> bool {
+    use P4ReadCmd::*;
+    match cmd {
+        Have(_) => msg.contains("file(s) not on client"),
+        Opened(_) => msg.contains("file(s) not opened on this client"),
+        ReconcilePreview(_) => msg.contains("no file(s) to reconcile"),
+        ShelvedChanges(_) => {
+            msg.contains("no such file(s)")
+                || generic == Some(17)
+                    && ["no changes", "no shelved changes", "no matching changes"]
+                        .iter()
+                        .any(|s| msg.contains(s))
+        }
+        _ => false,
+    }
 }
 
 fn classify_mj_records(
@@ -332,60 +389,53 @@ fn classify_mj_records(
             .ok()
             .filter(Value::is_object)
             .ok_or_else(|| error(Indeterminate, "invalid P4 JSON"))?;
-        let code = r["code"] == "error";
-        if r.get("severity").is_some() || code {
-            let severity = number(&r, "severity").ok();
-            let generic = number(&r, "generic").ok();
+        let code = r.get("code").map(|v| v.as_str().unwrap_or_default());
+        if !matches!(code, None | Some("stat" | "info" | "error")) {
+            failure.get_or_insert_with(|| error(Indeterminate, "unexpected P4 record code"));
+            continue;
+        }
+        let diagnostic =
+            code == Some("error") || r.get("severity").is_some() || r.get("generic").is_some();
+        let info = !diagnostic
+            && (code == Some("info") || code.is_none() && has_int_level(&r))
+            && !has_file_keys(&r);
+        if diagnostic || info && r["data"].is_string() {
+            let (severity, generic) = if diagnostic {
+                (number(&r, "severity").ok(), number(&r, "generic").ok())
+            } else {
+                (None, None)
+            };
             let msg = r["data"].as_str().unwrap_or_default().to_ascii_lowercase();
-            let has = |patterns: &[&str]| patterns.iter().any(|s| msg.contains(s));
-            let kind = if generic == Some(6)
-                || has(&[
-                    "no permission",
-                    "don't have permission",
-                    "not permitted",
-                    "protected namespace",
-                    "access denied",
-                    "permission denied",
-                ]) {
+            let kind = if code == Some("stat") {
+                Indeterminate
+            } else if info && is_benign_file_info_suffix(&msg) {
+                continue;
+            } else if generic == Some(6) || is_permission_text(&msg) {
                 Permission
-            } else if matches!(generic, Some(36 | 38))
-                || has(&[
-                    "connect to server failed",
-                    "session has expired",
-                    "perforce password",
-                    "not logged in",
-                    "invalid client",
-                    "unknown - use 'client'",
-                ])
-            {
+            } else if matches!(generic, Some(36 | 38)) || is_connection_text(&msg) {
                 ConnectionOrAuth
-            } else if matches!(cmd, WhereScope(_))
-                && severity.is_some_and(|s| s <= 3)
-                && msg.contains("not in client view")
-            {
-                out.had_not_in_view = true;
-                continue;
-            } else if severity == Some(2)
-                && (!code || generic == Some(17))
-                && match cmd {
-                    Have(_) => msg.contains("file(s) not on client"),
-                    Opened(_) => msg.contains("file(s) not opened on this client"),
-                    ReconcilePreview(_) => msg.contains("no file(s) to reconcile"),
-                    ShelvedChanges(_) => {
-                        msg.contains("no such file(s)")
-                            || generic == Some(17)
-                                && has(&["no changes", "no shelved changes", "no matching changes"])
-                    }
-                    _ => false,
-                }
-            {
-                continue;
-            } else if !code && matches!(severity, Some(0 | 1)) {
-                if r.get("depotFile").is_none() {
+            } else if msg.contains("not in client view") {
+                if matches!(cmd, WhereScope(_) | WhereFiles(_))
+                    && (info || severity.is_some_and(|s| s <= 3))
+                {
+                    out.had_not_in_view = true;
                     continue;
                 }
-                r.sort_all_objects();
-                out.rows.push(r);
+                Indeterminate
+            } else if info
+                || severity == Some(2)
+                    && !has_file_keys(&r)
+                    && matches!(generic, None | Some(17))
+                    && (code.is_none() || code == Some("error") && generic == Some(17))
+                    && is_empty_result_text(cmd, &msg, generic)
+            {
+                continue;
+            } else if code != Some("error") && matches!(severity, Some(0 | 1)) && generic.is_none()
+            {
+                if has_file_keys(&r) {
+                    r.sort_all_objects();
+                    out.rows.push(r);
+                }
                 continue;
             } else {
                 Indeterminate
@@ -399,6 +449,8 @@ fn classify_mj_records(
             if failure.is_none() || kind == ConnectionOrAuth {
                 failure = Some(e);
             }
+        } else if info && code == Some("info") {
+            failure.get_or_insert_with(|| error(Indeterminate, "invalid P4 info record"));
         } else {
             r.sort_all_objects();
             out.rows.push(r);
@@ -406,6 +458,22 @@ fn classify_mj_records(
     }
     if let Some(e) = failure {
         return Err(e.into());
+    }
+    if let WhereFiles(requested) = cmd
+        && out.had_not_in_view
+    {
+        let (mapped, _) = apply_where_rows(&out.rows)?;
+        let active_depots: BTreeSet<_> = mapped.values().map(|(_, depot)| depot.as_str()).collect();
+        let active_locals: BTreeSet<_> = mapped.keys().map(String::as_str).collect();
+        let missing = requested.iter().find(|req| {
+            !active_depots.contains(req.as_str())
+                && !active_locals.contains(local_key(&unescape_p4_depot(req)).as_str())
+        });
+        return Err(P4Error {
+            path: missing.cloned(),
+            ..error(Unmapped, "not in client view")
+        }
+        .into());
     }
     Ok(out)
 }
@@ -475,7 +543,7 @@ pub(crate) fn local_key(path: &str) -> String {
 
 pub(crate) fn active_root(spec: &Value, path: &Path) -> Result<PathBuf> {
     let path = local_key(&path.to_string_lossy());
-    std::iter::once(field(spec, "Root")?.to_owned())
+    std::iter::once(command_field("client", spec, "Root")?.to_owned())
         .chain(indexed(spec, "AltRoots"))
         .filter_map(|root| {
             let resolved = std::fs::canonicalize(&root)
@@ -489,7 +557,14 @@ pub(crate) fn active_root(spec: &Value, path: &Path) -> Result<PathBuf> {
         })
         .max_by_key(String::len)
         .map(PathBuf::from)
-        .context("analysis root outside P4 Root and AltRoots")
+        .ok_or_else(|| {
+            P4Error::new(
+                P4ErrorKind::Unmapped,
+                "client",
+                "analysis root outside P4 Root and AltRoots",
+            )
+            .into()
+        })
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,13 +623,13 @@ pub fn split_view_line(line: &str) -> Option<(String, String)> {
     (parts.next().is_none() && !quoted).then_some(pair)
 }
 
-fn base(s: &str) -> &str {
+pub(crate) fn base(s: &str) -> &str {
     s.strip_suffix("/...").unwrap_or(s)
 }
 fn wildcard(s: &str) -> bool {
     s.contains('*') || s.contains("...") || s.contains("%%")
 }
-fn under(rel: &str, dir: &str) -> bool {
+pub(crate) fn under(rel: &str, dir: &str) -> bool {
     if dir.is_empty() {
         !rel.is_empty()
     } else {
@@ -795,40 +870,70 @@ impl ScopeMapping {
     }
 }
 
-/// Process the view in server order, retaining the final mapping for each local path.
-pub fn resolve_where(paths: &[String], rows: &[Value]) -> Result<BTreeMap<String, String>> {
-    let mut mapped = BTreeMap::new();
+// Normalized local key -> (original slash path, depot).
+type WhereEntries = BTreeMap<String, (String, String)>;
+
+/// Apply rules in server order. Excluded paths are seen but no longer active.
+fn apply_where_rows(rows: &[Value]) -> Result<(WhereEntries, BTreeSet<String>)> {
+    let mut mapped = WhereEntries::new();
     let mut seen = BTreeSet::new();
     for row in rows {
-        let raw = field(row, "depotFile")?;
+        let raw = command_field("where", row, "depotFile")?;
+        let path = slash(command_field("where", row, "path")?);
         if raw.starts_with('&') || row.get("andmap").is_some() || wildcard(raw) {
-            return Err(unsupported(field(row, "path")?, "unsupported file mapping"));
+            return Err(unsupported(&path, "unsupported file mapping"));
         }
         let depot = raw.trim_start_matches(['-', '+']);
-        let path = local_key(field(row, "path")?);
-        seen.insert(path.clone());
+        let key = local_key(&path);
+        seen.insert(key.clone());
         seen.insert(depot.to_owned());
         if let Some(client) = row["clientFile"].as_str() {
             seen.insert(client.to_owned());
         }
         if raw.starts_with('-') || row.get("unmap").is_some() {
-            mapped.remove(&path);
+            mapped.remove(&key);
             continue;
         }
         if (raw.starts_with('+') || row.get("overlay").is_some())
-            && mapped.get(&path).is_some_and(|old| old != depot)
+            && mapped.get(&key).is_some_and(|(_, old)| old != depot)
         {
             return Err(unsupported(&path, "ambiguous P4 overlay"));
         }
-        mapped.insert(path, depot.to_owned());
+        mapped.insert(key, (path, depot.to_owned()));
     }
-    for path in paths {
-        ensure!(
-            seen.contains(path) || seen.contains(&local_key(&unescape_p4_depot(path))),
-            "missing p4 where mapping for {path}"
-        );
+    Ok((mapped, seen))
+}
+
+fn resolve_where_entries(requested: &[String], rows: &[Value]) -> Result<WhereEntries> {
+    let (mapped, seen) = apply_where_rows(rows)?;
+    for req in requested {
+        if !seen.contains(req) && !seen.contains(&local_key(&unescape_p4_depot(req))) {
+            return Err(P4Error {
+                path: Some(req.clone()),
+                ..P4Error::new(P4ErrorKind::Unmapped, "where", "missing p4 where mapping")
+            }
+            .into());
+        }
     }
     Ok(mapped)
+}
+
+pub fn resolve_where(paths: &[String], rows: &[Value]) -> Result<BTreeMap<String, String>> {
+    Ok(resolve_where_entries(paths, rows)?
+        .into_iter()
+        .map(|(key, (_, depot))| (key, depot))
+        .collect())
+}
+
+pub fn resolve_where_by_depot(
+    requested: &[String],
+    rows: &[Value],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut by_depot = BTreeMap::<String, Vec<String>>::new();
+    for (path, depot) in resolve_where_entries(requested, rows)?.into_values() {
+        by_depot.entry(depot).or_default().push(path);
+    }
+    Ok(by_depot)
 }
 
 // P4 -G emits a stream of marshal dictionaries. Only metadata is UTF-8.
@@ -1025,6 +1130,85 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn output_info_keeps_only_file_and_unclassified_rows() -> Result<()> {
+        let rows = br#"{"level":1,"data":"//d/a - must sync/resolve #2 before submitting"}
+            {"severity":1,"clientFile":"/ws/a","action":"edit"}
+            {"level":1,"data":"//d/a - also opened by other@ws"}
+            {"level":34,"data":"/ws/no permission.txt - empty, assuming text.\r\n"}
+            {"level":34,"data":"/ws/a - unreadable, assuming text."}
+            {"level":"1","data":"server message"}
+            {"code":"info","data":"welcome"}
+            {"code":"info","path":"/ws/b"}
+            {"level":1,"data":"file","workRev":1}
+            {"data":"unexpected"}"#;
+        let out = classify_mj_records(&P4ReadCmd::ReconcilePreview(vec![]), rows, |k, d| {
+            P4Error::new(k, "reconcile", d)
+        })?;
+        assert_eq!(
+            out.rows,
+            [
+                json!({"action":"edit","clientFile":"/ws/a","severity":1}),
+                json!({"code":"info","path":"/ws/b"}),
+                json!({"level":1,"data":"file","workRev":1}),
+                json!({"data":"unexpected"}),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn output_info_and_diagnostics_preserve_real_errors() {
+        use P4ErrorKind::*;
+        use P4ReadCmd::*;
+        let empty = "no file(s) to reconcile";
+        for (r, expected) in [
+            (
+                json!({"level":1,"data":"Client 'ws' unknown - use 'client'..."}),
+                ConnectionOrAuth,
+            ),
+            (
+                json!({"code":"info","data":"//d/a - permission denied - contact administrator"}),
+                Permission,
+            ),
+            (json!({"level":1,"generic":6,"data":"welcome"}), Permission),
+            (json!({"code":"text","generic":6}), Indeterminate),
+            (json!({"code":null}), Indeterminate),
+            (json!({"code":"info","data":42}), Indeterminate),
+            (json!({"code":"stat","severity":1}), Indeterminate),
+            (
+                json!({"code":"info","severity":2,"data":empty}),
+                Indeterminate,
+            ),
+            (
+                json!({"severity":2,"generic":4,"data":empty}),
+                Indeterminate,
+            ),
+            (
+                json!({"severity":2,"generic":0,"data":"exclusive lock"}),
+                Indeterminate,
+            ),
+            (
+                json!({"severity":2,"generic":17,"action":"edit","data":empty}),
+                Indeterminate,
+            ),
+        ] {
+            let e = classify(ReconcilePreview(vec![]), r).unwrap_err();
+            assert_eq!(e.downcast_ref::<P4Error>().unwrap().kind, expected);
+        }
+        for r in [
+            json!({"level":1,"data":"not in client view"}),
+            json!({"code":"info","severity":1,"data":"not in client view"}),
+            json!({"severity":0,"data":"not in client view"}),
+        ] {
+            for cmd in [Have(vec![]), Opened(vec![]), ReconcilePreview(vec![])] {
+                let e = classify(cmd, r.clone()).unwrap_err();
+                assert_eq!(e.downcast_ref::<P4Error>().unwrap().kind, Indeterminate);
+            }
+            assert!(classify(WhereScope(vec![]), r).unwrap().had_not_in_view);
+        }
+    }
+
+    #[test]
     fn warnings_are_command_specific_and_diagnostics_do_not_echo_data() {
         use P4ErrorKind::*;
         use P4ReadCmd::*;
@@ -1067,6 +1251,77 @@ pub(crate) mod tests {
     }
     fn row(d: &str, p: &str) -> Value {
         json!({"depotFile":d,"path":format!("/w/{p}")})
+    }
+
+    #[test]
+    fn where_batch_attributes_only_inactive_requests_after_validation() {
+        use P4ErrorKind::*;
+        let cmd = P4ReadCmd::WhereFiles(vec!["//d/A".into(), "//d/B".into(), "//d/C".into()]);
+        let fail = |rows: &[Value]| {
+            let data = rows
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            classify_mj_records(&cmd, data.as_bytes(), |k, d| P4Error::new(k, "where", d))
+                .unwrap_err()
+                .downcast::<P4Error>()
+                .unwrap()
+        };
+        let mut rows = vec![
+            row("//d/A", "A"),
+            row("//d/B", "B"),
+            row("-//d/B", "B"),
+            json!({"severity":3,"data":"not in client view"}),
+        ];
+        let e = fail(&rows);
+        assert_eq!(e.kind, Unmapped);
+        assert_eq!(e.path.as_deref(), Some("//d/B"));
+        assert_eq!(e.detail, "not in client view");
+        rows.extend([row("//d/C", "C"), row("+//other/C", "C")]);
+        assert_eq!(fail(&rows).kind, UnsupportedView);
+        rows.push(json!({"level":1,"data":"not logged in"}));
+        assert_eq!(fail(&rows).kind, ConnectionOrAuth);
+        rows.push(json!({"generic":6}));
+        assert_eq!(fail(&rows).kind, Permission);
+    }
+
+    #[test]
+    fn where_by_depot_preserves_active_paths_and_reports_missing_requests() -> Result<()> {
+        let requested = ["//d/A".into(), "//d/B".into(), "//d/C".into()];
+        let rows = [
+            row("//d/A", "A"),
+            row("-//d/A", "A"),
+            json!({"depotFile":"//d/B","path":r"C:\Ws\Sub Dir\File.CC"}),
+            row("//d/C", "One"),
+            row("//d/C", "Two"),
+        ];
+        let paths = resolve_where_by_depot(&requested, &rows)?;
+        assert!(!paths.contains_key("//d/A"));
+        assert_eq!(paths["//d/B"], ["C:/Ws/Sub Dir/File.CC"]);
+        assert_eq!(paths["//d/C"], ["/w/One", "/w/Two"]);
+        let e = resolve_where_by_depot(&requested, &rows[..2])
+            .unwrap_err()
+            .downcast::<P4Error>()
+            .unwrap();
+        assert_eq!(e.kind, P4ErrorKind::Unmapped);
+        assert_eq!(e.command, "where");
+        assert_eq!(e.path.as_deref(), Some("//d/B"));
+        assert_eq!(e.detail, "missing p4 where mapping");
+        Ok(())
+    }
+
+    #[test]
+    fn where_info_matches_escaped_local_requests() {
+        let cmd = P4ReadCmd::WhereFiles(vec!["c:/ws/dir A/%2540".into(), "//d/B".into()]);
+        let rows = br#"{"level":1,"data":"not in client view"}
+            {"path":"C:/Ws/Dir A/%40","depotFile":"//d/A"}"#;
+        let e = classify_mj_records(&cmd, rows, |k, d| P4Error::new(k, "where", d))
+            .unwrap_err()
+            .downcast::<P4Error>()
+            .unwrap();
+        assert_eq!(e.kind, P4ErrorKind::Unmapped);
+        assert_eq!(e.path.as_deref(), Some("//d/B"));
     }
 
     #[test]
@@ -1180,14 +1435,33 @@ pub(crate) mod tests {
         let raw = "//d/@#%*%40";
         assert_eq!(escape_p4_wildcards(raw), "//d/%40%23%25%2A%2540");
         assert_eq!(unescape_p4_depot(&escape_p4_wildcards(raw)), raw);
+        assert_eq!(unescape_p4_depot("some dir/%2540"), "some dir/%40");
         let spec = json!({"Root":"/Src","AltRoots0":"D:/Alt","AltRoots1":"//Host/share"});
         assert!(active_root(&spec, Path::new("/src")).is_err());
-        assert!(active_root(&spec, Path::new("/Src2")).is_err());
+        let e = active_root(&spec, Path::new("/Src2"))
+            .unwrap_err()
+            .downcast::<P4Error>()
+            .unwrap();
+        assert_eq!(e.kind, P4ErrorKind::Unmapped);
+        assert_eq!(e.command, "client");
+        assert_eq!(e.detail, "analysis root outside P4 Root and AltRoots");
         assert_eq!(
             active_root(&spec, Path::new(r"d:\ALT\product")).unwrap(),
             Path::new("D:/Alt")
         );
         assert!(active_root(&spec, Path::new(r"\\host\Share\p")).is_ok());
+    }
+    #[test]
+    fn missing_connection_fields_name_the_command() {
+        for (command, key) in [("info", "serverAddress"), ("client", "Root")] {
+            let e = command_field(command, &json!({}), key)
+                .unwrap_err()
+                .downcast::<P4Error>()
+                .unwrap();
+            assert_eq!(e.kind, P4ErrorKind::Indeterminate);
+            assert_eq!(e.command, command);
+            assert_eq!(e.detail, format!("missing P4 {key}"));
+        }
     }
     #[test]
     fn exclusion_and_overlay_are_ordered() {
