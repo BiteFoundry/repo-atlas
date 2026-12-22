@@ -19,5 +19,10 @@ base64.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, optional = true }
 
+# build.rs packs the engine: the backend is the one atlas-cli gets through atlas-cpp, so that the
+# bytes do not depend on when it is packed
+[build-dependencies]
+flate2 = { workspace = true, features = ["zlib-rs"] }
+
 [lints]
 workspace = true
