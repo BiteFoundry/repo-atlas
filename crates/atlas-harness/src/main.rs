@@ -11,23 +11,44 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+pub mod baseline;
 mod beam;
-mod config;
+pub mod cdb_remap;
+pub mod config;
 mod context;
 mod cpp;
+pub mod export;
 mod gate;
 mod ledger;
 mod macro_plan;
 mod measure;
+pub mod p4;
+pub mod patch;
 mod ratchet;
 mod report;
+pub mod sandbox;
+pub mod test_runner;
 mod triage;
+pub mod workspace;
 
 use anyhow::Context as _;
+use config::VcsArg;
+
 use atlas_engine::MetricsSidecar;
 use atlas_model::Atlas;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PlanFormat {
+    Text,
+    Json,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum ReportFormat {
+    Md,
+    Json,
+}
 
 #[derive(Parser)]
 #[command(name = "atlas-harness", version, about)]
@@ -51,6 +72,18 @@ enum Cmd {
     },
     /// 후보마다 git worktree에서 에이전트를 돌리고, 게이트를 통과한 변경만 커밋한다
     Run(RunArgs),
+    /// Inspect an isolated RSI configuration without writing to the workspace.
+    Plan {
+        path: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "auto")]
+        vcs: VcsArg,
+        #[arg(long, default_value = "text")]
+        format: PlanFormat,
+        #[arg(long)]
+        full: bool,
+    },
     /// .atlas-harness/log.jsonl 실행 결과를 Markdown 표로 요약한다
     Report {
         /// 대상 저장소, 또는 log.jsonl 파일
@@ -58,6 +91,8 @@ enum Cmd {
         /// 요약할 실행 (로그의 run 값, 예: atlas-harness/1765480000). 기본은 마지막 실행
         #[arg(long)]
         run: Option<String>,
+        #[arg(long, default_value = "md")]
+        format: ReportFormat,
     },
 }
 
@@ -124,6 +159,8 @@ pub struct RunArgs {
     /// RSI 설정 파일. 명시한 경우에만 읽는다
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    #[arg(long, default_value = "auto")]
+    pub vcs: VcsArg,
     /// RSI에서 동시에 평가할 후보 수
     #[arg(long)]
     pub beam_width: Option<usize>,
@@ -227,6 +264,10 @@ impl RunArgs {
             );
         }
         let Some(path) = &self.config else {
+            anyhow::ensure!(
+                self.vcs != VcsArg::P4,
+                "--vcs p4 requires --config with version = 2"
+            );
             return Ok(None);
         };
         let corpus = std::path::absolute(
@@ -293,7 +334,45 @@ fn main() -> anyhow::Result<()> {
             }
             ratchet::run(args)
         }
-        Cmd::Report { path, run } => {
+        Cmd::Plan {
+            path,
+            config,
+            vcs,
+            format,
+            full,
+        } => {
+            let _ = (format, full);
+            let text = read(&config)?;
+            if config::version(&text)? == 2 {
+                config::load_v2(&text, &path, vcs, None)?;
+            } else {
+                anyhow::ensure!(vcs != VcsArg::P4, "--vcs p4 requires version = 2");
+            }
+            anyhow::bail!("plan not yet implemented (Wave 2)")
+        }
+        Cmd::Report {
+            path,
+            run,
+            format: ReportFormat::Json,
+        } => {
+            let file = if path.is_dir() {
+                path.join(".atlas-harness/log.jsonl")
+            } else {
+                path
+            };
+            let mut rows = report::rows(&read(&file)?);
+            if let Some(id) = run.or_else(|| report::last_run(&rows).map(str::to_owned)) {
+                rows.retain(|r| r["run"] == id);
+            }
+            anyhow::ensure!(!rows.is_empty(), "no matching run");
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+            Ok(())
+        }
+        Cmd::Report {
+            path,
+            run,
+            format: ReportFormat::Md,
+        } => {
             print!("{}", report::report(&path, run.as_deref())?);
             Ok(())
         }

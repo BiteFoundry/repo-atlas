@@ -3,7 +3,7 @@
 use crate::RunArgs;
 use anyhow::{Context as _, Result, ensure};
 use clap::{ArgMatches, parser::ValueSource};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env::consts::EXE_SUFFIX;
 use std::path::{Path, PathBuf};
@@ -95,7 +95,7 @@ pub enum TimeMetric {
     Wall,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Gate {
     pub time_metric: TimeMetric,
@@ -125,7 +125,7 @@ impl Default for Gate {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComplexityGate {
     pub max_changed_loc: Option<usize>,
@@ -281,8 +281,18 @@ pub fn load_config(
     corpus: &Path,
     cli: Option<CliOverrides<'_>>,
 ) -> Result<Config> {
-    let mut cfg: Config =
-        toml::from_str(&crate::read(path)?).with_context(|| path.display().to_string())?;
+    let text = crate::read(path)?;
+    if let Some(overrides) = &cli {
+        if version(&text).ok() == Some(2) {
+            load_v2(&text, repo, overrides.args.vcs, Some(overrides.matches))?;
+            anyhow::bail!("version = 2 run not yet implemented (Wave 2)");
+        }
+        ensure!(
+            overrides.args.vcs != VcsArg::P4,
+            "--vcs p4 requires version = 2"
+        );
+    }
+    let mut cfg: Config = toml::from_str(&text).with_context(|| path.display().to_string())?;
     if let Some(cli) = cli {
         cli.apply(&mut cfg);
     }
@@ -535,6 +545,428 @@ pub fn render_template(template: &str, vars: &TemplateVars<'_>) -> String {
         }
     }
     result
+}
+
+// Version 2 has its own input boundary. Keep Git command strings and overrides in v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VcsArg {
+    Auto,
+    Git,
+    P4,
+}
+
+macro_rules! choices {
+    ($name:ident, $default:ident, $($other:ident),+) => {
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum $name { #[default] $default, $($other),+ }
+    };
+}
+choices!(VcsKind, P4, Git);
+choices!(Baseline, Have, Prepared, Submitted);
+choices!(UnopenedChanges, Reject, RestoreHave);
+choices!(Symlinks, Resolve, Keep);
+choices!(Sandbox, Bwrap, Custom);
+choices!(TestFormat, ExitCode, Json, Junit, Ctest);
+choices!(OracleV2, FileEqual, StdoutEqual, Custom);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CmdSpec {
+    Args(Vec<String>),
+    Detailed {
+        argv: Vec<String>,
+        cwd: Option<String>,
+    },
+}
+impl CmdSpec {
+    pub fn argv(&self) -> &[String] {
+        match self {
+            Self::Args(argv) | Self::Detailed { argv, .. } => argv,
+        }
+    }
+    pub fn cwd(&self) -> Option<&str> {
+        match self {
+            Self::Args(_) => None,
+            Self::Detailed { cwd, .. } => cwd.as_deref(),
+        }
+    }
+    fn valid(&self) -> bool {
+        self.argv().first().is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Vcs {
+    pub kind: VcsKind,
+    pub baseline: Baseline,
+    pub unopened_changes: UnopenedChanges,
+    pub prepared_dir: Option<PathBuf>,
+    pub prepared_manifest: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Workspace {
+    pub state_root: PathBuf,
+    #[serde(default = "dot")]
+    pub source_subdir: PathBuf,
+    pub editable: Vec<String>,
+    pub readonly: Vec<String>,
+    pub external_inputs: Vec<String>,
+    pub static_generated_inputs: Vec<String>,
+}
+fn dot() -> PathBuf {
+    ".".into()
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cpp {
+    pub compile_commands: Option<PathBuf>,
+    pub gen_cmd: Option<CmdSpec>,
+    pub cdb_cmd: Option<CmdSpec>,
+    pub path_map: Vec<String>,
+    pub include_roots: Vec<String>,
+    pub symlinks: Symlinks,
+    pub no_ir: bool,
+    pub allowed_external_prefixes: Vec<PathBuf>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Execution {
+    #[serde(default = "workspace_cwd")]
+    pub cwd: String,
+    pub sandbox: Sandbox,
+    pub sandbox_cmd: Option<CmdSpec>,
+    pub ro_paths: Vec<PathBuf>,
+    pub build: Option<CmdSpec>,
+    pub release_bin: String,
+    pub test: Option<CmdSpec>,
+    pub test_format: TestFormat,
+    pub benchmark: Option<CmdSpec>,
+    pub extra_check: Option<CmdSpec>,
+    #[serde(default = "timeout")]
+    pub command_timeout_seconds: u64,
+    pub env: std::collections::BTreeMap<String, String>,
+}
+fn workspace_cwd() -> String {
+    "{workspace}".into()
+}
+fn timeout() -> u64 {
+    600
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rsi {
+    pub objective: Objective,
+    pub scope: Scope,
+    pub beam_width: usize,
+    pub max_rounds: u32,
+    pub candidates_per_round: usize,
+    pub max_attempts: u32,
+    pub max_wall_seconds: u64,
+}
+impl Default for Rsi {
+    fn default() -> Self {
+        Self {
+            objective: Objective::Runtime,
+            scope: Scope::Micro,
+            beam_width: 1,
+            max_rounds: 2,
+            candidates_per_round: 2,
+            max_attempts: 1,
+            max_wall_seconds: 3600,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProfileV2 {
+    pub cpu_cmd: Vec<CmdSpec>,
+    pub mem_cmd: Vec<CmdSpec>,
+    pub strip_prefix: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadV2 {
+    pub name: String,
+    pub cmd: String,
+    pub cwd: Option<String>,
+    pub oracle: OracleV2,
+    pub comparator: Option<CmdSpec>,
+    pub comparator_version: Option<String>,
+    pub comparator_version_cmd: Option<CmdSpec>,
+    #[serde(default)]
+    pub holdout: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Output {
+    pub directory: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigV2 {
+    pub version: u32,
+    pub vcs: Vcs,
+    pub workspace: Workspace,
+    pub cpp: Cpp,
+    pub execution: Execution,
+    pub rsi: Rsi,
+    pub gate: Gate,
+    pub profile: ProfileV2,
+    pub workloads: Vec<WorkloadV2>,
+    pub output: Output,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolvedVcs {
+    Git,
+    Have,
+    Prepared,
+}
+
+/// None denotes v1. Detection is supplied by the caller so prepared never needs a probe.
+pub fn resolve_vcs(cli: VcsArg, vcs: Option<&Vcs>, git: bool, p4: bool) -> Result<ResolvedVcs> {
+    let Some(v) = vcs else {
+        ensure!(cli != VcsArg::P4, "P4 requires version = 2");
+        ensure!(git, "Git repository required for version = 1");
+        return Ok(ResolvedVcs::Git);
+    };
+    ensure!(cli != VcsArg::Git, "use version = 1 for --vcs git");
+    ensure!(v.kind == VcsKind::P4, "use vcs.kind = 'p4' for version = 2");
+    ensure!(
+        v.baseline != Baseline::Submitted,
+        "submitted unsupported: use have or prepared"
+    );
+    if v.baseline == Baseline::Prepared {
+        return Ok(ResolvedVcs::Prepared);
+    }
+    ensure!(p4, "P4 client not found: select a client or use prepared");
+    ensure!(
+        !git || cli == VcsArg::P4,
+        "ambiguous Git + P4: specify --vcs p4"
+    );
+    Ok(ResolvedVcs::Have)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigDiagnostic {
+    pub field: String,
+    pub fix: String,
+}
+
+// Resolve existing ancestors too when the output directory has yet to be created.
+fn normalized(path: &Path) -> Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == std::path::Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(part);
+            match resolved.canonicalize() {
+                Ok(real) => resolved = real,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    #[cfg(windows)]
+    resolved.as_mut_os_string().make_ascii_lowercase();
+    Ok(resolved)
+}
+
+impl ConfigV2 {
+    pub fn diagnostics(&self, original: &Path) -> Result<Vec<ConfigDiagnostic>> {
+        let mut errors = Vec::new();
+        let mut require = |ok: bool, field: &str, fix: &str| {
+            if !ok {
+                errors.push(ConfigDiagnostic {
+                    field: field.into(),
+                    fix: fix.into(),
+                });
+            }
+        };
+        require(self.version == 2, "version", "set version = 2");
+        let v = &self.vcs;
+        require(v.kind == VcsKind::P4, "vcs.kind", "select p4");
+        require(
+            v.baseline != Baseline::Submitted,
+            "vcs.baseline",
+            "submitted unsupported: use have or prepared",
+        );
+        let mut sources = vec![normalized(original)?];
+        if v.baseline == Baseline::Prepared {
+            if let Some(dir) = v
+                .prepared_dir
+                .as_ref()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                sources.push(normalized(dir)?);
+            } else {
+                require(
+                    false,
+                    "vcs.prepared_dir",
+                    "supply the prepared source directory",
+                );
+            }
+        }
+        let ws = &self.workspace;
+        require(
+            ws.editable.iter().any(|s| !s.trim().is_empty()),
+            "workspace.editable",
+            "list editable prefixes",
+        );
+        let state = &ws.state_root;
+        let output = self
+            .output
+            .directory
+            .replace("{state}", &state.to_string_lossy());
+        for (name, path) in [
+            ("workspace.state_root", state.as_path()),
+            ("output.directory", Path::new(&output)),
+        ] {
+            if path.as_os_str().is_empty() {
+                require(false, name, "supply a directory");
+                continue;
+            }
+            let path_abs = normalized(path)?;
+            require(
+                sources
+                    .iter()
+                    .all(|src| !src.starts_with(&path_abs) && !path_abs.starts_with(src)),
+                name,
+                "choose a path outside the original client and prepared_dir, excluding ancestors",
+            );
+        }
+        require(
+            self.cpp
+                .compile_commands
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+                || self.cpp.cdb_cmd.as_ref().is_some_and(CmdSpec::valid),
+            "cpp.compile_commands",
+            "provide a CDB path or cpp.cdb_cmd",
+        );
+        let e = &self.execution;
+        for (field, cmd) in [("execution.build", &e.build), ("execution.test", &e.test)] {
+            require(
+                cmd.as_ref().is_some_and(CmdSpec::valid),
+                field,
+                "provide a command argv",
+            );
+        }
+        require(
+            !e.release_bin.trim().is_empty(),
+            "execution.release_bin",
+            "specify the built executable",
+        );
+        require(
+            e.test_format != TestFormat::ExitCode,
+            "execution.test_format",
+            "use json, junit or ctest instead of exit-code",
+        );
+        require(
+            !e.env
+                .keys()
+                .any(|k| k.to_ascii_uppercase().starts_with("P4")),
+            "execution.env",
+            "remove P4* keys",
+        );
+        match e.sandbox {
+            Sandbox::Bwrap => require(
+                cfg!(target_os = "linux"),
+                "execution.sandbox",
+                "bwrap requires Linux, use custom",
+            ),
+            Sandbox::Custom => require(
+                e.sandbox_cmd.as_ref().is_some_and(CmdSpec::valid),
+                "execution.sandbox_cmd",
+                "provide the custom sandbox wrapper",
+            ),
+        }
+        for w in &self.workloads {
+            if w.oracle == OracleV2::Custom {
+                require(
+                    w.comparator.as_ref().is_some_and(CmdSpec::valid),
+                    &format!("workloads.{}.comparator", w.name),
+                    "provide a comparator command",
+                );
+                require(
+                    w.comparator_version
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || w.comparator_version_cmd
+                            .as_ref()
+                            .is_some_and(CmdSpec::valid),
+                    &format!("workloads.{}.comparator_version", w.name),
+                    "set comparator_version or comparator_version_cmd",
+                );
+            }
+        }
+        Ok(errors)
+    }
+}
+
+pub fn load_v2(
+    text: &str,
+    original: &Path,
+    cli: VcsArg,
+    run: Option<&ArgMatches>,
+) -> Result<ConfigV2> {
+    let mut cfg: ConfigV2 = toml::from_str(text)?;
+    ensure!(cli != VcsArg::Git, "use version = 1 for --vcs git");
+    if let Some(m) = run {
+        for id in [
+            "mode",
+            "bench_bin",
+            "bench_args",
+            "bench_cmd",
+            "gbench",
+            "min_speedup_pct",
+            "max_rss_pct",
+        ] {
+            ensure!(
+                m.value_source(id) != Some(ValueSource::CommandLine),
+                "remove --{} for version = 2",
+                id.replace('_', "-")
+            );
+        }
+        if let Some(n) = m.get_one("beam_width") {
+            cfg.rsi.beam_width = *n;
+        }
+        if let Some(scope) = m.get_one("scope") {
+            cfg.rsi.scope = *scope;
+        }
+    }
+    let errors = cfg.diagnostics(original)?;
+    ensure!(
+        errors.is_empty(),
+        "{}",
+        errors
+            .iter()
+            .map(|d| format!("{}: {}", d.field, d.fix))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    Ok(cfg)
+}
+
+pub fn version(text: &str) -> Result<u32> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: u32,
+    }
+    Ok(toml::from_str::<Header>(text)?.version)
 }
 
 #[cfg(test)]
@@ -903,5 +1335,229 @@ oracle = "file-equal"
             ),
             "tool{out} profile result inputs work state build ${HOME} result"
         );
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use crate::{Cli, Cmd, PlanFormat, ReportFormat};
+    use clap::{CommandFactory, Parser};
+    const GOOD: &str = r#"
+version = 2
+[vcs]
+baseline = "prepared"
+prepared_dir = "s0"
+unopened_changes = "restore-have"
+[workspace]
+state_root = "state"
+editable = ["lib/"]
+static_generated_inputs = ["headers"]
+[cpp]
+compile_commands = "cdb.json"
+gen_cmd = { argv = ["generate"], cwd = "{workspace}" }
+path_map = ["orig={workspace}"]
+[execution]
+sandbox = "custom"
+sandbox_cmd = ["wrap"]
+build = ["make"]
+release_bin = "{build_dir}/app"
+test = { argv = ["tests"] }
+test_format = "ctest"
+env = { CXX = "clang++" }
+[rsi]
+objective = "memory"
+[gate.complexity]
+max_changed_loc = 150
+[profile]
+cpu_cmd = [["cpu"], {argv=["second"],cwd="src"}]
+mem_cmd = []
+[[workloads]]
+name = "demo"
+cmd = "{bin}"
+cwd = "bench"
+oracle = "custom"
+comparator = ["cmp"]
+comparator_version_cmd = ["cmp", "--version"]
+[output]
+directory = "{state}/export"
+"#;
+
+    fn load(text: &str) -> Result<ConfigV2> {
+        load_v2(text, Path::new("client"), VcsArg::Auto, None)
+    }
+
+    #[test]
+    fn command_forms_defaults_and_strict_tables() -> Result<()> {
+        let cfg = load(GOOD)?;
+        assert_eq!(cfg.workspace.source_subdir, Path::new("."));
+        assert_eq!(cfg.execution.cwd, "{workspace}");
+        assert_eq!(cfg.profile.cpu_cmd[0].argv(), ["cpu"]);
+        assert_eq!(cfg.profile.cpu_cmd[1].cwd(), Some("src"));
+        assert_eq!(cfg.execution.test.unwrap().cwd(), None);
+        assert_eq!(cfg.vcs.unopened_changes, UnopenedChanges::RestoreHave);
+        assert_eq!(cfg.gate.complexity.unwrap().max_changed_loc, Some(150));
+        load(&GOOD.replace(
+            "comparator_version_cmd = [\"cmp\", \"--version\"]",
+            "comparator_version = '1'",
+        ))?;
+        for (from, to) in [
+            ("version = 2", "version = 1"),
+            ("[vcs]", "[vcs]\nserver_writes=false"),
+            ("[cpp]", "[cpp]\nreject_original_source_paths=false"),
+            ("[rsi]", "[rsi]\nstrategy='beam'"),
+            ("[output]", "[output]\nmode='auto'"),
+            ("sandbox = \"custom\"", "sandbox = 'none'"),
+            ("test = {", "test = { other=1,"),
+            ("[workspace]", "[workspace]\nother=1"),
+            ("[gate.complexity]", "[gate.complexity]\nother=1"),
+            ("[profile]", "[profile]\nother=1"),
+            ("[[workloads]]", "[[workloads]]\nother=1"),
+        ] {
+            assert!(load(&GOOD.replace(from, to)).is_err(), "{to}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vcs_matrix() {
+        use VcsArg::*;
+        for git in [true, false] {
+            for p4 in [true, false] {
+                for cli in [Auto, Git, P4] {
+                    assert_eq!(
+                        resolve_vcs(cli, None, git, p4).ok(),
+                        (git && cli != P4).then_some(ResolvedVcs::Git)
+                    );
+                    for kind in [VcsKind::P4, VcsKind::Git] {
+                        for baseline in [Baseline::Have, Baseline::Prepared, Baseline::Submitted] {
+                            let v = Vcs {
+                                kind,
+                                baseline,
+                                ..Default::default()
+                            };
+                            let expected = match (cli, kind, baseline, git, p4) {
+                                (Git, ..) | (_, VcsKind::Git, ..) => None,
+                                (_, _, Baseline::Prepared, ..) => Some(ResolvedVcs::Prepared),
+                                (P4, _, Baseline::Have, _, true)
+                                | (Auto, _, Baseline::Have, false, true) => Some(ResolvedVcs::Have),
+                                _ => None,
+                            };
+                            assert_eq!(resolve_vcs(cli, Some(&v), git, p4).ok(), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_diagnostics() -> Result<()> {
+        for (from, to, field) in [
+            ("prepared_dir = \"s0\"", "", "vcs.prepared_dir"),
+            ("[vcs]", "[vcs]\nkind='git'", "vcs.kind"),
+            ("\"prepared\"", "\"submitted\"", "vcs.baseline"),
+            ("[\"lib/\"]", "[]", "workspace.editable"),
+            ("\"state\"", "\"client/inside\"", "workspace.state_root"),
+            ("\"state\"", "\".\"", "workspace.state_root"),
+            ("\"state\"", "\"s0\"", "workspace.state_root"),
+            ("{state}/export", "{state}/../client", "output.directory"),
+            ("{state}/export", "s0/out", "output.directory"),
+            ("{state}/export", ".", "output.directory"),
+            (
+                "compile_commands = \"cdb.json\"",
+                "",
+                "cpp.compile_commands",
+            ),
+            ("build = [\"make\"]", "", "execution.build"),
+            ("test = { argv = [\"tests\"] }", "", "execution.test"),
+            ("\"ctest\"", "\"exit-code\"", "execution.test_format"),
+            ("CXX", "P4PORT", "execution.env"),
+            ("CXX", "p4tickets", "execution.env"),
+            ("[\"wrap\"]", "[]", "execution.sandbox_cmd"),
+            ("comparator = [\"cmp\"]", "", "workloads.demo.comparator"),
+            (
+                "comparator_version_cmd = [\"cmp\", \"--version\"]",
+                "",
+                "workloads.demo.comparator_version",
+            ),
+        ] {
+            let err = load(&GOOD.replace(from, to)).unwrap_err();
+            assert!(err.to_string().contains(field), "{from} -> {to}: {err}");
+        }
+        let missing: ConfigV2 = toml::from_str("version=2")?;
+        let errors = missing.diagnostics(Path::new("client"))?;
+        assert!(errors.len() >= 7 && errors.iter().all(|e| !e.fix.is_empty()));
+        let bwrap = GOOD.replace("sandbox = \"custom\"", "sandbox = 'bwrap'");
+        assert_eq!(load(&bwrap).is_ok(), cfg!(target_os = "linux"));
+        assert!(load_v2(GOOD, Path::new("client"), VcsArg::Git, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_and_legacy_flags() -> Result<()> {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "h", "plan", ".", "--config", "cfg", "--vcs", "p4", "--format", "json", "--full"
+            ])?
+            .command,
+            Cmd::Plan {
+                vcs: VcsArg::P4,
+                format: PlanFormat::Json,
+                full: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["h", "report", "."])?.command,
+            Cmd::Report {
+                format: ReportFormat::Md,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["h", "report", ".", "--format", "json"])?.command,
+            Cmd::Report {
+                format: ReportFormat::Json,
+                ..
+            }
+        ));
+        let args = ["h", "run", "client", "--config", "cfg", "--agent", "codex"];
+        let parse = |extra: &[&str]| -> Result<ConfigV2> {
+            let m = Cli::command().try_get_matches_from(args.iter().chain(extra))?;
+            let run = m.subcommand_matches("run").unwrap();
+            load_v2(
+                GOOD,
+                Path::new("client"),
+                *run.get_one("vcs").unwrap(),
+                Some(run),
+            )
+        };
+        assert_eq!(
+            parse(&["--scope", "macro", "--beam-width", "3"])?
+                .rsi
+                .beam_width,
+            3
+        );
+        for flag in [
+            "--bench-bin",
+            "--bench-cmd",
+            "--gbench",
+            "--min-speedup-pct",
+            "--max-rss-pct",
+            "--mode",
+        ] {
+            let err = parse(&[flag, if flag == "--mode" { "perf" } else { "2" }]).unwrap_err();
+            assert!(err.to_string().contains(flag));
+        }
+        let Cmd::Run(mut a) = Cli::try_parse_from([
+            "h", "run", ".", "--mode", "perf", "--agent", "codex", "--vcs", "p4",
+        ])?
+        .command
+        else {
+            unreachable!()
+        };
+        assert!(a.load_config(&ArgMatches::default()).is_err());
+        Ok(())
     }
 }
