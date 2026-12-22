@@ -1,8 +1,9 @@
 //! A SCIP index (`rust-analyzer scip`) reduced to what extraction uses: per file, the
 //! definitions with their item ranges, the references, and the symbols' kinds and docs.
+use atlas_model::fx::FxHashSet;
 use protobuf::Message;
 use scip::types::symbol_information::Kind as ScipKind;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A SCIP symbol string, stored once however many places name it: the definitions, the
@@ -227,9 +228,7 @@ impl Index {
     /// default body). rust-analyzer marks defaulted trait methods `Kind::Method` instead of
     /// `Kind::TraitMethod`, so we check the owning `…/Trait#` symbol's kind.
     pub fn is_trait_method(&self, symbol: &str) -> bool {
-        if !self.kind(symbol).is_function() {
-            return false;
-        }
+        // looking a symbol up costs more than reading it, and few owners are traits
         let Some(i) = symbol.rfind('#') else {
             return false;
         };
@@ -237,7 +236,7 @@ impl Index {
         if !rest.ends_with(").") || rest[..rest.len() - 2].contains(").") {
             return false;
         }
-        self.kind(&symbol[..=i]) == Kind::Trait
+        self.kind(&symbol[..=i]) == Kind::Trait && self.kind(symbol).is_function()
     }
 }
 
@@ -303,7 +302,7 @@ fn split_documents(bytes: &[u8]) -> Option<(Vec<&[u8]>, Vec<u8>)> {
 /// The symbol strings read so far, each as the one [`Sym`] every place that names it gets. Split
 /// in shards by a cheap hash so that the threads converting documents seldom wait on each other.
 struct Interner {
-    shards: Vec<Mutex<HashSet<Sym>>>,
+    shards: Vec<Mutex<FxHashSet<Sym>>>,
 }
 
 impl Interner {

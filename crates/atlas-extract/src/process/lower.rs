@@ -221,11 +221,34 @@ impl Lower<'_, '_> {
     }
 
     pub(super) fn callee(&self, at: Pos) -> Option<usize> {
-        let sym = self.symbol(at)?;
-        self.facts.ctx.resolve(sym, self.doc, at).filter(|&f| {
-            self.facts.funcs.contains(&f)
-                && self.facts.ctx.is_graph(f) == (self.body.rule == Rule::CurrentExe)
-        })
+        let product = self.body.rule == Rule::CurrentExe;
+        self.facts.callee(self.symbol(at)?, self.doc, at, product)
+    }
+
+    /// Lowers the whole of `function`.
+    fn function(&mut self, function: usize, sig: &syn::Signature, block: &syn::Block) {
+        self.function = function;
+        if self.facts.ctx.is_graph(function) {
+            self.body.rule = Rule::CurrentExe;
+        }
+        self.body.arity = sig.inputs.len();
+        for (i, arg) in sig.inputs.iter().enumerate() {
+            let mut local = Local {
+                flow: vec![Flow::Param(i)],
+                arg: Literal::Param(i),
+                args: Literal::Param(i),
+                mutable: false,
+            };
+            match arg {
+                syn::FnArg::Receiver(r) => {
+                    local.mutable = r.reference.is_none() && r.mutability.is_some();
+                    self.locals.insert("self".into(), local);
+                }
+                syn::FnArg::Typed(t) => self.bind(&t.pat, local, &mut Vec::new()),
+            }
+        }
+        let tail = self.block(block);
+        extend(&mut self.body.returns, tail);
     }
 
     pub(super) fn call(&mut self, callee: usize, args: Vec<Local>) -> Flows {
@@ -316,25 +339,139 @@ impl<'a> Visit<'a> for Bodies<'a> {
     }
 }
 
+/// The bodies [`targets::resolve`] needs: those of the functions that may run a process, of
+/// their callers, and of the functions whose return values these pass on to what runs or to
+/// each other. Any other body has no process to give and nothing that reaches one.
 pub(super) fn lower_bodies(facts: &Facts<'_, '_>) -> HashMap<usize, Body> {
-    let ctx = facts.ctx;
-    let positions: HashMap<_, _> = facts
-        .funcs
-        .iter()
-        .map(|&f| {
-            let d = &ctx.defs[f];
-            ((d.doc, d.at), f)
-        })
-        .collect();
-    let docs: BTreeSet<_> = positions.keys().map(|&(doc, _)| doc).collect();
-    let docs: Vec<_> = docs.into_iter().collect();
-    let lower_doc = |index: usize| {
-        let doc = docs[index];
+    let items = Items::new(facts);
+    let runs = items.running(facts);
+    let mut bodies = items.lower(facts, &runs);
+    let mut returned = HashSet::new();
+    let mut queue: Vec<_> = runs.iter().copied().collect();
+    loop {
+        let mut missing = HashSet::new();
+        while let Some(f) = queue.pop() {
+            let Some(body) = bodies.get(&f) else {
+                missing.insert(f);
+                continue;
+            };
+            for callee in body.returns_read(returned.contains(&f), &runs) {
+                if returned.insert(callee) {
+                    queue.push(callee);
+                }
+            }
+        }
+        let found = items.lower(facts, &missing);
+        if found.is_empty() {
+            return bodies;
+        }
+        queue.extend(found.keys());
+        bodies.extend(found);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn lower_all(facts: &Facts<'_, '_>) -> HashMap<usize, Body> {
+    Items::new(facts).lower(facts, &facts.funcs)
+}
+
+/// The functions to choose from by where their names are, with the ranges of their items.
+struct Items {
+    at: HashMap<(usize, Pos), usize>,
+    ranges: HashMap<usize, Range>,
+}
+
+impl Items {
+    fn new(facts: &Facts<'_, '_>) -> Self {
+        let ctx = facts.ctx;
+        let at: HashMap<_, _> = facts
+            .funcs
+            .iter()
+            .map(|&f| ((ctx.defs[f].doc, ctx.defs[f].at), f))
+            .collect();
+        let ranges = at
+            .iter()
+            .filter_map(|(&(doc, at), &f)| Some((f, ctx.syntax[doc].as_ref()?.fn_item_at(at)?)))
+            .collect();
+        Self { at, ranges }
+    }
+
+    /// The functions whose code may run a process, and all that may call one of them.
+    fn running(&self, facts: &Facts<'_, '_>) -> HashSet<usize> {
+        let ctx = facts.ctx;
+        let mut named = HashMap::new();
+        let mut callers: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut queue = Vec::new();
+        for (&f, &range) in &self.ranges {
+            let doc = ctx.defs[f].doc;
+            let product = ctx.is_graph(f);
+            let named: &Vec<(Pos, &str)> = named
+                .entry(doc)
+                .or_insert_with(|| ctx.text(doc).map(exec_names).unwrap_or_default());
+            let start = named.partition_point(|&(at, _)| at < range.start);
+            let runs = named[start..]
+                .iter()
+                .take_while(|(at, _)| range.contains(*at))
+                .any(|&(at, name)| {
+                    let symbol = ctx.symbol_at(doc, at).and_then(ProcessSymbol::parse);
+                    facts.runs(symbol.as_ref(), name, product)
+                });
+            if runs {
+                queue.push(f);
+            }
+            let refs = &ctx.ix.documents[doc].refs;
+            let start = refs.partition_point(|r| r.at < range.start);
+            for r in refs[start..].iter().take_while(|r| range.contains(r.at)) {
+                if let Some(callee) = facts.callee(&r.symbol, doc, r.at, product) {
+                    callers.entry(callee).or_default().push(f);
+                }
+            }
+        }
+        let mut found: HashSet<_> = queue.iter().copied().collect();
+        while let Some(f) = queue.pop() {
+            for &caller in callers.get(&f).into_iter().flatten() {
+                if found.insert(caller) {
+                    queue.push(caller);
+                }
+            }
+        }
+        found
+    }
+
+    fn lower(&self, facts: &Facts<'_, '_>, wanted: &HashSet<usize>) -> HashMap<usize, Body> {
+        let ctx = facts.ctx;
+        let docs: BTreeSet<_> = wanted
+            .iter()
+            .filter(|f| self.ranges.contains_key(f))
+            .map(|&f| ctx.defs[f].doc)
+            .collect();
+        let docs: Vec<_> = docs.into_iter().collect();
+        atlas_common::par::map(
+            docs.len(),
+            |i| ctx.ix.documents[docs[i]].refs.len(),
+            |i| self.lower_doc(facts, docs[i], wanted),
+        )
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn lower_doc(
+        &self,
+        facts: &Facts<'_, '_>,
+        doc: usize,
+        wanted: &HashSet<usize>,
+    ) -> Vec<(usize, Body)> {
+        let ctx = facts.ctx;
         let mut result = Vec::new();
         let Some(text) = ctx.text(doc) else {
             return result;
         };
-        let Ok(file) = syn::parse_file(text) else {
+        let wanted_at = |at| self.at.get(&(doc, at)).filter(|f| wanted.contains(f));
+        let functions = ctx.syntax[doc].iter().flat_map(|s| &s.fn_items);
+        let items = functions.map(|&(at, range)| (range, wanted_at(at).is_some()));
+        let kept = without_items(text, items.collect(), |at| ctx.offset(doc, at));
+        let Ok(file) = syn::parse_file(&kept).or_else(|_| syn::parse_file(text)) else {
             return result;
         };
         let lines: Vec<_> = text.lines().collect();
@@ -349,47 +486,108 @@ pub(super) fn lower_bodies(facts: &Facts<'_, '_>) -> HashMap<usize, Body> {
                 locals: Locals::new(),
                 body: Body::default(),
             };
-            let at = lower.pos(sig.ident.span());
-            let Some(&function) = positions.get(&(doc, at)) else {
-                continue;
-            };
-            lower.function = function;
-            if ctx.is_graph(function) {
-                lower.body.rule = Rule::CurrentExe;
+            if let Some(&function) = wanted_at(lower.pos(sig.ident.span())) {
+                lower.function(function, sig, block);
+                result.push((function, lower.body));
             }
-            lower.body.arity = sig.inputs.len();
-            for (i, arg) in sig.inputs.iter().enumerate() {
-                let mut local = Local {
-                    flow: vec![Flow::Param(i)],
-                    arg: Literal::Param(i),
-                    args: Literal::Param(i),
-                    mutable: false,
-                };
-                match arg {
-                    syn::FnArg::Receiver(r) => {
-                        local.mutable = r.reference.is_none() && r.mutability.is_some();
-                        lower.locals.insert("self".into(), local);
-                    }
-                    syn::FnArg::Typed(t) => lower.bind(&t.pat, local, &mut Vec::new()),
-                }
-            }
-            let tail = lower.block(block);
-            extend(&mut lower.body.returns, tail);
-            result.push((function, lower.body));
         }
         drop(file);
         proc_macro2::extra::invalidate_current_thread_spans();
         result
+    }
+}
+
+/// Where a name of a method that runs a process is written in `text`, in source order.
+pub(super) fn exec_names(text: &str) -> Vec<(Pos, &str)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut names: Vec<_> = EXECS
+        .iter()
+        .flat_map(|name| text.match_indices(name))
+        .filter(|&(at, name)| {
+            !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word)
+        })
+        .collect();
+    names.sort_unstable();
+    let (mut line, mut start) = (0, 0);
+    let at = |(at, name)| {
+        while let Some(end) = text[start..at].find('\n') {
+            line += 1;
+            start += end + 1;
+        }
+        let col = (at - start) as u32;
+        (Pos { line, col }, name)
     };
-    let result: HashMap<_, _> = atlas_common::par::map(
-        docs.len(),
-        |i| ctx.ix.documents[docs[i]].refs.len(),
-        lower_doc,
-    )
-    .into_iter()
-    .flatten()
-    .collect();
-    #[cfg(test)]
-    assert_eq!(result, (0..docs.len()).flat_map(lower_doc).collect());
-    result
+    names.into_iter().map(at).collect()
+}
+
+/// `text` without the function items that are neither wanted (the flag), nor in or around a wanted
+/// one: the lines stay, and what follows an item keeps its column.
+pub(super) fn without_items(
+    text: &str,
+    mut items: Vec<(Range, bool)>,
+    offset: impl Fn(Pos) -> usize,
+) -> String {
+    items.sort_unstable_by_key(|&(r, _)| (r.start, std::cmp::Reverse(r.end)));
+    let wanted: Vec<_> = items.iter().filter(|i| i.1).map(|i| i.0.start).collect();
+    let mut kept = String::with_capacity(text.len());
+    let mut from = 0;
+    let mut done = Pos { line: 0, col: 0 };
+    for (range, keep) in items {
+        if range.start < done {
+            continue;
+        }
+        if keep {
+            done = range.end;
+            continue;
+        }
+        let inside = wanted.partition_point(|&at| at < range.start);
+        if wanted.get(inside).is_some_and(|&at| at < range.end) {
+            continue;
+        }
+        done = range.end;
+        let (start, end) = (offset(range.start), offset(range.end));
+        kept.push_str(&text[from..start]);
+        let mut last = &text[start..end];
+        while let Some((_, rest)) = last.split_once('\n') {
+            kept.push('\n');
+            last = rest;
+        }
+        kept.extend(last.chars().map(|_| ' '));
+        from = end;
+    }
+    kept.push_str(&text[from..]);
+    kept
+}
+
+impl Body {
+    /// The functions whose return values matter to what this one runs, to what it passes to the
+    /// functions in `runs` and, when its own is `returned`, to that.
+    fn returns_read(&self, returned: bool, runs: &HashSet<usize>) -> Vec<usize> {
+        let mut queue: Vec<&Flows> = self.execs.iter().map(|(_, flow, _)| flow).collect();
+        queue.extend(returned.then_some(&self.returns));
+        for call in self.calls.iter().filter(|c| runs.contains(&c.callee)) {
+            queue.extend(call.args.iter().map(|a| &a.flow));
+        }
+        let mut read = BTreeSet::new();
+        while let Some(flows) = queue.pop() {
+            for flow in flows {
+                match flow {
+                    Flow::Exe(_) | Flow::Param(_) => {}
+                    Flow::Return(call) => {
+                        if read.insert(*call) {
+                            queue.extend(self.calls[*call].args.iter().map(|a| &a.flow));
+                        }
+                    }
+                    Flow::Command(f)
+                    | Flow::Arg(f, ..)
+                    | Flow::Factory(f)
+                    | Flow::Invoke(f)
+                    | Flow::Field(f, _)
+                    | Flow::Filter(f, _) => queue.push(f),
+                    Flow::Record(fields) => queue.extend(fields.iter().map(|(_, f)| f)),
+                }
+            }
+        }
+        read.into_iter().map(|i| self.calls[i].callee).collect()
+    }
 }

@@ -1,7 +1,8 @@
 use super::*;
 
-fn is_channel_ctor(raw: &str, sym: &Symbol, name: &str) -> bool {
-    adapters::is_channel(raw, sym) && CHAN_CTOR_NAMES.contains(&name)
+fn is_channel_ctor(raw: &str, name: &str) -> bool {
+    CHAN_CTOR_NAMES.contains(&name)
+        && Symbol::parse(raw).is_some_and(|sym| adapters::is_channel(raw, &sym))
 }
 
 /// Resolves a field write's target SCIP field symbol (either directly from SCIP at `field_at`,
@@ -74,8 +75,7 @@ impl<'a> ChanOrigins<'a> {
             {
                 for c in &syn.calls {
                     if let Some(raw) = ctx.symbol_at(di, c.at)
-                        && let Some(sym) = Symbol::parse(raw)
-                        && is_channel_ctor(raw, &sym, &c.name)
+                        && is_channel_ctor(raw, &c.name)
                     {
                         let next_id = ctors.len() as u32;
                         ctors.entry((di, c.at)).or_insert(next_id);

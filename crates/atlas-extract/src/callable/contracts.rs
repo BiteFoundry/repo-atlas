@@ -472,11 +472,12 @@ pub(super) enum ArgExec {
 /// Returns `"callback <package>::<method>"` when `raw` is a non-workspace, non-std function or
 /// method symbol that is not known to be non-executing.
 pub(super) fn external_inferred_callback_via(raw: &str, members: &HashSet<&str>) -> Option<String> {
+    let package = package_of(raw)?;
+    if members.contains(package) || matches!(package, "core" | "std" | "alloc") {
+        return None;
+    }
     let sym = Symbol::parse(raw)?;
-    if members.contains(sym.package.as_str())
-        || matches!(sym.package.as_str(), "core" | "std" | "alloc")
-        || is_non_executing_symbol(raw, &sym)
-    {
+    if is_non_executing_symbol(raw, &sym) {
         return None;
     }
     let method = sym.method()?;

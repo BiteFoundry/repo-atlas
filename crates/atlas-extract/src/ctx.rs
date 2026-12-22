@@ -1,12 +1,14 @@
 use crate::defs::{Def, Role, is_const_or_static_sig};
+use crate::ids::BySymbol;
 use crate::index::{Index, Kind, Pos, Range};
 use crate::modules::BuildUnit;
 use crate::symbol::Symbol;
 use crate::traits::trait_name;
 use crate::workspace::Workspace;
 use crate::{cfg, syntax, workspace};
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::{CallSite, EdgeKind};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 /// The directory part two paths share, in segments.
 pub(super) fn shared_dirs(a: &str, b: &str) -> usize {
@@ -55,16 +57,16 @@ pub(crate) struct Ctx<'a> {
     pub(super) compiler_workspace: Option<(&'a std::path::Path, &'a workspace::FeatureRequest)>,
     pub(super) defs: &'a [Def],
     pub ids: &'a [String],
-    pub(super) by_symbol: &'a HashMap<&'a str, Vec<usize>>,
+    pub(super) by_symbol: &'a BySymbol<'a>,
     pub syntax: Vec<Option<syntax::Syntax>>,
     /// per document: functions sorted by start
     pub(super) per_doc: Vec<Vec<usize>>,
     pub(super) fn_ranges: Vec<syntax::RangeIndex>,
     line_starts: Vec<Vec<usize>>,
     /// per document: reference position → symbol
-    refs_at: Vec<HashMap<Pos, &'a str>>,
+    refs_at: Vec<FxHashMap<Pos, &'a str>>,
     /// (document, name position) → function
-    def_at: HashMap<(usize, Pos), usize>,
+    def_at: FxHashMap<(usize, Pos), usize>,
     pub(super) texts: &'a [Option<String>],
     /// per document: the cargo target its code is compiled in, as (package, target) indexes
     targets: Vec<Option<BuildUnit>>,
@@ -170,7 +172,7 @@ impl<'a> Ctx<'a> {
         ws: &'a Workspace,
         defs: &'a [Def],
         ids: &'a [String],
-        by_symbol: &'a HashMap<&'a str, Vec<usize>>,
+        by_symbol: &'a BySymbol<'a>,
         syntax: Vec<Option<syntax::Syntax>>,
         texts: &'a [Option<String>],
     ) -> Self {
@@ -184,7 +186,7 @@ impl<'a> Ctx<'a> {
             })
             .collect();
         let mut per_doc: Vec<Vec<usize>> = vec![Vec::new(); ix.documents.len()];
-        let mut def_at = HashMap::new();
+        let mut def_at = FxHashMap::default();
         for (i, d) in defs.iter().enumerate() {
             per_doc[d.doc].push(i);
             def_at.insert((d.doc, d.at), i);
@@ -545,6 +547,13 @@ impl<'a> Ctx<'a> {
         let text = self.text(doc)?;
         let end = starts.get(i + 1).copied().unwrap_or(text.len());
         text[start..end].lines().next()
+    }
+
+    /// Where `at` is in the text of a document, its end for a place past it.
+    pub(crate) fn offset(&self, doc: usize, at: Pos) -> usize {
+        let len = self.texts[doc].as_ref().map_or(0, String::len);
+        let start = self.line_starts[doc].get(at.line as usize);
+        start.map_or(len, |start| (start + at.col as usize).min(len))
     }
 
     pub fn range(&self, i: usize) -> Range {

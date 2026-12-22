@@ -187,7 +187,7 @@ impl Walker<'_> {
             .unwrap_or_default();
         self.out.impls.push(ImplInfo {
             range,
-            impl_at: self.pos(i.impl_token.span().start()),
+            impl_at: self.pos(i.impl_token.span.start()),
             self_ty,
             trait_,
             trait_spelling: trait_segment.map(|l| l.to_token_stream().to_string()),

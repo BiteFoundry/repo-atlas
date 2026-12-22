@@ -278,7 +278,7 @@ impl Walker<'_> {
         let base = self.callable_expr(&f.base);
         let (name, field_at) = match &f.member {
             syn::Member::Named(i) => (i.to_string(), self.pos(i.span().start())),
-            syn::Member::Unnamed(i) => (i.index.to_string(), self.pos(i.span().start())),
+            syn::Member::Unnamed(i) => (i.index.to_string(), self.pos(i.span.start())),
         };
         CallableExpr::Field(Box::new(base), name, field_at)
     }

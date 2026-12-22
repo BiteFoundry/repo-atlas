@@ -1,11 +1,11 @@
 //! Tracks executable origins, command construction and execution across workspace calls.
 use crate::adapters::CliSubcommand;
-use crate::index::{Kind, Pos};
+use crate::index::{Kind, Pos, Range};
 use crate::symbol::{Desc, Symbol};
+use crate::syntax::spans::Spanned;
 use crate::{Ctx, EdgeKind, Role, Site};
 use atlas_common::config::CommandConfig;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, Pat, Stmt};
 
@@ -18,7 +18,7 @@ mod targets;
 use eval::test_summaries;
 use expr::{bin_passthrough, transparent_ctor};
 use facts::{
-    ProcessSymbol, cargo_bin, collect_facts, is_exec, literal_str, macro_args, peeled, words,
+    EXECS, ProcessSymbol, cargo_bin, collect_facts, literal_str, macro_args, peeled, words,
 };
 use lower::{lower_bodies, merge_locals, restore, root_ident};
 
@@ -232,10 +232,15 @@ pub(crate) fn boundaries(
     commands: &[CommandConfig],
 ) -> ProcessResult {
     let facts = collect_facts(input, out);
-    let bodies = lower_bodies(&facts);
-    let mut sorted: Vec<_> = bodies.keys().copied().collect();
-    sorted.sort_unstable();
-    targets::resolve(input.ctx, &bodies, &sorted, out, auto, commands)
+    let resolve = |bodies: &HashMap<usize, Body>| {
+        let mut sorted: Vec<_> = bodies.keys().copied().collect();
+        sorted.sort_unstable();
+        targets::resolve(input.ctx, bodies, &sorted, out, auto, commands)
+    };
+    let result = resolve(&lower_bodies(&facts));
+    #[cfg(test)]
+    tests::assert_same(&result, &resolve(&lower::lower_all(&facts)));
+    result
 }
 
 #[cfg(test)]

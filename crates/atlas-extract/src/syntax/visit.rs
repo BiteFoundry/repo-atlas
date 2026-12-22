@@ -291,7 +291,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         for fv in &s.fields {
             let (field_at, field_name) = match &fv.member {
                 syn::Member::Named(i) => (self.pos(i.span().start()), i.to_string()),
-                syn::Member::Unnamed(i) => (self.pos(i.span().start()), i.index.to_string()),
+                syn::Member::Unnamed(i) => (self.pos(i.span.start()), i.index.to_string()),
             };
             let value = self.shape(&fv.expr);
             let ce = self.callable_expr(&fv.expr);
@@ -350,7 +350,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             syn::Expr::Field(f) => {
                 let (field_at, field_name) = match &f.member {
                     syn::Member::Named(i) => (self.pos(i.span().start()), i.to_string()),
-                    syn::Member::Unnamed(i) => (self.pos(i.span().start()), i.index.to_string()),
+                    syn::Member::Unnamed(i) => (self.pos(i.span.start()), i.index.to_string()),
                 };
                 if rhs_callable != CallableExpr::Other
                     && let syn::Expr::Path(base_p) = peel_parens(&f.base)

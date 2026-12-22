@@ -1,5 +1,6 @@
 use crate::defs::{Def, Role};
 use crate::index::Index;
+use atlas_model::fx::FxHashMap;
 use std::collections::HashMap;
 
 /// Gives each function its id: the symbol's path; a path several files define in the graph gets the
@@ -36,11 +37,12 @@ pub(super) fn assign_ids(ix: &Index, defs: &[Def]) -> Vec<String> {
     ids
 }
 
+/// Indexes (of definitions, say) by symbol.
+pub(crate) type BySymbol<'a> = FxHashMap<&'a str, Vec<usize>>;
+
 /// Definition indexes by symbol.
-pub(super) fn index_by_symbol<'a>(
-    symbols: impl Iterator<Item = &'a str>,
-) -> HashMap<&'a str, Vec<usize>> {
-    let mut by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
+pub(super) fn index_by_symbol<'a>(symbols: impl Iterator<Item = &'a str>) -> BySymbol<'a> {
+    let mut by_symbol = BySymbol::default();
     for (i, symbol) in symbols.enumerate() {
         by_symbol.entry(symbol).or_default().push(i);
     }

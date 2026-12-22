@@ -62,8 +62,30 @@ impl<'a> ProcessSymbol<'a> {
     }
 }
 
+/// The methods of a command that run it.
+pub(super) const EXECS: [&str; 3] = ["spawn", "status", "output"];
+
 pub(super) fn is_exec(name: &str) -> bool {
-    matches!(name, "spawn" | "status" | "output")
+    EXECS.contains(&name)
+}
+
+impl Facts<'_, '_> {
+    /// The function `symbol` at `at` names, if its calls are followed from the code there.
+    pub(super) fn callee(&self, symbol: &str, doc: usize, at: Pos, product: bool) -> Option<usize> {
+        let ctx = self.ctx;
+        ctx.resolve(symbol, doc, at)
+            .filter(|&f| self.funcs.contains(&f) && ctx.is_graph(f) == product)
+    }
+
+    pub(super) fn external(&self, symbol: Option<&ProcessSymbol>) -> bool {
+        symbol.is_none_or(|s| !self.members.contains(s.symbol.package.as_str()))
+    }
+
+    /// Whether a call without arguments of the method `name`, with this symbol, runs a process.
+    pub(super) fn runs(&self, symbol: Option<&ProcessSymbol>, name: &str, product: bool) -> bool {
+        is_exec(name)
+            && (symbol.is_some_and(|s| s.command_exec(name)) || (!product && self.external(symbol)))
+    }
 }
 
 pub(super) fn words(path: &syn::Path) -> Vec<String> {

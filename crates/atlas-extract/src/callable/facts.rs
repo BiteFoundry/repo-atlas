@@ -156,7 +156,9 @@ pub(super) fn is_direct_call_head(syn: &Syntax, at: Pos, raw_sym: &str) -> bool 
         return true;
     }
     // Synthetic tests may record a method call ref at `recv.method()`'s start (`c.range.start`).
-    if let Some(method) = Symbol::parse(raw_sym).and_then(|s| s.method().map(str::to_string)) {
+    if raw_sym.ends_with(").")
+        && let Some(method) = Symbol::parse(raw_sym).and_then(|s| s.method().map(str::to_string))
+    {
         return syn
             .calls
             .iter()
@@ -192,10 +194,11 @@ pub(super) fn combinator_receiver_binds(
         .iter()
         .filter_map(|ca| {
             let receiver = ca.recv.as_ref()?;
-            let sym = Symbol::parse(ctx.symbol_at(doc, ca.at)?)?;
-            if sym.package != "core" {
+            let raw = ctx.symbol_at(doc, ca.at)?;
+            if package_of(raw) != Some("core") {
                 return None;
             }
+            let sym = Symbol::parse(raw)?;
             let owner = sym.owner_type().or_else(|| {
                 sym.impl_of()
                     .map(|(ty, _)| ty.split('<').next().unwrap_or(ty))

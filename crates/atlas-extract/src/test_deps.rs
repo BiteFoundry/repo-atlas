@@ -4,6 +4,7 @@
 //! Keeps the product call graph (`base.functions` / `base.edges`) unchanged while attaching
 //! compact `(id, kind, hash)` dependency fingerprints to each `Test` record so `atlas-engine`
 //! detects changes to constants, serialization schemas, and test-only helpers.
+use crate::ids::BySymbol;
 use crate::index::{Kind, Pos, Range};
 use crate::symbol::Symbol;
 use crate::{Ctx, Def, Role, is_const_or_static_sig, shared_dirs, source};
@@ -58,13 +59,13 @@ pub(crate) struct TestDepIndex<'a> {
     /// all the tests that reach it.
     helper_refs: HashMap<usize, (Vec<usize>, Vec<usize>)>,
     consts: Vec<ConstEntry<'a>>,
-    const_by_symbol: HashMap<&'a str, Vec<usize>>,
+    const_by_symbol: BySymbol<'a>,
     /// Direct `const -> const` references.
     const_to_const: Vec<Vec<usize>>,
     /// Direct `const -> serde type` references.
     const_to_type: Vec<Vec<usize>>,
     serde_types: Vec<SerdeTypeEntry<'a>>,
-    serde_by_symbol: HashMap<&'a str, Vec<usize>>,
+    serde_by_symbol: BySymbol<'a>,
     /// Direct `serde type -> serde type` field/generic references.
     type_to_type: Vec<Vec<usize>>,
     /// Direct `serde type -> const` references (e.g. array lengths, const defaults).
@@ -371,7 +372,7 @@ impl<'a> TestDepIndex<'a> {
                 .collect(),
         );
         let mut serde_types = Vec::with_capacity(raw_types.len());
-        let mut serde_by_symbol: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut serde_by_symbol = BySymbol::default();
         for (rt, id) in raw_types.into_iter().zip(type_ids) {
             let idx = serde_types.len();
             serde_types.push(SerdeTypeEntry {
@@ -419,7 +420,7 @@ impl<'a> TestDepIndex<'a> {
     fn index_constants(
         ix: &crate::index::Index,
         raw_consts: Vec<RawConst<'a>>,
-    ) -> (Vec<ConstEntry<'a>>, HashMap<&'a str, Vec<usize>>) {
+    ) -> (Vec<ConstEntry<'a>>, BySymbol<'a>) {
         // Only non-local (`scope.is_none()`) constants are emitted as TestDeps, so only count
         // those when disambiguating duplicate paths (a function-local shadowing const should not
         // force `@file` onto an otherwise unique module-level const).
@@ -431,7 +432,7 @@ impl<'a> TestDepIndex<'a> {
         }
         let mut const_seen_ids: HashMap<String, usize> = HashMap::new();
         let mut consts = Vec::with_capacity(raw_consts.len());
-        let mut const_by_symbol: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut const_by_symbol = BySymbol::default();
         for rc in raw_consts {
             let id = if rc.scope.is_some() {
                 rc.path
