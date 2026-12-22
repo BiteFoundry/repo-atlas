@@ -21,7 +21,7 @@ use std::sync::Mutex;
 mod gzip;
 
 pub use gzip::Level;
-use gzip::{Packer, gzip, gzip_writer};
+use gzip::{Packer, gzip};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -267,8 +267,8 @@ struct Task<'a> {
 /// while the string table goes into gzip.
 ///
 /// The workers don't allocate. A new thread's allocations take fresh pages from the system,
-/// however much this thread has let go of by now, so it makes the compressors, and the workers
-/// use the room after the metadata: its buffer once held the whole JSON file.
+/// however much this thread has let go of by now, so it makes the compressors. They and the
+/// workers use the room after the metadata: its buffer once held the whole JSON file.
 fn packed_data(atlas: &Atlas, level: Level, metadata: Option<Vec<u8>>) -> DataTag {
     let functions: Vec<&Function> = atlas_model::packed::functions_in_order(atlas).collect();
     let chunks: Vec<&[&Function]> = functions.chunks(CODE_CHUNK).collect();
@@ -284,15 +284,17 @@ fn packed_data(atlas: &Atlas, level: Level, metadata: Option<Vec<u8>>) -> DataTa
         .min(chunks.len().div_ceil(8));
     let scratch_len = code_lens.iter().max().map_or(0, |n| *n);
 
-    // The metadata, then room for each packed chunk, then the scratch space.
+    // The metadata, then room for each packed chunk, then for the structure's compressor, and for
+    // each worker's compressor and its scratch space.
     let made = metadata.is_some();
     let mut buffer = metadata.unwrap_or_default();
     let json_len = buffer.len();
     let room_len: usize = rooms.iter().sum();
-    buffer.resize(json_len + room_len + threads * scratch_len, 0);
+    let memory_len = Packer::memory(level);
+    let work_len = memory_len + threads * (memory_len + scratch_len);
+    buffer.resize(json_len + room_len + work_len, 0);
     let (json, mut free) = buffer.split_at_mut(json_len);
     let json = &*json;
-    let mut packers: Vec<Packer> = (0..threads).map(|_| Packer::new(level)).collect();
     let mut tasks = Vec::with_capacity(chunks.len());
     for ((functions, room), len) in chunks.iter().zip(&rooms).zip(&mut lens) {
         let (out, rest) = free.split_at_mut(*room);
@@ -304,8 +306,16 @@ fn packed_data(atlas: &Atlas, level: Level, metadata: Option<Vec<u8>>) -> DataTa
         });
     }
     let tasks = Mutex::new(tasks.into_iter());
+    let mut packer = |room| {
+        let memory;
+        (memory, free) = std::mem::take(&mut free).split_at_mut(memory_len);
+        Packer::new(level, memory, room)
+    };
+    // Most of the structure is JSON, which packs to well under a quarter, and code to under half.
+    let mut structure_packer = packer(json_len / 4);
+    let packers: Vec<Packer> = (0..threads).map(|_| packer(scratch_len / 2)).collect();
     let structure = std::thread::scope(|s| {
-        for packer in &mut packers {
+        for mut packer in packers {
             let scratch;
             (scratch, free) = free.split_at_mut(scratch_len);
             let tasks = &tasks;
@@ -318,23 +328,23 @@ fn packed_data(atlas: &Atlas, level: Level, metadata: Option<Vec<u8>>) -> DataTa
                         end += f.code.len();
                         scratch[start..end].copy_from_slice(f.code.as_bytes());
                     }
-                    *t.len = packer.pack(&scratch[..end], t.out);
+                    let packed = packer.pack(&scratch[..end]);
+                    t.out[..packed.len()].copy_from_slice(packed);
+                    *t.len = packed.len();
                 }
             });
         }
         let rest = (!made).then(|| s.spawn(|| atlas_model::packed::rest(atlas)));
-        // Most of the structure is JSON, which packs to well under a quarter.
-        let mut enc = gzip_writer(level, Vec::with_capacity(json_len / 4));
         atlas_model::packed::structure_into(
             atlas,
             || match rest {
                 Some(worker) => Cow::Owned(worker.join().expect("the JSON part")),
                 None => Cow::Borrowed(json),
             },
-            &mut enc,
+            &mut structure_packer,
         )
         .expect("writing to memory");
-        enc.finish().expect("writing to memory")
+        structure_packer.finish()
     });
     drop(tasks);
 
@@ -741,12 +751,60 @@ mod tests {
         let text = [assets::APP, data, assets::TEMPLATE, assets::ENGINE, data].concat();
         let text = text.as_bytes();
         for level in [Level::Smallest, Level::Quickest] {
-            let mut packer = Packer::new(level);
-            for input in [text, &[], &noise, b"a", &text[..100]] {
-                let mut out = vec![0xaa; Packer::bound(input.len())];
-                let len = packer.pack(input, &mut out);
-                assert_eq!(out[..len], gzip(input, level), "{} bytes", input.len());
+            let mut memory = vec![0xaa; Packer::memory(level)];
+            let mut packer = Packer::new(level, &mut memory, 0);
+            // and in pieces, for blocks of many shapes
+            let inputs = [text, &[], &noise, b"a", &text[..100]];
+            for input in inputs.into_iter().chain(text.chunks(1500)) {
+                let packed = packer.pack(input);
+                assert_eq!(packed, gzip(input, level), "{} bytes", input.len());
+                assert!(packed.len() <= Packer::bound(input.len()));
             }
+        }
+    }
+
+    #[test]
+    fn the_smallest_level_makes_the_bytes_of_zlib_from_any_parts() {
+        let mut state = 7u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // the high bits: the low ones soon repeat
+            ((state as usize >> 12) * below) >> 20
+        };
+        // one distance only, and more places to look at than a search does
+        let mut inputs = vec![b"ab".repeat(20_000)];
+        inputs.push((0..60_000).map(|_| random(2) as u8).collect());
+        // the only match is as far back as there can be, where the window moves on
+        for at in [65_273, 65_274] {
+            let mut input = vec![0; at];
+            input.extend(1..17);
+            input.copy_within(at.., at - 32_506);
+            inputs.push(input);
+        }
+        for len in [3, 4, 261, 262, 263, 65_536, 65_537, 150_000] {
+            let mut input = Vec::new();
+            while input.len() < len {
+                let n = random(400) + 1;
+                let far = [random(300) + 1, 32_503 + random(6)][random(2)];
+                match input.len().checked_sub(far) {
+                    Some(at) if random(3) > 0 => (at..at + n).for_each(|i| input.push(input[i])),
+                    _ if random(2) > 0 => input.extend((0..n).map(|_| random(256) as u8)),
+                    _ => input.resize(input.len() + n, random(256) as u8),
+                }
+            }
+            input.truncate(len);
+            inputs.push(input);
+        }
+        for (i, input) in inputs.iter().enumerate() {
+            let mut memory = vec![0xaa; Packer::memory(Level::Smallest)];
+            let mut packer = Packer::new(Level::Smallest, &mut memory, 0);
+            let mut rest = &input[..];
+            while !rest.is_empty() {
+                let (part, after) = rest.split_at(rest.len().min(random(9000) + 1));
+                packer.write_all(part).unwrap();
+                rest = after;
+            }
+            assert_eq!(packer.finish(), gzip(input, Level::Smallest), "input {i}");
         }
     }
 
