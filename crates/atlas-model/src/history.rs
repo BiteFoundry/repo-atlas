@@ -2,8 +2,9 @@
 //! edges are grouped by source function in order of first appearance.
 
 use crate::fx::{FxHashSet, FxIndexMap};
-use crate::schema::{Atlas, Command, Commit, Edge, Function, Test, TestPackage};
+use crate::schema::{Atlas, Command, Commit, Delta, Edge, Function, Test, TestPackage};
 use std::borrow::Cow;
+use std::hash::Hash;
 
 /// The repository at one commit. Records are borrowed from the atlas, so a snapshot is cheap to
 /// build and a record's address tells which entry of the data it came from.
@@ -46,32 +47,81 @@ impl<'a> Snapshot<'a> {
         self.drop_edges_into(&gone);
     }
 
+    fn drop_edges_into(&mut self, gone: &FxHashSet<&'a str>) {
+        self.replay(&mut Borrowed).drop_edges_into(gone);
+    }
+
+    fn replay<'m>(&'m mut self, keep: &'m mut Borrowed) -> Replay<'m, 'a, Borrowed> {
+        Replay {
+            keep,
+            functions: &mut self.functions,
+            edges: &mut self.edges,
+        }
+    }
+}
+
+/// What a snapshot keeps of the records of the data: a reference, or something smaller.
+pub(crate) trait Keep<'a> {
+    type Id: Copy + Eq + Hash;
+    type Function;
+    type Edge;
+    fn id(&mut self, id: &'a str) -> Self::Id;
+    fn function(&mut self, function: &'a Function) -> Self::Function;
+    fn edge(&mut self, edge: &'a Edge) -> Self::Edge;
+    fn target(edge: &Self::Edge) -> Self::Id;
+}
+
+struct Borrowed;
+
+impl<'a> Keep<'a> for Borrowed {
+    type Id = &'a str;
+    type Function = &'a Function;
+    type Edge = &'a Edge;
+    fn id(&mut self, id: &'a str) -> &'a str {
+        id
+    }
+    fn function(&mut self, function: &'a Function) -> &'a Function {
+        function
+    }
+    fn edge(&mut self, edge: &'a Edge) -> &'a Edge {
+        edge
+    }
+    fn target(edge: &&'a Edge) -> &'a str {
+        &edge.to
+    }
+}
+
+/// The functions of a snapshot and its edges by source, while commits are applied to them.
+pub(crate) struct Replay<'m, 'a, K: Keep<'a>> {
+    pub keep: &'m mut K,
+    pub functions: &'m mut FxIndexMap<K::Id, K::Function>,
+    pub edges: &'m mut FxIndexMap<K::Id, Vec<K::Edge>>,
+}
+
+impl<'a, K: Keep<'a>> Replay<'_, 'a, K> {
     /// Drops the edges whose target is in `gone`. Each pass touches every edge, so removals wait in
     /// `gone` and are dropped together.
-    fn drop_edges_into(&mut self, gone: &FxHashSet<&str>) {
+    pub fn drop_edges_into(&mut self, gone: &FxHashSet<K::Id>) {
         if gone.is_empty() {
             return;
         }
         for list in self.edges.values_mut() {
-            list.retain(|e| !gone.contains(e.to.as_str()));
+            list.retain(|e| !gone.contains(&K::target(e)));
         }
     }
 
-    /// `apply` without dropping the edges into removed functions; their ids are added to `gone`.
-    /// A function in `gone` that comes back has its old incoming edges dropped first, since edges
-    /// added later may point at it again.
-    fn apply_deferred(&mut self, commit: &'a Commit, gone: &mut FxHashSet<&'a str>) {
-        let Some(delta) = &commit.delta else { return };
-        if let Some(packages) = &delta.test_coverage {
-            self.test_coverage = Some(packages);
-        }
+    /// Applies `delta` without dropping the edges into removed functions; their ids are added to
+    /// `gone`. A function in `gone` that comes back has its old incoming edges dropped first, since
+    /// edges added later may point at it again.
+    pub fn apply(&mut self, delta: &'a Delta, gone: &mut FxHashSet<K::Id>) {
         if let Some(fx) = &delta.functions {
-            let back: FxHashSet<&str> = fx
+            let back: FxHashSet<K::Id> = fx
                 .added
                 .iter()
                 .flatten()
                 .chain(fx.modified.iter().flatten())
-                .map(|f| f.id.as_str())
+                .filter(|_| !gone.is_empty())
+                .map(|f| self.keep.id(&f.id))
                 .filter(|id| gone.contains(id))
                 .collect();
             if !back.is_empty() {
@@ -84,25 +134,41 @@ impl<'a> Snapshot<'a> {
                 .flatten()
                 .chain(fx.modified.iter().flatten())
             {
-                self.functions.insert(&f.id, f);
+                let kept = self.keep.function(f);
+                self.functions.insert(self.keep.id(&f.id), kept);
             }
             for id in fx.removed.iter().flatten() {
-                self.functions.shift_remove(id.as_str());
-                self.edges.shift_remove(id.as_str());
-                gone.insert(id.as_str());
+                let id = self.keep.id(id);
+                self.functions.shift_remove(&id);
+                self.edges.shift_remove(&id);
+                gone.insert(id);
             }
         }
         if let Some(ex) = &delta.edges {
             for r in ex.removed.iter().flatten() {
+                let to = self.keep.id(&r.to);
                 self.edges
-                    .entry(&r.from)
+                    .entry(self.keep.id(&r.from))
                     .or_default()
-                    .retain(|e| e.to != r.to);
+                    .retain(|e| K::target(e) != to);
             }
             for e in ex.added.iter().flatten() {
-                self.edges.entry(&e.from).or_default().push(e);
+                let kept = self.keep.edge(e);
+                let from = self.keep.id(&e.from);
+                self.edges.entry(from).or_default().push(kept);
             }
         }
+    }
+}
+
+impl<'a> Snapshot<'a> {
+    /// `apply` with the ids of removed functions left in `gone`, as [`Replay::apply`] does.
+    fn apply_deferred(&mut self, commit: &'a Commit, gone: &mut FxHashSet<&'a str>) {
+        let Some(delta) = &commit.delta else { return };
+        if let Some(packages) = &delta.test_coverage {
+            self.test_coverage = Some(packages);
+        }
+        self.replay(&mut Borrowed).apply(delta, gone);
         if let Some(cx) = &delta.commands {
             for id in cx.removed.iter().flatten() {
                 self.commands.retain(|c| c.id != *id);

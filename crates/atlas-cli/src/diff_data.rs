@@ -1,10 +1,10 @@
 //! `repo-atlas diff-data`: two atlas files, or one and a delta over it, compared as call graphs
 //! (atlas-engine's `graph_diff`).
 
-use crate::{Failure, Format, read_atlas};
+use crate::{Failure, Format, read_graph_records};
 use anyhow::{Context, bail};
 use atlas_engine::{AtlasDelta, DeltaApplyOutcome, GraphDiffOptions, apply_delta, compare_graphs};
-use atlas_model::Atlas;
+use atlas_model::{Atlas, CallGraph};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -115,9 +115,9 @@ pub(crate) fn run(
     };
     let (base, head) = match delta {
         Some(delta) => {
-            let base = read_atlas(base)?;
-            let head = apply(&base, delta)?;
-            (base, head)
+            let base = ManuallyDrop::new(read_graph_records(base)?);
+            let head = ManuallyDrop::new(apply(&base, delta)?);
+            (CallGraph::of(&base), CallGraph::of(&head))
         }
         None => crate::read_graph_pair(base, head.context("head 파일이나 --delta가 필요")?)?,
     };
@@ -142,6 +142,7 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read_atlas;
     use atlas_engine::graph_diff;
     use serde_json::json;
 

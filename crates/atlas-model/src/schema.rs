@@ -23,9 +23,12 @@ pub enum LoadError {
     },
 }
 
+pub type Atlas = AtlasOf<Base>;
+
+/// `B` is how the base is read: [`crate::CallGraph`] has its own way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Atlas {
+#[serde(deny_unknown_fields, expecting = "struct Atlas")]
+pub struct AtlasOf<B> {
     pub schema: String,
     pub repo: Repo,
     /// the cargo features the index was made with, when not the default ones
@@ -58,7 +61,7 @@ pub struct Atlas {
     #[serde(rename = "noCode", default, skip_serializing_if = "Option::is_none")]
     pub no_code: Option<bool>,
     pub crates: Vec<Crate>,
-    pub base: Base,
+    pub base: B,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commits: Option<Vec<Commit>>,
     #[serde(
@@ -105,18 +108,6 @@ impl Atlas {
         Self::check(serde_json::from_str(text)?)
     }
 
-    /// [`Self::graph_from_json`] of the `len` bytes of text in `input`, which are read piece by
-    /// piece and never in memory together. `None` when the text is not a plain atlas: read as a
-    /// whole it may still be one, and then the error says what is wrong.
-    pub fn graph_from_input(input: &mut dyn std::io::Read, len: usize) -> Option<Self> {
-        let _guard = Reading {
-            text_len: len,
-            graph_only: true,
-        }
-        .enter();
-        Self::check(Reader::new(input).read().ok()?).ok()
-    }
-
     pub fn from_value(value: serde_json::Value) -> Result<Self, LoadError> {
         Self::check(serde_json::from_value(value)?)
     }
@@ -139,10 +130,10 @@ impl Atlas {
 /// What [`Atlas::read`] tells the field readers below, which serde calls with the field alone.
 /// Records read any other way find no text length and keep every field.
 #[derive(Clone, Copy)]
-struct Reading {
-    text_len: usize,
+pub(crate) struct Reading {
+    pub text_len: usize,
     /// see [`Atlas::graph_from_json`]
-    graph_only: bool,
+    pub graph_only: bool,
 }
 
 thread_local! {
@@ -153,12 +144,12 @@ thread_local! {
 
 impl Reading {
     /// This thread reads this way until the guard is dropped.
-    fn enter(self) -> ReadingGuard {
+    pub fn enter(self) -> ReadingGuard {
         ReadingGuard(READING.replace(self))
     }
 }
 
-struct ReadingGuard(Reading);
+pub(crate) struct ReadingGuard(Reading);
 
 impl Drop for ReadingGuard {
     fn drop(&mut self) {
@@ -209,6 +200,7 @@ fn read_tests<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<Test
 }
 
 /// A string that is read like any other and not kept.
+#[derive(Debug)]
 pub(crate) struct SkipStr;
 
 impl<'de> Deserialize<'de> for SkipStr {
@@ -237,7 +229,8 @@ impl<'de> Deserialize<'de> for SkipStr {
 }
 
 /// A list whose items are read as `T` one after another and not kept.
-struct SkipList<T>(PhantomData<T>);
+#[derive(Debug)]
+pub(crate) struct SkipList<T>(PhantomData<T>);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for SkipList<T> {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
@@ -928,7 +921,7 @@ record!(Test {
 #[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct SkipTest {
+pub(crate) struct SkipTest {
     id: Option<SkipStr>,
     name: SkipStr,
     #[serde(rename = "crate")]

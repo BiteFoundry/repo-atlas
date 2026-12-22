@@ -4,6 +4,7 @@
 //! - [`validate`]: checks raw JSON and reports issues with stable codes
 //! - [`schema`]: typed records, read after validation passes
 //! - [`history`]: replays commit deltas onto the base snapshot
+//! - [`callgraph`]: the last snapshot as small as comparing two of them allows
 //! - [`fx`]: the fast hash the id maps use
 //! - [`json`]: the files' JSON text, read and written faster than serde_json does for any data
 //! - [`packed`]: the binary form `repo-atlas pack` puts into the page
@@ -12,6 +13,7 @@
 //! same results.
 #![forbid(unsafe_code)]
 
+pub mod callgraph;
 pub mod fx;
 pub mod hash;
 pub mod history;
@@ -21,6 +23,7 @@ pub mod packed;
 pub mod schema;
 pub mod validate;
 
+pub use callgraph::CallGraph;
 pub use history::{History, Snapshot};
 pub use schema::{Atlas, Lang, LoadError};
 pub use validate::{Issue, Report, validate};

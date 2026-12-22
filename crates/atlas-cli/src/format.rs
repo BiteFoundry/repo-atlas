@@ -3,7 +3,7 @@ use crate::output_guard::{StagedSet, preflight};
 use anyhow::Context;
 use atlas_common::par;
 use atlas_model::validate::validate_atlas;
-use atlas_model::{Atlas, Report, json, validate};
+use atlas_model::{Atlas, CallGraph, Report, json, validate};
 use atlas_pack as pack;
 use serde_json::Value;
 use std::io::Write;
@@ -50,20 +50,21 @@ fn parse_atlas(path: &Path, text: &str) -> anyhow::Result<Atlas> {
 /// A file-to-file graph diff compares hashes and never consults the test index, so the bodies
 /// and the tests are only checked. What this reader refuses goes through [`parse_atlas`], which
 /// takes duplicate fields and says what is wrong with the rest.
-fn parse_graph(path: &Path, text: &str) -> anyhow::Result<Atlas> {
-    Atlas::graph_from_json(text).or_else(|_| parse_atlas(path, text))
+pub(crate) fn read_graph_records(path: &Path) -> anyhow::Result<Atlas> {
+    let text = read_json_text(path)?;
+    Atlas::graph_from_json(&text).or_else(|_| parse_atlas(path, &text))
 }
 
 /// The graph in `path`. A file is decoded while it is read, so its text is never in memory as a
 /// whole. What that refuses, and a pipe, which can be read only once, is read as text first.
-fn read_graph(path: &Path) -> anyhow::Result<Atlas> {
+fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
     if let Some(len) = file_len(path)
         && let Ok(mut file) = std::fs::File::open(path)
-        && let Some(atlas) = Atlas::graph_from_input(&mut file, len)
+        && let Some(graph) = CallGraph::read(&mut file, len)
     {
-        return Ok(atlas);
+        return Ok(graph);
     }
-    parse_graph(path, &read_json_text(path)?)
+    Ok(CallGraph::of(&read_graph_records(path)?))
 }
 
 /// The size of a regular file.
@@ -74,7 +75,7 @@ fn file_len(path: &Path) -> Option<usize> {
 
 /// Read the base and the head side by side. Keep small inputs and streams sequential, and
 /// report base errors first even if the head fails.
-pub(super) fn read_graph_pair(base: &Path, head: &Path) -> anyhow::Result<(Atlas, Atlas)> {
+pub(super) fn read_graph_pair(base: &Path, head: &Path) -> anyhow::Result<(CallGraph, CallGraph)> {
     let small = file_len(base).is_none_or(|len| len < 256 * 1024);
     if small || file_len(head).is_none() {
         return Ok((read_graph(base)?, read_graph(head)?));

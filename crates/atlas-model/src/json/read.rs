@@ -350,6 +350,16 @@ impl<'de> de::Deserializer<'de> for &mut Reader<'_> {
         visitor.visit_enum(self.string()?.into_deserializer())
     }
 
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.expect(b'"')?;
+        let (len, stop) = self.run()?;
+        if stop == b'\\' {
+            return visitor.visit_str(self.escaped_string()?);
+        }
+        self.at += len + 1;
+        visitor.visit_bytes(&self.text.as_bytes()[self.at - len - 1..][..len])
+    }
+
     /// No record has a field of any type, and such a value could be nested without an end.
     fn deserialize_ignored_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value> {
         Err(Refused)
@@ -357,7 +367,7 @@ impl<'de> de::Deserializer<'de> for &mut Reader<'_> {
 
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
-        unit_struct seq tuple tuple_struct map struct identifier
+        unit_struct seq tuple tuple_struct map struct
     }
 }
 
