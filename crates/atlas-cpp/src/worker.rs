@@ -843,10 +843,14 @@ enum Reply {
 impl Reply {
     /// A decoded result without what it holds beyond its items ([`Tu::shrink`]): what waits for
     /// those before it is let go of on the thread that made it, not on the one that takes them.
-    fn shrunk(self) -> Self {
+    fn shrunk(self, coverage: bool) -> Self {
         match self {
             Reply::Tu(mut tu) => {
+                let includes = coverage.then(|| std::mem::take(&mut tu.includes));
                 tu.shrink();
+                if let Some(paths) = includes {
+                    tu.includes = paths;
+                }
                 Reply::Tu(tu)
             }
             head => head,
@@ -923,6 +927,7 @@ pub(crate) fn run(
             .filter(|&i| cached.is_none_or(|c| !c.hit(i)))
             .collect(),
         need_tu,
+        collect_coverage: matches!(&out, Out::InOrder(order) if order.collect_coverage),
         run_size,
         runs,
         hit_window: if need_tu {
@@ -968,6 +973,7 @@ struct Ctx<'c> {
     /// the units the cache lacks, in their order
     misses: Vec<usize>,
     need_tu: bool,
+    collect_coverage: bool,
     run_size: usize,
     runs: usize,
     hit_window: usize,
@@ -1198,8 +1204,11 @@ impl Ends<'_> {
     /// `includes`, when the cache keeps it.
     fn hand_on(&self, c: &Ctx, i: usize, head: ReplyHead, raw: Vec<u8>) -> anyhow::Result<()> {
         let reply = if c.need_tu {
-            let tu: Tu = decode(&raw, &c.places).context("파싱 프로세스 출력 형식")?;
-            Reply::Tu(Box::new(tu)).shrunk()
+            let mut tu: Tu = decode(&raw, &c.places).context("파싱 프로세스 출력 형식")?;
+            if c.collect_coverage {
+                tu.includes.clone_from(&head.includes);
+            }
+            Reply::Tu(Box::new(tu)).shrunk(c.collect_coverage)
         } else {
             Reply::Head(head.clone())
         };
@@ -1255,7 +1264,11 @@ fn load_hits(
                 (Reply::Tu(Box::new(tu)), src)
             }
         };
-        let reply = if c.need_tu { reply.shrunk() } else { reply };
+        let reply = if c.need_tu {
+            reply.shrunk(c.collect_coverage)
+        } else {
+            reply
+        };
         // the receiver lives until every thread has ended
         let _ = tx.send((i, reply, src));
     }

@@ -166,6 +166,8 @@ impl VariantMeta {
 /// them), paths written as placeholders.
 #[derive(Serialize, Deserialize, Default)]
 struct CachedHead {
+    #[serde(skip)]
+    includes: Vec<PathBuf>,
     file: String,
     error_count: usize,
     errors: Vec<String>,
@@ -175,6 +177,7 @@ struct CachedHead {
 impl CachedHead {
     fn of(head: &ReplyHead, places: &Placeholders) -> Self {
         Self {
+            includes: Vec::new(),
             file: places.generic(&head.file).into_owned(),
             error_count: head.error_count,
             errors: head
@@ -190,7 +193,7 @@ impl CachedHead {
     fn reply(&self, places: &Placeholders) -> ReplyHead {
         ReplyHead {
             file: places.concrete(&self.file).into_owned(),
-            includes: Vec::new(),
+            includes: self.includes.clone(),
             failed: None,
             error_count: self.error_count,
             missing_include: false,
@@ -426,6 +429,7 @@ impl Cache {
     pub fn session<'a>(&'a self, scope: &'a Scope, build: Option<&Path>) -> Session<'a> {
         let build = build.map(|b| scope.normalize(b));
         Session {
+            collect_coverage: false,
             cache: self,
             scope,
             places: Placeholders::new(&scope.root, build.as_deref()),
@@ -439,6 +443,7 @@ impl Cache {
 
 /// The cache while one checkout is built: file hashes inside it are read once per build.
 pub struct Session<'a> {
+    pub(crate) collect_coverage: bool,
     cache: &'a Cache,
     scope: &'a Scope,
     build: Option<PathBuf>,
@@ -591,7 +596,11 @@ impl Session<'_> {
             let mut entry = open_entry(&key.path, packed, raw)?;
             let i = pick(&entry.metas)?;
             let bytes = entry.payload(i, packed, raw)?;
-            crate::worker::decode(bytes, &self.places).ok()
+            let mut tu: Tu = crate::worker::decode(bytes, &self.places).ok()?;
+            if self.collect_coverage {
+                tu.includes = self.includes(&entry.metas[i]);
+            }
+            Some(tu)
         })
     }
 
@@ -600,11 +609,21 @@ impl Session<'_> {
         self.read_tu(key, |metas| metas.iter().position(|m| self.matches(m)))
     }
 
+    fn includes(&self, meta: &VariantMeta) -> Vec<PathBuf> {
+        meta.deps
+            .iter()
+            .map(|(p, _)| self.concrete(p).into_owned())
+            .collect()
+    }
+
     /// The id and the head of that result, from the first frame of the entry only.
-    fn check_meta(&self, key: &Key) -> Option<([u8; 32], CachedHead)> {
+    fn check_meta(&self, key: &Key, heads: bool) -> Option<([u8; 32], CachedHead)> {
         with_bufs(|packed, raw| {
             let entry = open_entry(&key.path, packed, raw)?;
-            let meta = entry.metas.into_iter().find(|m| self.matches(m))?;
+            let mut meta = entry.metas.into_iter().find(|m| self.matches(m))?;
+            if heads && self.collect_coverage {
+                meta.head.includes = self.includes(&meta);
+            }
             Some((meta.id, meta.head))
         })
     }
@@ -755,6 +774,7 @@ pub type Done<'a> = &'a mut dyn FnMut(usize, Tu);
 /// With [`Self::in_runs`], each contiguous run of units advances its own front so parallel gather
 /// threads do not wait on earlier runs.
 pub struct InOrder<'a> {
+    pub(crate) collect_coverage: bool,
     /// the place of the unit handed on next in each run
     next: Vec<usize>,
     run_size: usize,
@@ -774,6 +794,7 @@ impl<'a> InOrder<'a> {
             total: usize::MAX,
             early: HashMap::new(),
             max_early: 0,
+            collect_coverage: false,
             take,
         }
     }
@@ -791,6 +812,7 @@ impl<'a> InOrder<'a> {
             total,
             early: HashMap::new(),
             max_early: 0,
+            collect_coverage: false,
             take,
         }
     }
@@ -1084,7 +1106,7 @@ pub(crate) fn parse_cached_with_plan(
     // the first frames only: a result is read when its turn comes, a shard's not at all
     let lookup = |i: usize, u: &Unit| {
         let key = shared.key_for(u, skip_ir.get(i) == Some(&true));
-        let found = key.as_ref().and_then(|k| shared.check_meta(k));
+        let found = key.as_ref().and_then(|k| shared.check_meta(k, heads));
         (key, found)
     };
     lookup_units(units, jobs, lookup, |i, (key, found)| {
@@ -1501,6 +1523,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn coverage_survives_workers_in_process_and_both_cache_paths() -> anyhow::Result<()> {
+        use crate::{Extra, Options, build_with};
+        use atlas_model::schema::{BaseCommit, Repo};
+        use std::fs;
+        let root = crate::paths::canonical(&temp("coverage"));
+        let options = Options {
+            dir: root.clone(),
+            compile_commands: None,
+            worker: Some(&worker),
+            jobs: 2,
+            repo: Repo {
+                name: "coverage".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+                library: None,
+            },
+            commit: BaseCommit {
+                sha: "worktree".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Default::default(),
+        };
+        let cache = Cache::open(&root.join("cache"))?;
+        let mut extra = Extra {
+            cache: Some(&cache),
+            no_git: true,
+            no_cmake: true,
+            no_ir: true,
+            collect_coverage: true,
+            ..Default::default()
+        };
+        fs::write(
+            root.join("CMakeLists.txt"),
+            "message(FATAL_ERROR forbidden)",
+        )?;
+        assert!(
+            build_with(&options, &extra)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("--no-cmake")
+        );
+        fs::write(root.join("h.h"), "int h();\n")?;
+        let mut entries = vec![];
+        for name in ["a.cc", "b.cc", "skip.rc"] {
+            fs::write(
+                root.join(name),
+                format!("#include \"h.h\"\nint f{}(){{return h();}}\n", &name[..1]),
+            )?;
+            entries.push(
+                serde_json::json!({"directory":root,"file":name,"arguments":["clang++","-c",name]}),
+            );
+        }
+        fs::write(
+            root.join("compile_commands.json"),
+            serde_json::to_vec(&entries)?,
+        )?;
+        let fresh = build_with(&options, &extra)?.report;
+        assert_eq!(fresh.targets_from, "folders");
+        assert!(fresh.targets_note.is_none());
+        assert_eq!(
+            fresh.source_input.unwrap().git_state,
+            atlas_common::source_input::GitState::Unknown
+        );
+        assert_eq!(fresh.skipped_unit_files, ["skip.rc"]);
+        assert_eq!(fresh.unit_coverage.len(), 2);
+        for u in &fresh.unit_coverage {
+            assert_eq!(u.status, "ok");
+            assert!(u.includes.iter().any(|p| p == "h.h"), "{u:?}");
+        }
+        for shard in [None, Some((0, 1))] {
+            extra.shard = shard;
+            let warm = build_with(&options, &extra)?.report;
+            assert_eq!(warm.cache.unwrap().hits, 2);
+            assert_eq!(warm.unit_coverage, fresh.unit_coverage);
+        }
+        extra.shard = None;
+        extra.cache = None;
+        let single = Options { jobs: 1, ..options };
+        assert_eq!(
+            build_with(&single, &extra)?.report.unit_coverage,
+            fresh.unit_coverage
+        );
+        extra.collect_coverage = false;
+        let json = serde_json::to_value(build_with(&single, &extra)?.report)?;
+        assert!(json.get("unitCoverage").is_none() && json.get("skippedUnitFiles").is_none());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// A temporary folder of the test, made empty.
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("atlas-cache-{name}-{}", std::process::id()));
@@ -1544,7 +1661,7 @@ mod tests {
                 ..tu(v)
             };
             s.put(&k, &unit, &mut parsed);
-            ids.push(s.check_meta(&k).expect("stored").0);
+            ids.push(s.check_meta(&k, false).expect("stored").0);
         }
         assert_ne!(ids[0], ids[1]);
         let s = c.session(&scope, None);
@@ -1556,12 +1673,12 @@ mod tests {
         assert_eq!(s.load_variant(&k, &[0; 32]), None);
         std::fs::write(&header, "one").expect("write");
         let s = c.session(&scope, None);
-        let (id, head) = s.check_meta(&k).expect("matched");
+        let (id, head) = s.check_meta(&k, false).expect("matched");
         assert_eq!((id, head.errors), (ids[0], vec!["one".to_string()]));
         let whole = std::fs::read(&k.path).expect("read");
         let list_len = u32::from_le_bytes(whole[8..12].try_into().expect("len"));
         let results = 12 + list_len as usize;
-        let id = |s: &Session| s.check_meta(&k).map(|m| m.0);
+        let id = |s: &Session| s.check_meta(&k, false).map(|m| m.0);
         // the results do not unpack, the entry is cut short: they are matched, not loaded
         let mut spoiled = whole.clone();
         spoiled[results..].fill(0xFF);

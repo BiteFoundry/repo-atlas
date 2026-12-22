@@ -1,4 +1,4 @@
-use super::{BuildArgs, build, chart, format::*, head_commit, load_config, merge, run_build};
+use super::{BuildArgs, build, chart, format::*, load_config, merge, run_build};
 use anyhow::Context;
 use atlas_common::par;
 use atlas_model::validate::validate_atlas;
@@ -237,7 +237,7 @@ pub(super) fn build_cpp(
             .file_name()
             .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned()),
     };
-    let commit = head_commit(dir);
+    let commit = run_build::head_commit_if(dir, args.cpp.no_git);
     let jobs = args.jobs.map_or_else(
         || std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
         usize::from,
@@ -290,6 +290,7 @@ fn index_cpp(
     let (built, summary) = match range {
         None => {
             let extra = atlas_cpp::Extra {
+                collect_coverage: report.is_some(),
                 shard_by: match args.shard_by.as_deref() {
                     Some("group") => atlas_cpp::ShardBy::Group,
                     _ => atlas_cpp::ShardBy::Mod,
@@ -439,6 +440,9 @@ fn cpp_extra(
 ) -> atlas_cpp::Extra<'_> {
     atlas_cpp::Extra {
         cache,
+        no_git: cpp.no_git,
+        no_cmake: cpp.no_cmake,
+        collect_coverage: false,
         cmake_build: None,
         snapshot_id: cpp.snapshot_id,
         snapshot_label: cpp.snapshot_label,

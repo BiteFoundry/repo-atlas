@@ -222,6 +222,12 @@ pub(super) fn parse_shard(s: &str) -> anyhow::Result<(usize, usize)> {
 /// `build`'s snapshot and path options of one C/C++ snapshot (`atlas_cpp::Extra`).
 #[derive(clap::Args, Default, PartialEq)]
 pub(super) struct CppArgs {
+    /// Git을 호출하지 않고 작업 트리를 색인
+    #[arg(long)]
+    pub(super) no_git: bool,
+    /// CMake configure를 생략하고 컴파일 명령과 폴더만 사용
+    #[arg(long)]
+    pub(super) no_cmake: bool,
     /// C/C++: 데이터의 snapshot.id (예: P4:14679153). 주면 데이터에 snapshot을 적음
     #[arg(long)]
     pub(super) snapshot_id: Option<String>,

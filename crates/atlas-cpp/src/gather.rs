@@ -50,6 +50,7 @@ pub(super) fn count_failures_fields(
 /// soon as each unit comes, and the copies are let go with their unit.
 #[derive(Default)]
 pub(super) struct Gather {
+    coverage_root: Option<std::path::PathBuf>,
     /// the failed units and the error lines of the report
     pub(super) report: BuildReport,
     /// the call sites' counts (their places are in `unresolved_at`)
@@ -339,6 +340,7 @@ fn add_sites(sites: &mut Sites, s: &Sites) {
 /// What `Gather` counts in the report of `r`, units after those of `report`, added to `report`:
 /// the error lines the first [`ERRORS_KEPT`] of them all.
 fn merge_report(report: &mut BuildReport, r: BuildReport) {
+    report.unit_coverage.extend(r.unit_coverage);
     report.failed_units.extend(r.failed_units);
     report.units_with_errors += r.units_with_errors;
     let room = ERRORS_KEPT.saturating_sub(report.errors.len());
@@ -416,6 +418,11 @@ pub(super) fn in_runs<T>(
 }
 
 impl Gather {
+    pub(super) fn with_coverage(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.coverage_root = root;
+        self
+    }
+
     /// Gathers the units whose owners are `unit_owners` and groups are `groups`.
     pub(super) fn new(
         unit_owners: Vec<Vec<usize>>,
@@ -606,6 +613,15 @@ impl Gather {
     pub(super) fn add(&mut self, mut tu: Tu) {
         let ui = self.first + self.tus.len();
         let bad = tu.failed.is_some() || tu.error_count > 0 || tu.missing_include;
+        if let Some(root) = &self.coverage_root {
+            self.report.unit_coverage.push(crate::UnitCoverage::new(
+                root,
+                &tu.file,
+                &tu.includes,
+                tu.failed.is_some(),
+                bad,
+            ));
+        }
         self.unit_bad.push(bad);
         self.count(&mut tu);
         self.report.refs_op_unknown += tu.refs_op_unknown;

@@ -24,6 +24,48 @@ pub struct IrSkipped {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnitCoverage {
+    pub unit: String,
+    pub includes: Vec<String>,
+    pub status: String,
+}
+
+impl UnitCoverage {
+    pub(super) fn new(
+        root: &std::path::Path,
+        file: &str,
+        includes: &[std::path::PathBuf],
+        failed: bool,
+        error: bool,
+    ) -> Self {
+        let unit = crate::paths::relative_to(root, std::path::Path::new(file))
+            .unwrap_or_else(|| crate::paths::normalize(file));
+        let mut includes: Vec<_> = includes
+            .iter()
+            .map(|p| {
+                crate::paths::relative_to(root, p)
+                    .unwrap_or_else(|| crate::paths::normalize(&p.to_string_lossy()))
+            })
+            .filter(|p| p != &unit)
+            .collect();
+        includes.sort();
+        includes.dedup();
+        Self {
+            unit,
+            includes,
+            status: if failed {
+                "failed"
+            } else if error {
+                "error"
+            } else {
+                "ok"
+            }
+            .into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildReport {
@@ -46,6 +88,10 @@ pub struct BuildReport {
     pub translation_units: usize,
     /// compile commands of files outside the repository or excluded, not parsed
     pub skipped_units: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unit_coverage: Vec<UnitCoverage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_unit_files: Vec<String>,
     /// processes that parsed
     pub jobs: usize,
     /// units libclang could not parse at all
