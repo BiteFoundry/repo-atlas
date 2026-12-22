@@ -6,10 +6,19 @@ mod write;
 
 pub use write::write;
 
+/// Whether the compiler makes a few vector instructions of [`bits`].
+const VECTORS: bool = cfg!(any(target_feature = "sse2", target_feature = "neon"));
+
 /// How many bytes `text` starts with that stand in a string as they are: no quote, no backslash
 /// and no control character.
-#[inline]
+#[inline(always)]
 fn plain_len(text: &[u8]) -> usize {
+    if VECTORS && let Some(block) = text.first_chunk() {
+        return match bits(block, is_special) {
+            0 => plain_len_after(text, 16),
+            special => special.trailing_zeros() as usize,
+        };
+    }
     match text.first_chunk() {
         Some(word) => special_in(word).unwrap_or_else(|| plain_len_after(text, 8)),
         None => text.iter().take_while(|&&b| !is_special(b)).count(),
@@ -18,11 +27,11 @@ fn plain_len(text: &[u8]) -> usize {
 
 /// [`plain_len`] when the first `at` bytes, and those are 8 or more, are known to be plain.
 fn plain_len_after(text: &[u8], mut at: usize) -> usize {
-    // The compiler makes a few vector instructions of a block, where there are any.
-    while cfg!(any(target_feature = "sse2", target_feature = "neon"))
-        && let Some(block) = text[at..].first_chunk::<16>()
-        && !block.iter().fold(false, |found, &b| found | is_special(b))
-    {
+    while VECTORS && let Some(block) = text[at..].first_chunk() {
+        let special = bits(block, is_special);
+        if special != 0 {
+            return at + special.trailing_zeros() as usize;
+        }
         at += 16;
     }
     while let Some(word) = text[at..].first_chunk() {
@@ -36,6 +45,40 @@ fn plain_len_after(text: &[u8], mut at: usize) -> usize {
         Some(n) if at < text.len() => text.len() - 8 + n,
         _ => text.len(),
     }
+}
+
+/// How far into `text`, which starts at a character or an escape of a string, there are only plain
+/// bytes and the escapes `\n`, `\"` and `\t`, which are most of those in a body. It may be less
+/// than that, and inside of a character, but not inside of an escape.
+fn common_len(text: &[u8]) -> usize {
+    let mut at = 0;
+    // One bit for each byte after a backslash that is not itself escaped. When there are two
+    // backslashes in a row, the walk ends at them.
+    let mut escaped = 0;
+    while VECTORS && let Some(block) = text[at..].first_chunk() {
+        escaped |= bits(block, |b| b == b'\\') << 1;
+        let common = bits(block, |b| (b == b'n') | (b == b'"') | (b == b't'));
+        let ends = bits(block, |b| (b == b'"') | (b < b' '));
+        let stop = ((escaped & !common) | (!escaped & ends)) & 0xffff;
+        if stop != 0 {
+            let n = stop.trailing_zeros();
+            return at + n as usize - (escaped >> n & 1) as usize;
+        }
+        escaped >>= 16;
+        at += 16;
+    }
+    at - escaped as usize
+}
+
+/// One bit for each byte of `block` that `is` takes, the first byte's lowest.
+#[inline(always)]
+fn bits(block: &[u8; 16], is: impl Fn(u8) -> bool) -> u32 {
+    let bit = |(i, &b)| u32::from(is(b)) << i;
+    block
+        .iter()
+        .enumerate()
+        .map(bit)
+        .fold(0, |all, bit| all | bit)
 }
 
 /// Whether `b` is a quote, a backslash or a control character.

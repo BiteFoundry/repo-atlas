@@ -95,6 +95,13 @@ impl Atlas {
             graph_only,
         }
         .enter();
+        // This is faster than serde_json, which reads what it refuses. The engine in the page does
+        // without: it should be small, and has no vector instructions that would make it worth it.
+        if cfg!(not(target_family = "wasm"))
+            && let Ok(atlas) = Reader::new(&mut text.as_bytes()).read()
+        {
+            return Self::check(atlas);
+        }
         Self::check(serde_json::from_str(text)?)
     }
 
@@ -161,8 +168,9 @@ impl Drop for ReadingGuard {
 
 /// A list of `base`, starting with space for a record in every `bytes` of the text. JSON does not
 /// say how long a list is, and growing the longest two step by step leaves more than their size
-/// behind in outgrown blocks. The guess need not be right: a longer list still grows, and the
-/// space a shorter one never touched is given back.
+/// behind in outgrown blocks. The guess need not be right, but should be a little too long: a
+/// longer list still grows, while the allocator may keep the space that a shorter one leaves, and
+/// where memory comes in huge pages that takes up memory without being touched.
 fn read_records<'de, D, T>(de: D, bytes: usize) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -179,8 +187,9 @@ fn read_functions<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Functio
     read_records(de, 2048)
 }
 
+/// A built file has an edge for every 650 to 1200 bytes, and a large one for about 900.
 fn read_edges<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Edge>, D::Error> {
-    read_records(de, 512)
+    read_records(de, 768)
 }
 
 fn read_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
@@ -200,7 +209,7 @@ fn read_tests<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<Test
 }
 
 /// A string that is read like any other and not kept.
-struct SkipStr;
+pub(crate) struct SkipStr;
 
 impl<'de> Deserialize<'de> for SkipStr {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
