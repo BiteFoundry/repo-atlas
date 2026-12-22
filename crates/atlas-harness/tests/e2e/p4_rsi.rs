@@ -1880,17 +1880,18 @@ fn s7_partial_parent_two_round_run_and_patch_verify() {
     assert_eq!(changes.as_array().unwrap().len(), 1);
     assert_eq!(changes[0]["path"], SOURCE);
     assert_eq!(changes[0]["acceptedRound"], 2);
-    let check = p.dir.join("check");
-    fs::create_dir_all(check.join("product/core")).unwrap();
     let snapshots = p.private().join("snapshots");
-    fs::copy(snapshots.join("s0/src").join(SOURCE), check.join(SOURCE)).unwrap();
 
     assert_eq!(
         changes[0]["afterSha256"],
         sha(snapshots.join("s2/src").join(SOURCE))
     );
     // finish() checks the built-in patch application on every platform.
-    if cfg!(unix) || Command::new("patch").arg("--version").output().is_ok() {
+    #[cfg(unix)]
+    if Command::new("patch").arg("--version").output().is_ok() {
+        let check = p.dir.join("check");
+        fs::create_dir_all(check.join("product/core")).unwrap();
+        fs::copy(snapshots.join("s0/src").join(SOURCE), check.join(SOURCE)).unwrap();
         success(
             Command::new("patch")
                 .current_dir(&check)
