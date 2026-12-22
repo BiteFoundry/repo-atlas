@@ -31,7 +31,7 @@ jobs:
       - name: C/C++ tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-18-dev
+          sudo apt-get install -y --no-install-recommends libclang-18-dev bubblewrap
           command -v clang++ || sudo apt-get install -y --no-install-recommends clang-18
           command -v clang++ || sudo ln -s "$(command -v clang++-18)" /usr/local/bin/clang++
       # scripts/build-viewer.sh needs exactly this wasm-bindgen

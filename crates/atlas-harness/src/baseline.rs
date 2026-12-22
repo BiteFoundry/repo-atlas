@@ -718,7 +718,11 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(path.join("ws/product")).unwrap();
-        path
+        let real = path.canonicalize().unwrap();
+        real.to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .unwrap_or(real)
     }
     fn config(tmp: &Path) -> ConfigV2 {
         let mut cfg = ConfigV2::default();
