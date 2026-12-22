@@ -1,4 +1,131 @@
 use super::*;
+use crate::tests_for::{Start, UnmatCache};
+use atlas_model::fx::FxHashSet;
+
+impl NearestStates {
+    pub(crate) fn has(&self, state: u32) -> bool {
+        self.hops[state as usize] != NONE
+    }
+}
+
+impl Graph<'_> {
+    pub(crate) fn state_count(&self) -> usize {
+        self.ctx
+            .as_ref()
+            .map_or(self.len(), |cg| cg.state_node.len())
+    }
+
+    pub(crate) fn test_start<'a>(
+        &self,
+        node: Node,
+        ctx: &'a str,
+        cache: &mut UnmatCache<'a>,
+    ) -> Start<'a> {
+        let Some(cg) = &self.ctx else {
+            return Start::State(node);
+        };
+        if let Some(&st) = cg.state_map.get(&(node, ctx)) {
+            return Start::State(st);
+        }
+        cache
+            .entry((node, ctx))
+            .or_insert_with(|| self.unmat_next_states(cg, node, ctx));
+        Start::Unmaterialized(node, ctx)
+    }
+
+    // As in query_nearest, only the first step can lack a state. Deduplicate across
+    // all outgoing edges in one pass, including edges with many output contexts.
+    fn unmat_next_states(&self, cg: &CtxGraph<'_>, node: Node, ctx: &str) -> Vec<u32> {
+        #[cfg(test)]
+        crate::tests_for::tests::BUILDS.update(|n| n + 1);
+        let mut next = FxHashSet::default();
+        for a in self.arcs(node).filter(|&a| self.follow[a]) {
+            let v = self.to[a];
+            let Some(rules) = &self.edges[a].ctx else {
+                next.insert(v);
+                continue;
+            };
+            let any = rules.iter().all(|r| r.from.is_none());
+            for r in rules {
+                if any || r.from.as_deref() == Some(ctx) {
+                    next.insert(r.to.as_deref().map_or(v, |c| cg.state_map[&(v, c)]));
+                }
+            }
+        }
+        next.into_iter().collect()
+    }
+
+    /// Reuse state and node marks across searches. Reaching several states of a
+    /// node still adds the source's weight only once.
+    pub(crate) fn counts_from_starts<'a, I: Iterator<Item = Start<'a>>>(
+        &self,
+        targets: &[Node],
+        sources: impl Iterator<Item = (usize, I)>,
+        cache: &UnmatCache<'a>,
+        mut proceed: impl FnMut() -> bool,
+    ) -> Option<Vec<usize>> {
+        let mut counts = vec![0; targets.len()];
+        let mut seen = vec![0; self.state_count()];
+        let mut reached = vec![0; self.len()];
+        for (i, (weight, starts)) in sources.enumerate() {
+            if !proceed() {
+                return None;
+            }
+            self.forward_from_starts(starts, cache, &mut seen, &mut reached, i + 1);
+            for (&n, count) in targets.iter().zip(&mut counts) {
+                if reached[n as usize] == i + 1 {
+                    *count += weight;
+                }
+            }
+        }
+        Some(counts)
+    }
+
+    pub(crate) fn forward_from_starts<'a>(
+        &self,
+        starts: impl Iterator<Item = Start<'a>>,
+        cache: &UnmatCache<'a>,
+        seen: &mut [usize],
+        reached: &mut [usize],
+        generation: usize,
+    ) {
+        let mut queue = VecDeque::new();
+        let mut enqueue = |st: u32, q: &mut VecDeque<u32>| {
+            if seen[st as usize] != generation {
+                seen[st as usize] = generation;
+                q.push_back(st);
+            }
+        };
+        let mut expanded = FxHashSet::default();
+        for start in starts {
+            match start {
+                Start::State(st) => enqueue(st, &mut queue),
+                Start::Unmaterialized(n, c) => {
+                    // Zero hops reaches the entry without enabling its unconstrained arcs.
+                    reached[n as usize] = generation;
+                    if expanded.insert((n, c)) {
+                        for &st in &cache[&(n, c)] {
+                            enqueue(st, &mut queue);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(st) = queue.pop_front() {
+            if let Some(cg) = &self.ctx {
+                reached[cg.state_node[st as usize] as usize] = generation;
+                for a in cg.arcs(st).filter(|&a| cg.follow[a]) {
+                    enqueue(cg.to[a], &mut queue);
+                }
+            } else {
+                reached[st as usize] = generation;
+                for a in self.arcs(st).filter(|&a| self.follow[a]) {
+                    enqueue(self.to[a], &mut queue);
+                }
+            }
+        }
+    }
+}
 
 impl<'s> Reach<'s> {
     fn state_of(&self, n: Node) -> Option<u32> {
