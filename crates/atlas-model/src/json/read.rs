@@ -1,12 +1,12 @@
-//! Reads the records from JSON text that comes in pieces, so that a file is never in memory as a
-//! whole.
+//! Reads the records from JSON text that comes in pieces, so that a file need not be in memory as
+//! a whole.
 //!
 //! This is not a general JSON reader. It takes what the records are written with (objects, lists,
 //! strings, whole numbers, booleans and null) and refuses everything else without saying why. What
 //! it refuses goes to serde_json, whose value or error is then the answer; what it takes, it has to
 //! read as serde_json does.
 
-use super::plain_len;
+use super::{common_len, plain_len};
 use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 use std::io::Read;
 
@@ -215,31 +215,42 @@ impl<'a> Reader<'a> {
     fn string(&mut self) -> Result<&str> {
         let (len, stop) = self.run()?;
         if stop == b'\\' {
-            self.pass_string(true)?;
-            return Ok(&self.plain);
+            return self.escaped_string();
         }
         let start = self.at;
         self.at += len + 1;
         Ok(&self.text[start..start + len])
     }
 
-    /// Reads up to the end of the string that `at` is in, and puts it into `plain` to `keep` it.
-    fn pass_string(&mut self, keep: bool) -> Result<()> {
+    /// [`Self::string`] with escapes.
+    fn escaped_string(&mut self) -> Result<&str> {
         self.plain.clear();
         loop {
             let (len, stop) = self.run()?;
-            if keep {
-                self.plain.push_str(&self.text[self.at..self.at + len]);
+            self.plain.push_str(&self.text[self.at..self.at + len]);
+            self.at += len;
+            if stop == b'"' {
+                self.at += 1;
+                return Ok(&self.plain);
             }
+            let c = self.escape()?;
+            self.plain.push(c);
+        }
+    }
+
+    /// Goes on after the string whose opening quote was read.
+    fn skip_string(&mut self) -> Result<()> {
+        loop {
+            let (len, stop) = self.run()?;
             self.at += len;
             if stop == b'"' {
                 self.at += 1;
                 return Ok(());
             }
-            let c = self.escape()?;
-            if keep {
-                self.plain.push(c);
-            }
+            self.escape()?;
+            // A string with one escape mostly has more of them.
+            let common = common_len(&self.text.as_bytes()[self.at..]);
+            self.at = self.text.floor_char_boundary(self.at + common);
         }
     }
 
@@ -323,7 +334,7 @@ impl<'de> de::Deserializer<'de> for &mut Reader<'_> {
     ) -> Result<V::Value> {
         if name == SKIPPED {
             self.expect(b'"')?;
-            self.pass_string(false)?;
+            self.skip_string()?;
             return visitor.visit_str("");
         }
         visitor.visit_newtype_struct(self)

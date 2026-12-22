@@ -1,5 +1,5 @@
-use super::{plain_len, read::Reader, write};
-use crate::schema::{Atlas, CallSite, EdgeKind};
+use super::{VECTORS, common_len, plain_len, read::Reader, write};
+use crate::schema::{Atlas, CallSite, EdgeKind, SkipStr};
 use pretty_assertions::assert_eq;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
@@ -51,6 +51,74 @@ fn plain_len_stops_at_the_first_special_byte() {
             }
         }
     }
+}
+
+/// Bodies with `piece` at every place of the first blocks, after an escape and before one.
+fn bodies(piece: &str) -> impl Iterator<Item = String> {
+    (0..40).flat_map(move |at| {
+        let fill = |c: &str| c.repeat(at);
+        [fill("a"), fill("\\n"), fill("한"), fill("\\\"") + "b"]
+            .map(|before| format!("\\t{before}{piece}{}", " fn\\n".repeat(9)))
+    })
+}
+
+#[test]
+fn common_len_ends_at_the_start_of_what_is_not_common() {
+    for piece in [
+        "\"", "\\\\", "\\u00e9", "\\/", "\\x", "\\\n", "\n", "\u{1f}",
+    ] {
+        for body in bodies(piece) {
+            let at = body.len() - 9 * 5 - piece.len();
+            let want = if VECTORS { at } else { 0 };
+            assert_eq!(common_len(body.as_bytes()), want, "{body:?}");
+        }
+    }
+    for body in bodies("") {
+        for end in 0..=body.len() {
+            let got = common_len(&body.as_bytes()[..end]);
+            // an escape is either passed as a whole or not at all
+            let slashes = body.as_bytes()[..got].iter().rev();
+            let open = slashes.take_while(|&&b| b == b'\\').count() % 2 == 1;
+            assert!(got <= end && !open, "{body:?} {end}: {got}");
+        }
+    }
+}
+
+#[test]
+fn a_skipped_string_is_checked_as_one_that_is_kept() {
+    let pieces = [
+        "",
+        "\"",
+        "\\\\",
+        "\\\\\\\"",
+        "\\u00e9",
+        "\\ud83d\\ude00",
+        "\\ud83d",
+        "\\/",
+        "\\x",
+        "\\\n",
+        "\n",
+        "\t",
+        "\u{1f}",
+        "\u{7f}",
+        "é",
+        "😀",
+    ];
+    let mut taken = 0;
+    for piece in pieces {
+        for body in bodies(piece) {
+            // what follows shows where the string ended
+            let text = format!("[\"{body}\",7]");
+            let want = serde_json::from_str::<(String, u8)>(&text).is_ok();
+            taken += usize::from(want);
+            for step in [1, 7, usize::MAX] {
+                let kept = read::<(String, u8)>(text.as_bytes(), step).is_some();
+                let skipped = read::<(SkipStr, u8)>(text.as_bytes(), step).is_some();
+                assert_eq!((kept, skipped), (want, want), "{text:?} {step}");
+            }
+        }
+    }
+    assert!(taken > 0);
 }
 
 #[test]
