@@ -119,9 +119,29 @@ pub(crate) fn run_plan(
         }
         Ok(())
     };
-    let mut errors = match toml::from_str::<ConfigV2>(&text) {
+    let mut errors = Vec::new();
+    match config::version(&text) {
+        Ok(2) => {}
+        Ok(other) => {
+            errors.push(config::ConfigDiagnostic {
+                field: "version".into(),
+                fix: format!("plan requires version = 2 (found {other})"),
+            });
+            show(json!({"diagnostics":errors}))?;
+            bail!("plan requires version = 2");
+        }
+        Err(e) => {
+            errors.push(config::ConfigDiagnostic {
+                field: "config".into(),
+                fix: format!("correct TOML: {e:#}"),
+            });
+            show(json!({"diagnostics":errors}))?;
+            return Err(e);
+        }
+    }
+    match toml::from_str::<ConfigV2>(&text) {
         Ok(cfg) => {
-            let mut errors = cfg.diagnostics(path)?;
+            errors.extend(cfg.diagnostics(path)?);
             if let Some(p) = &cfg.vcs.prepared_dir
                 && !p.is_dir()
             {
@@ -142,13 +162,12 @@ pub(crate) fn run_plan(
                     fix: "supply an existing file or cpp.cdb_cmd".into(),
                 });
             }
-            errors
         }
-        Err(e) => vec![config::ConfigDiagnostic {
+        Err(e) => errors.push(config::ConfigDiagnostic {
             field: "config".into(),
             fix: format!("correct TOML: {e}"),
-        }],
-    };
+        }),
+    }
     if vcs == VcsArg::Git {
         errors.push(config::ConfigDiagnostic {
             field: "--vcs".into(),
@@ -159,7 +178,6 @@ pub(crate) fn run_plan(
         show(json!({"diagnostics":errors}))?;
         bail!("invalid configuration");
     }
-    ensure!(config::version(&text)? == 2, "plan requires version = 2");
     let cfg = config::load_v2(&text, path, vcs, None)?;
     let (root, client) = match discover(&cfg, path, vcs) {
         Ok(v) => v,
@@ -171,9 +189,24 @@ pub(crate) fn run_plan(
         }
     };
     let m = baseline::inspect(&cfg, client.as_ref(), full)?;
+    let resolved_output = cfg
+        .output
+        .directory
+        .replace("{state}", &string(&cfg.workspace.state_root));
     show(json!({
         "activeRoot":root,"analysisRoot":root.join(&cfg.workspace.source_subdir),
-        "view":client.as_ref().map(|c|&c.view),"sandbox":cfg.execution.sandbox,"p4Verified":m.p4_verified,
+        "buildRoot":cfg.execution.cwd,"view":client.as_ref().map(|c|&c.view),
+        "editable":cfg.workspace.editable,"readonly":m.effective_readonly,
+        "externalInputs":cfg.workspace.external_inputs,
+        "compileCommands":cfg.cpp.compile_commands,"hasCdbCmd":cfg.cpp.cdb_cmd.is_some(),
+        "execution":{
+            "sandbox":cfg.execution.sandbox,
+            "build":cfg.execution.build,
+            "test":cfg.execution.test,
+            "benchmark":cfg.execution.benchmark,
+        },
+        "writeScope":[cfg.workspace.state_root, resolved_output],
+        "sandbox":cfg.execution.sandbox,"p4Verified":m.p4_verified,
         "unopenedChanges":{"status":if full{"checked"}else{"unknown"},"scope":cfg.workspace.source_subdir,
             "cost":"--full scans have, files, fstat and reconcile -n for the analysis tree","hash":m.reconcile_hash},
         "baseline":m,"rsi":cfg.rsi,"output":cfg.output,"diagnostics":errors
@@ -443,15 +476,18 @@ impl FsWorkspace {
 }
 
 fn remove_tree(root: &Path) -> Result<()> {
-    #[cfg(unix)]
     if root.symlink_metadata()?.is_dir() {
         let mut dirs = vec![root.to_owned()];
         while let Some(dir) = dirs.pop() {
             permissions(&dir, 0o755)?;
             for entry in fs::read_dir(dir)? {
                 let e = entry?;
-                if e.file_type()?.is_dir() {
+                let meta = e.path().symlink_metadata()?;
+                if meta.is_dir() {
                     dirs.push(e.path());
+                } else if meta.is_file() {
+                    #[cfg(windows)]
+                    permissions(&e.path(), 0o644)?;
                 }
             }
         }
@@ -1176,18 +1212,19 @@ impl FsWorkspace {
         let replacements = [
             (s.src(), dir.join("src")),
             (s.work.join("gen"), dir.join("gen")),
+            (s.work.join("build"), dir.join("build")),
             (s.cdb(), dir.join("cdb")),
         ];
         for (name, data) in &mut cdb.files {
             let mut text = String::from_utf8(std::mem::take(data))?;
+            let escape = |p: &Path| {
+                if name.ends_with(".json") {
+                    string(p).replace('\\', "\\\\")
+                } else {
+                    string(p)
+                }
+            };
             for (old, new) in &replacements {
-                let escape = |p: &Path| {
-                    if name.ends_with(".json") {
-                        string(p).replace('\\', "\\\\")
-                    } else {
-                        string(p)
-                    }
-                };
                 let (from, to) = (escape(old), escape(new));
                 let mapped = text.replace(&from, &to);
                 ensure!(
@@ -1197,7 +1234,10 @@ impl FsWorkspace {
                 text = mapped;
             }
             ensure!(
-                !text.contains(&string(&s.work)) && !text.contains(&string(&s.host)),
+                !text.contains(&string(&s.work))
+                    && !text.contains(&escape(&s.work))
+                    && !text.contains(&string(&s.host))
+                    && !text.contains(&escape(&s.host)),
                 "transient path in CDB {name}"
             );
             *data = text.into_bytes();
@@ -1371,7 +1411,7 @@ impl Round<'_> {
         #[cfg(unix)]
         let argv = vec!["sh".into(), "-c".into(), cmd];
         #[cfg(windows)]
-        let argv = vec!["cmd".into(), "/C".into(), cmd];
+        let argv = vec!["cmd".into(), "/S".into(), "/C".into(), cmd];
         let mut vars = s.vars();
         vars.insert("workspace", src.clone());
         let mut inv = invoke(cfg, Stage::Agent, &CmdSpec::Args(argv), &vars)?;
@@ -1381,12 +1421,14 @@ impl Round<'_> {
         } else {
             let prompt_file = host.join("prompt.md");
             fs::write(&prompt_file, prompt)?;
-            let target = s.work.join("tmp/prompt.md");
+            let tmp = s.work.join("tmp");
+            let target = tmp.join("prompt.md");
             *inv.argv.last_mut().unwrap() = inv
                 .argv
                 .last()
                 .unwrap()
-                .replace(&string(&inside.join("prompt.md")), &string(&target));
+                .replace(&string(&inside.join("prompt.md")), &string(&target))
+                .replace(&string(inside), &string(&tmp));
             fs::copy(prompt_file, target)?;
         }
         if agent::has_mcp(self.args.agent) {
@@ -1859,7 +1901,7 @@ impl FsWorkspace {
     fn final_verify(&self, current: &Current, corpus: &Path) -> Result<Vec<WorkloadBench>> {
         let dir = self.private().join("final-verify");
         if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+            remove_tree(&dir)?;
         }
         let mut before = PathBuf::new();
         for (name, src) in [("s0", self.s0().work), ("final", self.snapshot(current))] {
@@ -1873,9 +1915,16 @@ impl FsWorkspace {
             for sub in ["src", "gen", "cdb"] {
                 let mut tree = TreeData::read(&src.join(sub))?;
                 if sub == "cdb" {
-                    for bytes in tree.files.values_mut() {
+                    for (file, bytes) in &mut tree.files {
+                        let escape = |p: &Path| {
+                            if file.ends_with(".json") {
+                                string(p).replace('\\', "\\\\")
+                            } else {
+                                string(p)
+                            }
+                        };
                         *bytes = String::from_utf8(std::mem::take(bytes))?
-                            .replace(&string(&src), &string(&s.work))
+                            .replace(&escape(&src), &escape(&s.work))
                             .into_bytes();
                     }
                 }
@@ -1918,11 +1967,40 @@ impl FsWorkspace {
         let base = TreeData::read(&self.s0().src())?;
         let head = TreeData::read(&self.snapshot(current).join("src"))?;
         let (accepted_patch, stats) = patch::diff_trees(&base.files, &head.files)?;
+        let by_path: BTreeMap<&str, &baseline::ManifestEntry> = m
+            .files
+            .iter()
+            .map(|f| (f.workspace_rel.as_str(), f))
+            .collect();
         let changes: Vec<_> = base
             .files
             .iter()
             .filter(|(k, b)| head.files[*k] != **b)
-            .map(|(k, b)| json!({"path":k,"before":sha(b),"after":sha(&head.files[k])}))
+            .map(|(k, b)| {
+                let entry = by_path.get(k.as_str()).copied();
+                let analysis_rel = entry.and_then(|e| e.analysis_rel.as_deref());
+                let accepted = rows.iter().rev().find(|r| {
+                    r["outcome"] == "commit"
+                        && r["changedFiles"].as_array().is_some_and(|fs| {
+                            fs.iter().any(|f| {
+                                f.as_str()
+                                    .is_some_and(|s| s == k || analysis_rel == Some(s))
+                            })
+                        })
+                });
+                json!({
+                    "action": "edit",
+                    "path": k,
+                    "analysisPath": analysis_rel,
+                    "depotFile": entry.and_then(|e| e.depot_file.as_deref()),
+                    "haveRev": entry.and_then(|e| e.have_rev),
+                    "beforeSha256": sha(b),
+                    "afterSha256": sha(&head.files[k]),
+                    "acceptedRound": accepted.and_then(|r| r["round"].as_u64()),
+                    "acceptedCandidate": accepted.and_then(|r| r["candidate"]["id"].as_str()),
+                    "acceptedSnapshotId": accepted.and_then(|r| r["snapshotId"].as_str()),
+                })
+            })
             .collect();
         let report_json = json!({
             "runId":self.id(),"s0SnapshotId":m.snapshot_id,"snapshotId":current.snapshot_id,
@@ -2083,9 +2161,13 @@ pub fn run_v2(a: RunArgs, mut config: ConfigV2) -> Result<()> {
     budget["elapsedSeconds"] = json!(clock.elapsed());
     save(&p.join("budget.json"), &budget)?;
     let verify = if ws.config.gate.final_verify {
-        match ws.final_verify(&current, &corpus) {
-            Ok(w) => json!({"passed":true,"workloads":w}),
-            Err(e) => json!({"passed":false,"reason":format!("{e:#}")}),
+        if current.chain.len() <= 1 {
+            json!({"passed":null,"skipped":true,"reason":"no_winner"})
+        } else {
+            match ws.final_verify(&current, &corpus) {
+                Ok(w) => json!({"passed":true,"workloads":w}),
+                Err(e) => json!({"passed":false,"reason":format!("{e:#}")}),
+            }
         }
     } else {
         Value::Null
@@ -2243,6 +2325,54 @@ mod tests {
         assert_eq!(fs::read_dir(p.join("snapshots"))?.count(), 2);
         fs::write(meta, "corrupt")?;
         assert!(ws.resume(fingerprint).is_err());
+        remove_tree(&ws.run_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn promote_rewrites_build_dir_in_cdb_and_clears_readonly_on_discard() -> Result<()> {
+        let (ws, m, mut parent) = setup("promote-build-dir")?;
+        let s0 = ws.s0();
+        fs::create_dir(s0.cdb())?;
+        fs::write(s0.bin(), "baseline")?;
+        for name in ["base.json", "coverage.json", "tests.json"] {
+            save(&s0.work.join(name), &json!({}))?;
+        }
+        let meta = s0.work.join("meta.json");
+        save(&meta, &json!({"snapshotId":"S0","tuple":tuple(&s0.work)?}))?;
+        parent.meta_sha256 = digest(&meta)?;
+        let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
+        s.init()?;
+        fs::write(s.work.join("src/product/core/f.cpp"), "new")?;
+        let frozen = ws.collect_and_freeze(&parent, &s, &m)?;
+        fs::create_dir(s.cdb())?;
+        let cdb_bytes = serde_json::to_vec_pretty(&json!([{
+            "directory": s.work.join("build"),
+            "file": s.src().join("product/core/f.cpp"),
+            "arguments": ["clang++", "-I", s.work.join("gen"), "-o", s.work.join("build/f.o")]
+        }]))?;
+        fs::write(s.cdb().join("compile_commands.json"), &cdb_bytes)?;
+        fs::write(s.bin(), "candidate")?;
+        let id = CandidateIdentity::compute(
+            "S0",
+            &frozen.source_sha256,
+            &tree_hash(&s.work.join("gen"))?,
+            &sha(&cdb_bytes),
+            &digest(&s.bin())?,
+        );
+        for name in ["base.json", "coverage.json", "tests.json"] {
+            save(&s.attempt().join(name), &json!({}))?;
+        }
+        save(
+            &s.attempt().join("row.json"),
+            &json!({"snapshotId":id.candidate_id,"parentId":"S0"}),
+        )?;
+        let promoted = ws.promote(&parent, &s, &id)?;
+        assert_eq!(promoted.chain, ["s0", "s1"]);
+        let saved_cdb = crate::read(&ws.snapshot(&promoted).join("cdb/compile_commands.json"))?;
+        assert!(!saved_cdb.contains("slot-0"));
+        assert!(saved_cdb.contains("build"));
+        ws.discard(&s)?;
         remove_tree(&ws.run_dir)?;
         Ok(())
     }
