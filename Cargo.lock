@@ -236,11 +236,13 @@ name = "atlas-harness"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "atlas-common",
  "atlas-engine",
  "atlas-model",
  "clap",
  "serde",
  "serde_json",
+ "sha2",
  "toml",
 ]
 

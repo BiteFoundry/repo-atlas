@@ -6,76 +6,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Ordered prefix rewrites (`from=to`), longest prefix first.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PathMap {
-    pub rules: Vec<(String, String)>,
-}
-
-impl PathMap {
-    pub fn parse(specs: &[String]) -> anyhow::Result<Self> {
-        let mut rules = Vec::with_capacity(specs.len());
-        for raw in specs {
-            let Some((from, to)) = raw.split_once('=') else {
-                bail!("--path-map은 from=to 형식이어야 함: {raw}");
-            };
-            let from = from.replace('\\', "/").trim_end_matches('/').to_string();
-            let to = to.replace('\\', "/").trim_end_matches('/').to_string();
-            if from.is_empty() {
-                bail!("--path-map의 from 접두사가 비어 있음: {raw}");
-            }
-            rules.push((from, to));
-        }
-        rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        Ok(Self { rules })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
-    }
-
-    pub fn apply_str(&self, raw: &str) -> String {
-        if self.rules.is_empty() {
-            return raw.to_string();
-        }
-        let norm = raw.replace('\\', "/");
-        for (from, to) in &self.rules {
-            if let Some(rest) = strip_prefix_path(&norm, from) {
-                return if rest.is_empty() {
-                    to.clone()
-                } else {
-                    format!("{to}/{rest}")
-                };
-            }
-        }
-        raw.to_string()
-    }
-
-    pub fn apply_path(&self, path: &Path) -> PathBuf {
-        if self.rules.is_empty() {
-            return path.to_path_buf();
-        }
-        PathBuf::from(self.apply_str(&path.to_string_lossy()))
-    }
-}
-
-fn strip_prefix_path<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    #[cfg(windows)]
-    let matched = path
-        .get(..prefix.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(prefix));
-    #[cfg(not(windows))]
-    let matched = path.starts_with(prefix);
-    if !matched {
-        return None;
-    }
-    let rest = &path[prefix.len()..];
-    if rest.is_empty() {
-        Some("")
-    } else {
-        rest.strip_prefix('/')
-    }
-}
+pub use atlas_common::cdb_path::PathMap;
 
 /// Parses `"dir"` or `"label=dir"` into `(Option<label>, PathBuf)` normalized under `symlinks_keep`.
 pub fn parse_include_roots(

@@ -1,5 +1,6 @@
 //! Shared source, history and LLVM IR support for the language extractors.
 
+pub mod cdb_path;
 pub mod config;
 pub mod git;
 pub mod history;
