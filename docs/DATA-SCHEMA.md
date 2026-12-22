@@ -429,12 +429,14 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | 필드 | 필수 | 내용 |
 |---|---|---|
 | `schema` | 필수 | `"repo-atlas-metrics/1"`. 다르면 읽지 않음 |
-| `profileSource` | 선택 | 프로파일이 어디서 왔는지(`perf`, `json` 등) |
+| `profileSource` | 선택 | CPU 프로파일이 어디서 왔는지(`perf`, `folded`, `firefox`, `json`, `dhat` 등) |
+| `memorySource` | 선택 | 힙 메모리 프로파일이 어디서 왔는지(`dhat`). v0.5.0에서 더함 |
 | `historySource` | 선택 | 이력이 어디서 왔는지(`git`, `p4`, `json` 등) |
 | `historyGranularity` | 선택 | `history`의 단위. 지금은 `"file"`뿐: `git log --numstat`과 `p4 filelog`는 파일 단위로만 알려 줌 |
-| `profile` | 선택 | `{함수 id: {selfPct, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `samples`는 샘플 수. `dhat` 입력에서는 `selfPct`와 `totalPct`가 할당한 바이트의 비율이고 `samples`는 할당 블록 수. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
+| `profile` | 선택 | `{함수 id: {selfPct, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `samples`는 샘플 수. `dhat`만 넣었을 때는 하위 호환을 위해 `profile`에도 할당 비율(`selfPct`, `totalPct`, `samples`)을 함께 씀. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
+| `memory` | 선택 | `{함수 id: {allocBytes, allocPct, totalAllocPct?, peakLiveBytes?, peakLivePct?, blocks?, ambiguous?}}`. DHAT(`dhat-rs`·Valgrind DHAT)의 직접 할당 바이트·비율, 스택 포함 누적 할당 비율(`totalAllocPct`), 전역 힙 피크 시점 생존 바이트·비율(`peakLiveBytes`, `peakLivePct`), 할당 블록 수. v0.5.0에서 더함 |
 | `history` | 선택 | `{저장소 기준 파일 경로: {commits, linesAdded?, linesDeleted?, authors?, lastChanged?, owners?}}`. 그 파일을 바꾼 커밋 수(필수), 더하고 뺀 줄 수, 작성자 수(없으면 0), 마지막으로 바뀐 때, 그 파일에 적용되는 OWNERS 목록 |
-| `profileStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, unmappedSample?}`. 14장의 `stats`와 같음 |
+| `profileStats`, `memoryStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, unmappedSample?}`. 14장의 `stats`와 같음 (`memoryStats`는 v0.5.0에서 더함) |
 
 ```json
 {
@@ -461,10 +463,10 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **만드는 법**
 
-- `repo-atlas ingest-profile <atlas 파일> --input <파일> [--format auto|json|perf|folded|dhat] [--strip-prefix <앞부분>]… [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`, `profileSource`, `profileStats`를 씀. `perf`는 `perf report --stdio` 출력, `folded`는 한 줄이 `바깥;안쪽;리프 샘플수`인 folded stacks(`inferno-collapse-*`, `cargo flamegraph`의 중간 출력 등), `dhat`은 `dhat-rs`의 `dhat-heap.json`
+- `repo-atlas ingest-profile <atlas 파일> --input <파일>… [--format auto|json|perf|folded|dhat|firefox] [--strip-prefix <앞부분>]… [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`/`profileSource`/`profileStats`(CPU) 또는 `memory`/`memorySource`/`memoryStats`(DHAT 힙)를 씀. `--input`은 여러 번 줄 수 있으며(gzip 지원) 같은 채널의 여러 입력은 같은 비중으로 평균함. `perf`는 `perf report --stdio` 출력, `folded`는 한 줄이 `바깥;안쪽;리프 샘플수`인 folded stacks(`inferno-collapse-*`, `cargo flamegraph`의 중간 출력 등), `firefox`는 `samply` 등이 쓰는 Firefox Profiler JSON, `dhat`은 `dhat-rs`·Valgrind DHAT JSON
   - Rust 심볼은 끝의 해시(`::h…`)와 클로저(`::{{closure}}`)를 떼어 바깥 함수에 맞추고, `<T as Trait>::f`는 `T::f`로 맞춤
-  - `folded`: 리프 프레임에 `selfPct`와 `samples`를 주고, `totalPct`는 스택에 그 함수가 몇 번 나오든(재귀, 클로저) 스택마다 한 번만 더함. `profileStats`의 레코드는 서로 다른 프레임 하나씩
-  - `dhat`: 할당 지점의 리프는 표준 라이브러리이므로, 리프에서 거슬러 올라가 처음 나오는 atlas 함수에 `selfPct`(바이트 비율)와 `samples`(블록 수)를 줌
+  - `folded`·`firefox`: 리프 프레임에 `selfPct`와 `samples`를 주고, `totalPct`는 스택에 그 함수가 몇 번 나오든(재귀, 클로저) 스택마다 한 번만 더함. `profileStats`의 레코드는 서로 다른 프레임 하나씩
+  - `dhat`: 할당 지점의 리프는 표준 라이브러리이므로, 리프에서 거슬러 올라가 처음 나오는 atlas 함수에 `allocBytes`/`allocPct`/`peakLiveBytes`/`blocks`를 주고, 스택 전체에 `totalAllocPct`를 집계함. `profile`이 비어 있거나 이전 `dhat` 값만 있으면 하위 호환을 위해 `profile`에도 미러링함
 - `repo-atlas ingest-history <atlas 파일> --input <파일> [--format auto|json|git|p4] [--strip-prefix <앞부분>]… [--owners-root <폴더>] [--merge <metrics.json>] -o <metrics.json>`: 파일별 변경 이력을 `history`, `historySource`, `historyGranularity`, `historyStats`로 씀. `--input`은 실제 파일 경로(stdin `-` 미지원). `git`은 `git log --numstat` 출력, `p4`는 `p4 filelog` 출력(리비전 수·고유 작성자 수·최근 날짜를 읽고 증감 줄 수는 0), `json`은 배열 또는 `{"files": [{"file": "src/a.cc", "commits": 3, "linesAdded": 10, "linesDeleted": 2, "authors": 2, "lastChanged": "2026-12-01", "owners": ["alice"]}]}`(필수 `file`·`commits`, 나머지 선택). `--owners-root`를 주면 `owners`가 비어 있는 파일에 폴더별 `OWNERS` 파일을 찾아 채움
 - `--merge <metrics.json>`: 이미 있는 지표 사이드카에 합쳐 씀. `ingest-profile`은 그 파일의 이력을, `ingest-history`는 프로파일을 그대로 둠
 - `--format`과 `--strip-prefix`는 14장의 `ingest-coverage`와 같음. stdout에 요약 JSON을 씀
