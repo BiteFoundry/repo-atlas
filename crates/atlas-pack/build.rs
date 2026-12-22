@@ -11,7 +11,7 @@ mod gzip;
 const WASM: &str = "../../viewer/dist/atlas.wasm";
 
 fn main() {
-    for p in ["build.rs", "src/gzip.rs", WASM] {
+    for p in ["build.rs", "src/gzip.rs", "src/deflate.rs", WASM] {
         println!("cargo:rerun-if-changed={p}");
     }
     let bytes = std::fs::read(WASM).unwrap_or_else(|e| panic!("{WASM}: {e}"));
