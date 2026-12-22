@@ -65,6 +65,8 @@ An agent usage guide is bundled inside this package at `skills/repo-atlas/SKILL.
 atlas-harness triage myrepo.json --mode struct
 atlas-harness run /path/to/repo --mode struct --agent codex --atlas myrepo.json
 atlas-harness run /path/to/repo --config rsi.toml --agent claude
+atlas-harness plan /work/dev/product --vcs p4 --config atlas-rsi.toml --format json
+atlas-harness run /work/dev/product --vcs p4 --config atlas-rsi.toml --agent-cmd /tools/agent
 atlas-harness report /path/to/repo
 ```
 
