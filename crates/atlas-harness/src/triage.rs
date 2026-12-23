@@ -394,8 +394,8 @@ fn normalize(path: &str) -> Cow<'_, str> {
 
 /// At most `limit` functions, each once. `struct`: god_function, then hub, then duplicate smells, then
 /// the top hotspots; functions a command reaches come first, then those a test reaches. `perf`: the
-/// sidecar's profiled functions by self time, then nested_loop and loop_hot_op smells; functions a command reaches
-/// come first. Within that the engine's order stays.
+/// sidecar's profiled functions by self time, then nested_loop and loop_hot_op smells in turn; functions a
+/// command reaches come first. Within that the engine's order stays.
 pub fn candidates(
     atlas: &Atlas,
     queue: &Queue,
@@ -538,6 +538,38 @@ pub fn rsi_candidates_with_scope(
     )
 }
 
+/// Lists that take turns, one tier after the other.
+type Tiers<T> = Vec<Vec<std::vec::IntoIter<T>>>;
+
+/// `rows` with `key` (not reached by a command, kind) as tiers: what a command reaches first, and
+/// in each half the other kinds before nested_loop and loop_hot_op, whose scores do not compare.
+fn loop_tiers<T>(rows: impl IntoIterator<Item = T>, key: impl Fn(&T) -> (bool, &str)) -> Tiers<T> {
+    let mut tiers: [[Vec<T>; 2]; 4] = Default::default();
+    for row in rows {
+        let (unreached, kind) = key(&row);
+        let hot_op = kind == SmellKind::LoopHotOp.as_str();
+        let smell = hot_op || kind == SmellKind::NestedLoop.as_str();
+        tiers[2 * usize::from(unreached) + usize::from(smell)][usize::from(hot_op)].push(row);
+    }
+    tiers.map(|lists| lists.map(Vec::into_iter).into()).into()
+}
+
+/// The rows of `tiers`, each `id` once.
+fn in_turn<K: Eq + std::hash::Hash, T>(
+    mut tiers: Tiers<T>,
+    id: impl Fn(&T) -> K,
+) -> impl Iterator<Item = T> {
+    let mut seen = HashSet::new();
+    std::iter::from_fn(move || {
+        tiers.iter_mut().find_map(|lists| {
+            let mut unseen = lists.iter_mut();
+            let next = unseen.find_map(|list| list.find(|row| seen.insert(id(row))))?;
+            lists.rotate_left(1);
+            Some(next)
+        })
+    })
+}
+
 /// Scores in the full graph, then keeps what `filter` allows before the limit applies.
 #[allow(clippy::too_many_arguments)]
 pub fn rsi_candidates_scoped(
@@ -667,10 +699,14 @@ pub fn rsi_candidates_scoped(
         rows.extend(unattributed_rows);
         (rows.into_iter(), smell_rows.into_iter())
     };
-    let mut tiers = match objective {
+    let tiers = match objective {
         Objective::Runtime => {
             let (prof, smells) = rank(false);
-            vec![vec![prof], vec![smells]]
+            let mut tiers = vec![vec![prof]];
+            tiers.extend(loop_tiers(smells, |(f, kind, ..)| {
+                (view.reached(&f.id) != Some(Reached::Command), kind)
+            }));
+            tiers
         }
         Objective::Memory => {
             let (prof, smells) = rank(true);
@@ -682,21 +718,9 @@ pub fn rsi_candidates_scoped(
             vec![vec![cpu_prof, mem_prof], vec![cpu_smells, mem_smells]]
         }
     };
-    let mut seen = HashSet::new();
-    let micro = std::iter::from_fn(|| {
-        for lists in &mut tiers {
-            if let Some(next) = lists
-                .iter_mut()
-                .find_map(|list| list.find(|(f, ..)| seen.insert(f.id.as_str())))
-            {
-                lists.rotate_left(1);
-                return Some(next);
-            }
-        }
-        None
-    })
-    .take(queue.limit)
-    .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason));
+    let micro = in_turn(tiers, |(f, ..)| f.id.as_str())
+        .take(queue.limit)
+        .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason));
     if macros.is_empty() {
         return select_target(atlas, &view, micro.collect(), excluded, &filter, target);
     }
@@ -874,13 +898,13 @@ fn ranked_candidates(
     let mut out = Vec::new();
     for (id, kind, score, reason) in found {
         if expired() {
-            return timeout(scanned, out.len());
+            return timeout(scanned, seen.len());
         }
         if let Some((n, _, &f)) = view.snapshot.functions.get_full(&*id)
             && !excluded(&f.file)
             && filter.function(f)
-            && seen.insert(n)
         {
+            seen.insert(n);
             let key = (
                 view.reached(&id) != Some(Reached::Command),
                 tested.as_ref().is_some_and(|t| !t[n]),
@@ -888,9 +912,10 @@ fn ranked_candidates(
             out.push((key, n as Node, f, kind, score, reason));
         }
     }
-    let scored = out.len();
+    let scored = seen.len();
     out.sort_by_key(|r| r.0);
-    out.truncate(limit);
+    let tiers = loop_tiers(out, |r| (r.0.0, r.3));
+    let out: Vec<_> = in_turn(tiers, |r| r.1).take(limit).collect();
     let nodes: Vec<_> = out.iter().map(|r| r.1).collect();
     if expired() {
         return timeout(scanned, scored);
@@ -1864,5 +1889,59 @@ mod tests {
                 .iter()
                 .all(|c| c.kind == "hotspot")
         );
+    }
+
+    #[test]
+    fn nested_loops_and_hot_ops_take_turns_after_profile_and_within_command_reach() {
+        let looping = "fn f() {\n    for x in xs {\n        g(x)\n    }\n}";
+        let cloning =
+            "fn f(v: &[String]) {\n    for x in v {\n        let a = x.clone();\n    }\n}";
+        let nested: Vec<_> = (0..10).map(|i| format!("n{i}")).collect();
+        let mut functions = vec![("inner", 1, looping)];
+        functions.extend(nested.iter().map(|id| (id.as_str(), 10, looping)));
+        functions.extend(["h0", "h1", "h2"].map(|id| (id, 90, cloning)));
+        let mut calls: Vec<_> = nested.iter().map(|id| (id.as_str(), "inner", 1)).collect();
+        let runtime =
+            |a: &Atlas, s: &MetricsSidecar, limit| ranked(a, s, Objective::Runtime, limit);
+        let perf =
+            |a: &Atlas, s: &MetricsSidecar, limit| triage(a, Mode::Perf, Some(s), limit).unwrap();
+        let none = MetricsSidecar::from_json(r#"{"schema":"repo-atlas-metrics/1"}"#).unwrap();
+        let kinds =
+            |found: &[Candidate]| -> Vec<_> { found.iter().map(|c| c.kind.clone()).collect() };
+
+        let a = atlas(&functions, &calls, &[], &[]);
+        for found in [runtime(&a, &none, 20), perf(&a, &none, 20)] {
+            assert_eq!(kinds(&found[..6]), ["nested_loop", "loop_hot_op"].repeat(3));
+            // the longer list goes on alone, and each kind keeps its order
+            assert_eq!(kinds(&found[6..]), ["nested_loop"].repeat(7));
+            let of = |kind| ids(&found).into_iter().filter(move |c| c.1 == kind);
+            assert!(of("nested_loop").map(|c| c.0).eq(nested.iter()));
+            assert!(of("loop_hot_op").map(|c| c.0).eq(["h0", "h1", "h2"]));
+        }
+        assert_eq!(perf(&a, &none, 6), perf(&a, &none, 20)[..6]);
+        assert_eq!(runtime(&a, &none, 6), runtime(&a, &none, 20)[..6]);
+        assert_eq!(
+            ids(&ranked(&a, &none, Objective::Memory, 6)),
+            ["h0", "h1", "h2"].map(|id| (id, "loop_hot_op"))
+        );
+
+        // a profiled function comes first and takes no turn; h1 has both smells and one row
+        calls.push(("h1", "inner", 1));
+        let a = atlas(&functions, &calls, &[], &["n8", "n9", "h1", "h2"]);
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profile":{"n8":{"selfPct":5}}}"#,
+        )
+        .unwrap();
+        for found in [runtime(&a, &s, 6), perf(&a, &s, 6)] {
+            assert_eq!(found[0].id, "n8");
+            assert_eq!(found[0].kind, "profile");
+            let mut reached: Vec<_> = found[1..4].iter().map(|c| c.id.as_str()).collect();
+            reached.sort_unstable();
+            assert_eq!(reached, ["h1", "h2", "n9"]);
+            assert_eq!(
+                ids(&found[4..]),
+                [("n0", "nested_loop"), ("h0", "loop_hot_op")]
+            );
+        }
     }
 }
