@@ -34,7 +34,7 @@ use std::hash::BuildHasher;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// Bumped when the entry layout or the meaning of a key changes.
 const FORMAT: &str = "repo-atlas-cpp-cache/26";
@@ -119,7 +119,7 @@ struct Bufs {
     packed: Vec<u8>,
     /// an entry's list: its variants borrow from it
     list: Vec<u8>,
-    /// a result: unpacked when read, packed when written
+    /// a result, packed to be written
     result: Vec<u8>,
     /// a result parsed here, as a worker process writes it ([`Session::store`])
     encoded: Vec<u8>,
@@ -181,6 +181,53 @@ pub struct Stats {
     pub not_stored: usize,
 }
 
+/// A stored result, unpacked and not decoded: the gather of its unit's run reads it, borrowing the
+/// strings it does not keep (`Gather::add_raw`).
+pub(crate) struct RawTu {
+    /// what `worker::encode` wrote, without its first byte
+    pub(crate) bytes: Vec<u8>,
+    /// what its placeholders stand for, when it has any
+    pub(crate) places: Option<Arc<Placeholders>>,
+    /// the unit failed, has errors or misses an `#include`
+    pub(crate) bad: bool,
+    /// the files its parse read, when the session collects coverage
+    pub(crate) includes: Vec<PathBuf>,
+}
+
+impl RawTu {
+    fn new(bytes: Vec<u8>, places: Option<&Arc<Placeholders>>, bad: bool) -> Self {
+        Self {
+            bytes,
+            places: places.cloned(),
+            bad,
+            includes: Vec::new(),
+        }
+    }
+
+    /// The whole result.
+    pub(crate) fn decode(self) -> postcard::Result<Tu> {
+        let mut tu: Tu = crate::worker::decode_table(&self.bytes, self.places.as_deref())?;
+        tu.includes = self.includes;
+        Ok(tu)
+    }
+}
+
+/// A unit's result on its way to its gather: parsed now, or read from the cache.
+pub(crate) enum GatheredTu {
+    Tu(Box<Tu>),
+    Raw(RawTu),
+}
+
+#[cfg(test)]
+impl GatheredTu {
+    pub(crate) fn into_tu(self) -> Tu {
+        match self {
+            Self::Tu(tu) => *tu,
+            Self::Raw(raw) => raw.decode().expect("a stored result"),
+        }
+    }
+}
+
 /// Decodes a FORMAT 26 cached [`Tu`] payload without placeholder restoration (for integration tests).
 #[doc(hidden)]
 pub fn decode_cached_tu(bytes: &[u8]) -> Result<Tu, String> {
@@ -228,6 +275,11 @@ struct CachedHead {
 }
 
 impl CachedHead {
+    /// The unit failed, has errors or misses an `#include`.
+    fn bad(&self) -> bool {
+        self.failed.is_some() || self.error_count > 0 || self.missing_include
+    }
+
     fn of(head: &ReplyHead, places: &Placeholders) -> Self {
         Self {
             includes: Vec::new(),
@@ -505,6 +557,8 @@ struct Place {
     frame: (u32, u32),
     /// [`VariantMeta::has_placeholders`]
     has_placeholders: bool,
+    /// [`CachedHead::bad`]
+    bad: bool,
 }
 
 /// The file of the entry at `path` after its list, which is read into `packed` as it is: with the
@@ -559,27 +613,15 @@ impl Entry<'_> {
         whole.then_some((skip, (meta.payload_raw_len, meta.payload_lz4_len)))
     }
 
-    /// Variant `i`'s result as stored, unpacked into `raw`: its frame is past those before it.
-    fn payload<'r>(
-        &mut self,
-        i: usize,
-        packed: &mut Vec<u8>,
-        raw: &'r mut Vec<u8>,
-    ) -> Option<&'r [u8]> {
+    /// Variant `i`'s result as stored, unpacked: its frame is past those before it.
+    fn payload(&mut self, i: usize, packed: &mut Vec<u8>) -> Option<Vec<u8>> {
         let (skip, frame) = self.frame(i)?;
-        payload(&mut self.file, skip, frame, packed, raw)
+        payload(&mut self.file, skip, frame, packed)
     }
 }
 
-/// The result `skip` bytes further in `file`, unpacked into `raw`, when its frame has the lengths
-/// `frame`.
-fn payload<'r>(
-    file: &mut File,
-    skip: u64,
-    frame: (u32, u32),
-    packed: &mut Vec<u8>,
-    raw: &'r mut Vec<u8>,
-) -> Option<&'r [u8]> {
+/// The result `skip` bytes further in `file`, unpacked, when its frame has the lengths `frame`.
+fn payload(file: &mut File, skip: u64, frame: (u32, u32), packed: &mut Vec<u8>) -> Option<Vec<u8>> {
     if skip > 0 {
         file.seek(SeekFrom::Current(skip.try_into().ok()?)).ok()?;
     }
@@ -588,7 +630,9 @@ fn payload<'r>(
     if lens(head) != frame {
         return None;
     }
-    unpack(file, frame, packed, raw)
+    let mut raw = Vec::new();
+    unpack(file, frame, packed, &mut raw)?;
+    Some(raw)
 }
 
 impl Cache {
@@ -640,7 +684,7 @@ impl Cache {
             cache_errors: false,
             cache: self,
             scope,
-            places: Placeholders::new(&scope.root, build.as_deref()),
+            places: Arc::new(Placeholders::new(&scope.root, build.as_deref())),
             build,
             id: SESSIONS.fetch_add(1, Ordering::Relaxed),
             local: Hashes::default(),
@@ -658,7 +702,7 @@ pub struct Session<'a> {
     cache: &'a Cache,
     scope: &'a Scope,
     build: Option<PathBuf>,
-    places: Placeholders,
+    places: Arc<Placeholders>,
     /// which hashes of a thread ([`SEEN`]) are this session's
     id: u64,
     /// content hashes of files in the checkout and the build folder
@@ -846,27 +890,29 @@ impl Session<'_> {
     }
 
     /// The result of `key` that `pick` picks from its entry's list, read past the frames before it.
-    fn read_tu(
+    fn read_raw(
         &self,
         key: &Key,
         pick: impl FnOnce(&[VariantMeta<&str>]) -> Option<usize>,
-    ) -> Option<Tu> {
+    ) -> Option<RawTu> {
         self.with_bufs(|bufs| {
             let mut entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
             let i = pick(&entry.metas)?;
-            let places = entry.metas[i].has_placeholders.then_some(&self.places);
-            let bytes = entry.payload(i, &mut bufs.packed, &mut bufs.result)?;
-            let mut tu: Tu = crate::worker::decode_table(bytes, places).ok()?;
+            let bytes = entry.payload(i, &mut bufs.packed)?;
+            let meta = &entry.metas[i];
+            let places = meta.has_placeholders.then_some(&self.places);
+            let mut raw = RawTu::new(bytes, places, meta.head.bad());
             if self.collect_coverage {
-                tu.includes = self.includes(&entry.metas[i]);
+                raw.includes = self.includes(meta);
             }
-            Some(tu)
+            Some(raw)
         })
     }
 
     /// The stored result of `key` whose read files all still have their content.
     pub fn get(&self, key: &Key) -> Option<Tu> {
-        self.read_tu(key, |metas| metas.iter().position(|m| self.matches(m)))
+        let raw = self.read_raw(key, |metas| metas.iter().position(|m| self.matches(m)))?;
+        raw.decode().ok()
     }
 
     fn includes(&self, meta: &VariantMeta<&str>) -> Vec<PathBuf> {
@@ -889,6 +935,7 @@ impl Session<'_> {
                 skip,
                 frame,
                 has_placeholders: entry.metas[i].has_placeholders,
+                bad: entry.metas[i].head.bad(),
             });
             let mut meta = entry.metas.swap_remove(i);
             if heads && self.collect_coverage {
@@ -899,27 +946,36 @@ impl Session<'_> {
     }
 
     /// The result at `place`; none when the entry of `key` has another list by now.
-    fn load_place(&self, key: &Key, place: &Place) -> Option<Tu> {
+    fn load_place_raw(&self, key: &Key, place: &Place) -> Option<RawTu> {
         self.with_bufs(|bufs| {
             let (mut file, list, ..) = open_list(&key.path, &mut bufs.packed)?;
             if list_hash(list) != place.list {
                 return None;
             }
-            let (packed, raw) = (&mut bufs.packed, &mut bufs.result);
-            let bytes = payload(&mut file, place.skip, place.frame, packed, raw)?;
+            let bytes = payload(&mut file, place.skip, place.frame, &mut bufs.packed)?;
             // only storing a result parsed here uses it
             bufs.encoded = Vec::new();
             let places = place.has_placeholders.then_some(&self.places);
-            crate::worker::decode_table(bytes, places).ok()
+            Some(RawTu::new(bytes, places, place.bad))
         })
     }
 
     /// The stored result of `key` with id `expected_id`, wherever later writes moved it, read from
     /// the entry the id was found in; none when it is gone or cannot be read.
-    pub(crate) fn load_variant(&self, key: &Key, expected_id: &[u8; 32]) -> Option<Tu> {
-        self.read_tu(key, |metas| {
+    fn load_variant_raw(&self, key: &Key, expected_id: &[u8; 32]) -> Option<RawTu> {
+        self.read_raw(key, |metas| {
             (metas.iter()).position(|m| m.id == *expected_id && self.reads(m))
         })
+    }
+
+    #[cfg(test)]
+    fn load_place(&self, key: &Key, place: &Place) -> Option<Tu> {
+        self.load_place_raw(key, place)?.decode().ok()
+    }
+
+    #[cfg(test)]
+    fn load_variant(&self, key: &Key, expected_id: &[u8; 32]) -> Option<Tu> {
+        self.load_variant_raw(key, expected_id)?.decode().ok()
     }
 
     /// The files a parse read, with their hashes; none when one cannot be read, which an `error`
@@ -1070,28 +1126,28 @@ impl Session<'_> {
 
 /// What a parse hands each result to as soon as it has it, on the thread that called it: the
 /// unit's place among the units it was given, and the result.
-pub type Done<'a> = &'a mut dyn FnMut(usize, Tu);
+pub type Done<'a, T = Tu> = &'a mut dyn FnMut(usize, T);
 
 /// Hands results that come in any order on to `take` in the units' order (17-12): one that
 /// comes before those ahead of it waits; one just parsed was shrunk ([`Tu::shrink`]) by the thread
 /// that made it.
 /// With [`Self::in_runs`], each contiguous run of units advances its own front so parallel gather
 /// threads do not wait on earlier runs.
-pub struct InOrder<'a> {
+pub struct InOrder<'a, T = Tu> {
     pub(crate) collect_coverage: bool,
     /// the place of the unit handed on next in each run
     next: Vec<usize>,
     run_size: usize,
     total: usize,
-    early: HashMap<usize, Tu>,
+    early: HashMap<usize, T>,
     /// the most results that waited at once
     max_early: usize,
-    take: Done<'a>,
+    take: Done<'a, T>,
 }
 
-impl<'a> InOrder<'a> {
+impl<'a, T> InOrder<'a, T> {
     /// Hands the results on to `take`, from the first unit.
-    pub fn new(take: Done<'a>) -> Self {
+    pub fn new(take: Done<'a, T>) -> Self {
         Self {
             next: vec![0],
             run_size: usize::MAX,
@@ -1104,7 +1160,7 @@ impl<'a> InOrder<'a> {
     }
 
     /// Hands `total` results on to `take`, in order within each of `runs` contiguous runs.
-    pub fn in_runs(runs: usize, total: usize, take: Done<'a>) -> Self {
+    pub fn in_runs(runs: usize, total: usize, take: Done<'a, T>) -> Self {
         if runs <= 1 || total == 0 {
             return Self::new(take);
         }
@@ -1122,7 +1178,7 @@ impl<'a> InOrder<'a> {
     }
 
     /// The result of the unit at place `i`.
-    pub fn put(&mut self, i: usize, tu: Tu) {
+    pub fn put(&mut self, i: usize, tu: T) {
         let r = (i / self.run_size).min(self.next.len() - 1);
         let end = (r + 1).saturating_mul(self.run_size).min(self.total);
         if i != self.next[r] {
@@ -1201,13 +1257,13 @@ impl Cached<'_> {
     }
 
     /// Unit `i`'s result; none when it is gone since it was matched.
-    pub(crate) fn load(&self, i: usize) -> Option<Tu> {
+    pub(crate) fn load(&self, i: usize) -> Option<RawTu> {
         let key = self.keys[i].as_ref()?;
         let id = self.ids[i].as_ref()?;
         let placed = self.places[i].as_ref();
         placed
-            .and_then(|place| self.session.load_place(key, place))
-            .or_else(|| self.session.load_variant(key, id))
+            .and_then(|place| self.session.load_place_raw(key, place))
+            .or_else(|| self.session.load_variant_raw(key, id))
     }
 
     /// Lets go of the session's buffers when a thread has read its last result.
@@ -1561,8 +1617,8 @@ pub(crate) fn stored_variants(path: &Path) -> Vec<serde_json::Value> {
         if i == entry.metas.len() {
             break;
         }
-        let bytes = entry.payload(i, &mut bufs.packed, &mut bufs.result);
-        let mut tu: Tu = crate::worker::decode_table(bytes.expect("result"), None).expect("result");
+        let bytes = entry.payload(i, &mut bufs.packed).expect("result");
+        let mut tu = decode_cached_tu(&bytes).expect("result");
         tu.ir = (tu.ir).map(|ir| crate::parse::StoredIr::live(ir.into_ir()));
         let m = &entry.metas[i];
         let (deps, excluded_deps) = (&m.deps, &m.excluded_deps);
@@ -2287,7 +2343,8 @@ mod tests {
         // past the window (4 with 2 jobs) until the first result is handed on
         let gone = session.key(&units[9]).expect("key").path;
         let mut taken = Vec::new();
-        let mut take = |i: usize, tu: Tu| {
+        let mut take = |i: usize, tu: GatheredTu| {
+            let tu = tu.into_tu();
             if i == 0 {
                 std::fs::remove_file(&gone).expect("remove");
             }
@@ -2334,7 +2391,8 @@ mod tests {
         // past the window (4 with 2 jobs) until the first result is handed on
         let gone = [5, 7].map(|i| session.key(&units[i]).expect("key").path);
         let mut names = Vec::new();
-        let mut take = |i: usize, tu: Tu| {
+        let mut take = |i: usize, tu: GatheredTu| {
+            let tu = tu.into_tu();
             if i == 0 {
                 gone.iter()
                     .for_each(|g| std::fs::remove_file(g).expect("remove"));
@@ -2474,7 +2532,7 @@ mod tests {
         // an unsharded build reads both results the shard stored
         let mut session = c.session(&scope, None);
         let mut names = Vec::new();
-        let mut take = |_: usize, tu: Tu| names.push(tu.defs[0].name.clone());
+        let mut take = |_: usize, tu: GatheredTu| names.push(tu.into_tu().defs[0].name.clone());
         let out = Out::InOrder(&mut InOrder::new(&mut take));
         parse_cached(
             Some(&mut session),
@@ -2556,7 +2614,8 @@ mod tests {
     fn without_a_cache_every_unit_is_parsed_in_order() {
         let (dir, scope, units, _) = stored("nocache", 6);
         let mut names = Vec::new();
-        let mut take = |i: usize, tu: Tu| names.push((i, tu.defs[0].name.clone()));
+        let mut take =
+            |i: usize, tu: GatheredTu| names.push((i, tu.into_tu().defs[0].name.clone()));
         let out = Out::InOrder(&mut InOrder::new(&mut take));
         parse_cached(None, &scope, &units, &[], 3, Some(&worker), out).expect("parse");
         let expected: Vec<_> = (0..6).map(|i| (i, format!("f{i}"))).collect();

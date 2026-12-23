@@ -1,3 +1,6 @@
+use crate::gather::stream::{
+    CallRef, DefRef, ImplicitDtorRef, Stored, TemplateBindingRef, make_new,
+};
 use crate::gather::{Gather, Kept, Witnesses, add_group, has_group, hash_of, or_bits, witness};
 use crate::parse;
 use crate::parse::{At, Call, Def, ImplicitDtor, TemplateBinding};
@@ -87,10 +90,14 @@ impl SemHashes {
         self.first.iter().chain(self.more.iter().flat_map(|m| &**m))
     }
 
+    fn has(&self, h: &str) -> bool {
+        self.iter().any(|x| x == h)
+    }
+
     fn add(&mut self, h: String) {
         if self.first.is_none() {
             self.first = Some(h);
-        } else if !self.iter().any(|x| *x == h) {
+        } else if !self.has(&h) {
             self.more.get_or_insert_default().push(h);
         }
     }
@@ -266,6 +273,28 @@ impl Gather {
         self.drops.push(d);
     }
 
+    /// [`Self::merge`] of a definition as a stored result is read, but for its bases and its
+    /// references, which the caller takes: only what the function lacks is copied. Gives the
+    /// function's index.
+    pub(super) fn merge_raw(&mut self, ui: usize, tu_file: &str, mut d: DefRef) -> usize {
+        let variant = self.variant(d.file, tu_file, ui);
+        let Some(i) = self.find(d.usr, d.file, d.start.line, variant) else {
+            self.insert_definition(Def::make(d), ui, variant);
+            return self.merged.len() - 1;
+        };
+        let calls = std::mem::take(&mut d.calls).into_iter();
+        self.merge_facts(i, calls.map(|x| (x, ui)), |_, _| {});
+        let dtors = std::mem::take(&mut d.implicit_dtors).into_iter();
+        self.merge_facts(i, dtors.map(|x| (x, ui)), |_, _| {});
+        let bindings = std::mem::take(&mut d.template_bindings).into_iter();
+        self.merge_facts(i, bindings.map(|x| (x, ui)), |_, _| {});
+        let mut firsts = self.firsts.remove(&(i as u32)).unwrap_or_default();
+        let mut news = self.merged[i].news(&firsts, d, !self.unit_bad[ui]);
+        self.merged[i].merge_metadata(&mut firsts, &mut news, ui, &self.unit_bad);
+        self.keep_firsts(i, firsts);
+        i
+    }
+
     /// `ui` when `file`, where one of its definitions is, is its own and has several variants.
     pub(super) fn variant(&self, file: &str, tu_file: &str, ui: usize) -> Option<usize> {
         let variants = &self.multi_variant_files;
@@ -359,10 +388,10 @@ impl Gather {
     /// as one kept at its place is a repeat, and its unit witnesses the kept one (the first of
     /// several). A new one is taken, an empty one left for it. `placed` takes each one's place and
     /// the unit that showed the one there first.
-    fn merge_facts<'f, T: Fact + 'f>(
+    fn merge_facts<T: Fact, N: Incoming<T>>(
         &mut self,
         i: usize,
-        facts: impl Iterator<Item = (&'f mut T, usize)>,
+        facts: impl Iterator<Item = (N, usize)>,
         mut placed: impl FnMut(usize, usize),
     ) {
         /// a list this short is looked through
@@ -374,7 +403,7 @@ impl Gather {
         for (x, ui) in facts {
             let at = x.at();
             let place = |k: usize| list[k].0.at();
-            let same = |&k: &usize| list[k].0.same(x);
+            let same = |&k: &usize| x.same(&list[k].0);
             let found = if *flags & IN_ORDER << T::LIST != 0 {
                 let here = next < list.len() && place(next) == at;
                 let first = if here && (next == 0 || place(next - 1) < at) {
@@ -400,7 +429,7 @@ impl Gather {
             };
             let k = found.unwrap_or(list.len());
             if found.is_some() {
-                list[k].0.meet(x);
+                x.meet(&mut list[k].0);
                 witness(w, groups, (i, T::LIST, k), list[k].1, ui);
             } else {
                 if *flags & indexed != 0 {
@@ -410,7 +439,7 @@ impl Gather {
                 if list.last().is_some_and(|f| f.0.at() > at) {
                     *flags &= !(IN_ORDER << T::LIST);
                 }
-                list.push((std::mem::take(x), ui));
+                list.push((x.keep(), ui));
             }
             placed(k, list[k].1);
             next = k + 1;
@@ -519,6 +548,86 @@ trait Fact: Default {
     /// takes what the kept one takes of `o`, the same shown again
     fn meet(&mut self, _o: &Self) {}
     fn parts(g: &mut Gather, i: usize) -> Parts<'_, Self>;
+}
+
+/// A fact on its way into a function's list: one held, left empty when it is taken, or one a stored
+/// result shows, copied only then.
+trait Incoming<T: Fact> {
+    fn at(&self) -> At;
+    fn same(&self, kept: &T) -> bool;
+    /// [`Fact::meet`]
+    fn meet(&self, _kept: &mut T) {}
+    fn keep(self) -> T;
+}
+
+impl<T: Fact> Incoming<T> for &mut T {
+    fn at(&self) -> At {
+        T::at(self)
+    }
+
+    fn same(&self, kept: &T) -> bool {
+        kept.same(self)
+    }
+
+    fn meet(&self, kept: &mut T) {
+        kept.meet(self);
+    }
+
+    fn keep(self) -> T {
+        std::mem::take(self)
+    }
+}
+
+impl Incoming<Call> for CallRef<'_> {
+    fn at(&self) -> At {
+        self.at
+    }
+
+    fn same(&self, kept: &Call) -> bool {
+        kept.usr == self.usr
+            && kept.dynamic == self.dynamic
+            && kept.inferred == self.inferred
+            && kept.recv_slot.same_as(&self.recv_slot)
+            && kept.pending == self.pending
+            && kept.external == self.external
+    }
+
+    /// as [`parse::intersect_guards`]
+    fn meet(&self, kept: &mut Call) {
+        kept.cond.retain(|g| self.cond.contains(&g.as_str()));
+    }
+
+    fn keep(self) -> Call {
+        Call::make(self)
+    }
+}
+
+impl Incoming<ImplicitDtor> for ImplicitDtorRef<'_> {
+    fn at(&self) -> At {
+        self.at
+    }
+
+    fn same(&self, kept: &ImplicitDtor) -> bool {
+        kept.same_as(self)
+    }
+
+    fn keep(self) -> ImplicitDtor {
+        ImplicitDtor::make(self)
+    }
+}
+
+impl Incoming<TemplateBinding> for TemplateBindingRef<'_> {
+    fn at(&self) -> At {
+        self.at
+    }
+
+    fn same(&self, kept: &TemplateBinding) -> bool {
+        kept.same_as(self)
+    }
+
+    fn keep(self) -> TemplateBinding {
+        TemplateBinding::make(self)
+    }
 }
 
 impl Fact for Call {
@@ -644,6 +753,15 @@ impl<T> FirstOf<T> {
         self.before.is_none() && self.after.is_none()
     }
 
+    /// Whether [`Self::merge`] keeps a value the next unit gives, `clean` or not.
+    fn wants(&self, def: Option<&T>, had_clean: bool, clean: bool) -> bool {
+        match (had_clean, clean) {
+            (true, _) => def.is_none() && self.is_empty(),
+            (false, true) => true,
+            (false, false) => def.is_none(),
+        }
+    }
+
     /// The first clean unit's value, else the first one a unit gives.
     fn value(self, def: Option<T>) -> Option<T> {
         def.or(self.before).or(self.after)
@@ -699,6 +817,62 @@ fn bits_of(units: &[usize]) -> Vec<u64> {
 }
 
 impl Merged {
+    /// What [`Self::merge_metadata`] takes of `d`, a definition of the next unit (`clean` or
+    /// not): what this one has already is left out, so that no string of it is copied.
+    fn news(&self, firsts: &Firsts, d: DefRef, clean: bool) -> Def {
+        let (def, meta) = (&self.def, self.def.meta.as_deref());
+        // the first clean unit's names replace those of the others
+        let replaces = clean && !self.has_clean;
+        let name = |s: &str| if replaces { s.into() } else { String::new() };
+        let decl_site = (firsts.decl_site).wants(
+            meta.and_then(|m| m.decl_site.as_ref()),
+            self.has_clean,
+            clean,
+        );
+        let access =
+            (firsts.access).wants(meta.and_then(|m| m.access.as_ref()), self.has_clean, clean);
+        let sem_hash = d.sem_hash.filter(|h| {
+            if clean {
+                !self.clean_sem_hashes.has(h)
+            } else {
+                self.clean_sem_hashes.is_empty() && !self.all_sem_hashes.has(h)
+            }
+        });
+        Def {
+            usr: String::new(),
+            kind: d.kind,
+            template: d.template,
+            scope: Stored::make(if replaces { d.scope } else { Vec::new() }),
+            namespaces: d.namespaces,
+            name: name(d.name),
+            params: name(d.params),
+            file: String::new(),
+            start: d.start,
+            end: d.end,
+            body_line: d.body_line,
+            internal: d.internal,
+            comment: Stored::make(d.comment.filter(|_| replaces)),
+            overrides: Vec::new(),
+            calls: Vec::new(),
+            implicit_dtors: Vec::new(),
+            dead_dtors: make_new(&def.dead_dtors, d.dead_dtors),
+            template_bindings: Vec::new(),
+            qualifiers: make_new(meta.map_or(&[], |m| &m.qualifiers), d.qualifiers),
+            access: Stored::make(d.access.filter(|_| access)),
+            decl_site: Stored::make(d.decl_site.filter(|_| decl_site)),
+            override_refs: make_new(meta.map_or(&[], |m| &m.override_refs), d.override_refs),
+            unresolved_at: d.unresolved_at,
+            external_at: d.external_at,
+            cond_at: match def.cond_at.same_as(&d.cond_at) {
+                true => Vec::new(),
+                false => Stored::make(d.cond_at),
+            },
+            refs: Vec::new(),
+            sem_hash: Stored::make(sem_hash),
+            sem_lines: d.sem_lines,
+        }
+    }
+
     /// Merges unit `ui`'s definition `d` of the function: what is taken of `d` is left empty,
     /// or holds the value it replaced.
     fn merge_metadata(&mut self, firsts: &mut Firsts, d: &mut Def, ui: usize, unit_bad: &[bool]) {
@@ -934,7 +1108,7 @@ impl Merged {
     }
 
     /// Takes references `(symbol, line, access)`.
-    fn merge_ref_list(&mut self, refs: impl Iterator<Item = (u32, u32, u8)>) {
+    pub(super) fn merge_ref_list(&mut self, refs: impl Iterator<Item = (u32, u32, u8)>) {
         // a reference kept before takes the access in place; only new ones are sorted in
         let kept = self.refs.len();
         if kept == 0 {
