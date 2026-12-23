@@ -1,9 +1,14 @@
 //! CPython registrations, pybind11 bindings, C exports and embedded Python calls.
 use crate::parse::file_cache::FileCache;
-use crate::parse::{Scope, Tu, is_container, is_function, member_base, origin, visit_decls};
+use crate::parse::{
+    BridgeHints, Scope, Tu, is_container, is_function, member_base, origin, visit_decls,
+};
 use crate::tables::{string_value, strip, table_of};
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::Function;
-use clang::{Entity, EntityKind as K, EntityVisitResult as Visit, Linkage, Type, Visibility};
+use clang::{
+    Entity, EntityKind as K, EntityVisitResult as Visit, Linkage, Type, TypeKind, Visibility,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
@@ -134,9 +139,16 @@ pub struct PyEmbed {
     pub loc: String,
 }
 
-pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
+/// `hints`: what the walk of the calls saw in the bodies of `children`'s functions.
+pub(crate) fn collect<'tu>(
+    children: &[Entity<'tu>],
+    scope: &Scope,
+    hints: &mut BridgeHints<'tu>,
+) -> Facts {
     let mut reader = Reader {
         scope,
+        hints,
+        module_classes: FxHashMap::default(),
         files: FileCache::default(),
         facts: Facts::default(),
         modules: Vec::new(),
@@ -154,6 +166,9 @@ pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
 
 struct Reader<'scope, 'tu> {
     scope: &'scope Scope,
+    hints: &'scope mut BridgeHints<'tu>,
+    /// a class a parameter points to → whether it is `pybind11::module_`
+    module_classes: FxHashMap<Entity<'tu>, bool>,
     files: FileCache,
     facts: Facts,
     modules: Vec<Entity<'tu>>,
@@ -162,7 +177,8 @@ struct Reader<'scope, 'tu> {
 
 impl<'tu> Reader<'_, 'tu> {
     fn cpython_decl(&mut self, var: Entity<'tu>) {
-        match var.get_type().map(|ty| ty.get_display_name()).as_deref() {
+        let ty = (var.get_type()).filter(|ty| cpython_type(*ty, &mut self.hints.types));
+        match ty.map(|ty| ty.get_display_name()).as_deref() {
             Some("PyModuleDef" | "struct PyModuleDef") if self.file_ref(var).is_some() => {
                 self.modules.push(var)
             }
@@ -265,9 +281,12 @@ impl<'tu> Reader<'_, 'tu> {
             Some(name) => params.first().map(|p| (name.to_owned(), *p)),
             None => params
                 .iter()
-                .find(|p| is_module(**p))
+                .find(|p| self.is_module(**p))
                 .map(|p| (String::new(), *p)),
         };
+        if module.is_none() && !self.hints.may_have(&e, BridgeHints::PY) {
+            return;
+        }
         e.visit_children(|call, _| {
             if call.get_kind() == K::VarDecl {
                 self.cpython_decl(call);
@@ -303,6 +322,17 @@ impl<'tu> Reader<'_, 'tu> {
                 Visit::Recurse
             }
         });
+    }
+
+    /// A `pybind11::module_&` parameter.
+    fn is_module(&mut self, param: Entity<'tu>) -> bool {
+        let class = (param.get_type())
+            .and_then(|t| t.get_pointee_type())
+            .and_then(|t| t.get_canonical_type().get_declaration());
+        class.is_some_and(|d| {
+            *(self.module_classes.entry(d))
+                .or_insert_with(|| d.get_name().as_deref() == Some("module_") && in_pybind11(d))
+        })
     }
 
     fn site(&mut self, e: Entity) -> Option<(String, u32)> {
@@ -353,13 +383,31 @@ impl<'tu> Reader<'_, 'tu> {
     }
 }
 
-/// A `pybind11::module_&` parameter.
-fn is_module(param: Entity) -> bool {
-    param
-        .get_type()
-        .and_then(|t| t.get_pointee_type())
-        .and_then(|t| t.get_canonical_type().get_declaration())
-        .is_some_and(|d| d.get_name().as_deref() == Some("module_") && in_pybind11(d))
+/// Whether a variable of type `ty` can be one [`Reader::cpython_decl`] takes: by the name of the
+/// type's declaration, kept in `named`. The type as written is printed only then.
+pub(crate) fn cpython_type<'tu>(ty: Type<'tu>, named: &mut FxHashMap<Entity<'tu>, bool>) -> bool {
+    use TypeKind::{Double, Float, LValueReference, Pointer, RValueReference};
+    let other = [Float, Double, Pointer, LValueReference, RValueReference];
+    if ty.is_integer() || other.contains(&ty.get_kind()) {
+        return false;
+    }
+    ty.get_declaration().is_none_or(|d| {
+        *named.entry(d).or_insert_with(|| {
+            matches!(
+                d.get_name().as_deref(),
+                Some("PyModuleDef" | "PyTypeObject" | "_typeobject")
+            )
+        })
+    })
+}
+
+/// Whether a call of `callee` can be one [`embedded_call`] takes.
+pub(crate) fn embeds(callee: Entity) -> bool {
+    match callee.get_name().as_deref() {
+        Some("PyObject_CallObject" | "PyObject_CallNoArgs" | "PyObject_Call") => true,
+        Some("operator()") => in_pybind11(callee),
+        _ => false,
+    }
 }
 
 /// The USR of the function `call` gives the module parameter `param` (`bind_sub(m)`).

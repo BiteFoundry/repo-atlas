@@ -61,9 +61,7 @@ impl<'tu> Body<'_, '_, 'tu> {
                 K::CallExpr => self.call(e),
                 K::SwitchStmt => self.switch(e),
                 K::LambdaExpr => return Visit::Continue,
-                _ if e.is_declaration()
-                    && (is_container(e.get_kind()) || is_function(e.get_kind())) =>
-                {
+                k if (is_container(k) || is_function(k)) && e.is_declaration() => {
                     return Visit::Continue;
                 }
                 _ => {}
@@ -250,28 +248,34 @@ impl<'tu> Body<'_, '_, 'tu> {
     fn wrapper_call(&mut self, call: Entity<'tu>, args: &[Entity<'tu>], target: Option<String>) {
         let mut params = Vec::new();
         let mut forwarded = 0usize;
-        let mut literals = Vec::new();
+        let mut handlers = Vec::new();
         let track_params = !self.params.is_empty();
-        for (i, &arg) in args.iter().enumerate() {
-            let arg = strip(arg);
+        let stripped: Vec<_> = args.iter().map(|&arg| strip(arg)).collect();
+        for (i, &arg) in stripped.iter().enumerate() {
             if track_params {
                 let param = self.param_stripped(arg);
                 forwarded += usize::from(param.is_some());
                 params.push(param);
             }
-            if let Some(lit) = literal_arg_stripped(arg) {
-                literals.push((i, lit));
+            // what [`handler_ref`] reads a function from
+            if matches!(
+                arg.get_kind(),
+                K::UnaryOperator | K::DeclRefExpr | K::MemberRefExpr
+            ) && let Some(handler) = handler_ref(args[i])
+            {
+                handlers.push((i, handler));
             }
         }
         let forward = forwarded >= 2;
-        let handlers: Vec<_> = if literals.is_empty() {
-            Vec::new()
-        } else {
-            args.iter()
-                .enumerate()
-                .filter_map(|(i, arg)| Some((i, handler_ref(*arg)?)))
-                .collect()
-        };
+        // a literal is evaluated only beside a handler, and a handler counts only beside one
+        let mut literals = Vec::new();
+        if !handlers.is_empty() {
+            let texts = stripped.iter().map(|&arg| literal_arg_stripped(arg));
+            literals.extend((0..).zip(texts).filter_map(|(i, lit)| Some((i, lit?))));
+            if literals.is_empty() {
+                handlers.clear();
+            }
+        }
         if !forward && handlers.is_empty() {
             return;
         }

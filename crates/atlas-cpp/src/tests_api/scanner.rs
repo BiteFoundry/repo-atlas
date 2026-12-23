@@ -1,10 +1,9 @@
 use super::{Class, Decl, Facts, MacroVar, Reg, SigAssign, SigCall};
 use crate::indirect::with_file;
+use crate::parse::file_cache::FileCache;
 use crate::parse::{Scope, is_class, is_function, origin};
 use clang::source::{Location, SourceLocation};
 use clang::{Accessibility, Entity, EntityKind, EntityVisitResult, Visibility};
-use std::collections::HashMap;
-use std::path::PathBuf;
 
 const REGISTRATIONS: [&str; 7] = [
     "MakeAndRegisterTestInfo",
@@ -20,7 +19,7 @@ const SIGNAL_FUNCS: [&str; 4] = ["signal", "bsd_signal", "sigset", "sigaction"];
 struct Scanner<'a> {
     scope: &'a Scope,
     c_unit: bool,
-    files: HashMap<PathBuf, Option<String>>,
+    files: FileCache,
     out: Facts,
 }
 
@@ -28,7 +27,7 @@ pub(crate) fn scan_children(children: &[Entity], scope: &Scope, c_unit: bool) ->
     let mut s = Scanner {
         scope,
         c_unit,
-        files: HashMap::new(),
+        files: FileCache::default(),
         out: Facts::default(),
     };
     s.decls(children);
@@ -47,16 +46,8 @@ impl Scanner<'_> {
     /// The repository file (relative) an entity is written in, by its expansion location.
     fn file_of(&mut self, e: &Entity) -> Option<(String, u32)> {
         let x = e.get_location()?.get_expansion_location();
-        let path = x.file?.get_path();
-        let rel = match self.files.get(&path) {
-            Some(r) => r.clone(),
-            None => {
-                let r = self.scope.relative(&path);
-                self.files.insert(path, r.clone());
-                r
-            }
-        };
-        rel.map(|r| (r, x.line))
+        let file = self.files.get(x.file?, |p| self.scope.relative(p))?;
+        Some((file.to_owned(), x.line))
     }
 
     /// The macro a named declaration is written by: the identifier at its expansion location

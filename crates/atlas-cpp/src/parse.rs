@@ -654,8 +654,9 @@ fn collect_facts(
         class_parts: FxHashMap::default(),
         cache: Default::default(),
         found: Default::default(),
+        bridges: BridgeHints::default(),
     };
-    let callback = walker.walk(root, &decls);
+    let (callback, mut bridges) = walker.walk(root, &decls);
     prof.lap("walk");
     tu.http = crate::http::collect_children(&decls, scope, &tu.vendored);
     prof.lap("http");
@@ -664,9 +665,25 @@ fn collect_facts(
     prof.lap("indirect");
     tu.tests_api = crate::tests_api::scan_children(&decls, scope, tu.c);
     prof.lap("tests_api");
-    tu.tcl = crate::tcl_bridge::collect(&decls, scope);
+    // what the bridges read of the unit, in the order they would find it from `decls`
+    let mut items = Vec::new();
+    visit_decls(&decls, scope, |e| {
+        let k = e.get_kind();
+        if k == EntityKind::VarDecl || (is_function(k) && e.is_definition()) {
+            items.push(e);
+        }
+    });
+    // a configured registrar, app variable or message can be any call
+    let configured = !scope.command_registrars.is_empty()
+        || scope.app_vars.is_some()
+        || scope.messages.is_some();
+    let tcl: Vec<Entity> = (items.iter().copied())
+        .filter(|e| e.get_kind() != EntityKind::VarDecl)
+        .filter(|e| configured || bridges.may_have(e, BridgeHints::TCL))
+        .collect();
+    tu.tcl = crate::tcl_bridge::collect(&tcl, scope);
     prof.lap("tcl");
-    tu.py = crate::py_bridge::collect(&decls, scope);
+    tu.py = crate::py_bridge::collect(&items, scope, &mut bridges);
     prof.lap("py");
     (tu.includes, tu.missing_include) = includes(parsed, unit, args, directives);
     prof.lap("includes");
@@ -694,6 +711,35 @@ fn keep_site_guards(defs: &mut [Def], indirect: &crate::indirect::Facts) {
 
 /// Unique clang file identity (`clang_getFileUniqueID`).
 pub(crate) type FileId = (u64, u64, u64);
+
+/// What the walk of the calls saw in each function body that the Tcl and Python readers after it
+/// could make a fact of: they leave the other bodies out.
+#[derive(Default)]
+pub(crate) struct BridgeHints<'tu> {
+    /// function → the bits seen in its body; a function not here was not read
+    read: FxHashMap<Entity<'tu>, u8>,
+    /// function called → its bits
+    callees: FxHashMap<Entity<'tu>, u8>,
+    /// a variable type's declaration → whether [`crate::py_bridge::cpython_type`] takes its name
+    pub(crate) types: FxHashMap<Entity<'tu>, bool>,
+    /// the bits of the body being read
+    seen: u8,
+}
+
+impl BridgeHints<'_> {
+    /// A Tcl API by name, a call libclang names no function for, or one of a repository function
+    /// with two arguments or more (a registration wrapper, whatever the unit knows of Tcl).
+    pub(crate) const TCL: u8 = 1;
+    /// An embedded Python call, or a variable that can be a CPython module or type.
+    pub(crate) const PY: u8 = 2;
+    /// (of a function called) in a repository file
+    const REPO: u8 = 4;
+
+    /// Whether the body of `f` can have what `bit` stands for: true when it was not read.
+    pub(crate) fn may_have(&self, f: &Entity, bit: u8) -> bool {
+        self.read.get(f).is_none_or(|seen| seen & bit != 0)
+    }
+}
 
 struct Walker<'a, 'tu> {
     scope: &'a Scope,
@@ -734,6 +780,8 @@ struct Walker<'a, 'tu> {
     cache: file_cache::TuCache<'tu>,
     /// the call expressions of the function being read: a buffer kept from one to the next
     found: calls::CallExpressions<'tu>,
+    /// what the bodies have for the Tcl and Python readers
+    bridges: BridgeHints<'tu>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -935,6 +983,76 @@ fn function_body<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    /// The bodies left out by [`BridgeHints`] have no bridge fact: the readers find the same in
+    /// every body. No header names Tcl or Python here, and `forward` and `caller` name neither.
+    #[test]
+    fn bridge_hints_leave_out_no_fact() {
+        const SOURCE: &str = r#"
+struct PyModuleDef { const char *m_name; };
+struct PyObject;
+extern "C" PyObject *PyImport_ImportModule(const char *);
+extern "C" PyObject *PyObject_GetAttrString(PyObject *, const char *);
+extern "C" PyObject *PyObject_CallObject(PyObject *, PyObject *);
+typedef int (*Handler)(int);
+extern "C" void Tcl_CreateObjCommand(void *, const char *, Handler, void *, void *);
+extern "C" int Tcl_Eval(void *, const char *);
+int handler(int x) { return x; }
+void add(void *i, const char *name, Handler h) { Tcl_CreateObjCommand(i, name, h, 0, 0); }
+void forward(void *i, const char *name, Handler h) { add(i, name, h); }
+void caller(void *i) { if (i) { forward(i, "cmd", handler); } }
+int _wrap_handler(int x) { return handler(x); }
+void script(void *i) { Tcl_Eval(i, "puts hi"); }
+void embed() {
+  PyObject_CallObject(PyObject_GetAttrString(PyImport_ImportModule("m"), "f"), nullptr);
+}
+void module() { static PyModuleDef def = {"local"}; (void)def; }
+template <class T> void dependent(T t, void *i) { t.add(i, "cmd", handler); }
+struct Quiet { int n; int get() const { return handler(n); } };
+extern "C" int exported(int a) { return Quiet{a}.get(); }
+"#;
+        crate::libclang_available().expect("libclang");
+        let dir = std::env::temp_dir().join(format!("atlas-cpp-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let root = std::fs::canonicalize(&dir).expect("canonical");
+        let file = root.join("a.cpp");
+        std::fs::write(&file, SOURCE).expect("write source");
+        let scope = Scope {
+            root: root.clone(),
+            no_ir: true,
+            ..Scope::default()
+        };
+        let unit = Unit {
+            args: vec!["clang++".into(), "-c".into(), file.display().to_string()],
+            file: file.clone(),
+            dir: root,
+            outputs: Vec::new(),
+        };
+        let _guard = crate::lock();
+        let parser = Parser::new().expect("libclang");
+        let tu = parser.parse(&unit, &scope);
+        assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+        let index = Index::new(&parser.clang, false, false);
+        let parsed = (index
+            .parser(&file)
+            .arguments(&unit_args(&unit, &scope, false)))
+        .parse()
+        .expect("parse");
+        let decls = parsed.get_entity().get_children();
+        let every = &mut BridgeHints::default();
+        assert_eq!(tu.tcl, crate::tcl_bridge::collect(&decls, &scope));
+        assert_eq!(tu.py, crate::py_bridge::collect(&decls, &scope, every));
+        assert_eq!(tu.tcl.wrappers.len(), 2, "{:?}", tu.tcl.wrappers);
+        assert_eq!(tu.tcl.wrapper_calls.len(), 1, "{:?}", tu.tcl.wrapper_calls);
+        assert_eq!(tu.tcl.swig_targets.len(), 1, "{:?}", tu.tcl.swig_targets);
+        assert_eq!(tu.tcl.evals.len(), 1, "{:?}", tu.tcl.evals);
+        assert_eq!(tu.py.embeds.len(), 1, "{:?}", tu.py.embeds);
+        assert!(tu.py.c_exports.iter().any(|e| e.symbol_name == "exported"));
+        drop(parsed);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_session_parses_units_with_either_index() {

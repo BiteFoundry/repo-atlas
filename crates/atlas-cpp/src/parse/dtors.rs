@@ -7,17 +7,15 @@ use std::collections::HashSet;
 
 impl<'tu> Walker<'_, 'tu> {
     /// Collects implicit scope-exit destructors for automatic-storage local objects (and by-value
-    /// parameters) in `e` whose construction can complete, and, when `e` is a destructor, those
-    /// of its class's base and member subobjects.
+    /// parameters) in `e`, whose body is `body`, whose construction can complete, and, when `e`
+    /// is a destructor, those of its class's base and member subobjects.
     pub(super) fn collect_implicit_dtors(
         &mut self,
         e: Entity<'tu>,
+        body: Entity<'tu>,
         out: &mut Vec<ImplicitDtor>,
         dead: &mut Vec<String>,
     ) {
-        let Some(body) = function_body(&e) else {
-            return;
-        };
         // By-value parameters are automatic objects already constructed by the caller.
         let mut vars: Vec<_> = e
             .get_children()

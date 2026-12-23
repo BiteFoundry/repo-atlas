@@ -1,5 +1,6 @@
 use super::*;
 use crate::parse::{childless, first_child};
+use std::cell::LazyCell;
 
 impl Collect<'_> {
     pub(super) fn walk(&mut self, e: Entity) {
@@ -116,7 +117,7 @@ impl Collect<'_> {
         if let [v, range, ..] = buf[base..]
             && v.get_kind() == EntityKind::VarDecl
         {
-            let key = format!("v:{}", usr_of(&v));
+            let key = LazyCell::new(|| format!("v:{}", usr_of(&v)));
             if v.get_type().is_some_and(|t| fnish(t, 0)) {
                 let from = self.eval(range);
                 self.flow(key.clone(), from, None, None);
@@ -124,7 +125,7 @@ impl Collect<'_> {
             if let Some(x) = self.container_name(range)
                 && let Some(fs) = self.fs.as_mut()
             {
-                fs.elem_of.insert(key, x);
+                fs.elem_of.insert(key.clone(), x);
             }
             from += 1;
         }
@@ -177,6 +178,7 @@ impl Collect<'_> {
             let taken = s.get_reference().is_some_and(|r| {
                 self.fs
                     .as_ref()
+                    .filter(|fs| !fs.taken.is_empty())
                     .is_some_and(|fs| fs.taken.contains(&format!("v:{}", usr_of(&r))))
             }) || self.is_take(s);
             if taken && let Some(fs) = self.fs.as_mut() {
