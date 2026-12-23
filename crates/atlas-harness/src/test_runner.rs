@@ -255,21 +255,32 @@ fn junit(xml: &str) -> Result<TestReport> {
 
 pub fn evaluate_output(out: &RunOutput, format: TestFormat, report: &Path) -> Result<TestOutcome> {
     use TestOutcome::*;
+    let silent = out.stdout.is_empty() && out.stderr.is_empty();
+    let fail = |what: String| {
+        Ok(RunnerError(format!(
+            "{what} ({})",
+            sandbox::format_output_tail(out)
+        )))
+    };
+    let fail_if_output = |what: String| {
+        if silent {
+            Ok(RunnerError(what))
+        } else {
+            fail(what)
+        }
+    };
     if out.timed_out {
-        return Ok(RunnerError("test runner timed out".into()));
+        return fail_if_output("test runner timed out".into());
     }
     if !report.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Ok(RunnerError(format!(
-            "missing or irregular report {}",
-            report.display()
-        )));
+        return fail(format!("missing or irregular report {}", report.display()));
     }
     let parsed = fs::read(report)
         .map_err(anyhow::Error::from)
         .and_then(|bytes| parse(format, &bytes));
     let report = match parsed {
         Ok(report) => report,
-        Err(err) => return Ok(RunnerError(err.to_string())),
+        Err(err) => return fail(err.to_string()),
     };
     if out.exit_code.is_none()
         || (out.exit_code != Some(0)
@@ -280,10 +291,7 @@ pub fn evaluate_output(out: &RunOutput, format: TestFormat, report: &Path) -> Re
                 )
             }))
     {
-        return Ok(RunnerError(format!(
-            "unexpected test runner exit {:?}",
-            out.exit_code
-        )));
+        return fail_if_output(format!("unexpected test runner exit {:?}", out.exit_code));
     }
     Ok(Completed(report))
 }
@@ -530,6 +538,39 @@ set_tests_properties(slow PROPERTIES TIMEOUT 0.2)
             fs::create_dir(&path).unwrap();
         }
         assert!(matches!(eval(false), RunnerError(_)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runner_errors_keep_the_output() {
+        let dir = temp("test-tail");
+        let path = dir.join("results");
+        let eval = |timed_out| {
+            let out = RunOutput {
+                exit_code: Some(8),
+                timed_out,
+                stdout: b"on stdout".into(),
+                stderr: b"on stderr".into(),
+            };
+            match evaluate_output(&out, TestFormat::Json, &path).unwrap() {
+                TestOutcome::RunnerError(e) => e,
+                TestOutcome::Completed(_) => panic!("expected a runner error"),
+            }
+        };
+        let tail = "(exit=Some(8)\nstderr:\non stderr\nstdout:\non stdout)";
+        let missing = format!("missing or irregular report {} {tail}", path.display());
+        assert_eq!(eval(false), missing);
+        assert_eq!(eval(true), format!("test runner timed out {tail}"));
+        for (body, prefix) in [
+            (r#"{"tests":[]}"#, "empty test report"),
+            (
+                r#"{"tests":[{"name":"t","status":"pass"}]}"#,
+                "unexpected test runner exit Some(8)",
+            ),
+        ] {
+            fs::write(&path, body).unwrap();
+            assert_eq!(eval(false), format!("{prefix} {tail}"));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

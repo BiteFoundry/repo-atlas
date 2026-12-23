@@ -66,8 +66,8 @@ pub use v2::*;
 mod v2 {
     use super::*;
     use crate::config::{CmdSpec, OracleV2, WorkloadV2};
-    use crate::sandbox::RunOutput;
-    use anyhow::{Context, Error, Result, ensure};
+    use crate::sandbox::{RunOutput, format_output_tail};
+    use anyhow::{Context, Error, Result, anyhow, ensure};
 
     /// Decide once from S0. Pass this value to every strict summary for the workload.
     pub fn locked_metric(
@@ -152,14 +152,17 @@ mod v2 {
         let result = run()?;
         ensure!(
             success(&result),
-            "measurement failed (exit {:?}, timed out {})",
-            result.exit_code,
-            result.timed_out
+            "measurement failed (timed out {}, {})",
+            result.timed_out,
+            format_output_tail(&result)
         );
-        for path in outputs {
-            regular_output(path).map_err(Error::msg)?;
-        }
-        parse(&fs::read_to_string(measure_out)?)
+        let read = || {
+            for path in outputs {
+                regular_output(path).map_err(Error::msg)?;
+            }
+            parse(&fs::read_to_string(measure_out)?)
+        };
+        read().map_err(|e| anyhow!("{e:#} ({})", format_output_tail(&result)))
     }
 
     /// Write the fully rendered workload argv on the host, preserving argument boundaries.
@@ -236,10 +239,11 @@ mod v2 {
             .as_ref()
             .context("missing comparator_version or comparator_version_cmd")?;
         let output = run_version(cmd)?;
-        ensure!(success(&output), "comparator_version_cmd failed");
-        let version = std::str::from_utf8(&output.stdout)?.trim();
-        ensure!(!version.is_empty(), "empty comparator version");
-        Ok(version.into())
+        let fail = |what: &str| anyhow!("{what} ({})", format_output_tail(&output));
+        ensure!(success(&output), fail("comparator_version_cmd failed"));
+        let version = std::str::from_utf8(&output.stdout).map_err(|e| fail(&e.to_string()))?;
+        ensure!(!version.trim().is_empty(), fail("empty comparator version"));
+        Ok(version.trim().into())
     }
 
     /// The caller renders {expected} and {actual} into the sandbox invocation.
@@ -854,6 +858,65 @@ mod tests {
             })
             .is_err()
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failures_keep_the_output_of_the_command() {
+        use crate::config::{CmdSpec, OracleV2, WorkloadV2};
+        let dir = temp("measure-tail");
+        let path = dir.join("measure_out");
+        let failed = |code| {
+            let mut out = output(Some(code), false);
+            out.stderr = b"why it failed".into();
+            out
+        };
+        let tail = |code| format!("exit=Some({code})\nstderr:\nwhy it failed)");
+        for (code, body, prefix) in [
+            (1, None, "measurement failed"),
+            (0, None, "expected fresh regular file"),
+            (0, Some("{}"), "missing time_wall_clock"),
+            (0, Some("bad"), "expected value"),
+        ] {
+            let err = v2::run_custom_measure_trial(&path, None, None, false, || {
+                if let Some(body) = body {
+                    fs::write(&path, body)?;
+                }
+                Ok(failed(code))
+            });
+            let err = err.unwrap_err().to_string();
+            assert!(
+                err.starts_with(prefix) && err.ends_with(&tail(code)),
+                "{err}"
+            );
+        }
+        let workspace = dir.join("work");
+        fs::create_dir(&workspace).unwrap();
+        let tool = dir.join("cmp");
+        fs::write(&tool, "tool").unwrap();
+        let cmd = CmdSpec::Args(vec![tool.display().to_string()]);
+        let workload = WorkloadV2 {
+            name: "a".into(),
+            cmd: "a".into(),
+            oracle: OracleV2::Custom,
+            holdout: false,
+            cwd: None,
+            comparator: Some(cmd.clone()),
+            comparator_version: None,
+            comparator_version_cmd: Some(cmd),
+        };
+        for (code, prefix) in [
+            (1, "comparator_version_cmd failed"),
+            (0, "empty comparator version"),
+        ] {
+            let version =
+                v2::verify_custom_comparator_version(&workspace, &workload, |_| Ok(failed(code)));
+            let err = version.unwrap_err().to_string();
+            assert!(
+                err.starts_with(prefix) && err.ends_with(&tail(code)),
+                "{err}"
+            );
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
