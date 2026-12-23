@@ -303,7 +303,7 @@ fn disjoint_cpp_clusters_stack_and_resume() {
     .unwrap();
     fs::write(
         c.side.join("metrics.json"),
-        r#"{"schema":"repo-atlas-metrics/1","profile":{}}"#,
+        r#"{"schema":"repo-atlas-metrics/1","profile":{"left1":{"selfPct":0.0}}}"#,
     )
     .unwrap();
     success(run(&c, &["--resume"]));
