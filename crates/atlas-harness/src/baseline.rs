@@ -2,8 +2,8 @@ use crate::{
     config::{Baseline, ConfigDiagnostic, ConfigV2, UnopenedChanges},
     p4::{
         DirTraversal, MappingStatus, P4Client, P4Error, P4ErrorKind, P4ReadCmd::*, P4Response,
-        ScopeMapping, ScopeMappingSummary, base, field, filespec, indexed, local_key, number,
-        resolve_where_by_depot, slash, under, unescape_p4_depot,
+        PrintedFile, ScopeMapping, ScopeMappingSummary, base, field, filespec, indexed, local_key,
+        number, resolve_where_by_depot, slash, under, unescape_p4_depot,
     },
 };
 use anyhow::{Context, Error, Result, anyhow, bail, ensure};
@@ -291,7 +291,7 @@ pub fn collect(cfg: &ConfigV2, client: Option<&P4Client>, dest: &Path) -> Result
     snapshot(cfg, client, Some(dest), true, false)
 }
 
-fn sha(bytes: &[u8]) -> String {
+pub(crate) fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -502,8 +502,22 @@ impl LinkCollector {
     }
 }
 
+/// A link of the baseline as `prepare` sees it: nothing is rejected yet.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ScannedLink {
+    pub target: PathBuf,
+    /// Why the link is no direct link into the external inputs.
+    pub issue: Option<String>,
+    /// What rejects the link wherever it points.
+    pub forced: Option<&'static str>,
+}
+
 struct Snapshot<'a> {
     stage: &'static str,
+    /// `workspace.external_inputs` and those of the prepared manifest.
+    external: Vec<String>,
+    /// Links by path when they are collected for `prepare` instead of checked.
+    scan: Option<BTreeMap<PathBuf, ScannedLink>>,
     by_local_key: BTreeMap<String, PathBuf>,
     cfg: &'a ConfigV2,
     root: PathBuf,
@@ -591,13 +605,11 @@ pub(crate) fn snapshot(
         .map_err(|e| with_mapping(e, None, "validate_root"))
 }
 
-fn snapshot_inner(
-    cfg: &ConfigV2,
+fn open<'a>(
+    cfg: &'a ConfigV2,
     client: Option<&P4Client>,
-    dest: Option<&Path>,
-    full: bool,
     collect_all: bool,
-) -> Result<Manifest> {
+) -> Result<Snapshot<'a>> {
     let (client, root) = match cfg.vcs.baseline {
         Baseline::Prepared => (
             None,
@@ -628,8 +640,16 @@ fn snapshot_inner(
         "invalid analysis root {}",
         analysis.display()
     );
-    let mut s = Snapshot {
+    if let Some(c) = client {
+        ensure!(
+            c.orig_analysis_root.canonicalize()? == analysis,
+            "source_subdir differs from P4 analysis root"
+        );
+    }
+    Ok(Snapshot {
         stage: "validate_root",
+        external: ws.external_inputs.clone(),
+        scan: None,
         by_local_key: BTreeMap::new(),
         cfg,
         root,
@@ -656,20 +676,42 @@ fn snapshot_inner(
             effective_readonly: ws.readonly.clone(),
             ..Default::default()
         },
-    };
+    })
+}
+
+fn snapshot_inner(
+    cfg: &ConfigV2,
+    client: Option<&P4Client>,
+    dest: Option<&Path>,
+    full: bool,
+    collect_all: bool,
+) -> Result<Manifest> {
+    let client = client.filter(|_| cfg.vcs.baseline == Baseline::Have);
+    let mut s = open(cfg, client, collect_all)?;
     if let Some(c) = client {
-        ensure!(
-            c.orig_analysis_root.canonicalize()? == analysis,
-            "source_subdir differs from P4 analysis root"
-        );
         s.have(c, full)
             .map_err(|e| with_mapping(e, s.m.mapping.clone(), s.stage))?;
         if !full {
             return Ok(s.m);
         }
     }
+    let declared = s.inputs.len();
+    if client.is_none()
+        && let Some(path) = &cfg.vcs.prepared_manifest
+    {
+        s.preload(path)?;
+    }
     walk_workspace(&mut s, client, dest)
         .map_err(|e| with_mapping(e, s.m.mapping.clone(), s.stage))?;
+    // Candidates know only the configured inputs, so files of the manifest's own are listed.
+    let (inputs, added) = s.inputs.split_at(declared);
+    for path in s.files.keys() {
+        if added.iter().any(|p| path.starts_with(p))
+            && in_editable_zone(cfg, &[], None, inputs, path)?
+        {
+            s.m.readonly_files.extend(local_relative(path, &s.source));
+        }
+    }
     let result = s.materialize(dest, client);
     if result.is_err()
         && let Some(dir) = dest
@@ -681,6 +723,112 @@ fn snapshot_inner(
         );
     }
     result
+}
+
+/// The files and links of a baseline for `prepare`, with the contents `restore-have` restores.
+pub(crate) struct PrepareScan<'a> {
+    snapshot: Snapshot<'a>,
+    client: Option<&'a P4Client>,
+    printed: BTreeMap<PathBuf, PrintedFile>,
+    /// Analysis-relative files that P4 has open or the baseline restores.
+    pub readonly_files: Vec<String>,
+}
+
+/// Collects a baseline without rejecting its links. Without a client that is all of `prepared_dir`.
+pub(crate) fn scan_for_prepare<'a>(
+    cfg: &'a ConfigV2,
+    client: Option<&'a P4Client>,
+) -> Result<PrepareScan<'a>> {
+    let mut s = open(cfg, client, true)?;
+    s.scan = Some(BTreeMap::new());
+    let (printed, readonly_files) =
+        scan(&mut s, client).map_err(|e| with_mapping(e, s.m.mapping.clone(), s.stage))?;
+    Ok(PrepareScan {
+        snapshot: s,
+        client,
+        printed,
+        readonly_files,
+    })
+}
+
+type Restored = (BTreeMap<PathBuf, PrintedFile>, Vec<String>);
+fn scan(s: &mut Snapshot, client: Option<&P4Client>) -> Result<Restored> {
+    if let Some(c) = client {
+        s.have(c, true)?;
+    }
+    let readonly = s.m.readonly_files.clone();
+    walk_workspace(s, client, None)?;
+    s.stage = "restore_print";
+    let mut by_spec = match client {
+        Some(c) => s.print_restored(c)?,
+        None => BTreeMap::new(),
+    };
+    let mut printed = BTreeMap::new();
+    for (path, spec) in s.restore.clone() {
+        let f = by_spec.remove(&spec).context("missing restoration")?;
+        if f.file_type.starts_with("symlink") {
+            s.link(&path, Some(Path::new(std::str::from_utf8(&f.data)?)), None)?;
+        }
+        printed.insert(path, f);
+    }
+    ensure!(
+        !s.links.report.scan_truncated,
+        "scan_truncated: the workspace has {MAX_SYMLINK_CHECKS} or more symbolic links"
+    );
+    if let Some(e) = s.rejected.take() {
+        return Err(e.into());
+    }
+    // From here on the report holds only links that appear later.
+    s.links.report = LinkReport::default();
+    Ok((printed, readonly))
+}
+
+impl PrepareScan<'_> {
+    pub fn root(&self) -> &Path {
+        &self.snapshot.root
+    }
+    pub fn links(&self) -> &BTreeMap<PathBuf, ScannedLink> {
+        self.snapshot.scan.as_ref().unwrap()
+    }
+    /// Baseline files at or below `path`, links excluded.
+    pub fn files_under<'b>(&'b self, path: &'b Path) -> impl Iterator<Item = &'b PathBuf> {
+        (self.snapshot.files.range(path.to_owned()..))
+            .map(|(p, _)| p)
+            .take_while(move |p| p.starts_with(path))
+            .filter(|p| !self.links().contains_key(*p))
+    }
+    pub fn is_file(&self, path: &Path) -> bool {
+        self.snapshot.files.contains_key(path) && !self.links().contains_key(path)
+    }
+    /// Whether the file is on disk but not in the baseline.
+    pub fn excluded(&self, path: &Path) -> bool {
+        self.snapshot.excluded.contains(path)
+    }
+    pub fn editable(&self, path: &Path) -> Result<bool> {
+        self.snapshot.editable(path)
+    }
+    /// The depot content and executable bit of a file the baseline restores.
+    pub fn restored(&self, path: &Path) -> Option<(&[u8], bool)> {
+        let f = self.printed.get(path)?;
+        Some((&f.data, executable_type(&f.file_type)))
+    }
+    /// Fails when the links or the P4 state changed since the scan.
+    pub fn verify_unchanged(&mut self) -> Result<()> {
+        for (path, link) in self.links() {
+            ensure!(
+                self.printed.contains_key(path)
+                    || fs::read_link(self.root().join(path)).ok().as_ref() == Some(&link.target),
+                "link changed {}",
+                path.display()
+            );
+        }
+        let s = &mut self.snapshot;
+        if let Some(c) = self.client {
+            s.verify_drift(c)
+                .map_err(|e| with_mapping(e, s.m.mapping.clone(), s.stage))?;
+        }
+        Ok(())
+    }
 }
 
 fn walk_workspace(s: &mut Snapshot, client: Option<&P4Client>, dest: Option<&Path>) -> Result<()> {
@@ -1230,6 +1378,91 @@ impl Snapshot<'_> {
         .into()
     }
 
+    fn verify_drift(&mut self, c: &P4Client) -> Result<()> {
+        self.stage = "verify_drift";
+        let scope = &self.mapping.as_ref().unwrap().0.query_scopes;
+        for (label, changed) in [
+            ("view", Some(view_hash(c, &self.m)?) != self.m.view_hash),
+            (
+                "have",
+                Some(rows_hash(&c.records(Have(scope.clone()))?)?) != self.m.have_hash,
+            ),
+            (
+                "opened",
+                Some(rows_hash(&c.records(Opened(scope.clone()))?)?) != self.m.opened_hash,
+            ),
+            (
+                "reconcile scopes",
+                self.collect_reconcile_scopes()? != self.reconcile,
+            ),
+        ] {
+            if changed {
+                return Err(self.drift(label));
+            }
+        }
+        self.check_links()?;
+        self.stage = "verify_reconcile_drift";
+        let rows = self.preview(c)?;
+        if Some(rows_hash(&rows)?) != self.m.reconcile_hash {
+            return Err(self.drift("reconcile -n"));
+        }
+        self.resolve_record_paths(c, &rows)?;
+        Ok(())
+    }
+
+    /// The restored files by `depot#rev`, all of them and of the expected type.
+    fn print_restored(&self, c: &P4Client) -> Result<BTreeMap<String, PrintedFile>> {
+        if self.restore.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let P4Response::Raw(raw) =
+            c.exec(PrintBatchRaw(self.restore.values().cloned().collect()))?
+        else {
+            unreachable!()
+        };
+        let printed: BTreeMap<_, _> = raw
+            .into_iter()
+            .map(|f| (format!("{}#{}", f.depot_file, f.rev), f))
+            .collect();
+        for (path, spec) in &self.restore {
+            let f = printed.get(spec).context("missing restoration")?;
+            if Some(&f.file_type) != self.files[path].file_type.as_ref() {
+                let msg = format!("type mismatch for {spec}");
+                return Err(P4Error::new(P4ErrorKind::Indeterminate, "print", &msg).into());
+            }
+        }
+        Ok(printed)
+    }
+
+    /// Takes the inputs and read-only files of a prepared manifest before links are checked.
+    fn preload(&mut self, manifest: &Path) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Extra {
+            #[serde(default)]
+            external_inputs: Vec<String>,
+            #[serde(default)]
+            readonly_files: Vec<String>,
+        }
+        let shown = || format!("prepared manifest {}", manifest.display());
+        let value: Value =
+            serde_json::from_slice(&fs::read(manifest).with_context(shown)?).with_context(shown)?;
+        // Without "files" the manifest is a plain map from path to hash.
+        if value.get("files").is_none() {
+            return Ok(());
+        }
+        let extra: Extra = serde_json::from_value(value).with_context(shown)?;
+        for raw in &extra.external_inputs {
+            let path = relative(raw)?;
+            self.external.push(name(&path)?);
+            if !self.inputs.contains(&path) {
+                self.inputs.push(path);
+            }
+        }
+        self.m.readonly_files.extend(extra.readonly_files);
+        Ok(())
+    }
+
     fn check_links(&mut self) -> Result<()> {
         let mut report = std::mem::take(&mut self.links.report);
         report.unchecked_restored_symlinks = self.m.unchecked_restored_symlinks.clone();
@@ -1402,7 +1635,12 @@ impl Snapshot<'_> {
         Ok(())
     }
 
-    fn link(&mut self, path: &Path, printed: Option<&Path>, forced: Option<&str>) -> Result<()> {
+    fn link(
+        &mut self,
+        path: &Path,
+        printed: Option<&Path>,
+        forced: Option<&'static str>,
+    ) -> Result<()> {
         let target = printed
             .map(|p| Ok(p.to_owned()))
             .unwrap_or_else(|| fs::read_link(self.root.join(path)));
@@ -1411,13 +1649,26 @@ impl Snapshot<'_> {
         } else {
             forced.or(self.editable(path)?.then_some("editable_symlink"))
         };
-        if let Some(target) = self.links.check(
-            &self.root,
-            path,
-            target,
-            reason,
-            &self.cfg.workspace.external_inputs,
-        )? && !self.excluded.contains(path)
+        let known = self.links.all_items.len();
+        let valid = self
+            .links
+            .check(&self.root, path, target, reason, &self.external)?;
+        if let Some(scan) = &mut self.scan {
+            let issue = self.links.all_items.get(known);
+            if let Some(target) = valid.as_ref().or(issue.map(|i| &i.link_target))
+                && !self.excluded.contains(path)
+            {
+                let link = ScannedLink {
+                    target: target.into(),
+                    issue: issue.map(|i| i.reason.clone()),
+                    forced: reason,
+                };
+                scan.insert(path.into(), link);
+            }
+            return Ok(());
+        }
+        if let Some(target) = valid
+            && !self.excluded.contains(path)
         {
             self.m.symlinks.insert(name(path)?, target);
             if let Some(rel) = self.analysis_rel(path) {
@@ -1446,20 +1697,10 @@ impl Snapshot<'_> {
         client: Option<&P4Client>,
     ) -> Result<Manifest> {
         self.stage = "restore_print";
-        let mut printed = BTreeMap::new();
-        if dest.is_some()
-            && let Some(c) = client
-            && !self.restore.is_empty()
-        {
-            let P4Response::Raw(raw) =
-                c.exec(PrintBatchRaw(self.restore.values().cloned().collect()))?
-            else {
-                unreachable!()
-            };
-            for f in raw {
-                printed.insert(format!("{}#{}", f.depot_file, f.rev), f);
-            }
-        }
+        let mut printed = match client {
+            Some(c) if dest.is_some() => self.print_restored(c)?,
+            _ => BTreeMap::new(),
+        };
         for (path, spec) in self.restore.clone() {
             if self.files[&path]
                 .file_type
@@ -1492,16 +1733,7 @@ impl Snapshot<'_> {
                     self.m.files.push(entry);
                     continue;
                 }
-                let f = printed.remove(spec).context("missing restoration")?;
-                if Some(&f.file_type) != entry.file_type.as_ref() {
-                    return Err(P4Error::new(
-                        P4ErrorKind::Indeterminate,
-                        "print",
-                        &format!("type mismatch for {spec}"),
-                    )
-                    .into());
-                }
-                f.data
+                printed.remove(spec).context("missing restoration")?.data
             } else if let Some(target) = self.m.symlinks.get(&rel) {
                 target.as_bytes().to_vec()
             } else {
@@ -1529,13 +1761,7 @@ impl Snapshot<'_> {
                     file.metadata()?.permissions()
                 };
                 #[cfg(unix)]
-                if restored
-                    && entry
-                        .file_type
-                        .as_deref()
-                        .and_then(|ty| ty.split_once('+'))
-                        .is_some_and(|(_, mods)| mods.contains('x'))
-                {
+                if restored && entry.file_type.as_deref().is_some_and(executable_type) {
                     use std::os::unix::fs::PermissionsExt;
                     permissions.set_mode(permissions.mode() | 0o111);
                 }
@@ -1568,34 +1794,7 @@ impl Snapshot<'_> {
         }
         if let Some(c) = client {
             if dest.is_some() {
-                self.stage = "verify_drift";
-                let scope = &self.mapping.as_ref().unwrap().0.query_scopes;
-                for (label, changed) in [
-                    ("view", Some(view_hash(c, &self.m)?) != self.m.view_hash),
-                    (
-                        "have",
-                        Some(rows_hash(&c.records(Have(scope.clone()))?)?) != self.m.have_hash,
-                    ),
-                    (
-                        "opened",
-                        Some(rows_hash(&c.records(Opened(scope.clone()))?)?) != self.m.opened_hash,
-                    ),
-                    (
-                        "reconcile scopes",
-                        self.collect_reconcile_scopes()? != self.reconcile,
-                    ),
-                ] {
-                    if changed {
-                        return Err(self.drift(label));
-                    }
-                }
-                self.check_links()?;
-                self.stage = "verify_reconcile_drift";
-                let rows = self.preview(c)?;
-                if Some(rows_hash(&rows)?) != self.m.reconcile_hash {
-                    return Err(self.drift("reconcile -n"));
-                }
-                self.resolve_record_paths(c, &rows)?;
+                self.verify_drift(c)?;
             }
         } else if let Some(path) = &self.cfg.vcs.prepared_manifest {
             verify_prepared(&self.m, path)?;
@@ -1617,6 +1816,11 @@ impl Snapshot<'_> {
         }
         Ok(std::mem::take(&mut self.m))
     }
+}
+
+fn executable_type(ty: &str) -> bool {
+    ty.split_once('+')
+        .is_some_and(|(_, mods)| mods.contains('x'))
 }
 
 fn verify_prepared(m: &Manifest, path: &Path) -> Result<()> {
@@ -1760,6 +1964,8 @@ mod tests {
             cfg: &cfg,
             stage: "collect_opened",
             source: PathBuf::new(),
+            external: vec![],
+            scan: None,
             inputs: vec![],
             files: BTreeMap::new(),
             by_depot: BTreeMap::new(),
@@ -1861,6 +2067,8 @@ mod tests {
             by_local_key: BTreeMap::new(),
             cfg: &cfg,
             source: "product".into(),
+            external: vec![],
+            scan: None,
             inputs: vec![],
             files: BTreeMap::new(),
             by_depot: BTreeMap::from([(
@@ -2062,6 +2270,108 @@ mod tests {
         cfg.workspace.state_root = tmp.clone();
         assert!(inspect(&cfg, None, false).is_err());
         fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_inputs_and_readonly_files_load_before_the_links() -> Result<()> {
+        let tmp = temp("preload");
+        let root = tmp.join("ws");
+        let mut cfg = config(&tmp);
+        cfg.vcs.baseline = Baseline::Prepared;
+        cfg.vcs.prepared_dir = Some(root.clone());
+        // An empty prefix makes the whole analysis folder editable.
+        cfg.workspace.editable.push(String::new());
+        fs::create_dir_all(root.join("product/ext"))?;
+        fs::write(root.join("product/ext/h.h"), "h")?;
+        fs::write(root.join("product/a"), "a")?;
+        fs::write(root.join("product/b"), "b")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("ext/h.h", root.join("product/link"))?;
+        let link = if cfg!(unix) {
+            json!({"product/link": "ext/h.h"})
+        } else {
+            json!({})
+        };
+        let row = |p: &str, s: &str| json!({"workspaceRel": p, "sha256": sha(s.as_bytes())});
+        let mut manifest = json!({
+            "files": [row("product/a", "a"), row("product/b", "b"), row("product/ext/h.h", "h")],
+            "symlinks": link,
+            "externalInputs": ["product/ext"],
+            "readonlyFiles": ["a", "link"],
+        });
+        let path = tmp.join("manifest.json");
+        cfg.vcs.prepared_manifest = Some(path.clone());
+        fs::write(&path, manifest.to_string())?;
+        let m = inspect(&cfg, None, true)?;
+        let editable = editable_baseline_files(&cfg, &m)?;
+        assert_eq!(editable.into_values().collect::<Vec<_>>(), ["b"]);
+        let copy = collect(&cfg, None, &tmp.join("copy"))?;
+        assert_eq!(copy.snapshot_id, m.snapshot_id);
+        let input = tmp.join("copy/product/ext/h.h").metadata()?;
+        assert!(input.permissions().readonly());
+
+        manifest["files"][0]["sha256"] = json!(sha(b"other"));
+        fs::write(&path, manifest.to_string())?;
+        let err = inspect(&cfg, None, true).unwrap_err().to_string();
+        assert!(err.contains("mismatch: product/a"), "{err}");
+        manifest["externalInputs"] = json!(["../outside"]);
+        fs::write(&path, manifest.to_string())?;
+        let err = inspect(&cfg, None, true).unwrap_err().to_string();
+        assert!(err.contains("invalid workspace path"), "{err}");
+        fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_scan_refuses_a_truncated_link_list() -> Result<()> {
+        let tmp = temp("scan-limit");
+        let mut cfg = config(&tmp);
+        cfg.vcs.baseline = Baseline::Prepared;
+        cfg.vcs.prepared_dir = Some(tmp.join("ws"));
+        let mut s = open(&cfg, None, true)?;
+        s.scan = Some(BTreeMap::new());
+        s.links.report.scan_truncated = true;
+        let err = scan(&mut s, None).unwrap_err().to_string();
+        assert!(err.contains("scan_truncated"), "{err}");
+        fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    /// `prepare` on the mock client: `a` is open for edit and `b` is a restored link to `escape`.
+    #[cfg(unix)]
+    fn prepares_restored_files(tmp: &Path, cfg: &ConfigV2) -> Result<()> {
+        use crate::prepare::{PrepareOptions, PrepareVcsArg, run};
+        fs::write(tmp.join("escape"), "outside")?;
+        let text = toml::to_string(cfg)?.replacen("version = 0", "version = 2", 1);
+        fs::write(tmp.join("p4.toml"), &text)?;
+        let mut opts = PrepareOptions {
+            repo: tmp.join("ws/product"),
+            config: tmp.join("p4.toml"),
+            out: tmp.join("prepared"),
+            vcs: PrepareVcsArg::P4,
+            dry_run: true,
+            ..Default::default()
+        };
+        let plan = run(&opts)?;
+        assert!(plan.errors.is_empty() && !opts.out.exists());
+        assert_eq!(plan.links[0].target, "external_inputs/ext-00/escape");
+        opts.dry_run = false;
+        let report = run(&opts)?;
+        assert_eq!(report.links, plan.links);
+        assert_eq!(report.readonly_files, ["a", "b"]);
+        assert_eq!(fs::read(opts.out.join("product/a"))?, b"a");
+        assert_eq!(fs::read(opts.out.join("product/b"))?, b"outside");
+        assert_eq!(fs::read(tmp.join("ws/product/a"))?, b"local");
+        // The client's own configuration plus the two paths keeps the open files read-only.
+        let mut next: ConfigV2 = toml::from_str(&text)?;
+        next.vcs.baseline = Baseline::Prepared;
+        next.vcs.prepared_dir = Some(opts.out);
+        next.vcs.prepared_manifest = Some(report.manifest);
+        next.workspace.editable.push("c".into());
+        let m = inspect(&next, None, true)?;
+        let editable = editable_baseline_files(&next, &m)?;
+        assert_eq!(editable.into_values().collect::<Vec<_>>(), ["c"]);
         Ok(())
     }
 
@@ -2409,6 +2719,14 @@ mod tests {
         assert_eq!(fs::read(dest.join("product/b"))?, b"have");
         assert_eq!(fs::read(product.join("a"))?, b"local");
         assert!(!dest.join("product/new").exists());
+        let scan = scan_for_prepare(&cfg, Some(&c))?;
+        assert_eq!(scan.readonly_files, ["a", "b"]);
+        assert_eq!(
+            scan.restored(Path::new("product/a")),
+            Some((&b"\xff\n"[..], false))
+        );
+        assert!(scan.restored(Path::new("product/c")).is_none());
+        drop(scan);
         files[1]["type"] = json!("symlink");
         write("files", files.clone())?;
         let plan = inspect(&cfg, Some(&c), true)?;
@@ -2422,6 +2740,19 @@ mod tests {
             ]
             .concat(),
         )?;
+        // The link comes from the depot, not from the file on disk.
+        let mut scan = scan_for_prepare(&cfg, Some(&c))?;
+        let want = ScannedLink {
+            target: "../../escape".into(),
+            issue: Some("escapes_workspace".into()),
+            forced: None,
+        };
+        assert_eq!(scan.links(), &BTreeMap::from([("product/b".into(), want)]));
+        assert!(!scan.is_file(Path::new("product/b")) && scan.is_file(Path::new("product/c")));
+        scan.verify_unchanged()?;
+        drop(scan);
+        #[cfg(unix)]
+        prepares_restored_files(&tmp, &cfg)?;
         let invalid = tmp.join("invalid");
         let err = collect(&cfg, Some(&c), &invalid)
             .unwrap_err()
