@@ -172,6 +172,7 @@ fn profile(
         atlas: dir.join("atlas-data.json"),
         inputs: vec![input.into()],
         format: "auto".into(),
+        root: None,
         strip_prefix: strings(&["/build/ws"]),
         merge,
         out: out.into(),
@@ -979,7 +980,7 @@ fn dhat_matches_only_unique_paths_lines_and_qualified_names() {
         ],
     });
     let mut sidecar = MetricsSidecar::default();
-    merge_dhat(&mut sidecar, &ix, &[], dhat).unwrap();
+    merge_dhat(&mut sidecar, Path::new("heap.json"), &ix, &[], None, dhat).unwrap();
     assert_eq!(sidecar.memory.len(), 3);
     assert_eq!(sidecar.memory["svc::store::MemStore::put"].alloc_bytes, 10);
     assert_eq!(sidecar.memory["svc::walk"].alloc_bytes, 50);
@@ -1543,4 +1544,390 @@ fn firefox_library_identity_requires_two_matching_ids_or_unique_name() {
     syms["data"][0]["code_id"] = Value::Null;
     syms["data"] = json!([syms["data"][0], syms["data"][0]]);
     assert!(!matched(&doc, &syms));
+}
+
+/// Ingests `input` with a `--format` and a `--root`, over an existing sidecar.
+fn ingest(dir: &Path, input: &Path, format: &str, root: Option<&str>) -> Result<String, Failure> {
+    let mut args = workloads(dir, &[input]);
+    args.format = format.into();
+    args.root = root.map(Into::into);
+    args.merge = Some(args.out.clone());
+    run_ingest_profile(args)
+}
+
+/// perf 4.18 right-aligns the command, so short ones make headers that start with spaces.
+const PERF_SCRIPT: &str = "\
+# ========
+# captured on: Mon Dec 21 10:00:00 2026
+# ========
+#
+             app  4242 [001]  1234.567890:     300000 cycles:u: 
+\t          401136 kv::Store::get(std::string const&) const+0x1c (/build/ws/bin/app (deleted))
+\t          401200 std::map<int, kv::Entry>::find(int const&) (inlined)
+\t          401300 main+0x10 (/build/ws/bin/app)
+\t    7f12a0b03493 __libc_start_main+0xf3 (/usr/lib64/libc-2.28.so)
+
+long command 1.5  4243/4244  1234.600000: cpu-clock: 
+\t          401400 helper+0x8 (/build/ws/bin/app)
+\tffffffff810a1b2c [unknown] ([kernel.kallsyms])
+
+             app  4242 [001]  1235.000000:     100000 cycles:u: 
+\t          401136 kv::Cache::get()+0x2 (/build/ws/bin/app)
+\t          401300 main+0x10 (/build/ws/bin/app)";
+
+#[test]
+fn perf_script_samples_match_the_same_folded_stacks() {
+    let dir = scratch("perf-script");
+    atlas(&dir);
+    let folded = "\
+__libc_start_main;main;std::map<int, kv::Entry>::find(int const&);kv::Store::get(std::string const&) const 300000
+[unknown];helper 1
+__libc_start_main;main;kv::Cache::get() 100000
+";
+    let stacks = perf_script(PERF_SCRIPT);
+    let shape: Vec<_> = stacks
+        .iter()
+        .map(|(frames, period, n)| {
+            let names: Vec<_> = frames.iter().map(Locator::label).collect();
+            (names.join(";"), *period, *n)
+        })
+        .collect();
+    // the last sample ends at the end of the file, without a blank line
+    let want = [
+        (
+            "__libc_start_main;main;std::map<int, kv::Entry>::find(int const&);kv::Store::get(std::string const&) const",
+            300000.0,
+        ),
+        ("[unknown];helper", 1.0),
+        ("main;kv::Cache::get()", 100000.0),
+    ];
+    assert_eq!(shape, want.map(|(names, w)| (names.to_string(), w, 1)));
+
+    let input = put(&dir, "script.txt", PERF_SCRIPT);
+    let expected = put(&dir, "same.folded", folded);
+    let out = dir.join("out.json");
+    let shares = |m: &MetricsSidecar| -> Vec<_> {
+        let share = |(id, m): (&String, &ProfileMetric)| (id.clone(), m.self_pct, m.total_pct);
+        m.profile.iter().map(share).collect()
+    };
+    done(ingest(&dir, &expected, "folded", None));
+    let want = metrics(&out);
+    assert_eq!(want.profile.len(), 4);
+    for format in ["auto", "perf", "perf-script"] {
+        let summary = done(ingest(&dir, &input, format, None));
+        assert_eq!(summary["source"], "perf-script", "{format}");
+        let got = metrics(&out);
+        assert_eq!(shares(&got), shares(&want), "{format}");
+        assert_eq!(got.profile["app::helper"].samples, Some(1));
+        assert_eq!(
+            counts(got.profile_stats),
+            counts(want.profile_stats.clone())
+        );
+    }
+    // `--format perf` still reads `perf report --stdio`
+    let report = put(&dir, "report.txt", "30.00% app app [.] main");
+    let summary = done(ingest(&dir, &report, "perf", None));
+    assert_eq!(summary["source"], "perf");
+}
+
+#[test]
+fn perf_script_reads_single_line_fields() {
+    let dir = scratch("perf-script-fields");
+    atlas(&dir);
+    let text = "\
+ app 4242 10.000001:     30 cycles:ppp:           401136 kv::Cache::get()+0x4 (/build/ws/bin/app)
+ app 4242 10.000002:     10 cycles:ppp:           401300 main+0x10 (/build/ws/bin/app)
+";
+    let input = put(&dir, "fields.txt", text);
+    for format in ["auto", "perf"] {
+        done(ingest(&dir, &input, format, None));
+        let m = metrics(&dir.join("out.json"));
+        let cache = &m.profile["app::kv::Cache::get()"];
+        assert_eq!((cache.self_pct, cache.samples), (75.0, Some(1)));
+        assert_eq!(m.profile["app::main"].self_pct, 25.0);
+        assert_eq!(counts(m.profile_stats), (2, 2, 0, Vec::new()));
+    }
+    let err = failed(ingest(&dir, &input, "perf", Some("app::main")));
+    assert!(
+        err.contains("--root") && err.contains("perf record -g"),
+        "{err}"
+    );
+}
+
+#[test]
+fn inputs_without_records_fail_and_keep_the_sidecar() {
+    let dir = scratch("no-records");
+    rust_atlas(&dir);
+    let old = json!({"schema": METRICS_SCHEMA, "profile": {"svc::run": {"selfPct": 9.0}},
+                     "history": {"crates/svc/src/lib.rs": {"commits": 2}}});
+    let before = old.to_string();
+    let out = put(&dir, "out.json", &before);
+    let unchanged = || assert_eq!(std::fs::read_to_string(&out).unwrap(), before);
+
+    for magic in ["PERFILE2", "PERFFILE"] {
+        let bytes = [magic.as_bytes(), &[0xFF, 0, 0x68, 0]].concat();
+        let raw = dir.join("perf.data");
+        std::fs::write(&raw, &bytes).unwrap();
+        for input in [raw, gzip(&dir, "perf.data.gz", &bytes)] {
+            for format in ["auto", "perf", "json"] {
+                let err = failed(ingest(&dir, &input, format, None));
+                assert!(
+                    err.contains("perf script -i perf.data")
+                        && err.contains("perf report --stdio -i perf.data"),
+                    "{err}"
+                );
+                unchanged();
+            }
+        }
+    }
+
+    let good = put(&dir, "good.folded", "svc::run;svc::walk 3\n");
+    let dhat = r#"{"dhatFileVersion": 2, "pps": [], "ftbl": []}"#;
+    let firefox = r#"{"meta": {}, "threads": []}"#;
+    for (text, format) in [
+        ("", "auto"),
+        ("no profile here\n", "auto"),
+        ("no profile here\n", "perf"),
+        ("no profile here\n", "folded"),
+        ("svc::run;svc::walk 0\n", "folded"),
+        (r#"{"entries": []}"#, "json"),
+        (dhat, "auto"),
+        (firefox, "auto"),
+    ] {
+        let empty = put(&dir, "empty.txt", text);
+        let err = failed(ingest(&dir, &empty, format, None));
+        assert!(err.contains("레코드 0건"), "{format} {text}: {err}");
+        unchanged();
+        if format == "folded" {
+            // one empty input fails the run, also after a good one
+            let mut args = workloads(&dir, &[&good, &empty]);
+            args.format = format.into();
+            assert!(failed(run_ingest_profile(args)).contains("empty.txt"));
+            unchanged();
+        }
+    }
+    let err = failed(ingest(
+        &dir,
+        &good,
+        "auto",
+        Some("svc::store::MemStore::get"),
+    ));
+    assert!(err.contains("--root svc::store::MemStore::get"), "{err}");
+    unchanged();
+
+    // records that match no function are not an error
+    let foreign = put(&dir, "foreign.folded", "a::b;c::d 5\n");
+    done(ingest(&dir, &foreign, "auto", None));
+    let m = metrics(&out);
+    assert!(m.profile.is_empty());
+    assert_eq!(m.history.len(), 1);
+    assert_eq!(
+        counts(m.profile_stats),
+        (2, 0, 2, strings(&["a::b", "c::d"]))
+    );
+}
+
+#[test]
+fn root_names_one_function_or_command() {
+    let dir = scratch("root-names");
+    let mut atlas = Atlas::from_json(&std::fs::read_to_string(atlas(&dir)).unwrap()).unwrap();
+    let mut command = atlas.base.commands[0].clone();
+    for (id, label, root) in [
+        ("cmd-help", "help", "app::helper"),
+        ("cmd-dup-1", "dup", "app::helper"),
+        ("cmd-dup-2", "dup", "app::main"),
+        ("app::main", "shadowed", "app::helper"),
+    ] {
+        (command.id, command.label, command.root) = (id.into(), label.into(), root.into());
+        atlas.base.commands.push(command.clone());
+    }
+    for (key, want) in [
+        ("app::main", "app::main"),
+        ("app", "app::main"),
+        ("cmd-help", "app::helper"),
+        ("help", "app::helper"),
+        (
+            "cxx app kv::Store::get",
+            "app::kv::Store::get(const std::string &)",
+        ),
+        ("Cache::get", "app::kv::Cache::get()"),
+    ] {
+        assert_eq!(root_function(&atlas, key).unwrap(), want, "{key}");
+    }
+    for key in ["dup", "Store::put", "ghost"] {
+        let err = root_function(&atlas, key).unwrap_err().to_string();
+        assert!(err.contains(&format!("--root {key}")), "{err}");
+    }
+}
+
+#[test]
+fn root_cuts_folded_and_perf_script_stacks() {
+    let dir = scratch("root-stacks");
+    rust_atlas(&dir);
+    let folded = "\
+start;svc::run;svc::walk;svc::run;svc::store::MemStore::get 30
+start;svc::run;svc::walk 10
+start;svc::store::MemStore::put 60
+";
+    let script = "\
+ svc 1 1.0: 30 cycles: 
+\t10 svc::store::MemStore::get+0x1 (/svc)
+\t11 svc::run+0x1 (/svc)
+\t12 svc::walk+0x1 (/svc)
+\t13 svc::run+0x1 (/svc)
+\t14 start (/svc)
+
+ svc 1 1.1: 10 cycles: 
+\t12 svc::walk+0x1 (/svc)
+\t13 svc::run+0x1 (/svc)
+\t14 start (/svc)
+
+ svc 1 1.2: 60 cycles: 
+\t15 svc::store::MemStore::put+0x1 (/svc)
+\t14 start (/svc)
+";
+    for (name, text) in [("a.folded", folded), ("a.script", script)] {
+        let input = put(&dir, name, text);
+        // the command id, and the function id
+        for root in ["svc", "svc::run"] {
+            done(ingest(&dir, &input, "auto", Some(root)));
+            let m = metrics(&dir.join("out.json"));
+            let share = |id: &str| (m.profile[id].self_pct, m.profile[id].total_pct);
+            assert_eq!(m.profile.len(), 3, "{name}");
+            assert_eq!(share("svc::run"), (0.0, Some(100.0)));
+            assert_eq!(share("svc::walk"), (25.0, Some(100.0)));
+            assert_eq!(share("svc::store::MemStore::get"), (75.0, Some(75.0)));
+            // `start` and `put` are outside the root
+            assert_eq!(counts(m.profile_stats), (3, 3, 0, Vec::new()));
+        }
+    }
+    for (text, format) in [
+        ("30% 3 app x [.] svc::run", "perf"),
+        (r#"[{"id": "svc::run", "selfPct": 1.0}]"#, "json"),
+    ] {
+        let flat = put(&dir, "flat.txt", text);
+        for format in ["auto", format] {
+            let err = failed(ingest(&dir, &flat, format, Some("svc::run")));
+            assert!(err.contains("--root") && err.contains("콜스택"), "{err}");
+        }
+    }
+    let input = put(&dir, "a.folded", folded);
+    let err = failed(ingest(&dir, &input, "auto", Some("ghost")));
+    assert!(err.contains("--root ghost"), "{err}");
+}
+
+#[test]
+fn root_cuts_firefox_samples() {
+    let dir = scratch("root-firefox");
+    rust_atlas(&dir);
+    let doc = json!({"meta": {"preprocessedProfileVersion": 49}, "threads": [{
+        // main > run > walk > run > get, main > run > walk, main > put
+        "samples": {"stack": [4, 2, 5], "weight": [3, 1, 6]},
+        "stackTable": {"frame": [0, 1, 2, 1, 3, 4], "prefix": [null, 0, 1, 2, 3, 0]},
+        "frameTable": {"func": [0, 1, 2, 3, 4]},
+        "funcTable": {"name": [0, 1, 2, 3, 4]},
+        "stringArray": ["svc::main", "svc::run", "svc::walk", "svc::store::MemStore::get",
+                        "svc::store::MemStore::put"],
+    }]});
+    let input = put(&dir, "firefox.json", &doc.to_string());
+    done(ingest(&dir, &input, "auto", Some("svc::run")));
+    let m = metrics(&dir.join("out.json"));
+    let want = BTreeMap::from([
+        ("svc::run".to_string(), pm(0.0, Some(100.0), None, false)),
+        (
+            "svc::store::MemStore::get".to_string(),
+            pm(75.0, Some(75.0), Some(1), false),
+        ),
+        (
+            "svc::walk".to_string(),
+            pm(25.0, Some(100.0), Some(1), false),
+        ),
+    ]);
+    assert_eq!(m.profile, want);
+    assert_eq!(counts(m.profile_stats), (3, 3, 0, Vec::new()));
+    let err = failed(ingest(
+        &dir,
+        &input,
+        "auto",
+        Some("svc::store::DiskStore::get"),
+    ));
+    assert!(err.contains("DiskStore::get에 맞는 스택 0건"), "{err}");
+}
+
+#[test]
+fn dhat_v1_aps_and_root() {
+    let dir = scratch("dhat-v1");
+    rust_atlas(&dir);
+    let doc = json!({
+        "dhatFileVersion": 1, "cmd": "./svc", "pid": 7, "mi": 10, "ti": 20,
+        "aps": [
+            {"tb": 300, "tbk": 3, "tli": 9, "mb": 300, "mbk": 3, "gb": 200, "gbk": 2,
+             "fs": [1, 2, 3, 2, 5]},
+            {"tb": 100, "tbk": 1, "tli": 9, "mb": 100, "mbk": 1, "gb": 0, "gbk": 0, "fs": [1, 3, 2, 5]},
+            {"tb": 600, "tbk": 6, "tli": 9, "mb": 600, "mbk": 6, "gb": 600, "gbk": 6, "fs": [1, 4, 5]},
+        ],
+        "ftbl": [
+            "[root]",
+            "0x483980B: malloc (vg_replace_malloc.c:309)",
+            "0x401136: svc::run (lib.rs:12)",
+            "0x401200: svc::walk (in /build/svc)",
+            "0x401300: svc::store::MemStore::put (store.rs:12)",
+            "0x401400: main (main.c:3)",
+        ],
+    });
+    let input = put(&dir, "dhat.out.7", &doc.to_string());
+    let memory = |root| {
+        done(ingest(&dir, &input, "auto", root));
+        let m = metrics(&dir.join("out.json"));
+        let row = |(id, m): (&String, &atlas_engine::MemoryMetric)| {
+            let live = (m.peak_live_bytes, m.peak_live_pct);
+            let shares = (m.alloc_pct, m.total_alloc_pct);
+            (id.clone(), m.alloc_bytes, m.blocks, live, shares)
+        };
+        let rows: Vec<_> = m.memory.iter().map(row).collect();
+        (rows, counts(m.memory_stats))
+    };
+    let outside = ["main.c:3 main", "vg_replace_malloc.c:309 malloc"];
+    let (rows, stats) = memory(None);
+    let put_row = (
+        "svc::store::MemStore::put".to_string(),
+        600,
+        Some(6),
+        (Some(600), Some(75.0)),
+        (60.0, Some(60.0)),
+    );
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1], put_row);
+    assert_eq!(stats, (5, 3, 2, strings(&outside)));
+
+    let (rows, stats) = memory(Some("svc"));
+    let want = [
+        (
+            "svc::run".to_string(),
+            300,
+            Some(3),
+            (Some(200), Some(100.0)),
+            (75.0, Some(100.0)),
+        ),
+        (
+            "svc::walk".to_string(),
+            100,
+            Some(1),
+            (Some(0), Some(0.0)),
+            (25.0, Some(100.0)),
+        ),
+    ];
+    assert_eq!(rows, want);
+    assert_eq!(stats, (3, 2, 1, strings(&outside[1..])));
+
+    let err = failed(ingest(
+        &dir,
+        &input,
+        "auto",
+        Some("svc::store::DiskStore::get"),
+    ));
+    assert!(err.contains("DiskStore::get에 맞는 스택 0건"), "{err}");
+    let bad = put(&dir, "bad.json", r#"{"dhatFileVersion": 1, "ftbl": []}"#);
+    let err = failed(ingest(&dir, &bad, "auto", None));
+    assert!(err.contains("'aps'") && err.contains("'pps'"), "{err}");
 }
