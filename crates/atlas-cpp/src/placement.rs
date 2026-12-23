@@ -1,6 +1,7 @@
 use crate::parse::Scope;
 use crate::targets::top_folder;
 use crate::{Merged, Targets, cut_lines};
+use atlas_model::fx::FxHashMap;
 use std::collections::{BTreeSet, HashMap};
 
 /// The directory segments two paths share.
@@ -27,20 +28,20 @@ pub(crate) struct Near<'a> {
 /// unit (or, with no unit, its target), then one in its file or unit, one its target may own,
 /// one a target it links (`linked`) may own, else the first. `file`, `units` and `owners`
 /// give a definition's file, units and possible targets.
-pub(crate) fn pick_definition<'f>(
+pub(crate) fn pick_definition<'f, O: AsRef<[usize]>>(
     list: &[usize],
     near: &Near,
     linked: &[BTreeSet<usize>],
     file: impl Fn(usize) -> &'f str,
     units: impl Fn(usize) -> &'f [usize],
-    owners: impl Fn(usize) -> Vec<usize>,
+    owners: impl Fn(usize) -> O,
 ) -> Option<usize> {
     if let [one] = list {
         return Some(*one);
     }
     let same_file = |i| near.file == Some(file(i));
     let same_unit = |i| near.unit.is_some_and(|u| units(i).contains(&u));
-    let same_target = |i| near.target.is_some_and(|t| owners(i).contains(&t));
+    let same_target = |i| near.target.is_some_and(|t| owners(i).as_ref().contains(&t));
     let same_place = |i| match near.unit {
         Some(_) => same_unit(i),
         None => same_target(i),
@@ -50,7 +51,9 @@ pub(crate) fn pick_definition<'f>(
     find(&|i| same_file(i) && same_place(i))
         .or_else(|| find(&|i| same_file(i) || same_unit(i)))
         .or_else(|| find(&same_target))
-        .or_else(|| find(&|i| links.is_some_and(|l| owners(i).iter().any(|t| l.contains(t)))))
+        .or_else(|| {
+            find(&|i| links.is_some_and(|l| owners(i).as_ref().iter().any(|t| l.contains(t))))
+        })
         .or(list.first().copied())
 }
 
@@ -95,8 +98,21 @@ pub(super) fn cut_code(
         codes.push(c);
         kept.push(k);
     }
-    let mut slots: Vec<Option<Merged>> = std::mem::take(merged).into_iter().map(Some).collect();
-    merged.extend(kept.iter().filter_map(|&k| slots[k].take()));
+    // each function swapped to its place, those left out after the others: no second list of them
+    let mut place = vec![usize::MAX; merged.len()];
+    for (new, &k) in kept.iter().enumerate() {
+        place[k] = new;
+    }
+    let left_out = place.iter_mut().filter(|p| **p == usize::MAX);
+    left_out.zip(kept.len()..).for_each(|(p, new)| *p = new);
+    for i in 0..place.len() {
+        while place[i] != i {
+            let to = place[i];
+            merged.swap(i, to);
+            place.swap(i, to);
+        }
+    }
+    merged.truncate(kept.len());
     (codes, kept)
 }
 
@@ -194,50 +210,75 @@ pub(super) fn function_ids(
     target_of: &[usize],
     targets: &Targets,
 ) -> Vec<String> {
-    let base_ids: Vec<String> = merged
-        .iter()
-        .zip(target_of)
+    let mut ids: Vec<String> = (merged.iter().zip(target_of))
         .map(|(m, &t)| {
-            let mut parts = vec![targets.list[t].name.clone()];
-            parts.extend(m.def.scope.iter().cloned());
-            parts.push(m.def.name.clone());
-            parts.join("::")
+            let scope = m.def.scope.iter().map(String::as_str);
+            path_name(
+                std::iter::once(targets.list[t].name.as_str())
+                    .chain(scope)
+                    .chain([m.def.name.as_str()]),
+            )
         })
         .collect();
-    let mut ids = base_ids.clone();
-    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, b) in base_ids.iter().enumerate() {
-        groups.entry(b.as_str()).or_default().push(i);
-    }
-    for list in groups.values() {
-        if list.len() < 2 {
-            continue;
-        }
+    let mut renamed = Vec::new();
+    for list in repeated(&ids) {
         let first = &merged[list[0]].def.params;
         if list.iter().any(|&i| &merged[i].def.params != first) {
-            for &i in list {
-                ids[i] = format!("{}{}", base_ids[i], merged[i].def.params);
-            }
+            let with_params = |&i: &usize| (i, format!("{}{}", ids[i], merged[i].def.params));
+            renamed.extend(list.iter().map(with_params));
         }
     }
-    let mut count: HashMap<String, usize> = HashMap::new();
-    for id in &ids {
-        *count.entry(id.clone()).or_default() += 1;
+    rename(&mut ids, renamed);
+    let renamed = (repeated(&ids).into_iter().flatten())
+        .map(|i| (i, format!("{}@{}", ids[i], merged[i].def.file)))
+        .collect();
+    rename(&mut ids, renamed);
+    let mut renamed = Vec::new();
+    for list in repeated(&ids) {
+        let after_first = list.iter().enumerate().skip(1);
+        renamed.extend(after_first.map(|(n, &i)| (i, format!("{}#{}", ids[i], n + 1))));
     }
-    for (i, id) in ids.iter_mut().enumerate() {
-        if count[id.as_str()] > 1 {
-            *id = format!("{id}@{}", merged[i].def.file);
-        }
-    }
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for id in ids.iter_mut() {
-        let n = seen.entry(id.clone()).or_default();
-        *n += 1;
-        if *n > 1 {
-            *id = format!("{id}#{n}");
-        }
-    }
+    rename(&mut ids, renamed);
     ids
+}
+
+/// `parts` joined by `::`.
+pub(super) fn path_name<'s>(parts: impl Iterator<Item = &'s str> + Clone) -> String {
+    let mut name = String::with_capacity(parts.clone().map(|p| p.len() + 2).sum());
+    for (k, part) in parts.enumerate() {
+        if k > 0 {
+            name.push_str("::");
+        }
+        name.push_str(part);
+    }
+    name.shrink_to_fit();
+    name
+}
+
+/// The indices of each name that comes more than once, in order.
+pub(super) fn repeated(names: &[String]) -> Vec<Vec<usize>> {
+    // name → its first index, and its list once it came again
+    let mut seen: FxHashMap<&str, (usize, Option<usize>)> = FxHashMap::default();
+    seen.reserve(names.len());
+    let mut lists: Vec<Vec<usize>> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let (first, list) = seen.entry(name).or_insert((i, None));
+        if *first == i {
+            continue;
+        }
+        let k = *list.get_or_insert_with(|| {
+            lists.push(vec![*first]);
+            lists.len() - 1
+        });
+        lists[k].push(i);
+    }
+    lists
+}
+
+pub(super) fn rename(names: &mut [String], renamed: Vec<(usize, String)>) {
+    for (i, name) in renamed {
+        names[i] = name;
+    }
 }
 
 /// The merged functions and where they belong, which the steps after the ids look up.
