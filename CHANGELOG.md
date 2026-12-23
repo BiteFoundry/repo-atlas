@@ -2,6 +2,42 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.7 (2026-12-23)
+
+대규모 C/C++ 제품(AlmaLinux 8 / glibc 2.28 / kernel 4.18 / perf 4.18 / Valgrind 3.16+ / `bwrap` / non-Git `prepared`)에서 `atlas-harness` v2 RSI를 첫 라운드부터 끝까지 실행할 때 가로막던 10개 실사용 장애와 운영 불편(Items 1–10)을 일괄 해소한 패치 릴리스. 외부 크레이트 추가 없이 `#![forbid(unsafe_code)]`와 `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` 유지. 하네스 보고서/로그에 선택 필드 `indexSkipped`·`indexSource`(`baseline-summary.json`), `agentLog`(`log.jsonl`), `protectedRule`(`SandboxError`)가 추가됨(기존 소비자와 하위 호환)
+- **파싱 캐시**: `repo-atlas-cpp-cache/25`로 판 올림(`.r25` / `AC25`). `Origin::Either` 재귀 트리를 평탄한 `Origin::Any(Vec<Origin>)`로 바꾸고 `CachedHead`에 `missing_include`·`failed` 메타데이터를 추가해 깊은 JSON 재귀 초과를 근본 제거하고 `--cache-errors`를 지원함(기존 `.r24` 캐시는 자동 무시되고 새로 채워짐)
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.5.7`에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.7`**로 동기화
+
+### 주요 변경 사항
+
+- **S0 `--atlas` 재색인 생략 및 `[cpp]` 색인 자원·훅 제어 (`atlas-harness/src/{config,workspace,gate,cdb_remap}.rs`, `atlas-cli/src/cdb.rs`)**:
+  - `atlas-harness run --atlas <PATH>`로 전달된 기존 atlas가 S0의 `snapshot.id`, 파일 해시(`!symlinks` 포함), `compileConfig.units`(`repo-atlas cdb units` 대조)와 일치하면 S0 재색인을 생략(`durationsMs.index = 0`, `indexSkipped = true`, `indexSource = "supplied"`)
+  - v2 TOML `[cpp]`에 `jobs`, `cache_dir`, `fast_pch`, `pch_warm`, `index_cmd`(`Stage::Index`), `allow_full_reindex`(기본 `true`, `false` 시 라운드 중 전체 재분석 대신 후보 기각)를 노출
+- **단계별 샌드박스 정책, `{stage}` 전달 및 구조화 진단 (`atlas-harness/src/{sandbox,config,workspace,agent,test_runner}.rs`)**:
+  - `sandbox_cmd`에 `{stage}` 치환 변수와 `ATLAS_SANDBOX_STAGE` 환경 변수(`agent`/`generate`/`cdb`/`build`/`test`/`measure`/`profile`/`index`)를 전달
+  - `bwrap` 모드에 `[execution.stage.<name>]` (`network = true|false`, `$HOME` 엄격 하위 경로 `ro_paths`)를 추가해 에이전트 프리셋(`--agent claude`/`codex`)·분산 빌드·라이선스 서버 접근을 단계별로 허용하면서 P4 자격증명(`P4TICKETS`/`.p4*`)·바이너리·원본 저장소·`private/`는 계속 차단
+  - `ro_paths`·자동 마운트 거부 시 `SandboxError`에 구체적 `evidence.path`, `protectedRule`, `reason`, 조치 방법을 기록하고 `run_v2` 표준오류로 출력
+- **`perf script`·DHAT v1 지원, 빈 프로파일 차단 및 `--root` 프로파일 스코핑 (`atlas-cli/src/ingest.rs`, `atlas-harness/src/{gate,ratchet}.rs`)**:
+  - `repo-atlas ingest-profile --format perf`(및 `--format perf-script`)가 RHEL 8 / `perf 4.18` 기본 `perf script` 출력을 직접 파싱하며, raw/gzip `perf.data` 바이너리는 명확한 안내와 함께 거부
+  - Valgrind 3.16 이하 DHAT v1(`dhatFileVersion: 1`, `aps` 필드)을 지원하고, 입력별 레코드가 0건이면 종료 코드 2로 실패. 하네스도 빈 프로파일 시 `no_candidates` 대신 프로파일 오류로 즉시 중단
+  - `ingest-profile --root <함수/커맨드 ID>` 및 TOML `[profile] root`로 지정 핸들러 하위 스택만 집계
+- **커맨드 기준 CDB 슬라이스 & `run` 후보 시드 스코핑 (`atlas-cli/src/cdb.rs`, `atlas-harness/src/{triage,workspace,beam,ratchet,main}.rs`)**:
+  - `repo-atlas cdb slice <ATLAS> --command <ID> [--depth N] --cdb <FULL> --out <SUB> [--include-files <LIST>]` 및 `repo-atlas cdb units` 추가
+  - `atlas-harness run` CLI(`--seed`, `--seed-direction`, `--seed-depth`, `--include-prefix`)와 TOML(`[rsi]` / v1 `[target]`)에서 커맨드·함수 하위 트리로 후보 선정을 제한(시드 설정은 `agent_config_sha256`에 포함돼 `--baseline-only` → `--resume --seed` 전환 지원)
+- **대형 C/C++ 색인 안정성 강화 (`atlas-common/src/lib.rs`, `crates/atlas-cpp/src/{build,cache,worker,report,poly/*}.rs`, `crates/atlas-cli/src/args.rs`)**:
+  - `Origin::Any(Vec<Origin>)` 평탄화로 JSON 깊이 `recursion limit exceeded` 근본 제거
+  - 워커 `READY_MAGIC` 핸드셰이크 및 단일 TU 크래시 격리·자동 재기동(`jobs=1`/lazy 경로 포함), 오류 TU 캐시 보존(`--cache-errors`), Linux 메모리 상한 기반 우아한 워커 리사이클 및 로더 백프레셔(`--max-rss <SIZE>`) 추가
+- **에이전트 출력 보존 · `--control-bin` npm 래퍼 자동 해석 · 문서화 (`atlas-harness/src/{agent,workspace,gate}.rs`, `README.md`, `docs/*`)**:
+  - 기각·실패·시간초과 시도를 포함해 매 시도의 에이전트 `stdout`/`stderr`와 프롬프트를 호스트 전용 `<run_dir>/reports/<slot>/attempt-<n>/{agent.log,prompt.md}`에 보존
+  - `--control-bin`에 npm Node 래퍼(`bin/repo-atlas.js`·Windows `.cmd`/`.ps1` shim)가 전달되면 실제 네이티브 바이너리와 번들 `libclang` 경로(`private/control-bin/libclang.path`)를 자동 해석하며, `initialize()` 실패 시 읽기 전용 `state` 디렉터리를 자동 해제(`unseal_tree`)
+  - `[[cpp.command_registrars]]`(0-based `name_arg`/`handler_arg`, 매크로/캐스트/변수 인자 동작) 및 v0.5.7 전체 옵션을 `README.md`, `SKILL.md`, `BUILD-GUIDE.md`, `P4-RSI-GUIDE.md`, `DATA-SCHEMA.md`에 문서화
+
 ## v0.5.6 (2026-12-23)
 
 프로파일 기반 병렬 웨이브 C/C++ RSI(Wave 1·2 누적 9개 최적화 커밋)를 통합해 **대규모 C/C++ 웜 캐시 병합·`validate` 스트리밍 검증·콜드 파싱·리포트 출력**의 Peak RSS, CPU 명령 수 및 실행 시간을 크게 절감한 성능 패치 릴리스. 모든 JSON·리포트 의미 출력과 5개 C/C++ 벤치마크 워크로드의 바이트 동등성을 유지하며, 외부 크레이트 추가 없이 `#![forbid(unsafe_code)]`를 그대로 지킨다. `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`)/Perforce(`version = 2`) 호환성은 모두 유지한다.
