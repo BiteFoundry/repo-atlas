@@ -1,8 +1,8 @@
-use crate::parse::Scope;
+use crate::parse::{At, Scope};
 use crate::targets::top_folder;
-use crate::{Merged, Targets, can_cut};
+use crate::{Merged, Targets, can_cut, cut_lines};
 use atlas_model::fx::FxHashMap;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// The directory segments two paths share.
 #[cfg(test)]
@@ -60,7 +60,82 @@ pub(crate) fn pick_definition<'f, O: AsRef<[usize]>>(
 /// A file's text and the merged functions it defines, which are next to each other.
 pub(super) struct Source {
     pub(super) text: String,
+    /// where each line starts in `text` ([`line_starts`])
+    pub(super) line_starts: Vec<u32>,
     pub(super) functions: std::ops::Range<usize>,
+}
+
+impl Source {
+    /// [`crate::cut`] on the file, from the lines of the definition alone.
+    pub(super) fn cut(&self, start: At, end: At) -> Option<String> {
+        let taken = taken(&self.line_starts, start, end)?;
+        let last = At {
+            line: taken.len() as u32,
+            col: end.col,
+        };
+        let lines: Vec<&str> = taken
+            .map(|k| line_at(&self.text, &self.line_starts, k))
+            .collect();
+        cut_lines(&lines, At { line: 1, ..start }, last)
+    }
+}
+
+/// The byte offset of each line of `text.lines()`, eight bytes looked at together. Clang reads no
+/// file of 4 GiB, so an offset fits.
+fn line_starts(text: &str) -> Vec<u32> {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const NEWLINES: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    let mut starts = Vec::with_capacity(text.len() / 32 + 1);
+    starts.push(0);
+    let (words, rest) = text.as_bytes().as_chunks::<8>();
+    for (k, word) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(*word) ^ NEWLINES;
+        // the high bit of each byte that is a newline
+        let mut found = !(((x & LOW) + LOW) | x | LOW);
+        while found != 0 {
+            starts.push((8 * k) as u32 + found.trailing_zeros() / 8 + 1);
+            found &= found - 1;
+        }
+    }
+    let done = text.len() - rest.len();
+    let newlines = rest.iter().enumerate().filter(|(_, b)| **b == b'\n');
+    starts.extend(newlines.map(|(k, _)| (done + k) as u32 + 1));
+    // no line after the last newline
+    if starts.last() == Some(&(text.len() as u32)) {
+        starts.pop();
+    }
+    starts
+}
+
+/// Line `k` (from 0) of `text`, whose lines start at `starts`, as `str::lines` gives it.
+fn line_at<'t>(text: &'t str, starts: &[u32], k: usize) -> &'t str {
+    let end = starts.get(k + 1).map_or(text.len(), |&e| e as usize);
+    let line = &text[starts[k] as usize..end];
+    match line.strip_suffix('\n') {
+        Some(line) => line.strip_suffix('\r').unwrap_or(line),
+        None => line,
+    }
+}
+
+/// The lines (from 0) a definition from `start` to `end` is on; none when the file has no such.
+fn taken(starts: &[u32], start: At, end: At) -> Option<std::ops::Range<usize>> {
+    let first = start.line.checked_sub(1)? as usize;
+    let end = end.line as usize;
+    (first < end && end <= starts.len()).then_some(first..end)
+}
+
+/// [`can_cut`] on the file, a line at a time: whether some line there is not blank.
+fn can_cut_at(text: &str, starts: &[u32], start: At, end: At) -> bool {
+    let Some(taken) = taken(starts, start, end) else {
+        return false;
+    };
+    let (first, last) = (taken.start, taken.end - 1);
+    taken.into_iter().any(|k| {
+        let from = if k == first { start.col } else { 1 };
+        let to = if k == last { end.col } else { u32::MAX };
+        let on_one = |col| At { line: 1, col };
+        can_cut(&[line_at(text, starts, k)], on_one(from), on_one(to))
+    })
 }
 
 /// Sorts the merged functions by file and start; functions whose text cannot be cut are left out.
@@ -88,19 +163,21 @@ pub(super) fn order_functions(
         |r| runs[r].len(),
         |r| {
             let text = read(&all[runs[r][0]].def.file)?;
-            let lines: Vec<&str> = text.lines().collect();
-            let cuttable = |&k: &usize| can_cut(&lines, all[k].def.start, all[k].def.end);
+            let starts = line_starts(&text);
+            let cuttable =
+                |&k: &usize| can_cut_at(&text, &starts, all[k].def.start, all[k].def.end);
             let kept: Vec<usize> = runs[r].iter().copied().filter(cuttable).collect();
-            Some((text, kept))
+            Some((text, starts, kept))
         },
     );
     let mut sources = Vec::with_capacity(found.len());
     let mut kept = Vec::with_capacity(merged.len());
-    for (text, of_file) in found.into_iter().flatten() {
+    for (text, line_starts, of_file) in found.into_iter().flatten() {
         let first = kept.len();
         kept.extend(of_file);
         sources.push(Source {
             text,
+            line_starts,
             functions: first..kept.len(),
         });
     }
@@ -145,7 +222,7 @@ pub(super) fn function_targets(
         Vec::new()
     };
     let near = nearest_targets(targets, &rel_sources[..rel_sources.len().min(cmake_count)]);
-    let mut header_owner: HashMap<String, usize> = HashMap::new();
+    let mut header_owner: FxHashMap<&str, usize> = FxHashMap::default();
     let mut out = Vec::with_capacity(merged.len());
     for m in merged {
         let f = &m.def.file;
@@ -178,7 +255,7 @@ pub(super) fn function_targets(
             Some(t) => t,
             None => targets.ensure_folder_target(top_folder(f, top)),
         };
-        header_owner.insert(f.clone(), owner);
+        header_owner.insert(f, owner);
         out.push(owner);
     }
     out
@@ -190,8 +267,8 @@ pub(super) fn function_targets(
 fn nearest_targets<'s>(
     targets: &Targets,
     rel_sources: &'s [Vec<String>],
-) -> HashMap<&'s str, usize> {
-    let mut near: HashMap<&str, usize> = HashMap::new();
+) -> FxHashMap<&'s str, usize> {
+    let mut near: FxHashMap<&str, usize> = FxHashMap::default();
     let rank = |t: usize| (std::cmp::Reverse(targets.list[t].name.as_str()), t);
     for (t, sources) in rel_sources.iter().enumerate() {
         if targets.list[t].kind == "INTERFACE_LIBRARY" {
@@ -250,14 +327,14 @@ pub(super) fn function_ids(
 
 /// `parts` joined by `::`.
 pub(super) fn path_name<'s>(parts: impl Iterator<Item = &'s str> + Clone) -> String {
-    let mut name = String::with_capacity(parts.clone().map(|p| p.len() + 2).sum());
+    let len: usize = parts.clone().map(|p| p.len() + 2).sum();
+    let mut name = String::with_capacity(len.saturating_sub(2));
     for (k, part) in parts.enumerate() {
         if k > 0 {
             name.push_str("::");
         }
         name.push_str(part);
     }
-    name.shrink_to_fit();
     name
 }
 
@@ -298,4 +375,63 @@ pub(super) struct Placed<'a> {
     pub(super) unit_owners: &'a [Vec<usize>],
     pub(super) ids: &'a [String],
     pub(super) targets: &'a Targets,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Source, can_cut_at, line_at, line_starts, path_name};
+    use crate::parse::At;
+    use crate::{can_cut, cut_lines};
+
+    #[test]
+    fn lines_and_cuts_are_those_of_the_list_of_lines() {
+        let texts = [
+            "",
+            "\n",
+            "\r\n",
+            "\r",
+            "a",
+            "a\nb",
+            "a\r\nb\r\n",
+            "a\r\r\nb\r",
+            "\n\n\n\n\n\n\n\n\n\n",
+            "  int f() {\n\t\tg();\r\n\n é가 {\n\u{3000}h;\n      \n} // é",
+            "\u{8a}\u{10a}\u{a0a}\u{b}\t\n0123456\n01234567\n",
+        ];
+        let mut cut = 0;
+        for text in texts {
+            let lines: Vec<&str> = text.lines().collect();
+            let source = Source {
+                text: text.into(),
+                line_starts: line_starts(text),
+                functions: 0..0,
+            };
+            let starts = &source.line_starts;
+            let found: Vec<&str> = (0..starts.len())
+                .map(|k| line_at(text, starts, k))
+                .collect();
+            assert_eq!(found, lines, "{text:?}");
+            let ats = || (0..=8).flat_map(|line| (0..14).map(move |col| At { line, col }));
+            for (start, end) in ats().flat_map(|a| ats().map(move |b| (a, b))) {
+                let want = cut_lines(&lines, start, end);
+                assert_eq!(source.cut(start, end), want, "{text:?} {start:?} {end:?}");
+                assert_eq!(
+                    can_cut_at(text, starts, start, end),
+                    can_cut(&lines, start, end),
+                    "{text:?} {start:?} {end:?}"
+                );
+                cut += usize::from(want.is_some());
+            }
+        }
+        assert!(cut > 1000, "{cut}");
+    }
+
+    #[test]
+    fn a_path_name_is_the_joined_parts_with_no_room_left() {
+        for parts in [&[][..], &["f"], &["t", "ns", "C", "f"]] {
+            let name = path_name(parts.iter().copied());
+            assert_eq!(name, parts.join("::"));
+            assert_eq!(name.capacity(), name.len());
+        }
+    }
 }

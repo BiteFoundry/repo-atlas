@@ -1,11 +1,11 @@
 use super::{Case, Input, Project, ProjectTarget, Report, Role};
 use crate::Targets;
 use crate::parse::FnKind;
-use std::collections::{HashMap, HashSet};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 
 /// The CMake File API's target with the name of each target.
 fn project_targets<'a>(project: &'a Project, targets: &Targets) -> Vec<Option<&'a ProjectTarget>> {
-    let mut by_name: HashMap<&str, &'a ProjectTarget> = HashMap::new();
+    let mut by_name: FxHashMap<&str, &'a ProjectTarget> = FxHashMap::default();
     for p in &project.targets {
         by_name.entry(p.name.as_str()).or_insert(p);
     }
@@ -34,7 +34,7 @@ fn test_owners(
 ) -> (Vec<bool>, Vec<bool>) {
     let ntargets = targets.list.len();
     let by_target = project_targets(project, targets);
-    let programs: HashSet<_> = project.ctests.iter().map(|c| &c.program).collect();
+    let programs: FxHashSet<_> = project.ctests.iter().map(|c| &c.program).collect();
     let run_by_ctest =
         |t: usize| by_target[t].is_some_and(|p| p.artifacts.iter().any(|a| programs.contains(a)));
     let installed = |t: usize| by_target[t].is_some_and(|p| p.installed);
@@ -90,13 +90,13 @@ impl Project {
 pub(super) fn find_roles(
     i: &Input,
     cases: &[Case],
-    bodies: &HashSet<usize>,
+    bodies: &FxHashSet<usize>,
     report: &mut Report,
 ) -> (Vec<Role>, Vec<bool>, Vec<bool>) {
     let m = i.merged;
     let ntargets = i.targets.list.len();
     let (has_cases, test_target, test_owner) = case_owners(i, cases);
-    let body_units: HashSet<usize> = bodies
+    let body_units: FxHashSet<usize> = bodies
         .iter()
         .flat_map(|&b| m[b].units.iter().copied())
         .collect();
@@ -136,13 +136,13 @@ pub(super) fn find_roles(
 /// ctest: a test program without framework tests is one test, from its main; a program that
 /// is not a test (installed) run by ctest is one test whose entry is its main.
 pub(super) fn ctest_cases(i: &Input, has_cases: &[bool], roles: &[Role], cases: &mut Vec<Case>) {
-    let mut mains = HashMap::new();
+    let mut mains = FxHashMap::default();
     for (k, x) in i.merged.iter().enumerate() {
         if x.def.name == "main" && x.def.scope.is_empty() && x.def.kind == FnKind::Function {
             mains.entry(i.target_of[k]).or_insert(k);
         }
     }
-    let mut made_by = HashMap::new();
+    let mut made_by = FxHashMap::default();
     for (t, p) in project_targets(i.project, i.targets)
         .into_iter()
         .enumerate()
@@ -188,7 +188,7 @@ mod tests {
             target("lib", false, &[]),
             target("app", true, &[]),
         ];
-        let by_file = HashMap::new();
+        let by_file = FxHashMap::default();
         let (from_cmake, from) = (true, "cmake");
         let targets = Targets {
             list,

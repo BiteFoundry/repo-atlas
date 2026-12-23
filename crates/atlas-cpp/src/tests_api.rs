@@ -17,9 +17,9 @@
 //! merged functions in [`crate::assemble`].
 
 use crate::{Merged, Targets};
-use atlas_model::fx::FxHashSet;
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 mod api;
 mod cases;
@@ -214,7 +214,7 @@ pub(crate) struct Found {
 struct Gathered<'a> {
     regs: Vec<&'a Reg>,
     macro_vars: Vec<&'a MacroVar>,
-    classes: HashMap<&'a str, Class>,
+    classes: FxHashMap<&'a str, Class>,
     decls: Vec<&'a Decl>,
     sigs: Vec<&'a SigCall>,
     assigns: Vec<&'a SigAssign>,
@@ -226,7 +226,7 @@ impl<'a> Gathered<'a> {
     fn gather(tus: &'a [crate::parse::Tu]) -> Self {
         let mut regs: Vec<&Reg> = Vec::new();
         let mut macro_vars: Vec<&MacroVar> = Vec::new();
-        let mut classes: HashMap<&str, Class> = HashMap::new();
+        let mut classes: FxHashMap<&str, Class> = FxHashMap::default();
         let mut decls: Vec<&Decl> = Vec::new();
         let mut sigs: Vec<&SigCall> = Vec::new();
         let mut assigns: Vec<&SigAssign> = Vec::new();
@@ -283,7 +283,7 @@ impl<'a> Gathered<'a> {
     }
 }
 
-fn merge_classes<'a>(classes: &mut HashMap<&'a str, Class>, incoming: &'a [Class]) {
+fn merge_classes<'a>(classes: &mut FxHashMap<&'a str, Class>, incoming: &'a [Class]) {
     for c in incoming {
         let e = classes.entry(c.usr.as_str()).or_insert_with(|| c.clone());
         e.exported |= c.exported;

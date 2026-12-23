@@ -1,14 +1,14 @@
 use super::{Api, Decl, Found, Gathered, Input, Lookup, Project, Role};
 use crate::Merged;
 use crate::parse::FnKind;
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::Command;
-use std::collections::HashMap;
 
 fn exported_members<'a>(
     project: &Project,
     facts: &'a Gathered,
-) -> HashMap<&'a str, (&'a str, u32)> {
-    let mut members: HashMap<&str, (&str, u32)> = HashMap::new();
+) -> FxHashMap<&'a str, (&'a str, u32)> {
+    let mut members: FxHashMap<&str, (&str, u32)> = FxHashMap::default();
     for c in facts.classes.values() {
         if c.exported && project.public(&c.file) {
             for (u, line) in &c.public {
@@ -24,7 +24,7 @@ fn exported_members<'a>(
 /// The public API: graph functions declared with C linkage in a public header, public members
 /// of exported classes in public headers, and functions marked visible or exported.
 pub(super) fn find_api(i: &Input, facts: &Gathered, roles: &[Role]) -> Vec<Api> {
-    let mut decls_of: HashMap<&str, Vec<&Decl>> = HashMap::new();
+    let mut decls_of: FxHashMap<&str, Vec<&Decl>> = FxHashMap::default();
     for d in &facts.decls {
         decls_of.entry(d.usr.as_str()).or_default().push(d);
     }
@@ -136,7 +136,7 @@ impl Found {
         summary: &dyn Fn(usize) -> Option<String>,
     ) -> Vec<Command> {
         let mut out: Vec<Command> = Vec::new();
-        let mut count: HashMap<String, usize> = HashMap::new();
+        let mut count: FxHashMap<String, usize> = FxHashMap::default();
         for a in &self.api {
             *count.entry(format!("{} {}", a.verb, a.label)).or_default() += 1;
         }

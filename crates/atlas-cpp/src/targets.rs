@@ -1,7 +1,8 @@
 use crate::compdb;
 use crate::parse::{Scope, Unit};
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::CompileConfig;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How the targets were found.
 pub(super) struct Targets {
@@ -10,14 +11,14 @@ pub(super) struct Targets {
     /// for the report: `cmake`, `cmake-configure` or `folders`
     pub(super) from: &'static str,
     /// Relative source path → compiling targets, in display preference order.
-    pub(super) by_file: HashMap<String, Vec<usize>>,
+    pub(super) by_file: FxHashMap<String, Vec<usize>>,
 }
 
 impl Targets {
     pub(super) fn from_cmake(mut list: Vec<compdb::Target>, scope: &Scope) -> Self {
         // Interface sources are usage requirements. Their consumers own the compiled definitions.
         list.sort_by_key(|t| t.kind == "INTERFACE_LIBRARY");
-        let mut by_file = HashMap::new();
+        let mut by_file = FxHashMap::default();
         for (i, t) in list
             .iter()
             .enumerate()
@@ -54,7 +55,7 @@ impl Targets {
             list,
             from_cmake: false,
             from: "folders",
-            by_file: HashMap::new(),
+            by_file: FxHashMap::default(),
         }
     }
 
@@ -83,7 +84,7 @@ impl Targets {
         if !self.from_cmake {
             return Vec::new();
         }
-        let by_id: HashMap<&str, usize> = (self.list.iter().enumerate())
+        let by_id: FxHashMap<&str, usize> = (self.list.iter().enumerate())
             .filter(|(_, t)| !t.id.is_empty())
             .map(|(i, t)| (t.id.as_str(), i))
             .collect();
@@ -197,8 +198,8 @@ fn target_and_standards(unit: &Unit, stds: &mut BTreeSet<String>) -> Option<Stri
 }
 
 /// Macro definitions active in a unit's normalized clang arguments (`-D`/`-U` in order).
-pub(super) fn active_defines(args: &[String]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+pub(super) fn active_defines(args: &[String]) -> FxHashMap<String, String> {
+    let mut out = FxHashMap::default();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         if let Some(rest) = a.strip_prefix("-D") {
