@@ -3,17 +3,18 @@ use super::calls::overload_set;
 use super::dependent::{TYPE_DEPTH, is_const_object, is_type_param};
 use super::{
     ParamTypeSource, TemplateForward, TemplateInfo, TemplateMemberCall, Walker, class_of,
-    member_name, origin,
+    first_child, member_name, origin,
 };
 use crate::sfinae;
 use clang::{Entity, EntityKind, EntityVisitResult};
+use std::rc::Rc;
 
 impl<'tu> Walker<'_, 'tu> {
     /// Collects and caches type-parameter receiver member calls and template forwarding calls in
     /// template definition `def`.
-    pub(super) fn template_info(&mut self, def: Entity<'tu>, usr: &str) -> TemplateInfo<'tu> {
+    pub(super) fn template_info(&mut self, def: Entity<'tu>, usr: &str) -> Rc<TemplateInfo<'tu>> {
         if let Some(cached) = self.template_infos.get(usr) {
-            return cached.clone();
+            return Rc::clone(cached);
         }
         let fn_tps = type_parameter_names(def);
         let cls_tps = def
@@ -68,7 +69,9 @@ impl<'tu> Walker<'_, 'tu> {
         for c in call_exprs {
             self.template_call(c, usr, &parms, &lookup_tp, &mut info);
         }
-        self.template_infos.insert(usr.to_string(), info.clone());
+        let info = Rc::new(info);
+        self.template_infos
+            .insert(usr.to_string(), Rc::clone(&info));
         info
     }
 
@@ -80,7 +83,7 @@ impl<'tu> Walker<'_, 'tu> {
         lookup_tp: &impl Fn(&str) -> Option<ParamTypeSource>,
         info: &mut TemplateInfo<'tu>,
     ) {
-        let callee = c.get_children().into_iter().next();
+        let callee = first_child(&c);
         let nargs = call_nargs(&c, callee.as_ref());
         // A callable parameter called (`f(x)`): its class's call operator.
         if let Some(p) = c.get_reference() {
@@ -275,7 +278,7 @@ fn base_param_index(base: &Entity, parms: &[Entity]) -> Option<usize> {
         ) {
             break;
         }
-        match cur.get_children().into_iter().next() {
+        match first_child(&cur) {
             Some(next) => cur = next,
             None => break,
         }
@@ -306,7 +309,7 @@ fn base_is_ref_or_ptr(base: &Entity, t: clang::Type) -> bool {
         ) {
             break;
         }
-        match cur.get_children().into_iter().next() {
+        match first_child(&cur) {
             Some(next) => cur = next,
             None => break,
         }

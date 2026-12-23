@@ -1,8 +1,9 @@
 use super::decls::has_body;
 use super::dependent::TYPE_DEPTH;
 use super::{At, ImplicitDtor, Walker, at_of, class_of, function_body, is_class, origin};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use clang::{Entity, EntityKind, EntityVisitResult, StorageClass};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 impl<'tu> Walker<'_, 'tu> {
     /// Collects implicit scope-exit destructors for automatic-storage local objects (and by-value
@@ -26,7 +27,8 @@ impl<'tu> Walker<'_, 'tu> {
         // objects handed to a smart pointer's deleter, their exact class known
         let mut handed = Vec::new();
         // handles `return` gives the caller, prvalues, and each node with its parent
-        let (mut returned, mut prvalues, mut nodes) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut returned, mut prvalues) = (Vec::new(), Vec::new());
+        let mut nodes = std::mem::take(&mut self.cache.nodes);
         body.visit_children(|c, parent| {
             nodes.push((c, parent));
             if is_automatic_var(&c) {
@@ -51,12 +53,14 @@ impl<'tu> Walker<'_, 'tu> {
             .map(|(t, c)| (self.owned_class(t), c))
             .filter(|(classes, _)| !classes.is_empty())
             .collect();
-        let mut parents = HashMap::new();
+        let mut parents = FxHashMap::default();
         if !prvalues.is_empty() {
-            for (c, parent) in nodes.into_iter().filter(|(c, p)| c != p) {
+            for (c, parent) in nodes.drain(..).filter(|(c, p)| c != p) {
                 parents.entry(c).or_insert(parent);
             }
         }
+        nodes.clear();
+        self.cache.nodes = nodes;
         let temporaries = prvalues
             .into_iter()
             .filter(|&(_, c)| temporary(c, &parents))
@@ -200,7 +204,7 @@ impl<'tu> Walker<'_, 'tu> {
         &mut self,
         mut stack: Vec<Entity<'tu>>,
     ) -> (Vec<(Entity<'tu>, String)>, Vec<Entity<'tu>>) {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let (mut found, mut handles) = (Vec::new(), Vec::new());
         while let Some(owner) = stack.pop() {
             if !seen.insert(owner) {
@@ -512,7 +516,7 @@ fn returned_var(ret: Entity) -> Option<Entity> {
 /// Whether the object a class prvalue `e` makes is a temporary of this function: it does not go
 /// on to initialize a variable (one bound by reference keeps it to the scope's end), a by-value
 /// formal, a returned or thrown value, a heap object, or a member.
-fn temporary<'tu>(e: Entity<'tu>, parents: &HashMap<Entity<'tu>, Entity<'tu>>) -> bool {
+fn temporary<'tu>(e: Entity<'tu>, parents: &FxHashMap<Entity<'tu>, Entity<'tu>>) -> bool {
     let mut child = e;
     let mut seen = HashSet::new();
     while seen.insert(child)

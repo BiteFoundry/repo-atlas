@@ -1,56 +1,74 @@
 use super::*;
+use crate::parse::{childless, first_child};
 
 impl Collect<'_> {
     pub(super) fn walk(&mut self, e: Entity) {
+        self.walk_node(e, &mut Vec::new());
+    }
+
+    /// One node, then what is under it. `buf` ends with the children of the nodes being read,
+    /// the innermost's last: a node adds its own and takes them off again.
+    fn walk_node<'tu>(&mut self, e: Entity<'tu>, buf: &mut Vec<Entity<'tu>>) {
         let kind = e.get_kind();
+        let base = buf.len();
         match kind {
-            EntityKind::LambdaExpr => self.walk_lambda(e),
+            k if childless(k) => {}
+            EntityKind::LambdaExpr => self.walk_lambda(e, buf),
             EntityKind::VarDecl => self.var(e, None),
-            EntityKind::DeclStmt => self.walk_children(&e.get_children()),
-            EntityKind::CallExpr => self.walk_call(e),
-            EntityKind::ForRangeStmt => self.walk_range(e),
+            EntityKind::CallExpr => self.walk_call(e, buf),
+            EntityKind::ForRangeStmt => self.walk_range(e, buf),
             EntityKind::UnexposedDecl
             | EntityKind::ReturnStmt
             | EntityKind::TypeAliasDecl
             | EntityKind::TypedefDecl
-            | EntityKind::ParmDecl => {
-                let kids = e.get_children();
+            | EntityKind::ParmDecl
+            | EntityKind::BinaryOperator => {
+                push_children(e, buf);
+                let kids = &buf[base..];
                 match kind {
-                    EntityKind::UnexposedDecl => self.structured_binding(&kids),
-                    EntityKind::ReturnStmt => self.return_value(&kids),
-                    _ => self.nttp(&kids),
+                    EntityKind::UnexposedDecl => self.structured_binding(kids),
+                    EntityKind::ReturnStmt => self.return_value(kids),
+                    EntityKind::BinaryOperator => {
+                        if let [l, r, ..] = *kids
+                            && binop_kids(&e, kids).as_deref() == Some("=")
+                        {
+                            self.assign(l, r);
+                        }
+                    }
+                    _ => self.nttp(kids),
                 }
-                self.walk_children(&kids);
+                self.walk_children(base, base, buf);
             }
-            EntityKind::BinaryOperator if binop(&e).as_deref() == Some("=") => {
-                let kids = e.get_children();
-                if let (Some(l), Some(r)) = (kids.first(), kids.get(1)) {
-                    self.assign(*l, *r);
-                }
-                self.walk_children(&kids);
-            }
-            _ => self.visit_children(e),
+            _ => self.visit_children(e, kind, buf),
         }
     }
 
-    fn walk_lambda(&mut self, e: Entity) {
+    fn walk_lambda<'tu>(&mut self, e: Entity<'tu>, buf: &mut Vec<Entity<'tu>>) {
         if let Some(fs) = self.fs.as_mut() {
             fs.lambda += 1;
         }
-        self.walk_children(&e.get_children());
+        self.visit_children(e, EntityKind::LambdaExpr, buf);
         if let Some(fs) = self.fs.as_mut() {
             fs.lambda -= 1;
         }
     }
 
-    fn walk_children(&mut self, kids: &[Entity]) {
-        for &c in kids {
-            self.walk(c);
+    /// Walks the nodes of `buf` from `from` on, then takes off those from `base` on.
+    fn walk_children<'tu>(&mut self, from: usize, base: usize, buf: &mut Vec<Entity<'tu>>) {
+        for i in from..buf.len() {
+            let c = buf[i];
+            self.walk_node(c, buf);
         }
+        buf.truncate(base);
     }
 
-    fn visit_children(&mut self, e: Entity) {
-        match e.get_kind() {
+    fn visit_children<'tu>(
+        &mut self,
+        e: Entity<'tu>,
+        kind: EntityKind,
+        buf: &mut Vec<Entity<'tu>>,
+    ) {
+        match kind {
             EntityKind::DeclRefExpr => {
                 if let Some(r) = e
                     .get_reference()
@@ -70,47 +88,47 @@ impl Collect<'_> {
             _ => {}
         }
         e.visit_children(|c, _| {
-            self.walk(c);
+            self.walk_node(c, buf);
             EntityVisitResult::Continue
         });
     }
 
-    fn walk_call(&mut self, e: Entity) {
+    fn walk_call<'tu>(&mut self, e: Entity<'tu>, buf: &mut Vec<Entity<'tu>>) {
         self.call(e);
-        let kids = e.get_children();
-        self.nttp(&kids);
-        if let Some(first) = kids.first().copied().map(strip)
-            && first.get_kind() == EntityKind::DeclRefExpr
-            && first
-                .get_reference()
-                .is_some_and(|r| r.get_kind() == EntityKind::FunctionDecl)
-            && first.get_reference() == e.get_reference()
-        {
-            self.walk_children(&kids[1..]);
-        } else {
-            self.walk_children(&kids);
-        }
+        let base = buf.len();
+        push_children(e, buf);
+        let kids = &buf[base..];
+        self.nttp(kids);
+        // the function called by its name is not one whose address is taken
+        let named = kids.first().copied().map(strip).is_some_and(|first| {
+            first.get_kind() == EntityKind::DeclRefExpr
+                && first.get_reference().is_some_and(|r| {
+                    r.get_kind() == EntityKind::FunctionDecl && Some(r) == e.get_reference()
+                })
+        });
+        self.walk_children(base + usize::from(named), base, buf);
     }
 
-    fn walk_range(&mut self, e: Entity) {
-        let kids = e.get_children();
-        if let (Some(v), Some(range)) = (kids.first(), kids.get(1))
+    fn walk_range<'tu>(&mut self, e: Entity<'tu>, buf: &mut Vec<Entity<'tu>>) {
+        let base = buf.len();
+        push_children(e, buf);
+        let mut from = base;
+        if let [v, range, ..] = buf[base..]
             && v.get_kind() == EntityKind::VarDecl
         {
-            let key = format!("v:{}", usr_of(v));
+            let key = format!("v:{}", usr_of(&v));
             if v.get_type().is_some_and(|t| fnish(t, 0)) {
-                let from = self.eval(*range);
+                let from = self.eval(range);
                 self.flow(key.clone(), from, None, None);
             }
-            if let Some(x) = self.container_name(*range)
+            if let Some(x) = self.container_name(range)
                 && let Some(fs) = self.fs.as_mut()
             {
                 fs.elem_of.insert(key, x);
             }
-            self.walk_children(&kids[1..]);
-        } else {
-            self.walk_children(&kids);
+            from += 1;
         }
+        self.walk_children(from, base, buf);
     }
 
     // `auto [a, b] = f();`: element k of the pair or tuple into binding k
@@ -209,20 +227,12 @@ impl Collect<'_> {
         // a store into a queue: `q[i] = x`, `slot->fn = x` with `slot = &q[i]`
 
         let target = match l.get_kind() {
-            EntityKind::ArraySubscriptExpr => l
-                .get_children()
-                .first()
-                .copied()
-                .and_then(|b| self.queue_of(b)),
+            EntityKind::ArraySubscriptExpr => first_child(&l).and_then(|b| self.queue_of(b)),
             EntityKind::MemberRefExpr => {
                 let base = l.get_children().into_iter().find(is_expr).map(strip);
                 base.and_then(|b| {
                     if b.get_kind() == EntityKind::ArraySubscriptExpr {
-                        return b
-                            .get_children()
-                            .first()
-                            .copied()
-                            .and_then(|x| self.queue_of(x));
+                        return first_child(&b).and_then(|x| self.queue_of(x));
                     }
                     let r = b.get_reference()?;
                     let key = format!("v:{}", usr_of(&r));
@@ -258,4 +268,11 @@ impl Collect<'_> {
             fs.q.returns = true;
         }
     }
+}
+
+fn push_children<'tu>(e: Entity<'tu>, buf: &mut Vec<Entity<'tu>>) {
+    e.visit_children(|c, _| {
+        buf.push(c);
+        EntityVisitResult::Continue
+    });
 }

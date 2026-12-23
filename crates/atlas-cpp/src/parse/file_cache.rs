@@ -69,6 +69,8 @@ pub(crate) struct TuCache<'tu> {
     std_classes: FxHashMap<Entity<'tu>, Option<String>>,
     /// a class type's declaration → [`super::dtors`]'s `owned_class` of the type
     pub(super) owned: FxHashMap<Entity<'tu>, Vec<Entity<'tu>>>,
+    /// [`super::dtors`]'s buffer of a body's nodes, each with its parent; empty between bodies
+    pub(super) nodes: Vec<(Entity<'tu>, Entity<'tu>)>,
 }
 
 impl<'tu> TuCache<'tu> {
