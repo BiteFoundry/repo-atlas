@@ -28,6 +28,7 @@ mod macro_plan;
 mod measure;
 pub mod p4;
 pub mod patch;
+pub mod prepare;
 mod ratchet;
 mod report;
 pub mod sandbox;
