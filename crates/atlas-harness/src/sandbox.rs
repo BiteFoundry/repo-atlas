@@ -110,6 +110,30 @@ pub struct RunOutput {
     pub timed_out: bool,
 }
 
+pub const OUTPUT_TAIL_CHARS: usize = 4000;
+
+/// The exit code and the end of the output. stderr takes the budget first, stdout what is left.
+pub fn format_output_tail(out: &RunOutput) -> String {
+    let mut text = format!("exit={:?}", out.exit_code);
+    let mut budget = OUTPUT_TAIL_CHARS;
+    for (name, bytes) in [("stderr", &out.stderr), ("stdout", &out.stdout)] {
+        let all = String::from_utf8_lossy(bytes);
+        let all = all.trim_end();
+        if all.is_empty() {
+            continue;
+        }
+        let skipped = all.chars().count().saturating_sub(budget);
+        budget = budget.saturating_sub(all.chars().count());
+        let from = all
+            .char_indices()
+            .nth(skipped)
+            .map_or(all.len(), |(i, _)| i);
+        let cut = if skipped > 0 { "...(truncated)\n" } else { "" };
+        text.push_str(&format!("\n{name}:\n{cut}{}", &all[from..]));
+    }
+    text
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxError {
@@ -152,6 +176,29 @@ impl SandboxError {
                 "Check mount permissions and remove p4 from the sandbox tool paths.",
             )
         }
+    }
+
+    fn executable(
+        stage: &Stage,
+        path: &Path,
+        code: &'static str,
+        reason: &'static str,
+        fix: &'static str,
+    ) -> Self {
+        Self {
+            path: Some(path.display().to_string()),
+            ..Self::new(stage, code, reason, fix)
+        }
+    }
+
+    fn unmounted(stage: &Stage, path: &Path) -> Self {
+        Self::executable(
+            stage,
+            path,
+            "sandbox_executable_unreachable",
+            "Executable symlink target is not mounted inside the sandbox",
+            "Add the target parent directory to [execution.stage.<stage>].ro_paths or use a mounted path.",
+        )
     }
 
     fn protected(stage: &Stage, path: &Path, rule: &'static str) -> Self {
@@ -200,6 +247,7 @@ const SYSTEM: &[&str] = &[
     "/etc/ld.so.conf",
     "/etc/ld.so.conf.d",
     "/etc/ssl",
+    "/etc/pki",
     "/etc/ca-certificates",
     "/etc/resolv.conf",
     "/etc/hosts",
@@ -525,6 +573,34 @@ fn sandbox_home(execution: &Execution, inv: &Invocation) -> Option<PathBuf> {
         && home != Path::new("/home")
         && !SYSTEM.iter().any(|s| Path::new(s).starts_with(&home)))
     .then_some(home)
+}
+
+fn build_root(execution: &Execution, inv: &Invocation) -> Root {
+    let mut root = Root {
+        system: SYSTEM
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect(),
+        home: sandbox_home(execution, inv),
+        readonly: execution.ro_paths.clone(),
+        network: false,
+    };
+    if let Some(policy) = inv.stage.policy(execution) {
+        root.readonly.extend_from_slice(&policy.ro_paths);
+        root.network = policy.network;
+    }
+    root
+}
+
+/// The one PATH the command runs with. The first place that sets it wins.
+fn effective_path(execution: &Execution, inv: &Invocation) -> OsString {
+    inv.env
+        .get("PATH")
+        .or_else(|| execution.env.get("PATH"))
+        .map(OsString::from)
+        .or_else(|| env::var_os("PATH"))
+        .unwrap_or_default()
 }
 
 fn build_bwrap_args(inv: &Invocation, root: &Root, masks: &[PathBuf]) -> Result<Vec<OsString>> {
@@ -853,6 +929,187 @@ fn resolve_in_sandbox(
     }
 }
 
+/// Whether `exe` lies outside every mount of the invocation, so that it needs a bind of its own.
+pub(crate) fn needs_auto_bind(execution: &Execution, inv: &Invocation, exe: &Path) -> Result<bool> {
+    let root = build_root(execution, inv);
+    let table = MountTable::new(&root, inv)?;
+    Ok(!matches!(table.lookup(exe), SandboxPathKind::HostBacked(_)))
+}
+
+#[allow(
+    dead_code,
+    reason = "check_execution in workspace.rs calls it in Wave 2"
+)]
+pub(crate) fn preview_cwd_is_dir(execution: &Execution, inv: &Invocation) -> Result<bool> {
+    let root = build_root(execution, inv);
+    let table = MountTable::new(&root, inv)?;
+    let cwd = resolve_in_sandbox(Path::new("/"), &inv.cwd, &table)?;
+    Ok(matches!(cwd, ResolvedInSandbox::Directory(_)))
+}
+
+fn is_bare_name(program: &Path) -> bool {
+    program.file_name() == Some(program.as_os_str())
+}
+
+/// Resolves a program as execvp does: a bare name on `path`, anything else from the cwd.
+fn resolve_program(
+    program: &Path,
+    path: &OsStr,
+    inv: &Invocation,
+    table: &MountTable<'_>,
+) -> Result<ResolvedInSandbox> {
+    use ResolvedInSandbox::*;
+    if !is_bare_name(program) {
+        return resolve_in_sandbox(&inv.cwd, program, table);
+    }
+    // execvp also goes on after a PATH entry it cannot search.
+    Ok(env::split_paths(path)
+        .filter_map(|dir| resolve_in_sandbox(&inv.cwd, &dir.join(program), table).ok())
+        .find(|r| matches!(r, RegularFile { executable, .. } if *executable))
+        .unwrap_or_else(|| Unreachable(program.to_owned())))
+}
+
+/// The command in the arguments of an env shebang. None when quoting or a new PATH decides it.
+fn env_command(args: &str) -> Option<&str> {
+    let mut words = args.split_ascii_whitespace();
+    while let Some(word) = words.next() {
+        match word.strip_prefix("-S").unwrap_or(word) {
+            "-u" | "--unset" | "-C" | "--chdir" => {
+                words.next();
+            }
+            w if w.starts_with("PATH=") || w.contains(['"', '\'', '\\', '$']) => return None,
+            w if w.is_empty() || w.starts_with('-') || w.contains('=') => {}
+            w => return Some(w),
+        }
+    }
+    None
+}
+
+/// The interpreter a script names and, for env, the command env starts. None for a binary.
+fn shebang(script: &Path) -> Option<(String, Option<String>)> {
+    let mut head = Vec::new();
+    let file = fs::File::open(script).ok()?;
+    file.take(256).read_to_end(&mut head).ok()?;
+    let line = head.strip_prefix(b"#!")?.split(|b| *b == b'\n').next()?;
+    let line = std::str::from_utf8(line).ok()?.trim();
+    let (interpreter, args) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let command = if interpreter.rsplit('/').next() == Some("env") {
+        env_command(args)
+    } else {
+        None
+    };
+    (!interpreter.is_empty()).then(|| (interpreter.into(), command.map(String::from)))
+}
+
+pub struct SandboxExecCheck {
+    /// The executable lies outside every mount and passed the checks for a bind of its own.
+    pub needs_auto_bind: bool,
+    pub resolved_sandbox_path: PathBuf,
+}
+
+/// Checks that the sandbox of `inv` can start `exe` and the interpreter its `#!` line names.
+/// Only `SandboxError.path` may name a path: --redact leaves `reason` and `fix` as they are.
+pub fn verify_executable_in_sandbox(
+    execution: &Execution,
+    ctx: &ProtectedContext,
+    inv: &Invocation,
+    exe: &Path,
+) -> Result<SandboxExecCheck, SandboxError> {
+    use ResolvedInSandbox::*;
+    let stage = &inv.stage;
+    let not_found = |path: &Path| {
+        SandboxError::executable(
+            stage,
+            path,
+            "sandbox_executable_not_found",
+            "Executable not found on sandbox PATH",
+            "Install the command in a mounted directory or configure stage ro_paths.",
+        )
+    };
+    let not_executable = |path: &Path| {
+        SandboxError::executable(
+            stage,
+            path,
+            "sandbox_executable_not_executable",
+            "Path inside sandbox is not an executable regular file",
+            "Set execute permission or point to an executable file.",
+        )
+    };
+    let typed = |err: anyhow::Error| {
+        err.downcast().unwrap_or_else(|_| {
+            SandboxError::executable(
+                stage,
+                exe,
+                "sandbox_executable_unreachable",
+                "Cannot inspect the executable inside the sandbox",
+                "Check the mounts and their permissions.",
+            )
+        })
+    };
+    let root = build_root(execution, inv);
+    let table = MountTable::new(&root, inv).map_err(typed)?;
+    let path = effective_path(execution, inv);
+    let target = inv.cwd.join(exe);
+    let (needs_auto_bind, resolved_sandbox_path, host_path) =
+        match resolve_program(exe, &path, inv, &table).map_err(typed)? {
+            RegularFile {
+                sandbox_path,
+                host_path,
+                executable: true,
+            } => (false, sandbox_path, host_path),
+            _ if is_bare_name(exe) => return Err(not_found(exe)),
+            // bwrap follows the links of a bind source on the host.
+            _ if needs_auto_bind(execution, inv, &target).map_err(typed)? => {
+                if !target.exists() {
+                    return Err(not_found(&target));
+                }
+                if !executable(&target) {
+                    return Err(not_executable(&target));
+                }
+                let protected = protected_paths(execution, ctx);
+                validate_path_against_protected(stage, &target, &protected, true)
+                    .and_then(|()| scan_ro(stage, std::slice::from_ref(&target), &protected))
+                    .map_err(|e| SandboxError {
+                        reason: "Executable overlaps a protected path".into(),
+                        fix: "Move the executable out of the protected path.".into(),
+                        ..e
+                    })?;
+                (true, target.clone(), target)
+            }
+            Unreachable(missing) => return Err(SandboxError::unmounted(stage, &missing)),
+            _ => return Err(not_executable(&target)),
+        };
+    if let Some((interpreter, command)) = shebang(&host_path) {
+        let reachable = |program: &str, found: Result<ResolvedInSandbox>| {
+            let missing = match found.map_err(typed)? {
+                RegularFile {
+                    executable: true, ..
+                } => return Ok(()),
+                Unreachable(missing) => missing,
+                _ => program.into(),
+            };
+            Err(SandboxError::executable(
+                stage,
+                &missing,
+                "sandbox_interpreter_unreachable",
+                "Script interpreter is not accessible inside the sandbox",
+                "Add the interpreter directory to [execution.stage.<stage>].ro_paths or use a mounted interpreter.",
+            ))
+        };
+        // The kernel does not search PATH for the interpreter itself.
+        let found = resolve_in_sandbox(&inv.cwd, Path::new(&interpreter), &table);
+        reachable(&interpreter, found)?;
+        if let Some(command) = command {
+            let found = resolve_program(Path::new(&command), &path, inv, &table);
+            reachable(&command, found)?;
+        }
+    }
+    Ok(SandboxExecCheck {
+        needs_auto_bind,
+        resolved_sandbox_path,
+    })
+}
+
 fn plan_p4_masks(inv: &Invocation, root: &Root, candidates: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let table = MountTable::new(root, inv)?;
     let mut masks = BTreeSet::new();
@@ -880,30 +1137,14 @@ fn plan_p4_masks(inv: &Invocation, root: &Root, candidates: &[PathBuf]) -> Resul
     Ok(masks.into_iter().collect())
 }
 
-fn bwrap(
-    execution: &Execution,
-    ctx: &ProtectedContext,
-    inv: &Invocation,
-    path: &OsStr,
-) -> Result<Command> {
+fn bwrap(execution: &Execution, ctx: &ProtectedContext, inv: &Invocation) -> Result<Command> {
     ensure!(cfg!(target_os = "linux"), "bwrap requires Linux");
     let protected = protected_paths(execution, ctx);
     let mut exposed_p4 = check_ro(&inv.stage, &execution.ro_paths, &protected, false)?;
-    let mut root = Root {
-        system: SYSTEM
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| p.exists())
-            .collect(),
-        home: sandbox_home(execution, inv),
-        readonly: execution.ro_paths.clone(),
-        network: false,
-    };
     if let Some(policy) = inv.stage.policy(execution) {
         exposed_p4.extend(check_ro(&inv.stage, &policy.ro_paths, &protected, true)?);
-        root.readonly.extend_from_slice(&policy.ro_paths);
-        root.network = policy.network;
     }
+    let root = build_root(execution, inv);
     for m in &inv.mounts {
         if m.target.starts_with("/atlas") || m.target.starts_with("/bench") {
             ensure!(
@@ -935,12 +1176,17 @@ fn bwrap(
         }
     }
     let host_path = env::var_os("PATH").unwrap_or_default();
-    let candidates: Vec<_> = env::split_paths(path)
+    let candidates: Vec<_> = env::split_paths(&effective_path(execution, inv))
         .chain(env::split_paths(&host_path))
         .map(|dir| dir.join("p4"))
         .chain(exposed_p4)
         .collect();
     let masks = plan_p4_masks(inv, &root, &candidates)?;
+    let check = verify_executable_in_sandbox(execution, ctx, inv, Path::new(&inv.argv[0]))?;
+    // The mounts are final here, so nothing binds it any more.
+    if check.needs_auto_bind {
+        return Err(SandboxError::unmounted(&inv.stage, &check.resolved_sandbox_path).into());
+    }
     // Resolve the launcher before applying the sandbox's PATH override.
     let launcher = env::split_paths(&host_path)
         .map(|d| d.join("bwrap"))
@@ -1061,16 +1307,7 @@ pub fn run_with_context(
     ensure!(!inv.argv.is_empty(), "empty sandbox invocation");
     let mut cmd = match execution.sandbox {
         Sandbox::Custom => custom(execution, inv)?,
-        Sandbox::Bwrap => {
-            let path = inv
-                .env
-                .get("PATH")
-                .or_else(|| execution.env.get("PATH"))
-                .map(OsString::from)
-                .or_else(|| env::var_os("PATH"))
-                .unwrap_or_default();
-            bwrap(execution, ctx, inv, &path)?
-        }
+        Sandbox::Bwrap => bwrap(execution, ctx, inv)?,
     };
     environment(&mut cmd, execution, inv);
     #[cfg(unix)]
@@ -1746,6 +1983,171 @@ mod tests {
                 .success()
         );
         Ok(())
+    }
+
+    #[test]
+    fn executables_and_interpreters_resolve_inside_the_sandbox() -> Result<()> {
+        let f = Fixture::new("exec-check")?;
+        let run = f.tool("tools/run")?;
+        f.tool("tools/env")?;
+        f.tool("tools/sh")?;
+        let outside = f.tool("outside/run")?;
+        let guarded = f.tool("repo/run")?;
+        fs::write(&outside, "#!/tools/sh\n")?;
+        let exec = Execution::default();
+        let ctx = ProtectedContext {
+            original: f.0.join("repo"),
+            ..Default::default()
+        };
+        let mut inv = invocation(&["run"]);
+        inv.cwd = "/tools".into();
+        inv.mounts = vec![f.bind("tools", "/tools")];
+        inv.env.insert("PATH".into(), "/tools".into());
+        let check = |exe: &Path| verify_executable_in_sandbox(&exec, &ctx, &inv, exe);
+        let error = |exe: &Path| {
+            let err = check(exe).err().unwrap();
+            for text in [&err.reason, &err.fix] {
+                assert!(
+                    !text.contains("/tools") && !text.contains("exec-check"),
+                    "{text}"
+                );
+            }
+            (err.code, err.path.unwrap())
+        };
+        // A binary, CRLF, padding, env options and what only env itself can decide.
+        for head in [
+            "\u{7f}ELF",
+            "#!/tools/sh",
+            "#! \t/tools/sh\t-e\r\n",
+            "#!/tools/env sh\n",
+            "#!/tools/env -S -i -u HOME A=b sh -e\n",
+            "#!/tools/env -Ssh -e\n",
+            "#!/tools/env -S PATH=/x gone\n",
+            "#!/tools/env -S \"gone\"\n",
+        ] {
+            fs::write(&run, head)?;
+            for exe in ["run", "./run", "/tools/run", "/tmp/../tools/run"] {
+                let ok = check(Path::new(exe)).map_err(|e| anyhow::anyhow!("{head:?} {e}"))?;
+                assert!(!ok.needs_auto_bind, "{exe}");
+                assert_eq!(ok.resolved_sandbox_path, Path::new("/tools/run"));
+            }
+        }
+        for (head, path) in [
+            ("#!/opt/py\n", "/opt"),
+            ("#!/tools/gone -x\n", "/tools/gone"),
+            ("#!/tools\n", "/tools"),
+            ("#!/tools/env gone\n", "gone"),
+            ("#!/tools/env -S -i A=b gone sh\n", "gone"),
+            ("#!/tools/env /tools/gone\n", "/tools/gone"),
+        ] {
+            fs::write(&run, head)?;
+            let (code, at) = error(Path::new("run"));
+            assert_eq!(code, "sandbox_interpreter_unreachable", "{head}");
+            assert_eq!(Path::new(&at), Path::new(path), "{head}");
+        }
+        for (exe, code) in [
+            (Path::new("gone"), "sandbox_executable_not_found"),
+            (Path::new("/tools/gone"), "sandbox_executable_unreachable"),
+            (Path::new("/tools"), "sandbox_executable_not_executable"),
+            (&f.0.join("gone"), "sandbox_executable_not_found"),
+            (&f.0, "sandbox_executable_not_executable"),
+            (&guarded, "sandbox_ro_path_protected"),
+        ] {
+            let (found, at) = error(exe);
+            assert_eq!((found, Path::new(&at)), (code, exe));
+        }
+        let ok = check(&outside)?;
+        assert!(ok.needs_auto_bind);
+        assert_eq!(ok.resolved_sandbox_path, outside);
+        fs::write(&outside, "#!/opt/py\n")?;
+        assert_eq!(error(&outside).0, "sandbox_interpreter_unreachable");
+        assert!(needs_auto_bind(&exec, &inv, &outside)?);
+        assert!(!needs_auto_bind(&exec, &inv, Path::new("/tools/run"))?);
+        for (cwd, want) in [("/tools", true), ("/tools/run", false), ("/gone", false)] {
+            inv.cwd = cwd.into();
+            assert_eq!(preview_cwd_is_dir(&exec, &inv)?, want, "{cwd}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_links_follow_the_sandbox_inside_a_mount_and_the_host_outside() -> Result<()> {
+        let f = Fixture::new("exec-links")?;
+        fs::write(f.tool("outside/run")?, "#!/tools/sh\n")?;
+        f.tool("tools/sh")?;
+        f.link("tools/leaves", "/outside/run")?;
+        f.link("tools/stays", "sh")?;
+        f.link("single", "outside/run")?;
+        fs::write(f.0.join("tools/plain"), "")?;
+        let mut inv = invocation(&["run"]);
+        inv.cwd = "/tools".into();
+        inv.mounts = vec![f.bind("tools", "/tools"), f.bind("single", "/bound/run")];
+        let check = |exe: &Path| {
+            verify_executable_in_sandbox(
+                &Execution::default(),
+                &ProtectedContext::default(),
+                &inv,
+                exe,
+            )
+        };
+        let err = check(Path::new("/tools/leaves")).err().unwrap();
+        assert_eq!(err.code, "sandbox_executable_unreachable");
+        assert_eq!(err.path.as_deref(), Some("/outside"));
+        let err = check(Path::new("/tools/plain")).err().unwrap();
+        assert_eq!(err.code, "sandbox_executable_not_executable");
+        assert_eq!(
+            check(Path::new("./stays"))?.resolved_sandbox_path,
+            Path::new("/tools/sh")
+        );
+        for (exe, bind) in [
+            (Path::new("/bin/sh"), false),
+            (Path::new("/bound/run"), false),
+            (&f.0.join("single"), true),
+        ] {
+            assert_eq!(check(exe)?.needs_auto_bind, bind);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_checks_the_program_against_the_final_mounts() -> Result<()> {
+        let f = Fixture::new("exec-final")?;
+        let tool = f.tool("run")?;
+        for (exe, code) in [
+            (tool.to_str().unwrap(), "sandbox_executable_unreachable"),
+            ("atlas-no-such-tool", "sandbox_executable_not_found"),
+        ] {
+            let mut inv = invocation(&[exe]);
+            inv.env.insert("PATH".into(), "/usr/bin".into());
+            let err = run(&Execution::default(), &inv).unwrap_err();
+            assert_eq!(err.downcast_ref::<SandboxError>().unwrap().code, code);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn output_tail_gives_stderr_the_budget_first() {
+        let tail = |stderr: &str, stdout: &str| {
+            format_output_tail(&RunOutput {
+                exit_code: Some(3),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                timed_out: false,
+            })
+        };
+        assert_eq!(tail("", ""), "exit=Some(3)");
+        assert_eq!(tail("e\n", "o"), "exit=Some(3)\nstderr:\ne\nstdout:\no");
+        let long = "한".repeat(OUTPUT_TAIL_CHARS - 1);
+        assert_eq!(
+            tail(&long, "abc"),
+            format!("exit=Some(3)\nstderr:\n{long}\nstdout:\n...(truncated)\nc")
+        );
+        assert_eq!(
+            tail(&format!("x한{long}"), "abc"),
+            format!("exit=Some(3)\nstderr:\n...(truncated)\n한{long}\nstdout:\n...(truncated)\n")
+        );
     }
 
     fn custom_execution() -> Execution {
