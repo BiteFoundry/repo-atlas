@@ -444,9 +444,11 @@ impl<'tu> Walker<'_, 'tu> {
                     dynamic,
                     inferred: true,
                     at,
-                    recv_slot: class.filter(|_| dynamic).map(|class| Receiver {
-                        origin: crate::poly::Origin::Top,
-                        recv_class: class.get_usr().map(|u| u.0),
+                    recv_slot: class.filter(|_| dynamic).map(|class| {
+                        Box::new(Receiver {
+                            origin: crate::poly::Origin::Top,
+                            recv_class: class.get_usr().map(|u| u.0),
+                        })
                     }),
                     pending: crate::tpl_inst::constraints(e, c, d),
                     macro_name: None,
@@ -514,7 +516,7 @@ impl<'tu> Walker<'_, 'tu> {
                     dynamic: true,
                     inferred: false,
                     at,
-                    recv_slot: self.poly.receiver(c, r, e),
+                    recv_slot: self.poly.receiver(c, r, e).map(Box::new),
                     pending: Vec::new(),
                     macro_name: self.macro_name_at(&c),
                     loop_depth: place.loop_depth,
@@ -537,7 +539,10 @@ impl<'tu> Walker<'_, 'tu> {
             dynamic,
             inferred: false,
             at,
-            recv_slot: dynamic.then(|| self.poly.receiver(c, r, e)).flatten(),
+            recv_slot: dynamic
+                .then(|| self.poly.receiver(c, r, e))
+                .flatten()
+                .map(Box::new),
             pending: Vec::new(),
             macro_name: self.macro_name_at(&c),
             loop_depth: place.loop_depth,

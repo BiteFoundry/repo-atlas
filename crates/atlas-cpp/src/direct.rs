@@ -254,7 +254,7 @@ impl<'a> Caller<'a> {
             // a virtual call reaches the called method's own definition only when the object's
             // class does not override it: one more `dyn` among the overrides (C3-2)
             let overrides = if c.dynamic { overrides_of(&c.usr) } else { &[] };
-            let receiver = c.recv_slot.as_ref();
+            let receiver = c.recv_slot.as_deref();
             let narrowed =
                 receiver.and_then(|r| origins.targets(&r.origin, &c.usr, overrides, &overrides_of));
             let static_class = receiver.and_then(|r| r.recv_class.as_deref());
@@ -383,7 +383,7 @@ impl<'a> Caller<'a> {
             } else {
                 &[]
             };
-            let narrowed = (dtor.recv_slot.as_ref())
+            let narrowed = (dtor.recv_slot.as_deref())
                 .and_then(|r| origins.targets(&r.origin, &dtor.usr, overrides, &overrides_of));
             let kind = if overrides.is_empty() {
                 EdgeKind::Call

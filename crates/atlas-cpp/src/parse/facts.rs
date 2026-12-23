@@ -172,7 +172,7 @@ pub struct Call {
     pub inferred: bool,
     pub at: At,
     #[serde(default)]
-    pub recv_slot: Option<Receiver>,
+    pub recv_slot: Option<Box<Receiver>>,
     #[serde(default)]
     pub(crate) pending: Vec<crate::tpl_inst::PendingConstraint>,
     /// Name of the top-level macro whose expansion produced this call (A5).
@@ -203,7 +203,7 @@ pub struct ImplicitDtor {
     pub dynamic: bool,
     /// static receiver and slot origin for polymorphic handle destruction
     #[serde(default)]
-    pub recv_slot: Option<Receiver>,
+    pub recv_slot: Option<Box<Receiver>>,
     /// the destructor's USR (normalized via `origin`)
     pub usr: String,
     pub at: At,

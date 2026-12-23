@@ -35,6 +35,7 @@ pub mod poly;
 pub mod py_bridge;
 mod refs;
 mod sfinae;
+pub(crate) mod sorted_vec;
 pub mod tables;
 pub mod tcl_bridge;
 pub mod tests_api;
