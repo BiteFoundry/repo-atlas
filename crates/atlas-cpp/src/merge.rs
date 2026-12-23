@@ -112,7 +112,7 @@ impl Gather {
     }
 
     /// The index of function `d`, with `variant` the unit of its primary-file variant.
-    fn find(&self, d: &Def, variant: Option<usize>) -> Option<usize> {
+    pub(super) fn find(&self, d: &Def, variant: Option<usize>) -> Option<usize> {
         self.by_key.get(d.usr.as_str()).and_then(|l| {
             l.iter()
                 .find(|(f, line, v, _)| *f == d.file && *line == d.start.line && *v == variant)
@@ -121,11 +121,12 @@ impl Gather {
     }
 
     /// Takes the functions the units after these merged (`Gather::merge_from`), in their order:
-    /// each with its [`Firsts`] and the unit of its primary-file variant; `witnesses` are theirs,
-    /// and `syms` their reference symbols' indices here.
+    /// each with its [`Firsts`], the unit of its primary-file variant and its index here if it is
+    /// merged already ([`Self::find`]: one run holds no function twice); `witnesses` are theirs, and
+    /// `syms` their reference symbols' indices here.
     pub(super) fn merge_definitions(
         &mut self,
-        defs: impl Iterator<Item = ((Merged, Firsts), Option<usize>)>,
+        defs: impl Iterator<Item = ((Merged, Firsts), (Option<usize>, Option<usize>))>,
         witnesses: Witnesses,
         syms: &[u32],
     ) {
@@ -133,14 +134,14 @@ impl Gather {
         for ((r_i, list, k), bits) in witnesses {
             seen.entry(r_i).or_default().push((list, k, bits));
         }
-        for (r_i, ((mut m, f), variant)) in defs.enumerate() {
+        for (r_i, ((mut m, f), (variant, at))) in defs.enumerate() {
             for r in &mut m.refs {
                 if let Some(&s) = syms.get(r.0 as usize) {
                     r.0 = s;
                 }
             }
             let seen = seen.remove(&r_i).unwrap_or_default();
-            if let Some(i) = self.find(&m.def, variant) {
+            if let Some(i) = at {
                 self.merge_run(i, m, f, seen);
                 continue;
             }
@@ -280,13 +281,20 @@ impl Gather {
         i
     }
 
-    /// Adds a function. The list is the longest one kept, of large values: it grows by half, not
-    /// to twice its size.
-    fn push_merged(&mut self, m: Merged, f: Firsts) {
+    /// Makes room for `more` functions. The list is the longest one kept, of large values: a short
+    /// one doubles, to be copied seldom, and a long one grows by half, to leave little unused.
+    pub(super) fn reserve_merged(&mut self, more: usize) {
+        const SHORT: usize = 8192;
         let n = self.merged.len();
-        if n == self.merged.capacity() {
-            self.merged.reserve_exact((n / 2).max(64));
+        if self.merged.capacity() - n < more {
+            let grown = if n < SHORT { n } else { n / 2 };
+            self.merged.reserve_exact(more.max(grown).max(64));
         }
+    }
+
+    /// Adds a function.
+    fn push_merged(&mut self, m: Merged, f: Firsts) {
+        self.reserve_merged(1);
         self.merged.push(m);
         self.firsts.push(f);
     }

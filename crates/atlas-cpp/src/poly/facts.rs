@@ -42,11 +42,11 @@ pub enum Origin {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(super) struct Flow(pub(super) Slot, pub(super) Origin);
+pub(crate) struct Flow(pub(super) Slot, pub(super) Origin);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
-    pub(super) flows: Vec<Flow>,
+    pub(crate) flows: Vec<Flow>,
     #[serde(default)]
     // Empty owner denotes a namespace-scope initializer in this TU.
     pub(crate) makers: HashMap<String, BTreeSet<String>>,
@@ -56,7 +56,7 @@ pub struct Facts {
     #[serde(default)]
     pub(crate) contains: HashMap<String, BTreeSet<String>>,
     #[serde(default)]
-    pub(super) bindings: HashMap<String, Vec<Flow>>,
+    pub(crate) bindings: HashMap<String, Vec<Flow>>,
     pub(super) bases: HashMap<String, Vec<String>>,
     // Direct bases inherited `virtual`: one shared subobject however many paths reach it.
     #[serde(default)]

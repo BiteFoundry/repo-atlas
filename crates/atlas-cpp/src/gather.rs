@@ -107,8 +107,11 @@ pub(super) struct Gather {
     seen_wrapper_calls: Seen,
     seen_decls: Seen,
     seen_flows: Seen,
-    /// hash of a virtual method's USR → what the units so far say of it
-    seen_methods: FxHashMap<u64, SeenMethod>,
+    seen_poly_flows: Seen,
+    /// what the units so far say of each virtual method
+    seen_methods: SeenEntries,
+    /// what the units so far say of each caller's bindings (`poly.bindings`)
+    seen_bindings: SeenEntries,
     /// the units whose repeats of a kept fact were dropped, for [`give_back`]
     shown: Shown,
     /// the definitions merged into one kept before, to be freed
@@ -146,16 +149,20 @@ type DefEntry = (String, u32, Option<usize>, usize);
 /// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
 type Seen = FxHashMap<(Option<usize>, u64), OneOrMany<(usize, usize)>>;
 
-/// A virtual method in `poly.methods`, whose readers take the last unit's value: only while every
-/// unit gave the same one is a repeat dropped.
+/// Entries of a map by function (`poly.methods`, `poly.bindings`) kept from the units so far, by
+/// the hash of the function's USR.
+type SeenEntries = FxHashMap<u64, SeenEntry>;
+
+/// An entry of such a map. The methods' readers take the last unit's value: only while every unit
+/// gave the same one is a repeat dropped.
 #[derive(Default)]
-struct SeenMethod {
-    /// (group, the unit of it that keeps the method)
+struct SeenEntry {
+    /// (group, the unit of it that keeps the entry)
     kept: OneOrMany<(Option<usize>, usize)>,
     mixed: bool,
 }
 
-/// (list, unit, place in its kept list; a method's is its USR's hash) → the units (bits) whose
+/// (list, unit, place in its kept list; a map entry's is its USR's hash) → the units (bits) whose
 /// repeats of the fact there were dropped.
 type Shown = FxHashMap<(u8, usize, u64), Vec<u64>>;
 
@@ -163,6 +170,8 @@ type Shown = FxHashMap<(u8, usize, u64), Vec<u64>>;
 const DECLS: u8 = 0;
 const FLOWS: u8 = 1;
 const METHODS: u8 = 2;
+const POLY_FLOWS: u8 = 3;
+const BINDINGS: u8 = 4;
 
 /// Notes in `shown` that unit `ui`'s fact at `from` is the one kept at `to` (unit, place): itself,
 /// or one it repeats. `before` is the `shown` of the run of units `ui` was gathered in.
@@ -225,10 +234,14 @@ impl<T> std::ops::Deref for OneOrMany<T> {
 #[derive(Default)]
 pub(super) struct Drops {
     batch: Vec<Def>,
-    freeing: Option<(
-        std::sync::mpsc::SyncSender<Vec<Def>>,
-        std::thread::JoinHandle<()>,
-    )>,
+    freeing: Option<Freeing>,
+}
+
+/// The thread that frees the batches it is sent, and the emptied lists it gives back.
+struct Freeing {
+    to: std::sync::mpsc::SyncSender<Vec<Def>>,
+    emptied: std::sync::mpsc::Receiver<Vec<Def>>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl Drops {
@@ -237,24 +250,35 @@ impl Drops {
     pub(super) fn push(&mut self, d: Def) {
         self.batch.push(d);
         if self.batch.len() >= Self::BATCH {
-            let (to, _) = self.freeing.get_or_insert_with(|| {
+            let freeing = self.freeing.get_or_insert_with(|| {
                 let (to, from) = std::sync::mpsc::sync_channel::<Vec<Def>>(2);
-                (
+                let (back, emptied) = std::sync::mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    for mut batch in from {
+                        batch.clear();
+                        let _ = back.send(batch);
+                    }
+                });
+                Freeing {
                     to,
-                    std::thread::spawn(move || from.into_iter().for_each(drop)),
-                )
+                    emptied,
+                    thread,
+                }
             });
+            // a list emptied before takes the next batch: a few go round
+            let next =
+                (freeing.emptied.try_recv()).unwrap_or_else(|_| Vec::with_capacity(Self::BATCH));
             // a thread gone frees the batch here
-            let _ = to.send(std::mem::take(&mut self.batch));
+            let _ = freeing.to.send(std::mem::replace(&mut self.batch, next));
         }
     }
 
     /// Frees the rest and waits until all is freed.
     fn finish(mut self) {
         self.batch = Vec::new();
-        if let Some((to, freeing)) = self.freeing.take() {
+        if let Some(Freeing { to, thread, .. }) = self.freeing.take() {
             drop(to);
-            freeing
+            thread
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e));
         }
@@ -372,6 +396,35 @@ fn keep_new_at<'a, T: 'a>(
     list
 }
 
+/// Drops the entries of `map`, unit `ui`'s, that repeat the one an earlier unit of the same `group`
+/// keeps ([`SeenEntry`]) and that `stands` for it; `kept` gives an earlier unit's map.
+fn drop_entry_repeats<'a, V: PartialEq + 'a>(
+    map: &mut HashMap<String, V>,
+    (ui, group): (usize, Option<usize>),
+    seen: &mut SeenEntries,
+    stands: impl Fn(&str, usize) -> bool,
+    kept: impl Fn(usize) -> Option<&'a HashMap<String, V>>,
+    mut placed: impl FnMut(u64, usize),
+) {
+    map.retain(|usr, v| {
+        let hash = hash_of(usr);
+        let s = seen.entry(hash).or_default();
+        if let Some(&(_, u)) = s.kept.first() {
+            // another function of the same hash is not found there, and counts as mixed
+            s.mixed |= kept(u).and_then(|m| m.get(usr)) != Some(&*v);
+        }
+        let first = (s.kept.iter())
+            .find(|k| k.0 == group && !s.mixed && stands(usr, k.1))
+            .map(|k| k.1);
+        if first.is_none() && !s.mixed {
+            s.kept.push((group, ui));
+        }
+        placed(hash, first.unwrap_or(ui));
+        first.is_none()
+    });
+    map.shrink_to_fit();
+}
+
 /// Drops the `owners` none of `ids`, all the indices into them, names (the owners of dropped
 /// repeats), and renumbers `ids`.
 fn drop_unused_owners(owners: &mut Vec<FnRef>, ids: Vec<&mut u32>) {
@@ -446,7 +499,7 @@ fn give_back(shown: &Shown, merged: &[Merged], tus: &mut [Tu]) {
         }
     };
     for u in (0..tus.len()).filter(|&u| tests[u] || !rows.is_empty()) {
-        let (mut decls, mut flows, mut methods) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut decls, mut flows, mut poly_flows) = (Vec::new(), Vec::new(), Vec::new());
         for (d, k) in tus[u].tests_api.decls.iter().zip(0..) {
             let to = takers(DECLS, u, k, false).into_iter();
             decls.extend(to.map(|x| (x, d.clone())));
@@ -455,9 +508,9 @@ fn give_back(shown: &Shown, merged: &[Merged], tus: &mut [Tu]) {
             let to = takers(FLOWS, u, k, rows.contains(&f.to)).into_iter();
             flows.extend(to.map(|x| (x, f.clone())));
         }
-        for (usr, m) in &tus[u].poly.methods {
-            let to = takers(METHODS, u, hash_of(usr), false).into_iter();
-            methods.extend(to.map(|x| (x, usr.clone(), m.clone())));
+        for (f, k) in tus[u].poly.flows.iter().zip(0..) {
+            let to = takers(POLY_FLOWS, u, k, false).into_iter();
+            poly_flows.extend(to.map(|x| (x, f.clone())));
         }
         for (x, d) in decls {
             tus[x].tests_api.decls.push(d);
@@ -465,9 +518,30 @@ fn give_back(shown: &Shown, merged: &[Merged], tus: &mut [Tu]) {
         for (x, f) in flows {
             tus[x].indirect.flows.push(f);
         }
-        for (x, usr, m) in methods {
-            tus[x].poly.methods.insert(usr, m);
+        for (x, f) in poly_flows {
+            tus[x].poly.flows.push(f);
         }
+        if tests[u] {
+            give_back_entries(tus, (METHODS, u), &takers, |t| &mut t.poly.methods);
+            give_back_entries(tus, (BINDINGS, u), &takers, |t| &mut t.poly.bindings);
+        }
+    }
+}
+
+/// [`give_back`] of the entries of unit `u`'s map `of`, whose list in [`Shown`] is `list`.
+fn give_back_entries<V: Clone>(
+    tus: &mut [Tu],
+    (list, u): (u8, usize),
+    takers: &impl Fn(u8, usize, u64, bool) -> Vec<usize>,
+    of: impl Fn(&mut Tu) -> &mut HashMap<String, V>,
+) {
+    let mut given = Vec::new();
+    for (usr, v) in of(&mut tus[u]).iter() {
+        let to = takers(list, u, hash_of(usr), false).into_iter();
+        given.extend(to.map(|x| (x, usr.clone(), v.clone())));
+    }
+    for (x, usr, v) in given {
+        of(&mut tus[x]).insert(usr, v);
     }
 }
 
@@ -647,15 +721,17 @@ impl Gather {
         }
         let syms = self.intern_ref_symbols(ref_symbols);
         // a definition's key has the unit of its primary-file variant (`Gather::merge`)
-        let variants: Vec<Option<usize>> = (merged.iter())
+        let places: Vec<(Option<usize>, Option<usize>)> = (merged.iter())
             .map(|m| {
                 let u = m.units[0];
-                (tus[u - first].file == m.def.file
+                let variant = (tus[u - first].file == m.def.file
                     && self.multi_variant_files.contains(&m.def.file))
-                .then_some(u)
+                .then_some(u);
+                (variant, self.find(&m.def, variant))
             })
             .collect();
-        let merged = merged.into_iter().zip(firsts).zip(variants);
+        self.reserve_merged(places.iter().filter(|(_, at)| at.is_none()).count());
+        let merged = merged.into_iter().zip(firsts).zip(places);
         self.merge_definitions(merged, witnesses, &syms);
         self.unit_bad.extend_from_slice(&unit_bad[first..]);
         for mut tu in tus {
@@ -687,7 +763,9 @@ impl Gather {
         self.seen_wrapper_calls = Default::default();
         self.seen_decls = Default::default();
         self.seen_flows = Default::default();
+        self.seen_poly_flows = Default::default();
         self.seen_methods = Default::default();
+        self.seen_bindings = Default::default();
     }
 
     /// The parts `assemble` reads; the lookups only the units' coming used are let go here.
@@ -835,7 +913,8 @@ impl Gather {
     ///   first one at each place
     /// - Tcl wrappers: `wrapper_signatures` reads them as a set; wrapper calls give the commands of
     ///   their unit's target, sorted and each once, so only one from a unit of the same group
-    /// - declarations, value flows and virtual methods: see the functions that drop them
+    /// - declarations, value flows, virtual methods and receivers' flows: see the functions that
+    ///   drop them
     ///
     /// The owners only dropped calls named go with them. `before` is the `shown` of the run of
     /// units `tu` was gathered in, if it was in one.
@@ -929,6 +1008,7 @@ impl Gather {
         self.drop_decl_repeats(ui, tu, before);
         self.drop_flow_repeats(ui, tu, before);
         self.drop_method_repeats(ui, tu, before);
+        self.drop_receiver_repeats(ui, tu, before);
     }
 
     /// [`Self::drop_repeats`] of the declarations: `tests_api` takes each once, the first. An
@@ -982,30 +1062,50 @@ impl Gather {
     }
 
     /// [`Self::drop_repeats`] of the virtual methods, which the receivers' and the programs' steps
-    /// join over the production units, the last unit's value for each ([`SeenMethod`]).
+    /// join over the production units, the last unit's value for each ([`SeenEntry`]).
     fn drop_method_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
         let (tus, first) = (&self.tus, self.first);
-        let group = self.groups.get(ui).copied();
-        let (seen, shown) = (&mut self.seen_methods, &mut self.shown);
-        tu.poly.methods.retain(|usr, m| {
-            let hash = hash_of(usr);
-            let s = seen.entry(hash).or_default();
-            if let Some(&(_, u)) = s.kept.first() {
-                // another method of the same hash is not found there, and counts as mixed
-                let kept = tus.get(u - first).and_then(|t| t.poly.methods.get(usr));
-                s.mixed |= kept != Some(&*m);
-            }
-            let kept = (s.kept.iter())
-                .find(|k| k.0 == group && !s.mixed)
-                .map(|k| k.1);
-            if kept.is_none() && !s.mixed {
-                s.kept.push((group, ui));
-            }
-            let to = (kept.unwrap_or(ui), hash);
-            note_shown((shown, before), METHODS, (ui, hash), to);
-            kept.is_none()
-        });
-        tu.poly.methods.shrink_to_fit();
+        let (group, shown) = (self.groups.get(ui).copied(), &mut self.shown);
+        drop_entry_repeats(
+            &mut tu.poly.methods,
+            (ui, group),
+            &mut self.seen_methods,
+            |_, _| true,
+            |u| tus.get(u - first).map(|t| &t.poly.methods),
+            |hash, u| note_shown((shown, before), METHODS, (ui, hash), (u, hash)),
+        );
+    }
+
+    /// [`Self::drop_repeats`] of the flows of receivers' classes, which the receivers' steps join
+    /// over the production units as a set. A caller's bindings also count for its definitions in
+    /// the units that show them, so only ones from a unit of the same definitions are dropped.
+    fn drop_receiver_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
+        let (tus, first) = (&self.tus, self.first);
+        let (group, shown) = (self.groups.get(ui).copied(), &mut self.shown);
+        tu.poly.flows = keep_new_at(
+            std::mem::take(&mut tu.poly.flows),
+            ui,
+            &mut self.seen_poly_flows,
+            |f| Some((group, hash_of(f))),
+            |_, a, b| a == b,
+            |u| &tus[u - first].poly.flows,
+            |_, k, (u, p)| note_shown((shown, before), POLY_FLOWS, (ui, k as u64), (u, p as u64)),
+        );
+        let (merged, by_key) = (&self.merged, &self.by_key);
+        let same_definitions = |usr: &str, u: usize| {
+            (by_key.get(usr).iter().flat_map(|l| l.iter())).all(|&(.., i)| {
+                let defines = |u: usize| merged[i].units.binary_search(&u).is_ok();
+                defines(u) == defines(ui)
+            })
+        };
+        drop_entry_repeats(
+            &mut tu.poly.bindings,
+            (ui, group),
+            &mut self.seen_bindings,
+            same_definitions,
+            |u| tus.get(u - first).map(|t| &t.poly.bindings),
+            |hash, u| note_shown((shown, before), BINDINGS, (ui, hash), (u, hash)),
+        );
     }
 
     /// [`Self::drop_repeats`] of the test framework's facts, which `tests_api` reads of every
@@ -1339,11 +1439,22 @@ mod tests {
         tu.poly.methods.insert(usr.into(), m);
     }
 
-    /// What a header shows in each unit: declarations, a flow of slots and a virtual method.
+    /// Shows in `tu` a flow of receivers' classes, twice, and one bound by a call in `caller`.
+    fn receivers(tu: &mut Tu, caller: &str) {
+        let flow = |m: &str| serde_json::json!([{ "Param": [m, 0] }, { "Concrete": "c:@S@V" }]);
+        let flows = serde_json::json!([flow("c:@F@p#"), flow("c:@F@p#")]);
+        tu.poly.flows = serde_json::from_value(flows).expect("flows");
+        let bound = serde_json::from_value(serde_json::json!([flow("c:@F@r#")]));
+        (tu.poly.bindings).insert(caller.into(), bound.expect("bindings"));
+    }
+
+    /// What a header shows in each unit: declarations, a flow of slots, a virtual method and the
+    /// receivers' flows.
     fn show_header(tu: &mut Tu) {
         tu.tests_api.decls = vec![decl("c:@F@in", None), decl("c:@F@out", Some("default"))];
         tu.indirect.flows = vec![flow("p:c:@F@q#0", slot("v:c:@g"))];
         method(tu, "c:@S@V@F@m#", "c:@S@V");
+        receivers(tu, "c:@F@q#");
     }
 
     /// Six units of four groups: a header function each defines with calls, guards, places
@@ -1514,10 +1625,11 @@ mod tests {
         let shown = |u: usize| {
             let t = &p.tus[u];
             let (decls, flows) = (t.tests_api.decls.len(), t.indirect.flows.len());
-            [decls, flows, t.poly.methods.len()]
+            let (methods, bindings) = (t.poly.methods.len(), t.poly.bindings.len());
+            [decls, flows, methods, t.poly.flows.len(), bindings]
         };
-        assert_eq!([0, 1, 2].map(shown), [[2, 1, 1], [1; 3], [0; 3]]);
-        assert_eq!([3, 4, 5].map(shown), [[1; 3], [1; 3], [0; 3]]);
+        assert_eq!([0, 1, 2].map(shown), [[2, 1, 1, 1, 1], [1; 5], [0; 5]]);
+        assert_eq!([3, 4, 5].map(shown), [[1; 5], [1; 5], [0; 5]]);
         assert_eq!(p.report.errors.len(), ERRORS_KEPT);
     }
 
@@ -1542,7 +1654,9 @@ mod tests {
             let tus = g.into_parts().tus;
             let of = |t: &Tu| {
                 let exported = t.tests_api.decls.iter().filter(|d| exported(d)).count();
-                [exported, t.indirect.flows.len(), t.poly.methods.len()]
+                let (methods, bindings) = (t.poly.methods.len(), t.poly.bindings.len());
+                let flows = [t.indirect.flows.len(), t.poly.flows.len()];
+                [exported, methods, bindings, flows[0], flows[1]]
             };
             tus.iter().map(of).collect::<Vec<_>>()
         };
@@ -1568,8 +1682,30 @@ mod tests {
             same_in_runs(&tus, &[0; 3], &[]);
             let mut g = new(3, &[0; 3], &[]);
             tus.into_iter().for_each(|tu| g.add(tu));
-            assert_eq!(facts(g), [[1; 3], [1; 3], [0; 3]]);
+            assert_eq!(facts(g), [[1; 5], [1; 5], [0; 5]]);
         }
+    }
+
+    /// A caller's bindings count for its definitions in the units that show them: a repeat is
+    /// dropped only where one of the same definitions stays.
+    #[test]
+    fn bindings_are_kept_for_each_definition_of_their_caller() {
+        let in_header = || vec![def("c:@F@f#", "h.h")];
+        let mut tus = vec![
+            unit("a.cc", false, vec![def("c:@F@f#", "a.cc")]),
+            unit("b.cc", false, in_header()),
+            unit("c.cc", false, in_header()),
+            unit("d.cc", false, vec![def("c:@F@f#", "d.cc")]),
+            unit("e.cc", false, Vec::new()),
+        ];
+        tus.iter_mut().for_each(|tu| receivers(tu, "c:@F@f#"));
+        same_in_runs(&tus, &[0; 5], &[]);
+        let mut g = new(5, &[0; 5], &[]);
+        tus.into_iter().for_each(|tu| g.add(tu));
+        let kept = g.into_parts().tus.into_iter();
+        let kept = kept.map(|t| [t.poly.flows.len(), t.poly.bindings.len()]);
+        let want = [[1, 1], [0, 1], [0, 0], [0, 1], [0, 1]];
+        assert_eq!(kept.collect::<Vec<_>>(), want);
     }
 
     #[test]
