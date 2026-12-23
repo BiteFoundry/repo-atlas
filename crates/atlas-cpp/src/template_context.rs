@@ -5,19 +5,20 @@ use crate::{parse, tests_api};
 use atlas_model::schema::{EdgeContext, EdgeKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-type Key = (usize, String);
-type Labels = BTreeMap<Key, String>;
-type Reachable = BTreeMap<Key, BTreeSet<usize>>;
+/// A template and a binding's key, borrowed from the merged functions' facts.
+type Key<'m> = (usize, &'m str);
+type Labels<'m> = BTreeMap<Key<'m>, String>;
+type Reachable<'m> = BTreeMap<Key<'m>, BTreeSet<usize>>;
 
 #[derive(Default)]
-struct Bindings {
+struct Bindings<'m> {
     // (caller, callee_tpl) -> binding keys entered by concrete call sites
-    caller_entries: BTreeMap<(usize, usize), BTreeSet<String>>,
+    caller_entries: BTreeMap<(usize, usize), BTreeSet<&'m str>>,
     // (tpl, binding_key) -> resolved direct method targets (target_idx, is_dyn)
-    tpl_targets: BTreeMap<Key, BTreeSet<(usize, bool)>>,
+    tpl_targets: BTreeMap<Key<'m>, BTreeSet<(usize, bool)>>,
     // (from_tpl, from_key) -> forwarded (to_tpl, to_key)
-    tpl_forwards: BTreeMap<Key, BTreeSet<Key>>,
-    tpl_keys: BTreeMap<usize, BTreeSet<String>>,
+    tpl_forwards: BTreeMap<Key<'m>, BTreeSet<Key<'m>>>,
+    tpl_keys: BTreeMap<usize, BTreeSet<&'m str>>,
 }
 
 /// Resolves specialized template receiver method edges and builds `EdgeContext` transition rules
@@ -114,26 +115,26 @@ fn resolve_methods<'b>(
 
 type ResolveTargets<'a> = dyn Fn(usize, usize, &[parse::TemplateTarget]) -> Vec<(usize, bool)> + 'a;
 
-impl Bindings {
+impl<'m> Bindings<'m> {
     fn record(
         &mut self,
         caller: usize,
         callee: usize,
-        tb: &TemplateBinding,
+        tb: &'m TemplateBinding,
         unit: usize,
         resolve_targets: &ResolveTargets,
     ) {
         self.caller_entries
             .entry((caller, callee))
             .or_default()
-            .insert(tb.binding_key.clone());
+            .insert(&tb.binding_key);
         self.tpl_keys
             .entry(callee)
             .or_default()
-            .insert(tb.binding_key.clone());
+            .insert(&tb.binding_key);
         let entry = self
             .tpl_targets
-            .entry((callee, tb.binding_key.clone()))
+            .entry((callee, &tb.binding_key))
             .or_default();
         for item in resolve_targets(callee, unit, &tb.targets) {
             entry.insert(item);
@@ -143,7 +144,7 @@ impl Bindings {
     fn forward(
         &mut self,
         caller: usize,
-        tb: &TemplateBinding,
+        tb: &'m TemplateBinding,
         unit: usize,
         pick: &dyn Fn(&str, usize, usize) -> Option<usize>,
         c2: &tests_api::Found,
@@ -159,22 +160,13 @@ impl Bindings {
             if sf == st || !c2.graph(sf) || !c2.graph(st) {
                 continue;
             }
-            self.tpl_keys
-                .entry(sf)
-                .or_default()
-                .insert(step.from_key.clone());
-            self.tpl_keys
-                .entry(st)
-                .or_default()
-                .insert(step.to_key.clone());
+            self.tpl_keys.entry(sf).or_default().insert(&step.from_key);
+            self.tpl_keys.entry(st).or_default().insert(&step.to_key);
             self.tpl_forwards
-                .entry((sf, step.from_key.clone()))
+                .entry((sf, &step.from_key))
                 .or_default()
-                .insert((st, step.to_key.clone()));
-            let s_entry = self
-                .tpl_targets
-                .entry((st, step.to_key.clone()))
-                .or_default();
+                .insert((st, &step.to_key));
+            let s_entry = self.tpl_targets.entry((st, &step.to_key)).or_default();
             for item in resolve_targets(st, unit, &step.targets) {
                 s_entry.insert(item);
             }
@@ -224,18 +216,18 @@ impl Bindings {
     }
     // Compute transitive resolved target sets per `(tpl, key)` to decide which templates need
     // context differentiation.
-    fn reachable(&self) -> Reachable {
-        let mut reach_targets: BTreeMap<(usize, String), BTreeSet<usize>> = BTreeMap::new();
+    fn reachable(&self) -> Reachable<'m> {
+        let mut reach_targets: Reachable = BTreeMap::new();
         for (&tpl, keys) in &self.tpl_keys {
-            for k in keys {
+            for &k in keys {
                 let set: BTreeSet<usize> = self
                     .tpl_targets
-                    .get(&(tpl, k.clone()))
+                    .get(&(tpl, k))
                     .into_iter()
                     .flatten()
                     .map(|&(to, _)| to)
                     .collect();
-                reach_targets.insert((tpl, k.clone()), set);
+                reach_targets.insert((tpl, k), set);
             }
         }
         loop {
@@ -247,7 +239,7 @@ impl Bindings {
                         add.extend(ns.iter().copied());
                     }
                 }
-                let cur = reach_targets.entry(src.clone()).or_default();
+                let cur = reach_targets.entry(*src).or_default();
                 for t in add {
                     if cur.insert(t) {
                         changed = true;
@@ -263,18 +255,18 @@ impl Bindings {
     }
     // Assign deterministic context labels (`c0`, `c1`, ...) to templates whose callers produce at
     // least two distinct resolved target sets.
-    fn labels(&self, reach_targets: &Reachable) -> (Labels, HashSet<usize>) {
-        let mut labels: BTreeMap<(usize, String), String> = BTreeMap::new();
+    fn labels(&self, reach_targets: &Reachable) -> (Labels<'m>, HashSet<usize>) {
+        let mut labels: Labels = BTreeMap::new();
         let mut useful_tpls: HashSet<usize> = HashSet::new();
         for (&tpl, keys) in &self.tpl_keys {
             let distinct: BTreeSet<&BTreeSet<usize>> = keys
                 .iter()
-                .filter_map(|k| reach_targets.get(&(tpl, k.clone())))
+                .filter_map(|&k| reach_targets.get(&(tpl, k)))
                 .collect();
             if distinct.len() >= 2 {
                 useful_tpls.insert(tpl);
-                for (idx, k) in keys.iter().enumerate() {
-                    labels.insert((tpl, k.clone()), format!("c{idx}"));
+                for (idx, &k) in keys.iter().enumerate() {
+                    labels.insert((tpl, k), format!("c{idx}"));
                 }
             }
         }
@@ -287,7 +279,10 @@ impl Bindings {
         useful_tpls: &HashSet<usize>,
         certain_edges: &HashSet<(usize, usize)>,
     ) -> HashMap<(usize, usize), Vec<EdgeContext>> {
-        type CtxRule = (Option<String>, Option<String>);
+        type CtxRule<'l> = (Option<&'l str>, Option<&'l str>);
+        fn label<'l>(labels: &'l Labels, key: &Key<'l>) -> Option<&'l str> {
+            labels.get(key).map(String::as_str)
+        }
         let mut rule_sets: BTreeMap<(usize, usize), BTreeSet<CtxRule>> = BTreeMap::new();
 
         // 1. Concrete caller -> specialized template edges (`from: None, to: Some(lbl)`).
@@ -296,40 +291,40 @@ impl Bindings {
                 continue;
             }
             let set = rule_sets.entry((caller, callee)).or_default();
-            for k in keys {
-                if let Some(lbl) = labels.get(&(callee, k.clone())) {
-                    set.insert((None, Some(lbl.clone())));
+            for &k in keys {
+                if let Some(lbl) = label(labels, &(callee, k)) {
+                    set.insert((None, Some(lbl)));
                 }
             }
         }
 
         // 2. Template -> forwarded template edges (`from: Some(lbl1), to: Some(lbl2)`).
-        for ((sf, fk), nexts) in &self.tpl_forwards {
-            let from_lbl = labels.get(&(*sf, fk.clone())).cloned();
-            for (st, tk) in nexts {
-                let to_lbl = labels.get(&(*st, tk.clone())).cloned();
+        for (from, nexts) in &self.tpl_forwards {
+            let from_lbl = label(labels, from);
+            for to in nexts {
+                let to_lbl = label(labels, to);
                 if from_lbl.is_some() || to_lbl.is_some() {
                     rule_sets
-                        .entry((*sf, *st))
+                        .entry((from.0, to.0))
                         .or_default()
-                        .insert((from_lbl.clone(), to_lbl));
+                        .insert((from_lbl, to_lbl));
                 }
             }
         }
 
         // 3. Specialized template -> resolved receiver method edges (`from: Some(lbl), to: None`).
-        for ((tpl, k), targets) in &self.tpl_targets {
-            let Some(lbl) = labels.get(&(*tpl, k.clone())) else {
+        for (key, targets) in &self.tpl_targets {
+            let Some(lbl) = label(labels, key) else {
                 continue;
             };
             for &(to, _) in targets {
-                if certain_edges.contains(&(*tpl, to)) {
+                if certain_edges.contains(&(key.0, to)) {
                     continue;
                 }
                 rule_sets
-                    .entry((*tpl, to))
+                    .entry((key.0, to))
                     .or_default()
-                    .insert((Some(lbl.clone()), None));
+                    .insert((Some(lbl), None));
             }
         }
 
@@ -338,7 +333,10 @@ impl Bindings {
             .map(|(pair, set)| {
                 let rules = set
                     .into_iter()
-                    .map(|(from, to)| EdgeContext { from, to })
+                    .map(|(from, to)| EdgeContext {
+                        from: from.map(str::to_owned),
+                        to: to.map(str::to_owned),
+                    })
                     .collect();
                 (pair, rules)
             })

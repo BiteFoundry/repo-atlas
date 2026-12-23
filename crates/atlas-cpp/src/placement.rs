@@ -1,6 +1,6 @@
 use crate::parse::Scope;
 use crate::targets::top_folder;
-use crate::{Merged, Targets, cut_lines};
+use crate::{Merged, Targets, can_cut};
 use atlas_model::fx::FxHashMap;
 use std::collections::{BTreeSet, HashMap};
 
@@ -57,15 +57,20 @@ pub(crate) fn pick_definition<'f, O: AsRef<[usize]>>(
         .or(list.first().copied())
 }
 
-/// Sorts the merged functions by file and start and gives each its code; functions whose text
-/// cannot be cut are left out. The functions of a file are next to each other then, so each file
-/// is read and split into lines once (17-2: splitting it again for each of its functions was
-/// most of this step), the files on the machine's threads. Returns the codes and each function's
-/// index before.
-pub(super) fn cut_code(
+/// A file's text and the merged functions it defines, which are next to each other.
+pub(super) struct Source {
+    pub(super) text: String,
+    pub(super) functions: std::ops::Range<usize>,
+}
+
+/// Sorts the merged functions by file and start; functions whose text cannot be cut are left out.
+/// The functions of a file are next to each other then, so each file is read once, the files on
+/// the machine's threads. Returns the files, for `records::cut_code` once the functions outside
+/// the graph are known, and each function's index before.
+pub(super) fn order_functions(
     merged: &mut Vec<Merged>,
     read: &(dyn Fn(&str) -> Option<String> + Sync),
-) -> (Vec<String>, Vec<usize>) {
+) -> (Vec<Source>, Vec<usize>) {
     let mut order: Vec<usize> = (0..merged.len()).collect();
     order.sort_by(|&a, &b| {
         let (am, bm) = (&merged[a], &merged[b]);
@@ -78,25 +83,26 @@ pub(super) fn cut_code(
     let all: &[Merged] = merged;
     let runs: Vec<&[usize]> =
         (order.chunk_by(|&a, &b| all[a].def.file == all[b].def.file)).collect();
-    let cut = atlas_common::par::map(
+    let found = atlas_common::par::map(
         runs.len(),
         |r| runs[r].len(),
         |r| {
-            let run = runs[r];
-            let Some(text) = read(&all[run[0]].def.file) else {
-                return Vec::new();
-            };
+            let text = read(&all[runs[r][0]].def.file)?;
             let lines: Vec<&str> = text.lines().collect();
-            (run.iter())
-                .filter_map(|&k| Some((cut_lines(&lines, all[k].def.start, all[k].def.end)?, k)))
-                .collect::<Vec<_>>()
+            let cuttable = |&k: &usize| can_cut(&lines, all[k].def.start, all[k].def.end);
+            let kept: Vec<usize> = runs[r].iter().copied().filter(cuttable).collect();
+            Some((text, kept))
         },
     );
-    let mut codes: Vec<String> = Vec::with_capacity(merged.len());
+    let mut sources = Vec::with_capacity(found.len());
     let mut kept = Vec::with_capacity(merged.len());
-    for (c, k) in cut.into_iter().flatten() {
-        codes.push(c);
-        kept.push(k);
+    for (text, of_file) in found.into_iter().flatten() {
+        let first = kept.len();
+        kept.extend(of_file);
+        sources.push(Source {
+            text,
+            functions: first..kept.len(),
+        });
     }
     // each function swapped to its place, those left out after the others: no second list of them
     let mut place = vec![usize::MAX; merged.len()];
@@ -113,7 +119,7 @@ pub(super) fn cut_code(
         }
     }
     merged.truncate(kept.len());
-    (codes, kept)
+    (sources, kept)
 }
 
 /// Give each function its file's target or, for a header, the nearest source target; headers

@@ -84,8 +84,9 @@ pub struct Graph<'a> {
     pub unit_targets: &'a [Option<usize>],
     /// per target: the targets it links (CMake)
     pub linked: &'a [BTreeSet<usize>],
-    /// virtual method → the methods it overrides directly
-    pub bases: &'a HashMap<String, Vec<String>>,
+    /// virtual method → the methods overriding it, directly or through others, sorted
+    /// (`direct::descendants`)
+    pub bases: &'a HashMap<&'a str, Vec<&'a str>>,
     /// per unit: whether it belongs to tests (excluded from production resolution)
     pub test_units: &'a [bool],
 }
@@ -126,25 +127,59 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
     let tests = prod.contains(&false);
     let ix = Index::new(g, prod);
     if !tests {
-        return pass(tus, &ix, false);
+        return finish(tus, &ix, flowed(tus, &ix), false);
     }
-    // the tests' pass beside production's, on the same lookups
+    // the tests' values beside production's, on the same lookups; then each pass's sites, which
+    // take all the machine's threads, one pass after the other
     let all = ix.with_reads(vec![true; tus.len()]);
-    let (test, mut r) = atlas_common::par::both(|| pass(tus, &all, true), || pass(tus, &ix, false));
-    r.test_edges = test.edges;
+    let (test, prod) = atlas_common::par::both(|| flowed(tus, &all), || flowed(tus, &ix));
+    let test_edges = finish(tus, &all, test, true).edges;
+    let mut r = finish(tus, &ix, prod, false);
+    r.test_edges = test_edges;
     r
 }
 
-fn pass(tus: &[crate::parse::Tu], ix: &Index, attribute_spawns: bool) -> Resolved {
-    let mut laps = crate::Laps::new("indirect");
-    let mut report = Report::default();
+/// The part of a pass that runs on one thread.
+struct Flowed {
+    held: Slots,
+    next: Next,
+    /// the channels' edges and how many channels
+    channels: (Vec<Found>, usize),
+    laps: crate::Laps,
+}
 
+fn flowed(tus: &[crate::parse::Tu], ix: &Index) -> Flowed {
+    let mut laps = crate::Laps::new("indirect");
     // 1. slots: functions go in, slots flow into slots, to a fixed point
     let (mut held, mut next) = flows(tus, ix);
     laps.lap("flows");
     let work = (held.keys().filter(|k| next.contains_key(*k)).cloned()).collect();
     fixpoint(&mut held, &next, work);
     bind_args(tus, ix, &mut held, &mut next);
+    laps.lap("fixpoint");
+    let channels = channels(tus, ix);
+    laps.lap("channels");
+    Flowed {
+        held,
+        next,
+        channels,
+        laps,
+    }
+}
+
+fn finish(
+    tus: &[crate::parse::Tu],
+    ix: &Index,
+    flowed: Flowed,
+    attribute_spawns: bool,
+) -> Resolved {
+    let Flowed {
+        mut held,
+        next,
+        channels: (chan, channels),
+        mut laps,
+    } = flowed;
+    let mut report = Report::default();
     // the slots a leaf lambda reaches: a call through them has nothing to draw
     let (mut leafy, mut work) = (FxHashSet::default(), vec![LEAF]);
     while let Some(k) = work.pop() {
@@ -155,7 +190,6 @@ fn pass(tus: &[crate::parse::Tu], ix: &Index, attribute_spawns: bool) -> Resolve
         }
     }
 
-    laps.lap("fixpoint");
     // 2. sites, each once, in function and source order
     let (mut edges, timers, mut unresolved_at, unresolved_by_owner) =
         site_edges(tus, ix, &mut held, &leafy, &mut report, attribute_spawns);
@@ -170,8 +204,6 @@ fn pass(tus: &[crate::parse::Tu], ix: &Index, attribute_spawns: bool) -> Resolve
 
     laps.lap("sites");
     // 3. channels
-    let (chan, channels) = channels(tus, ix);
-    laps.lap("channels");
     report.channels = channels;
     edges.extend(chan);
     report.unresolved_at = unresolved_at.into_iter().take(KEPT).collect();

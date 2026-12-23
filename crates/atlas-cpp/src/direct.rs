@@ -4,6 +4,7 @@ use crate::template_context::resolve_template_contexts;
 use crate::{BuildReport, Merged, Near, parse, pick_definition, poly, tests_api, tpl_inst};
 use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::schema::{CallSite, Confidence, Edge, EdgeContext, EdgeKind};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
 /// Orders an edge's call sites by position and keeps one per position: the deepest in loops,
@@ -71,11 +72,16 @@ pub(super) struct DirectSites {
     pub(super) base_cleanups: Vec<(usize, Site)>,
 }
 
+thread_local! {
+    /// a worker's sites of the function at hand, moved out as a list of their exact size
+    static SITES: RefCell<Vec<Site>> = const { RefCell::new(Vec::new()) };
+}
+
 /// The edges each function's calls make. Nothing after this reads the functions' calls.
 pub(super) fn direct_sites(
     p: &Placed,
     linked: &[BTreeSet<usize>],
-    [bases, prod_bases]: [&HashMap<String, Vec<String>>; 2],
+    (bases, prod_descendants): (&HashMap<String, Vec<String>>, &Overrides),
     c2: &tests_api::Found,
     tus: &[Tu],
 ) -> DirectSites {
@@ -85,7 +91,7 @@ pub(super) fn direct_sites(
         by_usr.entry(m.def.usr.as_str()).or_default().push(i);
     }
     // tests' callers see every override; production's only those production units declare (C-1)
-    let (descendants, prod_descendants) = (descendants(bases), descendants(prod_bases));
+    let descendants = descendants(bases);
     let all_overrides = |usr: &str| descendants.get(usr).map_or(&[][..], Vec::as_slice);
     let prod_overrides = |usr: &str| prod_descendants.get(usr).map_or(&[][..], Vec::as_slice);
     let test = c2.test_units();
@@ -148,13 +154,16 @@ pub(super) fn direct_sites(
             origins: &origins,
             graph_of: &graph_of,
         };
-        let mut sites = Vec::with_capacity(weight(from));
         let (mut unreached, mut called, mut cleanups) = Default::default();
         let m = &merged[from];
         let args = &template_args[usize::from(!graph)];
-        caller.calls(m, args, (&mut sites, &mut unreached), &mut called);
-        caller.destructors(m, &mut sites, &mut cleanups);
-        sites.shrink_to_fit();
+        let sites: Vec<Site> = SITES.with_borrow_mut(|sites| {
+            caller.calls(m, args, (sites, &mut unreached), &mut called);
+            caller.destructors(m, sites, &mut cleanups);
+            let mut exact = Vec::with_capacity(sites.len());
+            exact.append(sites);
+            exact
+        });
         (sites, unreached, called, cleanups)
     });
     let mut out: Vec<Vec<Site>> = Vec::with_capacity(merged.len());
@@ -186,8 +195,10 @@ pub(super) fn direct_sites(
     }
 }
 
-/// Base method → the methods overriding it, directly or through others.
-fn descendants(bases: &HashMap<String, Vec<String>>) -> FxHashMap<&str, Vec<&str>> {
+/// Base method → the methods overriding it, directly or through others, sorted.
+pub(super) type Overrides<'a> = FxHashMap<&'a str, Vec<&'a str>>;
+
+pub(super) fn descendants(bases: &HashMap<String, Vec<String>>) -> Overrides<'_> {
     let mut overriders: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
     for (m, list) in bases {
         for b in list {
@@ -229,6 +240,15 @@ struct Caller<'a> {
 }
 
 impl<'a> Caller<'a> {
+    /// The branch guards around `c`, for its edge: a function outside the graph has none.
+    fn guards(&self, c: &Call) -> Vec<String> {
+        if self.graph {
+            c.cond.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn calls(
         &self,
         m: &'a Merged,
@@ -281,9 +301,9 @@ impl<'a> Caller<'a> {
                     },
                     inferred: c.inferred || dynamic,
                     via: None,
-                    macro_name: c.macro_name.clone(),
+                    macro_name: graph.then(|| c.macro_name.clone()).flatten(),
                     loop_depth: c.loop_depth,
-                    cond: c.cond.clone(),
+                    cond: self.guards(c),
                 });
                 // hubs count a graph function's `call` edges, as Rust's do
                 if !dynamic {
@@ -351,7 +371,7 @@ impl<'a> Caller<'a> {
                     via: None,
                     macro_name: None,
                     loop_depth: c.loop_depth,
-                    cond: c.cond.clone(),
+                    cond: self.guards(c),
                 });
             }
         }

@@ -213,8 +213,13 @@ pub fn cut(text: &str, start: parse::At, end: parse::At) -> Option<String> {
     cut_lines(&lines, start, end)
 }
 
-/// [`cut`] on the file's lines.
-fn cut_lines(lines: &[&str], start: parse::At, end: parse::At) -> Option<String> {
+/// The lines from `start` to `end`, each as (spaces before its text, its text): the first one's
+/// text before the start column turns to spaces. None when the file has no such lines.
+fn taken_lines<'l>(
+    lines: &'l [&'l str],
+    start: parse::At,
+    end: parse::At,
+) -> Option<impl Iterator<Item = (usize, &'l str)> + Clone> {
     let (first, last) = (
         start.line.checked_sub(1)? as usize,
         end.line.checked_sub(1)? as usize,
@@ -222,10 +227,8 @@ fn cut_lines(lines: &[&str], start: parse::At, end: parse::At) -> Option<String>
     if first > last || last >= lines.len() {
         return None;
     }
-    // each line as (spaces before its text, its text): the first one's text before the start
-    // column turns to spaces
-    let mut taken: Vec<(usize, &str)> = Vec::with_capacity(last - first + 1);
-    for (i, &l) in lines[first..=last].iter().enumerate() {
+    let taken = lines[first..=last].iter().enumerate();
+    Some(taken.map(move |(i, &l)| {
         let mut l = l;
         if i == last - first {
             let e = (end.col.saturating_sub(1) as usize).min(l.len());
@@ -233,29 +236,40 @@ fn cut_lines(lines: &[&str], start: parse::At, end: parse::At) -> Option<String>
         }
         let s = (start.col.saturating_sub(1) as usize).min(l.len());
         match l.get(s..) {
-            Some(rest) if i == 0 => taken.push((s, rest)),
-            _ => taken.push((0, l)),
+            Some(rest) if i == 0 => (s, rest),
+            _ => (0, l),
         }
-    }
-    let indent = (taken.iter())
+    }))
+}
+
+/// Whether [`cut_lines`] gives a text: some line there is not blank.
+fn can_cut(lines: &[&str], start: parse::At, end: parse::At) -> bool {
+    taken_lines(lines, start, end).is_some_and(|mut t| t.any(|(_, l)| !l.trim().is_empty()))
+}
+
+/// [`cut`] on the file's lines.
+fn cut_lines(lines: &[&str], start: parse::At, end: parse::At) -> Option<String> {
+    let taken = taken_lines(lines, start, end)?;
+    // none when every line is blank: nothing to cut
+    let indent = (taken.clone())
         .filter(|(_, l)| !l.trim().is_empty())
         .map(|(pad, l)| pad + l.len() - l.trim_start().len())
-        .min()
-        .unwrap_or(0);
-    let mut code = String::with_capacity(taken.iter().map(|(pad, l)| pad + l.len() + 1).sum());
-    for (k, &(pad, l)) in taken.iter().enumerate() {
+        .min()?;
+    let size = |(pad, l): (usize, &str)| (pad + l.len()).saturating_sub(indent) + 1;
+    let mut code = String::with_capacity(taken.clone().map(size).sum());
+    for (k, (pad, l)) in taken.enumerate() {
         if k > 0 {
             code.push('\n');
         }
         if indent <= pad {
-            code.push_str(&" ".repeat(pad - indent));
+            code.extend(std::iter::repeat_n(' ', pad - indent));
             code.push_str(l);
         } else {
             code.push_str(l.get(indent - pad..).unwrap_or_else(|| l.trim_start()));
         }
     }
     code.truncate(code.trim_end().len());
-    (!code.is_empty()).then_some(code)
+    Some(code)
 }
 
 pub struct Built {
