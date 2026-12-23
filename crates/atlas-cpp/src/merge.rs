@@ -149,8 +149,7 @@ impl Gather {
             m.merge_ref_list(refs);
             let key = (m.def.file.clone(), m.def.start.line, variant, i);
             self.by_key.entry(m.def.usr.clone()).or_default().push(key);
-            self.merged.push(m);
-            self.firsts.push(f);
+            self.push_merged(m, f);
             if self.merged[i].units.len() > 1 {
                 self.index_kept(i);
             }
@@ -277,9 +276,19 @@ impl Gather {
             has_clean,
         };
         m.merge_refs(refs, sem_hash, has_clean);
-        self.merged.push(m);
-        self.firsts.push(Firsts::default());
+        self.push_merged(m, Firsts::default());
         i
+    }
+
+    /// Adds a function. The list is the longest one kept, of large values: it grows by half, not
+    /// to twice its size.
+    fn push_merged(&mut self, m: Merged, f: Firsts) {
+        let n = self.merged.len();
+        if n == self.merged.capacity() {
+            self.merged.reserve_exact((n / 2).max(64));
+        }
+        self.merged.push(m);
+        self.firsts.push(f);
     }
 }
 
@@ -601,16 +610,24 @@ impl Merged {
     /// Takes references `(symbol, line, access)`.
     fn merge_ref_list(&mut self, refs: impl IntoIterator<Item = (u32, u32, u8)>) {
         // a reference kept before takes the access in place; only new ones are sorted in
-        let mut fresh = Vec::new();
-        for (sym, line, access) in refs {
-            match (self.refs).binary_search_by_key(&(sym, line), |&(sym, line, _)| (sym, line)) {
-                Ok(k) => self.refs[k].2 |= access,
-                Err(_) => fresh.push((sym, line, access)),
-            }
-        }
+        let mut fresh: Vec<(u32, u32, u8)> = if self.refs.is_empty() {
+            refs.into_iter().collect()
+        } else {
+            (refs.into_iter())
+                .filter(|&(sym, line, access)| {
+                    let at = |&(sym, line, _): &(u32, u32, u8)| (sym, line);
+                    let kept = self.refs.binary_search_by_key(&(sym, line), at);
+                    kept.map(|k| self.refs[k].2 |= access).is_err()
+                })
+                .collect()
+        };
         if !fresh.is_empty() {
             // a stable sort finds the kept list's run already in order
-            self.refs.extend(fresh);
+            if self.refs.is_empty() {
+                self.refs = fresh;
+            } else {
+                self.refs.append(&mut fresh);
+            }
             self.refs.sort_by_key(|&(sym, line, _)| (sym, line));
             self.refs
                 .dedup_by(|(sym, line, access), (k_sym, k_line, k_access)| {
