@@ -1,6 +1,6 @@
 use super::{CallLine, Lang};
 use atlas_model::fx::{FxHashMap, FxHashSet};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::hash::{Hash, Hasher};
 
 type DebugKey = (u32, String);
@@ -43,13 +43,39 @@ impl<'a> Borrow<dyn DebugKeyRef + 'a> for DebugKey {
     }
 }
 
+/// The lines of a function.
+pub(super) struct Range {
+    pub(super) start: u32,
+    pub(super) end: u32,
+    pub(super) id: usize,
+    /// The last line of the C++ ranges up to this one, which are in order of their starts.
+    pub(super) reach: u32,
+}
+
 /// Exact Atlas source keys. Keep all IDs at a shared key so projection can detect ambiguity.
 pub struct DebugIndex {
     pub(super) lang: Lang,
     pub(super) files: FxHashMap<String, FxHashMap<DebugKey, Vec<usize>>>,
-    pub(super) ranges: FxHashMap<String, Vec<(u32, u32, usize)>>,
+    pub(super) ranges: FxHashMap<String, Vec<Range>>,
     pub(super) ids: Vec<String>,
     pub(super) trait_lines: FxHashSet<CallLine>,
+}
+
+/// An Atlas path as the debug metadata spells it.
+fn slashed(file: &str) -> Cow<'_, str> {
+    if file.contains('\\') {
+        file.replace('\\', "/").into()
+    } else {
+        file.into()
+    }
+}
+
+/// The entry of `file`, whose name is copied only for a new one.
+fn of_file<'m, T: Default>(files: &'m mut FxHashMap<String, T>, file: &str) -> &'m mut T {
+    if !files.contains_key(file) {
+        files.insert(file.to_owned(), T::default());
+    }
+    files.get_mut(file).expect("just inserted")
 }
 
 impl DebugIndex {
@@ -69,11 +95,12 @@ impl DebugIndex {
             let path = file.replace('\\', "/");
             let i = index.ids.len();
             let end = line + code.lines().count().saturating_sub(1) as u32;
-            index
-                .ranges
-                .entry(path.clone())
-                .or_default()
-                .push((line, end, i));
+            index.ranges.entry(path.clone()).or_default().push(Range {
+                start: line,
+                end,
+                id: i,
+                reach: end,
+            });
             let file = index.files.entry(path).or_default();
             index.ids.push(id.into());
             file.entry((line, name.into())).or_default().push(i);
@@ -86,8 +113,19 @@ impl DebugIndex {
         index
     }
 
+    /// Of functions (file, line, id, name, code).
     pub fn new_cpp<'a>(
         functions: impl IntoIterator<Item = (&'a str, u32, &'a str, &'a str, &'a str)>,
+    ) -> Self {
+        Self::new_cpp_lines(functions.into_iter().map(|(file, line, id, name, code)| {
+            let end = line + code.lines().count().saturating_sub(1) as u32;
+            (file, (line, end), id, name, code)
+        }))
+    }
+
+    /// Of functions (file, first and last line, id, name, code), the code read up to its body.
+    pub fn new_cpp_lines<'a>(
+        functions: impl IntoIterator<Item = (&'a str, (u32, u32), &'a str, &'a str, &'a str)>,
     ) -> Self {
         let mut index = Self {
             lang: Lang::Cpp,
@@ -98,21 +136,20 @@ impl DebugIndex {
         };
         let mut ids = FxHashMap::default();
         let mut headers = FxHashMap::<String, FxHashMap<DebugKey, Vec<usize>>>::default();
-        for (file, line, id, name, code) in functions {
+        for (file, (line, end), id, name, code) in functions {
             let i = *ids.entry(id).or_insert_with(|| {
                 index.ids.push(id.into());
                 index.ids.len() - 1
             });
             let name = cpp_short_name(name);
-            let file = file.replace('\\', "/");
-            let end = line + code.lines().count().saturating_sub(1) as u32;
-            index
-                .ranges
-                .entry(file.clone())
-                .or_default()
-                .push((line, end, i));
-            let keys = index.files.entry(file.clone()).or_default();
-            insert_key(keys, (line, name.into()), i);
+            let file = &*slashed(file);
+            of_file(&mut index.ranges, file).push(Range {
+                start: line,
+                end,
+                id: i,
+                reach: end,
+            });
+            insert_key(of_file(&mut index.files, file), (line, name.into()), i);
             let header = code.split_once('{').map_or(code, |(header, _)| header);
             if let Some((signature, _)) = header.split_once('(')
                 && let Some(spelling) = signature
@@ -125,15 +162,11 @@ impl DebugIndex {
                     .is_some_and(|prefix| prefix.ends_with('_'))
             {
                 // A TU can compile a C header with an optional macro namespace prefix.
-                insert_key(
-                    headers.entry(file.clone()).or_default(),
-                    (line, spelling.into()),
-                    i,
-                );
+                insert_key(of_file(&mut headers, file), (line, spelling.into()), i);
             }
             // Atlas records the extent start. Clang can point at the name or opening brace.
             if let Some((_, later)) = header.split_once('\n') {
-                let keys = headers.entry(file).or_default();
+                let keys = of_file(&mut headers, file);
                 for offset in 1..=later.split('\n').count() as u32 {
                     insert_key(keys, (line + offset, name.into()), i);
                 }
@@ -143,6 +176,14 @@ impl DebugIndex {
             let exact = index.files.entry(file).or_default();
             for (key, ids) in aliases {
                 exact.entry(key).or_insert(ids);
+            }
+        }
+        for ranges in index.ranges.values_mut() {
+            ranges.sort_by_key(|r| r.start);
+            let mut reach = 0;
+            for r in ranges {
+                reach = r.end.max(reach);
+                r.reach = reach;
             }
         }
         index
@@ -178,7 +219,7 @@ impl DebugIndex {
                 continue;
             }
             let name = cpp_short_name(name);
-            let keys = headers.entry(file.replace('\\', "/")).or_default();
+            let keys = of_file(&mut headers, &slashed(file));
             for line in (start_line + 1)..=body_line {
                 insert_key(keys, (line, name.into()), id);
             }
