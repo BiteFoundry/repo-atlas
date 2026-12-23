@@ -181,9 +181,10 @@ impl<'a> Origins<'a> {
                     });
                 }
             }
-            Origin::Either(a, b) => {
-                self.source_slots(a, overrides, visit);
-                self.source_slots(b, overrides, visit);
+            Origin::Any(items) => {
+                for item in items {
+                    self.source_slots(item, overrides, visit);
+                }
             }
             Origin::Cast(value, _) => self.source_slots(value, overrides, visit),
             _ => {}

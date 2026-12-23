@@ -6,11 +6,18 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs, process::Command, time::Duration};
 
-/// What a cache entry lists of each variant: id, head (file, errors and their counts), read
-/// files, excluded ones, the lengths of the result's frame.
+/// What a cache entry lists of each variant: id, head (file, errors and their counts, whether an
+/// `#include` was missing, the failure), read files, excluded ones, the lengths of the result's frame.
 type Meta = (
     [u8; 32],
-    (String, usize, Vec<String>, (usize, usize, usize)),
+    (
+        String,
+        usize,
+        Vec<String>,
+        (usize, usize, usize),
+        bool,
+        Option<String>,
+    ),
     Vec<(String, [u8; 16])>,
     Vec<(String, bool)>,
     u32,
@@ -31,7 +38,7 @@ fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
     for bucket in fs::read_dir(cache.dir()).unwrap() {
         for entry in fs::read_dir(bucket.unwrap().path()).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
-            let mut data = bytes.strip_prefix(b"AC24").unwrap();
+            let mut data = bytes.strip_prefix(b"AC25").unwrap();
             // the variants first, then the newest one's unit
             let metas: Vec<Meta> = postcard::from_bytes(&frame(&mut data)).unwrap();
             let tu: atlas_cpp::parse::Tu = postcard::from_bytes(&frame(&mut data)).unwrap();
@@ -669,10 +676,11 @@ fn processes_keep_each_units_includes() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// A process that ends without its result stops the others, also one waiting while a group's
-/// PCH builds, and the build returns that process's error; the PCHs' folder goes with the build.
+/// A process that ends without its result fails that unit alone: the units waiting while their
+/// group's PCH builds are parsed, the failure is not stored, and the PCHs' folder goes with the
+/// build.
 #[test]
-fn a_failed_process_stops_the_waiting_ones() {
+fn a_failed_process_fails_its_unit_alone() {
     let heavy = "#include <regex>\n#include <iostream>\n#include <functional>\n#include <map>\n";
     let files = [
         ("crash_here.cc", "int crash() { return 0; }\n".to_owned()),
@@ -689,12 +697,27 @@ fn a_failed_process_stops_the_waiting_ones() {
     // a build that never ends fails the test instead of holding it
     let (tx, rx) = std::sync::mpsc::channel();
     let (d, l) = (dir.clone(), log.clone());
-    std::thread::spawn(move || tx.send(build_units(&d, &units, (false, 2, None), &l).map(|_| ())));
-    let error = rx
+    std::thread::spawn(move || {
+        let cache = Cache::open(&d.join("cache")).unwrap();
+        let built =
+            [(); 2].map(|()| build_units(&d, &units, (false, 2, Some(&cache)), &l).unwrap());
+        let _ = tx.send(built);
+    });
+    let [cold, warm] = rx
         .recv_timeout(Duration::from_secs(120))
-        .expect("the build ends")
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("crash_here.cc"), "{error:#}");
+        .expect("the builds end");
+    for (built, counts) in [(&cold, (0, 3, 2)), (&warm, (2, 1, 0))] {
+        let failed = &built.report.failed_units;
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with("crash_here.cc: worker failed ("));
+        assert!(failed[0].contains("3)"), "its exit code: {failed:?}");
+        let names: Vec<_> = (built.atlas.base.functions.iter())
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(names.contains(&"g1") && names.contains(&"g2") && !names.contains(&"crash"));
+        let stats = built.report.cache.as_ref().unwrap();
+        assert_eq!((stats.hits, stats.parsed, stats.stored), counts);
+    }
     let (generated, _) = compiles(&log);
     assert!(generated.iter().all(|pch| !Path::new(pch).exists()));
     fs::remove_dir_all(dir).unwrap();

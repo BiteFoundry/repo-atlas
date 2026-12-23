@@ -82,6 +82,9 @@ pub(crate) struct UpdateArgs {
     /// C/C++: 매크로-격리 클러스터 PCH를 활성화해 대규모 C/C++ 콜드 인덱싱을 가속한다
     #[arg(long)]
     fast_pch: bool,
+    /// C/C++: 색인에 쓸 메모리 상한 (예: 24G, 512MiB). build와 같음
+    #[arg(long, value_name = "SIZE", value_parser = atlas_common::parse_byte_size)]
+    max_rss: Option<u64>,
 }
 
 pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
@@ -150,9 +153,14 @@ fn base_and_head(
     let repo = base_repo(&a.base)?;
     let lang = repo.lang();
     if lang == atlas_model::schema::Lang::Rust {
-        if a.no_git || a.no_cmake || a.report.is_some() || a.base_report.is_some() {
+        if a.no_git
+            || a.no_cmake
+            || a.report.is_some()
+            || a.base_report.is_some()
+            || a.max_rss.is_some()
+        {
             return Err(Failure::Other(anyhow::anyhow!(
-                "--no-git, --no-cmake, --report, --base-report는 C/C++ update 전용"
+                "--no-git, --no-cmake, --report, --base-report, --max-rss는 C/C++ update 전용"
             )));
         }
         let base = crate::read_checked(&a.base)?;
@@ -312,6 +320,8 @@ fn cpp_head(
             shard: None,
             shard_by: atlas_cpp::ShardBy::Mod,
             pch_warm: false,
+            cache_errors: false,
+            max_rss: a.max_rss,
         },
     )
 }

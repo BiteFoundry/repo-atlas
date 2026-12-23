@@ -167,10 +167,13 @@ impl<'a> Origins<'a> {
             Origin::Ret { class: Some(c), .. } if !self.derived.contains(c.as_str()) => {
                 Val::Set(BTreeSet::from([c.as_str()]))
             }
-            Origin::Either(a, b) => {
-                let mut value = self.eval(a, overrides);
-                if value != Val::Top {
-                    value.extend(self.eval(b, overrides));
+            Origin::Any(items) => {
+                let mut value = Val::Set(BTreeSet::new());
+                for item in items {
+                    value.extend(self.eval(item, overrides));
+                    if value == Val::Top {
+                        break;
+                    }
                 }
                 value
             }

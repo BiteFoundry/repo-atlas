@@ -72,6 +72,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 use targets::Targets;
 
+pub use build::selected_compile_units;
 pub use worker::worker_lines;
 
 /// Starts one worker process: a command that runs [`worker_lines`] on its stdin and stdout
@@ -305,6 +306,12 @@ pub struct Extra<'a> {
     /// empty atlas without parsing the units (`--pch-warm`, M3-D). A shard of the same cache plans
     /// its PCHs over all the units too, so it takes these and builds none of them again.
     pub pch_warm: bool,
+    /// Keep in `cache`, and read from it, the results of units with a missing `#include` or a
+    /// failed parse too (`--cache-errors`).
+    pub cache_errors: bool,
+    /// The memory in bytes the build and its worker processes should stay within (`--max-rss`,
+    /// Linux).
+    pub max_rss: Option<u64>,
 }
 
 /// How a shard of `--shard K/N` picks its units (`--shard-by`, M3-D).
