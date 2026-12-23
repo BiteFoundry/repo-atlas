@@ -49,7 +49,11 @@ pub struct AtlasOf<B> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surfaces: Option<Vec<PublicSurface>>,
     /// non-call repository symbol reference index (types, fields, globals, enumerators, macros) (C1)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_refs",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub refs: Option<RefIndex>,
     /// raw-file SHA-256 prefixes (32 hex chars) of the tip snapshot for `mcp --repo` drift checks
     #[serde(
@@ -109,6 +113,22 @@ impl Atlas {
         Self::check(serde_json::from_str(text)?)
     }
 
+    /// The atlas whose `len` bytes of text are in `input`, which are read piece by piece and never
+    /// in memory together. With `skip_refs`, `refs` is absent: it is passed over as JSON of any
+    /// kind. `None` when the text is not a plain atlas: [`Self::from_json`] may still read it as
+    /// one, or says what is wrong.
+    pub fn from_reader(input: &mut dyn std::io::Read, len: usize, skip_refs: bool) -> Option<Self> {
+        let _guard = Reading {
+            text_len: len,
+            graph_only: false,
+        }
+        .enter();
+        let before = SKIP_REFS.replace(skip_refs);
+        let atlas = Reader::new(input).read::<Self>();
+        SKIP_REFS.set(before);
+        atlas.ok().filter(|atlas| atlas.schema == crate::SCHEMA)
+    }
+
     pub fn from_value(value: serde_json::Value) -> Result<Self, LoadError> {
         Self::check(serde_json::from_value(value)?)
     }
@@ -141,6 +161,8 @@ thread_local! {
     static READING: Cell<Reading> = const {
         Cell::new(Reading { text_len: 0, graph_only: false })
     };
+    /// see [`Atlas::from_reader`]
+    static SKIP_REFS: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Reading {
@@ -291,6 +313,14 @@ fn read_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error
         return Ok(String::new());
     }
     String::deserialize(de)
+}
+
+fn read_refs<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RefIndex>, D::Error> {
+    if SKIP_REFS.get() {
+        serde::de::IgnoredAny::deserialize(de)?;
+        return Ok(None);
+    }
+    Option::deserialize(de)
 }
 
 fn read_tests<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<Test>>, D::Error> {
@@ -1168,3 +1198,37 @@ record!(ScBug {
     pub states: Vec<String>,
     pub actions: Vec<String>,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reader_gives_the_same_atlas_and_can_leave_refs_out() {
+        let text = include_str!("../../../fixtures/strata/atlas-data.json");
+        let refs = r#"{"symbols": [{"symbol": "s\"]", "name": "s", "kind": "global",
+            "file": "a.c", "line": 3}], "byFn": {"f}": [{"sym": 0, "access": 3, "lines": [4, 9]}]}}"#;
+        let with = |refs: &str| text.replacen('{', &format!("{{\"refs\": {refs},"), 1);
+        let read = |text: &str, skip| Atlas::from_reader(&mut text.as_bytes(), text.len(), skip);
+
+        let whole = Atlas::from_json(&with(refs)).unwrap();
+        assert_eq!(whole.refs.as_ref().unwrap().by_fn["f}"][0].lines, [4, 9]);
+        let mut without = whole.clone();
+        without.refs = None;
+        assert!(read(&with(refs), true).as_ref() == Some(&without));
+        // the next read keeps them
+        assert!(read(&with(refs), false).as_ref() == Some(&whole));
+        assert!(read(text, true).as_ref() == Some(&without));
+        assert!(read(&with("null"), true).as_ref() == Some(&without));
+
+        // what is passed over is still JSON, not nested without an end
+        let deep = "[".repeat(99) + &"]".repeat(99);
+        for bad in [
+            "", "[1,]", "[1 2]", "{\"a\"}", "{1: 2}", "[}", "tru", "\"\\x\"", &deep,
+        ] {
+            assert!(read(&with(bad), true).is_none(), "{bad}");
+        }
+        assert!(read(&text.replacen(crate::SCHEMA, "other/1", 1), true).is_none());
+        assert!(read(&text[..text.len() / 2], true).is_none());
+    }
+}

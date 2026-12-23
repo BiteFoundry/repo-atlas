@@ -1,28 +1,5 @@
 use super::*;
 
-fn visit_contexts<'s>(
-    start: &[u32],
-    to: &[Node],
-    edges: &[&'s Edge],
-    mut intern_state: impl FnMut(Node, &'s str),
-) {
-    for (u, bounds) in start.windows(2).enumerate() {
-        for a in bounds[0] as usize..bounds[1] as usize {
-            let v = to[a];
-            if let Some(rules) = edges[a].ctx.as_deref() {
-                for r in rules {
-                    if let Some(cf) = r.from.as_deref() {
-                        intern_state(u as Node, cf);
-                    }
-                    if let Some(ct) = r.to.as_deref() {
-                        intern_state(v, ct);
-                    }
-                }
-            }
-        }
-    }
-}
-
 impl<'s> CtxGraph<'s> {
     pub(super) fn build(
         n: usize,
@@ -36,73 +13,65 @@ impl<'s> CtxGraph<'s> {
             return None;
         }
         let mut state_node: Vec<Node> = (0..n).map(|i| i as Node).collect();
-        let mut state_ctx: Vec<Option<&'s str>> = vec![None; n];
         let mut state_map: FxHashMap<(Node, &'s str), u32> = FxHashMap::default();
-        let mut per_node: Vec<Vec<u32>> = (0..n).map(|i| vec![i as u32]).collect();
-        visit_contexts(start, to, edges, |u, c| {
-            state_map.entry((u, c)).or_insert_with(|| {
+        let mut state = |u: Node, c: &'s str| {
+            *state_map.entry((u, c)).or_insert_with(|| {
                 let id = u32::try_from(state_node.len()).expect("fewer than 4 billion states");
                 state_node.push(u);
-                state_ctx.push(Some(c));
-                per_node[u as usize].push(id);
                 id
-            });
-        });
-        let s_len = state_node.len();
-        let mut ns_start = Vec::with_capacity(n + 1);
-        let mut ns_list = Vec::with_capacity(s_len);
-        for list in per_node {
-            ns_start.push(ns_list.len() as u32);
-            ns_list.extend(list);
-        }
-        ns_start.push(ns_list.len() as u32);
-
-        let mut s_start = Vec::with_capacity(s_len + 1);
-        let mut s_to = Vec::with_capacity(edges.len());
-        let mut s_indirect = Vec::with_capacity(edges.len());
-        let mut s_follow = Vec::with_capacity(edges.len());
-        let mut s_edges = Vec::with_capacity(edges.len());
-        let mut s_canon_arc = Vec::with_capacity(edges.len());
-        let mut indeg = vec![0u32; s_len + 1];
-
-        for st in 0..s_len {
-            s_start.push(u32::try_from(s_to.len()).expect("fewer than 4 billion state arcs"));
-            let u = state_node[st] as usize;
-            let cur = state_ctx[st];
+            })
+        };
+        // The rules of all arcs as states (NONE: without `from`), each once per arc.
+        let mut rules: Vec<(u32, u32)> = Vec::new();
+        let mut rule_start = Vec::with_capacity(edges.len() + 1);
+        for u in 0..n {
             for a in start[u] as usize..start[u + 1] as usize {
-                let v = to[a];
-                let e = edges[a];
-                for next in e.step_ctx(cur) {
-                    let vst = match next {
-                        None => v,
-                        Some(ct) => state_map[&(v, ct)],
-                    };
-                    s_to.push(vst);
-                    s_indirect.push(indirect[a]);
-                    s_follow.push(follow[a]);
-                    s_edges.push(e);
-                    s_canon_arc.push(a as u32);
-                    indeg[vst as usize + 1] += 1;
+                let first = rules.len();
+                rule_start.push(first);
+                for r in edges[a].ctx.iter().flatten() {
+                    let from = r.from.as_deref().map_or(NONE, |c| state(u as Node, c));
+                    let rule = (from, r.to.as_deref().map_or(to[a], |c| state(to[a], c)));
+                    if !rules[first..].contains(&rule) {
+                        rules.push(rule);
+                    }
                 }
             }
         }
-        s_start.push(s_to.len() as u32);
-        for i in 0..s_len {
-            indeg[i + 1] += indeg[i];
-        }
-        let s_rstart = indeg.clone();
-        let mut fill = indeg;
-        let sm = s_to.len();
-        let mut s_rarc = vec![0u32; sm];
-        let mut s_from = vec![0u32; sm];
-        for st in 0..s_len {
-            for a in s_start[st]..s_start[st + 1] {
-                let t = s_to[a as usize] as usize;
-                s_rarc[fill[t] as usize] = a;
-                s_from[a as usize] = st as u32;
-                fill[t] += 1;
+        rule_start.push(rules.len());
+        let s_len = state_node.len();
+        let (ns_start, ns_list) = grouped(n, state_node.iter().copied());
+
+        // (source state, target state, canonical arc) in canonical arc order, and for each arc what
+        // `Edge::step_ctx` gives for each state of its source, in that order
+        let mut arcs: Vec<(u32, u32, u32)> = Vec::with_capacity(edges.len());
+        for u in 0..n {
+            let states = &ns_list[ns_start[u] as usize..ns_start[u + 1] as usize];
+            for a in start[u] as usize..start[u + 1] as usize {
+                let (base, arc) = (u as u32, a as u32);
+                if edges[a].ctx.is_none() {
+                    arcs.extend(states.iter().map(|&st| (st, to[a], arc)));
+                    continue;
+                }
+                let rules = &rules[rule_start[a]..rule_start[a + 1]];
+                let specific = rules.iter().any(|r| r.0 != NONE);
+                if rules.iter().all(|r| r.0 != NONE) {
+                    arcs.push((base, to[a], arc));
+                }
+                for &(from, next) in rules {
+                    if from != NONE {
+                        arcs.push((from, next, arc));
+                    } else if specific {
+                        arcs.push((base, next, arc));
+                    } else {
+                        arcs.extend(states.iter().map(|&st| (st, next, arc)));
+                    }
+                }
             }
         }
+        let (s_start, order) = grouped(s_len, arcs.iter().map(|a| a.0));
+        let arcs: Vec<_> = order.into_iter().map(|i| arcs[i as usize]).collect();
+        let s_to: Vec<u32> = arcs.iter().map(|a| a.1).collect();
+        let (s_rstart, s_rarc) = grouped(s_len, s_to.iter().copied());
         Some(CtxGraph {
             state_node,
             state_map,
@@ -110,13 +79,112 @@ impl<'s> CtxGraph<'s> {
             ns_list,
             start: s_start,
             to: s_to,
-            indirect: s_indirect,
-            follow: s_follow,
-            edges: s_edges,
-            canon_arc: s_canon_arc,
-            from: s_from,
+            indirect: arcs.iter().map(|a| indirect[a.2 as usize]).collect(),
+            follow: arcs.iter().map(|a| follow[a.2 as usize]).collect(),
+            edges: arcs.iter().map(|a| edges[a.2 as usize]).collect(),
+            canon_arc: arcs.iter().map(|a| a.2).collect(),
+            from: arcs.iter().map(|a| a.0).collect(),
             rstart: s_rstart,
             rarc: s_rarc,
         })
+    }
+}
+
+/// The positions of `keys` (each less than `n`) by key, in order within a key: those of key k are
+/// `list[start[k]..start[k + 1]]`.
+fn grouped(n: usize, keys: impl ExactSizeIterator<Item = u32> + Clone) -> (Vec<u32>, Vec<u32>) {
+    let mut start = vec![0u32; n + 1];
+    let mut list = vec![0u32; keys.len()];
+    u32::try_from(list.len()).expect("fewer than 4 billion state arcs");
+    for k in keys.clone() {
+        start[k as usize + 1] += 1;
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut fill = start.clone();
+    for (i, k) in keys.enumerate() {
+        list[fill[k as usize] as usize] = i as u32;
+        fill[k as usize] += 1;
+    }
+    (start, list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Every state's arcs are what `Edge::step_ctx` gives for its context, arc by arc.
+    #[test]
+    fn state_arcs_are_the_steps_of_each_state() {
+        let rule = |from: Option<&str>, to: Option<&str>| match (from, to) {
+            (None, None) => json!({}),
+            (Some(f), None) => json!({"from": f}),
+            (None, Some(t)) => json!({"to": t}),
+            (Some(f), Some(t)) => json!({"from": f, "to": t}),
+        };
+        let any = [
+            rule(None, Some("x")),
+            rule(None, None),
+            rule(None, Some("x")),
+        ];
+        let own = [
+            rule(Some("x"), Some("y")),
+            rule(Some("y"), None),
+            rule(Some("x"), Some("x")),
+            rule(Some("x"), Some("y")),
+        ];
+        let mixed = [rule(None, Some("y")), rule(Some("x"), Some("y"))];
+        let lists = [
+            None,
+            Some(json!([])),
+            Some(json!(any)),
+            Some(json!(own)),
+            Some(json!(mixed)),
+        ];
+        let mut edges: Vec<Edge> = Vec::new();
+        let (mut start, mut to) = (vec![0u32], Vec::new());
+        for u in 0..3u32 {
+            for (i, ctx) in lists.iter().enumerate() {
+                let v = (u + i as u32) % 3;
+                let mut e = json!({"from": u.to_string(), "to": v.to_string(), "kind": "call"});
+                if let Some(ctx) = ctx {
+                    e["ctx"] = ctx.clone();
+                }
+                edges.push(serde_json::from_value(e).unwrap());
+                to.push(v);
+            }
+            start.push(to.len() as u32);
+        }
+        let listed: Vec<&Edge> = edges.iter().collect();
+        let flags = vec![true; to.len()];
+        let g = CtxGraph::build(3, &start, &to, &flags, &flags, &listed).unwrap();
+        assert_eq!(g.state_node.len(), 9);
+        let mut ctx_of = vec![None; g.state_node.len()];
+        for (&(u, c), &st) in &g.state_map {
+            assert_eq!(g.state_node[st as usize], u);
+            ctx_of[st as usize] = Some(c);
+        }
+        for (st, &u) in g.state_node.iter().enumerate() {
+            let mut want = Vec::new();
+            for a in start[u as usize]..start[u as usize + 1] {
+                for next in edges[a as usize].step_ctx(ctx_of[st]) {
+                    let v = to[a as usize];
+                    want.push((a, next.map_or(v, |c| g.state_map[&(v, c)])));
+                }
+            }
+            let got: Vec<_> = g
+                .arcs(st as u32)
+                .map(|i| (g.canon_arc[i], g.to[i]))
+                .collect();
+            assert_eq!(got, want, "{u} {:?}", ctx_of[st]);
+            for i in g.arcs(st as u32) {
+                assert_eq!(g.from[i], st as u32);
+                assert!(g.incoming(g.to[i]).contains(&(i as u32)));
+            }
+            assert!(g.incoming(st as u32).is_sorted());
+            assert!(g.states_of(u).contains(&(st as u32)) && g.states_of(u).is_sorted());
+        }
     }
 }

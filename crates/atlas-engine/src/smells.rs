@@ -2,8 +2,9 @@
 //! `duplicate`, `unreached`, `global_state`, `nested_loop`, `loop_hot_op`) (C10).
 //! Implemented in Wave 3C Track 3C-1.
 
-use crate::hotspots::scan_loop_hot_ops;
+use crate::hotspots::{map_functions, norm_path, scan_loop_hot_ops};
 use crate::{NowhereReach, RefsIndex, StaticMetrics, StaticMetricsIndex, View, build_refs_index};
+use atlas_model::fx::FxHashSet;
 use atlas_model::schema::{Atlas, EdgeKind, Function, RefKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -136,7 +137,7 @@ impl SmellsResult {
             atlas,
             view,
             metrics: static_metrics,
-            prefix: norm_path(opts.scope_prefix.as_deref().unwrap_or_default()),
+            prefix: norm_path(opts.scope_prefix.as_deref().unwrap_or_default()).into_owned(),
             krate: opts.krate.as_deref(),
         };
         let mut items = Vec::new();
@@ -175,11 +176,6 @@ impl SmellsResult {
             items,
         }
     }
-}
-
-/// The same path form as the hotspot scope: forward slashes, no leading `./`.
-fn norm_path(p: &str) -> String {
-    p.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
 fn round3(x: f64) -> f64 {
@@ -231,6 +227,46 @@ fn item(kind: SmellKind, severity: SmellSeverity, score: f64, target: String) ->
     }
 }
 
+fn loop_hot_op(f: &Function) -> Option<SmellItem> {
+    let mut ops = scan_loop_hot_ops(&f.code, f.line, &f.file);
+    ops.sort_by_key(|o| (std::cmp::Reverse(o.loop_depth), o.line));
+    let best = ops.first()?;
+    let of = |kind: &'static str| ops.iter().filter(move |o| o.kind == kind);
+    let [alloc, lock, io] = ["alloc", "lock", "io"].map(|kind| of(kind).count());
+    let weight = |kind: &str| if kind == "alloc" { 1.0 } else { 3.0 };
+    let score = ops.iter().map(|o| f64::from(o.loop_depth) * weight(o.kind));
+    let named: Vec<String> = ["alloc", "lock", "io"]
+        .iter()
+        .filter_map(|&kind| {
+            let names: BTreeSet<&str> = of(kind).map(|o| o.op).collect();
+            let names: Vec<&str> = names.into_iter().collect();
+            (!names.is_empty()).then(|| format!("{kind}: {}", names.join(", ")))
+        })
+        .collect();
+    let listed: Vec<Value> = (ops.iter().take(10))
+        .map(|o| json!({"kind": o.kind, "op": o.op, "line": o.line, "loopDepth": o.loop_depth}))
+        .collect();
+    let item = fn_item(
+        SmellKind::LoopHotOp,
+        severity(best.loop_depth >= 2 || lock + io > 0),
+        score.sum(),
+        f,
+        format!(
+            "loop depth {} contains {} hot op{} ({})",
+            best.loop_depth,
+            ops.len(),
+            if ops.len() == 1 { "" } else { "s" },
+            named.join("; ")
+        ),
+        json!({"maxLoopDepth": best.loop_depth, "count": ops.len(),
+            "byKind": {"alloc": alloc, "lock": lock, "io": io}, "ops": listed}),
+    );
+    Some(SmellItem {
+        line: Some(best.line),
+        ..item
+    })
+}
+
 struct Cx<'v, 'a> {
     atlas: &'v Atlas,
     view: &'v View<'a>,
@@ -242,7 +278,7 @@ struct Cx<'v, 'a> {
 impl<'a> Cx<'_, 'a> {
     fn in_scope(&self, f: &Function) -> bool {
         self.krate.is_none_or(|k| f.krate == k)
-            && (self.prefix.is_empty() || norm_path(&f.file).starts_with(&self.prefix))
+            && (self.prefix.is_empty() || norm_path(&f.file).starts_with(&*self.prefix))
     }
 
     fn function(&self, id: &str) -> Option<&'a Function> {
@@ -340,47 +376,10 @@ impl<'a> Cx<'_, 'a> {
     /// body: one item per function, at the deepest (then the first) of them.
     fn loop_hot_ops(&self, out: &mut Vec<SmellItem>) {
         let functions = self.view.snapshot.functions.values().copied();
-        for f in functions.filter(|f| self.in_scope(f)) {
-            let mut ops = scan_loop_hot_ops(&f.code, f.line, &f.file);
-            ops.sort_by_key(|o| (std::cmp::Reverse(o.loop_depth), o.line));
-            let Some(best) = ops.first() else {
-                continue;
-            };
-            let of = |kind: &'static str| ops.iter().filter(move |o| o.kind == kind);
-            let [alloc, lock, io] = ["alloc", "lock", "io"].map(|kind| of(kind).count());
-            let weight = |kind: &str| if kind == "alloc" { 1.0 } else { 3.0 };
-            let score = ops.iter().map(|o| f64::from(o.loop_depth) * weight(o.kind));
-            let named: Vec<String> = ["alloc", "lock", "io"]
-                .iter()
-                .filter_map(|&kind| {
-                    let names: BTreeSet<&str> = of(kind).map(|o| o.op).collect();
-                    let names: Vec<&str> = names.into_iter().collect();
-                    (!names.is_empty()).then(|| format!("{kind}: {}", names.join(", ")))
-                })
-                .collect();
-            let listed: Vec<Value> = (ops.iter().take(10))
-                .map(|o| json!({"kind": o.kind, "op": o.op, "line": o.line, "loopDepth": o.loop_depth}))
-                .collect();
-            let item = fn_item(
-                SmellKind::LoopHotOp,
-                severity(best.loop_depth >= 2 || lock + io > 0),
-                score.sum(),
-                f,
-                format!(
-                    "loop depth {} contains {} hot op{} ({})",
-                    best.loop_depth,
-                    ops.len(),
-                    if ops.len() == 1 { "" } else { "s" },
-                    named.join("; ")
-                ),
-                json!({"maxLoopDepth": best.loop_depth, "count": ops.len(),
-                    "byKind": {"alloc": alloc, "lock": lock, "io": io}, "ops": listed}),
-            );
-            out.push(SmellItem {
-                line: Some(best.line),
-                ..item
-            });
-        }
+        let looping: Vec<&Function> = functions
+            .filter(|f| self.in_scope(f) && !self.metrics.loopless.contains(f.id.as_str()))
+            .collect();
+        out.extend(map_functions(&looping, loop_hot_op).into_iter().flatten());
     }
 
     fn hubs(&self, out: &mut Vec<SmellItem>) {
@@ -388,9 +387,15 @@ impl<'a> Cx<'_, 'a> {
             if m.fan_in < 10 {
                 continue;
             }
-            let (mut files, mut crates) = (BTreeSet::new(), BTreeSet::new());
-            for (from, _, _) in self.view.callers(&f.id) {
-                if let Some(c) = self.function(from) {
+            let (mut files, mut crates) = (FxHashSet::default(), FxHashSet::default());
+            let graph = &self.view.graph;
+            let into = graph
+                .node(&f.id)
+                .into_iter()
+                .flat_map(|n| graph.arcs_into(n));
+            for (from, ..) in into {
+                // a node that is no function has no file
+                if let Some((_, c)) = self.view.snapshot.functions.get_index(from as usize) {
                     files.insert(norm_path(&c.file));
                     crates.insert(c.krate.as_str());
                 }
@@ -611,7 +616,7 @@ impl<'a> Cx<'_, 'a> {
             if !((total >= 2 && writers >= 1) || writers >= 2) {
                 continue;
             }
-            let own_file = self.krate.is_none() && norm_path(&sym.file).starts_with(&self.prefix);
+            let own_file = self.krate.is_none() && norm_path(&sym.file).starts_with(&*self.prefix);
             if !own_file && !users.iter().any(|(f, _)| self.in_scope(f)) {
                 continue;
             }

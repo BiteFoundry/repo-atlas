@@ -10,6 +10,10 @@
 //! - [`report`]: a run of the log as Markdown
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod agent;
 pub mod baseline;
 mod beam;
@@ -355,6 +359,19 @@ pub fn read(path: &Path) -> anyhow::Result<String> {
 }
 
 pub fn load_atlas(path: &Path) -> anyhow::Result<Atlas> {
+    read_atlas(path, false)
+}
+
+/// The atlas in the file, read in pieces. With `skip_refs` its `refs` is absent.
+fn read_atlas(path: &Path, skip_refs: bool) -> anyhow::Result<Atlas> {
+    // what is no regular file can be read only once
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+        && let Ok(mut file) = std::fs::File::open(path)
+        && let Some(atlas) = Atlas::from_reader(&mut file, meta.len() as usize, skip_refs)
+    {
+        return Ok(atlas);
+    }
     Atlas::from_json(&read(path)?).with_context(|| path.display().to_string())
 }
 
@@ -373,7 +390,8 @@ fn main() -> anyhow::Result<()> {
             time_budget,
         } => {
             queue.mode = mode;
-            let atlas = load_atlas(&atlas)?;
+            // nothing the candidates of `pick_scoped` come from reads the reference index
+            let atlas = read_atlas(&atlas, true)?;
             let mut scope = triage::TriageScope {
                 include_prefix,
                 seeds: seed,
@@ -579,6 +597,25 @@ mod tests {
         };
         let cfg = args.load_config(matches.subcommand_matches("run").unwrap())?;
         Ok((args, cfg))
+    }
+
+    #[test]
+    fn triage_reads_the_atlas_without_refs_and_errors_are_those_of_the_whole_text() {
+        let dir = fixture::temp("read-atlas");
+        let path = dir.join("atlas.json");
+        let mut atlas = fixture::atlas(&[("a", 1, "fn a() {}")], &[], &[], &["a"]);
+        atlas.refs = Some(Default::default());
+        fs::write(&path, serde_json::to_string(&atlas).unwrap()).unwrap();
+        assert_eq!(load_atlas(&path).unwrap(), atlas);
+        atlas.refs = None;
+        assert_eq!(read_atlas(&path, true).unwrap(), atlas);
+        fs::write(&path, "{\"schema\": 1.5}").unwrap();
+        for skip_refs in [false, true] {
+            let want = Atlas::from_json("{\"schema\": 1.5}").unwrap_err();
+            let got = read_atlas(&path, skip_refs).unwrap_err();
+            assert_eq!(got.chain().nth(1).unwrap().to_string(), want.to_string());
+            assert!(read_atlas(&dir.join("absent.json"), skip_refs).is_err());
+        }
     }
 
     #[test]

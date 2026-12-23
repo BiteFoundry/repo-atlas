@@ -4,11 +4,12 @@
 
 use crate::View;
 use crate::sidecar::{HistoryFileMetric, MetricsSidecar, ProfileMetric};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::schema::{Atlas, Function};
 use serde::{Deserialize, Serialize};
 use std::array::from_fn;
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::path::Path;
 
 /// Static metrics computed on the fly from `Function.code` and the call graph.
@@ -37,7 +38,10 @@ impl StaticMetrics {
 /// Precomputed per-function static metrics for one loaded snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct StaticMetricsIndex {
-    pub by_id: HashMap<String, StaticMetrics>,
+    pub by_id: FxHashMap<String, StaticMetrics>,
+    /// The functions whose code was read and has no loop, so that [`scan_loop_hot_ops`] finds
+    /// nothing in it.
+    pub(crate) loopless: FxHashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,34 +177,35 @@ pub fn compute_static_metrics(atlas: &Atlas, view: &View<'_>) -> StaticMetricsIn
     let _ = atlas;
     let functions = &view.snapshot.functions;
     let listed: Vec<&Function> = functions.values().copied().collect();
-    let mut metrics = measure_all(&listed);
-    for e in view.snapshot.edges.values().flatten() {
-        if let Some(n) = functions.get_index_of(e.from.as_str()) {
-            metrics[n].fan_out += 1;
+    let measured = map_functions(&listed, measure);
+    let mut index = StaticMetricsIndex::default();
+    index.by_id.reserve(listed.len());
+    // the graph's nodes are the snapshot's functions, in this order, then other edge targets
+    for (n, (id, (mut m, loops))) in (0..).zip(functions.keys().zip(measured)) {
+        (m.fan_in, m.fan_out) = view.graph.degrees(n);
+        if !loops {
+            index.loopless.insert(id.to_string());
         }
-        if let Some(n) = functions.get_index_of(e.to.as_str()) {
-            metrics[n].fan_in += 1;
-        }
+        index.by_id.insert(id.to_string(), m);
     }
-    let ids = functions.keys().map(|id| id.to_string());
-    StaticMetricsIndex {
-        by_id: ids.zip(metrics).collect(),
-    }
+    index
 }
 
-/// [`function_metrics`] of each function, in order. A large snapshot is split between threads; where
-/// there are none (WebAssembly) `available_parallelism` is an error.
-fn measure_all(functions: &[&Function]) -> Vec<StaticMetrics> {
-    fn measure(part: &[&Function]) -> Vec<StaticMetrics> {
-        part.iter().map(|f| function_metrics(f)).collect()
-    }
+/// `of` each function, in order. A long list is split between threads; where there are none
+/// (WebAssembly) `available_parallelism` is an error.
+pub(crate) fn map_functions<T: Send>(
+    functions: &[&Function],
+    of: impl Fn(&Function) -> T + Sync,
+) -> Vec<T> {
+    let all = |part: &[&Function]| -> Vec<T> { part.iter().map(|f| of(f)).collect() };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     if functions.len() < 256 || threads == 1 {
-        return measure(functions);
+        return all(functions);
     }
+    let all = &all;
     std::thread::scope(|s| {
         let parts: Vec<_> = (functions.chunks(functions.len().div_ceil(threads)))
-            .map(|part| s.spawn(move || measure(part)))
+            .map(|part| s.spawn(move || all(part)))
             .collect();
         let join = |t: std::thread::ScopedJoinHandle<'_, _>| {
             t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
@@ -221,45 +226,37 @@ pub fn hotspots(
     opts: &HotspotOptions,
 ) -> HotspotsResult {
     let _ = atlas;
-    let has_profile = metrics.is_some_and(|m| !m.profile.is_empty());
+    const FACTORS: [&str; 5] = ["complexity", "fan_in", "fan_out", "churn", "profile"];
+    let weights = shares(&opts.weights, metrics);
+    let rows: Vec<HotspotRow> = HotspotsResult::ranked(view, static_index, metrics, opts)
+        .into_iter()
+        .map(|r| HotspotRow {
+            id: r.id.to_string(),
+            name: r.f.name.clone(),
+            file: r.f.file.clone(),
+            line: r.f.line,
+            krate: r.f.krate.clone(),
+            score: r.score,
+            metrics: r.metrics,
+            profile: r.profile.cloned(),
+            history: r.history.cloned(),
+            owners: r.history.map(|h| h.owners.clone()).unwrap_or_default(),
+            factors: (FACTORS.iter().zip(weights).zip(r.norms))
+                .filter(|&((_, w), _)| w > 0.0)
+                .map(|((name, w), n)| HotspotFactor {
+                    name: (*name).to_string(),
+                    normalized: round(n, 4),
+                    weight: round(w, 4),
+                    contribution: round(100.0 * w * n, 2),
+                })
+                .collect(),
+        })
+        .collect();
     let has_history = metrics.is_some_and(|m| !m.history.is_empty());
-    let prefix = norm_path(opts.scope_prefix.as_deref().unwrap_or_default());
-    let mut rows = Vec::new();
-    for (&id, &f) in &view.snapshot.functions {
-        let in_crate = opts.krate.as_ref().is_none_or(|k| f.krate == *k);
-        let in_scope = || prefix.is_empty() || norm_path(&f.file).starts_with(&prefix);
-        if !in_crate || !in_scope() {
-            continue;
-        }
-        let cached = static_index.by_id.get(id).copied();
-        let m = cached.unwrap_or_else(|| function_metrics(f));
-        if opts.min_lines.is_some_and(|min| m.lines < min) {
-            continue;
-        }
-        let profile = metrics
-            .and_then(|s| (s.profile.get(id)).or_else(|| s.profile.get(f.symbol.as_deref()?)));
-        let history = metrics
-            .and_then(|s| (s.history.get(&f.file)).or_else(|| s.history.get(&norm_path(&f.file))));
-        rows.push(HotspotRow {
-            id: id.to_string(),
-            name: f.name.clone(),
-            file: f.file.clone(),
-            line: f.line,
-            krate: f.krate.clone(),
-            score: 0.0,
-            metrics: m,
-            profile: profile.cloned(),
-            history: history.cloned(),
-            owners: history.map(|h| h.owners.clone()).unwrap_or_default(),
-            factors: Vec::new(),
-        });
-    }
-    score(&mut rows, &opts.weights, has_history, has_profile);
-    sort(&mut rows, opts.sort_by);
     HotspotsResult {
         total_candidates: rows.len(),
         rows,
-        has_profile,
+        has_profile: metrics.is_some_and(|m| !m.profile.is_empty()),
         has_history,
         history_granularity: metrics
             .and_then(|m| m.history_granularity.clone())
@@ -267,8 +264,68 @@ pub fn hotspots(
     }
 }
 
+/// A row of [`hotspots`] before anything is copied or its factors are written out.
+#[derive(Debug, Clone)]
+pub struct RankedHotspot<'a> {
+    pub id: &'a str,
+    pub score: f64,
+    pub metrics: StaticMetrics,
+    pub profile: Option<&'a ProfileMetric>,
+    history: Option<&'a HistoryFileMetric>,
+    f: &'a Function,
+    /// Each factor's value, 0..=1.
+    norms: [f64; 5],
+}
+
+impl HotspotsResult {
+    /// The rows of [`hotspots`], in its order, for a caller that needs only what ranks them.
+    pub fn ranked<'a>(
+        view: &'a View<'_>,
+        static_index: &StaticMetricsIndex,
+        metrics: Option<&'a MetricsSidecar>,
+        opts: &HotspotOptions,
+    ) -> Vec<RankedHotspot<'a>> {
+        let prefix = norm_path(opts.scope_prefix.as_deref().unwrap_or_default());
+        let mut rows = Vec::new();
+        for (&id, &f) in &view.snapshot.functions {
+            let in_crate = opts.krate.as_ref().is_none_or(|k| f.krate == *k);
+            let in_scope = || prefix.is_empty() || norm_path(&f.file).starts_with(&*prefix);
+            if !in_crate || !in_scope() {
+                continue;
+            }
+            let cached = static_index.by_id.get(id).copied();
+            let m = cached.unwrap_or_else(|| function_metrics(f));
+            if opts.min_lines.is_some_and(|min| m.lines < min) {
+                continue;
+            }
+            let profile = metrics
+                .and_then(|s| (s.profile.get(id)).or_else(|| s.profile.get(f.symbol.as_deref()?)));
+            let history = metrics.and_then(|s| {
+                (s.history.get(&f.file)).or_else(|| s.history.get(&*norm_path(&f.file)))
+            });
+            rows.push(RankedHotspot {
+                id,
+                score: 0.0,
+                metrics: m,
+                profile,
+                history,
+                f,
+                norms: [0.0; 5],
+            });
+        }
+        score(&mut rows, shares(&opts.weights, metrics));
+        sort(&mut rows, opts.sort_by);
+        rows
+    }
+}
+
 /// One function's metrics from its code alone (fan-in and fan-out stay 0).
 fn function_metrics(f: &Function) -> StaticMetrics {
+    measure(f).0
+}
+
+/// [`function_metrics`], and whether the code has a loop.
+fn measure(f: &Function) -> (StaticMetrics, bool) {
     let lines = match f.end_line {
         Some(end) if end >= f.line => (end - f.line).saturating_add(1),
         _ if f.code.is_empty() => 1,
@@ -278,7 +335,7 @@ fn function_metrics(f: &Function) -> StaticMetrics {
     if f.code.is_empty()
         && let Some(m) = &f.metrics
     {
-        return StaticMetrics {
+        let stored = StaticMetrics {
             lines,
             cyclomatic: m.cyclomatic,
             max_nesting: m.max_nesting,
@@ -286,18 +343,20 @@ fn function_metrics(f: &Function) -> StaticMetrics {
             loop_depth: m.loop_depth.unwrap_or(0),
             ..StaticMetrics::default()
         };
+        return (stored, false);
     }
     let code = f.code.as_bytes();
-    let (cyclomatic, max_nesting, loop_depth, body) = branches_and_nesting(code);
+    let (cyclomatic, max_nesting, loop_depth, body, loops) = branches_and_nesting(code);
     let params = params(code, body, &f.name);
-    StaticMetrics {
+    let metrics = StaticMetrics {
         lines,
         cyclomatic,
         max_nesting,
         params,
         loop_depth,
         ..StaticMetrics::default()
-    }
+    };
+    (metrics, loops)
 }
 
 fn is_ident(c: u8) -> bool {
@@ -413,6 +472,8 @@ struct Loops<'a> {
     // Open loop blocks: inner brace depth and whether the keyword was `do`.
     looping: Vec<(u32, bool)>,
     after_do: bool,
+    // Whether there was a loop. Up to the first one every scan is in the same state, so all agree.
+    any: bool,
 }
 
 impl<'a> Loops<'a> {
@@ -432,6 +493,7 @@ impl<'a> Loops<'a> {
         };
         if is_loop {
             self.waiting.push((self.parens, self.depth, word));
+            self.any = true;
         }
         self.after_do = false;
         word
@@ -482,13 +544,14 @@ impl<'a> Loops<'a> {
 
 /// McCabe's number (1, plus one per `if`, `for`, `while`, `case`, `catch`, `&&`, `||` and `?`,
 /// with `??` once), the deepest `{` nesting inside the body's own braces, the deepest nesting of
-/// loops, and where the first `{` is (the end without one). Comments and literals are passed over.
+/// loops, where the first `{` is (the end without one), and whether there is any loop, counted or
+/// not. Comments and literals are passed over.
 ///
 /// A loop is `for` (not Rust's `for<'a>`), `while` (not the one closing a `do` block), `do`, or
 /// `loop` right before `{`. Its body is the first `{` block at the keyword's own parenthesis
 /// depth, so a closure in its header is not, or else the statement up to the first `;` there.
 /// A `:` there first (Python, whose bodies have no braces) means it is not counted.
-fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32, usize) {
+fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32, usize, bool) {
     let (mut branches, mut deepest, mut loops, mut body) = (1, 0u32, 0, s.len());
     let mut state = Loops::default();
     let mut i = 0;
@@ -533,7 +596,13 @@ fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32, usize) {
         }
         i += 1;
     }
-    (branches, deepest.saturating_sub(1), loops as u32, body)
+    (
+        branches,
+        deepest.saturating_sub(1),
+        loops as u32,
+        body,
+        state.any,
+    )
 }
 
 /// A heap allocation, a lock or blocking file I/O written inside a loop.
@@ -788,16 +857,21 @@ fn base_name(name: &str) -> &str {
     last.trim_start_matches('~')
 }
 
-/// Fills each row's score and factors. A weight that is negative or not finite counts as 0, churn
-/// and profile only with data; the rest are scaled to sum to 1.
-fn score(rows: &mut [HotspotRow], w: &HotspotWeights, has_history: bool, has_profile: bool) {
-    const FACTORS: [&str; 5] = ["complexity", "fan_in", "fan_out", "churn", "profile"];
+/// The weights spread over the factors that count, which add up to 1. A weight that is negative or
+/// not finite counts as 0, churn and profile only with data.
+fn shares(w: &HotspotWeights, metrics: Option<&MetricsSidecar>) -> [f64; 5] {
+    let has_history = metrics.is_some_and(|m| !m.history.is_empty());
+    let has_profile = metrics.is_some_and(|m| !m.profile.is_empty());
     let on = [true, true, true, has_history, has_profile];
     let raw = [w.complexity, w.fan_in, w.fan_out, w.churn, w.profile];
     let ok = |k: usize| on[k] && raw[k].is_finite();
     let raw: [f64; 5] = from_fn(|k| if ok(k) { raw[k].max(0.0) } else { 0.0 });
     let total: f64 = raw.iter().sum();
-    let weights = raw.map(|w| if total > 0.0 { w / total } else { 0.0 });
+    raw.map(|w| if total > 0.0 { w / total } else { 0.0 })
+}
+
+/// Fills each row's score and the values it is made of.
+fn score(rows: &mut [RankedHotspot<'_>], weights: [f64; 5]) {
     let mut top = [0.0_f64; 7];
     for r in rows.iter() {
         for (t, v) in top.iter_mut().zip(signals(r)) {
@@ -808,44 +882,27 @@ fn score(rows: &mut [HotspotRow], w: &HotspotWeights, has_history: bool, has_pro
         let v = signals(r);
         let x: [f64; 7] = from_fn(|k| if top[k] > 0.0 { v[k] / top[k] } else { 0.0 });
         let complexity = 0.60 * x[0] + 0.25 * x[1] + 0.15 * x[2];
-        let norms = [complexity, x[3], x[4], x[5], x[6]];
-        let sum: f64 = weights.iter().zip(norms).map(|(w, n)| w * n).sum();
+        r.norms = [complexity, x[3], x[4], x[5], x[6]];
+        let sum: f64 = weights.iter().zip(r.norms).map(|(w, n)| w * n).sum();
         r.score = round(100.0 * sum, 2);
-        r.factors = (FACTORS.iter().zip(weights).zip(norms))
-            .filter(|&((_, w), _)| w > 0.0)
-            .map(|((name, w), n)| HotspotFactor {
-                name: (*name).to_string(),
-                normalized: round(n, 4),
-                weight: round(w, 4),
-                contribution: round(100.0 * w * n, 2),
-            })
-            .collect();
     }
 }
 
 /// Cyclomatic, nesting, lines, fan-in, fan-out, commits, self %.
-fn signals(r: &HotspotRow) -> [f64; 7] {
+fn signals(r: &RankedHotspot<'_>) -> [f64; 7] {
     let m = &r.metrics;
-    let commits = r.history.as_ref().map_or(0, |h| h.commits);
+    let commits = r.history.map_or(0, |h| h.commits);
     let [a, b, c] = [m.cyclomatic, m.max_nesting, m.lines].map(f64::from);
     let [d, e, f] = [m.fan_in, m.fan_out, commits].map(f64::from);
-    [
-        a,
-        b,
-        c,
-        d,
-        e,
-        f,
-        r.profile.as_ref().map_or(0.0, |p| p.self_pct),
-    ]
+    [a, b, c, d, e, f, r.profile.map_or(0.0, |p| p.self_pct)]
 }
 
 /// Largest first by `by`, then by score, then by id.
-fn sort(rows: &mut [HotspotRow], by: HotspotSort) {
-    let commits = |r: &HotspotRow| r.history.as_ref().map_or(0, |h| h.commits);
-    let self_pct = |r: &HotspotRow| r.profile.as_ref().map_or(0.0, |p| p.self_pct);
+fn sort(rows: &mut [RankedHotspot<'_>], by: HotspotSort) {
+    let commits = |r: &RankedHotspot<'_>| r.history.map_or(0, |h| h.commits);
+    let self_pct = |r: &RankedHotspot<'_>| r.profile.map_or(0.0, |p| p.self_pct);
     let complexity =
-        |r: &HotspotRow| (r.metrics.cyclomatic, r.metrics.max_nesting, r.metrics.lines);
+        |r: &RankedHotspot<'_>| (r.metrics.cyclomatic, r.metrics.max_nesting, r.metrics.lines);
     rows.sort_by(|a, b| {
         let (ma, mb) = (&a.metrics, &b.metrics);
         match by {
@@ -858,7 +915,7 @@ fn sort(rows: &mut [HotspotRow], by: HotspotSort) {
             HotspotSort::Lines => mb.lines.cmp(&ma.lines),
         }
         .then_with(|| b.score.total_cmp(&a.score))
-        .then_with(|| a.id.cmp(&b.id))
+        .then_with(|| a.id.cmp(b.id))
     });
 }
 
@@ -868,8 +925,11 @@ fn round(x: f64, places: i32) -> f64 {
 }
 
 /// A path with `/` separators and no leading `./`.
-fn norm_path(p: &str) -> String {
-    p.replace('\\', "/").trim_start_matches("./").to_string()
+pub(crate) fn norm_path(p: &str) -> Cow<'_, str> {
+    if p.contains('\\') {
+        return Cow::Owned(p.replace('\\', "/").trim_start_matches("./").to_string());
+    }
+    Cow::Borrowed(p.trim_start_matches("./"))
 }
 
 #[cfg(test)]
@@ -935,12 +995,40 @@ mod tests {
     }
 
     #[test]
+    fn a_function_without_a_loop_has_no_hot_op() {
+        let read = |code: &str| {
+            let f = function("f", code);
+            let ops = [
+                scan_loop_hot_ops(code, 1, "a.cc"),
+                scan_loop_hot_ops(code, 1, "a.rs"),
+            ];
+            (measure(&f).1, ops.iter().any(|ops| !ops.is_empty()))
+        };
+        for code in [
+            "void f() { format(window, before); done(new T); } // for (;;)",
+            "fn f() { let s = \"while\"; g::<dyn for<'a> Fn(&'a T)>(x.clone()) }",
+        ] {
+            assert_eq!(read(code), (false, false), "{code}");
+        }
+        // each kind of loop, also where the branch count does not see its end as this scan does
+        for code in [
+            "void f() { for (;;) { g(new T); } }",
+            "void f() { while (p) q = p ? 0 : new T; }",
+            "void f() { do { malloc(1); } while (p); }",
+            "void f() { a ? b : c; do x: malloc(1); while (p); }",
+            "fn f() { loop { x.clone(); } }",
+        ] {
+            assert_eq!(read(code), (true, true), "{code}");
+        }
+    }
+
+    #[test]
     fn threads_keep_the_order() {
         let functions: Vec<_> = (0..1000)
             .map(|i| function("f", &"if (a) b;\n".repeat(i % 7)))
             .collect();
         let listed: Vec<_> = functions.iter().collect();
         let one_by_one: Vec<_> = functions.iter().map(StaticMetrics::of).collect();
-        assert_eq!(measure_all(&listed), one_by_one);
+        assert_eq!(map_functions(&listed, function_metrics), one_by_one);
     }
 }

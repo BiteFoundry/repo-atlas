@@ -207,13 +207,14 @@ impl<'a> View<'a> {
         let Some(n) = self.graph.node(id) else {
             return 0;
         };
-        let t = self.graph.toward(&[n]);
-        self.snapshot
-            .commands
-            .iter()
-            .filter_map(|c| self.graph.node(&c.root))
-            .filter(|&root| t.hops[root as usize] != u32::MAX)
-            .count()
+        self.commands_reaching(n, &self.command_roots())
+    }
+
+    /// The weights of the `roots` that reach `n` added up: one search backwards.
+    fn commands_reaching(&self, n: Node, roots: &FxHashMap<Node, usize>) -> usize {
+        let reaches = self.graph.reaches(n);
+        let roots = roots.iter().filter(|&(&root, _)| reaches[root as usize]);
+        roots.map(|(_, weight)| weight).sum()
     }
 
     fn command_roots(&self) -> FxHashMap<Node, usize> {
@@ -226,7 +227,7 @@ impl<'a> View<'a> {
         roots
     }
 
-    /// One forward search per distinct handler, weighted by command multiplicity.
+    /// Forward searches, 64 distinct handlers at a time, weighted by command multiplicity.
     pub fn command_counts_batch(&self, targets: &[Node]) -> Vec<usize> {
         self.count_from_roots(targets, self.command_roots(), || true)
             .unwrap()
@@ -245,7 +246,8 @@ impl<'a> View<'a> {
             .counts_from_starts(targets, sources, &UnmatCache::default(), proceed)
     }
 
-    /// Search from the smaller side, stopping before a search if `proceed` returns false.
+    /// Search from the smaller side. `proceed` is asked once for each function or handler searched
+    /// from, before its search; there is no answer once it returns false.
     pub fn command_counts_while(
         &self,
         targets: &[Node],
@@ -255,7 +257,7 @@ impl<'a> View<'a> {
         if targets.len() <= roots.len() {
             targets
                 .iter()
-                .map(|&n| proceed().then(|| self.command_count_for(self.graph.id(n))))
+                .map(|&n| proceed().then(|| self.commands_reaching(n, &roots)))
                 .collect()
         } else {
             self.count_from_roots(targets, roots, proceed)
