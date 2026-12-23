@@ -6,9 +6,9 @@ use super::{
     AppPass, AppRet, AppRoot, Cli11, Facts, FnCalls, FnRef, Lookup, Node, Pick, Scan, Step, Stmt,
     StmtKind, WordCall,
 };
-use crate::parse::{At, is_function as is_fn, origin};
+use crate::parse::{At, first_child, is_function as is_fn, origin};
 use crate::tables::{self, Use};
-use clang::{Entity, EntityKind};
+use clang::{Entity, EntityKind, EntityVisitResult, Type, TypeKind};
 use std::collections::{HashMap, HashSet};
 
 /// The type of a `CLI::App &` or `CLI::App *` variable or parameter.
@@ -19,17 +19,62 @@ fn app_ref_type(t: &str) -> bool {
 
 fn is_app_ref(e: &Entity) -> bool {
     e.get_type()
-        .is_some_and(|t| app_ref_type(&t.get_display_name()))
+        .and_then(library_type)
+        .is_some_and(|t| app_ref_type(&t))
 }
 
-/// The CLI shapes in the function `e` (a definition with a body), known by `func`. `tables`:
+/// `t` as written, unless it is told without printing it that it is none of `CLI::App`,
+/// `cxxopts::Options` and [`app_ref_type`]: a number, a pointer or reference to one, or a type
+/// that is no pointer or reference and whose declaration has another name.
+fn library_type(t: Type) -> Option<String> {
+    use TypeKind::{Elaborated, Enum, LValueReference, Pointer, RValueReference, Record, Typedef};
+    let mut base = t;
+    while matches!(base.get_kind(), Pointer | LValueReference | RValueReference)
+        && let Some(pointee) = base.get_pointee_type()
+    {
+        base = pointee;
+    }
+    let other = base.is_integer()
+        || matches!(base.get_kind(), TypeKind::Float | TypeKind::Double)
+        || (matches!(t.get_kind(), Record | Enum | Typedef | Elaborated)
+            && (t.get_declaration())
+                .is_some_and(|d| !matches!(d.get_name().as_deref(), Some("App" | "Options"))));
+    (!other).then(|| t.get_display_name())
+}
+
+/// The nodes [`Scan::node`] does more with than walk their children.
+fn acts(k: EntityKind) -> bool {
+    matches!(
+        k,
+        EntityKind::CompoundStmt
+            | EntityKind::IfStmt
+            | EntityKind::SwitchStmt
+            | EntityKind::CaseStmt
+            | EntityKind::DefaultStmt
+            | EntityKind::ForStmt
+            | EntityKind::WhileStmt
+            | EntityKind::DoStmt
+            | EntityKind::ForRangeStmt
+            | EntityKind::VarDecl
+            | EntityKind::DeclRefExpr
+            | EntityKind::ReturnStmt
+            | EntityKind::BinaryOperator
+            | EntityKind::CallExpr
+    )
+}
+
+/// The CLI shapes in the function `e` (a definition, with its body), known by `func`. `tables`:
 /// the table of each array variable (canonical) the unit's functions have named so far.
 pub(crate) fn scan<'tu>(
-    e: Entity<'tu>,
+    (e, body): (Entity<'tu>, Entity<'tu>),
     func: FnRef,
     file_of: &mut dyn FnMut(&Entity) -> Option<String>,
     tables: &mut HashMap<Entity<'tu>, Option<tables::Table>>,
 ) -> Facts {
+    // not a function `try` block
+    if body.get_kind() != EntityKind::CompoundStmt {
+        return Facts::default();
+    }
     let params = e.get_arguments().unwrap_or_default();
     let main = e.get_name().as_deref() == Some("main")
         && e.get_kind() == EntityKind::FunctionDecl
@@ -40,13 +85,6 @@ pub(crate) fn scan<'tu>(
             )
         })
         && params.len() >= 2;
-    let Some(body) = e
-        .get_children()
-        .into_iter()
-        .find(|c| c.get_kind() == EntityKind::CompoundStmt)
-    else {
-        return Facts::default();
-    };
     let mut s = Scan {
         func,
         params,
@@ -71,7 +109,8 @@ pub(crate) fn scan<'tu>(
         argv_ctx: Vec::new(),
     };
     // a parameter that gets a CLI11 app or subcommand (`void add_x(CLI::App &app)`)
-    for (i, p) in s.params.clone().into_iter().enumerate() {
+    for i in 0..s.params.len() {
+        let p = s.params[i];
         if is_app_ref(&p) {
             let n = s.nodes.len();
             s.nodes.push(Node {
@@ -199,10 +238,16 @@ impl<'tu> Scan<'_, 'tu> {
         list.into_iter().filter_map(|x| self.stmt_of(x)).collect()
     }
 
+    /// Every node under `e`, in one libclang walk down to those that [`acts`] names.
     fn children(&mut self, e: Entity<'tu>) {
-        for c in e.get_children() {
-            self.node(c);
-        }
+        e.visit_children(|c, _| {
+            if acts(c.get_kind()) {
+                self.node(c);
+                EntityVisitResult::Continue
+            } else {
+                EntityVisitResult::Recurse
+            }
+        });
     }
 
     pub(super) fn node(&mut self, e: Entity<'tu>) {
@@ -265,7 +310,7 @@ impl<'tu> Scan<'_, 'tu> {
     }
 
     fn return_stmt(&mut self, e: Entity<'tu>) {
-        if let Some(src) = e.get_children().first().and_then(|x| self.row_source(*x))
+        if let Some(src) = first_child(&e).and_then(|x| self.row_source(x))
             && src.get_kind() == EntityKind::VarDecl
             && let Some(usr) = src.get_canonical_entity().get_usr()
         {
@@ -285,11 +330,9 @@ impl<'tu> Scan<'_, 'tu> {
     }
 
     fn var(&mut self, e: Entity<'tu>) {
-        let ty = e
-            .get_type()
-            .map(|t| t.get_display_name())
-            .unwrap_or_default();
-        let init = e.get_children().into_iter().rfind(|c| {
+        let ty = e.get_type().and_then(library_type).unwrap_or_default();
+        let kids = e.get_children();
+        let init = kids.iter().copied().rfind(|c| {
             c.get_kind() != EntityKind::TypeRef && c.get_kind() != EntityKind::NamespaceRef
         });
         if let Some(src) = init.and_then(|i| self.row_source(i)) {
@@ -333,7 +376,7 @@ impl<'tu> Scan<'_, 'tu> {
         {
             self.locals.insert(e, w);
         }
-        for c in e.get_children() {
+        for c in kids {
             self.node(c);
         }
     }

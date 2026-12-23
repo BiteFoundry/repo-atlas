@@ -4,9 +4,11 @@ use super::decls::virtual_like;
 use super::dependent::{Dependent, function_address};
 use super::dtors::{class_members, owned_value_class};
 use super::{
-    At, Call, Receiver, TemplateBinding, Walker, at_of, class_of, first_child, is_function, origin,
+    At, BridgeHints, Call, Receiver, TemplateBinding, Walker, at_of, class_of, first_child,
+    is_function, origin,
 };
 use crate::sfinae;
+use clang::source::Location;
 use clang::{Entity, EntityKind, EntityVisitResult};
 
 /// What is around a call in its function body: how many loops, and the branch frame (see
@@ -26,6 +28,8 @@ pub(super) struct CallExpressions<'tu> {
 struct CallSite<'a, 'tu> {
     caller: Entity<'tu>,
     expr: Entity<'tu>,
+    /// where the call expands, and as [`at_of`] gives it
+    loc: Option<Location<'tu>>,
     at: At,
     place: &'a Place,
 }
@@ -33,20 +37,53 @@ struct CallSite<'a, 'tu> {
 impl<'tu> Walker<'_, 'tu> {
     /// The macro whose body wrote the call `expr`: the call starts where the macro expands. A
     /// call written in a macro's argument (`WRAP(g())`) starts in the file instead.
-    fn macro_name_at(&self, expr: &Entity) -> Option<String> {
-        if self.macro_expansions.is_empty() || expr.get_kind() != EntityKind::CallExpr {
+    fn macro_name_at(&self, site: &CallSite<'_, 'tu>) -> Option<String> {
+        if self.macro_expansions.is_empty() || site.expr.get_kind() != EntityKind::CallExpr {
             return None;
         }
-        let loc = expr.get_location()?;
-        let (exp, fl) = (loc.get_expansion_location(), loc.get_file_location());
+        let exp = site.loc?;
         let id = exp.file?.get_id();
-        if (exp.line, exp.column) != (fl.line, fl.column) || fl.file.map(|f| f.get_id()) != Some(id)
+        let name = (self.macro_expansions).get(&(id, exp.line, exp.column))?;
+        let fl = site.expr.get_location()?.get_file_location();
+        let same = (exp.line, exp.column) == (fl.line, fl.column)
+            && fl.file.map(|f| f.get_id()) == Some(id);
+        same.then(|| name.clone())
+    }
+
+    /// Notes what the call `c` of `callee` can be to the Tcl and Python readers.
+    fn hint_call(&mut self, c: &Entity<'tu>, callee: Option<Entity<'tu>>) {
+        const TCL: u8 = BridgeHints::TCL;
+        let Some(r) = callee else {
+            self.bridges.seen |= TCL;
+            return;
+        };
+        let bits = match self.bridges.callees.get(&r) {
+            Some(bits) => *bits,
+            None => {
+                let mut bits = 0;
+                if r.get_name()
+                    .is_some_and(|n| n.starts_with("Tcl_") || n.starts_with("tcl_"))
+                {
+                    bits |= TCL;
+                }
+                if crate::py_bridge::embeds(r) {
+                    bits |= BridgeHints::PY;
+                }
+                let o = origin(r);
+                if is_function(o.get_kind()) && self.in_repo(&o) {
+                    bits |= BridgeHints::REPO;
+                }
+                self.bridges.callees.insert(r, bits);
+                bits
+            }
+        };
+        self.bridges.seen |= bits & (TCL | BridgeHints::PY);
+        if bits & BridgeHints::REPO != 0
+            && self.bridges.seen & TCL == 0
+            && c.get_arguments().is_some_and(|args| args.len() >= 2)
         {
-            return None;
+            self.bridges.seen |= TCL;
         }
-        self.macro_expansions
-            .get(&(id, exp.line, exp.column))
-            .cloned()
     }
 
     /// Every call expression under `e`, lambdas and local classes included.
@@ -78,10 +115,16 @@ impl<'tu> Walker<'_, 'tu> {
         }
         for (c, reference, place) in found.found.drain(..) {
             self.tu.sites.total += 1;
+            self.hint_call(&c, reference);
+            let loc = c.get_location().map(|l| l.get_expansion_location());
             let site = CallSite {
                 caller: e,
                 expr: c,
-                at: at_of(&c),
+                loc,
+                at: loc.map_or(At { line: 0, col: 0 }, |l| At {
+                    line: l.line,
+                    col: l.column,
+                }),
                 place: &place,
             };
             // a value a call returns or a subscript reads, called (`get_fn()()`, `v[i]()`): libclang
@@ -190,6 +233,13 @@ impl<'tu> Walker<'_, 'tu> {
         let kind = c.get_kind();
         if !self.tu.c {
             self.cpp_node(c, kind);
+        }
+        if kind == EntityKind::VarDecl
+            && self.bridges.seen & BridgeHints::PY == 0
+            && (c.get_type())
+                .is_some_and(|t| crate::py_bridge::cpython_type(t, &mut self.bridges.types))
+        {
+            self.bridges.seen |= BridgeHints::PY;
         }
         let place = Place {
             loop_depth: depth,
@@ -431,6 +481,7 @@ impl<'tu> Walker<'_, 'tu> {
             expr: c,
             at,
             place,
+            ..
         } = *site;
         for (candidate, class) in viable {
             let d = origin(candidate);
@@ -469,9 +520,8 @@ impl<'tu> Walker<'_, 'tu> {
         if matches!(found, Dependent::TypeParam) {
             self.tu.sites.type_param += 1;
         }
-        let file = c
-            .get_location()
-            .and_then(|l| l.get_expansion_location().file)
+        let file = (site.loc)
+            .and_then(|l| l.file)
             .and_then(|f| self.scope.relative(&f.get_path()))
             .unwrap_or_default();
         let name = called_name(&c).unwrap_or_else(|| format!("{}:{}", at.line, at.col));
@@ -493,6 +543,7 @@ impl<'tu> Walker<'_, 'tu> {
             expr: c,
             at,
             place,
+            ..
         } = *site;
         let r = origin(r_spec);
         let dynamic = dynamic_call(c, r_spec, r);
@@ -518,7 +569,7 @@ impl<'tu> Walker<'_, 'tu> {
                     at,
                     recv_slot: self.poly.receiver(c, r, e).map(Box::new),
                     pending: Vec::new(),
-                    macro_name: self.macro_name_at(&c),
+                    macro_name: self.macro_name_at(site),
                     loop_depth: place.loop_depth,
                     cond: self.cond(place),
                     external: true,
@@ -544,7 +595,7 @@ impl<'tu> Walker<'_, 'tu> {
                 .flatten()
                 .map(Box::new),
             pending: Vec::new(),
-            macro_name: self.macro_name_at(&c),
+            macro_name: self.macro_name_at(site),
             loop_depth: place.loop_depth,
             cond: self.cond(place),
             external: false,

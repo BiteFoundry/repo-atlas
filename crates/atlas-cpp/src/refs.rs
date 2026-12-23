@@ -14,7 +14,9 @@ use atlas_model::schema::{
 };
 use clang::{Entity, EntityKind as K, EntityVisitResult, Type, TypeKind};
 use sha2::{Digest, Sha256};
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// An argument passed to a `const T*` or `const T&` parameter; never stored.
 const CONST_ARG: u8 = 8;
@@ -47,6 +49,9 @@ pub(crate) struct Refs<'a, 'tu> {
     ref_keys: FxHashMap<Entity<'tu>, String>,
     /// what a call of each function called gives its arguments
     passing: FxHashMap<Entity<'tu>, Passing>,
+    /// a class or enum → [`type_text`] of the canonical types hashed so far that it, or a pointer
+    /// or reference to it, is
+    type_texts: FxHashMap<Entity<'tu>, Vec<(Type<'tu>, String)>>,
     by_symbol: FxHashMap<String, u32>,
     buffers: Buffers<'tu>,
     pub(crate) symbols: Vec<RawRefSymbol>,
@@ -261,6 +266,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             targets: FxHashMap::default(),
             ref_keys: FxHashMap::default(),
             passing: FxHashMap::default(),
+            type_texts: FxHashMap::default(),
             by_symbol: FxHashMap::default(),
             buffers: Buffers::default(),
             symbols: Vec::new(),
@@ -414,11 +420,12 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 continue;
             };
             let k = n.get_kind();
-            let at = n.get_location().map(|l| l.get_expansion_location().line);
+            // read once, and only for a node of the body or a reference
+            let at = LazyCell::new(|| Some(n.get_location()?.get_expansion_location().line));
             // a constructor's member initializers are outside the braces: an empty body has 0 lines
             if in_body
                 && k != K::CompoundStmt
-                && let Some(line) = at
+                && let Some(line) = *at
                 && lines.last() != Some(&line)
             {
                 lines.push(line);
@@ -500,16 +507,12 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             K::VarDecl | K::ParmDecl => {
                 let ordinal = locals.len() as u32;
                 locals.insert(n, ordinal);
-                if let Some(t) = n.get_type() {
-                    let s = type_text(t);
-                    hash.update(s.as_bytes());
-                    hash.update([0]);
-                }
+                self.hash_type(n, hash);
             }
             K::ParenExpr | K::UnexposedExpr => rest = access,
             // `const_cast<int*>(&k)` may write what a const parameter would not
             K::ConstCastExpr => {
-                hash_value(n, k, hash);
+                self.hash_value(n, k, hash);
                 rest = access & !CONST_ARG;
             }
             K::ArraySubscriptExpr => given.extend(kids.first().map(|b| (*b, access))),
@@ -528,7 +531,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 given.extend(kids.first().map(|lhs| (*lhs, target)));
             }
             K::CallExpr => self.argument_access(&n, given),
-            _ => hash_value(n, k, hash),
+            _ => self.hash_value(n, k, hash),
         }
         rest
     }
@@ -612,44 +615,72 @@ fn children_into<'tu>(e: Entity<'tu>, out: &mut Vec<Entity<'tu>>) {
     });
 }
 
-fn hash_value(n: Entity, k: K, hash: &mut Sha256) {
-    match k {
-        K::IntegerLiteral
-        | K::FloatingLiteral
-        | K::CharacterLiteral
-        | K::BoolLiteralExpr
-        | K::UnaryExpr => {
-            if let Some(v) = n.evaluate()
-                && v != clang::EvaluationResult::Unexposed
-            {
-                let s = format!("{v:?}");
-                hash.update(s.as_bytes());
-                hash.update([0]);
-            } else if let Some(t) = n.get_type() {
-                let s = type_text(t);
-                hash.update(s.as_bytes());
-                hash.update([0]);
-            }
+/// Text hashed as it is written, without a `String` of it.
+struct HashText<'a>(&'a mut Sha256);
+
+impl std::fmt::Write for HashText<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl<'tu> Refs<'_, 'tu> {
+    /// Hashes the text of `n`'s type.
+    fn hash_type(&mut self, n: Entity<'tu>, hash: &mut Sha256) {
+        let Some(t) = n.get_type().map(|t| t.get_canonical_type()) else {
+            return;
+        };
+        let mut base = t;
+        // not of an undeduced `auto`, whose pointee is itself
+        while matches!(
+            base.get_kind(),
+            TypeKind::Pointer | TypeKind::LValueReference | TypeKind::RValueReference
+        ) && let Some(pointee) = base.get_pointee_type()
+        {
+            base = pointee;
         }
-        K::StringLiteral => {
-            if let Some(s) = n.get_display_name() {
-                hash.update(s.as_bytes());
-                hash.update([0]);
-            }
+        if let Some(d) = base.get_declaration() {
+            let texts = self.type_texts.entry(d).or_default();
+            let i = texts.iter().position(|(seen, _)| *seen == t);
+            let i = i.unwrap_or_else(|| {
+                texts.push((t, type_text(t)));
+                texts.len() - 1
+            });
+            hash.update(texts[i].1.as_bytes());
+        } else {
+            hash.update(type_text(t).as_bytes());
         }
-        K::CStyleCastExpr
-        | K::StaticCastExpr
-        | K::DynamicCastExpr
-        | K::ReinterpretCastExpr
-        | K::ConstCastExpr
-        | K::FunctionalCastExpr => {
-            if let Some(t) = n.get_type() {
-                let s = type_text(t);
-                hash.update(s.as_bytes());
-                hash.update([0]);
+        hash.update([0]);
+    }
+
+    fn hash_value(&mut self, n: Entity<'tu>, k: K, hash: &mut Sha256) {
+        match k {
+            K::IntegerLiteral
+            | K::FloatingLiteral
+            | K::CharacterLiteral
+            | K::BoolLiteralExpr
+            | K::UnaryExpr => match n.evaluate() {
+                Some(v) if v != clang::EvaluationResult::Unexposed => {
+                    let _ = write!(HashText(hash), "{v:?}");
+                    hash.update([0]);
+                }
+                _ => self.hash_type(n, hash),
+            },
+            K::StringLiteral => {
+                if let Some(s) = n.get_display_name() {
+                    hash.update(s.as_bytes());
+                    hash.update([0]);
+                }
             }
+            K::CStyleCastExpr
+            | K::StaticCastExpr
+            | K::DynamicCastExpr
+            | K::ReinterpretCastExpr
+            | K::ConstCastExpr
+            | K::FunctionalCastExpr => self.hash_type(n, hash),
+            _ => {}
         }
-        _ => {}
     }
 }
 

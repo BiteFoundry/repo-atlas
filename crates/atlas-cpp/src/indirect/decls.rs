@@ -1,4 +1,6 @@
 use super::*;
+use std::cell::LazyCell;
+use std::ops::Deref;
 
 impl Collect<'_> {
     pub(super) fn file_of(&mut self, e: &Entity) -> Option<String> {
@@ -91,8 +93,8 @@ impl Collect<'_> {
         if !e.is_definition() || e.is_defaulted() {
             return;
         }
-        if !e
-            .get_children()
+        let kids = e.get_children();
+        if !kids
             .iter()
             .any(|c| matches!(c.get_kind(), EntityKind::CompoundStmt | EntityKind::TryStmt))
         {
@@ -118,7 +120,6 @@ impl Collect<'_> {
             origin(e).get_usr().map_or(usr.0, |u| u.0),
         ));
         // a constructor's member initializers: `field(value)`
-        let kids = e.get_children();
         self.member_initializers(&kids);
         for k in &kids {
             self.walk(*k);
@@ -190,7 +191,8 @@ impl Collect<'_> {
     /// A variable's initializer into its slot; arrays and aggregates by element and field.
     pub(super) fn var(&mut self, v: Entity, init: Option<Entity>) {
         let Some(t) = v.get_type() else { return };
-        let key = format!("v:{}", usr_of(&v));
+        // most variables hold nothing callable: their slot is never named
+        let key = LazyCell::new(|| format!("v:{}", usr_of(&v)));
         if let Some(fs) = self.fs.as_mut()
             && callable(t)
             && !matches!(
@@ -220,9 +222,9 @@ impl Collect<'_> {
             if from.is_empty() && fnish(t, 0) && is_null_literal(init) {
                 from.push(Val::Null);
             }
-            self.write_value(key, from, init);
+            self.write_value(key.clone(), from, init);
         } else {
-            self.track_iterator_init(key, t, init);
+            self.track_iterator_init(&key, t, init);
         }
         // A smart pointer made fresh (`std::make_unique<R>()`) holds no unknown object.
         if init.get_kind() != EntityKind::InitListExpr
@@ -232,13 +234,13 @@ impl Collect<'_> {
         {
             self.out
                 .record_writes
-                .push((fs.owner.clone(), format!("v:{}", usr_of(&v)), None));
+                .push((fs.owner.clone(), key.clone(), None));
         }
         self.walk(init);
     }
 
     // `auto it = m.find(k)` on a container of functions: the iterator reads its slot
-    fn track_iterator_init(&mut self, key: String, t: Type, init: Entity) {
+    fn track_iterator_init(&mut self, key: &impl Deref<Target = String>, t: Type, init: Entity) {
         if self.fs.is_some()
             && let Some(d) = record_of(t)
             && !self.in_repo(&d)
@@ -250,19 +252,19 @@ impl Collect<'_> {
         {
             let from = self.eval(init);
             if !from.is_empty() {
-                self.fs.as_mut().unwrap().iter_slots.insert(key.clone());
-                self.flow(key, from, None, None);
+                self.fs.as_mut().unwrap().iter_slots.insert(key.to_string());
+                self.flow(key.to_string(), from, None, None);
             }
         }
     }
 
-    fn track_container_init(&mut self, key: &str, init: Entity) {
+    fn track_container_init(&mut self, key: &impl Deref<Target = String>, init: Entity) {
         if self.fs.as_ref().is_some_and(|f| f.lambda == 0) {
             if let Some(x) = self.elem_container(init) {
-                self.fs.as_mut().unwrap().elem_of.insert(key.to_owned(), x);
+                self.fs.as_mut().unwrap().elem_of.insert(key.to_string(), x);
             }
             if self.is_take(init) {
-                self.fs.as_mut().unwrap().taken.insert(key.to_owned());
+                self.fs.as_mut().unwrap().taken.insert(key.to_string());
             }
             // `&q[i]`, `q + i`
             let into = match init.get_kind() {
@@ -280,7 +282,7 @@ impl Collect<'_> {
             if let Some(base) = into
                 && let Some(qt) = self.queue_of(base)
             {
-                self.fs.as_mut().unwrap().ptr_of.insert(key.to_owned(), qt);
+                self.fs.as_mut().unwrap().ptr_of.insert(key.to_string(), qt);
             }
         }
     }
