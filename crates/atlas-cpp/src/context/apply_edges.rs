@@ -141,13 +141,13 @@ impl Rules {
                 edge.ctx = None;
                 continue;
             }
-            let mut ctx: Vec<EdgeContext> = (rules.iter())
-                .map(|&(_, from, to)| EdgeContext {
-                    from: label(from),
-                    to: label(to),
-                })
-                .collect();
-            if guarded[i] && rules.iter().all(|r| r.1.is_none()) {
+            let open = guarded[i] && rules.iter().all(|r| r.1.is_none());
+            let mut ctx: Vec<EdgeContext> = Vec::with_capacity(rules.len() + usize::from(open));
+            ctx.extend(rules.iter().map(|&(_, from, to)| EdgeContext {
+                from: label(from),
+                to: label(to),
+            }));
+            if open {
                 // Base-only rules are wildcards for specialized callers. An unentered source
                 // preserves the base path while requiring an exact match for specialized callers.
                 ctx.push(EdgeContext {

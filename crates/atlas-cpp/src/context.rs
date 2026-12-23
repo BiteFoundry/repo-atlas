@@ -75,7 +75,7 @@ impl FromIterator<usize> for Nodes {
 }
 
 /// A list of indices for each node, end to end.
-struct Lists {
+pub(super) struct Lists {
     /// where each node's list starts, and the last one's end
     starts: Vec<usize>,
     items: Vec<usize>,
@@ -83,7 +83,7 @@ struct Lists {
 
 impl Lists {
     /// `nodes` lists from (node, item) pairs, each in the pairs' order.
-    fn new(nodes: usize, pairs: impl Iterator<Item = (usize, usize)> + Clone) -> Self {
+    pub(super) fn new(nodes: usize, pairs: impl Iterator<Item = (usize, usize)> + Clone) -> Self {
         let mut starts = vec![0; nodes + 1];
         for (n, _) in pairs.clone() {
             starts[n + 1] += 1;
@@ -139,6 +139,44 @@ fn expand<T: Copy>(
     }
 }
 
+/// What a dispatch asks of the sites of its function: the (function, callee) pairs with a plain
+/// call and those with a callback, of the functions that dispatch.
+pub(super) struct SiteTargets {
+    direct: FxHashSet<(usize, usize)>,
+    callbacks: FxHashSet<(usize, usize)>,
+}
+
+impl SiteTargets {
+    /// From each function's sites; a function outside the graph has no edge to ask for.
+    pub(super) fn new(sites: &[Vec<Site>], graph: impl Fn(usize) -> bool) -> Self {
+        let mut direct = FxHashSet::default();
+        let mut callbacks = FxHashSet::default();
+        for (u, list) in sites.iter().enumerate().filter(|&(u, _)| graph(u)) {
+            if !list.iter().any(|s| s.kind == EdgeKind::Dyn) {
+                continue;
+            }
+            for s in list {
+                if s.kind == EdgeKind::Call && !s.inferred {
+                    direct.insert((u, s.to));
+                } else if s.kind == EdgeKind::Dyn
+                    && s.via.is_some()
+                    && !implicit_dtor(s.via.as_deref())
+                {
+                    callbacks.insert((u, s.to));
+                }
+            }
+        }
+        Self { direct, callbacks }
+    }
+}
+
+#[cfg(test)]
+impl From<&Vec<Vec<Site>>> for SiteTargets {
+    fn from(sites: &Vec<Vec<Site>>) -> Self {
+        Self::new(sites, |_| true)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     p: &Placed,
@@ -148,12 +186,12 @@ pub(super) fn apply(
     commands: &[Command],
     tests: &mut [Test],
     edges: &mut Vec<Edge>,
-    sites: &[Vec<Site>],
+    sites: impl Into<SiteTargets>,
     report: &mut BuildReport,
     jobs: usize,
 ) {
     let owners = Owners::new(p, tus, test_units);
-    let graph = Graph::new(p, &owners, receivers, edges, sites);
+    let graph = Graph::new(p, &owners, receivers, edges, &sites.into());
     let programs = Programs::solve(&graph, &owners, commands, tests, jobs);
     if programs.programs.is_empty() && graph.receivers.is_empty() {
         return;
@@ -181,7 +219,7 @@ impl<'a> Graph<'a> {
         owners: &Owners<'a>,
         receivers: poly::ReceiverPlan,
         edges: &'a [Edge],
-        sites: &[Vec<Site>],
+        SiteTargets { direct, callbacks }: &SiteTargets,
     ) -> Self {
         let ids: Ids = p.ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
         let pairs: Vec<_> = edges.iter().map(|e| (ids[&e.from], ids[&e.to])).collect();
@@ -198,25 +236,6 @@ impl<'a> Graph<'a> {
             class_ids,
             ..
         } = owners;
-        // only a dispatch asks what else its function's sites make of the same callee
-        let mut dispatches = vec![false; ids.len()];
-        for (e, &(u, _)) in edges.iter().zip(&pairs) {
-            dispatches[u] |= e.kind == EdgeKind::Dyn;
-        }
-        let mut direct = FxHashSet::default();
-        let mut callbacks = FxHashSet::default();
-        for (u, (list, _)) in (sites.iter().zip(dispatches).enumerate()).filter(|(_, l)| l.1) {
-            for s in list {
-                if s.kind == EdgeKind::Call && !s.inferred {
-                    direct.insert((u, s.to));
-                } else if s.kind == EdgeKind::Dyn
-                    && s.via.is_some()
-                    && !implicit_dtor(s.via.as_deref())
-                {
-                    callbacks.insert((u, s.to));
-                }
-            }
-        }
         // A concrete subclass no unit constructs is outside the universe, yet still never made.
         let concrete = poly::concrete(tus, test_units);
         let mut classes = Vec::with_capacity(edges.len());

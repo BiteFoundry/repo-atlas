@@ -10,8 +10,6 @@ pub(super) struct Index<'a> {
     exact: Arc<Exact<'a>>,
     by_file: Arc<FxHashMap<(&'a str, &'a str), Vec<usize>>>,
     pub(super) by_usr: Arc<FxHashMap<&'a str, Vec<usize>>>,
-    /// method → the methods overriding it, directly or through others, sorted
-    overrides: Arc<FxHashMap<&'a str, Vec<&'a str>>>,
     /// per unit: this pass reads its facts and resolves its sites
     reads: Vec<bool>,
 }
@@ -29,25 +27,11 @@ impl<'a> Index<'a> {
             by_file.entry((u, f)).or_default().push(i);
             by_usr.entry(u).or_default().push(i);
         }
-        let mut overriders: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
-        for (m, list) in g.bases {
-            for b in list {
-                overriders.entry(b.as_str()).or_default().push(m.as_str());
-            }
-        }
-        for v in overriders.values_mut() {
-            v.sort_unstable();
-            v.dedup();
-        }
-        let overrides: FxHashMap<_, _> = (overriders.keys())
-            .map(|&usr| (usr, overrides_of(&overriders, usr)))
-            .collect();
         Self {
             g,
             exact: Arc::new(exact),
             by_file: Arc::new(by_file),
             by_usr: Arc::new(by_usr),
-            overrides: Arc::new(overrides),
             reads,
         }
     }
@@ -59,7 +43,6 @@ impl<'a> Index<'a> {
             exact: Arc::clone(&self.exact),
             by_file: Arc::clone(&self.by_file),
             by_usr: Arc::clone(&self.by_usr),
-            overrides: Arc::clone(&self.overrides),
             reads,
         }
     }
@@ -145,7 +128,7 @@ impl<'a> Index<'a> {
     }
 
     pub(super) fn overrides(&self, usr: &str) -> &[&'a str] {
-        self.overrides.get(usr).map_or(&[], Vec::as_slice)
+        self.g.bases.get(usr).map_or(&[], Vec::as_slice)
     }
 
     /// A call's targets: the function and, when dynamic, its overrides.
@@ -158,21 +141,4 @@ impl<'a> Index<'a> {
     ) -> impl Iterator<Item = usize> {
         self.with_overrides(self.pick(usr, from, unit), usr, dynamic, from, unit)
     }
-}
-
-/// The methods overriding `usr`, directly or through others, sorted.
-fn overrides_of<'a>(overriders: &FxHashMap<&'a str, Vec<&'a str>>, usr: &'a str) -> Vec<&'a str> {
-    let mut out: Vec<&'a str> = Vec::new();
-    let mut stack: Vec<&str> = vec![usr];
-    let mut seen: FxHashSet<&str> = FxHashSet::from_iter([usr]);
-    while let Some(u) = stack.pop() {
-        for &o in overriders.get(u).into_iter().flatten() {
-            if seen.insert(o) {
-                out.push(o);
-                stack.push(o);
-            }
-        }
-    }
-    out.sort_unstable();
-    out
 }

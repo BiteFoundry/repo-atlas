@@ -1,12 +1,12 @@
 use crate::direct::{
-    DirectSites, Site, Unreached, direct_sites, edge_list, populate_dyn_candidates,
+    DirectSites, Site, Unreached, descendants, direct_sites, edge_list, populate_dyn_candidates,
 };
 use crate::gather::{Gather, Gathered, production_first};
 use crate::mono::{IrInput, merge_mono_ir};
 use crate::parse::{FnKind, Scope, Sites, Tu, Unit};
-use crate::placement::{Placed, cut_code, function_ids, function_targets};
+use crate::placement::{Placed, function_ids, function_targets, order_functions};
 use crate::records::{
-    CodeFacts, RecordInput, code_facts, dep_hashes, display_names, function_records, hub_threshold,
+    CodeFacts, RecordInput, cut_code, dep_hashes, display_names, function_records, hub_threshold,
     ref_index, sem_hash_of,
 };
 use crate::report::{ERRORS_KEPT, ratio, report_sites};
@@ -16,6 +16,7 @@ use crate::{
     member_ptr, parse, poly, py_bridge, tcl_bridge, tests_api,
 };
 use atlas_common::config::Config;
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::schema::{
     Atlas, Base, Command, Crate, Edge, Function, Policy, RefIndex, Repo, SnapshotMeta, Test,
 };
@@ -165,21 +166,26 @@ fn build_commands(
         edges.push(e);
     }
     report.adapters.add_http(found.report);
-    let cli = cli::commands(
-        &cli::Graph {
-            ids,
-            keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
-            units: merged.iter().map(|m| m.units.as_slice()).collect(),
-            target_of: p.target_of,
-            linked: i.linked,
-            bins: &bins,
-            summaries: (0..merged.len()).map(summary_of).collect(),
-            graph: (0..merged.len()).map(|k| c2.graph(k)).collect(),
-        },
-        i.tus,
-    );
-    commands.extend(cli.commands);
-    report.adapters.add_cli(cli.report);
+    // each CLI command and inline handler comes from one of these (`cli::commands`)
+    let has_cli =
+        |t: &Tu| !(t.cli.branches.is_empty() && t.cli.lookups.is_empty() && t.cli.cli11.is_empty());
+    if i.tus.iter().any(has_cli) {
+        let cli = cli::commands(
+            &cli::Graph {
+                ids,
+                keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
+                units: merged.iter().map(|m| m.units.as_slice()).collect(),
+                target_of: p.target_of,
+                linked: i.linked,
+                bins: &bins,
+                summaries: atlas_common::par::map(merged.len(), |_| 1, summary_of),
+                graph: (0..merged.len()).map(|k| c2.graph(k)).collect(),
+            },
+            i.tus,
+        );
+        commands.extend(cli.commands);
+        report.adapters.add_cli(cli.report);
+    }
     commands.extend(indirect::commands(
         &i.ind.timers,
         ids,
@@ -260,6 +266,7 @@ pub(super) fn assemble(
     laps.lap("ids");
     // 4. edges; indirect edges after the direct ones: edge_list selects the representative kind
     let linked = targets.linked();
+    let prod_overrides = descendants(&prod_bases);
     let direct = direct_sites(
         &Placed {
             merged: &merged,
@@ -270,7 +277,7 @@ pub(super) fn assemble(
             targets,
         },
         &linked,
-        [&bases, &prod_bases],
+        (&bases, &prod_overrides),
         &c2,
         &tus,
     );
@@ -297,13 +304,14 @@ pub(super) fn assemble(
     let inputs = EdgeInput {
         linked: &linked,
         direct,
-        prod_bases,
+        prod_overrides: prod_overrides.into_iter().collect(),
         sites: &sites,
         unresolved_at,
         names,
         codes: &codes,
     };
     let calls = resolve_calls(&placed, &mut tus, &mut c2, inputs, &mut report, &mut laps);
+    free(prod_bases);
     let records = RecordSources {
         config: o.config,
         jobs: o.jobs.max(1),
@@ -319,11 +327,50 @@ pub(super) fn assemble(
     free((merged, unit_targets, target_of, c2, ids, ref_symbols));
     let atlas = snapshot_atlas(o, input.units, targets, snapshot, graph, &mut report);
     laps.lap("snapshot");
-    let history = atlas_model::History::new(&atlas);
-    let u = atlas_engine::View::new(history.snapshot(0)).unreached();
-    report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
+    report.unreached = unreached_count(&atlas);
     laps.lap("unreached");
     (atlas, tcl, py, report)
+}
+
+/// How many functions no command reaches, whether library code does or not: the lists of
+/// `atlas_engine::View::unreached` together, without a view.
+fn unreached_count(atlas: &Atlas) -> usize {
+    let base = &atlas.base;
+    let nodes: FxHashMap<&str, usize> = (base.functions.iter().enumerate())
+        .map(|(i, f)| (f.id.as_str(), i))
+        .collect();
+    let node = |id: &str| nodes.get(id).copied();
+    // the edges of one source mostly follow each other: look a source up once per run
+    let arcs: Vec<(usize, usize, &Edge)> = (base.edges.chunk_by(|a, b| a.from == b.from))
+        .filter_map(|run| Some((node(&run[0].from)?, run)))
+        .flat_map(|(u, run)| run.iter().filter_map(move |e| Some((u, node(&e.to)?, e))))
+        .collect();
+    let out = context::Lists::new(
+        base.functions.len(),
+        arcs.iter().enumerate().map(|(k, arc)| (arc.0, k)),
+    );
+    // a function in a call context (`Edge::ctx`) is a state of its own
+    let mut stack: Vec<(usize, Option<&str>)> = (base.commands.iter())
+        .filter_map(|c| Some((node(&c.root)?, None)))
+        .collect();
+    let mut reached = vec![false; base.functions.len()];
+    let mut plain = vec![false; base.functions.len()];
+    let mut in_ctx: FxHashSet<(usize, &str)> = FxHashSet::default();
+    while let Some((u, ctx)) = stack.pop() {
+        let new = match ctx {
+            None => !std::mem::replace(&mut plain[u], true),
+            Some(c) => in_ctx.insert((u, c)),
+        };
+        if !new {
+            continue;
+        }
+        reached[u] = true;
+        for &k in &out[u] {
+            let (_, v, e) = arcs[k];
+            e.visit_step_ctx(ctx, |next| stack.push((v, next)));
+        }
+    }
+    nodes.values().filter(|&&i| !reached[i]).count()
 }
 
 struct Prepared {
@@ -369,7 +416,7 @@ fn prepare(
     report_ir(tus, &unit_targets, scope, report);
     let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
     report.lang = lang.into();
-    let (mut codes, kept) = cut_code(merged, read);
+    let (sources, kept) = order_functions(merged, read);
     laps.lap("code");
     // 2. targets
     let target_of = function_targets(targets, scope, merged, &unit_targets, &o.repo.name);
@@ -404,7 +451,7 @@ fn prepare(
         targets,
     });
     laps.lap("names");
-    let facts = code_facts(&mut codes, merged, &names, &c2, no_code);
+    let (codes, facts) = cut_code(sources, merged, &names, &c2, no_code);
     laps.lap("code_facts");
     Prepared {
         target_of,
@@ -459,7 +506,7 @@ fn build_graph(
         ..
     } = *placed;
     let Calls {
-        out,
+        site_targets,
         names,
         call_sites,
         unreached,
@@ -512,11 +559,11 @@ fn build_graph(
         &commands,
         &mut tests,
         &mut edges,
-        &out,
+        site_targets,
         report,
         jobs,
     );
-    free((tus, out, names));
+    free((tus, names));
     laps.lap("context");
     populate_dyn_candidates(&mut edges);
     laps.lap("dyn_candidates");
@@ -595,7 +642,8 @@ type Bases = HashMap<String, Vec<String>>;
 struct EdgeInput<'a> {
     linked: &'a [BTreeSet<usize>],
     direct: DirectSites,
-    prod_bases: Bases,
+    /// `direct::descendants` of production's bases
+    prod_overrides: HashMap<&'a str, Vec<&'a str>>,
     sites: &'a Sites,
     unresolved_at: IndexMap<String, usize>,
     names: Vec<String>,
@@ -603,7 +651,7 @@ struct EdgeInput<'a> {
 }
 
 struct Calls<'a> {
-    out: Vec<Vec<Site>>,
+    site_targets: context::SiteTargets,
     names: Vec<String>,
     call_sites: Vec<u64>,
     unreached: Vec<Unreached>,
@@ -625,7 +673,7 @@ fn resolve_calls<'a>(
     let EdgeInput {
         linked,
         direct,
-        prod_bases,
+        prod_overrides,
         sites,
         unresolved_at,
         names,
@@ -659,11 +707,11 @@ fn resolve_calls<'a>(
             def_units: merged.iter().map(|m| m.units.as_slice()).collect(),
             unit_targets,
             linked,
-            bases: &prod_bases,
+            bases: &prod_overrides,
             test_units: c2.test_units(),
         },
     );
-    free(prod_bases);
+    drop(prod_overrides);
     laps.lap("indirect");
     let recovered = merge_mono_ir(
         tus,
@@ -706,9 +754,11 @@ fn resolve_calls<'a>(
         .map(|l| l.iter().map(|s| s.to).collect())
         .collect();
     let tests = c2.tests(&adj, ids, targets);
+    let site_targets = context::SiteTargets::new(&out, |i| c2.graph(i));
+    free((out, adj));
     laps.lap("edge_list_tests");
     Calls {
-        out,
+        site_targets,
         names,
         call_sites,
         unreached,
@@ -803,5 +853,73 @@ fn snapshot_atlas(
         policy: Some(cfg.policy().unwrap_or_else(default_policy)),
         ui: cfg.ui(),
         statechart: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A graph of ten functions, some reached only in one call context, from `seed`.
+    fn random_atlas(seed: u64) -> Atlas {
+        let mut state = seed;
+        let mut below = |n: u64| {
+            state = (state.wrapping_mul(6_364_136_223_846_793_005))
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let label = |k: u64| (k > 0).then(|| format!("c{k}"));
+        let functions: Vec<_> = (0..10)
+            .map(|i| {
+                let lib = (below(5) == 0).then_some("fmt::Display");
+                serde_json::json!({"id": format!("f{i}"), "crate": "t", "name": "f", "file": "a.cc",
+                    "line": 1, "code": "", "hash": "", "libTrait": lib})
+            })
+            .collect();
+        let edges: Vec<_> = (0..14)
+            .map(|_| {
+                let rules: Vec<_> = (0..below(4))
+                    .map(|_| serde_json::json!({"from": label(below(3)), "to": label(below(3))}))
+                    .collect();
+                let (from, to) = (format!("f{}", below(10)), format!("f{}", below(10)));
+                let mut edge = serde_json::json!({"from": from, "to": to, "kind": "call"});
+                if !rules.is_empty() {
+                    edge["ctx"] = rules.into();
+                }
+                edge
+            })
+            .collect();
+        // f10 is no function
+        let commands: Vec<_> = (0..below(4))
+            .map(|k| {
+                serde_json::json!({"id": format!("k{k}"), "group": "g", "verb": "v", "label": "l",
+                    "root": format!("f{}", below(11))})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "schema": atlas_model::SCHEMA,
+            "repo": {"name": "t"},
+            "crates": [],
+            "base": {"commit": {"sha": "0"}, "functions": functions, "edges": edges,
+                "commands": commands},
+        }))
+        .expect("an atlas")
+    }
+
+    #[test]
+    fn unreached_count_is_the_views() {
+        let mut in_ctx = 0;
+        for seed in 0..3000 {
+            let atlas = random_atlas(seed);
+            let view = atlas_engine::View::new(atlas_model::History::new(&atlas).snapshot(0));
+            let u = view.unreached();
+            let want = u.library.len() + u.under_library.len() + u.nowhere.len();
+            assert_eq!(unreached_count(&atlas), want, "seed {seed}");
+            // the same edges without their contexts reach more: the contexts count
+            let mut plain = atlas;
+            plain.base.edges.iter_mut().for_each(|e| e.ctx = None);
+            in_ctx += usize::from(unreached_count(&plain) < want);
+        }
+        assert!(in_ctx > 20, "{in_ctx}");
     }
 }

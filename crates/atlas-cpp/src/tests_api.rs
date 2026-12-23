@@ -17,8 +17,9 @@
 //! merged functions in [`crate::assemble`].
 
 use crate::{Merged, Targets};
+use atlas_model::fx::FxHashSet;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 mod api;
 mod cases;
@@ -229,8 +230,8 @@ impl<'a> Gathered<'a> {
         let mut decls: Vec<&Decl> = Vec::new();
         let mut sigs: Vec<&SigCall> = Vec::new();
         let mut assigns: Vec<&SigAssign> = Vec::new();
-        let mut seen = HashSet::new();
-        let mut seen_decls = HashSet::new();
+        let mut seen = FxHashSet::default();
+        let mut seen_decls = FxHashSet::default();
         for tu in tus {
             let f = &tu.tests_api;
             for r in &f.regs {
@@ -310,7 +311,7 @@ impl Found {
             .as_ref()
             .map_or(&[], |c| c.test_macros.as_slice());
         macro_cases(&facts.macro_vars, own, &l, &mut cases, &mut bodies);
-        let mut seen_case = HashSet::new();
+        let mut seen_case = FxHashSet::default();
         cases.retain(|c| seen_case.insert((c.name.clone(), c.starts[0])));
 
         let (roles, has_cases, test_units) = find_roles(i, &cases, &bodies, &mut report);

@@ -1,12 +1,13 @@
+use crate::context::Lists;
 use crate::merge::SeenUnits;
 use crate::parse::Scope;
-use crate::placement::{Placed, path_name, rename, repeated};
-use crate::{BuildReport, Merged, extract_meta, parse, tests_api};
+use crate::placement::{Placed, Source, path_name, rename, repeated};
+use crate::{BuildReport, Merged, cut_lines, extract_meta, parse, tests_api};
 use atlas_model::fx::FxHashMap;
 use atlas_model::hash::body_hash;
 use atlas_model::schema::{Edge, Function, FunctionMetrics, Hub, RefIndex, RefSymbol, RefUse};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
 
 const HUB_MIN: u64 = 5;
 const HUB_SHARE: f64 = 0.02;
@@ -111,44 +112,54 @@ pub(super) struct CodeFacts {
     stored: Option<(String, FunctionMetrics)>,
 }
 
-/// Each graph function's [`CodeFacts`]. With `no_code` its code is dropped as soon as they are
-/// taken, and `codes` keeps the [`outline`]s, nothing for the functions outside the graph.
-pub(super) fn code_facts(
-    codes: &mut Vec<String>,
+/// Each graph function's code and [`CodeFacts`], nothing for the functions outside the graph. With
+/// `no_code` a body goes as soon as its facts are taken, and its [`outline`] stands for it.
+pub(super) fn cut_code(
+    sources: Vec<Source>,
     merged: &[Merged],
     names: &[String],
     c2: &tests_api::Found,
     no_code: bool,
-) -> Vec<Option<CodeFacts>> {
-    if !no_code {
-        let hash = |i: usize| CodeFacts {
-            hash: body_hash(&codes[i]),
-            stored: None,
-        };
-        return atlas_common::par::map(
-            codes.len(),
-            |i| codes[i].len(),
-            |i| c2.graph(i).then(|| hash(i)),
-        );
-    }
-    let sizes: Vec<usize> = codes.iter().map(String::len).collect();
-    let bodies: Vec<Mutex<String>> = codes.drain(..).map(Mutex::new).collect();
-    let taken = atlas_common::par::map(
-        bodies.len(),
-        |i| sizes[i],
-        |i| {
-            let code = std::mem::take(&mut *bodies[i].lock().unwrap_or_else(|e| e.into_inner()));
-            if !c2.graph(i) {
-                return (String::new(), None);
+) -> (Vec<String>, Vec<Option<CodeFacts>>) {
+    // each file split into lines once, for all of its functions (17-2)
+    let lines: Vec<Vec<&str>> = atlas_common::par::map(
+        sources.len(),
+        |s| sources[s].text.len(),
+        |s| {
+            let Source { text, functions } = &sources[s];
+            if functions.clone().any(|i| c2.graph(i)) {
+                text.lines().collect()
+            } else {
+                Vec::new()
             }
-            let (hash, outline) = (body_hash(&code), outline(&code));
-            let stored = Some(stored_facts(&merged[i].def.file, &names[i], code));
-            (outline, Some(CodeFacts { hash, stored }))
         },
     );
-    let (outlines, facts) = taken.into_iter().unzip();
-    *codes = outlines;
-    facts
+    let mut file_of = vec![0; merged.len()];
+    for (s, source) in sources.iter().enumerate() {
+        file_of[source.functions.clone()].fill(s);
+    }
+    let cut = |i: usize| {
+        if !c2.graph(i) {
+            return (String::new(), None);
+        }
+        let d = &merged[i].def;
+        let code = cut_lines(&lines[file_of[i]], d.start, d.end)
+            .expect("`order_functions` keeps what can be cut");
+        let hash = body_hash(&code);
+        if !no_code {
+            return (code, Some(CodeFacts { hash, stored: None }));
+        }
+        let outline = outline(&code);
+        let stored = Some(stored_facts(&d.file, &names[i], code));
+        (outline, Some(CodeFacts { hash, stored }))
+    };
+    let length = |i: usize| {
+        let d = &merged[i].def;
+        d.end.line.saturating_sub(d.start.line) as usize
+    };
+    atlas_common::par::map(merged.len(), length, cut)
+        .into_iter()
+        .unzip()
 }
 
 /// All the IR's debug lines are matched by (`DebugIndex::new_cpp`): the text before the body's
@@ -325,7 +336,7 @@ pub(super) fn hex16<'s>(lines: impl IntoIterator<Item = &'s str>) -> String {
         out[2 * k] = HEX[usize::from(b >> 4)];
         out[2 * k + 1] = HEX[usize::from(b & 15)];
     }
-    out.iter().map(|&c| char::from(c)).collect()
+    String::from_utf8(out.to_vec()).expect("hex digits")
 }
 
 /// A function's `semHash` (C5): the one its clean units agree on (else all its units), or a hash
@@ -400,6 +411,38 @@ pub(super) fn ref_index(
     (!by_fn.is_empty()).then_some(RefIndex { symbols, by_fn })
 }
 
+/// Appends `parts`, separated by tabs, to `text`; returns where they are in it.
+fn push_line(text: &mut String, parts: &[&str]) -> (usize, usize) {
+    let start = text.len();
+    for (k, part) in parts.iter().enumerate() {
+        if k > 0 {
+            text.push('\t');
+        }
+        text.push_str(part);
+    }
+    (start, text.len())
+}
+
+/// What a worker of [`dep_hashes`] fills again for each function.
+struct DepBuffers {
+    /// the callees' lines one after another
+    text: String,
+    /// where each is in `text`
+    callees: Vec<(usize, usize)>,
+    /// the symbols referred to
+    refs: Vec<usize>,
+}
+
+thread_local! {
+    static DEP_BUFFERS: RefCell<DepBuffers> = const {
+        RefCell::new(DepBuffers {
+            text: String::new(),
+            callees: Vec::new(),
+            refs: Vec::new(),
+        })
+    };
+}
+
 /// Each graph function's `depHash` (C5): its outgoing edges as (kind, callee USR, name,
 /// parameters) and the non-call symbols it refers to as (kind, symbol, signature), both sorted and
 /// once. None for a function not in the graph (`graph`).
@@ -413,61 +456,233 @@ pub(super) fn dep_hashes(
     let by_id: FxHashMap<&str, usize> = (ids.iter().enumerate())
         .map(|(i, id)| (id.as_str(), i))
         .collect();
-    let mut out_edges: Vec<Vec<&Edge>> = vec![Vec::new(); merged.len()];
-    for e in edges {
-        if let Some(&from) = by_id.get(e.from.as_str()) {
-            out_edges[from].push(e);
-        }
-    }
-    let hash = |i: usize| {
-        // the lines one after another in one buffer, and where each is
-        let mut text = String::new();
-        let mut lines: Vec<(usize, usize)> = Vec::with_capacity(out_edges[i].len());
-        let mut add = |parts: &[&str]| {
-            let start = text.len();
-            for (k, part) in parts.iter().enumerate() {
-                if k > 0 {
-                    text.push('\t');
-                }
-                text.push_str(part);
-            }
-            lines.push((start, text.len()));
-        };
-        for e in &out_edges[i] {
+    let node = |id: &str| by_id.get(id).copied();
+    let arcs: Vec<(usize, Option<usize>, &Edge)> = (edges.iter())
+        .filter_map(|e| Some((node(&e.from)?, node(&e.to), e)))
+        .collect();
+    let out = Lists::new(
+        merged.len(),
+        arcs.iter().enumerate().map(|(k, arc)| (arc.0, k)),
+    );
+    // each symbol's line once, however many functions refer to it
+    let mut sym_text = String::new();
+    let sym_lines: Vec<(usize, usize)> = (syms.iter())
+        .map(|r| push_line(&mut sym_text, &[r.kind.as_str(), &r.symbol, &r.sig]))
+        .collect();
+    let sym_line = |s: usize| &sym_text[sym_lines[s].0..sym_lines[s].1];
+    let hash = |i: usize, buffers: &mut DepBuffers| {
+        let DepBuffers {
+            text,
+            callees,
+            refs,
+        } = buffers;
+        text.clear();
+        callees.clear();
+        refs.clear();
+        for &k in &out[i] {
+            let (_, to, e) = arcs[k];
             let kind = e.kind.as_str();
-            match by_id.get(e.to.as_str()) {
-                Some(&to) => {
+            callees.push(match to {
+                Some(to) => {
                     let d = &merged[to].def;
-                    add(&[kind, &d.usr, &d.name, &d.params]);
+                    push_line(text, &[kind, &d.usr, &d.name, &d.params])
                 }
-                None => add(&[kind, &e.to]),
-            }
+                None => push_line(text, &[kind, &e.to]),
+            });
         }
+        let callee = |&(a, b): &(usize, usize)| &text[a..b];
+        callees.sort_unstable_by(|x, y| callee(x).cmp(callee(y)));
+        callees.dedup_by(|x, y| callee(x) == callee(y));
         // a symbol's uses are next to each other in `refs`: one line for them
-        for uses in merged[i].refs.chunk_by(|a, b| a.0 == b.0) {
-            if let Some(r) = syms.get(uses[0].0 as usize) {
-                add(&[r.kind.as_str(), &r.symbol, &r.sig]);
-            }
-        }
-        let sorted = |lines: &[(usize, usize)]| {
-            let mut v: Vec<&str> = lines.iter().map(|&(a, b)| &text[a..b]).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        };
-        let (callees, refs) = lines.split_at(out_edges[i].len());
-        hex16((sorted(callees).into_iter().chain(["--refs"])).chain(sorted(refs)))
+        let uses = merged[i].refs.chunk_by(|a, b| a.0 == b.0);
+        refs.extend(uses.map(|u| u[0].0 as usize).filter(|&s| s < syms.len()));
+        refs.sort_unstable_by(|&x, &y| sym_line(x).cmp(sym_line(y)));
+        refs.dedup_by(|x, y| sym_line(*x) == sym_line(*y));
+        let callees = callees.iter().map(callee);
+        hex16((callees.chain(["--refs"])).chain(refs.iter().map(|&s| sym_line(s))))
     };
     atlas_common::par::map(
         merged.len(),
-        |i| out_edges[i].len() + merged[i].refs.len(),
-        |i| graph[i].then(|| hash(i)),
+        |i| out[i].len() + merged[i].refs.len(),
+        |i| graph[i].then(|| DEP_BUFFERS.with_borrow_mut(|b| hash(i, b))),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::outline;
+    use super::{dep_hashes, hex16, outline};
+    use crate::parse::{At, Def, FnKind, RawRefSymbol};
+    use crate::{Merged, can_cut, cut_lines};
+    use atlas_model::schema::{Edge, RefKind};
+
+    /// `cut_lines` as it was with a list of the lines taken: what it gives must not change.
+    fn cut_by_list(lines: &[&str], start: At, end: At) -> Option<String> {
+        let first = start.line.checked_sub(1)? as usize;
+        let last = end.line.checked_sub(1)? as usize;
+        if first > last || last >= lines.len() {
+            return None;
+        }
+        let mut taken: Vec<(usize, &str)> = Vec::new();
+        for (i, &l) in lines[first..=last].iter().enumerate() {
+            let mut l = l;
+            if i == last - first {
+                let e = (end.col.saturating_sub(1) as usize).min(l.len());
+                l = l.get(..e).unwrap_or(l);
+            }
+            let s = (start.col.saturating_sub(1) as usize).min(l.len());
+            match l.get(s..) {
+                Some(rest) if i == 0 => taken.push((s, rest)),
+                _ => taken.push((0, l)),
+            }
+        }
+        let indent = (taken.iter())
+            .filter(|(_, l)| !l.trim().is_empty())
+            .map(|(pad, l)| pad + l.len() - l.trim_start().len())
+            .min()
+            .unwrap_or(0);
+        let dedented: Vec<String> = (taken.iter())
+            .map(|&(pad, l)| match indent.checked_sub(pad) {
+                None | Some(0) => format!("{}{l}", " ".repeat(pad - indent)),
+                Some(n) => l.get(n..).unwrap_or_else(|| l.trim_start()).to_string(),
+            })
+            .collect();
+        let code = dedented.join("\n").trim_end().to_string();
+        (!code.is_empty()).then_some(code)
+    }
+
+    #[test]
+    fn cuts_are_those_of_the_list_of_lines() {
+        let lines = [
+            "",
+            "  ",
+            "\t",
+            "x",
+            "  int f() {",
+            "\t\tg();",
+            "    }",
+            " é가 {",
+            "\u{3000}\u{3000}h;",
+            "      ",
+            "} // é",
+            "          deep",
+        ];
+        let mut cut = 0;
+        for (first, last) in (0..=13).flat_map(|a| (0..=13).map(move |b| (a, b))) {
+            for (from, to) in (0..14).flat_map(|a| (0..14).map(move |b| (a, b))) {
+                let start = At {
+                    line: first,
+                    col: from,
+                };
+                let end = At {
+                    line: last,
+                    col: to,
+                };
+                let want = cut_by_list(&lines, start, end);
+                assert_eq!(cut_lines(&lines, start, end), want, "{start:?} {end:?}");
+                assert_eq!(
+                    can_cut(&lines, start, end),
+                    want.is_some(),
+                    "{start:?} {end:?}"
+                );
+                cut += usize::from(want.is_some());
+            }
+        }
+        assert!(cut > 1000, "{cut}");
+    }
+
+    fn function(name: &str, refs: Vec<(u32, u32, u8)>) -> Merged {
+        let at = At { line: 1, col: 1 };
+        Merged {
+            def: Def {
+                usr: format!("c:@F@{name}#"),
+                kind: FnKind::Function,
+                template: false,
+                scope: Vec::new(),
+                namespaces: 0,
+                name: name.into(),
+                params: "()".into(),
+                file: "a.cc".into(),
+                start: at,
+                end: at,
+                body_line: None,
+                internal: false,
+                comment: None,
+                overrides: Vec::new(),
+                calls: Vec::new(),
+                implicit_dtors: Vec::new(),
+                dead_dtors: Vec::new(),
+                template_bindings: Vec::new(),
+                qualifiers: Vec::new(),
+                access: None,
+                decl_site: None,
+                override_refs: Vec::new(),
+                unresolved_at: Vec::new(),
+                external_at: Vec::new(),
+                cond_at: Vec::new(),
+                refs: Vec::new(),
+                sem_hash: None,
+                sem_lines: None,
+            },
+            units: vec![0],
+            calls: Vec::new(),
+            implicit_dtors: Vec::new(),
+            template_bindings: Vec::new(),
+            refs,
+            clean_sem_hashes: Default::default(),
+            all_sem_hashes: Default::default(),
+            external_at: Default::default(),
+            has_clean: true,
+        }
+    }
+
+    #[test]
+    fn dep_hash_is_of_the_sorted_distinct_lines() {
+        let sym = |symbol: &str, file: &str| RawRefSymbol {
+            symbol: symbol.into(),
+            name: symbol.into(),
+            kind: RefKind::Global,
+            file: file.into(),
+            line: 1,
+            sig: "int".into(),
+        };
+        // the last two make one line; f names one symbol out of range
+        let syms = [sym("z", "a.h"), sym("a", "a.h"), sym("a", "b.h")];
+        let merged = [
+            function(
+                "f",
+                vec![(0, 1, 1), (0, 2, 1), (1, 3, 1), (2, 3, 1), (9, 4, 1)],
+            ),
+            function("g", vec![]),
+            function("test", vec![(0, 1, 1)]),
+            function("h", vec![(1, 1, 1)]),
+        ];
+        let ids = ["f", "g", "test", "h"].map(String::from);
+        let edges: Vec<Edge> = [
+            ("f", "h"),
+            ("f", "g"),
+            ("f", "h"),
+            ("f", "gone"),
+            ("h", "g"),
+            ("gone", "f"),
+        ]
+        .iter()
+        .map(|(from, to)| {
+            serde_json::from_value(serde_json::json!({"from": from, "to": to, "kind": "call"}))
+                .expect("an edge")
+        })
+        .collect();
+        let (g, h) = ("call\tc:@F@g#\tg\t()", "call\tc:@F@h#\th\t()");
+        let (a, z) = ("global\ta\tint", "global\tz\tint");
+        assert_eq!(
+            dep_hashes(&merged, &ids, &edges, &syms, &[true, true, false, true]),
+            [
+                Some(hex16([g, h, "call\tgone", "--refs", a, z])),
+                Some(hex16(["--refs"])),
+                None,
+                Some(hex16([g, "--refs", a])),
+            ]
+        );
+    }
 
     #[test]
     fn outline_keeps_what_the_ir_matching_reads() {
