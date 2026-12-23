@@ -1,17 +1,17 @@
 use crate::assembly::AssemblyInput;
 use crate::gather::{self, Gather, count_failures_fields};
 use crate::parse::{Scope, Unit};
-use crate::report::{current_peak_rss_bytes, phase};
+use crate::report::{CoverageScope, Diagnostics, current_peak_rss_bytes, phase};
 use crate::targets::unit_owners_of;
 use crate::worker::{Out, ReplyHead};
 use crate::{
     BuildReport, Built, Extra, LibclangInfo, Options, PhaseTiming, ShardBy, Targets, assemble,
     cache, compdb, parse, paths, pch, probe_libclang_then, tests_api, vfs,
 };
-use anyhow::bail;
+use anyhow::{Context, bail};
 use atlas_common::source_input::SourceReader;
 use atlas_model::schema::{Atlas, Base, SnapshotMeta};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -281,6 +281,7 @@ impl Inputs {
         o: &Options,
         (k, n, by): (usize, usize, ShardBy),
         cache: &cache::Cache,
+        diagnostics_out: Option<&Path>,
         mut timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
         // the units' targets and what CMake says, as a build reads them: the units it parses
@@ -335,6 +336,9 @@ impl Inputs {
         session.collect_coverage = self.collect_coverage;
         session.cache_errors = self.cache_errors;
         let mut heads: Vec<Option<ReplyHead>> = (0..plain.len()).map(|_| None).collect();
+        let mut diagnostics = diagnostics_out.map(create_diagnostics).transpose()?;
+        // the heads come in any order: the diagnostics of one wait here for those before it
+        let (mut waiting, mut next) = (BTreeMap::new(), 0);
         let worker_rss = cache::parse_cached_with_plan(
             Some(&mut session),
             &scope,
@@ -351,13 +355,26 @@ impl Inputs {
                 if !self.collect_coverage {
                     h.includes = Vec::new();
                 }
+                let found = std::mem::take(&mut h.diagnostics);
                 heads[i] = Some(h);
+                if let Some(out) = &mut diagnostics {
+                    waiting.insert(i, found);
+                    while let Some(found) = waiting.remove(&next) {
+                        let h = heads[next].as_ref().expect("came with it");
+                        out.unit(&h.file, h.failed.as_deref(), &found);
+                        next += 1;
+                    }
+                }
             }),
         )?;
+        if let (Some(out), Some(path)) = (diagnostics, diagnostics_out) {
+            out.finish(path)?;
+        }
+        let coverage = CoverageScope::of(&scope);
         for h in heads.into_iter().flatten() {
             if self.collect_coverage {
                 report.unit_coverage.push(crate::UnitCoverage::new(
-                    &scope.root,
+                    &coverage,
                     &h.file,
                     &h.includes,
                     h.failed.is_some(),
@@ -519,7 +536,7 @@ impl Inputs {
             jobs,
             cache_stats,
             worker_rss,
-        } = self.parse(o, extra.cache, (&targets, &project), &mut timings, t)?;
+        } = self.parse(o, extra, (&targets, &project), &mut timings, t)?;
         times.push(("파싱", t.elapsed().as_secs_f64()));
 
         let t = Instant::now();
@@ -590,7 +607,7 @@ impl Inputs {
     fn parse(
         &self,
         o: &Options,
-        cache: Option<&cache::Cache>,
+        extra: &Extra,
         (targets, project): (&Targets, &tests_api::Project),
         timings: &mut Vec<PhaseTiming>,
         t: Instant,
@@ -630,12 +647,14 @@ impl Inputs {
         } else {
             1
         };
-        let mut session = cache.map(|c| c.session(scope, cmake_build.as_deref()));
+        let mut session = extra
+            .cache
+            .map(|c| c.session(scope, cmake_build.as_deref()));
         if let Some(s) = session.as_mut() {
             s.collect_coverage = self.collect_coverage;
             s.cache_errors = self.cache_errors;
         }
-        let coverage_root = self.collect_coverage.then(|| scope.root.clone());
+        let coverage = self.collect_coverage.then(|| CoverageScope::of(scope));
         let parse = |take: cache::Done<'_, cache::GatheredTu>| {
             let mut order = cache::InOrder::in_runs(runs, units.len(), take);
             order.collect_coverage = self.collect_coverage;
@@ -652,25 +671,31 @@ impl Inputs {
                 out,
             )
         };
-        let (gathered, worker_rss, gather_time) = if runs > 1 {
+        let (mut gathered, worker_rss, gather_time) = if runs > 1 {
             let new = || {
                 Gather::new(
                     unit_owners.clone(),
                     groups.clone(),
                     multi_variant_files.clone(),
                 )
-                .with_coverage(coverage_root.clone())
+                .with_coverage(coverage.clone())
+                .with_diagnostics(extra.diagnostics_out.map(|_| Diagnostics::default()))
                 .with_file_api(project.file_api)
             };
             gather::in_runs(runs, units.len(), new, parse)?
         } else {
+            let diagnostics = extra.diagnostics_out.map(create_diagnostics).transpose()?;
             gather::one_run(
                 Gather::new(unit_owners, groups, multi_variant_files)
-                    .with_coverage(coverage_root)
+                    .with_coverage(coverage)
+                    .with_diagnostics(diagnostics)
                     .with_file_api(project.file_api),
                 parse,
             )?
         };
+        if let (Some(out), Some(path)) = (gathered.diagnostics.take(), extra.diagnostics_out) {
+            out.finish(path)?;
+        }
         let cache_stats = session.map(|s| s.stats);
         drop(plain);
         phase(timings, "parse", t.elapsed().saturating_sub(gather_time));
@@ -682,6 +707,10 @@ impl Inputs {
             worker_rss,
         })
     }
+}
+
+fn create_diagnostics(path: &Path) -> anyhow::Result<Diagnostics> {
+    Diagnostics::create(path).with_context(|| format!("진단 출력 {} 만들기 실패", path.display()))
 }
 
 /// An atlas with no functions, of a build that only fills the cache.

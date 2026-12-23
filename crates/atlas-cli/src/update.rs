@@ -3,7 +3,8 @@
 
 use crate::{
     Failure,
-    output_guard::{StagedSet, check_cdb, preflight},
+    gate::{UnitCounts, UnitReport},
+    output_guard::{StagedSet, check_cdb, preflight_many},
 };
 use anyhow::{Context, bail, ensure};
 use atlas_cpp::{
@@ -39,7 +40,10 @@ pub(crate) struct UpdateArgs {
     /// WRITE: C/C++ 번역 단위와 헤더 의존성을 포함한 빌드 보고서
     #[arg(long, visible_alias = "report-out")]
     report: Option<PathBuf>,
-    /// READ: 0.5.3 이하 레거시 기준 atlas의 전체 build --report JSON. 기준 atlas와 같은 빌드의 보고서를 지정할 것
+    /// WRITE: C/C++: 모든 번역 단위의 오류 진단을 한 줄에 하나씩 JSON으로 쓸 파일. build와 같음
+    #[arg(long, value_name = "PATH")]
+    diagnostics_out: Option<PathBuf>,
+    /// READ: 기준 atlas와 같은 빌드의 보고서 JSON. 주면 거기서 이미 파싱에 실패한 번역 단위는 허용하고 새로 실패한 것만 거부함. unitCoverage와 failedUnits만 있어도 되지만, compileConfig.units가 없는 0.5.3 이하 atlas에는 전체 build --report가 필요함
     #[arg(long, value_name = "PATH")]
     base_report: Option<PathBuf>,
     /// 기존 출력 파일과 보고서 덮어쓰기
@@ -103,14 +107,18 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
             .filter(|p| p.as_os_str() != "-")
             .cloned(),
     );
-    preflight(
+    preflight_many(
         Some(&a.out),
-        a.report.as_deref(),
+        &[
+            ("--report", a.report.as_deref()),
+            ("--diagnostics-out", a.diagnostics_out.as_deref()),
+        ],
         None,
         &inputs,
         a.overwrite,
     )?;
-    let (base, mut head, report) = base_and_head(&mut a)?;
+    let mut staged = StagedSet::default();
+    let (base, mut head, report) = base_and_head(&mut a, &mut staged)?;
     if let Some(list) = a.changed_files.as_ref().or(a.changed_files_json.as_ref()) {
         check_changed_files(list, &head, a.changed_files_json.is_some())?;
     }
@@ -124,7 +132,6 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
         return Err(Failure::Data);
     }
     let delta = atlas_engine::compute_delta(&base, &head, a.label);
-    let mut staged = StagedSet::default();
     staged.write(&a.out, |w| Ok(serde_json::to_writer(w, &delta)?))?;
     if let (Some(path), Some(r)) = (&a.report, &report) {
         staged.write(path, |w| Ok(serde_json::to_writer(w, r)?))?;
@@ -149,6 +156,7 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
 /// The base and the working tree indexed the way the base was, with its C/C++ report.
 fn base_and_head(
     a: &mut UpdateArgs,
+    staged: &mut StagedSet,
 ) -> Result<(Atlas, Atlas, Option<atlas_cpp::BuildReport>), Failure> {
     let repo = base_repo(&a.base)?;
     let lang = repo.lang();
@@ -156,11 +164,12 @@ fn base_and_head(
         if a.no_git
             || a.no_cmake
             || a.report.is_some()
+            || a.diagnostics_out.is_some()
             || a.base_report.is_some()
             || a.max_rss.is_some()
         {
             return Err(Failure::Other(anyhow::anyhow!(
-                "--no-git, --no-cmake, --report, --base-report, --max-rss는 C/C++ update 전용"
+                "--no-git, --no-cmake, --report, --diagnostics-out, --base-report, --max-rss는 C/C++ update 전용"
             )));
         }
         let base = crate::read_checked(&a.base)?;
@@ -173,12 +182,18 @@ fn base_and_head(
             &a.repo,
             a.compile_commands.as_deref(),
             &config,
-            Some(&a.out),
-            a.report.as_deref(),
+            &[
+                Some(&a.out),
+                a.report.as_deref(),
+                a.diagnostics_out.as_deref(),
+            ],
         )?;
         crate::rerun_with_found_libclang()?;
         let scope = unit_scope(a, &config)?;
-        let built = cpp_head(a, &repo, &config)?;
+        let diagnostics = (a.diagnostics_out.as_deref())
+            .map(|dest| staged.reserve(dest))
+            .transpose()?;
+        let built = cpp_head(a, &repo, &config, diagnostics.as_deref())?;
         // read after the parse, so that the base and the parse do not hold memory at once
         let base = crate::read_checked(&a.base)?;
         check_units(&base, a.base_report.as_deref(), &built, &scope)?;
@@ -276,6 +291,7 @@ fn cpp_head(
     a: &mut UpdateArgs,
     base: &atlas_model::schema::Repo,
     config: &atlas_common::config::Config,
+    diagnostics_out: Option<&Path>,
 ) -> anyhow::Result<atlas_cpp::Built> {
     let worker = crate::cpp_build::spawn_worker()?;
     let cache = atlas_cpp::cache::Cache::open(
@@ -304,7 +320,8 @@ fn cpp_head(
         &atlas_cpp::Extra {
             no_git: a.no_git,
             no_cmake: a.no_cmake,
-            collect_coverage: a.report.is_some(),
+            collect_coverage: a.report.is_some() || a.base_report.is_some(),
+            diagnostics_out,
             cache: Some(&cache),
             cmake_build: None,
             snapshot_id: None,
@@ -345,7 +362,8 @@ fn unit_scope(a: &UpdateArgs, config: &atlas_common::config::Config) -> anyhow::
     Ok(scope)
 }
 
-fn legacy_units(path: &Path, base: &Atlas) -> anyhow::Result<Vec<String>> {
+/// The units of an atlas without `compileConfig.units`, from the full report of its build.
+pub(crate) fn legacy_units(path: &Path, base: &Atlas) -> anyhow::Result<Vec<String>> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Report {
@@ -386,26 +404,32 @@ fn check_units(
     built: &atlas_cpp::Built,
     scope: &Scope,
 ) -> anyhow::Result<()> {
-    let r = &built.report;
-    if let Some(unit) = r.failed_units.first().or_else(|| {
-        r.unit_coverage
-            .iter()
-            .find(|u| u.status == "failed")
-            .map(|u| &u.unit)
-    }) {
-        bail!("{unit} 파싱 실패 (failed). 전체 CDB와 소스 파일을 확인할 것");
-    }
-    let legacy = report
-        .map(|p| {
-            legacy_units(p, base)
-                .with_context(|| format!("--base-report {}: 전체 build 보고서 필요", p.display()))
-        })
-        .transpose()?;
-    let baseline = base
-        .compile_config
-        .as_ref()
+    let recorded = (base.compile_config.as_ref())
         .map(|c| c.units.as_slice())
-        .filter(|u| !u.is_empty())
+        .filter(|u| !u.is_empty());
+    let (mut failed_before, mut legacy) = (UnitCounts::default(), None);
+    if let Some(p) = report {
+        failed_before = UnitReport::read(p).context("--base-report")?.counts();
+        if recorded.is_none() {
+            let units = legacy_units(p, base).with_context(|| {
+                format!("--base-report {}: 전체 build 보고서 필요", p.display())
+            })?;
+            legacy = Some(units);
+        }
+    }
+    let r = &built.report;
+    let coverage = r.unit_coverage.iter();
+    let now = UnitCounts::of(
+        coverage.map(|u| (u.unit.as_str(), u.status.as_str())),
+        &r.failed_units,
+    );
+    let failed: Vec<&str> = now.new_failed(&failed_before).into_keys().collect();
+    ensure!(
+        failed.is_empty(),
+        "{} 파싱 실패 (failed). 전체 CDB와 소스 파일을 확인할 것",
+        failed.join(", ")
+    );
+    let baseline = recorded
         .or(legacy.as_deref())
         .context("compileConfig.units 없음. 기준 atlas를 다시 빌드하거나 --base-report 지정")?;
     let config = built

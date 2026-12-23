@@ -1,5 +1,6 @@
 use crate::parse::Sites;
 use crate::{Built, cache, cli, http, indirect, parse, tests_api};
+use anyhow::Context;
 use atlas_model::fx::FxHashMap;
 use atlas_model::fx::FxIndexMap;
 use indexmap::IndexMap;
@@ -7,6 +8,8 @@ use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -53,26 +56,88 @@ impl Serialize for IncludePath {
     }
 }
 
-/// The include paths made so far under one root, by their exact spelling (`Path`s that compare
-/// equal can be written differently).
+/// What tells the project's headers, which a unit's coverage lists, from the system's and the
+/// compiler's, which it leaves out: they are most of what a unit reads, the same in every unit.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(super) struct CoverageScope {
+    root: PathBuf,
+    include_roots: Vec<PathBuf>,
+    /// as given, and without symlinks: stored results name files the second way
+    resource_dirs: Vec<PathBuf>,
+}
+
+impl CoverageScope {
+    pub(super) fn of(scope: &parse::Scope) -> Self {
+        let given = scope.clang_resource_dir.iter();
+        Self {
+            root: scope.root.clone(),
+            include_roots: scope.include_roots.iter().map(|(_, d)| d.clone()).collect(),
+            resource_dirs: (given.flat_map(|d| [d.clone(), crate::paths::canonical(d)])).collect(),
+        }
+    }
+
+    /// Whether `path`, outside the root, is a system or compiler header.
+    fn is_system(&self, path: &Path) -> bool {
+        const DIRS: [&str; 9] = [
+            "/usr/include/",
+            "/usr/local/include/",
+            "/usr/lib/",
+            "/usr/lib64/",
+            "/lib/",
+            "/lib64/",
+            "/Library/Developer/",
+            "/Applications/Xcode.app/",
+            "/System/Library/",
+        ];
+        let within = |dirs: &[PathBuf]| dirs.iter().any(|d| crate::paths::within(path, d));
+        if within(&self.include_roots) {
+            return false;
+        }
+        let shown = crate::paths::normalize(&crate::paths::lexical(path).to_string_lossy());
+        if crate::paths::is_windows(&shown) {
+            let shown = shown.to_lowercase();
+            // C:/Program Files (x86)/Windows Kits/…
+            let mut parts = shown.split('/').skip(1);
+            if parts.next().is_some_and(|p| p.starts_with("program files"))
+                && matches!(
+                    parts.next(),
+                    Some("windows kits" | "microsoft visual studio")
+                )
+            {
+                return true;
+            }
+        }
+        // the resource folder libclang finds by itself: …/lib/clang/<version>/include/…
+        let parts: Vec<&str> = shown.split('/').collect();
+        let is_clangs = parts.windows(4).any(|p| {
+            p[0].starts_with("lib")
+                && p[1] == "clang"
+                && p[2].starts_with(|c: char| c.is_ascii_digit())
+                && p[3] == "include"
+        });
+        is_clangs || DIRS.iter().any(|d| shown.starts_with(d)) || within(&self.resource_dirs)
+    }
+}
+
+/// The include paths made so far under one scope, by their exact spelling (`Path`s that compare
+/// equal can be written differently): none for a header left out.
 #[derive(Default)]
 struct IncludePaths {
-    root: PathBuf,
-    by_path: FxHashMap<OsString, IncludePath>,
+    scope: CoverageScope,
+    by_path: FxHashMap<OsString, Option<IncludePath>>,
 }
 
 impl IncludePaths {
-    fn get(&mut self, root: &Path, path: &Path) -> IncludePath {
-        if self.root != root {
-            self.by_path.clear();
-            self.root = root.to_path_buf();
-        }
+    fn get(&mut self, path: &Path) -> Option<IncludePath> {
         if let Some(p) = self.by_path.get(path.as_os_str()) {
             return p.clone();
         }
-        let shown = crate::paths::relative_to(root, path)
-            .unwrap_or_else(|| crate::paths::normalize(&path.to_string_lossy()));
-        let shown = IncludePath(shown.into());
+        let shown = match crate::paths::relative_to(&self.scope.root, path) {
+            Some(rel) => Some(rel),
+            None if self.scope.is_system(path) => None,
+            None => Some(crate::paths::normalize(&path.to_string_lossy())),
+        };
+        let shown = shown.map(|s| IncludePath(s.into()));
         self.by_path.insert(path.into(), shown.clone());
         shown
     }
@@ -85,16 +150,22 @@ thread_local! {
 
 impl UnitCoverage {
     pub(super) fn new(
-        root: &Path,
+        scope: &CoverageScope,
         file: &str,
         includes: &[PathBuf],
         failed: bool,
         error: bool,
     ) -> Self {
-        let unit = crate::paths::relative_to(root, Path::new(file))
+        let unit = crate::paths::relative_to(&scope.root, Path::new(file))
             .unwrap_or_else(|| crate::paths::normalize(file));
         let mut includes: Vec<_> = INCLUDE_PATHS.with_borrow_mut(|paths| {
-            (includes.iter().map(|p| paths.get(root, p)))
+            if paths.scope != *scope {
+                *paths = IncludePaths {
+                    scope: scope.clone(),
+                    ..IncludePaths::default()
+                };
+            }
+            (includes.iter().filter_map(|p| paths.get(p)))
                 .filter(|p| *p != *unit)
                 .collect()
         });
@@ -112,6 +183,75 @@ impl UnitCoverage {
             }
             .into(),
         }
+    }
+}
+
+/// `--diagnostics-out`: every error diagnostic of the units, in their order, one JSON object a line.
+/// Written to the file as the units come or, for a run gathered beside others, held to be appended
+/// to those before it.
+#[derive(Default)]
+pub(super) struct Diagnostics {
+    file: Option<BufWriter<File>>,
+    /// lines not in `file` yet
+    pub(super) lines: Vec<u8>,
+    /// the first failed write: nothing is written after it
+    error: Option<io::Error>,
+}
+
+impl Diagnostics {
+    pub(super) fn create(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: Some(BufWriter::new(File::create(path)?)),
+            ..Self::default()
+        })
+    }
+
+    /// The next unit's diagnostics, or that it `failed`.
+    pub(super) fn unit(&mut self, unit: &str, failed: Option<&str>, found: &[parse::DiagRecord]) {
+        #[derive(Serialize)]
+        struct Line<'a> {
+            unit: &'a str,
+            #[serde(flatten)]
+            record: &'a parse::DiagRecord,
+        }
+        let failed = failed.map(|why| parse::DiagRecord {
+            file: unit.into(),
+            severity: "failed".into(),
+            category: "parse_failed".into(),
+            message: why.into(),
+            ..Default::default()
+        });
+        for record in found.iter().chain(&failed) {
+            serde_json::to_writer(&mut self.lines, &Line { unit, record })
+                .expect("strings and numbers");
+            self.lines.push(b'\n');
+        }
+        self.write();
+    }
+
+    /// The lines of the units after these.
+    pub(super) fn append(&mut self, mut next: Self) {
+        self.lines.append(&mut next.lines);
+        self.write();
+    }
+
+    fn write(&mut self) {
+        if let Some(file) = &mut self.file {
+            if self.error.is_none() {
+                self.error = file.write_all(&self.lines).err();
+            }
+            self.lines.clear();
+        }
+    }
+
+    /// Ends the file; lines held without one are written to `path`.
+    pub(super) fn finish(self, path: &Path) -> anyhow::Result<()> {
+        let done = match (self.error, self.file) {
+            (Some(e), _) => Err(e),
+            (None, Some(mut file)) => file.flush(),
+            (None, None) => std::fs::write(path, self.lines),
+        };
+        done.with_context(|| format!("진단 출력 {} 쓰기 실패", path.display()))
     }
 }
 
@@ -593,8 +733,8 @@ pub fn text(b: &Built) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildReport, UnitCoverage, backend};
-    use std::path::{Path, PathBuf};
+    use super::{BuildReport, CoverageScope, UnitCoverage, backend};
+    use std::path::PathBuf;
 
     #[test]
     fn unit_coverage_writes_each_root_its_own_include_paths() {
@@ -609,9 +749,49 @@ mod tests {
                 r#"{"unit":"r/u.cc","includes":["r/a.h","r/b.h"],"status":"ok"}"#,
             ),
         ] {
-            let got = UnitCoverage::new(Path::new(root), "/r/u.cc", &includes, false, false);
+            let scope = CoverageScope {
+                root: root.into(),
+                ..CoverageScope::default()
+            };
+            let got = UnitCoverage::new(&scope, "/r/u.cc", &includes, false, false);
             assert_eq!(serde_json::to_string(&got).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn unit_coverage_leaves_out_only_system_and_compiler_headers() {
+        let scope = CoverageScope {
+            root: "/usr/include/repo".into(),
+            include_roots: vec!["/usr/lib/sdk".into()],
+            resource_dirs: vec!["/opt/headers".into()],
+        };
+        let kept = [
+            "/usr/include/repo/a.h",
+            "/usr/lib/sdk/b.h",
+            "/proj/shared/c.h",
+            "/usr/share/d.h",
+            "/opt/llvm/include/e.h",
+            "C:/work/windows kits/f.h",
+        ];
+        let left_out = [
+            "/usr/include/stdio.h",
+            "/usr/lib/gcc/x/13/../../../../include/c++/13/vector",
+            "/opt/../usr/local/include/g.h",
+            "/lib64/h.h",
+            "/opt/headers/include/stddef.h",
+            "/opt/llvm/lib/clang/21/include/stddef.h",
+            "C:/LLVM/lib/clang/21/include/stddef.h",
+            "/Library/Developer/CommandLineTools/SDKs/i.h",
+            "C:/Program Files (x86)/Windows Kits/10/Include/um/windows.h",
+            r"c:\program files\Microsoft Visual Studio\2022\VC\include\vector",
+        ];
+        let includes: Vec<PathBuf> = kept.iter().chain(&left_out).map(PathBuf::from).collect();
+        let got = UnitCoverage::new(&scope, "/usr/include/repo/u.cc", &includes, false, false);
+        let mut want = kept.to_vec();
+        want[0] = "a.h";
+        want.sort_unstable();
+        let got: Vec<&str> = got.includes.iter().map(|p| &*p.0).collect();
+        assert_eq!(got, want);
     }
 
     #[test]

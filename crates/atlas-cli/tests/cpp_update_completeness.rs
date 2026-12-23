@@ -273,3 +273,57 @@ fn failed_unit_is_distinct_from_a_diagnostic() {
     assert!(err.contains("failed"), "{err}");
     assert!(!w.0.join("no-report").exists());
 }
+
+#[test]
+fn a_base_report_allows_the_units_that_failed_before() {
+    let w = Workspace::cpp("units-known-failures");
+    w.write("repo/more.cpp", "int more() { return 2; }\n");
+    w.cdb(&["main.cpp", "other.cpp", "more.cpp"]);
+    fs::remove_file(w.0.join("repo/other.cpp")).unwrap();
+    w.build(&[]);
+    w.reject(&[], "other.cpp");
+    w.write("repo/main.cpp", "int main() { return 3; }\n");
+    w.update(&["--base-report", "full"], 0);
+    assert_eq!(w.json("delta")["functions"][0]["file"], "main.cpp");
+    // the coverage alone, without a report written
+    let full = w.json("full");
+    let light = json!({"unitCoverage": full["unitCoverage"], "failedUnits": full["failedUnits"]});
+    w.write("light", light.to_string());
+    let args = [
+        &[
+            "update",
+            "base",
+            "repo",
+            "--out",
+            "alone",
+            "--base-report",
+            "light",
+        ][..],
+        COMMON,
+    ]
+    .concat();
+    w.cli(&args, 0);
+    // a new failure, and a unit the compile commands lost, still stop it
+    fs::rename(w.0.join("repo/more.cpp"), w.0.join("more.cpp")).unwrap();
+    w.reject(&["--base-report", "light"], "more.cpp 파싱 실패");
+    fs::rename(w.0.join("more.cpp"), w.0.join("repo/more.cpp")).unwrap();
+    w.cdb(&["main.cpp", "other.cpp"]);
+    w.reject(&["--base-report", "light"], "more.cpp");
+}
+
+#[test]
+fn update_lists_diagnostics() {
+    let w = Workspace::cpp("units-diagnostics");
+    w.build(&[]);
+    w.write("repo/other.cpp", "int other() { return gone; }\n");
+    w.update(&["--diagnostics-out", "diag"], 0);
+    let d = w.json("diag");
+    assert_eq!(
+        json!([d["unit"], d["file"], d["line"], d["category"]]),
+        json!(["other.cpp", "other.cpp", 1, "undeclared"])
+    );
+    w.write("diag", "previous");
+    fs::remove_file(w.0.join("repo/other.cpp")).unwrap();
+    w.reject(&["--diagnostics-out", "diag"], "other.cpp");
+    assert_eq!(fs::read(w.0.join("diag")).unwrap(), b"previous");
+}

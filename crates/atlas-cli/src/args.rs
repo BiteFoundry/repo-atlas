@@ -1,4 +1,4 @@
-use super::{cdb, gate, mcp, update};
+use super::{cdb, gate, mcp, migrate, update};
 use atlas_pack as pack;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -97,6 +97,8 @@ pub(super) enum Command {
     IngestHistory(crate::ingest::IngestHistoryArgs),
     /// 기준 atlas-data와 지금의 Rust나 C/C++ 작업 트리를 비교해 delta(repo-atlas-delta/1)를 쓴다. mcp --delta가 읽음
     Update(update::UpdateArgs),
+    /// 옛 버전이 만든 C/C++ atlas-data에 지금 필요한 compileConfig.units와 snapshot.id를 채우고, 지금의 저장소와 얼마나 같은지 보고한다
+    Migrate(migrate::MigrateArgs),
     /// atlas-data와 빌드 보고서가 품질 기준을 넘는지 검사한다 (CI용). 기준 미달이면 종료 코드 1, 인자나 파일 문제면 2
     Gate(gate::GateArgs),
     /// compile_commands.json을 make -n 로그에서 만들거나(generate) 점검한다(audit)
@@ -153,6 +155,9 @@ pub(super) struct BuildArgs {
     /// WRITE: 수치 보고서를 JSON으로 함께 쓸 파일
     #[arg(long, visible_alias = "report-out")]
     pub(super) report: Option<PathBuf>,
+    /// WRITE: C/C++: 모든 번역 단위의 오류 진단을 한 줄에 하나씩 JSON으로 쓸 파일. 파싱하지 못한 단위는 severity가 failed. 히스토리 빌드에는 못 씀
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["data", "pch_warm", "commits", "last", "append"])]
+    pub(super) diagnostics_out: Option<PathBuf>,
     /// 기존 출력 파일과 보고서 덮어쓰기
     #[arg(long)]
     pub(super) overwrite: bool,

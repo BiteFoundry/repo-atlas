@@ -239,8 +239,11 @@ pub(super) fn build_cpp(
         dir,
         args.compile_commands.as_deref(),
         &config,
-        (shard.is_none() && !args.pch_warm).then(|| args.output()),
-        args.report.as_deref(),
+        &[
+            (shard.is_none() && !args.pch_warm).then(|| args.output()),
+            args.report.as_deref(),
+            args.diagnostics_out.as_deref(),
+        ],
     )?;
     rerun_with_found_libclang()?;
     let name = match args.name.take() {
@@ -297,10 +300,15 @@ fn index_cpp(
     let range = history_range(args.commits, args.last, &append, &args.to)?;
     let report = args.report.as_deref();
     let statechart = args.statechart.as_deref();
+    let mut staged = StagedSet::default();
+    let diagnostics = (args.diagnostics_out.as_deref())
+        .map(|dest| staged.reserve(dest))
+        .transpose()?;
     let (built, summary) = match range {
         None => {
             let extra = atlas_cpp::Extra {
                 collect_coverage: report.is_some(),
+                diagnostics_out: diagnostics.as_deref(),
                 shard_by: match args.shard_by.as_deref() {
                     Some("group") => atlas_cpp::ShardBy::Group,
                     _ => atlas_cpp::ShardBy::Mod,
@@ -311,10 +319,11 @@ fn index_cpp(
             };
             if let (Some((k, n)), Some(cache)) = (shard, cache) {
                 let what = format!("shard {k}/{n}");
-                return build_shard(&options, &extra, &what, cache, report, stdout);
+                return build_shard(&options, &extra, &what, cache, (report, staged), stdout);
             }
             if let (true, Some(cache)) = (extra.pch_warm, cache) {
-                return build_shard(&options, &extra, "pch-warm", cache, report, stdout);
+                let out = (report, staged);
+                return build_shard(&options, &extra, "pch-warm", cache, out, stdout);
             }
             let b = cpp_snapshot(&options, &extra)?;
             let t = atlas_cpp::text(&b);
@@ -351,7 +360,7 @@ fn index_cpp(
         summary,
         statechart,
         args.no_code,
-        report,
+        (report, staged),
         &out,
         stdout,
     )
@@ -362,7 +371,7 @@ fn write_cpp(
     summary: String,
     statechart: Option<&Path>,
     no_code: bool,
-    report: Option<&Path>,
+    (report, mut staged): (Option<&Path>, StagedSet),
     out: &Path,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
@@ -376,7 +385,6 @@ fn write_cpp(
     let mut laps = atlas_cpp::Laps::new("cpp_build");
     // checked while it is written; the write ends first, and its failure goes before the check's.
     // Each hash was made from its code in this run, or came in `--append` data checked when read
-    let mut staged = StagedSet::default();
     let (checked, written) = par::both(
         || validate_atlas_skip_body_hashes(&built.atlas),
         || staged.atlas(out, &built.atlas),
@@ -407,21 +415,27 @@ fn write_cpp_report(
         report: &'a atlas_cpp::BuildReport,
         statechart: &'a atlas_engine::ChartReport,
     }
+    let compact = !report.unit_coverage.is_empty();
     match chart_report {
-        Some(statechart) => write_pretty(path, &WithChart { report, statechart }, staged),
-        None => write_pretty(path, report, staged),
+        Some(statechart) => write_json(path, &WithChart { report, statechart }, compact, staged),
+        None => write_json(path, report, compact, staged),
     }
 }
 
-/// Stages `value` as indented JSON and a newline, written as it is serialized: a report lists every
-/// unit's headers, so its text is never held whole.
-fn write_pretty(
+/// Stages `value` as JSON and a newline, written as it is serialized: a report lists every unit's
+/// headers, so its text is never held whole, and one that does is `compact`, not indented.
+fn write_json(
     path: &Path,
     value: &impl serde::Serialize,
+    compact: bool,
     staged: &mut StagedSet,
 ) -> anyhow::Result<()> {
     staged.write(path, |w| {
-        serde_json::to_writer_pretty(&mut *w, value)?;
+        if compact {
+            serde_json::to_writer(&mut *w, value)?;
+        } else {
+            serde_json::to_writer_pretty(&mut *w, value)?;
+        }
         w.write_all(b"\n")
     })
 }
@@ -469,6 +483,7 @@ fn cpp_extra(
         no_git: cpp.no_git,
         no_cmake: cpp.no_cmake,
         collect_coverage: false,
+        diagnostics_out: None,
         cmake_build: None,
         snapshot_id: cpp.snapshot_id,
         snapshot_label: cpp.snapshot_label,
@@ -493,16 +508,15 @@ fn build_shard(
     extra: &atlas_cpp::Extra,
     what: &str,
     cache: &atlas_cpp::cache::Cache,
-    report: Option<&Path>,
+    (report, mut staged): (Option<&Path>, StagedSet),
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     // only the cache is filled: no data, no bridges, no validation
     let shard_report = atlas_cpp::build_with(options, extra)?.report;
     if let Some(path) = report {
-        let mut staged = StagedSet::default();
-        write_pretty(path, &shard_report, &mut staged)?;
-        staged.commit()?;
+        write_cpp_report(path, &shard_report, None, &mut staged)?;
     }
+    staged.commit()?;
     writeln!(
         stdout,
         "[cpp] {what}: translationUnits={}, cache={}",

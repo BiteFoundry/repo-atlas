@@ -69,7 +69,7 @@ pub use report::{
     Adapters, BuildReport, CallSites, IncludePath, IrSkipped, Laps, PhaseTiming, UnitCoverage,
     parse_proc_status_vmhwm, text,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use targets::Targets;
 
@@ -294,6 +294,9 @@ pub struct Extra<'a> {
     pub no_git: bool,
     pub no_cmake: bool,
     pub collect_coverage: bool,
+    /// Writes every error diagnostic of the units to this file as JSON lines, in the units' order,
+    /// and one `failed` record for a unit that could not be parsed (`--diagnostics-out`).
+    pub diagnostics_out: Option<&'a Path>,
     pub cache: Option<&'a cache::Cache>,
     pub cmake_build: Option<PathBuf>,
     pub snapshot_id: Option<String>,
@@ -348,7 +351,13 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let inputs = build::Inputs::select(o, extra)?;
     phase(&mut timings, "compdb", t.elapsed());
     if let (Some((k, n)), Some(cache)) = (extra.shard, extra.cache) {
-        return inputs.warm(o, (k, n, extra.shard_by), cache, timings);
+        return inputs.warm(
+            o,
+            (k, n, extra.shard_by),
+            cache,
+            extra.diagnostics_out,
+            timings,
+        );
     }
     if let (true, Some(cache)) = (extra.pch_warm, extra.cache) {
         return inputs.pch_warm(o, cache, timings);

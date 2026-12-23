@@ -6,9 +6,11 @@ use crate::{Failure, Format};
 use anyhow::{Context, anyhow};
 use atlas_model::Atlas;
 use atlas_model::schema::EdgeKind;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub(crate) struct GateArgs {
@@ -20,9 +22,18 @@ pub(crate) struct GateArgs {
     /// 비교할 이전 atlas-data JSON 파일
     #[arg(long)]
     prev: Option<PathBuf>,
+    /// READ: 비교할 이전 build --report JSON 보고서 (--prev와 따로 줄 수 있음)
+    #[arg(long, value_name = "PATH")]
+    prev_report: Option<PathBuf>,
     /// 오류가 있거나 파싱하지 못한 번역 단위 수의 상한
     #[arg(long)]
     max_unit_errors: Option<u64>,
+    /// --prev-report에는 없던, 오류가 있는 번역 단위 수의 상한. 두 보고서에 unitCoverage가 있어야 함
+    #[arg(long, requires = "prev_report")]
+    max_new_unit_errors: Option<u64>,
+    /// --prev-report에는 없던, 파싱하지 못한 번역 단위 수의 상한
+    #[arg(long, requires = "prev_report")]
+    max_new_failed_units: Option<u64>,
     /// IR을 낸 번역 단위 비율의 하한 (0~1)
     #[arg(long)]
     min_ir_ratio: Option<f64>,
@@ -44,6 +55,150 @@ pub(crate) struct GateArgs {
     /// 출력 형식
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+}
+
+/// What a build report says of its translation units: a whole report, or these fields alone.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnitReport {
+    translation_units: Option<u64>,
+    #[serde(default)]
+    unit_coverage: Vec<UnitStatus>,
+    #[serde(default)]
+    failed_units: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct UnitStatus {
+    unit: String,
+    status: String,
+}
+
+impl UnitReport {
+    pub(crate) fn read(path: &Path) -> anyhow::Result<Self> {
+        let file =
+            std::fs::File::open(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
+        serde_json::from_reader(std::io::BufReader::new(file))
+            .with_context(|| format!("{} 보고서 형식 오류", path.display()))
+    }
+
+    pub(crate) fn counts(&self) -> UnitCounts {
+        let coverage = self.unit_coverage.iter();
+        UnitCounts::of(
+            coverage.map(|u| (u.unit.as_str(), u.status.as_str())),
+            &self.failed_units,
+        )
+    }
+}
+
+/// How many of each file's units, one per compile configuration, failed or have errors.
+#[derive(Default)]
+pub(crate) struct UnitCounts {
+    failed: BTreeMap<String, usize>,
+    error: BTreeMap<String, usize>,
+}
+
+impl UnitCounts {
+    /// From `unitCoverage`'s (unit, status) and `failedUnits` (`unit: why`): a failure may be in
+    /// both or in either.
+    pub(crate) fn of<'a>(
+        coverage: impl Iterator<Item = (&'a str, &'a str)>,
+        failed_units: &[String],
+    ) -> Self {
+        let mut counts = Self::default();
+        for (unit, status) in coverage {
+            let of_status = match status {
+                "failed" => &mut counts.failed,
+                "error" => &mut counts.error,
+                _ => continue,
+            };
+            *of_status.entry(unit.into()).or_default() += 1;
+        }
+        let mut listed: BTreeMap<String, usize> = BTreeMap::new();
+        for line in failed_units {
+            let unit = line
+                .split_once(": ")
+                .map_or(line.as_str(), |(unit, _)| unit);
+            *listed.entry(atlas_cpp::paths::normalize(unit)).or_default() += 1;
+        }
+        for (unit, n) in listed {
+            let failed = counts.failed.entry(unit).or_default();
+            *failed = n.max(*failed);
+        }
+        counts
+    }
+
+    /// The files with more failed units than in `prev`, and how many more.
+    pub(crate) fn new_failed(&self, prev: &Self) -> BTreeMap<&str, usize> {
+        more(&self.failed, |unit| at(&prev.failed, unit))
+    }
+
+    /// The same of units with errors. A unit that failed in `prev` may have errors now, unless it
+    /// stands for one that still fails.
+    fn new_errors(&self, prev: &Self) -> BTreeMap<&str, usize> {
+        more(&self.error, |unit| {
+            let failed = at(&prev.failed, unit);
+            let still_failed = at(&self.failed, unit).min(failed);
+            at(&prev.error, unit) + failed - still_failed
+        })
+    }
+}
+
+fn at(counts: &BTreeMap<String, usize>, unit: &str) -> usize {
+    counts.get(unit).copied().unwrap_or_default()
+}
+
+fn more(now: &BTreeMap<String, usize>, before: impl Fn(&str) -> usize) -> BTreeMap<&str, usize> {
+    (now.iter())
+        .map(|(unit, n)| (unit.as_str(), n.saturating_sub(before(unit))))
+        .filter(|&(_, n)| n > 0)
+        .collect()
+}
+
+/// The checks of `report` against `--prev-report`.
+fn new_unit_checks(
+    a: &GateArgs,
+    report: &Value,
+    prev_path: &Path,
+    checks: &mut Vec<Value>,
+) -> anyhow::Result<()> {
+    let cur = UnitReport::deserialize(report)
+        .with_context(|| format!("{} 보고서 형식 오류", a.report.display()))?;
+    let prev = UnitReport::read(prev_path)?;
+    let (now, before) = (cur.counts(), prev.counts());
+    let mut add =
+        |name: &str, max: u64, new: BTreeMap<&str, usize>, totals: [&BTreeMap<_, _>; 2]| {
+            let [was, is] = totals.map(|t| t.values().sum::<usize>());
+            let n: usize = new.values().sum();
+            let mut detail = format!("{was} -> {is}");
+            for (i, (unit, n)) in new.iter().enumerate() {
+                detail.push_str(if i == 0 { ", 신규: " } else { ", " });
+                detail.push_str(unit);
+                if *n > 1 {
+                    detail.push_str(&format!(" x{n}"));
+                }
+            }
+            let passed = n as u64 <= max;
+            checks.push(check(name.into(), passed, json!(n), json!(max), detail));
+        };
+    if let Some(max) = a.max_new_unit_errors {
+        for (path, r) in [(a.report.as_path(), &cur), (prev_path, &prev)] {
+            if r.unit_coverage.is_empty() && r.translation_units != Some(0) {
+                anyhow::bail!(
+                    "{}: unitCoverage가 없음. --max-new-unit-errors에는 build --report나 update --report로 만든 보고서가 필요함",
+                    path.display()
+                );
+            }
+        }
+        let new = now.new_errors(&before);
+        add("max-new-unit-errors", max, new, [&before.error, &now.error]);
+    }
+    if let Some(max) = a.max_new_failed_units {
+        let new = now.new_failed(&before);
+        let totals = [&before.failed, &now.failed];
+        add("max-new-failed-units", max, new, totals);
+    }
+    Ok(())
 }
 
 fn kind_pct(s: &str) -> Result<(EdgeKind, f64), String> {
@@ -189,6 +344,9 @@ pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> 
     let report = crate::read_json(&a.report)?;
     let prev = (a.prev.as_deref().map(crate::read_checked)).transpose()?;
     let mut checks = report_checks(a, &report)?;
+    if let Some(path) = &a.prev_report {
+        new_unit_checks(a, &report, path, &mut checks)?;
+    }
     if let Some(prev) = &prev {
         delta_checks(a, &atlas, prev, &mut checks);
     }
@@ -250,4 +408,40 @@ pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> 
     };
     writeln!(stdout, "{text}").context("출력 실패")?;
     if passed { Ok(()) } else { Err(Failure::Data) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnitCounts;
+
+    #[test]
+    fn new_units_are_counted_per_file_and_configuration() {
+        let counts = |units: &[&str], listed: &[&str]| {
+            let listed: Vec<String> = listed.iter().map(|u| u.to_string()).collect();
+            UnitCounts::of(units.iter().map(|&status| ("a.cc", status)), &listed)
+        };
+        for (prev, cur, failed, errors) in [
+            (&["failed", "ok"][..], &["failed", "error"][..], 0, 1),
+            (
+                &["failed", "error", "ok"],
+                &["failed", "error", "error"],
+                0,
+                1,
+            ),
+            (&["failed"], &["error"], 0, 0),
+            (&["error"], &["failed"], 1, 0),
+            (&["ok"], &["ok"], 0, 0),
+        ] {
+            let (p, c) = (counts(prev, &[]), counts(cur, &[]));
+            let n = |new: std::collections::BTreeMap<&str, usize>| new.values().sum::<usize>();
+            let got = (n(c.new_failed(&p)), n(c.new_errors(&p)));
+            assert_eq!(got, (failed, errors), "{prev:?} -> {cur:?}");
+        }
+        // one failure in both lists is one; one only in `failedUnits` counts too
+        let none = UnitCounts::default();
+        let both = counts(&["failed", "ok"], &["a.cc: why: x"]);
+        assert_eq!(both.new_failed(&none), [("a.cc", 1)].into());
+        let listed = counts(&["ok"], &["a.cc: why", "a.cc: why", "b.cc: why"]);
+        assert_eq!(listed.new_failed(&none), [("a.cc", 2), ("b.cc", 1)].into());
+    }
 }

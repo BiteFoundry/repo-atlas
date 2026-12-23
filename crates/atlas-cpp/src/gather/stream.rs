@@ -452,6 +452,7 @@ impl Gather {
         let failed = r.read()?;
         let error_count = r.read()?;
         let errors = r.read()?;
+        let diagnostics = r.read()?;
         let refs = self.read_defs(r, ui, &file)?;
         // a struct's fields are evaluated as they are written here: in the order of `Tu`
         let mut tu = Tu {
@@ -459,6 +460,7 @@ impl Gather {
             failed,
             error_count,
             errors,
+            diagnostics,
             defs: Vec::new(),
             virtuals: Vec::new(),
             sites: r.read()?,
@@ -483,9 +485,9 @@ impl Gather {
             ref_symbols: self.read_ref_symbols(r, refs)?,
             refs_op_unknown: r.read()?,
         };
-        if let Some(root) = &self.coverage_root {
+        if let Some(scope) = &self.coverage {
             self.report.unit_coverage.push(crate::UnitCoverage::new(
-                root,
+                scope,
                 &tu.file,
                 &raw.includes,
                 tu.failed.is_some(),
@@ -856,8 +858,8 @@ mod tests {
         assert_eq!(names::<ReceiverRef>(), ["origin", "recv_class"]);
         #[rustfmt::skip]
         assert_eq!(names::<Tu>(), [
-            "file", "failed", "error_count", "errors", "defs", "virtuals", "sites", "c", "ir",
-            "ir_error", "http", "cli", "tcl", "py", "tests_api", "indirect", "member_ptr", "poly",
+            "file", "failed", "error_count", "errors", "diagnostics", "defs", "virtuals", "sites",
+            "c", "ir", "ir_error", "http", "cli", "tcl", "py", "tests_api", "indirect", "member_ptr", "poly",
             "tpl_inst", "includes", "missing_include", "vendored", "ir_skipped",
             "error_categories", "ref_symbols", "refs_op_unknown",
         ]);
