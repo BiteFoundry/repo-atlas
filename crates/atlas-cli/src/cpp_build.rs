@@ -306,6 +306,7 @@ fn index_cpp(
                     _ => atlas_cpp::ShardBy::Mod,
                 },
                 pch_warm: args.pch_warm,
+                no_code: args.no_code,
                 ..cpp_extra(args.cpp, cache, shard)
             };
             if let (Some((k, n)), Some(cache)) = (shard, cache) {
@@ -398,12 +399,30 @@ fn write_cpp_report(
     chart_report: Option<&atlas_engine::ChartReport>,
     staged: &mut StagedSet,
 ) -> anyhow::Result<()> {
-    let mut v = serde_json::to_value(report).context("보고서 직렬화")?;
-    if let Some(c) = chart_report {
-        v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
+    /// The build report with the chart's as its last field.
+    #[derive(serde::Serialize)]
+    struct WithChart<'a> {
+        #[serde(flatten)]
+        report: &'a atlas_cpp::BuildReport,
+        statechart: &'a atlas_engine::ChartReport,
     }
-    let r = serde_json::to_string_pretty(&v).context("보고서 직렬화")?;
-    staged.bytes(path, (r + "\n").as_bytes())
+    match chart_report {
+        Some(statechart) => write_pretty(path, &WithChart { report, statechart }, staged),
+        None => write_pretty(path, report, staged),
+    }
+}
+
+/// Stages `value` as indented JSON and a newline, written as it is serialized: a report lists every
+/// unit's headers, so its text is never held whole.
+fn write_pretty(
+    path: &Path,
+    value: &impl serde::Serialize,
+    staged: &mut StagedSet,
+) -> anyhow::Result<()> {
+    staged.write(path, |w| {
+        serde_json::to_writer_pretty(&mut *w, value)?;
+        w.write_all(b"\n")
+    })
 }
 
 /// Factory for `cpp-worker` subprocesses: single-threaded libclang inside each worker (the worker
@@ -458,6 +477,7 @@ fn cpp_extra(
         overlay: cpp.overlay,
         clang_resource_dir: cpp.clang_resource_dir,
         no_ir: cpp.no_ir,
+        no_code: false,
         fast_pch: cpp.fast_pch,
         shard,
         shard_by: atlas_cpp::ShardBy::Mod,
@@ -476,9 +496,8 @@ fn build_shard(
     // only the cache is filled: no data, no bridges, no validation
     let shard_report = atlas_cpp::build_with(options, extra)?.report;
     if let Some(path) = report {
-        let r = serde_json::to_string_pretty(&shard_report).context("보고서 직렬화")?;
         let mut staged = StagedSet::default();
-        staged.bytes(path, (r + "\n").as_bytes())?;
+        write_pretty(path, &shard_report, &mut staged)?;
         staged.commit()?;
     }
     writeln!(
@@ -489,4 +508,48 @@ fn build_shard(
     )
     .context("출력 실패")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StagedSet, write_cpp_report};
+
+    #[test]
+    fn the_streamed_report_is_the_indented_value_with_the_chart_last() {
+        let report = atlas_cpp::BuildReport {
+            inferred_edge_ratio: 0.1234,
+            edges: [("call".to_string(), 2)].into_iter().collect(),
+            ..Default::default()
+        };
+        let chart = atlas_engine::ChartReport {
+            name: "차트".into(),
+            states: 1,
+            transitions: 0,
+            actions: 0,
+            invariants: 0,
+            bug_steps: None,
+            unmapped: vec!["a".into()],
+            unused: Vec::new(),
+            unchecked: Vec::new(),
+            off_path: Vec::new(),
+        };
+        let dir = std::env::temp_dir().join(format!("atlas-cpp-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (k, chart) in [None, Some(&chart)].into_iter().enumerate() {
+            let mut want = serde_json::to_value(&report).unwrap();
+            if let Some(c) = chart {
+                want["statechart"] = serde_json::to_value(c).unwrap();
+            }
+            let path = dir.join(format!("{k}.json"));
+            let mut staged = StagedSet::default();
+            write_cpp_report(&path, &report, chart, &mut staged).unwrap();
+            assert!(!path.exists(), "published by commit alone");
+            staged.commit().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                serde_json::to_string_pretty(&want).unwrap() + "\n"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

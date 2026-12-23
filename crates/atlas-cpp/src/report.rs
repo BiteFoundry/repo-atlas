@@ -1,8 +1,13 @@
 use crate::parse::Sites;
 use crate::{Built, cache, cli, http, indirect, parse, tests_api};
+use atlas_model::fx::FxHashMap;
 use indexmap::IndexMap;
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// One timed build phase in [`BuildReport::timings`] (B4).
@@ -27,29 +32,72 @@ pub struct IrSkipped {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnitCoverage {
     pub unit: String,
-    pub includes: Vec<String>,
+    pub includes: Vec<IncludePath>,
     pub status: String,
+}
+
+/// An included file as the report writes it, one text shared by the units that include it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IncludePath(Arc<str>);
+
+impl PartialEq<str> for IncludePath {
+    fn eq(&self, other: &str) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl Serialize for IncludePath {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+/// The include paths made so far under one root, by their exact spelling (`Path`s that compare
+/// equal can be written differently).
+#[derive(Default)]
+struct IncludePaths {
+    root: PathBuf,
+    by_path: FxHashMap<OsString, IncludePath>,
+}
+
+impl IncludePaths {
+    fn get(&mut self, root: &Path, path: &Path) -> IncludePath {
+        if self.root != root {
+            self.by_path.clear();
+            self.root = root.to_path_buf();
+        }
+        if let Some(p) = self.by_path.get(path.as_os_str()) {
+            return p.clone();
+        }
+        let shown = crate::paths::relative_to(root, path)
+            .unwrap_or_else(|| crate::paths::normalize(&path.to_string_lossy()));
+        let shown = IncludePath(shown.into());
+        self.by_path.insert(path.into(), shown.clone());
+        shown
+    }
+}
+
+thread_local! {
+    /// Units are gathered on a few threads, most of them including the same headers.
+    static INCLUDE_PATHS: RefCell<IncludePaths> = RefCell::default();
 }
 
 impl UnitCoverage {
     pub(super) fn new(
-        root: &std::path::Path,
+        root: &Path,
         file: &str,
-        includes: &[std::path::PathBuf],
+        includes: &[PathBuf],
         failed: bool,
         error: bool,
     ) -> Self {
-        let unit = crate::paths::relative_to(root, std::path::Path::new(file))
+        let unit = crate::paths::relative_to(root, Path::new(file))
             .unwrap_or_else(|| crate::paths::normalize(file));
-        let mut includes: Vec<_> = includes
-            .iter()
-            .map(|p| {
-                crate::paths::relative_to(root, p)
-                    .unwrap_or_else(|| crate::paths::normalize(&p.to_string_lossy()))
-            })
-            .filter(|p| p != &unit)
-            .collect();
-        includes.sort();
+        let mut includes: Vec<_> = INCLUDE_PATHS.with_borrow_mut(|paths| {
+            (includes.iter().map(|p| paths.get(root, p)))
+                .filter(|p| *p != *unit)
+                .collect()
+        });
+        includes.sort_unstable();
         includes.dedup();
         Self {
             unit,
@@ -528,8 +576,26 @@ pub fn text(b: &Built) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildReport, backend};
-    use std::path::PathBuf;
+    use super::{BuildReport, UnitCoverage, backend};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn unit_coverage_writes_each_root_its_own_include_paths() {
+        let includes = ["/r/b.h", "/r/a/../a.h", "/r/u.cc", "/r/b.h"].map(PathBuf::from);
+        for (root, want) in [
+            (
+                "/r",
+                r#"{"unit":"u.cc","includes":["a.h","b.h"],"status":"ok"}"#,
+            ),
+            (
+                "/",
+                r#"{"unit":"r/u.cc","includes":["r/a.h","r/b.h"],"status":"ok"}"#,
+            ),
+        ] {
+            let got = UnitCoverage::new(Path::new(root), "/r/u.cc", &includes, false, false);
+            assert_eq!(serde_json::to_string(&got).unwrap(), want);
+        }
+    }
 
     #[test]
     fn report_names_the_libclang_backend_and_warns_when_libclang_path_overrides_the_bundle() {

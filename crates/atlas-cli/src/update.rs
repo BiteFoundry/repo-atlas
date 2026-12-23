@@ -307,6 +307,7 @@ fn cpp_head(
             overlay: a.overlay.take(),
             clang_resource_dir: a.clang_resource_dir.take(),
             no_ir: a.no_ir,
+            no_code: false,
             fast_pch: a.fast_pch || config.cpp.as_ref().is_some_and(|c| c.fast_pch),
             shard: None,
             shard_by: atlas_cpp::ShardBy::Mod,
