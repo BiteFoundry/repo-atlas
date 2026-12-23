@@ -15,7 +15,7 @@
 | MCP 서버 | `repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>] [--repo <폴더>]`, 여러 데이터는 `repo-atlas mcp --data <이름>=<파일>…` | 에이전트가 쓰는 stdio MCP 서버. 도구 11개 (16장) |
 | 테스트 커버리지 | `repo-atlas ingest-coverage <파일> [--test <ID=PATH>]… [--input <파일\|폴더>] -o <coverage.json>` | 커버리지 사이드카 (14장). `mcp --coverage`가 읽음 |
 | 프로파일, 변경 이력 | `repo-atlas ingest-profile <파일> --input <파일> -o <metrics.json>`, `repo-atlas ingest-history <파일> --input <파일> -o <metrics.json>` | 지표 사이드카 (15장). `mcp --metrics`가 읽음 |
-| 품질 기준 | `repo-atlas gate <파일> --report <report.json> [--prev <이전 파일>] [기준 옵션…]` | 검사마다 통과 여부. 종료 코드 0, 기준 미달이면 1, 인자나 파일 문제면 2 |
+| 품질 기준 | `repo-atlas gate <파일> --report <report.json> [--prev <이전 파일>] [--prev-report <이전 report.json>] [기준 옵션…]` | 검사마다 통과 여부. 종료 코드 0, 기준 미달이면 1, 인자나 파일 문제면 2 |
 | 패킹 | `repo-atlas pack <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 묶은 형식(9장)으로 들어감 |
 
 - 패킹은 검사를 먼저 돌리고, 오류가 하나라도 있으면 파일을 만들지 않음
@@ -630,12 +630,29 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `timings` | `[{phase, wallMs, peakRssBytes?}]`. 빌드 단계마다 걸린 시간(밀리초)과, 잴 수 있으면 최대 상주 메모리(바이트). 비어 있으면 쓰지 않음 |
 | `peakRssBytes` | build 프로세스의 최대 상주 메모리(바이트) |
 | `workerPeakRssBytes` | 번역 단위를 파싱한 worker 프로세스들의 최대 상주 메모리 중 가장 큰 값(바이트) |
+| `unitCoverage` | `[{unit, status, includes}]`. 컴파일 구성마다 한 행이라 같은 `unit`이 여러 번 나올 수 있음. `status`는 `ok`, `error`, `failed`. `includes`는 저장소, `--include-root`, 그 밖의 프로젝트 헤더이고, 저장소와 `--include-root` 밖의 시스템 헤더(`/usr/include` 등)와 컴파일러 헤더는 v0.6.0부터 뺌 |
 | `libclangPath` | 실제로 로드된 `libclang` 라이브러리 경로 |
 | `libclangAbi` | `libatlas_clang` 확장 ABI 판(번들 사이드카는 `3`, 호스트 `libclang` 2-pass IR 경로는 `0`) |
 
 - 메모리 값은 Linux에서만 있음(`/proc/self/status`의 `VmHWM`). Windows와 macOS에서는 필드가 없음
 - `repo-atlas mcp --report`의 `atlas_coverage`가 `peakRssBytes`, `workerPeakRssBytes`를 있을 때 그대로 보임 (16장)
 - `build --shard K/N`은 atlas-data를 쓰지 않고 `--report`를 주면 이 보고서만 씀
+
+**전체 오류 목록 (`build`, `update`의 `--diagnostics-out <파일>`, v0.6.0)**
+
+보고서의 `errors`는 처음 20건의 요약이고, 이 파일은 모든 번역 단위의 오류를 한 줄에 하나씩 담은 JSONL. 번역 단위 차례이고 캐시 적중 여부와 상관없이 같음.
+
+```json
+{"unit":"src/a.cc","file":"src/a.h","line":3,"column":10,"severity":"fatal","category":"missing_header","message":"'gen.h' file not found"}
+```
+
+| 필드 | 내용 |
+|---|---|
+| `unit` | 번역 단위 |
+| `file`, `line`, `column` | 오류 위치(`DiagRecord`). 저장소 밖이면 절대 경로, 위치가 없으면 `file`이 `""` |
+| `severity` | `error`, `fatal`, 번역 단위를 아예 읽지 못했으면 `failed` |
+| `category` | `missing_header`, `undeclared`, `other`. `severity`가 `failed`면 `parse_failed` |
+| `message` | clang의 메시지. `failed`면 읽지 못한 까닭 |
 
 ## 20. 버전, 호환성 정책과 운영 절차 (F2)
 
@@ -645,7 +662,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 |---|---|---|
 | atlas-data와 사이드카의 `schema` | `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1` | 이미 있는 필드의 뜻이나 형식을 바꾸거나 필수 필드를 더할 때만. 지금까지 없음 |
 | 묶은 형식(`atlas_model::packed`)의 머리글 | `RATLAS` + 판 4 | 화면(뷰어 엔진)이 읽는 열을 더하거나 바꿀 때만 |
-| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 26, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`, `.r26` 바이너리 배치 `AC26`: `lz4_flex` + `postcard` 문자열 테이블 + 압축 `StoredIr` + `has_placeholders` 우회) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
+| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 27, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`, `.r27` 바이너리 배치 `AC27`: 번역 단위의 모든 오류 진단(`DiagRecord`, 19장) + `lz4_flex` + `postcard` 문자열 테이블 + 압축 `StoredIr` + `has_placeholders` 우회) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
 | 실행 파일 | SemVer `vX.Y.Z`(workspace `Cargo.toml`의 `version`) | 아래 "릴리스" |
 
 **`repo-atlas/1`: 더하기만 함 (additive-optional)**

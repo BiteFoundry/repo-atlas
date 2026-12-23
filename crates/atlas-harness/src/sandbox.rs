@@ -936,10 +936,6 @@ pub(crate) fn needs_auto_bind(execution: &Execution, inv: &Invocation, exe: &Pat
     Ok(!matches!(table.lookup(exe), SandboxPathKind::HostBacked(_)))
 }
 
-#[allow(
-    dead_code,
-    reason = "check_execution in workspace.rs calls it in Wave 2"
-)]
 pub(crate) fn preview_cwd_is_dir(execution: &Execution, inv: &Invocation) -> Result<bool> {
     let root = build_root(execution, inv);
     let table = MountTable::new(&root, inv)?;

@@ -31,7 +31,16 @@ atlas-harness report /scratch/rsi --format json
 
 `--check-execution`은 `readiness`와 `budgetScope`를 추가한다. 매핑이나 링크 검사에 실패해도 샌드박스 사전 검사와 고정 실행 파일 확인을 계속한다. `cpp.cdb_cmd`가 있으면 그 명령을 우선하고, 빈 명령은 `cdb_cmd_empty`로 실패한다. 명령이 없으면 정적 CDB와 응답 파일의 경로 치환을 메모리에서 검사한다. 기본 측정기는 `hyperfine`이다. 사용자의 빌드·테스트·에이전트는 실행하지 않는다. 계획 실패나 `fail` 항목이 있으면 종료 코드는 1이다. 실행 시 결정되는 경로, 에이전트, 스냅샷 호환성 등은 `not_checked`로 표시한다.
 
-C/C++ 실행과 재개 시 고정한 제어 바이너리의 `update --help`로 호환성을 확인한다. 0.5.4 이상에서는 `compileConfig.units`가 있는 기준 atlas를 사용한다. 구버전 atlas라면 0.5.4 이상으로 다시 만들거나 `--atlas`를 생략한다. `--atlas`나 `cpp.index_cmd`를 쓰면 제어 바이너리는 0.5.7 이상이어야 한다. 0.5.3 이하 도구와 구버전 atlas 조합도 쓸 수 있다. 매 라운드 전체 CDB를 제공한다. 0.5.4부터 승격 시 검증된 보고서에서 번역 단위별 컴파일 구성 수를 갱신한다. 다음 라운드에서 디스크에 남은 파일이나 컴파일 구성이 CDB에서 누락되면 거부된다.
+v0.6.0부터 설정한 `cpp.gen_cmd`(`generate`), `execution.extra_check`(`extraCheck`), `profile.cpu_cmd`·`mem_cmd`(`profile`)도 점검한다. Linux bwrap에서는 명령마다 실제 단계와 같은 마운트에서 실행 파일, 심볼릭 링크 대상, `#!` 인터프리터(`env`가 찾는 명령 포함)를 확인한다. `{workspace}`는 원본이 아닌 사본 위치로 해석하므로 원본 절대 경로를 쓰는 명령은 여기서 실패한다. 경로는 `readiness.<항목>.evidence.path`와 `diagnostics[].details.path`에만 들어가고 `--redact`가 치환한다.
+
+| 코드 | 조치 |
+|---|---|
+| `sandbox_executable_not_found` | 샌드박스 `PATH`에 없다. 마운트되는 디렉터리에 설치하거나 단계별 `ro_paths`에 더한다. |
+| `sandbox_executable_unreachable` | 링크 대상이나 경로가 샌드박스 안에 없다. 대상의 상위 디렉터리를 단계별 `ro_paths`에 더한다. |
+| `sandbox_executable_not_executable` | 실행 권한이 없거나 일반 파일이 아니다. |
+| `sandbox_interpreter_unreachable` | `#!` 인터프리터가 샌드박스 안에 없다. |
+
+C/C++ 실행과 재개 시 고정한 제어 바이너리의 `update --help`로 호환성을 확인한다. 0.5.4 이상에서는 `compileConfig.units`가 있는 기준 atlas를 사용한다. 구버전 atlas라면 `repo-atlas migrate`로 채우거나, 0.5.4 이상으로 다시 만들거나, `--atlas`를 생략한다. v2에서는 `--atlas-report`를 함께 주면 그대로 쓸 수 있다(§2.3). `--atlas`나 `cpp.index_cmd`를 쓰면 제어 바이너리는 0.5.7 이상이어야 한다. 0.5.3 이하 도구와 구버전 atlas 조합도 쓸 수 있다. 매 라운드 전체 CDB를 제공한다. 0.5.4부터 승격 시 검증된 보고서에서 번역 단위별 컴파일 구성 수를 갱신한다. 다음 라운드에서 디스크에 남은 파일이나 컴파일 구성이 CDB에서 누락되면 거부된다.
 
 ### VCS 결정과 우선순위
 
@@ -61,6 +70,7 @@ v2에서 `--mode`, `--bench-bin`, `--bench-args`, `--bench-cmd`, `--gbench`, `--
 | `plan --full` | 추가로 have/files/fstat/where, reconcile 미리보기, 파일 검사. 복원용 print와 빌드 생략 | 빠른 계획과 동일 |
 | `plan --check-execution` | 도구·샌드박스와 CDB 점검 | 기본 계획과 동일 |
 | `plan --external-links-out <PATH>` | 링크 검사 완료 시 위반 내역 수집 | 지정 JSONL 파일 교체 |
+| `prepare` | 설정, 소스 트리, 링크 대상, CDB, P4 have 상태와 필요 시 print | `--out`, manifest, `--config-out`. `--dry-run`은 stdout만 |
 | `run --vcs p4` + have | 위 검사와 필요 시 print, 사후 재검사, 격리 실행 | state_root와 지정 export. 원본과 서버에 변경 명령 없음 |
 | `run` + prepared | 로컬 파일과 선택 manifest 검사, 격리 실행 | 같은 전용 경로. P4 호출 없음 |
 | `report` | state_root, report.json, log.jsonl 또는 기존 Git 저장소 조회 | stdout만 |
@@ -195,7 +205,20 @@ prepared_manifest는 모든 일반 파일의 workspace 상대 경로와 SHA-256�
 
 `--full`은 복원용 `p4 print`를 실행하지 않는다. 따라서 복원할 링크 중 검사하지 못한 경로는 `baseline.uncheckedRestoredSymlinks`에 남기고 실제 수집 시 복원 내용을 검사한다. 선언한 입력의 루트·조상·내부 링크도 확인한다.
 
-client 밖 공유 트리를 쓰려면 [선별 복사 예제](../examples/p4-cpp-rsi-prepared-links/README.md)처럼 필요한 일반 파일만 `prepared/external_shared/`에 복사한다. 소스 쪽 링크가 중간 링크 없이 복사본을 직접 가리키게 만들고 `external_inputs = ["external_shared"]`로 선언한다. CDB도 복사본을 사용해야 한다.
+client 밖을 가리키는 링크가 많으면 `atlas-harness prepare`(v0.6.0)로 사본을 만든다. 먼저 `--dry-run`으로 분류와 차단 사유를 본다.
+
+```sh
+atlas-harness prepare /work/dev/product --config atlas-rsi.toml --out /scratch/prepared --dry-run
+atlas-harness prepare /work/dev/product --config atlas-rsi.toml --out /scratch/prepared --config-out prepared.toml
+atlas-harness plan /work/dev/product --config prepared.toml --full --check-execution
+```
+
+- 원본은 읽기만 한다. 링크가 닿는 외부 파일과 디렉터리는 `external_inputs` 아래에 쓰기 비트를 뺀 사본으로 두고, 링크는 그 사본을 직접 가리킨다. 깨진 링크는 빼고 `skippedBrokenLinks`에 적는다.
+- `--config-out`은 사본, manifest(기본 `<out>.manifest.json`), 경로를 바꾼 정적 CDB를 쓰는 설정을 만든다. `--compile-commands`는 설정의 CDB를 대신하고, `--report <빌드 보고서>`는 링크 없이 include한 외부 비시스템 헤더도 복사한다.
+- `--allow-external-root <DIR>`(반복 가능)을 주면 그 아래의 외부 파일만 허용한다. `--vcs`는 auto, p4, prepared 중 하나, `--format`은 text나 json이다.
+- 수정 영역 안의 링크, 수정 영역을 가리키는 내부 링크, 인증 파일, 읽을 수 없는 파일이 있으면 아무것도 쓰지 않고 실패한다. `--dry-run`은 이를 `errors`에 모두 적고 종료 코드 1을 낸다. 이미 있는 출력은 덮어쓰지 않는다.
+
+필요한 파일만 직접 고르려면 [선별 복사 예제](../examples/p4-cpp-rsi-prepared-links/README.md)처럼 일반 파일을 `prepared/external_shared/`에 복사한다. 소스 쪽 링크가 중간 링크 없이 복사본을 직접 가리키게 만들고 `external_inputs = ["external_shared"]`로 선언한다. CDB도 복사본을 사용해야 한다.
 
 ### 2.2 외부 배치 빌드 실행기와 격리 경계
 
@@ -233,7 +256,9 @@ atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 \
 
 harness는 `snapshot.id`, `compileConfig.units`와 제어 바이너리의 `repo-atlas cdb units` 결과, `fileHashes`와 S0 파일 해시를 차례로 대조하고 하나라도 다르면 중단한다. `cdb units`가 필요하므로 `--control-bin`은 0.5.7 이상이어야 한다. 통과하면 `baseline-summary.json`에 `indexSkipped=true`, `indexSource="supplied"`, `durationsMs.index=0`이 남는다.
 
-보고서는 `--atlas-report`, `[cpp].base_report` 순으로 고른다. `--shard`나 `--pch-warm`이 만든 부분 보고서는 거부한다. 둘 다 없으면 `compileConfig.units`로 포함 헤더 정보 없는 coverage를 만든다.
+보고서는 `--atlas-report`, `[cpp].base_report` 순으로 고른다. `--shard`나 `--pch-warm`이 만든 부분 보고서는 거부한다. 둘 다 없으면 `compileConfig.units`로 포함 헤더 정보 없는 coverage를 만들고 모든 구성에 오류가 없었다고 본다. S0에 이미 오류가 있으면 보고서를 함께 준다.
+
+0.5.3 이하 atlas에는 `compileConfig.units`가 없다. 그 빌드의 전체 보고서를 `--atlas-report`로 주면 보고서의 번역 단위를 위와 같은 방법으로 대조한 뒤 S0에 채운다(v0.6.0). `snapshot.id`가 없거나 다르면 `repo-atlas migrate --atlas old.json --repo <폴더> --snapshot-id <S0_ID> --report old-report.json --out s0-atlas.json`으로 붙인다. S0 ID는 `plan --full`의 `baseline.snapshotId`다.
 
 ```toml
 [cpp]
@@ -254,7 +279,7 @@ allow_full_reindex = false
 | `cache_dir` | 설정 파일 기준 경로. S0와 후보, 다음 실행이 함께 쓴다. PCH는 형제 디렉터리 `<cache_dir>-pch`에 둔다. 두 경로 모두 원본, prepared_dir, runs, private, P4 인증 경로와 겹치면 거부한다. 생략하면 실행 안의 S0 캐시를 후보가 공유한다. |
 | `base_report` | `--atlas`와 함께 쓰는 S0 빌드 보고서. |
 | `index_cmd` | `--atlas`가 없을 때 S0 색인을 대신하는 CmdSpec. `index` 단계에서 실행한다. |
-| `allow_full_reindex` | false면 라운드 중 update coverage가 부족할 때 전체 재색인 없이 그 후보 시도만 기각한다. |
+| `allow_full_reindex` | false면 라운드 중 update coverage에 영향받는 번역 단위가 빠졌을 때 전체 재색인 없이 그 후보 시도만 기각한다. 새 오류나 실패는 이 값과 상관없이 바로 기각한다(§3). |
 
 `index_cmd`는 `{source_root}`, `{cdb_file}`, `{atlas_out}`, `{report_out}`, `{snapshot_id}`, `{cache_dir}`를 받는다. `{atlas_out}`에 `snapshot.id`가 `{snapshot_id}`인 atlas를 반드시 쓰고 `{report_out}`은 선택이다. 출력은 `--atlas`와 같은 방식으로 대조한다.
 
@@ -313,7 +338,7 @@ root = "report_timing"
 1. `cpp.gen_cmd`가 있으면 `{gen_dir}`에 후보별 헤더를 쓴다. 생성된 파일에 원본 절대 경로를 포함하는 include를 남기지 않는다. 고정 헤더는 `static_generated_inputs`로 제공한다.
 2. `cpp.cdb_cmd`는 `{cdb_out}`에 JSON 배열을 쓴다. 예를 들면 `[{"directory":"/src","file":"product/core/a.cc","arguments":["clang++","-c","product/core/a.cc"]}]`와 `path_map=["/src={workspace}"]`를 함께 사용한다. `arguments` 대신 `command`도 가능하다. 상대 경로는 각 항목의 directory에서 해석한다. `@rsp`와 중첩 response 파일은 변환 시 읽을 수 있어야 한다. `/I`, `/FI`, include, compiler, directory, file 등에 원본 경로가 남거나 rsp를 찾지 못하면 빌드 전에 중단한다. 변환한 DB는 `{cdb}/compile_commands.json`에 있다.
 3. `execution.build`는 `{build_dir}` 아래에 새 일반 파일 `release_bin`을 만든다. 예제의 `tools/build.sh`처럼 빌드 디렉터리를 인자로 받으면 된다. 테스트와 측정에서 `{bin}`은 동결한 실행 파일이다.
-4. 분석은 실행 시작 시 복사한 `repo-atlas`로 수행한다. build와 update에 `--no-git --no-cmake --report`를 전달한다. 변경 목록은 `--changed-files-json` 문자열 배열로 보낸다. 수정 TU 또는 헤더 영향 TU의 coverage가 불충분하면 전체 분석을 재시도한다. `cpp.allow_full_reindex=false`면 재시도 없이 그 시도를 기각한다. 누락·실패가 계속되거나 그래프 검사가 실패하면 승격하지 않는다.
+4. 분석은 실행 시작 시 복사한 `repo-atlas`로 수행한다. build와 update에 `--no-git --no-cmake --report`를 전달한다. 변경 목록은 `--changed-files-json` 문자열 배열로 보낸다. S0와 부모에 모두 있던 번역 단위의 오류와 파싱 실패는 허용한다. 새 오류나 실패, 후보가 영향을 준 TU의 파싱 실패는 재색인 없이 기각한다(v0.6.0). 기존 실패를 허용하려면 제어 바이너리가 0.6.0 이상이어야 한다. 수정 TU 또는 헤더 영향 TU가 coverage에서 빠졌으면 전체 분석을 재시도한다. `cpp.allow_full_reindex=false`면 재시도 없이 그 시도를 기각한다. 누락·실패가 계속되거나 그래프 검사가 실패하면 승격하지 않는다.
 5. 프로파일 명령은 `{profile_bin}` 또는 `{bin}`으로 현재 실행 파일을 사용하고 `{profile_out}` 또는 `{out}`에 `repo-atlas ingest-profile --input`이 읽을 프로파일을 쓴다. CPU와 메모리 채널을 함께 주면 합친다. 채널마다 유효한 기록이나 매핑된 함수가 0건이면 프로파일 오류로 중단한다. 후보가 없으면 보고서의 `no_candidates`, 분석 범위, 프로파일과 함수 ID를 확인한다.
 
 ### 전체 테스트
@@ -380,7 +405,7 @@ atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 --baseline-
 atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 --resume --agent-cmd local-agent
 ```
 
-첫 명령은 수집·CDB 생성·인덱싱·빌드·테스트·측정 후 `stopReason="baseline_only"`로 종료한다. `private/baseline-summary.json`과 `report.json`의 `baselineSummary`에 단계별 시간(ms), 테스트 통과·실패 수, 지표·첫 측정값·oracle 해시가 남는다. 개별 실패는 비교 기준에 포함한다. 빌드·테스트 실행기·측정 실패 시 중단되며 비공개 요약에서 `failedPhase`를 확인한다. 두 번째 명령은 S0 설정과 입력을 그대로 유지한 채 1라운드부터 시작하고 누적 시간을 이어 간다. 한 번 기록된 에이전트, 모델과 대상은 재개할 때도 같아야 한다.
+첫 명령은 수집·CDB 생성·인덱싱·빌드·테스트·측정 후 `stopReason="baseline_only"`로 종료한다. `private/baseline-summary.json`과 `report.json`의 `baselineSummary`에 단계별 시간(ms), 테스트 통과·실패 수, 지표·첫 측정값·oracle 해시가 남는다. 개별 실패는 비교 기준에 포함한다. 빌드·테스트 실행기·측정 실패 시 중단되며 비공개 요약에서 `failedPhase`와 종료 코드·출력 끝부분을 담은 `failedDetail`(v0.6.0)을 확인한다. 두 번째 명령은 S0 설정과 입력을 그대로 유지한 채 1라운드부터 시작하고 누적 시간을 이어 간다. 한 번 기록된 에이전트, 모델과 대상은 재개할 때도 같아야 한다.
 
 후보를 따로 좁혀 볼 때는 `atlas-harness triage base.json --mode struct --include-prefix core/ --seed main --direction callees --depth 2`를 쓴다. 반복한 접두사와 `--files-from <PATH>`의 파일 목록을 합친 뒤 시드 탐색 결과와 교차한다. `-`는 표준 입력이며 빈 줄과 `#` 주석은 무시한다. 시드는 여러 개 지정할 수 있고 기본 방향은 `both`, 깊이는 1이다. `--time-budget <초>` 초과 시 `incomplete=true` 객체 하나를 출력하고 코드 1로 종료한다.
 

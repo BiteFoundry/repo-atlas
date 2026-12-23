@@ -185,8 +185,30 @@ struct Passed {
     head_json: PathBuf,
     #[serde(default)]
     after_bin: PathBuf,
+    /// Empty in a state file from before 0.6.0.
+    #[serde(default)]
+    changed_files: Vec<String>,
     #[serde(flatten)]
     evidence: Evidence,
+}
+
+impl Passed {
+    fn changed_files(&self, wt: &Path) -> Result<Vec<String>> {
+        if !self.changed_files.is_empty() {
+            return Ok(self.changed_files.clone());
+        }
+        let parent = format!("{}^", self.sha);
+        let args = [
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &parent,
+            &self.sha,
+        ];
+        let paths = git(wt, &args)?;
+        Ok(paths.split_terminator('\0').map(str::to_owned).collect())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -501,6 +523,7 @@ impl Batch {
                         sha,
                         head_json: state.join("head.json"),
                         after_bin: a.after_bin.unwrap(),
+                        changed_files: a.changed_files,
                         evidence,
                     });
                 }
@@ -535,21 +558,31 @@ impl Batch {
             }
             let mut e = p.evidence.clone();
             let reason = if i == w {
+                let parent = head_sha(main)?;
                 git(main.wt, &["merge", "--ff-only", &p.sha])?;
                 let head = &p.head_json;
                 let after = &p.after_bin;
-                if head.is_file() && after.is_file() {
+                let report = head.with_file_name(gate::CANDIDATE_REPORT);
+                if head.is_file() && after.is_file() && (!main.cpp || report.is_file()) {
                     publish(main, head, after, &arm_wt(main, i))?;
                     *base = load_atlas(&main.state.join("base.json"))?;
+                    None
                 } else {
                     main.ensure_submodules().map_err(Error::msg)?;
                     let bin = main.build_rsi_release(&r.cfg.build).map_err(Error::msg)?;
-                    *base = main
-                        .snapshot(&main.state.join("head.json"))
-                        .map_err(Error::msg)?;
-                    publish(main, &main.state.join("head.json"), &bin, main.wt)?;
+                    let head = main.state.join("head.json");
+                    let fresh = main.snapshot(&head).map_err(Error::msg)?;
+                    if let Err(e) = main.check_coverage(&p.changed_files(main.wt)?) {
+                        // A resumed run would take the merged commit for a promoted one.
+                        git(main.wt, &["reset", "-q", "--hard", &parent])?;
+                        rollback(main)?;
+                        Some(e)
+                    } else {
+                        publish(main, &head, &bin, main.wt)?;
+                        *base = fresh;
+                        None
+                    }
                 }
-                None
             } else if self.tournament {
                 Some(format!("outscored by beam {w}"))
             } else {

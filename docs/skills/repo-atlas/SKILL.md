@@ -70,9 +70,14 @@ repo-atlas tui atlas-data.json                                       # 터미널
 repo-atlas build <repo> --compile-commands full.json --cache-errors --max-rss 24G --out atlas-data.json --report report.json
 repo-atlas cdb slice atlas-data.json --command report_timing --cdb full.json --report report.json --out sub.json   # 커맨드 하나의 번역 단위만
 repo-atlas cdb units <repo> --compile-commands full.json             # build가 고를 번역 단위(JSON 배열)
+repo-atlas gate atlas-data.json --report report.json --prev-report prev.json --max-new-unit-errors 0 --max-new-failed-units 0   # 새로 생긴 오류만 차단
+repo-atlas migrate --atlas old.json --report old-report.json --out new.json   # 0.5.3 이하 데이터에 compileConfig.units 채우기
+atlas-harness prepare <repo> --config v2.toml --out <사본> --dry-run          # 외부 링크를 사본으로 바꾼 작업공간. 분류와 차단 사유만 보기
 ```
 
 - `--cache-errors`(`build`만): `#include` 누락·파싱 실패 번역 단위도 캐시함. `--max-rss`(`build`, `update`): 메모리 소프트 상한(Linux만)
+- 오류를 모두 보려면 `build`나 `update`에 `--diagnostics-out diag.jsonl`(보고서의 `errors`는 처음 20건). 전부터 실패하던 번역 단위가 있으면 `update`에 `--base-report <기준 빌드 보고서>`를 준다
+- 버전 2 하네스는 실행 전에 `atlas-harness plan <repo> --config v2.toml --full --check-execution`으로 명령과 `#!` 인터프리터가 샌드박스 안에서 열리는지 본다. 0.5.3 이하 atlas는 `run --atlas old.json --atlas-report old-report.json`으로 쓴다
 - `cdb slice`는 `--report`가 있어야 닿은 헤더를 포함하는 번역 단위까지 넣는다. `--depth <N>`으로 깊이를, `--include-files <목록 파일>`로 추가 파일을 정한다
 - 사내 등록 함수로 만든 커맨드가 안 보이면 저장소의 `atlas.toml`에 적고 다시 `build`한다. 인자 위치는 0부터이고 멤버 호출의 `this`는 세지 않는다
 

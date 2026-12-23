@@ -11,7 +11,11 @@ use crate::config::{
 use crate::measure::{
     self, MeasureObjective, MeasureTimeMetric, ParetoThresholds, Stage2Verdict, WorkloadBench,
 };
-use crate::{RunArgs, cpp};
+use crate::{
+    RunArgs,
+    cdb_remap::{self, Coverage},
+    cpp,
+};
 use anyhow::Context as _;
 use atlas_engine::{
     Engine, GraphDiffOptions, MetricsSidecar, TestMatch, compute_static_metrics, graph_diff,
@@ -91,6 +95,19 @@ pub fn run(c: &mut Command) -> Result<String, String> {
     let all = text(&out.stdout) + &text(&out.stderr);
     let from = (all.char_indices().rev().nth(OUTPUT_TAIL)).map_or(0, |(i, _)| i);
     Err(format!("{c:?}: {}\n{}", out.status, &all[from..]))
+}
+
+/// The build report of a C or C++ run's first commit.
+const S0_REPORT: &str = "s0-report.json";
+/// The report of the commit that base.json describes.
+const PARENT_REPORT: &str = "parent-report.json";
+/// The report of the tree that head.json in the same folder describes.
+pub const CANDIDATE_REPORT: &str = "candidate-report.json";
+
+fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    fs::copy(from, to)
+        .map(drop)
+        .map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))
 }
 
 /// The CLI requires a fresh output name. Publish only after the child succeeds.
@@ -400,18 +417,16 @@ pub fn complexity_gate(base: &Atlas, head: &Atlas, limits: &ComplexityGate) -> R
 }
 
 impl Gate<'_> {
-    fn control_supports_compile_units(&self) -> anyhow::Result<bool> {
+    fn update_help(&self) -> anyhow::Result<String> {
         if self.control_bin_dir.is_some() {
-            return cpp::control_supports_compile_units(&Self::control_bin_exe(self.run_state));
+            return cpp::update_help(&Self::control_bin_exe(self.run_state));
         }
-        let help =
-            run(&mut self.at(shell("repo-atlas update --help"))).map_err(anyhow::Error::msg)?;
-        Ok(help.contains("--base-report"))
+        run(&mut self.at(shell("repo-atlas update --help"))).map_err(anyhow::Error::msg)
     }
 
     pub fn check_base(&self, base: &Atlas) -> anyhow::Result<()> {
         if cpp::is_cpp(base) {
-            cpp::check_cpp_base_compat(base, self.control_supports_compile_units()?)?;
+            cpp::check_cpp_base_compat(base, cpp::supports_compile_units(&self.update_help()?))?;
         }
         Ok(())
     }
@@ -543,7 +558,8 @@ impl Gate<'_> {
         Ok(target.join("release").join(file))
     }
 
-    /// The worktree's atlas, made by `--atlas-cmd` into `out`.
+    /// The worktree's atlas, made by `--atlas-cmd` into `out`. C and C++: also its report, into
+    /// [`CANDIDATE_REPORT`].
     pub fn snapshot(&self, out: &Path) -> Result<Atlas, String> {
         let mut cmd = self.render_cmd(&self.args.atlas_cmd, Default::default());
         if self.cpp && self.args.atlas_cmd == crate::DEFAULT_ATLAS_CMD {
@@ -553,12 +569,84 @@ impl Gate<'_> {
             ));
         }
         let tmp = Pending::new(out);
+        let report = self.state.join(CANDIDATE_REPORT);
+        let report = Pending::new(&report);
+        // The first atlas of a run without --config decides whether the repository is C or C++.
+        let detects = self.args.atlas_cmd == crate::DEFAULT_ATLAS_CMD
+            && !self.wt.join("Cargo.toml").is_file();
+        if self.cpp || detects {
+            cmd.push_str(&format!(" --report \"{}\"", report.path.display()));
+        }
         cmd.push_str(&format!(" --out \"{}\"", tmp.path.display()));
         run(&mut self.at(shell(&cmd)))?;
         let atlas = crate::load_atlas(&tmp.path).map_err(|e| format!("{e:#}"))?;
         self.check_base(&atlas).map_err(|e| e.to_string())?;
+        if cpp::is_cpp(&atlas) {
+            // A custom --atlas-cmd can ignore --report.
+            if !report.path.is_file() {
+                self.assume_report(&atlas, &report.path)?;
+            }
+            report.publish()?;
+        }
         tmp.publish()?;
         Ok(atlas)
+    }
+
+    fn assume_report(&self, atlas: &Atlas, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_vec(&cpp::assumed_coverage(atlas)).map_err(|e| e.to_string())?;
+        crate::export::atomic(path, &json).map_err(|e| format!("{e:#}"))
+    }
+
+    /// Sets the reports that candidates are compared with, for the `base` a run starts from.
+    /// `built` says that [`Gate::snapshot`] just made it. --resume keeps the report of S0.
+    pub fn start_reports(&self, base: &Atlas, built: bool) -> Result<(), String> {
+        if !cpp::is_cpp(base) {
+            return Ok(());
+        }
+        let resume = self.args.resume;
+        let [s0, parent] = [S0_REPORT, PARENT_REPORT].map(|name| self.run_state.join(name));
+        if built {
+            copy(&self.state.join(CANDIDATE_REPORT), &parent)?;
+        } else if !resume || !parent.exists() {
+            self.assume_report(base, &parent)?;
+        }
+        if !resume || !s0.exists() {
+            copy(&parent, &s0)?;
+        }
+        Ok(())
+    }
+
+    /// The report of the candidate in `state` becomes the parent's. Only for a promoted one.
+    pub fn promote_report(&self, state: &Path) -> anyhow::Result<()> {
+        if self.cpp {
+            let parent = self.run_state.join(PARENT_REPORT);
+            copy(&state.join(CANDIDATE_REPORT), &parent).map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a C or C++ candidate that made a TU worse or whose index lacks what `changed` affects.
+    pub fn check_coverage(&self, changed: &[String]) -> Result<(), String> {
+        if !self.cpp {
+            return Ok(());
+        }
+        let load = |path: PathBuf| -> Result<Coverage, String> {
+            let shown = |e: String| format!("{}: {e}", path.display());
+            let data = fs::read(&path).map_err(|e| shown(e.to_string()))?;
+            serde_json::from_slice(&data).map_err(|e| shown(e.to_string()))
+        };
+        // An agent can also change scripts and data, and a deleted source has no TU left.
+        let sources: Vec<String> = (changed.iter())
+            .filter(|f| cpp::is_c_file(f) && self.wt.join(f).is_file())
+            .cloned()
+            .collect();
+        cdb_remap::check_coverage_v2(
+            &load(self.run_state.join(S0_REPORT))?,
+            &load(self.run_state.join(PARENT_REPORT))?,
+            &load(self.state.join(CANDIDATE_REPORT))?,
+            &sources,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// The atlas of a C or C++ worktree: `repo-atlas update` against the harness's `base.json` (the
@@ -571,7 +659,10 @@ impl Gate<'_> {
             .atlas_cmd
             .split_whitespace()
             .any(|t| t == "--no-ir");
-        let report = self.state.join("update-report.json");
+        let report = self.state.join(CANDIDATE_REPORT);
+        let parent = self.run_state.join(PARENT_REPORT);
+        let help = self.update_help().map_err(|e| e.to_string())?;
+        let base_report = cpp::supports_v060_update(&help) && parent.exists();
         let delta = Pending::new(&delta);
         let report = Pending::new(&report);
         let cmd = cpp::update(
@@ -579,6 +670,7 @@ impl Gate<'_> {
             &cdb,
             &delta.path,
             &report.path,
+            base_report.then_some(parent.as_path()),
             no_ir,
         );
         run(&mut self.at(shell(&cmd)))?;
@@ -593,13 +685,15 @@ impl Gate<'_> {
     }
 
     /// Stage 0: something changed, nothing under a read-only prefix did (new files included), and
-    /// the workspace compiles.
-    pub fn stage0(&self) -> Result<(), String> {
-        self.changed_paths()?;
-        self.check_build()
+    /// the workspace compiles. Returns the changed paths.
+    pub fn stage0(&self) -> Result<Vec<String>, String> {
+        let changed = self.changed_paths()?;
+        self.check_build()?;
+        Ok(changed)
     }
 
-    pub fn changed_paths(&self) -> Result<(), String> {
+    /// Stages every change and returns the paths.
+    pub fn changed_paths(&self) -> Result<Vec<String>, String> {
         if !self.submodules.is_empty() {
             let status = self.git(&[
                 "status",
@@ -636,7 +730,7 @@ impl Gate<'_> {
                 ));
             }
         }
-        Ok(())
+        Ok(changed.split_terminator('\0').map(str::to_owned).collect())
     }
 
     /// Count the changes staged by changed_paths. Binary files and pure renames add zero.
@@ -783,11 +877,12 @@ impl Gate<'_> {
     }
 
     /// Stage 3: every test, then the worktree's atlas against `base` ([`graph_gate`]). The new atlas
-    /// and the changed calls.
+    /// and the changed calls. `changed` is what [`Gate::changed_paths`] staged.
     pub fn stage3(
         &self,
         base: &Atlas,
         out: &Path,
+        changed: &[String],
         strict: bool,
         skip_all_tests: bool,
     ) -> Result<(Atlas, Vec<Value>), String> {
@@ -795,7 +890,9 @@ impl Gate<'_> {
             self.all_tests()?;
         }
         let head = if self.cpp {
-            self.updated(base, out)?
+            let head = self.updated(base, out)?;
+            self.check_coverage(changed)?;
+            head
         } else {
             self.snapshot(out)?
         };
@@ -1491,6 +1588,7 @@ impl Gate<'_> {
 mod tests {
     use super::*;
     use crate::fixture::{atlas, run_args, temp};
+    use serde_json::json;
 
     fn test_gate<'a>(dir: &'a Path, args: &'a RunArgs) -> Gate<'a> {
         Gate {
@@ -1971,8 +2069,8 @@ mod tests {
                 let a: Vec<_> = std::env::args().collect();
                 assert_eq!(a[1..6], ["build", ".", "--lang", "cpp", "--compile-commands"]);
                 assert_eq!(std::path::Path::new(&a[6]), std::env::current_dir().unwrap().join("target/rel/compile_commands.json"));
-                assert_eq!(a[7], "--out");
-                std::fs::copy("source.json",&a[8]).unwrap();
+                assert_eq!((&*a[7], &*a[9]), ("--report", "--out"));
+                std::fs::copy("source.json",&a[10]).unwrap();
                 if std::path::Path::new("fail").exists() { std::process::exit(9); }
             }
         "#,
@@ -1996,6 +2094,63 @@ mod tests {
             test_gate(&dir, &args).resolved_compile_commands(),
             dir.join("other.json")
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn coverage_reports_change_on_promotion_only_and_s0_survives_a_resume() {
+        let dir = temp("coverage-reports");
+        let arm = dir.join("arm");
+        fs::create_dir(&arm).unwrap();
+        fs::write(dir.join("a.cpp"), "").unwrap();
+        let mut base = atlas(&[], &[], &[], &[]);
+        base.repo.lang = Some("cpp".into());
+        let units = ["a.cpp", "a.cpp", "b.cpp"].map(String::from);
+        base.compile_config.get_or_insert_default().units = units.into();
+        let mut args = run_args(&[]);
+        let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+        // the statuses of a.cpp, a.cpp and b.cpp
+        let report = |state: &Path, statuses: [&str; 3]| {
+            let units = ["a.cpp", "a.cpp", "b.cpp"].iter().zip(statuses);
+            let units = units.map(|(u, s)| json!({"unit": u, "status": s, "includes": []}));
+            let report = json!({"unitCoverage": units.collect::<Vec<_>>()});
+            fs::write(state.join(CANDIDATE_REPORT), report.to_string()).unwrap();
+        };
+        let first;
+        {
+            let mut gate = test_gate(&dir, &args);
+            gate.cpp = true;
+            fs::write(dir.join(S0_REPORT), "an earlier run").unwrap();
+            gate.start_reports(&base, false).unwrap();
+            first = read(S0_REPORT);
+            assert_eq!(first.matches("a.cpp").count(), 2);
+            assert_eq!(read(PARENT_REPORT), first);
+
+            gate.state = &arm;
+            let changed = ["a.cpp", "gone.cpp", "notes.txt"].map(String::from);
+            report(&arm, ["ok", "error", "ok"]);
+            let e = gate.check_coverage(&changed).unwrap_err();
+            assert!(e.contains("regression") && e.contains("a.cpp"), "{e}");
+            report(&arm, ["ok", "skipped", "ok"]);
+            let e = gate.check_coverage(&changed).unwrap_err();
+            assert!(e.contains("1 of 2 configurations"), "{e}");
+            assert_eq!(read(PARENT_REPORT), first);
+            report(&arm, ["ok"; 3]);
+            gate.check_coverage(&changed).unwrap();
+            gate.promote_report(&arm).unwrap();
+            assert_ne!(read(PARENT_REPORT), first);
+            assert_eq!(read(S0_REPORT), first);
+        }
+        args.resume = true;
+        let mut gate = test_gate(&dir, &args);
+        gate.cpp = true;
+        let parent = read(PARENT_REPORT);
+        gate.start_reports(&base, false).unwrap();
+        assert_eq!(read(PARENT_REPORT), parent);
+        report(&dir, ["ok", "ok", "failed"]);
+        gate.start_reports(&base, true).unwrap();
+        assert!(read(PARENT_REPORT).contains("failed"));
+        assert_eq!(read(S0_REPORT), first);
         fs::remove_dir_all(dir).unwrap();
     }
 
