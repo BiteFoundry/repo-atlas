@@ -288,9 +288,14 @@ pub fn evaluate_output(out: &RunOutput, format: TestFormat, report: &Path) -> Re
     Ok(Completed(report))
 }
 
-pub fn run(execution: &Execution, invocation: &Invocation, report: &Path) -> Result<TestOutcome> {
+pub fn run(
+    execution: &Execution,
+    ctx: &sandbox::ProtectedContext,
+    invocation: &Invocation,
+    report: &Path,
+) -> Result<TestOutcome> {
     crate::measure::clear_output(report).map_err(anyhow::Error::msg)?;
-    let out = sandbox::run(execution, invocation)?;
+    let out = sandbox::run_with_context(execution, ctx, invocation)?;
     evaluate_output(&out, execution.test_format, report)
 }
 
