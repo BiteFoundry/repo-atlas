@@ -1,4 +1,4 @@
-use crate::cli::FnRef;
+use crate::cache::GatheredTu;
 use crate::indirect::{Flow, Val};
 use crate::member_ptr::Fact;
 use crate::merge::{Firsts, extend_unique};
@@ -7,9 +7,12 @@ use crate::report::ERRORS_KEPT;
 use crate::tcl_bridge::RawWrapper;
 use crate::tests_api::Decl;
 use crate::{BuildReport, Merged, parse};
+use anyhow::Context;
 use atlas_model::fx::{FxHashMap, FxIndexMap};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
+
+pub(crate) mod stream;
 
 /// The unit's failure and error lines in the report's counts.
 pub(super) fn count_failures(report: &mut BuildReport, tu: &Tu) {
@@ -66,7 +69,7 @@ pub(super) struct Gather {
     pub(super) merged: Vec<Merged>,
     /// hash of a USR → the functions of it, or of another of that hash: (primary-file variant unit,
     /// merged index)
-    pub(super) by_key: FxHashMap<u64, OneOrMany<(Option<u32>, u32)>>,
+    pub(super) by_key: ByKey,
     /// merged index → how its calls, implicit destructors and template bindings are looked up
     /// (`merge_facts`)
     pub(super) fact_flags: Vec<u8>,
@@ -156,6 +159,9 @@ pub(super) struct Gathered {
     pub(super) ref_symbols: Vec<parse::RawRefSymbol>,
 }
 
+/// [`Gather::by_key`]
+type ByKey = FxHashMap<u64, OneOrMany<(Option<u32>, u32)>>;
+
 /// (merged index, position) → the kept facts there, indices into the function's list of them.
 pub(super) type Kept = FxHashMap<(u32, parse::At), OneOrMany<u32>>;
 
@@ -173,6 +179,34 @@ struct SeenEntry {
     /// (group, the unit of it that keeps the entry)
     kept: OneOrMany<(Option<usize>, usize)>,
     mixed: bool,
+}
+
+impl SeenEntry {
+    /// The unit that keeps the entry unit `ui` of `group` shows: an earlier one of the group whose
+    /// entry `stands` for it, while each unit's was the `same`, or `ui` itself.
+    fn keeper(
+        &mut self,
+        (ui, group): (usize, Option<usize>),
+        same: impl FnOnce(usize) -> bool,
+        stands: impl Fn(usize) -> bool,
+    ) -> usize {
+        if !self.mixed
+            && let Some(&(_, u)) = self.kept.first()
+        {
+            // another function of the same hash is not found there, and counts as mixed
+            self.mixed = !same(u);
+        }
+        if self.mixed {
+            return ui;
+        }
+        let first = (self.kept.iter())
+            .find(|k| k.0 == group && stands(k.1))
+            .map(|k| k.1);
+        first.unwrap_or_else(|| {
+            self.kept.push((group, ui));
+            ui
+        })
+    }
 }
 
 /// (list, unit, place in its kept list; a map entry's is its USR's hash) → the units (bits) whose
@@ -455,32 +489,17 @@ fn drop_entry_repeats<'a, V: PartialEq + 'a>(
 ) {
     map.retain(|usr, v| {
         let hash = hash_of(usr);
-        let s = seen.entry(hash).or_default();
-        if !s.mixed
-            && let Some(&(_, u)) = s.kept.first()
-        {
-            // another function of the same hash is not found there, and counts as mixed
-            s.mixed = kept(u).and_then(|m| m.get(usr)) != Some(&*v);
-        }
-        let first = if s.mixed {
-            None
-        } else {
-            (s.kept.iter())
-                .find(|k| k.0 == group && stands(usr, k.1))
-                .map(|k| k.1)
-        };
-        if first.is_none() && !s.mixed {
-            s.kept.push((group, ui));
-        }
-        placed(hash, first.unwrap_or(ui));
-        first.is_none()
+        let same = |u: usize| kept(u).and_then(|m| m.get(usr)) == Some(&*v);
+        let keeper = (seen.entry(hash).or_default()).keeper((ui, group), same, |u| stands(usr, u));
+        placed(hash, keeper);
+        keeper == ui
     });
     map.shrink_to_fit();
 }
 
 /// Drops the `owners` none of `ids`, all the indices into them, names (the owners of dropped
 /// repeats), and renumbers `ids`.
-fn drop_unused_owners(owners: &mut Vec<FnRef>, ids: Vec<&mut u32>) {
+fn drop_unused_owners<T>(owners: &mut Vec<T>, ids: Vec<&mut u32>) {
     if ids.is_empty() {
         *owners = Vec::new();
         return;
@@ -501,10 +520,27 @@ fn drop_unused_owners(owners: &mut Vec<FnRef>, ids: Vec<&mut u32>) {
     }
 }
 
-/// Whether the declaration counts for the units that show it (`indirect`'s bindings), not only once
-/// for them all.
-fn exported(d: &Decl) -> bool {
-    matches!(d.vis.as_deref(), Some("default" | "dllexport"))
+/// Whether a declaration of visibility `vis` counts for the units that show it (`indirect`'s
+/// bindings), not only once for them all.
+fn exported(vis: Option<&str>) -> bool {
+    matches!(vis, Some("default" | "dllexport"))
+}
+
+/// Whether units `u` and `ui`, the last one merged, define function `usr` in the same places, or
+/// neither does.
+fn same_definitions(merged: &[Merged], by_key: &ByKey, usr: &str, u: usize, ui: usize) -> bool {
+    let same_hash = by_key.get(&hash_of(&usr));
+    (same_hash.iter().flat_map(|l| l.iter()))
+        .map(|&(_, i)| &merged[i as usize])
+        .filter(|m| m.def.usr == usr)
+        .all(|m| {
+            // in order: the unit that comes now is the last one or none
+            let defines = |u: usize| match m.units.last() {
+                Some(&last) if last <= u => last == u,
+                _ => m.units.binary_search(&u).is_ok(),
+            };
+            defines(u) == defines(ui)
+        })
 }
 
 /// The units that may turn out to be tests though others of their group are not: without the CMake
@@ -643,14 +679,18 @@ fn merge_report(report: &mut BuildReport, r: BuildReport) {
 /// order, on this thread; with the time that took.
 pub(super) fn one_run<T>(
     mut g: Gather,
-    parse: impl FnOnce(&mut dyn FnMut(usize, Tu)) -> anyhow::Result<T>,
+    parse: impl FnOnce(&mut dyn FnMut(usize, GatheredTu)) -> anyhow::Result<T>,
 ) -> anyhow::Result<(Gather, T, Duration)> {
     let mut took = Duration::ZERO;
+    let mut fed = Ok(());
     let ran = parse(&mut |_, tu| {
         let t = Instant::now();
-        g.add(tu);
+        if fed.is_ok() {
+            fed = g.take(tu);
+        }
         took += t.elapsed();
     })?;
+    fed?;
     Ok((g, ran, took))
 }
 
@@ -662,27 +702,27 @@ pub(super) fn in_runs<T>(
     k: usize,
     n: usize,
     new: impl Fn() -> Gather,
-    parse: impl FnOnce(&mut dyn FnMut(usize, Tu)) -> anyhow::Result<T>,
+    parse: impl FnOnce(&mut dyn FnMut(usize, GatheredTu)) -> anyhow::Result<T>,
 ) -> anyhow::Result<(Gather, T, Duration)> {
     let size = n.div_ceil(k);
     std::thread::scope(|s| {
         let (mut runs, threads): (Vec<Option<_>>, Vec<_>) = (0..k)
             .map(|r| {
-                let (to, from) = std::sync::mpsc::sync_channel::<Tu>(1);
+                let (to, from) = std::sync::mpsc::sync_channel::<GatheredTu>(1);
                 let mut g = new().starting_at(r * size);
                 let thread = s.spawn(move || {
-                    from.into_iter().for_each(|tu| g.add(tu));
+                    from.into_iter().try_for_each(|tu| g.take(tu))?;
                     std::mem::take(&mut g.drops).finish();
                     if r % 2 == 1 {
                         g.release_temp();
                     }
-                    g
+                    anyhow::Ok(g)
                 });
                 (Some(to), thread)
             })
             .collect();
         // a run's thread takes its units until its sender goes, at its last unit or at the end;
-        // one that panicked is joined below
+        // one that failed or panicked is joined below
         let ran = parse(&mut |i, tu| {
             let r = i / size;
             if let Some(to) = &runs[r] {
@@ -694,9 +734,9 @@ pub(super) fn in_runs<T>(
         })?;
         drop(runs);
         let t = Instant::now();
-        let gathered: Vec<Gather> = (threads.into_iter())
+        let gathered = (threads.into_iter())
             .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect();
+            .collect::<anyhow::Result<Vec<Gather>>>()?;
         Ok((merge_runs(gathered), ran, t.elapsed()))
     })
 }
@@ -900,7 +940,7 @@ impl Gather {
     }
 
     /// Adds what unit `ui` says method `usr` overrides directly.
-    pub(super) fn add_bases(&mut self, ui: usize, usr: &str, overrides: &[String]) {
+    pub(super) fn add_bases(&mut self, ui: usize, usr: &str, overrides: &[impl AsRef<str>]) {
         if overrides.is_empty() {
             return;
         }
@@ -908,56 +948,84 @@ impl Gather {
             Some(entry) => entry,
             None => self.bases.entry(usr.into()).or_default(),
         };
-        for b in overrides {
-            if !all.contains(b) {
-                all.push(b.clone());
+        for b in overrides.iter().map(AsRef::as_ref) {
+            if !all.iter().any(|x| x == b) {
+                all.push(b.into());
             }
         }
         add_group(groups, self.groups[ui]);
     }
 
     fn intern_ref_symbols(&mut self, syms: Vec<parse::RawRefSymbol>) -> Vec<u32> {
+        (syms.into_iter())
+            .map(|s| self.intern_ref_symbol(s.symbol, s.name, s.kind, (s.file, s.line), s.sig))
+            .collect()
+    }
+
+    /// The index in `ref_symbols` of a symbol a unit shows, whose strings are copied, where they
+    /// are not owned, only to be kept.
+    fn intern_ref_symbol<S: AsRef<str> + Into<String>>(
+        &mut self,
+        symbol: S,
+        name: S,
+        kind: atlas_model::schema::RefKind,
+        (file, line): (S, u32),
+        sig: S,
+    ) -> u32 {
         // SHA-256("") truncated to 16 hex: empty field list on a forward-declared record.
         const EMPTY_RECORD_SIG: &str = "{e3b0c44298fc1c14}";
-        let mut remap = Vec::with_capacity(syms.len());
-        for s in syms {
-            let same = self.ref_sym_by_key.entry(hash_of(&s.symbol)).or_default();
-            let existing =
-                (same.iter().copied()).find(|&ix| self.ref_symbols[ix as usize].symbol == s.symbol);
-            let ix = match existing {
-                Some(existing) => {
-                    let cur = &mut self.ref_symbols[existing as usize];
-                    // Pick canonical location deterministically across TU arrival orders.
-                    if (&s.file, s.line) < (&cur.file, cur.line) {
-                        cur.file = s.file;
-                        cur.line = s.line;
-                    }
-                    // Prefer a full definition signature over an empty/forward-decl one; break ties
-                    // by lexicographic order so depHash is independent of TU arrival order.
-                    let rank = |sig: &str| -> u8 {
-                        if sig.is_empty() {
-                            2
-                        } else if sig.ends_with(EMPTY_RECORD_SIG) {
-                            1
-                        } else {
-                            0
-                        }
-                    };
-                    if (rank(&s.sig), s.sig.as_str()) < (rank(&cur.sig), cur.sig.as_str()) {
-                        cur.sig = s.sig;
-                    }
-                    existing
-                }
-                None => {
-                    let ix = self.ref_symbols.len() as u32;
-                    same.push(ix);
-                    self.ref_symbols.push(s);
-                    ix
-                }
-            };
-            remap.push(ix);
+        let key = hash_of(&symbol.as_ref());
+        let same = self.ref_sym_by_key.entry(key).or_default();
+        let existing = (same.iter().copied())
+            .find(|&ix| self.ref_symbols[ix as usize].symbol == symbol.as_ref());
+        let Some(existing) = existing else {
+            let ix = self.ref_symbols.len() as u32;
+            same.push(ix);
+            self.ref_symbols.push(parse::RawRefSymbol {
+                symbol: symbol.into(),
+                name: name.into(),
+                kind,
+                file: file.into(),
+                line,
+                sig: sig.into(),
+            });
+            return ix;
+        };
+        let cur = &mut self.ref_symbols[existing as usize];
+        // Pick canonical location deterministically across TU arrival orders.
+        if (file.as_ref(), line) < (cur.file.as_str(), cur.line) {
+            cur.file = file.into();
+            cur.line = line;
         }
-        remap
+        // Prefer a full definition signature over an empty/forward-decl one; break ties
+        // by lexicographic order so depHash is independent of TU arrival order.
+        let rank = |sig: &str| -> u8 {
+            if sig.is_empty() {
+                2
+            } else if sig.ends_with(EMPTY_RECORD_SIG) {
+                1
+            } else {
+                0
+            }
+        };
+        if (rank(sig.as_ref()), sig.as_ref()) < (rank(&cur.sig), cur.sig.as_str()) {
+            cur.sig = sig.into();
+        }
+        existing
+    }
+
+    /// Takes the next unit's result, parsed now or stored.
+    pub(super) fn take(&mut self, tu: GatheredTu) -> anyhow::Result<()> {
+        match tu {
+            GatheredTu::Tu(tu) => self.add(*tu),
+            GatheredTu::Raw(raw) => {
+                let ui = self.first + self.tus.len();
+                self.add_raw(raw).with_context(|| {
+                    format!("번역 단위 {ui}의 캐시 결과가 깨짐: 캐시를 지우고 다시 실행할 것")
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Takes the next unit's result.
@@ -1016,6 +1084,27 @@ impl Gather {
     /// The owners only dropped calls named go with them. `before` is the `shown` of the run of
     /// units `tu` was gathered in, if it was in one.
     fn drop_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
+        self.drop_command_repeats(ui, tu);
+        self.drop_call_fact_repeats(ui, tu);
+        self.drop_test_repeats(ui, tu);
+        let (tus, first) = (&self.tus, self.first);
+        tu.tests_api.classes = keep_new(
+            std::mem::take(&mut tu.tests_api.classes),
+            ui,
+            None,
+            &mut self.seen_classes,
+            |c| hash_of(&(&c.usr, c.line, c.exported, &c.public)),
+            |u| &tus[u - first].tests_api.classes,
+        );
+        self.drop_decl_repeats(ui, tu, before);
+        self.drop_flow_repeats(ui, tu, before);
+        self.drop_method_repeats(ui, tu, before);
+        self.drop_class_repeats(ui, tu, before);
+        self.drop_receiver_repeats(ui, tu, before);
+    }
+
+    /// [`Self::drop_repeats`] of the CLI calls and the Tcl wrappers and their calls.
+    fn drop_command_repeats(&mut self, ui: usize, tu: &mut Tu) {
         let (tus, first) = (&self.tus, self.first);
         let target = self.groups.get(ui).copied();
         let cli_owners = &tu.cli.owners;
@@ -1042,6 +1131,32 @@ impl Gather {
             },
             |u| &tus[u - first].cli.calls,
         );
+        let ids = tu.cli.calls.iter_mut().map(|c| &mut c.func).collect();
+        drop_unused_owners(&mut tu.cli.owners, ids);
+        tu.tcl.wrappers = keep_new(
+            std::mem::take(&mut tu.tcl.wrappers),
+            ui,
+            None,
+            &mut self.seen_wrappers,
+            |w| match w {
+                RawWrapper::Direct { usr, .. } | RawWrapper::Forward { usr, .. } => hash_of(usr),
+            },
+            |u| &tus[u - first].tcl.wrappers,
+        );
+        tu.tcl.wrapper_calls = keep_new(
+            std::mem::take(&mut tu.tcl.wrapper_calls),
+            ui,
+            target,
+            &mut self.seen_wrapper_calls,
+            |c| hash_of(&(&c.callee_usr, &c.registrar_usr, &c.file, c.line)),
+            |u| &tus[u - first].tcl.wrapper_calls,
+        );
+    }
+
+    /// [`Self::drop_repeats`] of the call facts of the indirect edges.
+    fn drop_call_fact_repeats(&mut self, ui: usize, tu: &mut Tu) {
+        let (tus, first) = (&self.tus, self.first);
+        let target = self.groups.get(ui).copied();
         // a unit of the same group: a test unit's fact does not stand for a production one
         let ind_owners = &tu.indirect.owners;
         tu.indirect.calls = keep_new_by(
@@ -1068,45 +1183,11 @@ impl Gather {
             },
             |u| &tus[u - first].indirect.calls,
         );
-        tu.tests_api.classes = keep_new(
-            std::mem::take(&mut tu.tests_api.classes),
-            ui,
-            None,
-            &mut self.seen_classes,
-            |c| hash_of(&(&c.usr, c.line, c.exported, &c.public)),
-            |u| &tus[u - first].tests_api.classes,
-        );
-        tu.tcl.wrappers = keep_new(
-            std::mem::take(&mut tu.tcl.wrappers),
-            ui,
-            None,
-            &mut self.seen_wrappers,
-            |w| match w {
-                RawWrapper::Direct { usr, .. } | RawWrapper::Forward { usr, .. } => hash_of(usr),
-            },
-            |u| &tus[u - first].tcl.wrappers,
-        );
-        tu.tcl.wrapper_calls = keep_new(
-            std::mem::take(&mut tu.tcl.wrapper_calls),
-            ui,
-            target,
-            &mut self.seen_wrapper_calls,
-            |c| hash_of(&(&c.callee_usr, &c.registrar_usr, &c.file, c.line)),
-            |u| &tus[u - first].tcl.wrapper_calls,
-        );
-        let ids = tu.cli.calls.iter_mut().map(|c| &mut c.func).collect();
-        drop_unused_owners(&mut tu.cli.owners, ids);
         let f = &mut tu.indirect;
         let ids = (f.calls.iter_mut().map(|c| &mut c.owner))
             .chain(f.sites.iter_mut().map(|s| &mut s.owner))
             .collect();
         drop_unused_owners(&mut f.owners, ids);
-        self.drop_test_repeats(ui, tu);
-        self.drop_decl_repeats(ui, tu, before);
-        self.drop_flow_repeats(ui, tu, before);
-        self.drop_method_repeats(ui, tu, before);
-        self.drop_class_repeats(ui, tu, before);
-        self.drop_receiver_repeats(ui, tu, before);
     }
 
     /// [`Self::drop_repeats`] of the declarations: `tests_api` takes each once, the first. An
@@ -1122,12 +1203,12 @@ impl Gather {
             &mut self.seen_decls,
             |d| {
                 let hash = hash_of(&(&d.usr, &d.file, d.line, d.c, &d.vis));
-                Some((group.filter(|_| exported(d)), hash))
+                Some((group.filter(|_| exported(d.vis.as_deref())), hash))
             },
             |_, a, b| a == b,
             |u| &tus[u - first].tests_api.decls,
             |d, k, (u, p)| {
-                if note && exported(d) {
+                if note && exported(d.vis.as_deref()) {
                     note_shown((shown, before), DECLS, (ui, k as u64), (u, p as u64));
                 }
             },
@@ -1256,20 +1337,7 @@ impl Gather {
             },
         );
         let (merged, by_key) = (&self.merged, &self.by_key);
-        let same_definitions = |usr: &str, u: usize| {
-            let same_hash = by_key.get(&hash_of(&usr));
-            (same_hash.iter().flat_map(|l| l.iter()))
-                .map(|&(_, i)| &merged[i as usize])
-                .filter(|m| m.def.usr == usr)
-                .all(|m| {
-                    // in order: the unit that comes now is the last one or none
-                    let defines = |u: usize| match m.units.last() {
-                        Some(&last) if last <= u => last == u,
-                        _ => m.units.binary_search(&u).is_ok(),
-                    };
-                    defines(u) == defines(ui)
-                })
-        };
+        let same_definitions = |usr: &str, u| same_definitions(merged, by_key, usr, u, ui);
         let mut placed = |list: u8, hash: u64, u: usize| {
             if note {
                 note_shown((&mut *shown, &mut *before), list, (ui, hash), (u, hash));
@@ -1403,10 +1471,12 @@ pub(super) fn production_first(
 mod tests {
     //! M3-D: runs of units gathered apart and merged in order give what one run gives.
     use super::*;
+    use crate::cache::{Placeholders, RawTu};
     use crate::cli::{FnRef, WordCall};
     use crate::parse::{At, Call, FnKind, ImplicitDtor, RawRefSymbol, RawRefUse, TemplateBinding};
     use crate::parse::{ErrorCategories, Virtual};
     use atlas_model::schema::RefKind;
+    use std::sync::Arc;
 
     fn at(line: u32) -> At {
         At { line, col: 1 }
@@ -1488,8 +1558,8 @@ mod tests {
         Gather::new(vec![vec![0]; n], groups.to_vec(), variants)
     }
 
-    /// All of a gather, maps sorted.
-    fn dump(g: Gather) -> String {
+    /// All of a gather, maps sorted; the units' facts apart, as their maps have no order.
+    fn dump(g: Gather) -> (String, Vec<Tu>) {
         let p = g.into_parts();
         let mut out = format!("{:?}\n{:?}\n{:?}\n", p.report, p.sites, p.unresolved_at);
         for m in &p.merged {
@@ -1515,8 +1585,8 @@ mod tests {
         let witnesses = sorted(p.witnesses.iter().map(|w| format!("{w:?}")).collect());
         let base_groups = sorted(p.base_groups.iter().map(|b| format!("{b:?}")).collect());
         out += &format!("{bases:?}\n{witnesses:?}\n{base_groups:?}\n");
-        out += &format!("{:?}\n{:?}\n{:?}\n", p.unit_bad, p.ref_symbols, p.tus);
-        out
+        out += &format!("{:?}\n{:?}\n", p.unit_bad, p.ref_symbols);
+        (out, p.tus)
     }
 
     /// The units gathered in runs that start at `cuts`, merged as [`in_runs`] does.
@@ -1526,7 +1596,7 @@ mod tests {
         variants: &[&str],
         file_api: bool,
         cuts: &[usize],
-    ) -> String {
+    ) -> (String, Vec<Tu>) {
         let bounds: Vec<usize> = (std::iter::once(0).chain(cuts.iter().copied()))
             .chain([tus.len()])
             .collect();
@@ -1872,7 +1942,9 @@ mod tests {
         let facts = |g: Gather| {
             let tus = g.into_parts().tus;
             let of = |t: &Tu| {
-                let exported = t.tests_api.decls.iter().filter(|d| exported(d)).count();
+                let exported = (t.tests_api.decls.iter())
+                    .filter(|d| exported(d.vis.as_deref()))
+                    .count();
                 let (methods, bindings) = (t.poly.methods.len(), t.poly.bindings.len());
                 let flows = [t.indirect.flows.len(), t.poly.flows.len()];
                 [exported, methods, bindings, flows[0], flows[1]]
@@ -2062,12 +2134,527 @@ mod tests {
                     tus.iter()
                         .cloned()
                         .enumerate()
-                        .for_each(|(i, tu)| take(i, tu));
+                        .for_each(|(i, tu)| take(i, GatheredTu::Tu(Box::new(tu))));
                     Ok(())
                 },
             )
             .expect("gathered");
             assert_eq!(dump(g), one, "{k} runs");
+        }
+    }
+
+    /// Picks from small pools, so that units show the same facts, others at the same place, and
+    /// facts of their own.
+    struct Picks(u64);
+
+    impl Picks {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = (self.0)
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % n
+        }
+
+        fn one(&mut self, pool: &[&str]) -> String {
+            pool[self.below(pool.len())].into()
+        }
+
+        fn maybe<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> Option<T> {
+            (self.below(2) == 0).then(|| make(self))
+        }
+
+        fn some<T>(&mut self, most: usize, make: impl Fn(&mut Self) -> T) -> Vec<T> {
+            (0..self.below(most + 1)).map(|_| make(self)).collect()
+        }
+
+        fn usr(&mut self) -> String {
+            self.one(&["c:@F@f0#", "c:@F@f1#", "c:@F@f2#", "c:@F@own#"])
+        }
+
+        fn class(&mut self) -> String {
+            self.one(&["c:@S@A", "c:@S@B", "c:@S@C"])
+        }
+
+        fn at(&mut self) -> At {
+            At {
+                line: self.below(4) as u32,
+                col: self.below(2) as u32,
+            }
+        }
+
+        /// The places and guards of a list sorted by place, each once.
+        fn places(&mut self) -> Vec<At> {
+            let mut all = self.some(5, Self::at);
+            all.sort();
+            all.dedup();
+            all
+        }
+
+        fn origin(&mut self) -> serde_json::Value {
+            use serde_json::json;
+            let (usr, class) = (self.usr(), self.class());
+            match self.below(15) {
+                0 => json!({ "Slot": { "Local": usr } }),
+                1 => json!({ "Slot": { "Field": usr } }),
+                2 => json!({ "Slot": { "Param": [usr, 1] } }),
+                3 => json!({ "Slot": { "Return": usr } }),
+                4 => json!({ "Slot": { "Written": [usr, 1] } }),
+                5 => json!({ "Ret": { "usr": usr, "dynamic": true, "class": class } }),
+                6 => json!({ "Ret": { "usr": usr, "dynamic": true, "class": null } }),
+                7 => json!({ "Out": { "usr": usr, "index": 1, "dynamic": false } }),
+                8 => json!({ "Written": { "usr": usr, "index": 1, "dynamic": false } }),
+                9 => json!({ "Any": [{ "Concrete": class }, self.origin()] }),
+                10 => json!({ "Cast": [self.origin(), class] }),
+                11 => json!("Empty"),
+                12 => json!("OpenEntry"),
+                13 => json!("Top"),
+                _ => json!({ "Concrete": class }),
+            }
+        }
+
+        fn poly_flow(&mut self) -> serde_json::Value {
+            serde_json::json!([{ "Param": [self.usr(), 0] }, self.origin()])
+        }
+
+        fn receiver(&mut self) -> Option<Box<crate::parse::Receiver>> {
+            self.maybe(|p| {
+                let class = p.maybe(Self::class);
+                let r = serde_json::json!({ "recv_slot": p.origin(), "recv_class": class });
+                serde_json::from_value(r).expect("a receiver")
+            })
+        }
+
+        fn val(&mut self) -> Val {
+            let usr = self.usr();
+            match self.below(8) {
+                0 => Val::Fn {
+                    usr,
+                    def: self.maybe(|p| ("h.h".into(), p.below(2) as u32)),
+                    dynamic: false,
+                },
+                1 => Val::Member {
+                    object: usr,
+                    field: self.class(),
+                },
+                2 => Val::Ret { usr, dynamic: true },
+                3 => Val::Null,
+                4 => Val::Leaf,
+                _ => Val::Slot(usr),
+            }
+        }
+
+        fn call(&mut self) -> Call {
+            let pending = serde_json::json!({
+                "class_usr": self.class(), "param_index": 0, "pred": { "Same": "int" },
+            });
+            let pending: Vec<_> = (self.below(6) == 0)
+                .then(|| serde_json::from_value(pending).expect("a constraint"))
+                .into_iter()
+                .collect();
+            Call {
+                at: self.at(),
+                dynamic: self.below(4) == 0,
+                inferred: self.below(6) == 0,
+                recv_slot: self.receiver(),
+                pending,
+                macro_name: self.maybe(|_| "M".into()),
+                loop_depth: self.below(2) as u32,
+                external: self.below(6) == 0,
+                generated: self.below(2) == 0,
+                ..call(&self.usr(), 0, &["A", "B"][..self.below(3)])
+            }
+        }
+
+        fn target(&mut self) -> crate::parse::TemplateTarget {
+            crate::parse::TemplateTarget {
+                usr: self.usr(),
+                dynamic: self.below(2) == 0,
+            }
+        }
+
+        fn binding(&mut self) -> TemplateBinding {
+            TemplateBinding {
+                callee_usr: self.usr(),
+                binding_key: self.class(),
+                targets: self.some(1, Self::target),
+                steps: self.some(1, |p| crate::parse::TemplateStep {
+                    from_usr: p.usr(),
+                    from_key: "k".into(),
+                    to_usr: p.usr(),
+                    to_key: "l".into(),
+                    targets: p.some(1, Self::target),
+                }),
+                at: self.at(),
+            }
+        }
+
+        fn def(&mut self, usr: &str, file: &str, symbols: usize) -> Def {
+            let word = |p: &mut Self| p.one(&["a", "b", "c"]);
+            Def {
+                kind: [FnKind::Function, FnKind::Method][self.below(2)],
+                template: self.below(2) == 0,
+                scope: self.some(2, word),
+                namespaces: self.below(2),
+                params: word(self),
+                end: at(20 + self.below(2) as u32),
+                body_line: self.maybe(|p| p.below(3) as u32),
+                internal: self.below(2) == 0,
+                comment: self.maybe(|p| format!("/// /co/a/{}", word(p))),
+                overrides: self.some(2, Self::usr),
+                calls: self.some(14, Self::call),
+                implicit_dtors: self.some(10, |p| ImplicitDtor {
+                    base_cleanup: p.below(4) == 0,
+                    dynamic: p.below(4) == 0,
+                    recv_slot: p.receiver(),
+                    usr: p.class(),
+                    at: p.at(),
+                }),
+                dead_dtors: self.some(2, word),
+                template_bindings: self.some(4, Self::binding),
+                qualifiers: self.some(2, word),
+                access: self.maybe(word),
+                decl_site: self.maybe(|p| ("/co/a/h.h".into(), p.below(3) as u32, 1)),
+                override_refs: self.some(2, |p| (p.usr(), word(p))),
+                unresolved_at: self.some(3, Self::at),
+                external_at: self.places(),
+                cond_at: (self.places().into_iter())
+                    .map(|at| (at, self.some(2, word)))
+                    .collect(),
+                refs: self.some(6 * symbols.min(1), |p| RawRefUse {
+                    sym: p.below(symbols) as u32,
+                    access: 1 << p.below(3),
+                    line: p.below(4) as u32,
+                }),
+                sem_hash: self.maybe(word),
+                sem_lines: self.maybe(|p| p.below(9) as u32),
+                ..def(usr, file)
+            }
+        }
+
+        fn entries(
+            &mut self,
+            key: impl Fn(&mut Self) -> String,
+            value: impl Fn(&mut Self) -> serde_json::Value,
+        ) -> serde_json::Value {
+            let all = self.some(4, |p| (key(p), value(p)));
+            all.into_iter().collect::<serde_json::Map<_, _>>().into()
+        }
+
+        /// A unit of `file` that shows some of everything a result has.
+        fn unit(&mut self, i: usize, file: &str) -> Tu {
+            use serde_json::json;
+            let syms = self.below(4);
+            let mut defs = vec![def("c:@F@own#", file)];
+            for k in 0..4 {
+                if self.below(4) > 0 {
+                    let usr = format!("c:@F@f{}#", k % 3);
+                    defs.push(self.def(&usr, "h.h", syms));
+                }
+            }
+            let bad = self.below(3) == 0;
+            let mut tu = unit(file, bad, defs);
+            if bad {
+                tu.errors.insert(0, "/co/a/out/gen.h:1: error".into());
+                tu.error_count += 1;
+                tu.missing_include = self.below(2) == 0;
+                tu.failed = self.maybe(|_| "/co/a: no".into());
+                tu.error_categories.undeclared = 1;
+            }
+            tu.c = self.below(2) == 0;
+            tu.virtuals = self.some(3, |p| Virtual {
+                usr: p.usr(),
+                overrides: p.some(2, Self::usr),
+            });
+            tu.sites.total = i;
+            tu.sites.unresolved_at = self.some(2, Self::usr);
+            tu.ir = self.maybe(|_| crate::parse::StoredIr::live(Default::default()));
+            tu.compress_ir();
+            tu.ir_error = self.maybe(|_| "no driver".into());
+            tu.ir_skipped = self.below(2) == 0;
+            tu.vendored = vec!["fmt".into()];
+            tu.refs_op_unknown = i;
+            tu.includes = vec!["/co/a/h.h".into(), file.into()];
+            tu.ref_symbols = (0..syms)
+                .map(|_| RawRefSymbol {
+                    symbol: self.usr(),
+                    name: "s".into(),
+                    kind: RefKind::Global,
+                    file: self.one(&["a.h", "/co/a/b.h"]),
+                    line: self.below(3) as u32,
+                    sig: self.one(&["", "r{e3b0c44298fc1c14}", "r{1}", "r{0}"]),
+                })
+                .collect();
+            let owner = |p: &mut Self| FnRef {
+                usr: p.usr(),
+                file: "h.h".into(),
+                line: p.below(2) as u32,
+            };
+            tu.cli.owners = vec![owner(self), owner(self)];
+            tu.cli.calls = self.some(3, |p| WordCall {
+                func: p.below(2) as u32,
+                callee: p.usr(),
+                arg: 0,
+                word: crate::cli::Word::Argv,
+                branch: None,
+            });
+            let made = |v| serde_json::to_string(&v).expect("json");
+            let loc = json!({ "file": "h.h", "line": 1 });
+            let from = json!({ "usr": self.usr(), "file": null });
+            let request = json!({ "from": from, "verb": "GET", "target": "/", "at": loc });
+            tu.http = serde_json::from_str(&made(json!({ "requests": [request] }))).expect("http");
+            let wrapped = |p: &mut Self| {
+                let direct =
+                    json!({ "usr": p.usr(), "name_param": p.below(2), "handler_param": 2 });
+                json!({ "Direct": direct })
+            };
+            let wrapper_call = |p: &mut Self| {
+                json!({
+                    "callee_usr": p.usr(), "registrar_usr": "r", "literals": [[0, "x"]],
+                    "handlers": [], "file": "h.h", "line": p.below(2),
+                })
+            };
+            let tcl = json!({
+                "registrations": [], "subcommands": [], "swig_targets": [], "evals": [],
+                "wrappers": self.some(3, wrapped), "wrapper_calls": self.some(3, wrapper_call),
+                "non_literal_registrations": 3,
+            });
+            tu.tcl = serde_json::from_str(&made(tcl)).expect("tcl");
+            let embed = json!({
+                "caller_usr": self.usr(), "module": "m", "attr": "a", "file": "h.h", "line": 1,
+            });
+            let py = json!({
+                "cpython_methods": [], "pybind_defs": [], "c_exports": [], "embeds": [embed],
+            });
+            tu.py = serde_json::from_str(&made(py)).expect("py");
+            self.tests(&mut tu);
+            self.indirect(&mut tu, owner);
+            tu.member_ptr = self.some(1, |p| Fact::Row {
+                handlers: vec![(p.usr(), "c:@m".into(), false)],
+                flags: Vec::new(),
+            });
+            let class = |p: &mut Self| p.class();
+            let list = |p: &mut Self| {
+                let mut all = p.some(2, Self::class);
+                all.sort();
+                all.dedup();
+                json!(all)
+            };
+            let poly = json!({
+                "flows": self.some(6, Self::poly_flow),
+                "makers": self.entries(|p| p.one(&["", "c:@F@f0#", "c:@F@own#"]), list),
+                "init_calls": [self.usr()],
+                "contains": self.entries(class, list),
+                "bindings": self.entries(Self::usr, |p| json!(p.some(2, Self::poly_flow))),
+                "bases": self.entries(class, list),
+                "virtual_bases": self.entries(class, list),
+                "specs": self.entries(class, |p| json!(p.class())),
+                "static_locals": [self.usr()],
+                "methods": self.entries(Self::usr, |p| {
+                    json!({ "class": p.class(), "pure": p.below(4) == 0 })
+                }),
+            });
+            tu.poly = serde_json::from_str(&made(poly)).expect("poly");
+            let arg = json!([[self.usr(), 0, { "spelling": "int", "class": "Integral" }]]);
+            tu.tpl_inst = serde_json::from_str(&made(arg)).expect("tpl_inst");
+            tu
+        }
+
+        fn tests(&mut self, tu: &mut Tu) {
+            use crate::tests_api::{Class, MacroVar, Reg, SigAssign, SigCall};
+            let file = || "h.h".to_string();
+            tu.tests_api.classes = self.some(3, |p| Class {
+                usr: p.class(),
+                file: file(),
+                line: 1,
+                exported: p.below(2) == 0,
+                bases: p.some(1, Self::class),
+                public: p.some(1, |p| (p.usr(), 2)),
+            });
+            tu.tests_api.decls = self.some(6, |p| {
+                let vis = p.maybe(|p| p.one(&["default", "hidden"]));
+                decl(&p.usr(), vis.as_deref())
+            });
+            tu.tests_api.regs = self.some(2, |p| Reg {
+                name: p.class(),
+                class: String::new(),
+                targs: Vec::new(),
+                args: Vec::new(),
+                refs: vec![p.usr()],
+                holder: None,
+                file: file(),
+                line: 1,
+            });
+            tu.tests_api.macro_vars = self.some(2, |p| MacroVar {
+                macro_name: p.class(),
+                refs: Vec::new(),
+                strings: Vec::new(),
+                file: file(),
+                line: 1,
+            });
+            tu.tests_api.signals = self.some(2, |p| SigCall {
+                func: "signal".into(),
+                caller: p.usr(),
+                file: file(),
+                line: 1,
+                signal: "SIGINT".into(),
+                handler: None,
+                act: None,
+            });
+            tu.tests_api.assigns = self.some(2, |p| SigAssign {
+                caller: p.usr(),
+                var: "v".into(),
+                handler: "h".into(),
+                file: file(),
+                line: 1,
+            });
+        }
+
+        fn indirect(&mut self, tu: &mut Tu, owner: impl Fn(&mut Self) -> FnRef) {
+            use serde_json::json;
+            let slots = ["v:c:@m", "v:x", "v:o|v:f", "p:c:@F@f0##0"];
+            let owners = [owner(self), owner(self), owner(self)];
+            let flow = |p: &mut Self| Flow {
+                local: p.below(6) == 0,
+                field_default: p.below(6) == 0,
+                to: p.one(&slots),
+                from: p.some(2, Self::val),
+                table: p.maybe(Self::class),
+                virt: p.maybe(|p| (p.usr(), 1)),
+            };
+            let call = |p: &mut Self| {
+                json!({
+                    "owner": p.below(3), "usr": p.usr(), "dynamic": p.below(4) == 0,
+                    "fwd": p.below(4) == 0, "in_lambda": p.below(4) == 0,
+                    "actuals": p.some(1, |p| json!([0, p.maybe(Self::class), [p.val()]])),
+                    "obj": p.maybe(Self::class), "obj_t": p.maybe(Self::class),
+                })
+            };
+            let site = |p: &mut Self| {
+                json!({
+                    "owner": p.below(3), "at": p.at(), "kind": "Dyn", "from": [p.val()],
+                    "moved": [], "lambda": false, "constructor": null, "inline_timer": false,
+                    "elem": null, "name": p.maybe(Self::class), "callback": false, "what": "w",
+                })
+            };
+            let facts = json!({
+                "flows": self.some(8, flow),
+                "constructors": [[self.usr(), "r", ["m"]]],
+                "launchers": [self.usr()], "open_functions": [self.usr()],
+                "record_writes": [[owners[0], "w", null]],
+                "stores": [[owners[1], "a", "b", [self.val()]]],
+                "owners": owners, "sites": self.some(1, site), "calls": self.some(6, call),
+                "queues": [], "timers": [[owners[2], 5]], "outside": [self.usr()],
+            });
+            tu.indirect = serde_json::from_value(facts).expect("indirect");
+        }
+    }
+
+    /// `tu` as the cache gives it, stored in checkout `/co/a` and read in `/co/b`.
+    fn stored(tu: &Tu) -> RawTu {
+        let places =
+            |root: &str| Placeholders::new(root.as_ref(), Some(format!("{root}/out").as_ref()));
+        let mut tu = tu.clone();
+        let includes = std::mem::take(&mut tu.includes);
+        let bytes = crate::worker::encode(&tu, &places("/co/a"), Vec::new()).expect("encoded");
+        RawTu {
+            places: (bytes[0] != 0).then(|| Arc::new(places("/co/b"))),
+            bytes: bytes[1..].to_vec(),
+            bad: tu.failed.is_some() || tu.error_count > 0 || tu.missing_include,
+            includes,
+        }
+    }
+
+    /// A stored result read straight into a gather gives what adding it decoded gives, whether the
+    /// units before and after it were parsed or stored, in one run or merged from several.
+    #[test]
+    fn a_stored_result_gathers_as_its_decoded_unit_does() {
+        const UNITS: usize = 9;
+        let groups = [0, 1, 0, 2, 0, 1, 0, 0, 2];
+        let mut shown = serde_json::Map::new();
+        let blank = serde_json::to_value(Tu::default()).expect("json");
+        let mut merged_away = 0;
+        for seed in 0..24 {
+            let mut picks = Picks(seed);
+            let tus: Vec<Tu> = (0..UNITS)
+                .map(|i| {
+                    let file = ["m.cc".into(), format!("u{i}.cc")][usize::from(i % 4 != 1)].clone();
+                    picks.unit(i, &file)
+                })
+                .collect();
+            for tu in &tus {
+                let tu = serde_json::to_value(tu).expect("json");
+                let fields = tu.as_object().expect("a struct").clone().into_iter();
+                shown.extend(fields.filter(|(k, v)| *v != blank[k]));
+            }
+            let run = |cuts: &[usize], file_api, is_stored: fn(usize) -> bool| {
+                let bounds: Vec<usize> = (std::iter::once(0).chain(cuts.iter().copied()))
+                    .chain([UNITS])
+                    .collect();
+                let runs = bounds.windows(2).enumerate().map(|(r, w)| {
+                    let mut g = new(UNITS, &groups, &["m.cc"])
+                        .with_file_api(file_api)
+                        .with_coverage(Some("/co/b".into()))
+                        .starting_at(w[0]);
+                    for (u, tu) in tus.iter().enumerate().take(w[1]).skip(w[0]) {
+                        let raw = stored(tu);
+                        let tu = match is_stored(u) {
+                            true => GatheredTu::Raw(raw),
+                            false => GatheredTu::Tu(Box::new(raw.decode().expect("decoded"))),
+                        };
+                        g.take(tu).expect("gathered");
+                    }
+                    if r % 2 == 1 {
+                        g.release_temp();
+                    }
+                    g
+                });
+                dump(merge_runs(runs.collect()))
+            };
+            for file_api in [false, true] {
+                for cuts in [&[][..], &[4], &[3, 6], &[2, 4, 7]] {
+                    let decoded = run(cuts, file_api, |_| false);
+                    let some: [fn(usize) -> bool; 3] = [|_| true, |u| u % 2 == 0, |u| u % 2 == 1];
+                    for (which, is_stored) in some.into_iter().enumerate() {
+                        let raw = run(cuts, file_api, is_stored);
+                        let case = format!("seed {seed}, cuts {cuts:?}, {file_api}, {which}");
+                        assert_eq!(raw.0, decoded.0, "{case}");
+                        assert!(raw.1 == decoded.1, "{case}: the units' facts");
+                    }
+                }
+            }
+            let (_, kept) = run(&[], true, |_| true);
+            let flows = |tus: &[Tu]| tus.iter().map(|t| t.poly.flows.len()).sum::<usize>();
+            merged_away += flows(&tus) - flows(&kept);
+        }
+        assert!(merged_away > 0, "no repeat was dropped");
+        // every field was set in some unit
+        for field in blank.as_object().expect("a struct").keys() {
+            assert!(shown.contains_key(field), "{field}");
+        }
+    }
+
+    /// One that does not decode fails the build, on whichever thread it is gathered.
+    #[test]
+    fn a_damaged_stored_result_is_an_error() {
+        let tus = units();
+        let feed = |take: &mut dyn FnMut(usize, GatheredTu)| {
+            for (i, tu) in tus.iter().enumerate() {
+                let mut raw = stored(tu);
+                if i == 1 {
+                    raw.bytes.pop();
+                }
+                take(i, GatheredTu::Raw(raw));
+            }
+            Ok(())
+        };
+        let new = || new(tus.len(), &[0; 6], &[]);
+        let failed = [
+            one_run(new(), feed).err(),
+            in_runs(2, tus.len(), new, feed).err(),
+        ];
+        for e in failed {
+            let e = format!("{:#}", e.expect("an error"));
+            assert!(e.contains("번역 단위 1의 캐시 결과가 깨짐"), "{e}");
         }
     }
 }

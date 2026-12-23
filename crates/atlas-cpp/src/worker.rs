@@ -1,4 +1,4 @@
-use crate::cache::{self, Placeholders};
+use crate::cache::{self, GatheredTu, Placeholders, RawTu};
 use crate::parse::{ParseOpts, Scope, Tu, Unit};
 use crate::report::{current_peak_rss_bytes, current_rss_bytes};
 use crate::{WorkerCommand, lock, parse, pch};
@@ -349,15 +349,43 @@ pub(crate) fn decode_table<T: DeserializeOwned>(
     bytes: &[u8],
     places: Option<&Placeholders>,
 ) -> postcard::Result<T> {
+    let (table, body) = split_table(bytes, places)?;
+    Fields::new(body, &table).read()
+}
+
+/// The string table [`decode_table`] reads the strings from, and the body after it.
+pub(crate) fn split_table<'b>(
+    bytes: &'b [u8],
+    places: Option<&Placeholders>,
+) -> postcard::Result<(Vec<Cow<'b, str>>, &'b [u8])> {
     let (table, body): (Vec<&str>, _) = postcard::take_from_bytes(bytes)?;
-    let table: Vec<Cow<str>> = (table.into_iter())
+    let table = (table.into_iter())
         .map(|s| places.map_or(Cow::Borrowed(s), |p| p.concrete(s)))
         .collect();
-    let inner = &mut postcard::Deserializer::from_bytes(body);
-    T::deserialize(StringTableDeserializer {
-        inner,
-        table: &table,
-    })
+    Ok((table, body))
+}
+
+/// A body [`encode`] wrote, read a value at a time: postcard writes a struct as its fields, and a
+/// list as its length and its items, one after another. A `&str` borrows from the string table.
+pub(crate) struct Fields<'t> {
+    inner: postcard::Deserializer<'t, postcard::de_flavors::Slice<'t>>,
+    table: &'t [Cow<'t, str>],
+}
+
+impl<'t> Fields<'t> {
+    pub(crate) fn new(body: &'t [u8], table: &'t [Cow<'t, str>]) -> Self {
+        let inner = postcard::Deserializer::from_bytes(body);
+        Self { inner, table }
+    }
+
+    /// The next value.
+    #[inline]
+    pub(crate) fn read<T: Deserialize<'t>>(&mut self) -> postcard::Result<T> {
+        T::deserialize(StringTableDeserializer {
+            inner: &mut self.inner,
+            table: self.table,
+        })
+    }
 }
 
 /// A serializer that writes every string, at any depth (fields, variants, sequences, map keys and
@@ -661,7 +689,7 @@ macro_rules! forward_de {
     )*};
 }
 
-impl<'de, D: Deserializer<'de>> Deserializer<'de> for StringTableDeserializer<'_, D> {
+impl<'de, 't: 'de, D: Deserializer<'de>> Deserializer<'de> for StringTableDeserializer<'t, D> {
     type Error = D::Error;
 
     forward_de!(
@@ -701,12 +729,12 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for StringTableDeserializer<'_
 
     #[inline]
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-        let text = match u32::deserialize(self.inner)? {
+        let text: &'t str = match u32::deserialize(self.inner)? {
             0 => "",
             id => (self.table.get(id as usize - 1))
                 .ok_or_else(|| de::Error::custom("a string past the table"))?,
         };
-        visitor.visit_str(text)
+        visitor.visit_borrowed_str(text)
     }
 
     #[inline]
@@ -729,7 +757,7 @@ macro_rules! forward_visit {
     )*};
 }
 
-impl<'de, V: Visitor<'de>> Visitor<'de> for Restore<'_, V> {
+impl<'de, 't: 'de, V: Visitor<'de>> Visitor<'de> for Restore<'t, V> {
     type Value = V::Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -800,7 +828,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restore<'_, V> {
     }
 }
 
-impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Restore<'_, S> {
+impl<'de, 't: 'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Restore<'t, S> {
     type Value = S::Value;
 
     #[inline]
@@ -810,7 +838,7 @@ impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Restore<'_, S> {
     }
 }
 
-impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Restore<'_, A> {
+impl<'de, 't: 'de, A: SeqAccess<'de>> SeqAccess<'de> for Restore<'t, A> {
     type Error = A::Error;
 
     #[inline]
@@ -828,7 +856,7 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Restore<'_, A> {
     }
 }
 
-impl<'de, A: MapAccess<'de>> MapAccess<'de> for Restore<'_, A> {
+impl<'de, 't: 'de, A: MapAccess<'de>> MapAccess<'de> for Restore<'t, A> {
     type Error = A::Error;
 
     #[inline]
@@ -852,7 +880,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Restore<'_, A> {
     }
 }
 
-impl<'de, 't, A: EnumAccess<'de>> EnumAccess<'de> for Restore<'t, A> {
+impl<'de, 't: 'de, A: EnumAccess<'de>> EnumAccess<'de> for Restore<'t, A> {
     type Error = A::Error;
     type Variant = Restore<'t, A::Variant>;
 
@@ -867,7 +895,7 @@ impl<'de, 't, A: EnumAccess<'de>> EnumAccess<'de> for Restore<'t, A> {
     }
 }
 
-impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Restore<'_, A> {
+impl<'de, 't: 'de, A: VariantAccess<'de>> VariantAccess<'de> for Restore<'t, A> {
     type Error = A::Error;
 
     #[inline]
@@ -901,7 +929,7 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Restore<'_, A> {
 /// Where a parse hands its results, on the thread that called it.
 pub(crate) enum Out<'o, 'a> {
     /// in the units' order: a result that comes early waits, a window of them at most
-    InOrder(&'o mut cache::InOrder<'a>),
+    InOrder(&'o mut cache::InOrder<'a, GatheredTu>),
     /// each result's head as it comes: a worker process's result is stored, not decoded
     Heads(&'o mut dyn FnMut(usize, ReplyHead)),
 }
@@ -909,10 +937,12 @@ pub(crate) enum Out<'o, 'a> {
 impl Out<'_, '_> {
     fn put(&mut self, i: usize, reply: Reply) {
         match (self, reply) {
-            (Out::InOrder(order), Reply::Tu(tu)) => order.put(i, *tu),
+            (Out::InOrder(order), Reply::Tu(tu)) => order.put(i, GatheredTu::Tu(tu)),
+            (Out::InOrder(order), Reply::Raw(raw)) => order.put(i, GatheredTu::Raw(raw)),
             (Out::Heads(heads), Reply::Tu(mut tu)) => heads(i, ReplyHead::take(&mut tu)),
             (Out::Heads(heads), Reply::Head(head)) => heads(i, head),
-            (Out::InOrder(_), Reply::Head(_)) => unreachable!("results in order are decoded"),
+            (Out::InOrder(_), Reply::Head(_)) => unreachable!("results in order are whole"),
+            (Out::Heads(_), Reply::Raw(_)) => unreachable!("a hit's head is handed on alone"),
         }
     }
 
@@ -936,9 +966,10 @@ impl Out<'_, '_> {
     }
 }
 
-/// A result on its way to [`Out`]: decoded, or a worker process's head alone.
+/// A result on its way to [`Out`]: decoded, as the cache has it, or its head alone.
 enum Reply {
     Tu(Box<Tu>),
+    Raw(RawTu),
     Head(ReplyHead),
 }
 
@@ -955,7 +986,7 @@ impl Reply {
                 }
                 Reply::Tu(tu)
             }
-            head => head,
+            other => other,
         }
     }
 }
@@ -1215,12 +1246,13 @@ impl Ctx<'_> {
             .is_some_and(|cached| cached.store_tu(i, &self.units[i], tu))
     }
 
-    /// Unit `i`'s result from the cache: in order, decoded; without (`Out::Heads`), the head the
-    /// cache listed, no result read. None when it is gone since it was matched.
+    /// Unit `i`'s result from the cache: in order, unpacked, for its gather to read; without
+    /// (`Out::Heads`), the head the cache listed, no result read. None when it is gone since it was
+    /// matched.
     fn cached_reply(&self, i: usize) -> Option<Reply> {
         let cached = self.cached?;
         if self.need_tu {
-            cached.load(i).map(|tu| Reply::Tu(Box::new(tu)))
+            cached.load(i).map(Reply::Raw)
         } else {
             cached.head(i).map(Reply::Head)
         }
@@ -1404,8 +1436,6 @@ fn load_hits(c: &Ctx, hits: &[usize], next: &AtomicUsize, tx: &Sender<(usize, Re
             c.push(std::iter::once(i), None);
             continue;
         };
-        // not shrunk: postcard gives the lists' lengths, and the definitions, the one list long
-        // enough to grow past its items, are let go of as soon as they are gathered
         // the receiver lives until every thread has ended
         let _ = tx.send((i, reply, Src::Cache));
     }
@@ -2231,7 +2261,7 @@ pub(crate) mod tests {
             ..Scope::default()
         };
         let start = std::time::Instant::now();
-        let mut done = |_: usize, _: Tu| panic!("no result");
+        let mut done = |_: usize, _: GatheredTu| panic!("no result");
         let mut order = cache::InOrder::new(&mut done);
         let err = cache::parse_cached(
             None,
@@ -2277,7 +2307,10 @@ pub(crate) mod tests {
             let mut session = cache.session(&scope, None);
             session.cache_errors = true;
             let mut got = Vec::new();
-            let mut take = |i: usize, tu: Tu| got.push((i, tu.file, tu.failed));
+            let mut take = |i: usize, tu: GatheredTu| {
+                let tu = tu.into_tu();
+                got.push((i, tu.file, tu.failed));
+            };
             let mut order = cache::InOrder::new(&mut take);
             let mut shard = Vec::new();
             let mut head = |i: usize, h: ReplyHead| shard.push((i, h.file, h.failed));

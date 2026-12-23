@@ -94,9 +94,9 @@ pub struct CallFact {
     pub fwd: bool,
     /// Callable and record arguments, paired at this particular call.
     #[serde(default)]
-    pub(super) actuals: Vec<(usize, Option<String>, Vec<Val>)>,
+    pub(crate) actuals: Vec<(usize, Option<String>, Vec<Val>)>,
     #[serde(default)]
-    pub(super) in_lambda: bool,
+    pub(crate) in_lambda: bool,
     /// the object's slot, for a method
     pub obj: Option<String>,
     /// the first template argument of the object's class (`BlockingQueue<Job>` → `Job`)
@@ -135,16 +135,16 @@ pub struct Queues {
 pub struct Facts {
     pub flows: Vec<Flow>,
     #[serde(default)]
-    pub(super) constructors: Vec<(String, String, Vec<String>)>, // constructor, record, forwarded-to methods
+    pub(crate) constructors: Vec<(String, String, Vec<String>)>, // constructor, record, forwarded-to methods
     #[serde(default)]
-    pub(super) launchers: crate::sorted_vec::SortedVec<String>,
+    pub(crate) launchers: crate::sorted_vec::SortedVec<String>,
     #[serde(default)]
-    pub(super) open_functions: crate::sorted_vec::SortedVec<String>,
+    pub(crate) open_functions: crate::sorted_vec::SortedVec<String>,
     /// Whole-record writes, including calls with mutable arguments if their body is unavailable.
     #[serde(default)]
-    pub(super) record_writes: Vec<(Owner, String, Option<String>)>,
+    pub(crate) record_writes: Vec<(Owner, String, Option<String>)>,
     #[serde(default)]
-    pub(super) stores: Vec<(Owner, String, String, Vec<Val>)>,
+    pub(crate) stores: Vec<(Owner, String, String, Vec<Val>)>,
     #[serde(default)]
     pub(crate) table_defs: Vec<crate::tables::Table>,
     #[serde(default)]

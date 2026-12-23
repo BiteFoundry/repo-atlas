@@ -1,3 +1,4 @@
+use crate::gather::stream::Stored;
 use crate::sorted_vec::SortedVec;
 use atlas_model::fx::FxHashMap;
 use indexmap::IndexSet;
@@ -71,6 +72,178 @@ impl Origin {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Flow(pub(super) Slot, pub(super) Origin);
 
+/// [`Slot`] as a stored result is read ([`Stored`]): the same variants, so that it hashes alike.
+#[derive(Hash, Deserialize)]
+#[serde(bound(deserialize = "'de: 't"))]
+pub enum SlotRef<'t> {
+    Local(&'t str),
+    Field(&'t str),
+    Param(&'t str, usize),
+    Return(&'t str),
+    Written(&'t str, usize),
+}
+
+impl Stored for Slot {
+    type Ref<'t> = SlotRef<'t>;
+
+    fn same_as(&self, r: &SlotRef) -> bool {
+        match (self, r) {
+            (Self::Local(a), SlotRef::Local(b))
+            | (Self::Field(a), SlotRef::Field(b))
+            | (Self::Return(a), SlotRef::Return(b)) => a == b,
+            (Self::Param(a, i), SlotRef::Param(b, j))
+            | (Self::Written(a, i), SlotRef::Written(b, j)) => i == j && a == b,
+            _ => false,
+        }
+    }
+
+    fn make(r: SlotRef) -> Self {
+        match r {
+            SlotRef::Local(s) => Self::Local(s.into()),
+            SlotRef::Field(s) => Self::Field(s.into()),
+            SlotRef::Param(s, i) => Self::Param(s.into(), i),
+            SlotRef::Return(s) => Self::Return(s.into()),
+            SlotRef::Written(s, i) => Self::Written(s.into(), i),
+        }
+    }
+}
+
+/// [`Origin`] as a stored result is read, as [`SlotRef`].
+#[derive(Hash, Deserialize)]
+#[serde(bound(deserialize = "'de: 't"))]
+pub enum OriginRef<'t> {
+    Slot(SlotRef<'t>),
+    Concrete(&'t str),
+    Ret {
+        usr: &'t str,
+        dynamic: bool,
+        class: Option<&'t str>,
+    },
+    Out {
+        usr: &'t str,
+        index: usize,
+        dynamic: bool,
+    },
+    Written {
+        usr: &'t str,
+        index: usize,
+        dynamic: bool,
+    },
+    Any(Vec<OriginRef<'t>>),
+    Cast(Box<OriginRef<'t>>, &'t str),
+    Empty,
+    OpenEntry,
+    Top,
+}
+
+impl Stored for Origin {
+    type Ref<'t> = OriginRef<'t>;
+
+    fn same_as(&self, r: &OriginRef) -> bool {
+        use OriginRef as R;
+        match (self, r) {
+            (Self::Slot(a), R::Slot(b)) => a.same_as(b),
+            (Self::Concrete(a), R::Concrete(b)) => a == b,
+            (
+                Self::Ret {
+                    usr,
+                    dynamic,
+                    class,
+                },
+                R::Ret {
+                    usr: u,
+                    dynamic: d,
+                    class: c,
+                },
+            ) => usr == u && dynamic == d && class.same_as(c),
+            (
+                Self::Out {
+                    usr,
+                    index,
+                    dynamic,
+                },
+                R::Out {
+                    usr: u,
+                    index: i,
+                    dynamic: d,
+                },
+            )
+            | (
+                Self::Written {
+                    usr,
+                    index,
+                    dynamic,
+                },
+                R::Written {
+                    usr: u,
+                    index: i,
+                    dynamic: d,
+                },
+            ) => usr == u && index == i && dynamic == d,
+            (Self::Any(a), R::Any(b)) => a.same_as(b),
+            (Self::Cast(a, class), R::Cast(b, c)) => class == c && a.same_as(b),
+            (Self::Empty, R::Empty) | (Self::OpenEntry, R::OpenEntry) | (Self::Top, R::Top) => true,
+            _ => false,
+        }
+    }
+
+    fn make(r: OriginRef) -> Self {
+        match r {
+            OriginRef::Slot(s) => Self::Slot(Slot::make(s)),
+            OriginRef::Concrete(s) => Self::Concrete(s.into()),
+            OriginRef::Ret {
+                usr,
+                dynamic,
+                class,
+            } => Self::Ret {
+                usr: usr.into(),
+                dynamic,
+                class: class.map(Into::into),
+            },
+            OriginRef::Out {
+                usr,
+                index,
+                dynamic,
+            } => Self::Out {
+                usr: usr.into(),
+                index,
+                dynamic,
+            },
+            OriginRef::Written {
+                usr,
+                index,
+                dynamic,
+            } => Self::Written {
+                usr: usr.into(),
+                index,
+                dynamic,
+            },
+            OriginRef::Any(all) => Self::Any(Stored::make(all)),
+            OriginRef::Cast(of, class) => Self::Cast(Box::new(Self::make(*of)), class.into()),
+            OriginRef::Empty => Self::Empty,
+            OriginRef::OpenEntry => Self::OpenEntry,
+            OriginRef::Top => Self::Top,
+        }
+    }
+}
+
+/// [`Flow`] as a stored result is read, as [`SlotRef`].
+#[derive(Hash, Deserialize)]
+#[serde(bound(deserialize = "'de: 't"))]
+pub(crate) struct FlowRef<'t>(SlotRef<'t>, OriginRef<'t>);
+
+impl Stored for Flow {
+    type Ref<'t> = FlowRef<'t>;
+
+    fn same_as(&self, r: &FlowRef) -> bool {
+        self.0.same_as(&r.0) && self.1.same_as(&r.1)
+    }
+
+    fn make(r: FlowRef) -> Self {
+        Self(Slot::make(r.0), Origin::make(r.1))
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
     pub(crate) flows: Vec<Flow>,
@@ -84,14 +257,14 @@ pub struct Facts {
     pub(crate) contains: FxHashMap<String, SortedVec<String>>,
     #[serde(default)]
     pub(crate) bindings: FxHashMap<String, Vec<Flow>>,
-    pub(super) bases: FxHashMap<String, Vec<String>>,
+    pub(crate) bases: FxHashMap<String, Vec<String>>,
     // Direct bases inherited `virtual`: one shared subobject however many paths reach it.
     #[serde(default)]
-    pub(super) virtual_bases: FxHashMap<String, Vec<String>>,
+    pub(crate) virtual_bases: FxHashMap<String, Vec<String>>,
     #[serde(default)]
-    pub(super) specs: FxHashMap<String, String>,
+    pub(crate) specs: FxHashMap<String, String>,
     #[serde(default)]
-    pub(super) static_locals: SortedVec<String>,
+    pub(crate) static_locals: SortedVec<String>,
     pub(crate) methods: FxHashMap<String, Method>,
 }
 
@@ -115,7 +288,7 @@ impl Facts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Method {
     pub(crate) class: String,
-    pub(super) pure: bool,
+    pub(crate) pure: bool,
 }
 
 #[test]

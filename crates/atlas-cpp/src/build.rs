@@ -636,7 +636,7 @@ impl Inputs {
             s.cache_errors = self.cache_errors;
         }
         let coverage_root = self.collect_coverage.then(|| scope.root.clone());
-        let parse = |take: cache::Done<'_>| {
+        let parse = |take: cache::Done<'_, cache::GatheredTu>| {
             let mut order = cache::InOrder::in_runs(runs, units.len(), take);
             order.collect_coverage = self.collect_coverage;
             let out = Out::InOrder(&mut order);
