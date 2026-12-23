@@ -178,7 +178,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - `atlas.toml`의 `[index]`(`features`, `all_features`, `no_default_features`)로도 줌. 명령줄에 셋 중 하나라도 있으면 `[index]`는 통째로 보지 않음
   - `--scip`과 함께 주면 색인하지 않으므로, 그 SCIP을 같은 설정으로 만들었다고 보고 이름을 검사한 뒤 적기만 함
   - 히스토리(`--commits`, `--last`)는 모든 커밋을 같은 설정으로 색인하고 커밋마다 이름을 검사함(그 커밋에 없는 feature면 멈춤). `--append`는 데이터의 `index`와 이번 설정(명령줄이나 `atlas.toml`)이 다르면 거부함. 한 데이터 안에서 커밋마다 feature가 다르면 feature 때문에 생긴 함수가 그 커밋의 변경처럼 보이기 때문. 설정을 바꾸려면 `--commits`로 다시 만듦
-- `atlas.toml`(선택): 추출이 스스로 알 수 없는 것을 적음. `[repo]` 이름과 배지, `exclude` 경로 접두어, `[policy]` 전체 실행 규칙, `[[couplings]]` 호출 그래프에 안 보이는 데이터 결합, `[[commands]]` 어댑터가 못 찾는 진입점(주기 작업 등), `[ui]` 시작 커맨드와 예시 질문, `[index]` 색인할 cargo feature. 모르는 키는 오류. 형식은 `crates/atlas-extract/src/config.rs` 맨 위 주석
+- `atlas.toml`(선택): 추출이 스스로 알 수 없는 것을 적음. `[repo]` 이름과 배지, `exclude` 경로 접두어, `[policy]` 전체 실행 규칙, `[[couplings]]` 호출 그래프에 안 보이는 데이터 결합, `[[commands]]` 어댑터가 못 찾는 진입점(주기 작업 등), `[ui]` 시작 커맨드와 예시 질문, `[index]` 색인할 cargo feature. 모르는 키는 오류. 형식은 `crates/atlas-common/src/config.rs` 맨 위 주석
 - 히스토리를 만들 때 `atlas.toml`은 커밋마다 읽지 않고 지금 폴더의 것 하나를 모든 스냅샷에 씀
 
 ### 2.8 C/C++ 저장소
@@ -191,6 +191,10 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 빌드 폴더는 `$TMPDIR/repo-atlas-cmake-<저장소 경로의 해시>`. 다음 실행이 같은 폴더를 다시 쓰고, 대상 저장소 안에는 아무것도 쓰지 않음. `[cpp] build_dir`로 바꾸고 `[cpp] cmake_args`로 CMake 인자(`-DBUILD_TESTING=OFF` 등)를 줌. ninja가 없으면 CMake의 기본 생성기
   - Makefile 저장소는 `bear -- make`나 `repo-atlas cdb generate <루트> --log make.log --out compile_commands.json`으로 `compile_commands.json`을 만들어 `--compile-commands`로 줌. meson은 빌드 폴더에 이 파일을 씀
   - 사내 make 래퍼 로그가 GNU make의 `Entering directory` 대신 별도 마커 줄(예: `echo "Making proj/lib/a"`)로 서브디렉터리를 알리면 `--dir-marker 'Making proj/(\S+)'`(또는 `--cwd <상위> --dir-marker 'Making (\S+)'`)를 줌. 캡처 그룹 1에서 따옴표를 떼고 `--cwd`(기본 `<루트>`) 기준 상대 경로로 해석함. 디렉터리 이동 표시가 0건이고 상대 경로 파일이 있으면 `cdb generate`가 경고를 냄
+  - 커맨드 단위로 자르기(v0.5.7): `repo-atlas cdb slice <atlas> --command <id|라벨|함수 id>… --cdb <전체 CDB> --out <부분 CDB>`는 커맨드에서 닿는 함수의 번역 단위 항목만 원문(`command`/`arguments`, 같은 파일의 여러 구성) 그대로 씀
+    - `--depth <N>`: 핸들러에서 N홉까지. 없으면 닿는 함수 전체. `--report <빌드 보고서>`: `unitCoverage`로 닿은 헤더를 포함하는 번역 단위를 더함. 없으면 경고하고 못 맞춘 헤더를 `unmatchedHeaders`로 알림. `--include-files <목록 파일>`: 한 줄에 하나씩 적은 파일을 더함
+    - 경로는 `build`와 같은 `--path-map`, `--include-root`, `--symlinks`로 맞춤. 저장소 루트를 하나로 추론할 수 없으면 `--root <저장소>`가 필요함. 이미 있는 `--out`은 `--overwrite`가 있어야 바꾸고, 입력 파일은 덮어쓰지 않음. 커맨드를 못 찾거나 여럿이면 종료 코드 2
+  - `repo-atlas cdb units <폴더> --compile-commands <CDB> [--symlinks keep|resolve] [--include-root …] [--path-map …]`(v0.5.7): `atlas.toml`과 제외 규칙까지 적용해 `build`가 고를 번역 단위를 정렬한 JSON 문자열 배열로 출력함
   - 빌드가 만드는 헤더(`config.h`, protobuf 생성 코드 등)를 읽는 저장소는 먼저 빌드해 두어야 오류 없이 읽힘. 오류가 난 번역 단위도 읽힌 함수는 넣고, 보고서에 그런 번역 단위 수와 처음 메시지를 남김. libclang이 번역 단위를 아예 못 만든 경우(`failedUnits`)에는 유효 언어(`lang`), DB의 드라이버(`driver`), 그리고 `clang -fsyntax-only`가 낸 첫 `error:`/`fatal error:` 줄을 함께 적음. CI에서는 `repo-atlas gate atlas-data.json --report report.json --max-unit-errors 0`(`unitsWithErrors + failedUnits` 합계 검사)로 실패 번역 단위를 차단할 수 있음
 - 타깃(데이터의 `crates`): CMake File API(codemodel v2)의 실행 파일과 라이브러리, CMake가 정한 차례(이름 순). configure할 때 쿼리를 넣고, 주어진 컴파일 명령 파일 옆에 응답(`.cmake/api/v1/reply`)이 있으면 그것도 읽음. 응답이 없고 저장소에 `CMakeLists.txt`가 있으면 새 임시 폴더(`$TMPDIR/repo-atlas-cmake-targets-…`)에 쿼리를 넣고 configure만 해서 타깃을 읽은 뒤 그 폴더를 지움(C3-2). 이때 컴파일 명령 파일 옆 `CMakeCache.txt`의 `BOOL`, `STRING` 항목(`CMAKE_`로 시작하는 것은 `CMAKE_BUILD_TYPE`만)과 `[cpp] cmake_args`를 넘김. 사용자의 빌드 폴더에는 쓰지 않음. configure가 실패하거나 어느 타깃의 소스에도 없는 번역 단위가 있으면 맨 위 폴더마다 하나(맨 위에 있는 파일은 저장소 이름)이고, 까닭은 보고서 `targetsNote`
   - 함수의 타깃: 그 파일을 소스로 가진 타깃. 헤더는 그 헤더의 함수를 읽은 번역 단위들의 타깃 가운데 소스 폴더가 헤더와 가장 많이 겹치는 것
@@ -225,6 +229,21 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - `code`, `hash`: 정의의 처음(템플릿 머리, 반환 타입)부터 `}`까지에서 공통 들여쓰기를 뺀 것. 해시는 Rust와 같은 해시 v1(`atlas_model::hash::body_hash`)
 - 커맨드: 맨 위 이름공간의 `main`마다 `실행 파일` 그룹의 `BIN` 커맨드(Rust의 실행 파일 커맨드와 같은 꼴). 이름은 그 파일을 소스로 가진 CMake 실행 파일 타깃, 아니면 파일 이름(`src/ninja.cc`면 `ninja`). 파일 이름이 `main`이면 그 파일이 든 폴더 이름(`app/main.cpp`면 `app`). CLI 커맨드(C2-3)의 경로도 같은 이름으로 시작함(C3-2).
   - 수동 진입점 지정: `atlas.toml`의 `[[commands]]`(`id`, `group`, `verb`, `label`, `root`)로 개별 핸들러 함수를 등록하거나, `[[cpp.command_registrars]]`(`function`, 0부터 시작하는 `name_arg`, `handler_arg`)로 사내 커맨드 등록 함수 패턴을 지정할 수 있음.
+  - `[[cpp.command_registrars]]` 규칙(`crates/atlas-cpp/src/tcl_bridge/{reader,wrapper}.rs`)
+
+    ```toml
+    [[cpp.command_registrars]]
+    function = "app::Registry::add"   # registry.add("report_timing", "설명", &report_timing_cmd)
+    name_arg = 0
+    handler_arg = 2
+    ```
+
+    - 맞추기: `*`는 임의의 문자열(`::`도 넘음). 패턴에 `::`가 있으면 `이름공간::클래스::이름`과, 없으면 이름만 비교하므로 어느 이름공간이나 클래스의 함수든 맞음. 여러 항목이 맞으면 먼저 적은 것 하나만 씀. 저장소 파일의 함수 본문에 있는 호출을 보고, 람다 본문은 보지 않음
+    - `name_arg`, `handler_arg`: 0부터. 멤버 함수 호출의 `this`는 세지 않음
+    - 이름으로 읽는 것: 문자열 리터럴, 리터럴로 펼쳐지는 `#define`, 괄호·C 캐스트·C++ 캐스트로 감싼 리터럴, 리터럴로 초기화한 `const char*` 변수. 이름 맨 앞의 `::`는 뗌
+    - 비리터럴 이름(실행 중에 정해지는 변수, `std::string` 생성자 인자, `const char k[]` 배열)은 빠지고 `INFO  surfaces: 비리터럴 등록/참조 N건은 정적 추출에서 제외됨`의 N에 들어감. N은 `[cpp.app_vars]`와 `[cpp.messages]`의 비리터럴까지 합친 수
+    - 핸들러로 읽는 것: `f`, `&f`, `&C::m`과 이를 캐스트한 것. 인자 위치가 범위 밖이거나 핸들러가 람다, `std::bind`, 함수 포인터 변수, 색인하지 않은 외부 함수면 알림 없이 빠지고 N에도 들어가지 않음
+    - 결과: `base.commands`에 `id = "tcl:cmd:<이름>:<파일>:<줄>"`, `group = "Tcl"`, `verb = "CMD"`, `label = <이름>`, `root = <핸들러>`. `surfaces`에 `kind = "tcl_command"`(DATA-SCHEMA 13장)
   - 외부 커맨드가 없는 라이브러리: `repo-atlas build --library` 또는 `atlas.toml`의 `[repo] library = true`로 색인하면 `validate`가 `cmd_none`을 `ERROR` 대신 `WARN`으로 내려 `build`(종료 코드 0)·`pack`(HTML 뷰어는 전체 지도·검색·인스펙터로 열림)·`mcp`·`update`가 모두 정상 동작하고, `atlas_smells`는 커맨드가 0개일 때 무의미한 `unreached` 스멜을 생략함(`pack` 자체에 `--force` 우회는 없으며, `tui`는 커맨드 목록 기반이라 커맨드 0개 데이터를 열지 않음).
 - HTTP와 gRPC 진입점(C2-4, `crates/atlas-cpp/src/http.rs`, 설계는 `docs/archive/result-cpp2/C2-4-design.md`). 프레임워크는 헤더 위치가 아니라 부른 선언의 한정 이름(`httplib::Server`, `crow::Crow`, `drogon::HttpAppFramework`, `boost::beast::http`)으로 알아봄
   - 라우트는 `HTTP API` 그룹 커맨드. id는 `동사 경로`, `label`은 경로, `root`는 핸들러, `reg`는 등록한 곳. Rust의 axum, actix-web 커맨드와 같은 꼴
@@ -266,9 +285,10 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 파싱 캐시(C3-1, `crates/atlas-cpp/src/cache.rs`): 번역 단위 하나의 파싱 결과를 디스크에 두고, 컴파일 명령과 읽은 파일이 같으면 다시 파싱하지 않음. 단일 build와 히스토리 모두 기본으로 씀. `--cache-dir <폴더>`(기본 `$TMPDIR/repo-atlas-cpp-cache`), `--no-cache`. 지우지 않으므로 커지면 폴더를 지우면 됨
   - 열쇠: 캐시 형식, 실행 파일의 해시(다시 빌드한 repo-atlas는 이전 결과를 쓰지 않음), libclang 버전, `exclude`와 `[cpp] generated`, 번역 단위의 저장소 안 경로, 컴파일 명령, 소스 파일 내용. worktree와 빌드 폴더의 경로는 자리표시로 바꿔 씀(다른 체크아웃의 같은 커밋도 맞음)
   - 한 열쇠에 결과를 16개까지 두고, 결과마다 그 파싱이 읽은 파일(소스 파일이 `#include`로 읽은 헤더와 `-include`, `-imacros`, 시스템 헤더까지)과 그 내용 해시를 둠. 읽은 파일이 모두 같은 내용일 때만 그 결과를 씀. 읽은 파일 목록은 libclang의 전처리 기록(`detailed_preprocessing_record`)으로 얻음. 이 기록을 켜도 C/C++ 고정 사례 다섯과 lz4, leveldb, ninja의 데이터와 보고서는 전과 바이트 단위로 같음
-  - 찾지 못한 `#include`가 있는 번역 단위와 libclang이 읽지 못한 번역 단위는 두지 않음(뒤에 그 이름의 파일이 생기면 결과가 달라지므로)
+  - 찾지 못한 `#include`가 있는 번역 단위와 libclang이 읽지 못한 번역 단위는 기본으로 두지 않음(뒤에 그 이름의 파일이 생기면 결과가 달라지므로). `build --cache-errors`(v0.5.7)는 이 둘도 캐시에 두고 읽음. 없던 헤더를 만든 뒤에는 옵션 없이 빌드하면 다시 파싱함. 파싱 중 worker가 죽은 번역 단위는 이 옵션이 있어도 두지 않음
+  - 메모리 상한 `--max-rss <크기>`(v0.5.7, `build`와 `update`): Linux의 `VmRSS`를 보고 커진 worker를 새로 띄우고 동시에 파싱하는 수를 줄임. 소프트 상한이라 번역 단위 하나가 예산보다 크면 하나씩 진행하며 상한을 넘을 수 있음. 크기는 바이트 수나 `K`/`M`/`G`/`T`(`B`, `iB`를 붙여도 됨, 1024의 거듭제곱, `1.5G` 가능). Linux가 아니면 경고 후 무시함
   - 데이터는 캐시가 있든 없든 같음(`crates/atlas-cpp/tests/history.rs`가 히스토리를 캐시 없이, 빈 캐시로, 찬 캐시로, `Append`로 만들어 비교함). 보고서에는 `cache`(`hits`, `parsed`, `stored`, `notStored`, 히스토리는 모든 커밋의 합)가 더해지고 `--no-cache`면 없음
-  - **대규모 저장소 분할 색인 (`--shard K/N`)**: 단일 C/C++ 색인에서 미리 만든 같은 `compile_commands.json`과 공용 `--cache-dir`로 `--shard 0/N` … `--shard (N-1)/N`을 병렬 실행해 캐시만 채우고(보고서 파일명은 샤드별로 분리, 데이터 파일은 쓰지 않음; `compile_commands.json` 없이 병렬로 돌리면 같은 기본 CMake 빌드 폴더가 충돌할 수 있음), 마지막에 **`--shard` 없이 같은 `--cache-dir`와 옵션으로 `build`를 한 번 더** 돌려 통합 `atlas-data.json`을 조립함. `#include` 누락·파싱 실패 번역 단위는 캐시에 저장되지 않아 최종 빌드에서 다시 파싱됨
+  - **대규모 저장소 분할 색인 (`--shard K/N`)**: 단일 C/C++ 색인에서 미리 만든 같은 `compile_commands.json`과 공용 `--cache-dir`로 `--shard 0/N` … `--shard (N-1)/N`을 병렬 실행해 캐시만 채우고(보고서 파일명은 샤드별로 분리, 데이터 파일은 쓰지 않음; `compile_commands.json` 없이 병렬로 돌리면 같은 기본 CMake 빌드 폴더가 충돌할 수 있음), 마지막에 **`--shard` 없이 같은 `--cache-dir`와 옵션으로 `build`를 한 번 더** 돌려 통합 `atlas-data.json`을 조립함. `#include` 누락·파싱 실패 번역 단위는 `--cache-errors`가 없으면 캐시에 저장되지 않아 최종 빌드에서 다시 파싱됨
   - **다른 절대 경로 워크스페이스 간 캐시 공유**: 캐시는 체크아웃 루트(`\u0001R`)와 도구가 직접 CMake configure한 빌드 폴더(`\u0001B`)만 자리표시로 치환함. 기존 외부 `compile_commands.json`을 읽을 때는 `cmake_build`가 없으므로 DB 안의 옛 경로는 `--path-map`으로 접근 가능한 경로에 맞추고, `--include-root`와 `--clang-resource-dir`은 `--path-map`과 별도로 키에 직접 들어가므로 작업 공간마다 같은 경로를 써야 캐시가 맞음. 또한 캐시 적중에는 버전 문자열뿐 아니라 **실행 파일의 내용 해시**, `libclang` 버전, 유효 인자, 소스와 의존 파일 내용이 모두 일치해야 함
   - **스파스 뷰(일부 디렉터리만 쓰기 가능, 나머지는 심볼릭링크 베이스라인)**: 기본 `--symlinks resolve`는 링크가 저장소 밖 베이스라인으로 풀려 스코프 외로 제외되므로 **`--symlinks keep`**을 사용함(`keep`에서도 캐시가 링크 대상 파일의 실제 내용 해시를 검사하므로 대상이 바뀌면 안전하게 무효화됨). 저장소 안에 링크되지 않은 외부 공용 트리는 `--include-root label=/path`로 함께 색인하고(결과 경로 `@label/…`), 헤더 탐색용 `-I`는 컴파일 명령에 포함해야 함
 - **비-git VCS (Perforce 등) 지원 범위**:
@@ -280,6 +300,11 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
     repo-atlas ingest-history atlas-data.json --input filelog.txt --format p4 --strip-prefix //depot/proj/ -o metrics.json
     ```
     직접 만든 JSON을 넣을 때는 `--format json`(배열 또는 `{"files": [{"file": "src/a.cc", "commits": 12, "linesAdded": 100, "linesDeleted": 40, "authors": 3, "lastChanged": "2026-12-01", "owners": ["alice"]}]}`; 필수 `file`·`commits`, 나머지 선택; `--owners-root`는 `owners`가 비어 있을 때만 `OWNERS` 적용).
+- 프로파일 넣기(`ingest-profile`, v0.5.7에서 더한 것)
+  - `perf script` 텍스트: `--format perf-script`, 또는 `perf`·`auto`에서 자동 판별. RHEL 8의 perf 4.18 출력도 읽음. `perf.data` 바이너리는 종료 코드 2로 거부하므로 `perf script -i perf.data > perf.txt`로 바꿔 줌
+  - DHAT: `pps`를 쓰는 v2와 함께 Valgrind 3.16의 v1(`dhatFileVersion: 1`, `aps`)을 읽음
+  - `--root <함수 id|커맨드 id|라벨|심볼|이름>`: 호출 사슬에서 가장 바깥쪽 root부터 아래만 남기고 비율과 통계도 남은 사슬로 계산함. `folded`, `perf script`, `firefox`, `dhat`에서 쓰고, 사슬이 없는 `perf report --stdio`와 `json`은 종료 코드 2
+  - 입력 파일마다 유효한 기록이 0건이면(`--root`로 남은 것이 0건인 경우 포함) 기존 사이드카를 고치지 않고 종료 코드 2. 기록은 있지만 맞는 함수가 없으면 `mappedRecords: 0`과 `unmappedSample`을 씀
 - `diff`(C3-1): C/C++ 데이터(`repo.lang`이 `c`나 `cpp`)면 마지막 줄의 시험 명령이 웹과 터미널 화면과 같은 ctest 명령(`ctest --output-on-failure \` 다음 줄에 `-R '^(Calc\.Mul|…)$'`, 전체 실행이면 `ctest --output-on-failure`). `--format json`은 `nextest` 대신 `ctest` 키. 엔진의 `Diff::test_command`가 고르고 Rust 데이터는 전과 바이트 단위로 같은 nextest 명령
 - 아직 없는 것: `--scip`과 feature 옵션은 C/C++ build가 받지 않음
 
