@@ -2,6 +2,41 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.6.0 (2026-12-23)
+
+대규모 상용 C/C++ Perforce Sparse Client 프로젝트(5,500+ TU, 2,400+ 외부 심볼릭 링크) 실사용 평가에서 확인된 P0 블로커 3건(샌드박스 `/etc/alternatives` 절대 심볼릭 링크 불일치 및 실행 오류 유실, 기존 오류 vs 신규 오류 품질 게이트, `atlas-harness prepare` Prepared Workspace 자동화)과 즉효 개선 3건(`--diagnostics-out` 전수 JSONL·보고서 경량화, `repo-atlas migrate`·레거시 `0.5.3` 채택, `triage` `nested_loop` 편중·`Round::agent()` 프로파일 전달 누락)을 일괄 반영한 마이너 릴리스. 신규 외부 크레이트 없이(`toml` `display` 기능만 활성화) `#![forbid(unsafe_code)]`와 `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` **유지**
+- **파싱 캐시**: `repo-atlas-cpp-cache/27`으로 판 올림(`.r27` / `AC27`). `DiagRecord`(파일·줄·열·심각도·카테고리·메시지)를 저장해 캐시 적중 시에도 `--diagnostics-out` 전수 출력을 지원함(오류가 없는 정상 TU는 빈 벡터 1바이트 오버헤드만 추가; 기존 `.r26` 캐시는 자동 무시되고 재생성됨)
+- **묶은 형식(`packed`)**: 판 **4 유지**(`atlas-engine` `hotspots` 변경에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.6.0`**으로 동기화
+- **기존 실패 TU 허용 최소 제어 바이너리**: `atlas-harness`에서 기존 `failed` TU를 유지한 채 `update`를 통과시키려면 `--control-bin` `0.6.0+` 필요(구버전 제어 바이너리는 기존 호환 경로로 동작)
+
+### 주요 변경 사항
+
+- **샌드박스 실행 경로 정합성, `--redact` 보호 및 실행 오류 보존 (`crates/atlas-harness/src/{sandbox,workspace,test_runner,measure}.rs`)**:
+  - `SYSTEM`에 `/etc/pki` 추가, `invoke()`가 `SYSTEM`/`ro_paths`/기존 마운트에 포함된 절대경로 실행 파일(`/usr/bin/python3 -> /etc/alternatives/python3` 등)에 중복 `--ro-bind`를 생성하지 않도록 수정(`sandbox::needs_auto_bind`)
+  - 최종 `bwrap()` 마운트와 `plan --check-execution`(가상 슬롯 프리뷰 마운트, `gen_cmd`·`extra_check`·`profile` 포함)이 실행 파일·심볼릭 링크·`#!` shebang(`env`/`env -S` 포함)을 동일 `MountTable` 기준으로 검증하며, `SandboxError`의 `reason`/`fix`는 정적 문구로 두고 경로는 구조화 `path`/`evidence`에만 담아 `--redact` 경로 유출을 차단
+  - `fingerprint()`가 단계별 실제 정책(`Test`/`Measure`/`Compare`)을 사용하도록 수정하고, `test_runner`·`measure`·`workspace`의 모든 실패·타임아웃·산출물 누락 경로에 종료 코드와 끝부분 4,000자 `stderr`/`stdout`을 보존(`baseline-summary.json` `failedDetail` 포함)
+- **기존 오류 vs 신규 오류 품질 게이트 (`crates/atlas-cli/src/{gate,update}.rs`, `crates/atlas-harness/src/{cdb_remap,workspace,cpp,gate,ratchet,beam}.rs`)**:
+  - `repo-atlas gate --prev-report <PATH> --max-new-unit-errors <N> --max-new-failed-units <N>` 추가. TU 경로별 구성 멀티셋 차분으로 기존 `failed`/`error`는 허용하고 신규 악화(`ok -> error`, `error -> failed`, 동일 파일 다중 구성 신규 오류)만 정확히 차단
+  - `repo-atlas update --base-report`가 기존 `failed` TU 유지 및 경량 `coverage.json` 입력을 지원하며, `atlas-harness` v1(`run_state/{s0-report.json,parent-report.json}` 승격 시 갱신·beam 재개 fallback 검증)과 v2(`CoverageError::Regression` 즉시 기각 vs `Incomplete` 재색인 분리)에 3-way `(s0, parent, candidate)` 게이트 적용
+- **`atlas-harness prepare` Prepared Workspace 자동화 (`crates/atlas-harness/src/{prepare,baseline,cdb_remap,main}.rs`)**:
+  - 원본 저장소 보호 정책(`protected_paths`, `Original::check`, 자격증명 차단)을 유지한 채 외부 파일/디렉터리 심볼릭 링크·중간 링크 이탈·절대경로 링크·내부 비편집 링크·깨진 링크를 자동 분류(`--dry-run` 지원)
+  - 정규 경로 기준 중복 제거 복사(Unix 실행 비트 `0o111` 보존, 쓰기 비트 제거), 중간 링크 없는 직접 상대 링크 재구성, 정적 CDB·`@rsp` `/prepared` 재매핑, 64자리 SHA-256 `prepared-manifest.json`(`originalPath`, `externalInputs`, `readonlyFiles` 포함 — `Baseline::Prepared` 순회 전 선로딩), `--config-out` TOML 생성 및 자체 `baseline::inspect` 검증 수행
+- **전수 진단 JSONL 출력 & 빌드 보고서 경량화 (`crates/atlas-cpp/src/{parse,cache,worker,gather*,build,report}.rs`, `crates/atlas-cli/src/{args,run_build,cpp_build,update,output_guard}.rs`)**:
+  - `repo-atlas build`/`update --diagnostics-out <PATH>` 추가: 인덱싱 전 선행 스테이징(`preflight_many`·`StagedSet::commit`), 병렬·캐시·샤드 빌드 모두에서 TU 순서대로 전수 진단 JSONL 스트리밍(미지원 모드는 종료 코드 2 거부)
+  - `unitCoverage[].includes`에서 시스템·컴파일러 헤더를 제외(저장소·`include_roots`·비시스템 외부 프로젝트 헤더는 유지)하고 커버리지 포함 보고서를 compact JSON으로 기록해 대규모 보고서 용량을 대폭 절감
+- **레거시 `0.5.3` 인덱스 마이그레이션 & 호환 (`crates/atlas-cli/src/{migrate,update,cdb,args,main}.rs`, `crates/atlas-harness/src/{workspace,cdb_remap}.rs`)**:
+  - `repo-atlas migrate` 추가: `--report` 또는 `--compile-commands` + `--repo`(`--include-root`·`--path-map`·`--symlinks`·`--config` 지원)로 `compileConfig.units` 복원, `fileHashes` 기반 신선도·`reparseUnits` 판정, 해시 검증 후 `--snapshot-id` 설정(`--dry-run` 지원)
+  - `atlas-harness run --atlas <0.5.3-atlas> --atlas-report <report>`가 재색인 없이 `compileConfig.units`를 검증·복원해 채택
+- **RSI 후보 선정 편중 해소 & 에이전트 프로파일 전달 수정 (`crates/atlas-harness/src/{triage,workspace}.rs`, `crates/atlas-engine/src/hotspots.rs`)**:
+  - `triage` `Mode::Perf` / `Objective::Runtime`에서 `[NestedLoop, LoopHotOp]` 라운드 로빈 인터리빙을 적용해 `nested_loop` 단독 독점을 해소하고, `C_HOT_OPS`를 멤버·자유/표준 C·C++ 3-카테고리로 확장(`push_back`, `std::ostringstream`, `stat`, `gzread` 등; `obj.stat()` 오탐 차단)
+  - v2 `Round::agent()`가 `metrics-{round}.json`(또는 `--metrics`)을 `context::pack()`에 전달하도록 수정
+
 ## v0.5.9 (2026-12-23)
 
 Wave 4 C/C++ RSI 프로파일 기반 최적화(8개 커밋, `FORMAT 26` 문자열 테이블 + 제로카피 대여 스트리밍 디코드 + `mono_ir`/`indirect`/`context`/`poly`/`records`/`triage` 전면 가속)를 통합한 성능·메모리 패치 릴리스. RocksDB 377 C++ TU(full / `--no-ir --no-code` / `--max-rss` / cold & warm)·libgit2 225 C TU·`validate`·`triage` 4종 합계 **12/12 출력 및 `report.unreached` 3/3의 100% 바이트 동등성**을 유지하며, 신규 외부 크레이트 없이 `#![forbid(unsafe_code)]`를 그대로 지킨다.
