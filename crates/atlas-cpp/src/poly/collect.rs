@@ -7,6 +7,21 @@ use clang::{
     Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, TemplateArgument, Type,
     TypeKind as T,
 };
+use std::collections::HashMap;
+
+type Bases = HashMap<String, Vec<String>>;
+
+// What the units say of each class, for `gather` to keep once.
+impl Facts {
+    /// The direct bases, the virtual ones, and the primary template of each specialization.
+    pub(crate) fn classes(&self) -> (&Bases, &Bases, &HashMap<String, String>) {
+        (&self.bases, &self.virtual_bases, &self.specs)
+    }
+
+    pub(crate) fn classes_mut(&mut self) -> (&mut Bases, &mut Bases, &mut HashMap<String, String>) {
+        (&mut self.bases, &mut self.virtual_bases, &mut self.specs)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shape {
@@ -202,11 +217,9 @@ impl<'tu> Collect<'_, 'tu> {
             {
                 self.closed.insert(key.clone());
             }
-            self.facts
-                .contains
-                .entry(key.clone())
-                .or_default()
-                .extend(bases.iter().cloned());
+            if !bases.is_empty() {
+                (self.facts.contains.entry(key.clone()).or_default()).extend(bases.iter().cloned());
+            }
             self.facts.bases.insert(key.clone(), bases);
             if !shared.is_empty() {
                 self.facts.virtual_bases.insert(key.clone(), shared);

@@ -112,6 +112,12 @@ pub(super) struct Gather {
     seen_methods: SeenEntries,
     /// what the units so far say of each caller's bindings (`poly.bindings`)
     seen_bindings: SeenEntries,
+    /// what the units so far say of each class: what it holds, its bases, the virtual ones, and
+    /// the template it specializes
+    seen_contains: SeenEntries,
+    seen_bases: SeenEntries,
+    seen_virtual_bases: SeenEntries,
+    seen_specs: SeenEntries,
     /// the units whose repeats of a kept fact were dropped, for [`give_back`]
     shown: Shown,
     /// the definitions merged into one kept before, to be freed
@@ -149,8 +155,8 @@ type DefEntry = (String, u32, Option<usize>, usize);
 /// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
 type Seen = FxHashMap<(Option<usize>, u64), OneOrMany<(usize, usize)>>;
 
-/// Entries of a map by function (`poly.methods`, `poly.bindings`) kept from the units so far, by
-/// the hash of the function's USR.
+/// Entries of a map by function or class (`poly.methods`, `poly.bindings`, `poly.contains`) kept
+/// from the units so far, by the hash of its USR.
 type SeenEntries = FxHashMap<u64, SeenEntry>;
 
 /// An entry of such a map. The methods' readers take the last unit's value: only while every unit
@@ -172,6 +178,10 @@ const FLOWS: u8 = 1;
 const METHODS: u8 = 2;
 const POLY_FLOWS: u8 = 3;
 const BINDINGS: u8 = 4;
+const CONTAINS: u8 = 5;
+const BASES: u8 = 6;
+const VIRTUAL_BASES: u8 = 7;
+const SPECS: u8 = 8;
 
 /// Notes in `shown` that unit `ui`'s fact at `from` is the one kept at `to` (unit, place): itself,
 /// or one it repeats. `before` is the `shown` of the run of units `ui` was gathered in.
@@ -230,7 +240,7 @@ impl<T> std::ops::Deref for OneOrMany<T> {
 }
 
 /// Definitions merged into one kept before, freed on another thread so that the units' merge
-/// does not wait on it: a batch at a time, at most two waiting, so what waits stays small.
+/// does not wait on it: a batch at a time, at most one waiting, so what waits stays small.
 #[derive(Default)]
 pub(super) struct Drops {
     batch: Vec<Def>,
@@ -245,13 +255,13 @@ struct Freeing {
 }
 
 impl Drops {
-    const BATCH: usize = 1024;
+    const BATCH: usize = 256;
 
     pub(super) fn push(&mut self, d: Def) {
         self.batch.push(d);
         if self.batch.len() >= Self::BATCH {
             let freeing = self.freeing.get_or_insert_with(|| {
-                let (to, from) = std::sync::mpsc::sync_channel::<Vec<Def>>(2);
+                let (to, from) = std::sync::mpsc::sync_channel::<Vec<Def>>(1);
                 let (back, emptied) = std::sync::mpsc::channel();
                 let thread = std::thread::spawn(move || {
                     for mut batch in from {
@@ -524,6 +534,10 @@ fn give_back(shown: &Shown, merged: &[Merged], tus: &mut [Tu]) {
         if tests[u] {
             give_back_entries(tus, (METHODS, u), &takers, |t| &mut t.poly.methods);
             give_back_entries(tus, (BINDINGS, u), &takers, |t| &mut t.poly.bindings);
+            give_back_entries(tus, (CONTAINS, u), &takers, |t| &mut t.poly.contains);
+            give_back_entries(tus, (BASES, u), &takers, |t| t.poly.classes_mut().0);
+            give_back_entries(tus, (VIRTUAL_BASES, u), &takers, |t| t.poly.classes_mut().1);
+            give_back_entries(tus, (SPECS, u), &takers, |t| t.poly.classes_mut().2);
         }
     }
 }
@@ -608,7 +622,7 @@ pub(super) fn one_run<T>(
 }
 
 /// [`one_run`] of `n` units in `k` runs of consecutive units (M3-D): each run is gathered on a
-/// thread of its own as its units come, at most two waiting, while the next ones are parsed, and
+/// thread of its own as its units come, at most one waiting, while the next ones are parsed, and
 /// the runs are merged in order when `parse` ends ([`Gather::merge_from`]); `new` makes a run's
 /// gather. A run after the first lets go of what only its units' coming used as soon as its last
 /// unit is gathered ([`Gather::release_temp`]). The time is what the gathering took after `parse`
@@ -623,7 +637,7 @@ pub(super) fn in_runs<T>(
     std::thread::scope(|s| {
         let (mut runs, threads): (Vec<Option<_>>, Vec<_>) = (0..k)
             .map(|r| {
-                let (to, from) = std::sync::mpsc::sync_channel::<Tu>(4);
+                let (to, from) = std::sync::mpsc::sync_channel::<Tu>(1);
                 let mut g = new().starting_at(r * size);
                 let thread = s.spawn(move || {
                     from.into_iter().for_each(|tu| g.add(tu));
@@ -739,6 +753,8 @@ impl Gather {
             self.drop_repeats(ui, &mut tu, &mut shown);
             self.tus.push(tu);
         }
+        // freed before the next run is taken
+        std::mem::take(&mut self.drops).finish();
     }
 
     /// Lets go of the lookups only the units' coming used, which [`Self::merge_from`] does not
@@ -766,6 +782,10 @@ impl Gather {
         self.seen_poly_flows = Default::default();
         self.seen_methods = Default::default();
         self.seen_bindings = Default::default();
+        self.seen_contains = Default::default();
+        self.seen_bases = Default::default();
+        self.seen_virtual_bases = Default::default();
+        self.seen_specs = Default::default();
     }
 
     /// The parts `assemble` reads; the lookups only the units' coming used are let go here.
@@ -913,8 +933,8 @@ impl Gather {
     ///   first one at each place
     /// - Tcl wrappers: `wrapper_signatures` reads them as a set; wrapper calls give the commands of
     ///   their unit's target, sorted and each once, so only one from a unit of the same group
-    /// - declarations, value flows, virtual methods and receivers' flows: see the functions that
-    ///   drop them
+    /// - declarations, value flows, virtual methods, classes' contents and bases, and receivers'
+    ///   flows: see the functions that drop them
     ///
     /// The owners only dropped calls named go with them. `before` is the `shown` of the run of
     /// units `tu` was gathered in, if it was in one.
@@ -1008,6 +1028,7 @@ impl Gather {
         self.drop_decl_repeats(ui, tu, before);
         self.drop_flow_repeats(ui, tu, before);
         self.drop_method_repeats(ui, tu, before);
+        self.drop_class_repeats(ui, tu, before);
         self.drop_receiver_repeats(ui, tu, before);
     }
 
@@ -1073,6 +1094,51 @@ impl Gather {
             |_, _| true,
             |u| tus.get(u - first).map(|t| &t.poly.methods),
             |hash, u| note_shown((shown, before), METHODS, (ui, hash), (u, hash)),
+        );
+    }
+
+    /// [`Self::drop_repeats`] of what `poly` says of each class, read as the methods are: what it
+    /// holds joined over the production units, the rest the last such unit's value.
+    fn drop_class_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
+        let (tus, first) = (&self.tus, self.first);
+        let (group, shown) = (self.groups.get(ui).copied(), &mut self.shown);
+        let at = (ui, group);
+        let kept = |u: usize| tus.get(u - first).map(|t| &t.poly);
+        let mut placed = |list: u8, hash: u64, u: usize| {
+            note_shown((&mut *shown, &mut *before), list, (ui, hash), (u, hash));
+        };
+        drop_entry_repeats(
+            &mut tu.poly.contains,
+            at,
+            &mut self.seen_contains,
+            |_, _| true,
+            |u| kept(u).map(|p| &p.contains),
+            |hash, u| placed(CONTAINS, hash, u),
+        );
+        let (bases, virtual_bases, specs) = tu.poly.classes_mut();
+        drop_entry_repeats(
+            bases,
+            at,
+            &mut self.seen_bases,
+            |_, _| true,
+            |u| kept(u).map(|p| p.classes().0),
+            |hash, u| placed(BASES, hash, u),
+        );
+        drop_entry_repeats(
+            virtual_bases,
+            at,
+            &mut self.seen_virtual_bases,
+            |_, _| true,
+            |u| kept(u).map(|p| p.classes().1),
+            |hash, u| placed(VIRTUAL_BASES, hash, u),
+        );
+        drop_entry_repeats(
+            specs,
+            at,
+            &mut self.seen_specs,
+            |_, _| true,
+            |u| kept(u).map(|p| p.classes().2),
+            |hash, u| placed(SPECS, hash, u),
         );
     }
 
@@ -1439,6 +1505,22 @@ mod tests {
         tu.poly.methods.insert(usr.into(), m);
     }
 
+    /// Shows in `tu` class `usr`: what it holds, its base, a virtual one, and its template.
+    fn class(tu: &mut Tu, usr: &str, base: &str) {
+        (tu.poly.contains).insert(usr.into(), [base.to_string()].into());
+        let (bases, virtual_bases, specs) = tu.poly.classes_mut();
+        bases.insert(usr.into(), vec![base.into()]);
+        virtual_bases.insert(usr.into(), vec![base.into()]);
+        specs.insert(usr.into(), base.into());
+    }
+
+    /// How many classes `tu` keeps in each map of them.
+    fn classes(tu: &Tu) -> [usize; 4] {
+        let (bases, virtual_bases, specs) = tu.poly.classes();
+        let contains = tu.poly.contains.len();
+        [contains, bases.len(), virtual_bases.len(), specs.len()]
+    }
+
     /// Shows in `tu` a flow of receivers' classes, twice, and one bound by a call in `caller`.
     fn receivers(tu: &mut Tu, caller: &str) {
         let flow = |m: &str| serde_json::json!([{ "Param": [m, 0] }, { "Concrete": "c:@S@V" }]);
@@ -1448,12 +1530,13 @@ mod tests {
         (tu.poly.bindings).insert(caller.into(), bound.expect("bindings"));
     }
 
-    /// What a header shows in each unit: declarations, a flow of slots, a virtual method and the
-    /// receivers' flows.
+    /// What a header shows in each unit: declarations, a flow of slots, a virtual method, a class
+    /// and the receivers' flows.
     fn show_header(tu: &mut Tu) {
         tu.tests_api.decls = vec![decl("c:@F@in", None), decl("c:@F@out", Some("default"))];
         tu.indirect.flows = vec![flow("p:c:@F@q#0", slot("v:c:@g"))];
         method(tu, "c:@S@V@F@m#", "c:@S@V");
+        class(tu, "c:@S@V", "c:@S@B");
         receivers(tu, "c:@F@q#");
     }
 
@@ -1630,6 +1713,8 @@ mod tests {
         };
         assert_eq!([0, 1, 2].map(shown), [[2, 1, 1, 1, 1], [1; 5], [0; 5]]);
         assert_eq!([3, 4, 5].map(shown), [[1; 5], [1; 5], [0; 5]]);
+        let kept = [1, 1, 0, 1, 1, 0].map(|n| [n; 4]);
+        assert_eq!(p.tus.iter().map(classes).collect::<Vec<_>>(), kept);
         assert_eq!(p.report.errors.len(), ERRORS_KEPT);
     }
 
@@ -1681,8 +1766,12 @@ mod tests {
             }
             same_in_runs(&tus, &[0; 3], &[]);
             let mut g = new(3, &[0; 3], &[]);
-            tus.into_iter().for_each(|tu| g.add(tu));
+            tus.iter().for_each(|tu| g.add(tu.clone()));
             assert_eq!(facts(g), [[1; 5], [1; 5], [0; 5]]);
+            let mut g = new(3, &[0; 3], &[]);
+            tus.into_iter().for_each(|tu| g.add(tu));
+            let kept: Vec<_> = g.into_parts().tus.iter().map(classes).collect();
+            assert_eq!(kept, [[1; 4], [1; 4], [0; 4]]);
         }
     }
 
@@ -1749,6 +1838,7 @@ mod tests {
             tu.indirect.flows = kept.clone();
             tu.indirect.flows.push(flow("v:z", slot("v:y")));
             method(tu, "c:@m", class);
+            self::class(tu, "c:@S@C", class);
         }
         let mut g = new(4, &[0; 4], &[]);
         tus.into_iter().for_each(|tu| g.add(tu));
@@ -1758,6 +1848,8 @@ mod tests {
         // the last unit's value of a method counts: no repeat is dropped once two differ
         let methods: Vec<usize> = tus.iter().map(|t| t.poly.methods.len()).collect();
         assert_eq!(methods, [1, 0, 1, 1]);
+        let kept: Vec<_> = tus.iter().map(classes).collect();
+        assert_eq!(kept, [[1; 4], [0; 4], [1; 4], [1; 4]]);
     }
 
     #[test]

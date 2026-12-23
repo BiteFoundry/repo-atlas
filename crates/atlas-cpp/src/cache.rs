@@ -45,9 +45,13 @@ pub const VARIANTS: usize = 16;
 /// character no path has.
 const ROOT: &str = "\u{1}R";
 const BUILD: &str = "\u{1}B";
-/// What a thread keeps of a buffer larger than [`BUF_MAX`] between two results.
+/// What a worker process keeps of a reply's buffer larger than [`BUF_MAX`] between two results.
 const BUF_KEPT: usize = 4 * 1024 * 1024;
 const BUF_MAX: usize = 16 * 1024 * 1024;
+/// How large a [`Session`]'s buffers may stay between two results, and what is kept of a larger
+/// one: a frame or a list, and a result. As many wait as threads read the cache at once.
+const FRAME_BUF: (usize, usize) = (1024 * 1024, 512 * 1024);
+const RESULT_BUF: (usize, usize) = (4 * 1024 * 1024, 2 * 1024 * 1024);
 
 /// The first 16 bytes of the SHA-256 of a file's content (what `atlas_model::hash::file_hash`
 /// writes in hex).
@@ -129,8 +133,14 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 /// Empties `buf` for its next use, keeping no more than 4 MiB of a large one.
 pub(crate) fn trim(buf: &mut Vec<u8>) {
     buf.clear();
-    if buf.capacity() > BUF_MAX {
-        buf.shrink_to(BUF_KEPT);
+    cap(buf, (BUF_MAX, BUF_KEPT));
+}
+
+/// Empties `buf` and keeps `kept` bytes of it when it is larger than `max`.
+fn cap(buf: &mut Vec<u8>, (max, kept): (usize, usize)) {
+    if buf.capacity() > max {
+        buf.clear();
+        buf.shrink_to(kept);
     }
 }
 
@@ -283,6 +293,15 @@ fn streamed_file_hash(path: &Path) -> io::Result<String> {
     Ok(atlas_model::hash::file_hash_digest(&streamed_digest(path)?))
 }
 
+/// Whether one of the eight bytes of `word` is 1.
+#[inline]
+fn has_byte_01(word: u64) -> bool {
+    const ONES: u64 = u64::MAX / 0xff;
+    // a byte that was 1 is 0 now, and the only one whose high bit the subtraction newly sets
+    let x = word ^ ONES;
+    x.wrapping_sub(ONES) & !x & (ONES << 7) != 0
+}
+
 /// Whether `text` has `part` in it. Most texts of a result (names, mangled symbols) are told apart
 /// by the first byte of a path, without setting up a search.
 fn holds(text: &str, part: &str) -> bool {
@@ -325,10 +344,18 @@ impl Placeholders {
         // blocks take a few instructions each, where a search first sets up for a long text
         let any = |block: &[u8; 16]| block.iter().fold(false, |any, &b| any | (b == 1));
         let bytes = s.as_bytes();
-        match bytes.last_chunk() {
-            Some(last) => bytes.as_chunks().0.iter().any(any) || any(last),
-            None => bytes.contains(&1),
+        if let Some(last) = bytes.last_chunk() {
+            return bytes.as_chunks().0.iter().any(any) || any(last);
         }
+        // a shorter one is its first and its last bytes, which may overlap
+        if let (Some(&a), Some(&b)) = (bytes.first_chunk(), bytes.last_chunk()) {
+            return has_byte_01(u64::from_le_bytes(a)) || has_byte_01(u64::from_le_bytes(b));
+        }
+        if let (Some(&a), Some(&b)) = (bytes.first_chunk(), bytes.last_chunk()) {
+            let (a, b) = (u32::from_le_bytes(a), u32::from_le_bytes(b));
+            return has_byte_01(u64::from(a) << 32 | u64::from(b));
+        }
+        bytes.contains(&1)
     }
 
     /// Appends `s` with the build folder and the checkout written as placeholders (the build
@@ -672,11 +699,10 @@ impl Session<'_> {
         let last = free().pop();
         let mut bufs = last.unwrap_or_default();
         let out = f(&mut bufs);
-        for buf in [&mut bufs.packed, &mut bufs.list, &mut bufs.result] {
-            if buf.capacity() > BUF_MAX {
-                trim(buf);
-            }
-        }
+        cap(&mut bufs.packed, FRAME_BUF);
+        cap(&mut bufs.list, FRAME_BUF);
+        cap(&mut bufs.result, RESULT_BUF);
+        cap(&mut bufs.encoded, RESULT_BUF);
         free().push(bufs);
         out
     }
@@ -874,6 +900,8 @@ impl Session<'_> {
             }
             let (packed, raw) = (&mut bufs.packed, &mut bufs.result);
             let bytes = payload(&mut file, place.skip, place.frame, packed, raw)?;
+            // only storing a result parsed here uses it
+            bufs.encoded = Vec::new();
             crate::worker::decode(bytes, &self.places).ok()
         })
     }
@@ -1031,7 +1059,8 @@ impl Session<'_> {
 pub type Done<'a> = &'a mut dyn FnMut(usize, Tu);
 
 /// Hands results that come in any order on to `take` in the units' order (17-12): one that
-/// comes before those ahead of it waits, shrunk ([`Tu::shrink`]) by the thread that made it.
+/// comes before those ahead of it waits; one just parsed was shrunk ([`Tu::shrink`]) by the thread
+/// that made it.
 /// With [`Self::in_runs`], each contiguous run of units advances its own front so parallel gather
 /// threads do not wait on earlier runs.
 pub struct InOrder<'a> {
@@ -1626,6 +1655,39 @@ mod tests {
         assert_eq!(s.generic("/tmp/wt-a/x.h"), "\u{1}R/x.h");
         assert_eq!(s.concrete("\u{1}R/a.h"), Path::new("/tmp/wt-a/a.h"));
         assert!(matches!(s.concrete("/elsewhere/a.h"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_placeholder_is_found_at_any_place_of_a_text_of_any_length() {
+        // bytes next to 1, and those a borrow between the bytes of a word could take for it
+        for fill in ["\0", "\u{2}", "a", "\u{81}", "\u{101}"] {
+            for n in 0..40 {
+                let text = fill.repeat(n);
+                assert!(!Placeholders::has_placeholder(&text), "{text:?}");
+                for (at, _) in text.char_indices() {
+                    let text = format!("{}\u{1}{}", &text[..at], &text[at..]);
+                    assert!(Placeholders::has_placeholder(&text), "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sessions_large_buffers_are_cut_between_results() {
+        let c = Cache::new(PathBuf::from("/nowhere"), String::new());
+        let s = scope("/tmp/wt-a");
+        let s = c.session(&s, None);
+        let sizes = |b: &mut Bufs| [&b.packed, &b.list, &b.result].map(Vec::capacity);
+        s.with_bufs(|b| {
+            for buf in [&mut b.packed, &mut b.list, &mut b.result] {
+                sized(buf, 8 << 20);
+            }
+        });
+        let [packed, list, result] = s.with_bufs(|b| sizes(b));
+        assert!(packed <= FRAME_BUF.0 && list <= FRAME_BUF.0 && result <= RESULT_BUF.0);
+        // one within the limit keeps its bytes
+        s.with_bufs(|b| sized(&mut b.result, 3 << 20).fill(7));
+        assert_eq!(s.with_bufs(|b| b.result.len()), 3 << 20);
     }
 
     /// The rewriting in one pass gives what replacing the build folder, then the checkout gave.
