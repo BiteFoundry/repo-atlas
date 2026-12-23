@@ -622,14 +622,7 @@ impl Inputs {
         // the units only tests compile, parsed without IR (C-1)
         let skip_ir = project.ir_skip_units(targets, &unit_owners);
         // the results are gathered between the parses: "gather" is the time that took, and
-        // "parse" the rest of this step. M3-D: a large build gathers runs of units on threads of
-        // their own as they come, merged in order when the parses end; under `--max-rss` one run
-        // does, as each holds a table of the shared headers' definitions
-        let runs = if units.len() >= RUN_UNITS && self.max_rss.is_none() {
-            jobs.min(4)
-        } else {
-            1
-        };
+        // "parse" the rest of this step
         let mut session = cache.map(|c| c.session(scope, cmake_build.as_deref()));
         if let Some(s) = session.as_mut() {
             s.collect_coverage = self.collect_coverage;
@@ -637,7 +630,7 @@ impl Inputs {
         }
         let coverage_root = self.collect_coverage.then(|| scope.root.clone());
         let parse = |take: cache::Done<'_>| {
-            let mut order = cache::InOrder::in_runs(runs, units.len(), take);
+            let mut order = cache::InOrder::in_runs(GATHER_RUNS, units.len(), take);
             order.collect_coverage = self.collect_coverage;
             let out = Out::InOrder(&mut order);
             cache::parse_cached_with_plan(
@@ -652,7 +645,7 @@ impl Inputs {
                 out,
             )
         };
-        let (gathered, worker_rss, gather_time) = if runs > 1 {
+        let (gathered, worker_rss, gather_time) = if GATHER_RUNS > 1 {
             let new = || {
                 Gather::new(
                     unit_owners.clone(),
@@ -661,7 +654,7 @@ impl Inputs {
                 )
                 .with_coverage(coverage_root.clone())
             };
-            gather::in_runs(runs, units.len(), new, parse)?
+            gather::in_runs(GATHER_RUNS, units.len(), new, parse)?
         } else {
             gather::one_run(
                 Gather::new(unit_owners, groups, multi_variant_files).with_coverage(coverage_root),
@@ -740,8 +733,10 @@ fn group_shards(groups: &[usize], n: usize) -> Vec<usize> {
     shard
 }
 
-/// The units from which a build with several jobs gathers runs of units beside each other (M3-D).
-const RUN_UNITS: usize = 32;
+/// The runs of units a build gathers beside each other (M3-D), whatever `--jobs` is. One: the cache
+/// is read on threads of its own either way, and each further run holds its own copy of the shared
+/// headers' definitions and lookups (four took 536 MiB more on RocksDB's 377 units).
+const GATHER_RUNS: usize = 1;
 
 /// The targets compiling each unit variant: its group, numbered as they first come (C-1).
 fn groups_of(unit_owners: &[Vec<usize>]) -> Vec<usize> {

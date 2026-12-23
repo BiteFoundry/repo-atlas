@@ -144,7 +144,7 @@ fn a_header_near_no_sources_uses_its_top_folder() {
         refs: Vec::new(),
         clean_sem_hashes: Default::default(),
         all_sem_hashes: Default::default(),
-        external_at: BTreeMap::new(),
+        external_at: Default::default(),
         has_clean: true,
     }];
     let scope = Scope {
@@ -230,7 +230,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             refs: Vec::new(),
             clean_sem_hashes: Default::default(),
             all_sem_hashes: Default::default(),
-            external_at: BTreeMap::new(),
+            external_at: Default::default(),
             has_clean: true,
         },
         // Multi-variant primary source listed under both `prod_a` and `prod_b`: follows unit.
@@ -243,7 +243,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             refs: Vec::new(),
             clean_sem_hashes: Default::default(),
             all_sem_hashes: Default::default(),
-            external_at: BTreeMap::new(),
+            external_at: Default::default(),
             has_clean: true,
         },
         Merged {
@@ -255,7 +255,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             refs: Vec::new(),
             clean_sem_hashes: Default::default(),
             all_sem_hashes: Default::default(),
-            external_at: BTreeMap::new(),
+            external_at: Default::default(),
             has_clean: true,
         },
     ];
@@ -319,7 +319,7 @@ fn a_header_goes_to_the_nearest_target_by_name_then_index() {
             refs: Vec::new(),
             clean_sem_hashes: Default::default(),
             all_sem_hashes: Default::default(),
-            external_at: BTreeMap::new(),
+            external_at: Default::default(),
             has_clean: true,
         })
         .collect();

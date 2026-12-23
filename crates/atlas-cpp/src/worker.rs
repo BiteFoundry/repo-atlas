@@ -623,11 +623,20 @@ macro_rules! restore_de {
     )*};
 }
 
+/// Values with no string in them: read by the visitor itself.
+macro_rules! forward_de {
+    ($($f:ident($($arg:ident: $t:ty),*)),* $(,)?) => {$(
+        #[inline]
+        fn $f<V: Visitor<'de>>(self, $($arg: $t,)* visitor: V) -> Result<V::Value, D::Error> {
+            self.inner.$f($($arg,)* visitor)
+        }
+    )*};
+}
+
 impl<'de, D: Deserializer<'de>> Deserializer<'de> for PathRestoreDeserializer<'_, D> {
     type Error = D::Error;
 
-    restore_de!(
-        deserialize_any(),
+    forward_de!(
         deserialize_bool(),
         deserialize_i8(),
         deserialize_i16(),
@@ -642,13 +651,17 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for PathRestoreDeserializer<'_
         deserialize_f32(),
         deserialize_f64(),
         deserialize_char(),
-        deserialize_str(),
-        deserialize_string(),
         deserialize_bytes(),
         deserialize_byte_buf(),
-        deserialize_option(),
         deserialize_unit(),
         deserialize_unit_struct(name: &'static str),
+    );
+
+    restore_de!(
+        deserialize_any(),
+        deserialize_str(),
+        deserialize_string(),
+        deserialize_option(),
         deserialize_newtype_struct(name: &'static str),
         deserialize_seq(),
         deserialize_tuple(len: usize),
@@ -929,7 +942,7 @@ pub(crate) struct Ran {
     pub(crate) stored: usize,
 }
 
-/// How many cached hits (and queued cache writes) stay ahead of the front, with `jobs` workers.
+/// How many cache writes may be queued, with `jobs` workers.
 fn window(jobs: usize) -> usize {
     (jobs * 2).max(4)
 }
@@ -985,8 +998,9 @@ pub(crate) fn run(
         collect_coverage: matches!(&out, Out::InOrder(order) if order.collect_coverage),
         run_size,
         runs,
+        // each loader's result, and two that wait
         hit_window: if need_tu {
-            window(jobs.min(8)).div_ceil(runs).max(4)
+            (jobs.min(8) + 2).div_ceil(runs)
         } else {
             usize::MAX
         },
@@ -1351,11 +1365,8 @@ fn load_hits(c: &Ctx, hits: &[usize], next: &AtomicUsize, tx: &Sender<(usize, Re
             c.push(std::iter::once(i), None);
             continue;
         };
-        let reply = if c.need_tu {
-            reply.shrunk(c.collect_coverage)
-        } else {
-            reply
-        };
+        // not shrunk: postcard gives the lists' lengths, and the definitions, the one list long
+        // enough to grow past its items, are let go of as soon as they are gathered
         // the receiver lives until every thread has ended
         let _ = tx.send((i, reply, Src::Cache));
     }

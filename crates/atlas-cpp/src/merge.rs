@@ -2,7 +2,7 @@ use crate::gather::{Gather, OneOrMany, Witnesses, add_group, has_group, or_bits,
 use crate::parse;
 use crate::parse::{At, Call, Def, ImplicitDtor, TemplateBinding};
 use atlas_model::fx::FxHashMap;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// The units of a function that showed one of its places: all of its units, or those whose bits
 /// (by unit index) are set.
@@ -18,6 +18,51 @@ impl SeenUnits {
         match self {
             Self::All => units.iter().any(|&u| f(u)),
             Self::Subset(bits) => units.iter().any(|&u| has_group(bits, u) && f(u)),
+        }
+    }
+}
+
+/// The places of a function's calls outside, sorted, each once, with the units that show it. A list,
+/// as most functions have few: a map's smallest node has room for eleven.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OutsideAt(Vec<(At, SeenUnits)>);
+
+impl OutsideAt {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&At, &SeenUnits)> {
+        self.0.iter().map(|(at, seen)| (at, seen))
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &SeenUnits> {
+        self.iter().map(|(_, seen)| seen)
+    }
+
+    pub(crate) fn get(&self, at: &At) -> Option<&SeenUnits> {
+        let k = self.0.binary_search_by_key(at, |x| x.0).ok()?;
+        Some(&self.0[k].1)
+    }
+
+    /// Takes `more`, the places units after these show, sorted, each once: each place here is `met`
+    /// with what `more` has of it, if anything, and one not here comes as `new` makes it.
+    fn merge<T>(
+        &mut self,
+        more: impl IntoIterator<Item = (At, T)>,
+        met: impl Fn(&mut SeenUnits, Option<T>),
+        new: impl Fn(T) -> SeenUnits,
+    ) {
+        let mut more = more.into_iter().peekable();
+        let mut fresh = Vec::new();
+        for (at, seen) in &mut self.0 {
+            while let Some((before, x)) = more.next_if(|x| x.0 < *at) {
+                fresh.push((before, new(x)));
+            }
+            met(seen, more.next_if(|x| x.0 == *at).map(|x| x.1));
+        }
+        fresh.extend(more.map(|(at, x)| (at, new(x))));
+        if !fresh.is_empty() {
+            self.0.reserve_exact(fresh.len());
+            self.0.append(&mut fresh);
+            // two sorted runs, which a stable sort merges
+            self.0.sort_by_key(|x| x.0);
         }
     }
 }
@@ -83,7 +128,7 @@ pub(super) struct Merged {
     /// Distinct `sem_hash` values observed across all TUs (fallback when all defining TUs failed).
     pub(super) all_sem_hashes: SemHashes,
     /// place of each call to a function outside → the units that show it
-    pub(super) external_at: BTreeMap<At, SeenUnits>,
+    pub(super) external_at: OutsideAt,
     /// one of `units` parsed clean
     pub(super) has_clean: bool,
 }
@@ -271,9 +316,11 @@ impl Gather {
             refs: Vec::new(),
             clean_sem_hashes: SemHashes::default(),
             all_sem_hashes: SemHashes::default(),
-            external_at: (external_at.into_iter())
-                .map(|at| (at, SeenUnits::All))
-                .collect(),
+            external_at: OutsideAt(
+                (external_at.into_iter())
+                    .map(|at| (at, SeenUnits::All))
+                    .collect(),
+            ),
             has_clean,
         };
         m.merge_refs(refs, sem_hash, has_clean);
@@ -565,39 +612,40 @@ impl Merged {
     /// Unit `ui`'s places of calls outside, `incoming` (sorted, each once), before `ui` joins
     /// `units`: a place every unit so far showed and `ui` does not is no longer all of them.
     fn merge_external(&mut self, incoming: &[At], ui: usize) {
-        let mut k = 0;
-        for (at, seen) in self.external_at.iter_mut() {
-            while incoming.get(k).is_some_and(|x| x < at) {
-                k += 1;
-            }
-            if *seen == SeenUnits::All && incoming.get(k) != Some(at) {
-                *seen = SeenUnits::Subset(bits_of(&self.units));
-            }
-        }
-        for &at in incoming {
-            let seen = (self.external_at.entry(at)).or_insert(SeenUnits::Subset(Vec::new()));
-            if let SeenUnits::Subset(bits) = seen {
-                add_group(bits, ui);
-            }
-        }
+        let units = &self.units;
+        self.external_at.merge(
+            incoming.iter().map(|&at| (at, ())),
+            |here, shown| match (here, shown) {
+                (SeenUnits::All, Some(())) | (SeenUnits::Subset(_), None) => {}
+                (here @ SeenUnits::All, None) => *here = SeenUnits::Subset(bits_of(units)),
+                (SeenUnits::Subset(bits), Some(())) => add_group(bits, ui),
+            },
+            |()| SeenUnits::Subset(bits_of(&[ui])),
+        );
     }
 
     /// Takes `r`, the places of calls outside that the units after these show, `r_units`, before
     /// they join `units`: a place all of both show stays all of them.
-    fn merge_external_run(&mut self, r: BTreeMap<At, SeenUnits>, r_units: &[usize]) {
-        for (at, seen) in self.external_at.iter_mut() {
-            if *seen == SeenUnits::All && r.get(at) != Some(&SeenUnits::All) {
-                *seen = SeenUnits::Subset(bits_of(&self.units));
-            }
-        }
-        for (at, seen) in r {
-            let here = (self.external_at.entry(at)).or_insert(SeenUnits::Subset(Vec::new()));
-            match (here, seen) {
-                (SeenUnits::All, _) => {}
-                (SeenUnits::Subset(bits), SeenUnits::All) => or_bits(bits, &bits_of(r_units)),
-                (SeenUnits::Subset(bits), SeenUnits::Subset(more)) => or_bits(bits, &more),
-            }
-        }
+    fn merge_external_run(&mut self, r: OutsideAt, r_units: &[usize]) {
+        let bits = |seen: SeenUnits, units: &[usize]| match seen {
+            SeenUnits::All => bits_of(units),
+            SeenUnits::Subset(bits) => bits,
+        };
+        let units = &self.units;
+        self.external_at.merge(
+            r.0,
+            |here, seen| {
+                if *here == SeenUnits::All && seen == Some(SeenUnits::All) {
+                    return;
+                }
+                let mut all = bits(std::mem::replace(here, SeenUnits::All), units);
+                if let Some(seen) = seen {
+                    or_bits(&mut all, &bits(seen, r_units));
+                }
+                *here = SeenUnits::Subset(all);
+            },
+            |seen| SeenUnits::Subset(bits(seen, r_units)),
+        );
     }
 
     fn merge_refs(
