@@ -11,6 +11,7 @@ use serde::de::{
 use serde::ser::{self, Serializer};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{BufRead, Read, Write};
@@ -283,7 +284,49 @@ pub(crate) fn encode<T: Serialize + ?Sized>(
     places: &Placeholders,
     buf: Vec<u8>,
 ) -> postcard::Result<Vec<u8>> {
-    postcard::to_extend(&Rewritten { value, places }, buf)
+    postcard::serialize_with_flavor(&Rewritten { value, places }, Append(buf))
+}
+
+/// postcard's output after what a `Vec` has: a string is copied whole, where `to_extend` takes
+/// any [`Extend`] a byte at a time.
+struct Append(Vec<u8>);
+
+impl postcard::ser_flavors::Flavor for Append {
+    type Output = Vec<u8>;
+
+    #[inline]
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.0.push(byte);
+        Ok(())
+    }
+
+    #[inline]
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        match bytes {
+            // most numbers and lengths
+            [byte] => self.0.push(*byte),
+            _ => self.0.extend_from_slice(bytes),
+        }
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<Vec<u8>> {
+        Ok(self.0)
+    }
+}
+
+thread_local! {
+    /// The text a path is rewritten in, kept for the next ([`rewritten`]).
+    static TEXT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// `f` given what `write` writes: a string made of it is allocated once, at its size.
+fn rewritten<T>(write: impl FnOnce(&mut String), f: impl FnOnce(&str) -> T) -> T {
+    TEXT.with_borrow_mut(|text| {
+        text.clear();
+        write(text);
+        f(text)
+    })
 }
 
 /// What [`encode`] wrote, with the placeholders back in this checkout ([`PathRestoreDeserializer`]).
@@ -406,7 +449,11 @@ impl<'p, S: Serializer> Serializer for PathRewriteSerializer<'p, S> {
     }
 
     fn serialize_str(self, v: &str) -> Result<S::Ok, S::Error> {
-        self.inner.serialize_str(&self.places.generic(v))
+        if !self.places.has_path(v) {
+            return self.inner.serialize_str(v);
+        }
+        let write = |text: &mut String| self.places.push_generic(v, text);
+        rewritten(write, |v| self.inner.serialize_str(v))
     }
 
     fn serialize_none(self) -> Result<S::Ok, S::Error> {
@@ -654,25 +701,27 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restore<'_, V> {
     );
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<V::Value, E> {
-        match self.places.concrete(v) {
-            Cow::Borrowed(v) => self.inner.visit_str(v),
-            Cow::Owned(v) => self.inner.visit_string(v),
+        if !Placeholders::has_placeholder(v) {
+            return self.inner.visit_str(v);
         }
+        let write = |text: &mut String| self.places.push_concrete(v, text);
+        rewritten(write, |v| self.inner.visit_str(v))
     }
 
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<V::Value, E> {
-        match self.places.concrete(v) {
-            Cow::Borrowed(v) => self.inner.visit_borrowed_str(v),
-            Cow::Owned(v) => self.inner.visit_string(v),
+        if Placeholders::has_placeholder(v) {
+            self.visit_str(v)
+        } else {
+            self.inner.visit_borrowed_str(v)
         }
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<V::Value, E> {
-        let restored = match self.places.concrete(&v) {
-            Cow::Borrowed(_) => None,
-            Cow::Owned(r) => Some(r),
-        };
-        self.inner.visit_string(restored.unwrap_or(v))
+        if Placeholders::has_placeholder(&v) {
+            self.visit_str(&v)
+        } else {
+            self.inner.visit_string(v)
+        }
     }
 
     fn visit_none<E: de::Error>(self) -> Result<V::Value, E> {
@@ -1568,13 +1617,13 @@ fn read_all(stdout: &mut impl Read, buf: &mut [u8], unit: &Unit) -> anyhow::Resu
     }
 }
 
-/// `[u32 len][len bytes]` of a worker process's output, read as they come rather than `len` set
-/// aside first: a length that is not one ends with the output, cut short.
+/// `[u32 len][len bytes]` of a worker process's output. No more than 16 MiB are set aside before
+/// they come: a length that is not one ends with the output, cut short.
 fn read_block(stdout: &mut impl Read, unit: &Unit) -> anyhow::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     read_all(stdout, &mut len, unit)?;
     let len = u32::from_le_bytes(len);
-    let mut block = Vec::new();
+    let mut block = Vec::with_capacity((len as usize).min(16 * 1024 * 1024));
     let read = stdout.by_ref().take(u64::from(len)).read_to_end(&mut block);
     read.context("파싱 프로세스 출력")?;
     if block.len() != len as usize {
