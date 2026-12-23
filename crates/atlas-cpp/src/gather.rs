@@ -1,8 +1,8 @@
 use crate::cli::FnRef;
 use crate::indirect::{Flow, Val};
 use crate::member_ptr::Fact;
-use crate::merge::{Firsts, MergedDef};
-use crate::parse::{Call, Def, ImplicitDtor, Sites, TemplateBinding, Tu};
+use crate::merge::{Firsts, extend_unique};
+use crate::parse::{Def, Sites, Tu};
 use crate::report::ERRORS_KEPT;
 use crate::tcl_bridge::RawWrapper;
 use crate::tests_api::Decl;
@@ -64,18 +64,24 @@ pub(super) struct Gather {
     /// definitions merged by (USR, file, line): one function seen by several units is one, and
     /// two programs' functions of the same name (each `main`) stay two
     pub(super) merged: Vec<Merged>,
-    /// USR → (file, start line, primary-file variant unit, merged index)
-    pub(super) by_key: FxHashMap<String, OneOrMany<DefEntry>>,
-    /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`), from a
-    /// function's second definition on. A header function read by hundreds of units brings its
-    /// calls from each; looking them up in the kept list was quadratic in a large C++ repository
-    pub(super) kept_calls: FxHashMap<(usize, parse::At), OneOrMany<usize>>,
-    /// (merged index, position) → kept implicit destructors there (indices into `implicit_dtors`)
-    pub(super) kept_dtors: FxHashMap<(usize, parse::At), OneOrMany<usize>>,
-    /// (merged index, position) → kept template bindings there (indices into `template_bindings`)
-    pub(super) kept_bindings: FxHashMap<(usize, parse::At), OneOrMany<usize>>,
-    /// virtual method → the methods it overrides directly
-    pub(super) bases: FxHashMap<String, Vec<String>>,
+    /// hash of a USR → the functions of it, or of another of that hash: (primary-file variant unit,
+    /// merged index)
+    pub(super) by_key: FxHashMap<u64, OneOrMany<(Option<u32>, u32)>>,
+    /// merged index → how its calls, implicit destructors and template bindings are looked up
+    /// (`merge_facts`)
+    pub(super) fact_flags: Vec<u8>,
+    /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`), of a
+    /// function with many out of order that a second unit defines. A header function read by
+    /// hundreds of units brings its calls from each; looking them up in the kept list was quadratic
+    /// in a large C++ repository
+    pub(super) kept_calls: Kept,
+    /// the same of the implicit destructors (indices into `implicit_dtors`)
+    pub(super) kept_dtors: Kept,
+    /// the same of the template bindings (indices into `template_bindings`)
+    pub(super) kept_bindings: Kept,
+    /// virtual method → the methods it overrides directly, and the groups of the units that declare
+    /// or define it
+    bases: FxHashMap<String, (Vec<String>, Vec<u64>)>,
     /// each unit's result without its definitions, virtual methods, error lines, unresolved
     /// places and what only parsing and the cache read, and without the facts that repeat
     /// earlier ones (`Gather::add`)
@@ -92,8 +98,6 @@ pub(super) struct Gather {
     /// implicit destructor (1) or template binding (2), once one of another group than the
     /// first showed it: a test unit may come first (`production_first`)
     pub(super) witnesses: Witnesses,
-    /// virtual method → the groups of the units that declare or define it
-    pub(super) base_groups: FxHashMap<String, Vec<u64>>,
     /// the facts kept so far that `Gather::add` drops repeats of
     seen_word_calls: Seen,
     seen_call_facts: Seen,
@@ -111,6 +115,8 @@ pub(super) struct Gather {
     seen_methods: SeenEntries,
     /// what the units so far say of each caller's bindings (`poly.bindings`)
     seen_bindings: SeenEntries,
+    /// what the units so far say of the classes each function makes (`poly.makers`)
+    seen_makers: SeenEntries,
     /// what the units so far say of each class: what it holds, its bases, the virtual ones, and
     /// the template it specializes
     seen_contains: SeenEntries,
@@ -123,11 +129,13 @@ pub(super) struct Gather {
     pub(super) drops: Drops,
     /// Deduplicated global repository non-call symbol table across all gathered TUs (C1).
     pub(super) ref_symbols: Vec<parse::RawRefSymbol>,
-    /// `symbol` (Clang USR or `macro:<file>:<line>:<name>`) -> index into `ref_symbols`.
-    ref_sym_by_key: atlas_model::fx::FxHashMap<String, u32>,
-    /// each merged definition's [`Firsts`]: what its `decl_site` and `access` need besides their
-    /// values for runs of units to merge (M3-D)
-    pub(super) firsts: Vec<Firsts>,
+    /// hash of a `symbol` (Clang USR or `macro:<file>:<line>:<name>`) -> indices into `ref_symbols`.
+    ref_sym_by_key: FxHashMap<u64, OneOrMany<u32>>,
+    /// merged index → its [`Firsts`], where it has any: what its `decl_site` and `access` need
+    /// besides their values for runs of units to merge (M3-D)
+    pub(super) firsts: FxHashMap<u32, Firsts>,
+    /// the CMake File API gives the targets ([`Gather::with_file_api`])
+    file_api: bool,
     /// the first unit's index: the units from there on are gathered here ([`Gather::starting_at`])
     first: usize,
 }
@@ -148,8 +156,8 @@ pub(super) struct Gathered {
     pub(super) ref_symbols: Vec<parse::RawRefSymbol>,
 }
 
-/// (file, start line, primary-file variant unit, merged index).
-type DefEntry = (String, u32, Option<usize>, usize);
+/// (merged index, position) → the kept facts there, indices into the function's list of them.
+pub(super) type Kept = FxHashMap<(u32, parse::At), OneOrMany<u32>>;
 
 /// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
 type Seen = FxHashMap<(Option<usize>, u64), OneOrMany<(usize, usize)>>;
@@ -181,6 +189,7 @@ const CONTAINS: u8 = 5;
 const BASES: u8 = 6;
 const VIRTUAL_BASES: u8 = 7;
 const SPECS: u8 = 8;
+const MAKERS: u8 = 9;
 
 /// Notes in `shown` that unit `ui`'s fact at `from` is the one kept at `to` (unit, place): itself,
 /// or one it repeats. `before` is the `shown` of the run of units `ui` was gathered in.
@@ -247,12 +256,7 @@ impl<T> std::ops::Deref for OneOrMany<T> {
 #[allow(dead_code, clippy::large_enum_variant)]
 enum DropItem {
     Def(Def),
-    Merged(
-        MergedDef,
-        Vec<Call>,
-        Vec<ImplicitDtor>,
-        Vec<TemplateBinding>,
-    ),
+    Merged(Merged),
 }
 
 /// Definitions merged into one kept before, freed on another thread so that the units' merge
@@ -277,14 +281,8 @@ impl Drops {
         self.push_item(DropItem::Def(d));
     }
 
-    pub(super) fn push_merged(
-        &mut self,
-        d: MergedDef,
-        calls: Vec<Call>,
-        dtors: Vec<ImplicitDtor>,
-        bindings: Vec<TemplateBinding>,
-    ) {
-        self.push_item(DropItem::Merged(d, calls, dtors, bindings));
+    pub(super) fn push_merged(&mut self, m: Merged) {
+        self.push_item(DropItem::Merged(m));
     }
 
     fn push_item(&mut self, item: DropItem) {
@@ -339,6 +337,15 @@ pub(crate) fn has_group(bits: &[u64], g: usize) -> bool {
     bits.get(g / 64).is_some_and(|w| w >> (g % 64) & 1 == 1)
 }
 
+/// The members of bit set `bits`, in order.
+fn members(bits: &[u64]) -> impl Iterator<Item = usize> {
+    bits.iter().enumerate().flat_map(|(w, &word)| {
+        std::iter::successors(Some(word), |b| (*b != 0).then(|| b & (b - 1)))
+            .take_while(|&b| b != 0)
+            .map(move |b| w * 64 + b.trailing_zeros() as usize)
+    })
+}
+
 /// The groups of bit set `more` in bit set `bits`.
 pub(crate) fn or_bits(bits: &mut Vec<u64>, more: &[u64]) {
     if bits.len() < more.len() {
@@ -365,7 +372,7 @@ pub(super) fn witness(
 }
 
 /// A hash of `x` that finds the facts it may equal (the same in every run).
-fn hash_of(x: &impl std::hash::Hash) -> u64 {
+pub(super) fn hash_of(x: &impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
     let mut h = atlas_model::fx::FxHasher::default();
     x.hash(&mut h);
@@ -474,6 +481,10 @@ fn drop_entry_repeats<'a, V: PartialEq + 'a>(
 /// Drops the `owners` none of `ids`, all the indices into them, names (the owners of dropped
 /// repeats), and renumbers `ids`.
 fn drop_unused_owners(owners: &mut Vec<FnRef>, ids: Vec<&mut u32>) {
+    if ids.is_empty() {
+        *owners = Vec::new();
+        return;
+    }
     let mut to = vec![None; owners.len()];
     for id in &ids {
         to[**id as usize] = Some(0);
@@ -520,12 +531,18 @@ fn may_be_tests(merged: &[Merged], tus: &[Tu]) -> Vec<bool> {
 /// the first that is surely none, else to each. Production's steps skip the test units, and would
 /// miss what production units show too. A flow into a field that holds a member pointer of a row
 /// goes back to each unit: `member_ptr` reads it by the rows a unit's tests or production give.
-/// The steps that read these lists do not depend on the place in the list.
-fn give_back(shown: &Shown, merged: &[Merged], tus: &mut [Tu]) {
+/// The steps that read these lists do not depend on the place in the list. With the File API
+/// (`file_api`) a unit is a test by its targets, as the others of its group are: only those flows
+/// go back.
+fn give_back(shown: &Shown, file_api: bool, merged: &[Merged], tus: &mut [Tu]) {
     if shown.is_empty() {
         return;
     }
-    let tests = may_be_tests(merged, tus);
+    let tests = if file_api {
+        vec![false; tus.len()]
+    } else {
+        may_be_tests(merged, tus)
+    };
     let rows: HashSet<String> = (tus.iter().flat_map(|t| &t.member_ptr))
         .filter_map(|f| match f {
             Fact::Row { handlers, .. } => Some(handlers),
@@ -538,25 +555,26 @@ fn give_back(shown: &Shown, merged: &[Merged], tus: &mut [Tu]) {
         let Some(bits) = shown.get(&(list, u, place)).filter(|_| each || tests[u]) else {
             return Vec::new();
         };
-        let all = || (0..tests.len()).filter(|&x| has_group(bits, x));
-        match all().find(|&x| !each && !tests[x]) {
+        match members(bits).find(|&x| !each && !tests[x]) {
             Some(x) => vec![x],
-            None => all().collect(),
+            None => members(bits).collect(),
         }
     };
     for u in (0..tus.len()).filter(|&u| tests[u] || !rows.is_empty()) {
         let (mut decls, mut flows, mut poly_flows) = (Vec::new(), Vec::new(), Vec::new());
-        for (d, k) in tus[u].tests_api.decls.iter().zip(0..) {
-            let to = takers(DECLS, u, k, false).into_iter();
-            decls.extend(to.map(|x| (x, d.clone())));
-        }
         for (f, k) in tus[u].indirect.flows.iter().zip(0..) {
             let to = takers(FLOWS, u, k, rows.contains(&f.to)).into_iter();
             flows.extend(to.map(|x| (x, f.clone())));
         }
-        for (f, k) in tus[u].poly.flows.iter().zip(0..) {
-            let to = takers(POLY_FLOWS, u, k, false).into_iter();
-            poly_flows.extend(to.map(|x| (x, f.clone())));
+        if tests[u] {
+            for (d, k) in tus[u].tests_api.decls.iter().zip(0..) {
+                let to = takers(DECLS, u, k, false).into_iter();
+                decls.extend(to.map(|x| (x, d.clone())));
+            }
+            for (f, k) in tus[u].poly.flows.iter().zip(0..) {
+                let to = takers(POLY_FLOWS, u, k, false).into_iter();
+                poly_flows.extend(to.map(|x| (x, f.clone())));
+            }
         }
         for (x, d) in decls {
             tus[x].tests_api.decls.push(d);
@@ -570,6 +588,7 @@ fn give_back(shown: &Shown, merged: &[Merged], tus: &mut [Tu]) {
         if tests[u] {
             give_back_entries(tus, (METHODS, u), &takers, |t| &mut t.poly.methods);
             give_back_entries(tus, (BINDINGS, u), &takers, |t| &mut t.poly.bindings);
+            give_back_entries(tus, (MAKERS, u), &takers, |t| &mut t.poly.makers);
             give_back_entries(tus, (CONTAINS, u), &takers, |t| &mut t.poly.contains);
             give_back_entries(tus, (BASES, u), &takers, |t| t.poly.classes_mut().0);
             give_back_entries(tus, (VIRTUAL_BASES, u), &takers, |t| t.poly.classes_mut().1);
@@ -592,28 +611,6 @@ fn give_back_entries<V: Clone>(
     }
     for (x, usr, v) in given {
         of(&mut tus[x]).insert(usr, v);
-    }
-}
-
-/// Adds `overrides` to the methods `usr` overrides directly, each once.
-fn add_bases(bases: &mut FxHashMap<String, Vec<String>>, usr: &str, overrides: &[String]) {
-    if overrides.is_empty() {
-        return;
-    }
-    let add = |e: &mut Vec<String>| {
-        for b in overrides {
-            if !e.contains(b) {
-                e.push(b.clone());
-            }
-        }
-    };
-    match bases.get_mut(usr) {
-        Some(e) => add(e),
-        None => {
-            let mut e = Vec::new();
-            add(&mut e);
-            bases.insert(usr.to_string(), e);
-        }
     }
 }
 
@@ -659,10 +656,8 @@ pub(super) fn one_run<T>(
 
 /// [`one_run`] of `n` units in `k` runs of consecutive units (M3-D): each run is gathered on a
 /// thread of its own as its units come, at most one waiting, while the next ones are parsed, and
-/// the runs are merged in order when `parse` ends ([`Gather::merge_from`]); `new` makes a run's
-/// gather. A run after the first lets go of what only its units' coming used as soon as its last
-/// unit is gathered ([`Gather::release_temp`]). The time is what the gathering took after `parse`
-/// ended.
+/// the runs are merged in order when `parse` ends ([`merge_runs`]); `new` makes a run's gather.
+/// The time is what the gathering took after `parse` ended.
 pub(super) fn in_runs<T>(
     k: usize,
     n: usize,
@@ -678,7 +673,7 @@ pub(super) fn in_runs<T>(
                 let thread = s.spawn(move || {
                     from.into_iter().for_each(|tu| g.add(tu));
                     std::mem::take(&mut g.drops).finish();
-                    if r > 0 {
+                    if r % 2 == 1 {
                         g.release_temp();
                     }
                     g
@@ -699,20 +694,54 @@ pub(super) fn in_runs<T>(
         })?;
         drop(runs);
         let t = Instant::now();
-        let gathered = (threads.into_iter())
+        let gathered: Vec<Gather> = (threads.into_iter())
             .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .reduce(|mut all, run| {
-                all.merge_from(run);
-                all
-            })
-            .expect("at least one run");
-        Ok((gathered, ran, t.elapsed()))
+            .collect();
+        Ok((merge_runs(gathered), ran, t.elapsed()))
     })
+}
+
+/// The runs of units `runs`, in their order, as one: each two neighbours are merged at once with the
+/// others, until one is left. Every second one, which the one before it takes, has let go of what
+/// only its units' coming used ([`Gather::release_temp`]).
+fn merge_runs(mut runs: Vec<Gather>) -> Gather {
+    let merge = |(at, mut g): (usize, Gather), next: Option<Gather>| {
+        if let Some(next) = next {
+            g.merge_from(next);
+        }
+        if at % 2 == 1 {
+            g.release_temp();
+        }
+        g
+    };
+    while runs.len() > 1 {
+        let mut left = runs.into_iter();
+        let pairs = std::iter::from_fn(|| Some((left.next()?, left.next())));
+        let mut pairs = pairs.enumerate().map(|(at, (g, next))| ((at, g), next));
+        runs = std::thread::scope(|s| {
+            let first = pairs.next();
+            let others: Vec<_> = pairs
+                .map(|(g, next)| s.spawn(move || merge(g, next)))
+                .collect();
+            let others = (others.into_iter())
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            let first = first.map(|(g, next)| merge(g, next));
+            first.into_iter().chain(others).collect()
+        });
+    }
+    runs.pop().expect("at least one run")
 }
 
 impl Gather {
     pub(super) fn with_coverage(mut self, root: Option<std::path::PathBuf>) -> Self {
         self.coverage_root = root;
+        self
+    }
+
+    /// `yes`: the CMake File API gives the targets, so that the units of a group are all tests or all
+    /// not, whatever they define (`tests_api::roles`).
+    pub(super) fn with_file_api(mut self, yes: bool) -> Self {
+        self.file_api = yes;
         self
     }
 
@@ -749,7 +778,6 @@ impl Gather {
             tus,
             unit_bad,
             witnesses,
-            base_groups,
             drops,
             ref_symbols,
             firsts,
@@ -763,20 +791,17 @@ impl Gather {
         for (at, n) in unresolved_at {
             *self.unresolved_at.entry(at).or_default() += n;
         }
-        for (usr, overrides) in bases {
-            add_bases(&mut self.bases, &usr, &overrides);
-        }
-        for (usr, bits) in base_groups {
-            or_bits(self.base_groups.entry(usr).or_default(), &bits);
+        for (usr, (overrides, groups)) in bases {
+            let (all, all_groups) = self.bases.entry(usr).or_default();
+            extend_unique(all, overrides);
+            or_bits(all_groups, &groups);
         }
         let syms = self.intern_ref_symbols(ref_symbols);
         // a definition's key has the unit of its primary-file variant (`Gather::merge`)
         let places: Vec<(Option<usize>, Option<usize>)> = (merged.iter())
             .map(|m| {
                 let u = m.units[0];
-                let variant = (tus[u - first].file == m.def.file
-                    && self.multi_variant_files.contains(&m.def.file))
-                .then_some(u);
+                let variant = self.variant(&m.def.file, &tus[u - first].file, u);
                 (
                     variant,
                     self.find(&m.def.usr, &m.def.file, m.def.start.line, variant),
@@ -784,8 +809,8 @@ impl Gather {
             })
             .collect();
         self.reserve_merged(places.iter().filter(|(_, at)| at.is_none()).count());
-        let merged = merged.into_iter().zip(firsts).zip(places);
-        self.merge_definitions(merged, witnesses, &syms);
+        let merged = merged.into_iter().zip(places);
+        self.merge_definitions(merged, firsts, witnesses, &syms);
         self.unit_bad.extend_from_slice(&unit_bad[first..]);
         for mut tu in tus {
             let ui = self.first + self.tus.len();
@@ -800,6 +825,7 @@ impl Gather {
     /// read of a run it takes.
     fn release_temp(&mut self) {
         self.by_key = Default::default();
+        self.fact_flags = Default::default();
         self.kept_calls = Default::default();
         self.kept_dtors = Default::default();
         self.kept_bindings = Default::default();
@@ -821,6 +847,7 @@ impl Gather {
         self.seen_poly_flows = Default::default();
         self.seen_methods = Default::default();
         self.seen_bindings = Default::default();
+        self.seen_makers = Default::default();
         self.seen_contains = Default::default();
         self.seen_bases = Default::default();
         self.seen_virtual_bases = Default::default();
@@ -840,19 +867,22 @@ impl Gather {
             unit_owners,
             groups,
             witnesses,
-            base_groups,
             ref_symbols,
             drops,
             firsts,
             shown,
+            file_api,
             ..
         } = self;
         drops.finish();
-        for (m, f) in merged.iter_mut().zip(firsts) {
-            f.settle(&mut m.def);
+        for (i, f) in firsts {
+            f.settle(&mut merged[i as usize].def);
         }
         merged.shrink_to_fit();
-        give_back(&shown, &merged, &mut tus);
+        give_back(&shown, file_api, &merged, &mut tus);
+        let (bases, base_groups) = (bases.into_iter())
+            .map(|(usr, (overrides, groups))| ((usr.clone(), overrides), (usr, groups)))
+            .unzip();
         Gathered {
             report,
             sites,
@@ -871,14 +901,19 @@ impl Gather {
 
     /// Adds what unit `ui` says method `usr` overrides directly.
     pub(super) fn add_bases(&mut self, ui: usize, usr: &str, overrides: &[String]) {
-        if !overrides.is_empty() {
-            add_bases(&mut self.bases, usr, overrides);
-            let bits = match self.base_groups.get_mut(usr) {
-                Some(bits) => bits,
-                None => self.base_groups.entry(usr.into()).or_default(),
-            };
-            add_group(bits, self.groups[ui]);
+        if overrides.is_empty() {
+            return;
         }
+        let (all, groups) = match self.bases.get_mut(usr) {
+            Some(entry) => entry,
+            None => self.bases.entry(usr.into()).or_default(),
+        };
+        for b in overrides {
+            if !all.contains(b) {
+                all.push(b.clone());
+            }
+        }
+        add_group(groups, self.groups[ui]);
     }
 
     fn intern_ref_symbols(&mut self, syms: Vec<parse::RawRefSymbol>) -> Vec<u32> {
@@ -886,8 +921,11 @@ impl Gather {
         const EMPTY_RECORD_SIG: &str = "{e3b0c44298fc1c14}";
         let mut remap = Vec::with_capacity(syms.len());
         for s in syms {
-            let ix = match self.ref_sym_by_key.get(&s.symbol) {
-                Some(&existing) => {
+            let same = self.ref_sym_by_key.entry(hash_of(&s.symbol)).or_default();
+            let existing =
+                (same.iter().copied()).find(|&ix| self.ref_symbols[ix as usize].symbol == s.symbol);
+            let ix = match existing {
+                Some(existing) => {
                     let cur = &mut self.ref_symbols[existing as usize];
                     // Pick canonical location deterministically across TU arrival orders.
                     if (&s.file, s.line) < (&cur.file, cur.line) {
@@ -912,7 +950,7 @@ impl Gather {
                 }
                 None => {
                     let ix = self.ref_symbols.len() as u32;
-                    self.ref_sym_by_key.insert(s.symbol.clone(), ix);
+                    same.push(ix);
                     self.ref_symbols.push(s);
                     ix
                 }
@@ -1077,6 +1115,7 @@ impl Gather {
     fn drop_decl_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
         let (tus, first) = (&self.tus, self.first);
         let (group, shown) = (self.groups.get(ui).copied(), &mut self.shown);
+        let note = !self.file_api;
         tu.tests_api.decls = keep_new_at(
             std::mem::take(&mut tu.tests_api.decls),
             ui,
@@ -1088,7 +1127,7 @@ impl Gather {
             |_, a, b| a == b,
             |u| &tus[u - first].tests_api.decls,
             |d, k, (u, p)| {
-                if exported(d) {
+                if note && exported(d) {
                     note_shown((shown, before), DECLS, (ui, k as u64), (u, p as u64));
                 }
             },
@@ -1104,6 +1143,7 @@ impl Gather {
     fn drop_flow_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
         let (tus, first) = (&self.tus, self.first);
         let (group, shown) = (self.groups.get(ui).copied(), &mut self.shown);
+        let note = !self.file_api;
         let mut after_field = false;
         tu.indirect.flows = keep_new_at(
             std::mem::take(&mut tu.indirect.flows),
@@ -1117,7 +1157,12 @@ impl Gather {
             },
             |_, a, b| a == b,
             |u| &tus[u - first].indirect.flows,
-            |_, k, (u, p)| note_shown((shown, before), FLOWS, (ui, k as u64), (u, p as u64)),
+            |f, k, (u, p)| {
+                // one into a field may go back whatever the unit is (`give_back`)
+                if note || f.to.starts_with("v:") {
+                    note_shown((shown, before), FLOWS, (ui, k as u64), (u, p as u64));
+                }
+            },
         );
     }
 
@@ -1126,13 +1171,18 @@ impl Gather {
     fn drop_method_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
         let (tus, first) = (&self.tus, self.first);
         let (group, shown) = (self.groups.get(ui).copied(), &mut self.shown);
+        let note = !self.file_api;
         drop_entry_repeats(
             &mut tu.poly.methods,
             (ui, group),
             &mut self.seen_methods,
             |_, _| true,
             |u| tus.get(u - first).map(|t| &t.poly.methods),
-            |hash, u| note_shown((shown, before), METHODS, (ui, hash), (u, hash)),
+            |hash, u| {
+                if note {
+                    note_shown((shown, before), METHODS, (ui, hash), (u, hash));
+                }
+            },
         );
     }
 
@@ -1141,10 +1191,13 @@ impl Gather {
     fn drop_class_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
         let (tus, first) = (&self.tus, self.first);
         let (group, shown) = (self.groups.get(ui).copied(), &mut self.shown);
+        let note = !self.file_api;
         let at = (ui, group);
         let kept = |u: usize| tus.get(u - first).map(|t| &t.poly);
         let mut placed = |list: u8, hash: u64, u: usize| {
-            note_shown((&mut *shown, &mut *before), list, (ui, hash), (u, hash));
+            if note {
+                note_shown((&mut *shown, &mut *before), list, (ui, hash), (u, hash));
+            }
         };
         drop_entry_repeats(
             &mut tu.poly.contains,
@@ -1182,11 +1235,13 @@ impl Gather {
     }
 
     /// [`Self::drop_repeats`] of the flows of receivers' classes, which the receivers' steps join
-    /// over the production units as a set. A caller's bindings also count for its definitions in
-    /// the units that show them, so only ones from a unit of the same definitions are dropped.
+    /// over the production units as a set. A caller's bindings, and the classes it makes, also count
+    /// for its definitions in the units that show them, so only ones from a unit of the same
+    /// definitions are dropped.
     fn drop_receiver_repeats(&mut self, ui: usize, tu: &mut Tu, before: &mut Shown) {
         let (tus, first) = (&self.tus, self.first);
         let (group, shown) = (self.groups.get(ui).copied(), &mut self.shown);
+        let note = !self.file_api;
         tu.poly.flows = keep_new_at(
             std::mem::take(&mut tu.poly.flows),
             ui,
@@ -1194,14 +1249,31 @@ impl Gather {
             |f| Some((group, hash_of(f))),
             |_, a, b| a == b,
             |u| &tus[u - first].poly.flows,
-            |_, k, (u, p)| note_shown((shown, before), POLY_FLOWS, (ui, k as u64), (u, p as u64)),
+            |_, k, (u, p)| {
+                if note {
+                    note_shown((shown, before), POLY_FLOWS, (ui, k as u64), (u, p as u64));
+                }
+            },
         );
         let (merged, by_key) = (&self.merged, &self.by_key);
         let same_definitions = |usr: &str, u: usize| {
-            (by_key.get(usr).iter().flat_map(|l| l.iter())).all(|&(.., i)| {
-                let defines = |u: usize| merged[i].units.binary_search(&u).is_ok();
-                defines(u) == defines(ui)
-            })
+            let same_hash = by_key.get(&hash_of(&usr));
+            (same_hash.iter().flat_map(|l| l.iter()))
+                .map(|&(_, i)| &merged[i as usize])
+                .filter(|m| m.def.usr == usr)
+                .all(|m| {
+                    // in order: the unit that comes now is the last one or none
+                    let defines = |u: usize| match m.units.last() {
+                        Some(&last) if last <= u => last == u,
+                        _ => m.units.binary_search(&u).is_ok(),
+                    };
+                    defines(u) == defines(ui)
+                })
+        };
+        let mut placed = |list: u8, hash: u64, u: usize| {
+            if note {
+                note_shown((&mut *shown, &mut *before), list, (ui, hash), (u, hash));
+            }
         };
         drop_entry_repeats(
             &mut tu.poly.bindings,
@@ -1209,7 +1281,16 @@ impl Gather {
             &mut self.seen_bindings,
             same_definitions,
             |u| tus.get(u - first).map(|t| &t.poly.bindings),
-            |hash, u| note_shown((shown, before), BINDINGS, (ui, hash), (u, hash)),
+            |hash, u| placed(BINDINGS, hash, u),
+        );
+        drop_entry_repeats(
+            &mut tu.poly.makers,
+            (ui, group),
+            &mut self.seen_makers,
+            // what a namespace's initializers make is the unit's own
+            |usr, u| !usr.is_empty() && same_definitions(usr, u),
+            |u| tus.get(u - first).map(|t| &t.poly.makers),
+            |hash, u| placed(MAKERS, hash, u),
         );
     }
 
@@ -1438,42 +1519,49 @@ mod tests {
         out
     }
 
-    /// The units gathered in runs that start at `cuts`, merged in order.
-    fn gathered(tus: &[Tu], groups: &[usize], variants: &[&str], cuts: &[usize]) -> String {
+    /// The units gathered in runs that start at `cuts`, merged as [`in_runs`] does.
+    fn gathered(
+        tus: &[Tu],
+        groups: &[usize],
+        variants: &[&str],
+        file_api: bool,
+        cuts: &[usize],
+    ) -> String {
         let bounds: Vec<usize> = (std::iter::once(0).chain(cuts.iter().copied()))
             .chain([tus.len()])
             .collect();
-        let runs = bounds.windows(2).map(|w| {
-            let mut g = new(tus.len(), groups, variants).starting_at(w[0]);
+        let runs = bounds.windows(2).enumerate().map(|(r, w)| {
+            let g = new(tus.len(), groups, variants).with_file_api(file_api);
+            let mut g = g.starting_at(w[0]);
             tus[w[0]..w[1]].iter().for_each(|tu| g.add(tu.clone()));
+            if r % 2 == 1 {
+                g.release_temp();
+            }
             g
         });
-        dump(
-            runs.reduce(|mut all, run| {
-                all.merge_from(run);
-                all
-            })
-            .expect("a run"),
-        )
+        dump(merge_runs(runs.collect()))
     }
 
-    /// Asserts that each cut of the units into 2 and into 4 runs (some empty) gives what one run
-    /// gives.
+    /// Asserts that each cut of the units into 2, 3 and 4 runs (some empty) gives what one run
+    /// gives, with the File API and without.
     fn same_in_runs(tus: &[Tu], groups: &[usize], variants: &[&str]) {
         let n = tus.len();
-        let one = gathered(tus, groups, variants, &[]);
         let mut cuts: Vec<Vec<usize>> = (0..=n).map(|c| vec![c]).collect();
         for a in 0..=n {
             for b in a..=n {
+                cuts.push(vec![a, b]);
                 cuts.extend((b..=n).map(|c| vec![a, b, c]));
             }
         }
-        for cut in cuts {
-            assert_eq!(
-                gathered(tus, groups, variants, &cut),
-                one,
-                "runs cut at {cut:?}"
-            );
+        for file_api in [false, true] {
+            let one = gathered(tus, groups, variants, file_api, &[]);
+            for cut in &cuts {
+                assert_eq!(
+                    gathered(tus, groups, variants, file_api, cut),
+                    one,
+                    "runs cut at {cut:?}, File API {file_api}"
+                );
+            }
         }
     }
 
@@ -1570,6 +1658,7 @@ mod tests {
         tu.poly.flows = serde_json::from_value(flows).expect("flows");
         let bound = serde_json::from_value(serde_json::json!([flow("c:@F@r#")]));
         (tu.poly.bindings).insert(caller.into(), bound.expect("bindings"));
+        (tu.poly.makers).insert(caller.into(), ["c:@S@V".to_string()].into());
     }
 
     /// What a header shows in each unit: declarations, a flow of slots, a virtual method, a class
@@ -1733,6 +1822,9 @@ mod tests {
             .find(|m| m.def.usr == "c:@F@h#")
             .expect("h");
         assert!(h.calls[0].0.cond.is_empty(), "{:?}", h.calls);
+        // a clean unit's hashes leave no other unit's
+        assert_eq!(h.clean_sem_hashes.sorted(), ["h1", "h3"]);
+        assert!(h.all_sem_hashes.is_empty());
         assert!(p.witnesses.keys().any(|&(_, list, _)| list == 0));
         assert_eq!(
             p.merged.iter().filter(|m| m.def.usr == "c:@F@m#").count(),
@@ -1815,9 +1907,18 @@ mod tests {
             let kept: Vec<_> = g.into_parts().tus.iter().map(classes).collect();
             assert_eq!(kept, [[1; 4], [1; 4], [0; 4]]);
         }
+        // with it, a unit's group says whether it is a test: nothing goes back
+        let mut g = new(3, &[0; 3], &[]).with_file_api(true);
+        for file in ["t.cc", "a.cc", "b.cc"] {
+            let mut tu = unit(file, false, vec![def("c:@F@TestBody#", file)]);
+            tu.defs[0].name = "TestBody".into();
+            show_header(&mut tu);
+            g.add(tu);
+        }
+        assert_eq!(facts(g), [[1; 5], [0; 5], [0; 5]]);
     }
 
-    /// A caller's bindings count for its definitions in the units that show them: a repeat is
+    /// A caller's bindings and the classes it makes count for its definitions in the units that show them: a repeat is
     /// dropped only where one of the same definitions stays.
     #[test]
     fn bindings_are_kept_for_each_definition_of_their_caller() {
@@ -1831,11 +1932,16 @@ mod tests {
         ];
         tus.iter_mut().for_each(|tu| receivers(tu, "c:@F@f#"));
         same_in_runs(&tus, &[0; 5], &[]);
+        // a namespace's initializers are each unit's own
+        for tu in &mut tus {
+            (tu.poly.makers).insert(String::new(), ["c:@S@V".to_string()].into());
+        }
         let mut g = new(5, &[0; 5], &[]);
         tus.into_iter().for_each(|tu| g.add(tu));
         let kept = g.into_parts().tus.into_iter();
-        let kept = kept.map(|t| [t.poly.flows.len(), t.poly.bindings.len()]);
-        let want = [[1, 1], [0, 1], [0, 0], [0, 1], [0, 1]];
+        let kept = kept.map(|t| t.poly);
+        let kept = kept.map(|p| [p.flows.len(), p.bindings.len(), p.makers.len()]);
+        let want = [[1, 1, 2], [0, 1, 2], [0, 0, 1], [0, 1, 2], [0, 1, 2]];
         assert_eq!(kept.collect::<Vec<_>>(), want);
     }
 
@@ -1852,10 +1958,58 @@ mod tests {
             flags: Vec::new(),
         }];
         same_in_runs(&tus, &[0; 3], &[]);
-        let mut g = new(3, &[0; 3], &[]);
-        tus.into_iter().for_each(|tu| g.add(tu));
-        let flows = g.into_parts().tus.into_iter().map(|t| t.indirect.flows);
-        assert_eq!(flows.map(|f| f.len()).collect::<Vec<_>>(), [2, 1, 1]);
+        for file_api in [false, true] {
+            let mut g = new(3, &[0; 3], &[]).with_file_api(file_api);
+            tus.iter().for_each(|tu| g.add(tu.clone()));
+            let flows = g.into_parts().tus.into_iter().map(|t| t.indirect.flows);
+            assert_eq!(flows.map(|f| f.len()).collect::<Vec<_>>(), [2, 1, 1]);
+        }
+    }
+
+    /// Whatever the order of a function's calls, however many and however many at one place, a
+    /// unit's is merged with the first kept one there that is the same.
+    #[test]
+    fn a_call_is_merged_with_the_first_same_one_at_its_place() {
+        let in_order: Vec<u32> = (0..24).map(|k| k / 4).collect();
+        let mixed = (0..24).map(|k| k * 7 % 24 / 4).collect();
+        for lines in [in_order, mixed, vec![2, 0, 1, 0, 2]] {
+            let tus: Vec<Tu> = (0..5)
+                .map(|u| {
+                    let mut d = def("c:@F@f#", "h.h");
+                    d.calls = (lines.iter().enumerate())
+                        .filter(|(k, _)| (k + u) % 5 != 0)
+                        .map(|(k, &line)| call(["f", "g", "h"][(k + u / 3) % 3], line + 1, &[]))
+                        .collect();
+                    d.calls.rotate_left(u / 2);
+                    unit(&format!("u{u}.cc"), false, vec![d])
+                })
+                .collect();
+            let mut want: Vec<(String, At, usize)> = Vec::new();
+            for (u, tu) in tus.iter().enumerate() {
+                for c in &tu.defs[0].calls {
+                    // the first unit's are all kept
+                    if u == 0 || !want.iter().any(|w| (&w.0, w.1) == (&c.usr, c.at)) {
+                        want.push((c.usr.clone(), c.at, u));
+                    }
+                }
+            }
+            same_in_runs(&tus, &[0, 1, 0, 2, 1], &[]);
+            let mut g = new(5, &[0, 1, 0, 2, 1], &[]);
+            tus.into_iter().for_each(|tu| g.add(tu));
+            let got = g.merged[0].calls.iter();
+            let got: Vec<_> = got.map(|(c, u)| (c.usr.clone(), c.at, *u)).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn members_are_the_set_bits() {
+        let mut bits = Vec::new();
+        for g in [0, 63, 64, 130] {
+            add_group(&mut bits, g);
+        }
+        assert_eq!(members(&bits).collect::<Vec<_>>(), [0, 63, 64, 130]);
+        assert_eq!(members(&[]).count(), 0);
     }
 
     #[test]
@@ -1898,7 +2052,7 @@ mod tests {
     fn units_gathered_in_runs_on_threads_merge_to_one_run() {
         let groups = [0, 1, 0, 2, 3, 0];
         let tus = units();
-        let one = gathered(&tus, &groups, &["src/m.cc"], &[]);
+        let one = gathered(&tus, &groups, &["src/m.cc"], false, &[]);
         for k in 2..=6 {
             let (g, (), _) = in_runs(
                 k,

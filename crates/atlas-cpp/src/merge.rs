@@ -1,8 +1,7 @@
-use crate::gather::{Gather, OneOrMany, Witnesses, add_group, has_group, or_bits, witness};
+use crate::gather::{Gather, Kept, Witnesses, add_group, has_group, hash_of, or_bits, witness};
 use crate::parse;
 use crate::parse::{At, Call, Def, ImplicitDtor, TemplateBinding};
 use atlas_model::fx::FxHashMap;
-use std::collections::BTreeSet;
 
 /// The units of a function that showed one of its places: all of its units, or those whose bits
 /// (by unit index) are set.
@@ -67,30 +66,38 @@ impl OutsideAt {
     }
 }
 
-/// Distinct `sem_hash` values: the first, and the others in order (P0-4). One a later unit shows
-/// again is not copied.
-#[derive(Debug, Default)]
+/// Distinct `sem_hash` values: the first, and the others, which few functions have (P0-4).
+#[derive(Default)]
 pub(crate) struct SemHashes {
     first: Option<String>,
-    more: BTreeSet<String>,
+    // every function has two of these: a pointer where a list takes three words
+    #[allow(clippy::box_collection)]
+    more: Option<Box<Vec<String>>>,
+}
+
+/// In sorted order: which unit came first does not show.
+impl std::fmt::Debug for SemHashes {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.sorted().fmt(f)
+    }
 }
 
 impl SemHashes {
-    fn add(&mut self, h: &str) {
-        match &self.first {
-            None => self.first = Some(h.to_owned()),
-            Some(f) if f == h => {}
-            Some(_) => {
-                if !self.more.contains(h) {
-                    self.more.insert(h.to_owned());
-                }
-            }
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.first.iter().chain(self.more.iter().flat_map(|m| &**m))
+    }
+
+    fn add(&mut self, h: String) {
+        if self.first.is_none() {
+            self.first = Some(h);
+        } else if !self.iter().any(|x| *x == h) {
+            self.more.get_or_insert_default().push(h);
         }
     }
 
     /// Takes the values of `o`, those of units after these.
-    fn add_all(&mut self, o: &Self) {
-        for h in o.first.iter().chain(&o.more) {
+    fn add_all(&mut self, o: Self) {
+        for h in (o.first.into_iter()).chain(o.more.into_iter().flat_map(|m| *m)) {
             self.add(h);
         }
     }
@@ -101,17 +108,12 @@ impl SemHashes {
 
     /// The sole hash when exactly one distinct hash was seen, without allocating.
     pub(crate) fn single(&self) -> Option<&str> {
-        self.more
-            .is_empty()
-            .then_some(self.first.as_deref())
-            .flatten()
+        self.first.as_deref().filter(|_| self.more.is_none())
     }
 
     /// The values in sorted order.
     pub(crate) fn sorted(&self) -> Vec<&str> {
-        let mut v: Vec<&str> = (self.first.iter().chain(&self.more))
-            .map(String::as_str)
-            .collect();
+        let mut v: Vec<&str> = self.iter().map(String::as_str).collect();
         v.sort_unstable();
         v
     }
@@ -234,7 +236,8 @@ pub(super) struct Merged {
     pub(super) refs: Vec<(u32, u32, u8)>,
     /// Distinct `sem_hash` values observed in clean TUs (P0-4).
     pub(super) clean_sem_hashes: SemHashes,
-    /// Distinct `sem_hash` values observed across all TUs (fallback when all defining TUs failed).
+    /// Distinct `sem_hash` values of the others, while no clean TU gave one (fallback when all
+    /// defining TUs failed).
     pub(super) all_sem_hashes: SemHashes,
     /// place of each call to a function outside → the units that show it
     pub(super) external_at: OutsideAt,
@@ -247,22 +250,26 @@ impl Gather {
     /// again is dropped with its unit's copy.
     pub(super) fn merge(&mut self, ui: usize, tu_file: &str, mut d: Def) {
         self.add_bases(ui, &d.usr, &d.overrides);
-        let variant =
-            (d.file == tu_file && self.multi_variant_files.contains(&d.file)).then_some(ui);
+        let variant = self.variant(&d.file, tu_file, ui);
         let Some(i) = self.find(&d.usr, &d.file, d.start.line, variant) else {
             self.insert_definition(d, ui, variant);
             return;
         };
-        // a function one unit defines needs no lookup of its facts by place
-        if self.merged[i].units.len() == 1 {
-            self.index_kept(i);
-        }
-        d.calls = self.repeats_of(i, ui, std::mem::take(&mut d.calls));
-        d.implicit_dtors = self.repeats_of(i, ui, std::mem::take(&mut d.implicit_dtors));
-        d.template_bindings = self.repeats_of(i, ui, std::mem::take(&mut d.template_bindings));
-        self.merged[i].merge_metadata(&mut self.firsts[i], &mut d, ui, &self.unit_bad);
+        self.merge_facts(i, d.calls.iter_mut().map(|x| (x, ui)), |_, _| {});
+        self.merge_facts(i, d.implicit_dtors.iter_mut().map(|x| (x, ui)), |_, _| {});
+        let bindings = d.template_bindings.iter_mut();
+        self.merge_facts(i, bindings.map(|x| (x, ui)), |_, _| {});
+        let mut firsts = self.firsts.remove(&(i as u32)).unwrap_or_default();
+        self.merged[i].merge_metadata(&mut firsts, &mut d, ui, &self.unit_bad);
+        self.keep_firsts(i, firsts);
         // what is left of it, and the facts it repeats
         self.drops.push(d);
+    }
+
+    /// `ui` when `file`, where one of its definitions is, is its own and has several variants.
+    pub(super) fn variant(&self, file: &str, tu_file: &str, ui: usize) -> Option<usize> {
+        let variants = &self.multi_variant_files;
+        (!variants.is_empty() && file == tu_file && variants.contains(file)).then_some(ui)
     }
 
     /// The index of function `(usr, file, line)`, with `variant` the unit of its primary-file variant.
@@ -273,63 +280,68 @@ impl Gather {
         line: u32,
         variant: Option<usize>,
     ) -> Option<usize> {
-        self.by_key.get(usr).and_then(|l| {
-            l.iter()
-                .find(|(f, l, v, _)| *f == file && *l == line && *v == variant)
-                .map(|x| x.3)
-        })
+        let variant = variant.map(|u| u as u32);
+        (self.by_key.get(&hash_of(&usr))?.iter())
+            .filter(|(v, _)| *v == variant)
+            .map(|&(_, i)| i as usize)
+            .find(|&i| {
+                let d = &self.merged[i].def;
+                d.start.line == line && d.usr == usr && d.file == file
+            })
+    }
+
+    fn keep_firsts(&mut self, i: usize, f: Firsts) {
+        if !f.is_empty() {
+            self.firsts.insert(i as u32, f);
+        }
     }
 
     /// Takes the functions the units after these merged (`Gather::merge_from`), in their order:
-    /// each with its [`Firsts`], the unit of its primary-file variant and its index here if it is
-    /// merged already ([`Self::find`]: one run holds no function twice); `witnesses` are theirs, and
+    /// each with the unit of its primary-file variant and its index here if it is merged already
+    /// ([`Self::find`]: one run holds no function twice); `firsts` and `witnesses` are theirs, and
     /// `syms` their reference symbols' indices here.
     pub(super) fn merge_definitions(
         &mut self,
-        defs: impl Iterator<Item = ((Merged, Firsts), (Option<usize>, Option<usize>))>,
+        defs: impl Iterator<Item = (Merged, (Option<usize>, Option<usize>))>,
+        mut firsts: FxHashMap<u32, Firsts>,
         witnesses: Witnesses,
         syms: &[u32],
     ) {
-        let mut seen: FxHashMap<usize, Vec<Witness>> = FxHashMap::default();
-        for ((r_i, list, k), bits) in witnesses {
-            seen.entry(r_i).or_default().push((list, k, bits));
-        }
-        for (r_i, ((mut m, f), (variant, at))) in defs.enumerate() {
+        let mut witnesses: Vec<_> = witnesses.into_iter().collect();
+        witnesses.sort_unstable_by_key(|w| w.0);
+        let mut witnesses = witnesses.into_iter().peekable();
+        for (r_i, (mut m, (variant, at))) in defs.enumerate() {
             for r in &mut m.refs {
                 if let Some(&s) = syms.get(r.0 as usize) {
                     r.0 = s;
                 }
             }
-            let seen = seen.remove(&r_i).unwrap_or_default();
+            m.settle_refs();
+            let f = firsts.remove(&(r_i as u32)).unwrap_or_default();
+            let seen = std::iter::from_fn(|| witnesses.next_if(|w| w.0.0 == r_i))
+                .map(|((_, list, k), bits)| (list, k, bits));
             if let Some(i) = at {
+                let seen = seen.collect();
                 self.merge_run(i, m, f, seen);
                 continue;
             }
             let i = self.merged.len();
-            let refs = std::mem::take(&mut m.refs);
-            m.merge_ref_list(refs);
-            let key = (m.def.file.clone(), m.def.start.line, variant, i);
-            self.by_key.entry(m.def.usr.clone()).or_default().push(key);
-            self.push_merged(m, f);
-            if self.merged[i].units.len() > 1 {
-                self.index_kept(i);
-            }
-            for (list, k, bits) in seen {
-                self.witnesses.insert((i, list, k), bits);
-            }
+            self.witnesses
+                .extend(seen.map(|(list, k, bits)| ((i, list, k), bits)));
+            self.push_merged(m, variant);
+            self.keep_firsts(i, f);
         }
     }
 
     /// Takes `r`, function `i` as the units after these merged it, with its [`Firsts`] and the
     /// witnesses of its facts (`Gather::merge_definitions`).
     fn merge_run(&mut self, i: usize, mut r: Merged, f: Firsts, seen: Vec<Witness>) {
-        if self.merged[i].units.len() == 1 {
-            self.index_kept(i);
-        }
-        let (calls, at_calls) = self.place_run(i, std::mem::take(&mut r.calls));
-        let (dtors, at_dtors) = self.place_run(i, std::mem::take(&mut r.implicit_dtors));
-        let (bindings, at_bindings) = self.place_run(i, std::mem::take(&mut r.template_bindings));
-        let at = [at_calls, at_dtors, at_bindings];
+        let wanted = !seen.is_empty();
+        let at = [
+            self.place_run(i, &mut r.calls, wanted),
+            self.place_run(i, &mut r.implicit_dtors, wanted),
+            self.place_run(i, &mut r.template_bindings, wanted),
+        ];
         // the groups of the units that showed one: these and those after
         for (list, k, bits) in seen {
             let (k, first) = at[usize::from(list)][k];
@@ -337,76 +349,92 @@ impl Gather {
             or_bits(all, &bits);
             add_group(all, self.groups[first]);
         }
-        let d = self.merged[i].merge_run(&mut self.firsts[i], r, f);
-        self.drops.push_merged(d, calls, dtors, bindings);
-    }
-
-    /// The first definition's facts of function `i` by place, once a second one comes.
-    fn index_kept(&mut self, i: usize) {
-        let m = &self.merged[i];
-        for (k, (c, _)) in m.calls.iter().enumerate() {
-            self.kept_calls.entry((i, c.at)).or_default().push(k);
-        }
-        for (k, (dtor, _)) in m.implicit_dtors.iter().enumerate() {
-            self.kept_dtors.entry((i, dtor.at)).or_default().push(k);
-        }
-        for (k, (tb, _)) in m.template_bindings.iter().enumerate() {
-            self.kept_bindings.entry((i, tb.at)).or_default().push(k);
-        }
+        let mut firsts = self.firsts.remove(&(i as u32)).unwrap_or_default();
+        self.merged[i].merge_run(&mut firsts, &mut r, f);
+        self.keep_firsts(i, firsts);
+        self.drops.push_merged(r);
     }
 
     /// Merges `facts` into function `i`'s, each with the unit that showed it first: one the same
-    /// as one kept at its place is a repeat, and its unit witnesses the kept one. `placed` takes
-    /// each one's place, the unit that showed the one there first, and the repeat.
-    fn merge_facts<T: Fact>(
+    /// as one kept at its place is a repeat, and its unit witnesses the kept one (the first of
+    /// several). A new one is taken, an empty one left for it. `placed` takes each one's place and
+    /// the unit that showed the one there first.
+    fn merge_facts<'f, T: Fact + 'f>(
         &mut self,
         i: usize,
-        facts: impl IntoIterator<Item = (T, usize)>,
-        mut placed: impl FnMut(usize, usize, Option<T>),
+        facts: impl Iterator<Item = (&'f mut T, usize)>,
+        mut placed: impl FnMut(usize, usize),
     ) {
-        let (list, places, w, groups) = T::parts(self, i);
+        /// a list this short is looked through
+        const SHORT: usize = 8;
+        let indexed = INDEXED << T::LIST;
+        let (list, flags, places, w, groups) = T::parts(self, i);
+        // where the next one is when the units show the same
+        let mut next = 0;
         for (x, ui) in facts {
-            let kept = places.entry((i, x.at())).or_default();
-            match kept.iter().find(|&&k| list[k].0.same(&x)) {
-                Some(&k) => {
-                    list[k].0.meet(&x);
-                    witness(w, groups, (i, T::LIST, k), list[k].1, ui);
-                    placed(k, list[k].1, Some(x));
+            let at = x.at();
+            let place = |k: usize| list[k].0.at();
+            let same = |&k: &usize| list[k].0.same(x);
+            let found = if *flags & IN_ORDER << T::LIST != 0 {
+                let here = next < list.len() && place(next) == at;
+                let first = if here && (next == 0 || place(next - 1) < at) {
+                    next
+                } else {
+                    list.partition_point(|f| f.0.at() < at)
+                };
+                (first..list.len())
+                    .take_while(|&k| place(k) == at)
+                    .find(same)
+            } else if list.len() <= SHORT {
+                (0..list.len()).filter(|&k| place(k) == at).find(same)
+            } else {
+                if *flags & indexed == 0 {
+                    *flags |= indexed;
+                    for (k, (f, _)) in list.iter().enumerate() {
+                        let kept = places.entry((i as u32, f.at())).or_default();
+                        kept.push(k as u32);
+                    }
                 }
-                None => {
-                    kept.push(list.len());
-                    placed(list.len(), ui, None);
-                    list.push((x, ui));
+                let kept = places.get(&(i as u32, at));
+                kept.and_then(|l| l.iter().map(|&k| k as usize).find(same))
+            };
+            let k = found.unwrap_or(list.len());
+            if found.is_some() {
+                list[k].0.meet(x);
+                witness(w, groups, (i, T::LIST, k), list[k].1, ui);
+            } else {
+                if *flags & indexed != 0 {
+                    let kept = places.entry((i as u32, at)).or_default();
+                    kept.push(k as u32);
                 }
+                if list.last().is_some_and(|f| f.0.at() > at) {
+                    *flags &= !(IN_ORDER << T::LIST);
+                }
+                list.push((std::mem::take(x), ui));
             }
+            placed(k, list[k].1);
+            next = k + 1;
         }
     }
 
-    /// Merges unit `ui`'s `facts` into function `i`'s; returns the repeats.
-    fn repeats_of<T: Fact>(&mut self, i: usize, ui: usize, facts: Vec<T>) -> Vec<T> {
-        let mut repeats = Vec::new();
-        self.merge_facts(i, facts.into_iter().map(|x| (x, ui)), |_, _, x| {
-            repeats.extend(x);
-        });
-        repeats
-    }
-
-    /// Merges the facts of function `i` a run of units kept; returns the repeats, and each one's
-    /// place and the unit that showed the one there first.
+    /// Merges the facts of function `i` a run of units kept; returns each one's place and the unit
+    /// that showed the one there first, when `wanted`.
     fn place_run<T: Fact>(
         &mut self,
         i: usize,
-        facts: Vec<(T, usize)>,
-    ) -> (Vec<T>, Vec<(usize, usize)>) {
-        let (mut repeats, mut at) = (Vec::new(), Vec::with_capacity(facts.len()));
-        self.merge_facts(i, facts, |k, first, x| {
-            at.push((k, first));
-            repeats.extend(x);
+        facts: &mut [(T, usize)],
+        wanted: bool,
+    ) -> Vec<(usize, usize)> {
+        let mut at = Vec::with_capacity(if wanted { facts.len() } else { 0 });
+        self.merge_facts(i, facts.iter_mut().map(|(x, u)| (x, *u)), |k, first| {
+            if wanted {
+                at.push((k, first));
+            }
         });
-        (repeats, at)
+        at
     }
 
-    fn insert_definition(&mut self, mut d: Def, ui: usize, variant: Option<usize>) -> usize {
+    fn insert_definition(&mut self, mut d: Def, ui: usize, variant: Option<usize>) {
         let calls = std::mem::take(&mut d.calls);
         let implicit_dtors = std::mem::take(&mut d.implicit_dtors);
         let template_bindings = std::mem::take(&mut d.template_bindings);
@@ -414,13 +442,6 @@ impl Gather {
         let sem_hash = d.sem_hash.take();
         let external_at = std::mem::take(&mut d.external_at);
         let has_clean = !self.unit_bad[ui];
-        let i = self.merged.len();
-        self.by_key.entry(d.usr.clone()).or_default().push((
-            d.file.clone(),
-            d.start.line,
-            variant,
-            i,
-        ));
         let mut m = Merged {
             def: MergedDef::from(d),
             units: vec![ui],
@@ -438,8 +459,7 @@ impl Gather {
             has_clean,
         };
         m.merge_refs(refs, sem_hash, has_clean);
-        self.push_merged(m, Firsts::default());
-        i
+        self.push_merged(m, variant);
     }
 
     /// Makes room for `more` functions. The list is the longest one kept, of large values: a short
@@ -453,28 +473,45 @@ impl Gather {
         }
     }
 
-    /// Adds a function.
-    fn push_merged(&mut self, m: Merged, f: Firsts) {
+    /// Adds a function; `variant` is the unit of its primary-file variant.
+    fn push_merged(&mut self, m: Merged, variant: Option<usize>) {
         self.reserve_merged(1);
+        let key = (variant.map(|u| u as u32), self.merged.len() as u32);
+        (self.by_key.entry(hash_of(&m.def.usr)).or_default()).push(key);
+        self.fact_flags.push(
+            in_order(&m.calls) | in_order(&m.implicit_dtors) | in_order(&m.template_bindings),
+        );
         self.merged.push(m);
-        self.firsts.push(f);
     }
 }
 
 /// A witness of a run of units: list, place, and the groups that showed it.
 type Witness = (u8, usize, Vec<u64>);
 
-/// Function `i`'s list of [`Fact`]s, the places of the kept ones, the witnesses and the groups.
+/// Function `i`'s list of [`Fact`]s, its flags, the places of the kept ones, the witnesses and the
+/// groups.
 type Parts<'a, T> = (
     &'a mut Vec<(T, usize)>,
-    &'a mut FxHashMap<(usize, At), OneOrMany<usize>>,
+    &'a mut u8,
+    &'a mut Kept,
     &'a mut Witnesses,
     &'a [usize],
 );
 
+/// The bits of a function's flags (`Gather::fact_flags`), each shifted by the list's
+/// [`Fact::LIST`]: the list is in the order of its places (those at one place in the order first
+/// seen), which finds one without a map; its facts are in the map by place.
+const IN_ORDER: u8 = 1;
+const INDEXED: u8 = 1 << 3;
+
+/// `list`'s [`IN_ORDER`] flag.
+fn in_order<T: Fact>(list: &[(T, usize)]) -> u8 {
+    u8::from(list.is_sorted_by_key(|f| f.0.at())) << T::LIST
+}
+
 /// What a function's units show again and is kept once: calls, implicit destructors and template
 /// bindings.
-trait Fact: Sized {
+trait Fact: Default {
     /// its list in the witnesses' keys
     const LIST: u8;
     fn at(&self) -> At;
@@ -507,6 +544,7 @@ impl Fact for Call {
     fn parts(g: &mut Gather, i: usize) -> Parts<'_, Self> {
         (
             &mut g.merged[i].calls,
+            &mut g.fact_flags[i],
             &mut g.kept_calls,
             &mut g.witnesses,
             &g.groups,
@@ -529,9 +567,9 @@ impl Fact for ImplicitDtor {
     }
 
     fn parts(g: &mut Gather, i: usize) -> Parts<'_, Self> {
-        let m = &mut g.merged[i];
         (
-            &mut m.implicit_dtors,
+            &mut g.merged[i].implicit_dtors,
+            &mut g.fact_flags[i],
             &mut g.kept_dtors,
             &mut g.witnesses,
             &g.groups,
@@ -554,9 +592,9 @@ impl Fact for TemplateBinding {
     }
 
     fn parts(g: &mut Gather, i: usize) -> Parts<'_, Self> {
-        let m = &mut g.merged[i];
         (
-            &mut m.template_bindings,
+            &mut g.merged[i].template_bindings,
+            &mut g.fact_flags[i],
             &mut g.kept_bindings,
             &mut g.witnesses,
             &g.groups,
@@ -602,6 +640,10 @@ impl<T> FirstOf<T> {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.before.is_none() && self.after.is_none()
+    }
+
     /// The first clean unit's value, else the first one a unit gives.
     fn value(self, def: Option<T>) -> Option<T> {
         def.or(self.before).or(self.after)
@@ -616,6 +658,10 @@ pub(crate) struct Firsts {
 }
 
 impl Firsts {
+    fn is_empty(&self) -> bool {
+        self.decl_site.is_empty() && self.access.is_empty()
+    }
+
     /// Gives definition `d` the values of the units it merges.
     pub(crate) fn settle(self, d: &mut MergedDef) {
         let cur_decl = d.meta.as_deref_mut().and_then(|m| m.decl_site.take());
@@ -631,7 +677,11 @@ impl Firsts {
     }
 }
 
-fn extend_unique<T: PartialEq>(existing: &mut Vec<T>, incoming: Vec<T>) {
+/// Adds to `existing` what it lacks of `incoming`, each once.
+pub(super) fn extend_unique<T: PartialEq>(existing: &mut Vec<T>, incoming: Vec<T>) {
+    if incoming == *existing {
+        return;
+    }
     for item in incoming {
         if !existing.contains(&item) {
             existing.push(item);
@@ -697,11 +747,11 @@ impl Merged {
 
     /// Takes `r`, this function as the units after these merged it (M3-D), as
     /// [`Self::merge_metadata`] takes their definitions one at a time; `firsts` and `r_firsts` are
-    /// the two's [`Firsts`]. Returns what is left of `r`'s definition.
-    fn merge_run(&mut self, firsts: &mut Firsts, r: Merged, r_firsts: Firsts) -> MergedDef {
-        self.merge_external_run(r.external_at, &r.units);
+    /// the two's [`Firsts`]. What is taken of `r` is left empty, or holds the value it replaced.
+    fn merge_run(&mut self, firsts: &mut Firsts, r: &mut Merged, r_firsts: Firsts) {
+        self.merge_external_run(std::mem::take(&mut r.external_at), &r.units);
         self.units.extend_from_slice(&r.units);
-        let mut d = r.def;
+        let d = &mut r.def;
         let had_clean = self.has_clean;
         if r.has_clean && !had_clean {
             let def = &mut self.def;
@@ -743,10 +793,22 @@ impl Merged {
             d.sem_lines,
         );
         self.def.prune_empty_meta();
-        self.merge_ref_list(r.refs);
-        self.clean_sem_hashes.add_all(&r.clean_sem_hashes);
-        self.all_sem_hashes.add_all(&r.all_sem_hashes);
-        d
+        if r.refs != self.refs {
+            self.merge_ref_list(r.refs.iter().copied());
+        }
+        let clean = std::mem::take(&mut r.clean_sem_hashes);
+        self.merge_sem_hashes(clean, std::mem::take(&mut r.all_sem_hashes));
+    }
+
+    /// Takes the hashes clean units after these gave, and those of the others: they count only
+    /// while no clean one gave any.
+    fn merge_sem_hashes(&mut self, clean: SemHashes, all: SemHashes) {
+        self.clean_sem_hashes.add_all(clean);
+        if self.clean_sem_hashes.is_empty() {
+            self.all_sem_hashes.add_all(all);
+        } else {
+            self.all_sem_hashes = SemHashes::default();
+        }
     }
 
     fn merge_first_fields(
@@ -860,44 +922,44 @@ impl Merged {
         incoming_clean: bool,
     ) {
         self.merge_ref_list(refs.into_iter().map(|r| (r.sym, r.line, r.access)));
-        if let Some(h) = sem_hash {
-            if incoming_clean {
-                self.clean_sem_hashes.add(&h);
-            }
-            self.all_sem_hashes.add(&h);
+        let hash = SemHashes {
+            first: sem_hash,
+            more: None,
+        };
+        if incoming_clean {
+            self.merge_sem_hashes(hash, SemHashes::default());
+        } else {
+            self.merge_sem_hashes(SemHashes::default(), hash);
         }
     }
 
     /// Takes references `(symbol, line, access)`.
-    fn merge_ref_list(&mut self, refs: impl IntoIterator<Item = (u32, u32, u8)>) {
+    fn merge_ref_list(&mut self, refs: impl Iterator<Item = (u32, u32, u8)>) {
         // a reference kept before takes the access in place; only new ones are sorted in
-        let mut fresh: Vec<(u32, u32, u8)> = if self.refs.is_empty() {
-            refs.into_iter().collect()
-        } else {
-            (refs.into_iter())
-                .filter(|&(sym, line, access)| {
-                    let at = |&(sym, line, _): &(u32, u32, u8)| (sym, line);
-                    let kept = self.refs.binary_search_by_key(&(sym, line), at);
-                    kept.map(|k| self.refs[k].2 |= access).is_err()
-                })
-                .collect()
-        };
-        if !fresh.is_empty() {
-            // a stable sort finds the kept list's run already in order
-            if self.refs.is_empty() {
-                self.refs = fresh;
-            } else {
-                self.refs.append(&mut fresh);
-            }
-            self.refs.sort_by_key(|&(sym, line, _)| (sym, line));
-            self.refs
-                .dedup_by(|(sym, line, access), (k_sym, k_line, k_access)| {
-                    let same = (*sym, *line) == (*k_sym, *k_line);
-                    if same {
-                        *k_access |= *access;
-                    }
-                    same
-                });
+        let kept = self.refs.len();
+        if kept == 0 {
+            self.refs.reserve_exact(refs.size_hint().0);
         }
+        for (sym, line, access) in refs {
+            match self.refs[..kept].binary_search_by_key(&(sym, line), |r| (r.0, r.1)) {
+                Ok(k) => self.refs[k].2 |= access,
+                Err(_) => self.refs.push((sym, line, access)),
+            }
+        }
+        if self.refs.len() > kept {
+            self.settle_refs();
+        }
+    }
+
+    /// Sorts the references by (symbol, line), each once.
+    fn settle_refs(&mut self) {
+        self.refs.sort_unstable_by_key(|r| (r.0, r.1));
+        self.refs.dedup_by(|r, kept| {
+            let same = (r.0, r.1) == (kept.0, kept.1);
+            if same {
+                kept.2 |= r.2;
+            }
+            same
+        });
     }
 }

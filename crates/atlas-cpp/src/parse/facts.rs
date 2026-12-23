@@ -145,7 +145,9 @@ pub enum FnKind {
 }
 
 /// A position in a file: 1-based line, 1-based byte column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub struct At {
     pub line: u32,
     pub col: u32,
@@ -161,7 +163,7 @@ pub struct Receiver {
 }
 
 /// A call in a function body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
     /// the called function's USR; for a template or a member of a class template, the template's
     pub usr: String,
@@ -194,7 +196,7 @@ pub struct Call {
 }
 
 /// An automatic-storage object's scope-exit destructor candidate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplicitDtor {
     #[serde(default)]
     pub(crate) base_cleanup: bool,
@@ -232,7 +234,7 @@ pub struct TemplateStep {
 
 /// A specialized template call observed at a concrete call site in `Def`, carrying the resolved
 /// concrete receiver targets (and any chained forwarding steps) for that caller's binding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateBinding {
     /// the called primary template function's USR (`origin(r)`)
     pub callee_usr: String,
