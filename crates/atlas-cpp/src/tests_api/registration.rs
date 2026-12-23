@@ -1,33 +1,33 @@
 use super::{Case, Class, MacroVar, Reg, Report};
 use crate::Merged;
 use crate::parse::FnKind;
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 
 /// Finds merged functions by USR, by the class they are members of, and test bodies.
 pub(super) struct Lookup<'a> {
     m: &'a [Merged],
-    pub(super) by_usr: HashMap<&'a str, Vec<usize>>,
-    classes: &'a HashMap<&'a str, Class>,
+    pub(super) by_usr: FxHashMap<&'a str, Vec<usize>>,
+    classes: &'a FxHashMap<&'a str, Class>,
     /// class USR → its first `TestBody`
-    test_bodies: HashMap<&'a str, usize>,
+    test_bodies: FxHashMap<&'a str, usize>,
     /// file → its `TestBody`s, in order
-    bodies_in: HashMap<&'a str, Vec<usize>>,
+    bodies_in: FxHashMap<&'a str, Vec<usize>>,
     /// class USR → its set-up and tear-down members, in order
-    setups: HashMap<&'a str, Vec<usize>>,
+    setups: FxHashMap<&'a str, Vec<usize>>,
     /// body → where the walk of its test starts
-    starts: RefCell<HashMap<usize, Vec<usize>>>,
+    starts: RefCell<FxHashMap<usize, Vec<usize>>>,
 }
 
 impl<'a> Lookup<'a> {
-    pub(super) fn new(m: &'a [Merged], classes: &'a HashMap<&'a str, Class>) -> Self {
+    pub(super) fn new(m: &'a [Merged], classes: &'a FxHashMap<&'a str, Class>) -> Self {
         let mut l = Self {
             m,
-            by_usr: HashMap::new(),
+            by_usr: FxHashMap::default(),
             classes,
-            test_bodies: HashMap::new(),
-            bodies_in: HashMap::new(),
-            setups: HashMap::new(),
+            test_bodies: FxHashMap::default(),
+            bodies_in: FxHashMap::default(),
+            setups: FxHashMap::default(),
             starts: RefCell::default(),
         };
         for (k, x) in m.iter().enumerate() {
@@ -89,7 +89,7 @@ impl<'a> Lookup<'a> {
         };
         let mut out = Vec::new();
         let mut stack = vec![c.to_string()];
-        let mut done = HashSet::new();
+        let mut done = FxHashSet::default();
         while let Some(c) = stack.pop() {
             if !done.insert(c.clone()) {
                 continue;
@@ -128,11 +128,11 @@ impl Reg {
 #[derive(Default)]
 struct Registrations {
     cases: Vec<Case>,
-    bodies: HashSet<usize>,
+    bodies: FxHashSet<usize>,
     // TEST_P patterns by the suite classes their class derives from: (suite, name, body); and
     // TYPED_TEST_P names by suite: (name, body)
-    patterns: HashMap<String, Vec<(String, String, usize)>>,
-    typed_p: HashMap<String, Vec<(String, usize)>>,
+    patterns: FxHashMap<String, Vec<(String, String, usize)>>,
+    typed_p: FxHashMap<String, Vec<(String, usize)>>,
 }
 
 impl Registrations {
@@ -276,7 +276,7 @@ pub(super) fn registered(
     regs: &[&Reg],
     l: &Lookup,
     report: &mut Report,
-) -> (Vec<Case>, HashSet<usize>) {
+) -> (Vec<Case>, FxHashSet<usize>) {
     let mut found = Registrations::default();
     for r in regs {
         let at = format!("{}:{}", r.file, r.line);
@@ -304,7 +304,7 @@ pub(super) fn macro_cases(
     own: &[String],
     l: &Lookup,
     cases: &mut Vec<Case>,
-    bodies: &mut HashSet<usize>,
+    bodies: &mut FxHashSet<usize>,
 ) {
     for v in macro_vars {
         if !own.contains(&v.macro_name) {

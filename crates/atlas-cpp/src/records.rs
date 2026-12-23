@@ -2,8 +2,8 @@ use crate::context::Lists;
 use crate::merge::SeenUnits;
 use crate::parse::Scope;
 use crate::placement::{Placed, Source, path_name, rename, repeated};
-use crate::{BuildReport, Merged, cut_lines, extract_meta, parse, tests_api};
-use atlas_model::fx::FxHashMap;
+use crate::{BuildReport, Merged, extract_meta, parse, tests_api};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::hash::body_hash;
 use atlas_model::schema::{Edge, Function, FunctionMetrics, Hub, RefIndex, RefSymbol, RefUse};
 use std::cell::RefCell;
@@ -113,28 +113,16 @@ pub(super) struct CodeFacts {
 }
 
 /// Each graph function's code and [`CodeFacts`], nothing for the functions outside the graph. With
-/// `no_code` a body goes as soon as its facts are taken, and its [`outline`] stands for it.
+/// `no_code` a body goes as soon as its facts are taken, and its [`outline`] stands for it when
+/// there is IR to match (`need_outline`). The files' texts go with the last function cut.
 pub(super) fn cut_code(
     sources: Vec<Source>,
     merged: &[Merged],
     names: &[String],
     c2: &tests_api::Found,
     no_code: bool,
-    _need_outline: bool,
+    need_outline: bool,
 ) -> (Vec<String>, Vec<Option<CodeFacts>>) {
-    // each file split into lines once, for all of its functions (17-2)
-    let lines: Vec<Vec<&str>> = atlas_common::par::map(
-        sources.len(),
-        |s| sources[s].text.len(),
-        |s| {
-            let Source { text, functions } = &sources[s];
-            if functions.clone().any(|i| c2.graph(i)) {
-                text.lines().collect()
-            } else {
-                Vec::new()
-            }
-        },
-    );
     let mut file_of = vec![0; merged.len()];
     for (s, source) in sources.iter().enumerate() {
         file_of[source.functions.clone()].fill(s);
@@ -144,13 +132,18 @@ pub(super) fn cut_code(
             return (String::new(), None);
         }
         let d = &merged[i].def;
-        let code = cut_lines(&lines[file_of[i]], d.start, d.end)
+        let code = sources[file_of[i]]
+            .cut(d.start, d.end)
             .expect("`order_functions` keeps what can be cut");
         let hash = body_hash(&code);
         if !no_code {
             return (code, Some(CodeFacts { hash, stored: None }));
         }
-        let outline = outline(&code);
+        let outline = if need_outline {
+            outline(&code)
+        } else {
+            String::new()
+        };
         let stored = Some(stored_facts(&d.file, &names[i], code));
         (outline, Some(CodeFacts { hash, stored }))
     };
@@ -158,9 +151,9 @@ pub(super) fn cut_code(
         let d = &merged[i].def;
         d.end.line.saturating_sub(d.start.line) as usize
     };
-    atlas_common::par::map(merged.len(), length, cut)
-        .into_iter()
-        .unzip()
+    let found = atlas_common::par::map(merged.len(), length, cut);
+    drop(sources);
+    found.into_iter().unzip()
 }
 
 /// All the IR's debug lines are matched by (`DebugIndex::new_cpp`): the text before the body's
@@ -243,20 +236,11 @@ pub(super) fn function_records(
         unit_bad,
         c2,
     } = input;
-    let mut functions = Vec::with_capacity(facts.iter().flatten().count());
-    let mut files = HashSet::new();
-    for (i, ((m, code), facts)) in p.merged.iter().zip(codes).zip(facts).enumerate() {
-        let Some(CodeFacts { hash, stored }) = facts else {
-            continue;
-        };
-        let code = if stored.is_some() {
-            String::new()
-        } else {
-            code
-        };
-        let (signature, metrics) = stored.unzip();
+    let hub_threshold = report.hub_threshold;
+    // all of a record but what its code and facts hold, which move in after
+    let record = |i: usize| {
+        let m = &p.merged[i];
         let d = &m.def;
-        files.insert(d.file.as_str());
         let comment = d
             .comment()
             .and_then(|c| extract_meta::clean_summary(c, scope.summary_labels.as_deref()));
@@ -266,14 +250,9 @@ pub(super) fn function_records(
         let doc = comment
             .as_deref()
             .and_then(atlas_common::source::first_paragraph);
-        report.summary_missing += usize::from(summary.is_none());
-        report.template_functions += usize::from(d.template);
-        let hub = (call_sites[i] >= report.hub_threshold).then_some(Hub {
+        let hub = (call_sites[i] >= hub_threshold).then_some(Hub {
             callers: call_sites[i],
         });
-        if hub.is_some() {
-            report.hubs.push(p.ids[i].clone());
-        }
         let mut uniq_unres: Vec<parse::At> = d.unresolved_at.clone();
         uniq_unres.sort_unstable();
         uniq_unres.dedup();
@@ -287,7 +266,7 @@ pub(super) fn function_records(
         let end_line = (d.end.line >= d.start.line).then_some(d.end.line);
         let meta = extract_meta::meta_of(d);
         let partial = (!m.units.is_empty() && m.units.iter().all(|&u| unit_bad[u])).then_some(true);
-        functions.push(Function {
+        Function {
             id: p.ids[i].clone(),
             symbol: Some(d.usr.clone()),
             krate: p.targets.list[p.target_of[i]].name.clone(),
@@ -297,8 +276,8 @@ pub(super) fn function_records(
             summary,
             keywords: None,
             doc,
-            hash,
-            code,
+            hash: String::new(),
+            code: String::new(),
             hub,
             note: None,
             lib_trait: None,
@@ -312,9 +291,36 @@ pub(super) fn function_records(
             sem_hash: None,
             sem_lines: d.sem_lines,
             dep_hash: None,
-            signature,
-            metrics,
-        });
+            signature: None,
+            metrics: None,
+        }
+    };
+    let (graph, held): (Vec<usize>, Vec<(String, CodeFacts)>) = (codes.into_iter().zip(facts))
+        .enumerate()
+        .filter_map(|(i, (code, facts))| Some((i, (code, facts?))))
+        .unzip();
+    let weight = |k: usize| {
+        let m = &p.merged[graph[k]];
+        64 + m.def.comment().map_or(0, str::len) + m.units.len()
+    };
+    let mut functions = atlas_common::par::map(graph.len(), weight, |k| record(graph[k]));
+    let mut files: FxHashSet<&str> = FxHashSet::default();
+    for ((f, (code, facts)), &i) in functions.iter_mut().zip(held).zip(&graph) {
+        f.hash = facts.hash;
+        match facts.stored {
+            Some((signature, metrics)) => {
+                f.signature = Some(signature);
+                f.metrics = Some(metrics);
+            }
+            None => f.code = code,
+        }
+        let d = &p.merged[i].def;
+        files.insert(d.file.as_str());
+        report.summary_missing += usize::from(f.summary.is_none());
+        report.template_functions += usize::from(d.template);
+        if f.hub.is_some() {
+            report.hubs.push(f.id.clone());
+        }
     }
     report.files = files.len();
     functions
@@ -365,9 +371,9 @@ pub(super) fn ref_index(
     graph: &dyn Fn(usize) -> bool,
     syms: &[parse::RawRefSymbol],
 ) -> Option<RefIndex> {
-    let kept = || merged.iter().enumerate().filter(|(i, _)| graph(*i));
+    let kept: Vec<usize> = (0..merged.len()).filter(|&i| graph(i)).collect();
     let mut is_used = vec![false; syms.len()];
-    for r in kept().flat_map(|(_, m)| &m.refs) {
+    for r in kept.iter().flat_map(|&i| &merged[i].refs) {
         if let Some(u) = is_used.get_mut(r.0 as usize) {
             *u = true;
         }
@@ -376,32 +382,34 @@ pub(super) fn ref_index(
         .zip(is_used)
         .filter_map(|(s, u)| u.then_some(s))
         .collect();
-    used.sort_by_key(|&s| {
+    // two symbols alike in all of these stay in the order they came
+    used.sort_unstable_by_key(|&s| {
         let r = &syms[s as usize];
-        (r.kind.as_str(), &r.symbol, &r.file, r.line, &r.name)
+        (r.kind.as_str(), &r.symbol, &r.file, r.line, &r.name, s)
     });
-    let mut new_of = vec![None; syms.len()];
+    // every symbol in range that a kept function names is in `used`
+    let mut new_of = vec![0; syms.len()];
     for (n, &s) in used.iter().enumerate() {
-        new_of[s as usize] = Some(n as u32);
+        new_of[s as usize] = n as u32;
     }
-    let mut by_fn = BTreeMap::new();
-    for (i, m) in kept() {
-        // `m.refs` is in (symbol, line) order: each symbol's lines come sorted and once
-        let mut uses: Vec<RefUse> = (m.refs.chunk_by(|a, b| a.0 == b.0))
-            .filter_map(|run| {
-                Some(RefUse {
-                    sym: new_of.get(run[0].0 as usize).copied().flatten()?,
-                    access: run.iter().fold(0, |access, r| access | r.2),
-                    lines: run.iter().map(|r| r.1).collect(),
-                })
-            })
-            .collect();
-        if !uses.is_empty() {
-            uses.sort_unstable_by_key(|u| u.sym);
-            uses.shrink_to_fit();
-            by_fn.insert(ids[i].clone(), uses);
-        }
-    }
+    let uses_of = |k: usize| {
+        // `refs` is in (symbol, line) order: each symbol's lines come sorted and once
+        let runs = (merged[kept[k]].refs.chunk_by(|a, b| a.0 == b.0))
+            .filter(|run| (run[0].0 as usize) < syms.len());
+        let mut uses: Vec<RefUse> = Vec::with_capacity(runs.clone().count());
+        uses.extend(runs.map(|run| RefUse {
+            sym: new_of[run[0].0 as usize],
+            access: run.iter().fold(0, |access, r| access | r.2),
+            lines: run.iter().map(|r| r.1).collect(),
+        }));
+        uses.sort_unstable_by_key(|u| u.sym);
+        uses
+    };
+    let uses = atlas_common::par::map(kept.len(), |k| merged[kept[k]].refs.len(), uses_of);
+    let by_fn: BTreeMap<String, Vec<RefUse>> = (kept.iter().zip(uses))
+        .filter(|(_, uses)| !uses.is_empty())
+        .map(|(&i, uses)| (ids[i].clone(), uses))
+        .collect();
     let symbols = (used.iter().map(|&s| &syms[s as usize]))
         .map(|r| RefSymbol {
             symbol: r.symbol.clone(),
@@ -460,8 +468,10 @@ pub(super) fn dep_hashes(
         .map(|(i, id)| (id.as_str(), i))
         .collect();
     let node = |id: &str| by_id.get(id).copied();
-    let arcs: Vec<(usize, Option<usize>, &Edge)> = (edges.iter())
-        .filter_map(|e| Some((node(&e.from)?, node(&e.to), e)))
+    // the edges of one source mostly follow each other: look a source up once per run
+    let arcs: Vec<(usize, Option<usize>, &Edge)> = (edges.chunk_by(|a, b| a.from == b.from))
+        .filter_map(|run| Some((node(&run[0].from)?, run)))
+        .flat_map(|(from, run)| run.iter().map(move |e| (from, node(&e.to), e)))
         .collect();
     let out = Lists::new(
         merged.len(),
@@ -513,7 +523,7 @@ pub(super) fn dep_hashes(
 
 #[cfg(test)]
 mod tests {
-    use super::{dep_hashes, hex16, outline};
+    use super::{dep_hashes, hex16, outline, ref_index};
     use crate::parse::{At, Def, FnKind, RawRefSymbol};
     use crate::{Merged, can_cut, cut_lines};
     use atlas_model::schema::{Edge, RefKind};
@@ -684,6 +694,48 @@ mod tests {
                 Some(hex16(["--refs"])),
                 None,
                 Some(hex16([g, "--refs", a])),
+            ]
+        );
+    }
+
+    #[test]
+    fn refs_are_sorted_by_symbol_and_alike_ones_keep_their_order() {
+        let sym = |symbol: &str, sig: &str| RawRefSymbol {
+            symbol: symbol.into(),
+            name: symbol.into(),
+            kind: RefKind::Global,
+            file: "a.h".into(),
+            line: 1,
+            sig: sig.into(),
+        };
+        // the two `a` differ in what the order does not look at; nothing in the graph names `b`
+        let syms = [
+            sym("z", ""),
+            sym("a", "int"),
+            sym("b", ""),
+            sym("a", "long"),
+        ];
+        let merged = [
+            function("f", vec![(0, 1, 1), (0, 5, 2), (1, 3, 1), (9, 4, 1)]),
+            function("only out of range", vec![(9, 1, 1)]),
+            function("test", vec![(2, 1, 1)]),
+            function("a", vec![(1, 2, 1), (3, 2, 4)]),
+        ];
+        let ids = ["f", "g", "test", "a"].map(String::from);
+        let refs = ref_index(&merged, &ids, &|i| i != 2, &syms).expect("uses");
+        let names: Vec<&str> = refs.symbols.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(names, ["a", "a", "z"]);
+        let uses: Vec<_> = (refs.by_fn.iter())
+            .flat_map(|(id, uses)| uses.iter().map(move |u| (id.as_str(), u)))
+            .map(|(id, u)| (id, u.sym, u.access, u.lines.as_slice()))
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                ("a", 0, 1, &[2][..]),
+                ("a", 1, 4, &[2]),
+                ("f", 0, 1, &[3]),
+                ("f", 2, 3, &[1, 5]),
             ]
         );
     }

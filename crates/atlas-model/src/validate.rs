@@ -16,7 +16,7 @@ mod unreached;
 mod walk;
 
 pub use file::read_validated;
-pub use typed::validate_atlas;
+pub use typed::{validate_atlas, validate_atlas_skip_body_hashes};
 
 use crate::fx::FxHashMap;
 use crate::hash::body_hash;
@@ -70,6 +70,9 @@ struct Checker {
     /// threads ([`hash_checks`]); by the record's address. A record not in it is hashed when
     /// checked.
     hashes: FxHashMap<usize, bool>,
+    /// true when the caller has just made each `hash` from its `code`
+    /// ([`validate_atlas_skip_body_hashes`]): only its form is checked.
+    skip_body_hashes: bool,
     /// true when root `noCode: true` allows empty `code` with a valid 16-hex `hash` (B8).
     no_code: bool,
     /// true when `repo.library: true` downgrades `cmd_none` from ERROR to WARN.

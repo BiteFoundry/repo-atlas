@@ -10,10 +10,11 @@ use super::refs::{numeric_text, policy_regex_ok};
 use super::replay::{drop_edges, no_commands};
 use super::unreached::{Graph, Queue, Step, Unreached, report_unreached, sort_unreached};
 use super::walk::shape_ok;
-use super::{Checker, Report, addr, beside, finish, hash_ok, par_map, stats};
+use super::{Checker, Report, addr, beside, finish, hash_ok, is_hex16, par_map, stats};
 use crate::fx::{FxHashMap, FxHashSet};
 use crate::schema::{
-    Atlas, Base, Command, CommandDelta, Delta, Function, FunctionDelta, Test, visit_edge_contexts,
+    Atlas, Base, Command, CommandDelta, Delta, Function, FunctionDelta, RefUse, Test,
+    visit_edge_contexts,
 };
 use crate::{LANGS, SCHEMA};
 use indexmap::IndexMap;
@@ -106,7 +107,20 @@ impl<'a> Ids<'a> {
 /// Checks an atlas an indexer has just built: the report [`super::validate`] gives for the JSON
 /// it serializes to, made from the records themselves.
 pub fn validate_atlas(a: &Atlas) -> Report {
-    let mut ck = Checker::default();
+    validate_with(a, true)
+}
+
+/// [`validate_atlas`] for an indexer that made each record's `hash` from its `code` moments ago:
+/// the bodies are not hashed again. Data from anywhere else goes through [`validate_atlas`].
+pub fn validate_atlas_skip_body_hashes(a: &Atlas) -> Report {
+    validate_with(a, false)
+}
+
+fn validate_with(a: &Atlas, check_body_hashes: bool) -> Report {
+    let mut ck = Checker {
+        skip_body_hashes: !check_body_hashes,
+        ..Checker::default()
+    };
     check_root_fields(&mut ck, a);
     let crates = check_crates(&mut ck, a);
     let base = &a.base;
@@ -166,9 +180,12 @@ fn check_crates<'a>(ck: &mut Checker, a: &'a Atlas) -> FxHashSet<&'a str> {
 /// The field walk on typed records: their types hold all the field table asks but
 /// `refUse.access`, a `u8` the table allows only up to 7.
 fn check_access(ck: &mut Checker, a: &Atlas) {
-    for (fn_id, uses) in a.refs.iter().flat_map(|r| js_entries(&r.by_fn)) {
+    let bad = |u: &RefUse| !shape_ok(&Value::from(u.access), REF_ACCESS);
+    // the order of the entries is only made when there is an issue to put in it
+    let refs = (a.refs.iter()).filter(|r| r.by_fn.values().flatten().any(bad));
+    for (fn_id, uses) in refs.flat_map(|r| js_entries(&r.by_fn)) {
         for (i, u) in uses.iter().enumerate() {
-            if !shape_ok(&Value::from(u.access), REF_ACCESS) {
+            if bad(u) {
                 let path = format!("refs.byFn.{fn_id}[{i}].access");
                 ck.type_invalid("refs", path, REF_ACCESS);
             }
@@ -187,7 +204,9 @@ struct Replay<'a> {
 /// The checks from the base functions to the state chart, as `replay::checks` makes them.
 fn checks<'a>(ck: &mut Checker, a: &'a Atlas, crates: &FxHashSet<&str>) -> Unreached<'a> {
     ck.no_code = a.no_code == Some(true);
-    ck.hashes = hash_checks(a, ck.no_code);
+    if !ck.skip_body_hashes {
+        ck.hashes = hash_checks(a, ck.no_code);
+    }
     let (mut ids, base_fns) = check_base_functions(ck, &a.base, crates);
     let (edges, stale) = check_base_edges(ck, &a.base, &mut ids);
     // the replay changes the list only when there are commits
@@ -261,9 +280,13 @@ fn check_fn(ck: &mut Checker, f: &Function, w: &str, crates: &FxHashSet<&str>) {
         let message = format!("없는 crate {} ({fid})", f.krate);
         ck.err("fn_crate_unknown", w, id(fid), message);
     }
-    let ok = match ck.hashes.get(&addr(f)) {
-        Some(&ok) => ok,
-        None => hash_ok(Some(&f.hash), &f.code, ck.no_code),
+    let ok = if ck.skip_body_hashes {
+        is_hex16(&f.hash)
+    } else {
+        match ck.hashes.get(&addr(f)) {
+            Some(&ok) => ok,
+            None => hash_ok(Some(&f.hash), &f.code, ck.no_code),
+        }
     };
     if !ok {
         let message = format!("hash가 code와 맞지 않음 ({fid})");
@@ -627,10 +650,52 @@ fn check_ui_start(ck: &mut Checker, a: &Atlas) {
 fn check_refs(ck: &mut Checker, a: &Atlas) {
     let Some(refs) = &a.refs else { return };
     let n = refs.symbols.len() as u64;
+    if (refs.by_fn.values().flatten()).all(|u| u64::from(u.sym) < n) {
+        return;
+    }
     for (fn_id, uses) in js_entries(&refs.by_fn) {
         for ix in uses.iter().map(|u| u64::from(u.sym)).filter(|&ix| ix >= n) {
             let message = format!("refs.byFn.{fn_id}: 범위 밖 sym 인덱스 {ix} (symbols {n}개)");
             ck.err("ref_sym_unknown", "refs", id(fn_id), message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_atlas, validate_atlas_skip_body_hashes};
+    use crate::hash::body_hash;
+    use crate::schema::Atlas;
+    use serde_json::json;
+
+    #[test]
+    fn skipping_the_body_hashes_leaves_every_other_check() {
+        let with = |hash: &str| -> Atlas {
+            serde_json::from_value(json!({
+                "schema": crate::SCHEMA, "repo": {"name": "t"}, "crates": [],
+                "refs": {"symbols": [], "byFn": {"b": [{"sym": 3, "access": 9}], "7": [{"sym": 1}]}},
+                "base": {
+                    "commit": {"sha": "s"},
+                    "functions": [{"id": "f", "crate": "c", "name": "f", "file": "a.c", "line": 1,
+                                   "code": "void f() {}", "hash": hash}],
+                    "edges": [{"from": "f", "to": "gone", "kind": "call"}],
+                    "commands": [],
+                },
+            }))
+            .expect("typed records")
+        };
+        let right = with(&body_hash("void f() {}"));
+        let report = validate_atlas(&right);
+        assert!(report.errors.len() > 4, "{:?}", report.errors);
+        assert_eq!(validate_atlas_skip_body_hashes(&right), report);
+
+        // a wrong hash is what is not looked for; one that is no hash still is
+        let mismatch = |a: &Atlas, check: fn(&Atlas) -> super::Report| {
+            (check(a).errors.iter()).any(|e| e.code == "fn_hash_mismatch")
+        };
+        let wrong = with("0123456789abcdef");
+        assert!(mismatch(&wrong, validate_atlas));
+        assert!(!mismatch(&wrong, validate_atlas_skip_body_hashes));
+        assert!(mismatch(&with(""), validate_atlas_skip_body_hashes));
     }
 }

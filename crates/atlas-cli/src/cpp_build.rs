@@ -2,7 +2,7 @@ use super::{BuildArgs, build, chart, format::*, load_config, merge, run_build};
 use crate::output_guard::{StagedSet, check_cdb};
 use anyhow::Context;
 use atlas_common::par;
-use atlas_model::validate::validate_atlas;
+use atlas_model::validate::validate_atlas_skip_body_hashes;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -374,10 +374,11 @@ fn write_cpp(
     }
     let chart_report = chart::report(&built.atlas)?;
     let mut laps = atlas_cpp::Laps::new("cpp_build");
-    // checked while it is written; the write ends first, and its failure goes before the check's
+    // checked while it is written; the write ends first, and its failure goes before the check's.
+    // Each hash was made from its code in this run, or came in `--append` data checked when read
     let mut staged = StagedSet::default();
     let (checked, written) = par::both(
-        || validate_atlas(&built.atlas),
+        || validate_atlas_skip_body_hashes(&built.atlas),
         || staged.atlas(out, &built.atlas),
     );
     written?;
