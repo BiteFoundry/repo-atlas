@@ -29,7 +29,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::hash::BuildHasher;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
@@ -44,8 +44,9 @@ pub const VARIANTS: usize = 16;
 /// character no path has.
 const ROOT: &str = "\u{1}R";
 const BUILD: &str = "\u{1}B";
-/// The buffer an entry is read or written through.
-const IO_BUF: usize = 128 * 1024;
+/// What a thread keeps of a buffer larger than [`BUF_MAX`] between two results.
+const BUF_KEPT: usize = 4 * 1024 * 1024;
+const BUF_MAX: usize = 16 * 1024 * 1024;
 
 /// The first 16 bytes of the SHA-256 of a file's content (what `atlas_model::hash::file_hash`
 /// writes in hex).
@@ -81,13 +82,45 @@ impl Hashes {
     }
 }
 
+/// The hashes a thread looked up for the session [`Session::id`] names: a unit's headers are mostly
+/// those of the units before it, found again without a lock. Another session (another checkout or
+/// overlay) starts it over.
+#[derive(Default)]
+struct Seen {
+    id: u64,
+    paths: PathHashes,
+    /// the same by the path as an entry lists it, so that a file already looked up is matched
+    /// without writing its path in this checkout again
+    listed: FxHashMap<Box<str>, Option<Digest16>>,
+}
+
+impl Seen {
+    fn of(&mut self, session: u64) -> &mut Self {
+        if self.id != session {
+            self.id = session;
+            self.paths.clear();
+            self.listed.clear();
+        }
+        self
+    }
+}
+
+/// The buffers entries are read and written through.
+#[derive(Default)]
+struct Bufs {
+    /// a frame as it is in the file
+    packed: Vec<u8>,
+    /// an entry's list: its variants borrow from it
+    list: Vec<u8>,
+    /// a result: unpacked when read, packed when written
+    result: Vec<u8>,
+    /// a result parsed here, as a worker process writes it ([`Session::store`])
+    encoded: Vec<u8>,
+}
+
 thread_local! {
-    /// The hashes this thread looked up for the session [`Session::id`] names: a unit's headers are
-    /// mostly those of the units before it, found again without a lock. Another session (another
-    /// checkout or overlay) starts it over.
-    static SEEN: RefCell<(u64, PathHashes)> = RefCell::default();
-    /// The buffers entries are read through, kept for the next.
-    static BUFS: RefCell<(Vec<u8>, Vec<u8>)> = RefCell::default();
+    static SEEN: RefCell<Seen> = RefCell::default();
+    static BUFS: RefCell<Bufs> = RefCell::default();
 }
 
 /// The next [`Session::id`]: none is 0, what [`SEEN`] starts with.
@@ -96,19 +129,31 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 /// Empties `buf` for its next use, keeping no more than 4 MiB of a large one.
 pub(crate) fn trim(buf: &mut Vec<u8>) {
     buf.clear();
-    if buf.capacity() > 16 * 1024 * 1024 {
-        buf.shrink_to(4 * 1024 * 1024);
+    if buf.capacity() > BUF_MAX {
+        buf.shrink_to(BUF_KEPT);
     }
 }
 
-/// `f` given this thread's buffers for packed and unpacked bytes.
-fn with_bufs<T>(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> T) -> T {
-    BUFS.with_borrow_mut(|(packed, raw)| {
-        let out = f(packed, raw);
-        trim(packed);
-        trim(raw);
+/// `f` given this thread's buffers. They keep their bytes, so that [`sized`] writes zeros only
+/// where a buffer grows.
+fn with_bufs<T>(f: impl FnOnce(&mut Bufs) -> T) -> T {
+    BUFS.with_borrow_mut(|bufs| {
+        let out = f(bufs);
+        for buf in [&mut bufs.packed, &mut bufs.list, &mut bufs.result] {
+            if buf.capacity() > BUF_MAX {
+                trim(buf);
+            }
+        }
         out
     })
+}
+
+/// The first `len` bytes of `buf`, whatever they are, to be written over.
+fn sized(buf: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+    &mut buf[..len]
 }
 
 /// A cache folder opened for one run of `repo-atlas`.
@@ -139,23 +184,23 @@ pub struct Stats {
 }
 
 /// The first frame of an entry lists these, one per stored result, in the order of the frames
-/// after.
+/// after. Its paths are borrowed (`&str`) from the list when read.
 #[derive(Serialize, Deserialize)]
-struct VariantMeta {
+struct VariantMeta<S = String> {
     /// SHA-256 of `(deps, excluded_deps)` as postcard: the same read files give the same id
     id: [u8; 32],
     /// what a build counts of the result: a shard hands it on without reading the result
     head: CachedHead,
     /// (file with placeholders, content hash), sorted
-    deps: Vec<(String, Digest16)>,
-    excluded_deps: Vec<(String, bool)>,
+    deps: Vec<(S, Digest16)>,
+    excluded_deps: Vec<(S, bool)>,
     /// the lengths of the result's frame. Where it starts follows from the frames before it, so
     /// the frames kept are copied as they are when an entry is written again
     payload_lz4_len: u32,
     payload_raw_len: u32,
 }
 
-impl VariantMeta {
+impl<S> VariantMeta<S> {
     /// The result's frame, lengths and all.
     fn frame_len(&self) -> u64 {
         8 + u64::from(self.payload_lz4_len)
@@ -215,37 +260,46 @@ pub(crate) enum PutOutcome {
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let digit = |d: u8| char::from(b"0123456789abcdef"[usize::from(d)]);
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        text.extend([digit(b >> 4), digit(b & 15)]);
+    }
+    text
 }
 
 /// The content hash of a file, none when it cannot be read.
 pub(crate) fn file_hash(path: &Path) -> Option<Digest16> {
-    Sha256::digest(std::fs::read(path).ok()?)[..16]
-        .try_into()
-        .ok()
+    streamed_digest(path).ok()?[..16].try_into().ok()
 }
 
-/// The program's hash, read in pieces: its executable is large.
-fn streamed_file_hash(path: &Path) -> std::io::Result<String> {
+/// The SHA-256 of a file, read in pieces: no buffer of its size is made.
+fn streamed_digest(path: &Path) -> io::Result<[u8; 32]> {
     let mut file = File::open(path)?;
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = [0u8; 64 * 1024];
     loop {
-        match file.read(&mut buf)? {
-            0 => break,
-            n => h.update(&buf[..n]),
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(h.finalize().into()),
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
-    Ok(atlas_model::hash::file_hash_digest(&h.finalize().into()))
 }
 
-/// `text` with every `from` written as `to`, not copied when it has none.
-fn replaced<'t>(text: Cow<'t, str>, from: &str, to: &str) -> Cow<'t, str> {
-    if text.contains(from) {
-        Cow::Owned(text.replace(from, to))
-    } else {
-        text
-    }
+/// The program's hash.
+fn streamed_file_hash(path: &Path) -> io::Result<String> {
+    Ok(atlas_model::hash::file_hash_digest(&streamed_digest(path)?))
+}
+
+/// Whether `text` has `part` in it. Most texts of a result (names, mangled symbols) are told apart
+/// by the first byte of a path, without setting up a search.
+fn holds(text: &str, part: &str) -> bool {
+    text.len() >= part.len()
+        && (text.starts_with(part)
+            || (part.bytes().next()).is_none_or(|b| text.as_bytes().contains(&b))
+                && text.contains(part))
 }
 
 /// The checkout and the build folder of a build, and the placeholders paths in them are written as
@@ -265,27 +319,83 @@ impl Placeholders {
         }
     }
 
-    /// `s` with the build folder and the checkout written as placeholders (the build folder first,
-    /// in case it is inside the checkout).
-    pub(crate) fn generic<'s>(&self, s: &'s str) -> Cow<'s, str> {
-        let mut s = Cow::Borrowed(s);
-        if let Some(b) = &self.build {
-            s = replaced(s, b, BUILD);
-        }
-        match &self.root {
-            Some(r) => replaced(s, r, ROOT),
-            None => s,
+    /// Whether [`Self::generic`] changes `s`.
+    pub(crate) fn has_path(&self, s: &str) -> bool {
+        let root = self.root.as_deref().is_some_and(|r| holds(s, r));
+        root || self.build.as_deref().is_some_and(|b| {
+            // a build folder in the checkout is nowhere the checkout is not
+            !(self.root.as_deref()).is_some_and(|r| b.starts_with(r)) && holds(s, b)
+        })
+    }
+
+    /// Whether [`Self::concrete`] changes `s`.
+    pub(crate) fn has_placeholder(s: &str) -> bool {
+        s.as_bytes().contains(&1)
+    }
+
+    /// Appends `s` with the build folder and the checkout written as placeholders (the build
+    /// folder first, in case it is inside the checkout) to `out`.
+    pub(crate) fn push_generic(&self, s: &str, out: &mut String) {
+        let mut push = |part: &str| match &self.root {
+            Some(r) => {
+                for (i, part) in part.split(r.as_str()).enumerate() {
+                    out.push_str(if i > 0 { ROOT } else { "" });
+                    out.push_str(part);
+                }
+            }
+            None => out.push_str(part),
+        };
+        match &self.build {
+            Some(b) => {
+                for (i, part) in s.split(b.as_str()).enumerate() {
+                    // no path has the placeholder's control character: it is pushed as it is
+                    push(if i > 0 { BUILD } else { "" });
+                    push(part);
+                }
+            }
+            None => push(s),
         }
     }
 
-    /// What [`Self::generic`] wrote, in this checkout.
-    pub(crate) fn concrete<'s>(&self, s: &'s str) -> Cow<'s, str> {
-        let root = self.root.as_deref().unwrap_or_default();
-        let s = replaced(Cow::Borrowed(s), ROOT, root);
-        match &self.build {
-            Some(b) => replaced(s, BUILD, b),
-            None => s,
+    /// Appends what [`Self::push_generic`] wrote, in this checkout, to `out`.
+    pub(crate) fn push_concrete(&self, s: &str, out: &mut String) {
+        let mut rest = s;
+        while let Some(at) = rest.find('\u{1}') {
+            let (before, from) = rest.split_at(at);
+            out.push_str(before);
+            rest = if let Some(after) = from.strip_prefix(ROOT) {
+                out.push_str(self.root.as_deref().unwrap_or_default());
+                after
+            } else if let (Some(b), Some(after)) = (&self.build, from.strip_prefix(BUILD)) {
+                out.push_str(b);
+                after
+            } else {
+                out.push('\u{1}');
+                &from[1..]
+            };
         }
+        out.push_str(rest);
+    }
+
+    /// [`Self::push_generic`], `s` itself when it has neither path.
+    pub(crate) fn generic<'s>(&self, s: &'s str) -> Cow<'s, str> {
+        if !self.has_path(s) {
+            return Cow::Borrowed(s);
+        }
+        let mut out = String::with_capacity(s.len());
+        self.push_generic(s, &mut out);
+        Cow::Owned(out)
+    }
+
+    /// [`Self::push_concrete`], `s` itself when it has no placeholder.
+    pub(crate) fn concrete<'s>(&self, s: &'s str) -> Cow<'s, str> {
+        if !Self::has_placeholder(s) {
+            return Cow::Borrowed(s);
+        }
+        let longest = [&self.root, &self.build].map(|p| p.as_ref().map_or(0, String::len));
+        let mut out = String::with_capacity(s.len() + longest[0].max(longest[1]));
+        self.push_concrete(s, &mut out);
+        Cow::Owned(out)
     }
 }
 
@@ -305,82 +415,98 @@ fn frame_head(raw_len: u32, lz4_len: u32) -> [u8; 8] {
     head
 }
 
-/// The `lz4_len` bytes of a frame from `r`, unpacked into `raw`: none when they are cut short or do
-/// not unpack to `raw_len` bytes.
+/// The `lz4_len` bytes of a frame from `r` (the caller knows the file has them), unpacked into
+/// `raw`: none when they are cut short or do not unpack to `raw_len` bytes.
 fn unpack<'b>(
     r: &mut impl Read,
     (raw_len, lz4_len): (u32, u32),
     packed: &mut Vec<u8>,
     raw: &'b mut Vec<u8>,
 ) -> Option<&'b [u8]> {
-    packed.clear();
-    r.take(u64::from(lz4_len)).read_to_end(packed).ok()?;
     // LZ4 unpacks to at most 255 times its size: a longer length is no frame's
-    if packed.len() != lz4_len as usize || u64::from(raw_len) > 255 * u64::from(lz4_len) + 16 {
+    if u64::from(raw_len) > 255 * u64::from(lz4_len) + 16 {
         return None;
     }
-    raw.clear();
-    raw.resize(raw_len as usize, 0);
+    let packed = sized(packed, lz4_len as usize);
+    r.read_exact(packed).ok()?;
+    let raw = sized(raw, raw_len as usize);
     let n = lz4_flex::block::decompress_into(packed, raw).ok()?;
-    (n == raw.len()).then_some(raw.as_slice())
+    (n == raw.len()).then_some(&*raw)
+}
+
+/// `bytes` as LZ4 in `packed`, with the frame's lengths: none when they are over a `u32`.
+fn pack<'b>(bytes: &[u8], packed: &'b mut Vec<u8>) -> Option<((u32, u32), &'b [u8])> {
+    let packed = sized(
+        packed,
+        lz4_flex::block::get_maximum_output_size(bytes.len()),
+    );
+    let n = lz4_flex::block::compress_into(bytes, packed).ok()?;
+    let lens = (u32::try_from(bytes.len()).ok()?, u32::try_from(n).ok()?);
+    Some((lens, &packed[..n]))
 }
 
 /// An entry being read: its variants, and the file at the first result's frame.
-struct Entry {
-    metas: Vec<VariantMeta>,
-    reader: BufReader<File>,
+struct Entry<'b> {
+    metas: Vec<VariantMeta<&'b str>>,
+    file: File,
     /// where the first result's frame starts, and the file's length
     at: u64,
     len: u64,
 }
 
-/// The entry at `path`: none when it is missing, of another format or its list cannot be read.
-fn open_entry(path: &Path, packed: &mut Vec<u8>, raw: &mut Vec<u8>) -> Option<Entry> {
-    let file = File::open(path).ok()?;
+/// The entry at `path`, its list unpacked into `list`: none when it is missing, of another format
+/// or its list cannot be read.
+fn open_entry<'b>(path: &Path, packed: &mut Vec<u8>, list: &'b mut Vec<u8>) -> Option<Entry<'b>> {
+    let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let mut reader = BufReader::with_capacity(IO_BUF, file);
     let mut head = [0u8; 12];
-    reader.read_exact(&mut head).ok()?;
-    let (magic, list) = head.split_at(4);
+    file.read_exact(&mut head).ok()?;
+    let (magic, frame) = head.split_at(4);
     if magic != MAGIC {
         return None;
     }
-    let list = lens(list.try_into().ok()?);
-    let metas = postcard::from_bytes(unpack(&mut reader, list, packed, raw)?).ok()?;
+    let frame = lens(frame.try_into().ok()?);
+    let at = 12 + u64::from(frame.1);
+    if at > len {
+        return None;
+    }
+    let metas = postcard::from_bytes(unpack(&mut file, frame, packed, list)?).ok()?;
     Some(Entry {
         metas,
-        reader,
-        at: 12 + u64::from(list.1),
+        file,
+        at,
         len,
     })
 }
 
-impl Entry {
+impl Entry<'_> {
     /// Whether every result's frame is in the file.
     fn whole(&self) -> bool {
         self.at + self.metas.iter().map(VariantMeta::frame_len).sum::<u64>() <= self.len
     }
 
     /// Variant `i`'s result as stored, unpacked into `raw`: its frame is past those before it.
-    fn payload<'b>(
+    fn payload<'r>(
         &mut self,
         i: usize,
         packed: &mut Vec<u8>,
-        raw: &'b mut Vec<u8>,
-    ) -> Option<&'b [u8]> {
+        raw: &'r mut Vec<u8>,
+    ) -> Option<&'r [u8]> {
         let skip: u64 = self.metas[..i].iter().map(VariantMeta::frame_len).sum();
         let meta = &self.metas[i];
         if self.at + skip + meta.frame_len() > self.len {
             return None;
         }
-        self.reader.seek_relative(i64::try_from(skip).ok()?).ok()?;
+        if skip > 0 {
+            self.file.seek(SeekFrom::Start(self.at + skip)).ok()?;
+        }
         let mut head = [0u8; 8];
-        self.reader.read_exact(&mut head).ok()?;
+        self.file.read_exact(&mut head).ok()?;
         let frame = (meta.payload_raw_len, meta.payload_lz4_len);
         if lens(head) != frame {
             return None;
         }
-        unpack(&mut self.reader, frame, packed, raw)
+        unpack(&mut self.file, frame, packed, raw)
     }
 }
 
@@ -471,8 +597,8 @@ impl Key {
 
 impl Session<'_> {
     /// `s` with the build folder and the checkout written as placeholders.
-    fn generic(&self, s: &str) -> String {
-        self.places.generic(s).into_owned()
+    fn generic<'s>(&self, s: &'s str) -> Cow<'s, str> {
+        self.places.generic(s)
     }
 
     /// A path with placeholders back in this checkout, not copied when it has none.
@@ -484,16 +610,26 @@ impl Session<'_> {
     }
 
     fn hash(&self, path: &Path) -> Option<Digest16> {
-        SEEN.with_borrow_mut(|(id, seen)| {
-            if *id != self.id {
-                *id = self.id;
-                seen.clear();
-            }
-            if let Some(h) = seen.get(path) {
+        SEEN.with_borrow_mut(|seen| {
+            let seen = seen.of(self.id);
+            if let Some(h) = seen.paths.get(path) {
                 return *h;
             }
             let h = self.shared_hash(path);
-            seen.insert(path.to_path_buf(), h);
+            seen.paths.insert(path.to_path_buf(), h);
+            h
+        })
+    }
+
+    /// The content hash of a file an entry lists as `path`, with placeholders.
+    fn listed_hash(&self, path: &str) -> Option<Digest16> {
+        SEEN.with_borrow_mut(|seen| {
+            let seen = seen.of(self.id);
+            if let Some(h) = seen.listed.get(path) {
+                return *h;
+            }
+            let h = self.shared_hash(&self.concrete(path));
+            seen.listed.insert(path.into(), h);
             h
         })
     }
@@ -580,22 +716,26 @@ impl Session<'_> {
     }
 
     /// Whether the files `meta`'s parse read still have their content and exclusion status.
-    fn matches(&self, meta: &VariantMeta) -> bool {
+    fn matches(&self, meta: &VariantMeta<&str>) -> bool {
         meta.excluded_deps
             .iter()
             .all(|(rel, excluded)| self.scope.excluded(rel) == *excluded)
             && meta
                 .deps
                 .iter()
-                .all(|(p, h)| self.hash(&self.concrete(p)) == Some(*h))
+                .all(|(p, h)| self.listed_hash(p) == Some(*h))
     }
 
     /// The result of `key` that `pick` picks from its entry's list, read past the frames before it.
-    fn read_tu(&self, key: &Key, pick: impl FnOnce(&[VariantMeta]) -> Option<usize>) -> Option<Tu> {
-        with_bufs(|packed, raw| {
-            let mut entry = open_entry(&key.path, packed, raw)?;
+    fn read_tu(
+        &self,
+        key: &Key,
+        pick: impl FnOnce(&[VariantMeta<&str>]) -> Option<usize>,
+    ) -> Option<Tu> {
+        with_bufs(|bufs| {
+            let mut entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
             let i = pick(&entry.metas)?;
-            let bytes = entry.payload(i, packed, raw)?;
+            let bytes = entry.payload(i, &mut bufs.packed, &mut bufs.result)?;
             let mut tu: Tu = crate::worker::decode(bytes, &self.places).ok()?;
             if self.collect_coverage {
                 tu.includes = self.includes(&entry.metas[i]);
@@ -609,7 +749,7 @@ impl Session<'_> {
         self.read_tu(key, |metas| metas.iter().position(|m| self.matches(m)))
     }
 
-    fn includes(&self, meta: &VariantMeta) -> Vec<PathBuf> {
+    fn includes(&self, meta: &VariantMeta<&str>) -> Vec<PathBuf> {
         meta.deps
             .iter()
             .map(|(p, _)| self.concrete(p).into_owned())
@@ -618,8 +758,8 @@ impl Session<'_> {
 
     /// The id and the head of that result, from the first frame of the entry only.
     fn check_meta(&self, key: &Key, heads: bool) -> Option<([u8; 32], CachedHead)> {
-        with_bufs(|packed, raw| {
-            let entry = open_entry(&key.path, packed, raw)?;
+        with_bufs(|bufs| {
+            let entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
             let mut meta = entry.metas.into_iter().find(|m| self.matches(m))?;
             if heads && self.collect_coverage {
                 meta.head.includes = self.includes(&meta);
@@ -673,7 +813,7 @@ impl Session<'_> {
             };
 
             let h = self.hash(p)?;
-            deps.push((self.generic(&p.to_string_lossy()), h));
+            deps.push((self.generic(&p.to_string_lossy()).into_owned(), h));
         }
         deps.sort();
         deps.dedup();
@@ -720,9 +860,13 @@ impl Session<'_> {
     /// and the rest written as placeholders.
     fn store(&self, key: &Key, unit: &Unit, tu: &mut Tu) -> bool {
         let head = ReplyHead::take(tu);
-        let raw = crate::worker::encode(&*tu, &self.places, Vec::new());
-        let stored =
-            raw.is_ok_and(|raw| self.put_raw(key, unit, &head, &raw) == PutOutcome::Stored);
+        let buf = BUFS.with_borrow_mut(|bufs| std::mem::take(&mut bufs.encoded));
+        let stored = crate::worker::encode(&*tu, &self.places, buf).is_ok_and(|mut raw| {
+            let stored = self.put_raw(key, unit, &head, &raw) == PutOutcome::Stored;
+            trim(&mut raw);
+            BUFS.with_borrow_mut(|bufs| bufs.encoded = raw);
+            stored
+        });
         tu.includes = head.includes;
         stored
     }
@@ -743,25 +887,22 @@ impl Session<'_> {
         let Some(mut meta) = self.meta(unit, &head.includes) else {
             return PutOutcome::NotStored;
         };
-        let payload = lz4_flex::block::compress(raw);
-        let (Ok(raw_len), Ok(lz4_len)) = (u32::try_from(raw.len()), u32::try_from(payload.len()))
-        else {
-            return PutOutcome::NotStored;
-        };
         meta.head = CachedHead::of(head, &self.places);
-        (meta.payload_raw_len, meta.payload_lz4_len) = (raw_len, lz4_len);
-        let locks = &self.cache.locks;
-        let _same_key = locks[usize::from(key.key_hash_byte()) % locks.len()]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let written = with_bufs(|packed, raw| {
-            let old = open_entry(&key.path, packed, raw).filter(Entry::whole);
-            write_entry(&key.path, &meta, &payload, old)
-        });
-        match written {
-            Ok(()) => PutOutcome::Stored,
-            Err(_) => PutOutcome::NotStored,
-        }
+        with_bufs(|bufs| {
+            let Some((lens, payload)) = pack(raw, &mut bufs.result) else {
+                return PutOutcome::NotStored;
+            };
+            (meta.payload_raw_len, meta.payload_lz4_len) = lens;
+            let locks = &self.cache.locks;
+            let _same_key = locks[usize::from(key.key_hash_byte()) % locks.len()]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let old = open_entry(&key.path, &mut bufs.packed, &mut bufs.list).filter(Entry::whole);
+            match write_entry(&key.path, &meta, payload, old) {
+                Ok(()) => PutOutcome::Stored,
+                Err(_) => PutOutcome::NotStored,
+            }
+        })
     }
 }
 
@@ -1149,7 +1290,7 @@ fn write_entry(
     let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
     File::create(&tmp)
-        .and_then(|file| write_frames(BufWriter::with_capacity(IO_BUF, file), new, payload, old))
+        .and_then(|file| write_frames(file, new, payload, old))
         .and_then(|()| std::fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
@@ -1159,13 +1300,13 @@ fn write_entry(
 /// The list of the variants, `new`'s result, then the results of `old` other than `new`'s
 /// ([`VARIANTS`] in all), their frames copied as they are.
 fn write_frames(
-    mut out: BufWriter<File>,
+    mut out: File,
     new: &VariantMeta,
     payload: &[u8],
     old: Option<Entry>,
 ) -> io::Result<()> {
-    let (old, mut reader) = match old {
-        Some(e) => (e.metas, Some(e.reader)),
+    let (old, mut from) = match old {
+        Some(e) => (e.metas, Some(e.file)),
         None => (Vec::new(), None),
     };
     let mut kept = 1;
@@ -1178,34 +1319,43 @@ fn write_frames(
         })
         .collect();
     let kept_metas = old.iter().zip(&keep).filter(|(_, k)| **k).map(|(m, _)| m);
-    let metas: Vec<&VariantMeta> = std::iter::once(new).chain(kept_metas).collect();
-    write_list(&mut out, &metas)?;
-    out.write_all(&frame_head(new.payload_raw_len, new.payload_lz4_len))?;
+    let mut start = list_frame(new, &kept_metas.collect::<Vec<_>>())?;
+    start.extend_from_slice(&frame_head(new.payload_raw_len, new.payload_lz4_len));
+    out.write_all(&start)?;
     out.write_all(payload)?;
-    if let Some(r) = reader.as_mut() {
+    if let Some(from) = from.as_mut() {
         for (m, keep) in old.iter().zip(keep) {
-            copy_frame(r, m.frame_len(), keep.then_some(&mut out))?;
+            copy_frame(from, m.frame_len(), keep.then_some(&mut out))?;
         }
     }
-    out.flush()
+    Ok(())
 }
 
-/// The magic and the list frame.
-fn write_list(out: &mut impl Write, metas: &[&VariantMeta]) -> io::Result<()> {
-    let list = postcard::to_stdvec(metas).map_err(io::Error::other)?;
+/// The magic and the list frame: `new`, then `kept`.
+fn list_frame(new: &VariantMeta, kept: &[&VariantMeta<&str>]) -> io::Result<Vec<u8>> {
+    // a postcard sequence, its length before its items: those of `kept` are of another type
+    let list = postcard::to_stdvec(&(1 + kept.len(), new))
+        .and_then(|list| {
+            kept.iter()
+                .try_fold(list, |list, m| postcard::to_extend(m, list))
+        })
+        .map_err(io::Error::other)?;
     let packed = lz4_flex::block::compress(&list);
     let len = |n: usize| u32::try_from(n).map_err(io::Error::other);
-    out.write_all(MAGIC)?;
-    out.write_all(&frame_head(len(list.len())?, len(packed.len())?))?;
-    out.write_all(&packed)
+    let mut out = Vec::with_capacity(20 + packed.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&frame_head(len(list.len())?, len(packed.len())?));
+    out.extend_from_slice(&packed);
+    Ok(out)
 }
 
-/// The next `frame` bytes of `r`, copied to `out` or skipped.
-fn copy_frame(r: &mut BufReader<File>, frame: u64, out: Option<&mut impl Write>) -> io::Result<()> {
+/// The next `frame` bytes of `from`, copied to `out` or skipped.
+fn copy_frame(from: &mut File, frame: u64, out: Option<&mut File>) -> io::Result<()> {
     let Some(out) = out else {
-        return r.seek_relative(i64::try_from(frame).map_err(io::Error::other)?);
+        let skip = i64::try_from(frame).map_err(io::Error::other)?;
+        return from.seek(SeekFrom::Current(skip)).map(drop);
     };
-    if io::copy(&mut r.take(frame), out)? != frame {
+    if io::copy(&mut from.take(frame), out)? != frame {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(())
@@ -1215,16 +1365,17 @@ fn copy_frame(r: &mut BufReader<File>, frame: u64, out: Option<&mut impl Write>)
 /// results as JSON.
 #[cfg(test)]
 pub(crate) fn stored_variants(path: &Path) -> Vec<serde_json::Value> {
-    let (mut packed, mut raw) = (Vec::new(), Vec::new());
-    let metas = open_entry(path, &mut packed, &mut raw)
-        .expect("entry")
-        .metas;
+    let mut bufs = Bufs::default();
     let mut variants = Vec::new();
-    for (i, m) in metas.into_iter().enumerate() {
-        let mut entry = open_entry(path, &mut packed, &mut raw).expect("entry");
-        let bytes = entry.payload(i, &mut packed, &mut raw).expect("result");
-        let tu: Tu = postcard::from_bytes(bytes).expect("result");
-        let (deps, excluded_deps) = (m.deps, m.excluded_deps);
+    for i in 0.. {
+        let mut entry = open_entry(path, &mut bufs.packed, &mut bufs.list).expect("entry");
+        if i == entry.metas.len() {
+            break;
+        }
+        let bytes = entry.payload(i, &mut bufs.packed, &mut bufs.result);
+        let tu: Tu = postcard::from_bytes(bytes.expect("result")).expect("result");
+        let m = &entry.metas[i];
+        let (deps, excluded_deps) = (&m.deps, &m.excluded_deps);
         variants.push(serde_json::json!({"deps": deps, "excluded_deps": excluded_deps, "tu": tu}));
     }
     variants
@@ -1334,6 +1485,69 @@ mod tests {
         assert_eq!(s.generic("/tmp/wt-a/x.h"), "\u{1}R/x.h");
         assert_eq!(s.concrete("\u{1}R/a.h"), Path::new("/tmp/wt-a/a.h"));
         assert!(matches!(s.concrete("/elsewhere/a.h"), Cow::Borrowed(_)));
+    }
+
+    /// The rewriting in one pass gives what replacing the build folder, then the checkout gave.
+    #[test]
+    fn paths_are_rewritten_as_by_two_replacements() {
+        let builds = [None, Some("/a/a/b"), Some("/a/a"), Some("/out"), Some("/a")];
+        let texts = [
+            "",
+            "/",
+            "f",
+            "_ZN1a1bEv",
+            "/a/a",
+            "/a/a/a/b",
+            "/a/a/b/a/a/b/x /a/a/a/a/y",
+            "-I/out/gen:/a/a/out/é.h/out",
+            "x/a/a/bb/a",
+        ];
+        for build in builds {
+            let places = Placeholders::new(Path::new("/a/a"), build.map(Path::new));
+            for text in texts {
+                let two = text.replace(build.unwrap_or("\0"), BUILD);
+                let two = two.replace("/a/a", ROOT);
+                assert_eq!(places.generic(text), two, "{build:?} {text}");
+                assert_eq!(places.has_path(text), two != text, "{build:?} {text}");
+                assert_eq!(places.concrete(&two), text, "{build:?} {text}");
+            }
+            for text in ["\u{1}", "\u{1}\u{1}Rx\u{1}", "\u{1}é\u{1}B"] {
+                let two = text.replace(ROOT, "/a/a");
+                let two = build.map_or(two.clone(), |b| two.replace(BUILD, b));
+                assert_eq!(places.concrete(text), two, "{build:?} {text:?}");
+            }
+        }
+    }
+
+    /// The list of an entry is one postcard sequence of its variants, those kept borrowed or not.
+    #[test]
+    fn the_list_is_a_postcard_sequence_of_owned_or_borrowed_variants() {
+        let meta = |n: u8| VariantMeta {
+            id: [n; 32],
+            head: CachedHead {
+                file: format!("\u{1}R/{n}.c"),
+                error_count: 300,
+                ..CachedHead::default()
+            },
+            deps: vec![
+                (format!("\u{1}R/{n}.h"), [n; 16]),
+                ("/usr/x.h".into(), [7; 16]),
+            ],
+            excluded_deps: vec![(format!("{n}.h"), n == 1)],
+            payload_lz4_len: 70_000,
+            payload_raw_len: 5,
+        };
+        let all = [meta(1), meta(2), meta(3)];
+        let sequence = postcard::to_stdvec(all.as_slice()).expect("list");
+        let borrowed: Vec<VariantMeta<&str>> = postcard::from_bytes(&sequence).expect("read");
+        let frame = list_frame(&all[0], &[&borrowed[1], &borrowed[2]]).expect("frame");
+        let (raw_len, lz4_len) = lens(frame[4..12].try_into().expect("lens"));
+        assert_eq!(
+            (&frame[..4], frame.len()),
+            (&MAGIC[..], 12 + lz4_len as usize)
+        );
+        let list = lz4_flex::block::decompress(&frame[12..], raw_len as usize).expect("unpack");
+        assert_eq!(list, sequence);
     }
 
     #[test]
