@@ -2,6 +2,38 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.6 (2026-12-23)
+
+프로파일 기반 병렬 웨이브 C/C++ RSI(Wave 1·2 누적 9개 최적화 커밋)를 통합해 **대규모 C/C++ 웜 캐시 병합·`validate` 스트리밍 검증·콜드 파싱·리포트 출력**의 Peak RSS, CPU 명령 수 및 실행 시간을 크게 절감한 성능 패치 릴리스. 모든 JSON·리포트 의미 출력과 5개 C/C++ 벤치마크 워크로드의 바이트 동등성을 유지하며, 외부 크레이트 추가 없이 `#![forbid(unsafe_code)]`를 그대로 지킨다. `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`)/Perforce(`version = 2`) 호환성은 모두 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` 유지
+- **파싱 캐시**: `repo-atlas-cpp-cache/24` **유지**
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/dist/atlas.wasm`은 `0.5.6` 및 `atlas-model` 최적화에 맞춰 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.6`**로 동기화
+
+### 주요 변경 사항
+
+- **`atlas-cpp` 헤더 사실·수신자 플로우 중복 제거 및 단계별 조기 해제 (`crates/atlas-cpp/src/{gather,merge,assembly,direct,placement,records,poly/facts}.rs`)**:
+  - TU 수집 단계에서 그룹별 중복 헤더 사실(`tests_api.decls`, `indirect.flows`/`Val`, `poly.methods`, `poly.flows`, `poly.bindings`)과 미사용 owner를 조기 정리해 대규모 C++ 웜 병합 Peak RSS를 44% 이상 절감
+  - `assembly` 단계별 입력 조기 drop, 함수당 단일 정렬 엣지 인덱스, 단일 버퍼 `dep_hashes`, in-place `cut_code` 적용
+- **`atlas-cpp` 간접/다형/컨텍스트 해석 및 파싱·캐시 경로 최적화 (`crates/atlas-cpp/src/{cache,worker,parse*,refs,indirect/*,poly/*,context/*}.rs`)**:
+  - `indirect`·`poly`·`context` 키/값 차용, 슬롯 셋 move, flat context 배열 및 `FxHash` 적용
+  - 파싱 캐시(`FORMAT 24` 유지) `&str` 의존성 경로 차용, 세션 소유 버퍼 재사용, 1바이트 placeholder fast-path 및 직접 오프셋 웜 로드 적용
+  - TU 단위 AST walk 버퍼 재사용, leaf child libclang 조회 생략, 클래스별 템플릿 인자 캐시 적용
+- **`atlas-model`·`atlas-cli` 스트리밍 검증/리포트 및 `--no-code` 조기 해제 (`crates/atlas-model/src/{validate/file,schema,json/*}.rs`, `crates/atlas-cli/src/{format,cpp_build,update}.rs`, `crates/atlas-cpp/src/report.rs`)**:
+  - `repo-atlas validate` 및 `read_checked`가 `serde_json::Value` DOM과 전체 원문 메모리 적재 없이 스트리밍 타입 검증 수행(비표준/오류 JSON 안전 폴백 유지)
+  - `write_cpp_report`를 `serde_json::to_writer_pretty` 스트리밍으로 전환하고, `UnitCoverage::new` 스레드별 include 경로 정규화 공유 및 `--no-code` 본문 조기 해제 적용
+  - 레코드 목록 초기 용량 튜닝 및 인라인 JSON 쓰기로 읽기 할당·복사 절감
+- **실측 A/B 개선 결과 (Linux x86-64, `v0.5.5` 대비 `hyperfine 2.0` 교차 6쌍 중앙값, 전 워크로드 `BYTE=` 일치)**:
+  - `cpp-rocksdb-warm` (377 C++ TU, 100% 캐시 병합): Peak RSS **-44.4%** (`1288.9 → 716.9 MiB`, -572 MiB), CPU instructions **-25.6% (1.34×)**, Wall-clock **-2.3%**
+  - `cpp-rocksdb-validate` (50 MB C++ JSON): Wall-clock **-71.7% (3.54×)**, CPU instructions **-60.7% (2.54×)**, Peak RSS **-76.3%** (`486.7 → 115.6 MiB`)
+  - `cpp-rocksdb-cold8` (8 heavy `db/*.cc` TU, `--no-cache -j4`): Wall-clock **-20.5% (1.26×)**, CPU instructions **-1.5%**
+  - `holdout-libgit2-warm` (225 C TU): Wall-clock **-14.3% (1.17×)**, CPU instructions **-28.1% (1.39×)**, Peak RSS **-11.5%**
+  - `holdout-libgit2-cold` (225 C TU, `--no-cache -j8`): Wall-clock **-3.9%**, CPU instructions **-2.8%**
+
 ## v0.5.5 (2026-12-23)
 
 `atlas-harness` Self-RSI(4라운드 누적 9개 최적화 커밋)를 통합해 **`build`(SCIP/추출)·`diff-data`·`pack`(오프라인 HTML 압축)**의 CPU 명령 수, 실측 실행 시간 및 Peak RSS를 대규모로 절감한 성능 패치 릴리스. 모든 JSON·`diff-data` 출력 바이트와 `pack` 압축 페이로드의 비트 동등성을 유지하며, 외부 크레이트 추가 없이 `#![forbid(unsafe_code)]`를 그대로 지킨다. `atlas-data`(`repo-atlas/1`)·`delta`·`packed` v4·파싱 캐시 `FORMAT 24`·`libatlas_clang` 사이드카(`clang-v0.3.0`, ABI v3) 및 기존 Git(`version = 1`)/Perforce(`version = 2`) 호환성은 모두 유지한다.
