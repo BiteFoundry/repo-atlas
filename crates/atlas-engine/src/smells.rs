@@ -111,45 +111,69 @@ pub fn smells(
     refs_index: Option<&RefsIndex>,
     opts: &SmellOptions,
 ) -> SmellsResult {
-    let cx = Cx {
+    SmellsResult::of_kinds(
+        &SmellKind::ALL,
         atlas,
         view,
-        metrics: static_metrics,
-        prefix: norm_path(opts.scope_prefix.as_deref().unwrap_or_default()),
-        krate: opts.krate.as_deref(),
-    };
-    let mut items = Vec::new();
-    for kind in SmellKind::ALL {
-        if opts.kind.is_some_and(|k| k != kind) {
-            continue;
+        static_metrics,
+        refs_index,
+        opts,
+    )
+}
+
+impl SmellsResult {
+    /// [`smells`] with the detectors of `kinds` alone, the others' counts being 0. `opts.kind` still
+    /// applies.
+    pub fn of_kinds(
+        kinds: &[SmellKind],
+        atlas: &Atlas,
+        view: &View<'_>,
+        static_metrics: &StaticMetricsIndex,
+        refs_index: Option<&RefsIndex>,
+        opts: &SmellOptions,
+    ) -> SmellsResult {
+        let cx = Cx {
+            atlas,
+            view,
+            metrics: static_metrics,
+            prefix: norm_path(opts.scope_prefix.as_deref().unwrap_or_default()),
+            krate: opts.krate.as_deref(),
+        };
+        let mut items = Vec::new();
+        for kind in SmellKind::ALL {
+            if !kinds.contains(&kind) || opts.kind.is_some_and(|k| k != kind) {
+                continue;
+            }
+            match kind {
+                SmellKind::GodFunction => cx.god_functions(&mut items),
+                SmellKind::Hub => cx.hubs(&mut items),
+                SmellKind::ModuleCycle => cx.module_cycles(&mut items),
+                SmellKind::Duplicate => cx.duplicates(&mut items),
+                SmellKind::Unreached => cx.unreached(&mut items),
+                SmellKind::GlobalState => cx.global_state(refs_index, &mut items),
+                SmellKind::NestedLoop => cx.nested_loops(&mut items),
+                SmellKind::LoopHotOp => cx.loop_hot_ops(&mut items),
+            }
         }
-        match kind {
-            SmellKind::GodFunction => cx.god_functions(&mut items),
-            SmellKind::Hub => cx.hubs(&mut items),
-            SmellKind::ModuleCycle => cx.module_cycles(&mut items),
-            SmellKind::Duplicate => cx.duplicates(&mut items),
-            SmellKind::Unreached => cx.unreached(&mut items),
-            SmellKind::GlobalState => cx.global_state(refs_index, &mut items),
-            SmellKind::NestedLoop => cx.nested_loops(&mut items),
-            SmellKind::LoopHotOp => cx.loop_hot_ops(&mut items),
+        fn rest(i: &SmellItem) -> (&str, &str, Option<&str>, Option<u32>) {
+            (i.kind.as_str(), &i.target, i.file.as_deref(), i.line)
         }
-    }
-    items.sort_by(|a, b| {
-        let rest = |i: &SmellItem| (i.kind.as_str(), i.target.clone(), i.file.clone(), i.line);
-        (a.severity.cmp(&b.severity))
-            .then(b.score.total_cmp(&a.score))
-            .then_with(|| rest(a).cmp(&rest(b)))
-    });
-    let mut counts: BTreeMap<String, usize> = (SmellKind::ALL.iter())
-        .map(|k| (k.as_str().to_string(), 0))
-        .collect();
-    for i in &items {
-        *counts.entry(i.kind.as_str().to_string()).or_default() += 1;
-    }
-    SmellsResult {
-        counts,
-        total: items.len(),
-        items,
+        items.sort_by(|a, b| {
+            (a.severity.cmp(&b.severity))
+                .then(b.score.total_cmp(&a.score))
+                .then_with(|| rest(a).cmp(&rest(b)))
+        });
+        let mut counts: BTreeMap<String, usize> = (SmellKind::ALL.iter())
+            .map(|k| (k.as_str().to_string(), 0))
+            .collect();
+        for i in &items {
+            *counts.entry(i.kind.as_str().to_string()).or_default() += 1;
+        }
+        SmellsResult {
+            counts,
+            total: items.len(),
+            items,
+        }
     }
 }
 
@@ -217,7 +241,8 @@ struct Cx<'v, 'a> {
 
 impl<'a> Cx<'_, 'a> {
     fn in_scope(&self, f: &Function) -> bool {
-        self.krate.is_none_or(|k| f.krate == k) && norm_path(&f.file).starts_with(&self.prefix)
+        self.krate.is_none_or(|k| f.krate == k)
+            && (self.prefix.is_empty() || norm_path(&f.file).starts_with(&self.prefix))
     }
 
     fn function(&self, id: &str) -> Option<&'a Function> {

@@ -7,10 +7,11 @@ use crate::{
 };
 use atlas_engine::{
     Engine, HotspotOptions, HotspotSort, MetricsSidecar, Node, Reached, SmellKind, SmellOptions,
-    StaticTestReach, View, compute_static_metrics, hotspots, smells, static_test_count_for,
+    SmellsResult, StaticTestReach, View, compute_static_metrics, hotspots, static_test_count_for,
 };
-use atlas_model::{Atlas, schema::Function};
+use atlas_model::{Atlas, History, schema::Function};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
@@ -161,24 +162,59 @@ pub fn resolve_macro_type_def(atlas: &Atlas, root: &Path, cand_id: &str) -> Opti
         .filter(|d| d.0 == file)
 }
 
+fn slashes(path: &str) -> Cow<'_, str> {
+    if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
 fn matches_exclude_prefix(path: &str, prefix: &str) -> bool {
-    let prefix = prefix.replace('\\', "/");
-    path.replace('\\', "/")
-        .strip_prefix(prefix.trim_end_matches('/'))
+    is_under(&slashes(path), slashes(prefix).trim_end_matches('/'))
+}
+
+/// Whether `path` is `dir` or in it, both with `/` separators.
+fn is_under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
         .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
 }
 
 pub fn matches_readonly_prefix(path: &str, prefix: &str) -> bool {
-    path.replace('\\', "/")
-        .starts_with(&prefix.replace('\\', "/"))
+    slashes(path).starts_with(&*slashes(prefix))
 }
 
-fn excluded(file: &str, queue: &Queue, readonly: &[String]) -> bool {
-    queue
-        .exclude_prefix
-        .iter()
-        .any(|p| matches_exclude_prefix(file, p))
-        || readonly.iter().any(|p| matches_readonly_prefix(file, p))
+/// Whether a file is under a prefix the queue excludes or a read-only one. The prefixes are
+/// normalized once for all files.
+fn excluder(queue: &Queue, readonly: &[String]) -> impl Fn(&str) -> bool {
+    let excluded: Vec<_> = (queue.exclude_prefix.iter())
+        .map(|p| slashes(p).trim_end_matches('/').to_owned())
+        .collect();
+    let readonly: Vec<_> = readonly.iter().map(|p| slashes(p)).collect();
+    move |file| {
+        let file = slashes(file);
+        excluded.iter().any(|dir| is_under(&file, dir))
+            || readonly.iter().any(|p| file.starts_with(&**p))
+    }
+}
+
+/// The base snapshot, as `Engine::new(atlas)?.view(0)` gives it, without copying it when no commit
+/// follows. The engine's one error, a policy pattern that does not compile, comes from an atlas
+/// that has the policy and nothing else.
+fn base_view(atlas: &Atlas) -> anyhow::Result<View<'_>> {
+    if atlas.policy.is_some() {
+        Engine::new(&Atlas::from_value(serde_json::json!({
+            "schema": atlas_model::SCHEMA, "repo": {"name": ""}, "crates": [],
+            "base": {"commit": {"sha": ""}, "functions": [], "edges": [], "commands": []},
+            "policy": atlas.policy,
+        }))?)?;
+    }
+    let history = History::new(atlas);
+    Ok(View::new(if atlas.commits().is_empty() {
+        history.into_last()
+    } else {
+        history.snapshot(0)
+    }))
 }
 
 enum ResolvedSeed {
@@ -300,7 +336,7 @@ pub struct ScopeFilter<'a> {
 
 impl<'a> ScopeFilter<'a> {
     pub fn new(atlas: &'a Atlas, scope: &'a TriageScope) -> anyhow::Result<Self> {
-        let view = Engine::new(atlas)?.view(0);
+        let view = base_view(atlas)?;
         Ok(Self::of_view(&view, scope, || false)?.expect("no time budget"))
     }
 
@@ -511,10 +547,9 @@ pub fn rsi_candidates_scoped(
     root: &Path,
     filter: &TriageScope,
 ) -> anyhow::Result<Vec<Candidate>> {
-    let engine = Engine::new(atlas)?;
-    let view = engine.view(0);
+    let view = base_view(atlas)?;
     let filter = ScopeFilter::of_view(&view, filter, || false)?.expect("no time budget");
-    let excluded = |file: &str| excluded(file, queue, readonly);
+    let excluded = excluder(queue, readonly);
     let eligible = |f: &Function| {
         !excluded(&f.file)
             && filter.function(f)
@@ -523,11 +558,22 @@ pub fn rsi_candidates_scoped(
                     && !exhausted.contains(&(f.id.clone(), f.hash.clone()))))
     };
     let index = compute_static_metrics(atlas, &view);
-    let mut loops = smells(atlas, &view, &index, None, &SmellOptions::default()).items;
+    let with_macros = target.is_none() && (scope == Scope::Macro || scope == Scope::Hybrid);
+    // the first three only seed macro clusters
+    let kinds = [
+        SmellKind::GodFunction,
+        SmellKind::Hub,
+        SmellKind::Duplicate,
+        SmellKind::NestedLoop,
+        SmellKind::LoopHotOp,
+    ];
+    let kinds = if with_macros { &kinds } else { &kinds[3..] };
+    let options = SmellOptions::default();
+    let mut loops = SmellsResult::of_kinds(kinds, atlas, &view, &index, None, &options).items;
     let mut macros = Vec::new();
-    if target.is_none() && (scope == Scope::Macro || scope == Scope::Hybrid) {
+    if with_macros {
         if let Some(s) = sidecar {
-            macros = macro_plan::discover(atlas, &view, root, s, objective, &loops, excluded);
+            macros = macro_plan::discover(atlas, &view, root, s, objective, &loops, &excluded);
             macros.retain(|c| {
                 resolve_candidate(atlas, c).is_some_and(|r| {
                     filter.candidate(&r)
@@ -743,7 +789,7 @@ fn ranked_candidates(
     if expired() {
         return timeout(0, 0);
     }
-    let view = &Engine::new(atlas)?.view(0);
+    let view = &base_view(atlas)?;
     let Some(filter) = ScopeFilter::of_view(view, scope, expired)? else {
         return timeout(0, 0);
     };
@@ -767,11 +813,11 @@ fn ranked_candidates(
         ),
     };
     // the kinds in the order above (their scores do not compare), each in the engine's order
-    let mut smelly = smells(atlas, view, &index, None, &SmellOptions::default()).items;
+    let options = SmellOptions::default();
+    let mut smelly = SmellsResult::of_kinds(kinds, atlas, view, &index, None, &options).items;
     if expired() {
         return timeout(scanned, 0);
     }
-    smelly.retain(|i| kinds.contains(&i.kind));
     smelly.sort_by_key(|i| kinds.iter().position(|k| *k == i.kind));
     let smelly = smelly.into_iter();
     // a duplicate names its hash: its first function stands for the group
@@ -784,7 +830,13 @@ fn ranked_candidates(
         sort_by,
         ..HotspotOptions::default()
     };
-    let hot = hotspots(atlas, view, &index, sidecar, &options).rows;
+    // without a profile every row would be dropped below
+    let unprofiled = mode == Mode::Perf && sidecar.is_none_or(|s| s.profile.is_empty());
+    let hot = if unprofiled {
+        Vec::new()
+    } else {
+        hotspots(atlas, view, &index, sidecar, &options).rows
+    };
     if expired() {
         return timeout(scanned, 0);
     }
@@ -809,6 +861,7 @@ fn ranked_candidates(
         Mode::Perf => Box::new(rows.chain(smelly)),
     };
 
+    let excluded = excluder(queue, readonly);
     let tests = StaticTestReach::new(atlas, view);
     let tested = (mode == Mode::Struct).then(|| tests.functions_reached_by_any_test());
     let mut seen = HashSet::new();
@@ -818,7 +871,7 @@ fn ranked_candidates(
             return timeout(scanned, out.len());
         }
         if let Some((n, _, &f)) = view.snapshot.functions.get_full(id.as_str())
-            && !excluded(&f.file, queue, readonly)
+            && !excluded(&f.file)
             && filter.function(f)
             && seen.insert(n)
         {
@@ -852,7 +905,6 @@ fn ranked_candidates(
     if expired() {
         return timeout(scanned, scored);
     }
-    let excluded = |file: &str| excluded(file, queue, readonly);
     select_target(atlas, view, winners, excluded, &filter, target).map(TriageOutcome::Complete)
 }
 
@@ -892,6 +944,28 @@ mod tests {
         )
         .unwrap();
         (a, s)
+    }
+
+    #[test]
+    fn base_view_leaves_commits_out_and_refuses_a_bad_policy() {
+        let (a, _) = paired();
+        let mut json = serde_json::to_value(&a).unwrap();
+        json["commits"] = serde_json::json!([
+            {"sha": "1", "delta": {"functions": {"removed": ["b"]}}}
+        ]);
+        json["policy"] = serde_json::json!({"fullRunPaths": [r"\.cmake$"]});
+        let mut later = Atlas::from_value(json).unwrap();
+        for atlas in [&a, &later] {
+            let engine = Engine::new(atlas).unwrap().view(0);
+            let view = base_view(atlas).unwrap();
+            assert_eq!(view.snapshot, engine.snapshot);
+            assert!(view.graph.node("b").is_some());
+        }
+        later.policy.as_mut().unwrap().full_run_paths = vec!["(".into()];
+        assert_eq!(
+            base_view(&later).err().unwrap().to_string(),
+            Engine::new(&later).err().unwrap().to_string()
+        );
     }
 
     #[test]

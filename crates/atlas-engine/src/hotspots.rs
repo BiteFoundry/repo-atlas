@@ -171,19 +171,42 @@ pub struct HotspotsResult {
 /// `Function.code` without comments and literals, and the snapshot's edges out of and into it.
 pub fn compute_static_metrics(atlas: &Atlas, view: &View<'_>) -> StaticMetricsIndex {
     let _ = atlas;
-    let functions = view.snapshot.functions.iter();
-    let mut by_id: HashMap<String, StaticMetrics> = functions
-        .map(|(&id, f)| (id.to_string(), function_metrics(f)))
-        .collect();
+    let functions = &view.snapshot.functions;
+    let listed: Vec<&Function> = functions.values().copied().collect();
+    let mut metrics = measure_all(&listed);
     for e in view.snapshot.edges.values().flatten() {
-        if let Some(m) = by_id.get_mut(e.from.as_str()) {
-            m.fan_out += 1;
+        if let Some(n) = functions.get_index_of(e.from.as_str()) {
+            metrics[n].fan_out += 1;
         }
-        if let Some(m) = by_id.get_mut(e.to.as_str()) {
-            m.fan_in += 1;
+        if let Some(n) = functions.get_index_of(e.to.as_str()) {
+            metrics[n].fan_in += 1;
         }
     }
-    StaticMetricsIndex { by_id }
+    let ids = functions.keys().map(|id| id.to_string());
+    StaticMetricsIndex {
+        by_id: ids.zip(metrics).collect(),
+    }
+}
+
+/// [`function_metrics`] of each function, in order. A large snapshot is split between threads; where
+/// there are none (WebAssembly) `available_parallelism` is an error.
+fn measure_all(functions: &[&Function]) -> Vec<StaticMetrics> {
+    fn measure(part: &[&Function]) -> Vec<StaticMetrics> {
+        part.iter().map(|f| function_metrics(f)).collect()
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    if functions.len() < 256 || threads == 1 {
+        return measure(functions);
+    }
+    std::thread::scope(|s| {
+        let parts: Vec<_> = (functions.chunks(functions.len().div_ceil(threads)))
+            .map(|part| s.spawn(move || measure(part)))
+            .collect();
+        let join = |t: std::thread::ScopedJoinHandle<'_, _>| {
+            t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+        };
+        parts.into_iter().flat_map(join).collect()
+    })
 }
 
 /// Ranks hotspot functions by composite static + optional profile/history/OWNERS score. Each
@@ -204,7 +227,8 @@ pub fn hotspots(
     let mut rows = Vec::new();
     for (&id, &f) in &view.snapshot.functions {
         let in_crate = opts.krate.as_ref().is_none_or(|k| f.krate == *k);
-        if !in_crate || !norm_path(&f.file).starts_with(&prefix) {
+        let in_scope = || prefix.is_empty() || norm_path(&f.file).starts_with(&prefix);
+        if !in_crate || !in_scope() {
             continue;
         }
         let cached = static_index.by_id.get(id).copied();
@@ -263,9 +287,9 @@ fn function_metrics(f: &Function) -> StaticMetrics {
             ..StaticMetrics::default()
         };
     }
-    let code = strip(f.code.as_bytes());
-    let (cyclomatic, max_nesting, loop_depth) = branches_and_nesting(&code);
-    let params = params(&code, &f.name);
+    let code = f.code.as_bytes();
+    let (cyclomatic, max_nesting, loop_depth, body) = branches_and_nesting(code);
+    let params = params(code, body, &f.name);
     StaticMetrics {
         lines,
         cyclomatic,
@@ -286,31 +310,52 @@ fn find(s: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
     Some(from + k)
 }
 
-/// The code with every byte of each comment, string literal and char literal replaced by a space
-/// (a newline stays), so that what they spell is not counted, the tokens around them stay apart
-/// and every line keeps its number. Every delimiter is ASCII, and no byte of a multi-byte UTF-8
-/// character is.
-fn strip(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        let end = match (s[i], s.get(i + 1).copied()) {
-            (b'/', Some(b'/')) => Some(find(s, i, b"\n").unwrap_or(s.len())),
-            (b'/', Some(b'*')) => Some(find(s, i + 2, b"*/").map_or(s.len(), |k| k + 2)),
-            (b'"', _) => Some(string_end(s, i)),
-            (b'\'', _) => char_end(s, i),
-            _ => None,
-        };
-        if let Some(end) = end {
-            let blank = |&c: &u8| if c == b'\n' { b'\n' } else { b' ' };
-            out.extend(s[i..end].iter().map(blank));
-            i = end;
-        } else {
-            out.push(s[i]);
-            i += 1;
-        }
+/// The end (exclusive) of the comment, string literal or char literal that starts at `i`, which is
+/// not inside of one. Every delimiter is ASCII, and no byte of a multi-byte UTF-8 character is.
+fn literal_end(s: &[u8], i: usize) -> Option<usize> {
+    match (s[i], s.get(i + 1)) {
+        (b'/', Some(b'/')) => Some(find(s, i, b"\n").unwrap_or(s.len())),
+        (b'/', Some(b'*')) => Some(find(s, i + 2, b"*/").map_or(s.len(), |k| k + 2)),
+        (b'"', _) => Some(string_end(s, i)),
+        (b'\'', _) => char_end(s, i),
+        _ => None,
     }
-    out
+}
+
+/// The bytes of the code from `i` on, with a space for every byte of a comment, string literal or
+/// char literal (a newline stays), so that what they spell is not counted and the tokens around
+/// them stay apart.
+#[derive(Clone)]
+struct Code<'a> {
+    s: &'a [u8],
+    /// The next byte.
+    i: usize,
+    /// The end of the last literal.
+    blank: usize,
+}
+
+impl<'a> Code<'a> {
+    /// `i` is not inside of a literal.
+    fn at(s: &'a [u8], i: usize) -> Self {
+        Self { s, i, blank: i }
+    }
+}
+
+impl Iterator for Code<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        let c = *self.s.get(self.i)?;
+        if self.i >= self.blank {
+            self.blank = literal_end(self.s, self.i).unwrap_or(self.i);
+        }
+        self.i += 1;
+        Some(if self.i <= self.blank && c != b'\n' {
+            b' '
+        } else {
+            c
+        })
+    }
 }
 
 /// The end (exclusive) of the string literal whose opening quote is at `q`: past the closing
@@ -377,11 +422,11 @@ impl<'a> Loops<'a> {
             *i += 1;
         }
         let word = &s[start..*i];
-        let next = s[*i..].iter().find(|c| !c.is_ascii_whitespace());
+        let next = |i| Code::at(s, i).find(|c| !c.is_ascii_whitespace());
         let is_loop = match word {
-            b"for" => next != Some(&b'<'),
+            b"for" => next(*i) != Some(b'<'),
             b"while" => !self.after_do,
-            b"loop" => next == Some(&b'{'),
+            b"loop" => next(*i) == Some(b'{'),
             b"do" => true,
             _ => false,
         };
@@ -395,6 +440,13 @@ impl<'a> Loops<'a> {
     fn hot_op_depth(&self, rust: bool) -> u32 {
         let in_header = |w: &&(u32, u32, &[u8])| w.2 != b"for" || (!rust && w.0 == self.parens);
         (self.looping.len() + self.waiting.iter().filter(in_header).count()) as u32
+    }
+
+    /// Keeps the waiting loops for which `keep` is true; most of the time there are none.
+    fn keep_waiting(&mut self, keep: impl Fn(&(u32, u32, &[u8])) -> bool) {
+        if !self.waiting.is_empty() {
+            self.waiting.retain(|w| keep(w));
+        }
     }
 
     fn punctuation(&mut self, c: u8) {
@@ -412,30 +464,32 @@ impl<'a> Loops<'a> {
                 while let Some((_, was_do)) = self.looping.pop_if(|l| l.0 == depth) {
                     self.after_do = was_do;
                 }
-                self.depth = depth.saturating_sub(1);
-                self.waiting.retain(|w| w.1 <= self.depth);
+                let depth = depth.saturating_sub(1);
+                self.depth = depth;
+                self.keep_waiting(|w| w.1 <= depth);
             }
             b'(' | b'[' => self.parens += 1,
             b')' | b']' => {
-                self.parens = parens.saturating_sub(1);
-                self.waiting.retain(|w| w.0 <= self.parens);
+                let parens = parens.saturating_sub(1);
+                self.parens = parens;
+                self.keep_waiting(|w| w.0 <= parens);
             }
-            b';' => self.waiting.retain(|w| !here(w)),
+            b';' => self.keep_waiting(|w| !here(w)),
             _ => {}
         }
     }
 }
 
 /// McCabe's number (1, plus one per `if`, `for`, `while`, `case`, `catch`, `&&`, `||` and `?`,
-/// with `??` once), the deepest `{` nesting inside the body's own braces, and the deepest
-/// nesting of loops.
+/// with `??` once), the deepest `{` nesting inside the body's own braces, the deepest nesting of
+/// loops, and where the first `{` is (the end without one). Comments and literals are passed over.
 ///
 /// A loop is `for` (not Rust's `for<'a>`), `while` (not the one closing a `do` block), `do`, or
 /// `loop` right before `{`. Its body is the first `{` block at the keyword's own parenthesis
 /// depth, so a closure in its header is not, or else the statement up to the first `;` there.
 /// A `:` there first (Python, whose bodies have no braces) means it is not counted.
-fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32) {
-    let (mut branches, mut deepest, mut loops) = (1, 0u32, 0);
+fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32, usize) {
+    let (mut branches, mut deepest, mut loops, mut body) = (1, 0u32, 0, s.len());
     let mut state = Loops::default();
     let mut i = 0;
     while i < s.len() {
@@ -445,6 +499,14 @@ fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32) {
             if matches!(word, b"if" | b"for" | b"while" | b"case" | b"catch") {
                 branches += 1;
             }
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(end) = literal_end(s, i) {
+            i = end;
             continue;
         }
         let (parens, depth) = (state.parens, state.depth);
@@ -460,17 +522,18 @@ fn branches_and_nesting(s: &[u8]) -> (u32, u32, u32) {
                 loops = loops.max(state.looping.len() + body);
             }
             (b':', Some(b':')) => i += 1,
-            (b':', _) => state.waiting.retain(|w| !here(w)),
+            (b':', _) => state.keep_waiting(|w| !here(w)),
             _ => {}
         }
         state.punctuation(c);
         if c == b'{' {
+            body = body.min(i);
             loops = loops.max(state.looping.len());
             deepest = deepest.max(state.depth);
         }
         i += 1;
     }
-    (branches, deepest.saturating_sub(1), loops as u32)
+    (branches, deepest.saturating_sub(1), loops as u32, body)
 }
 
 /// A heap allocation, a lock or blocking file I/O written inside a loop.
@@ -549,13 +612,13 @@ const C_HOT_OPS: HotOps = [
 /// `new` before a type, but not placement `new (` nor a member named `new`.
 fn hot_op(s: &[u8], i: usize, rust: bool) -> Option<(&'static str, &'static str)> {
     if !rust && word_at(s, i, b"new") {
-        let (before, after) = (&s[..i], &s[i + 3..]);
+        let (before, mut after) = (&s[..i], Code::at(s, i + 3));
         let member = [&b"."[..], b"->", b"::"]
             .iter()
             .any(|m| before.ends_with(m));
-        let type_start = |&c: &u8| c.is_ascii_alphabetic() || c == b'_' || c == b':';
-        let typed = after.first().is_some_and(u8::is_ascii_whitespace)
-            && after.trim_ascii_start().first().is_some_and(type_start);
+        let type_start = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c == b':';
+        let typed = after.next().is_some_and(|c| c.is_ascii_whitespace())
+            && (after.find(|c| !c.is_ascii_whitespace())).is_some_and(type_start);
         return (typed && !member).then_some(("alloc", "new"));
     }
     let table = if rust { &RUST_HOT_OPS } else { &C_HOT_OPS };
@@ -579,7 +642,15 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
         "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => false,
         _ => return Vec::new(),
     };
-    let s = strip(code.as_bytes());
+    // Not `loop_depth`, which is 0 for `while (p) q = p ? new T : r;`: only the count ends a loop at
+    // the `:`. Without any of the keywords there is no loop for either.
+    if !["for", "while", "do", "loop"]
+        .iter()
+        .any(|w| code.contains(w))
+    {
+        return Vec::new();
+    }
+    let s = code.as_bytes();
     let mut state = Loops::default();
     let mut line = base_line;
     let mut out = Vec::new();
@@ -589,7 +660,7 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
         if c == b'.' || is_ident(c) {
             let loop_depth = state.hot_op_depth(rust);
             if loop_depth > 0
-                && let Some((kind, op)) = hot_op(&s, i, rust)
+                && let Some((kind, op)) = hot_op(s, i, rust)
             {
                 out.push(LoopHotOp {
                     kind,
@@ -600,7 +671,12 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
             }
         }
         if is_ident(c) {
-            state.word(&s, &mut i);
+            state.word(s, &mut i);
+            continue;
+        }
+        if let Some(end) = literal_end(s, i) {
+            line += s[i..end].iter().filter(|&&c| c == b'\n').count() as u32;
+            i = end;
             continue;
         }
         if c == b'\n' {
@@ -613,25 +689,26 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
 }
 
 /// How many parameters the function's own list holds (see [`list_start`]): `()` and `(void)` hold
-/// none, and a trailing comma adds none.
-fn params(s: &[u8], name: &str) -> u32 {
-    let head = &s[..s.iter().position(|&c| c == b'{').unwrap_or(s.len())];
-    let Some(open) = list_start(head, name) else {
+/// none, and a trailing comma adds none. `body` is where the first `{` is.
+fn params(s: &[u8], body: usize, name: &str) -> u32 {
+    let Some(open) = list_start(&s[..body], name) else {
         return 0;
     };
+    let list = Code::at(s, open + 1);
     let (mut parens, mut nest, mut count, mut item) = (0u32, 0u32, 0, false);
-    let mut close = s.len();
-    for (k, &c) in s.iter().enumerate().skip(open + 1) {
+    let (mut len, mut last) = (s.len(), b'(');
+    for (k, c) in list.clone().enumerate() {
+        let before = std::mem::replace(&mut last, c);
         match c {
             b')' if parens == 0 => {
-                close = k;
+                len = k;
                 break;
             }
             b'(' => parens += 1,
             b')' => parens -= 1,
             b'[' | b'{' | b'<' => nest += 1,
             b']' | b'}' => nest = nest.saturating_sub(1),
-            b'>' if s[k - 1] != b'-' => nest = nest.saturating_sub(1),
+            b'>' if before != b'-' => nest = nest.saturating_sub(1),
             b',' if parens == 0 && nest == 0 => {
                 count += u32::from(item);
                 item = false;
@@ -641,7 +718,8 @@ fn params(s: &[u8], name: &str) -> u32 {
         }
         item |= !c.is_ascii_whitespace();
     }
-    if s[open + 1..close].trim_ascii() == b"void" {
+    let mut text = list.take(len).skip_while(u8::is_ascii_whitespace);
+    if b"void".iter().all(|&c| text.next() == Some(c)) && text.all(|c| c.is_ascii_whitespace()) {
         return 0;
     }
     count + u32::from(item)
@@ -651,29 +729,49 @@ fn params(s: &[u8], name: &str) -> u32 {
 /// first `(` after the function's name, or after `operator` and its symbol, outside `<…>` and
 /// `[…]` (template arguments, a lambda's captures); from the start when the name is not there.
 fn list_start(head: &[u8], name: &str) -> Option<usize> {
-    let find_word = |w: &[u8]| (0..head.len()).find(|&k| word_at(head, k, w));
-    if (0..name.len()).any(|k| word_at(name.as_bytes(), k, b"operator"))
-        && let Some(k) = find_word(b"operator")
-    {
+    let is_operator = name.contains("operator")
+        && (0..name.len()).any(|k| word_at(name.as_bytes(), k, b"operator"));
+    if is_operator && let Some(mut code) = after_word(head, b"operator") {
         // past the symbol, which for `operator()` is a `()` of its own
-        let rest = head[k + 8..].trim_ascii_start();
-        let rest = rest.strip_prefix(b"()").unwrap_or(rest);
-        let p = rest.iter().position(|&c| c == b'(')?;
-        return Some(head.len() - rest.len() + p);
+        let first = code.find(|c| !c.is_ascii_whitespace())?;
+        let open = code.i - 1;
+        if first == b'(' && code.next() != Some(b')') {
+            return Some(open);
+        }
+        code.find(|&c| c == b'(')?;
+        return Some(code.i - 1);
     }
-    let base = base_name(name).as_bytes();
-    let from = find_word(base).map_or(0, |k| k + base.len());
-    let mut depth = 0u32;
-    for (k, &c) in head.iter().enumerate().skip(from) {
+    let named = after_word(head, base_name(name).as_bytes());
+    let mut code = named.unwrap_or(Code::at(head, 0));
+    let (mut depth, mut last) = (0u32, b' ');
+    while let Some(c) = code.next() {
         match c {
-            b'(' if depth == 0 => return Some(k),
+            b'(' if depth == 0 => return Some(code.i - 1),
             b'<' | b'[' => depth += 1,
             b']' => depth = depth.saturating_sub(1),
-            b'>' if k == 0 || head[k - 1] != b'-' => depth = depth.saturating_sub(1),
+            b'>' if last != b'-' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        last = c;
     }
     None
+}
+
+/// The code after the first `word` that stands in `head` as a whole identifier.
+fn after_word<'a>(head: &'a [u8], word: &[u8]) -> Option<Code<'a>> {
+    let mut code = Code::at(head, 0);
+    let mut last = b' ';
+    loop {
+        let mut rest = code.clone();
+        let c = code.next()?;
+        if !is_ident(last) && word.iter().all(|&w| rest.next() == Some(w)) {
+            let after = rest.clone().next();
+            if after.is_none_or(|c| !is_ident(c)) {
+                return Some(rest);
+            }
+        }
+        last = c;
+    }
 }
 
 /// Whether `word` stands at `k` in `s` as a whole identifier.
@@ -801,5 +899,48 @@ mod tests {
         });
         f.code.clear();
         assert_eq!(StaticMetrics::of(&f), full);
+    }
+
+    fn function(name: &str, code: &str) -> Function {
+        serde_json::from_value(serde_json::json!({
+            "id": name, "crate": "app", "name": name, "file": "a.cc", "line": 1, "hash": "0",
+            "code": code,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn literals_and_comments_are_passed_over() {
+        let code = "int /* f(a, b, c) */ f(char q = '{', S s = {1, 2}, // if (\n T t) {\n\
+            auto r = R\"x(for (;;) { \" )x\"; for/* < */(;;) { if (r && '\\'') g(\"}\"); }\n}";
+        let m = StaticMetrics::of(&function("f", code));
+        assert_eq!(
+            (m.cyclomatic, m.max_nesting, m.params, m.loop_depth),
+            (4, 1, 3, 1)
+        );
+        let code = "bool operator()(int a, /* , */ int b) { return a < b; }";
+        assert_eq!(
+            StaticMetrics::of(&function("T::operator()", code)).params,
+            2
+        );
+    }
+
+    #[test]
+    fn a_hot_op_counts_where_a_ternary_hides_its_loop_from_the_depth() {
+        let code = "void f() {\n  /* \n */ while (p) q = p ? 0 : new/**/T;\n}";
+        assert_eq!(StaticMetrics::of(&function("f", code)).loop_depth, 0);
+        let ops = scan_loop_hot_ops(code, 1, "a.cc");
+        let ops: Vec<_> = ops.iter().map(|o| (o.op, o.line, o.loop_depth)).collect();
+        assert_eq!(ops, [("new", 3, 1)]);
+    }
+
+    #[test]
+    fn threads_keep_the_order() {
+        let functions: Vec<_> = (0..1000)
+            .map(|i| function("f", &"if (a) b;\n".repeat(i % 7)))
+            .collect();
+        let listed: Vec<_> = functions.iter().collect();
+        let one_by_one: Vec<_> = functions.iter().map(StaticMetrics::of).collect();
+        assert_eq!(measure_all(&listed), one_by_one);
     }
 }
