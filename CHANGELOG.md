@@ -2,6 +2,31 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.9 (2026-12-23)
+
+Wave 4 C/C++ RSI 프로파일 기반 최적화(8개 커밋, `FORMAT 26` 문자열 테이블 + 제로카피 대여 스트리밍 디코드 + `mono_ir`/`indirect`/`context`/`poly`/`records`/`triage` 전면 가속)를 통합한 성능·메모리 패치 릴리스. RocksDB 377 C++ TU(full / `--no-ir --no-code` / `--max-rss` / cold & warm)·libgit2 225 C TU·`validate`·`triage` 4종 합계 **12/12 출력 및 `report.unreached` 3/3의 100% 바이트 동등성**을 유지하며, 신규 외부 크레이트 없이 `#![forbid(unsafe_code)]`를 그대로 지킨다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` **유지**
+- **파싱 캐시**: `repo-atlas-cpp-cache/26`으로 판 올림(`.r26` / `AC26`). TU별 문자열 테이블, `VariantMeta::has_placeholders` 플레이스홀더 검사 우회, LZ4 압축 `StoredIr` 지연 보관을 적용해 캐시 디스크 용량을 **-25.8% ~ -28.5%** 절감하고 웜 빌드 메모리와 CPU를 크게 낮춤(기존 `.r25` 캐시는 자동 무시되고 새로 채워짐)
+- **묶은 형식(`packed`)**: 판 **4 유지**(`atlas-engine` 변경에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.9`**로 동기화
+
+### 주요 변경 사항
+
+- **`FORMAT 26` 문자열 테이블 + `Gather::add_raw` 제로카피 대여 스트리밍 (`crates/atlas-cpp/src/{cache,worker,gather,gather/stream,merge,parse,build}.rs`)**:
+  - 로더 스레드는 디스크 읽기·LZ4 해제(`RawTu`)만 수행하고, 각 병렬 `Gather` 스레드가 문자열 테이블에서 `&str`을 제로카피 대여해 중복 헤더 `Def`·`RawRefSymbol`·`poly`·`indirect`·`tests_api` 항목을 힙 할당·cross-thread 해제 없이 즉시 필터링
+  - `MergedDef`/`DefMeta` 분리(빈 필드 7종 제거 + 희소 메타데이터 박싱), 희소 `Firsts`, 해시 키 `by_key`/`ref_sym_by_key`, 정렬 `merge_facts`/지연 `kept_*`, CMake File API 시 `shown` 생략, 이진 트리 병렬 `merge_from`, 압축 `StoredIr`로 RocksDB 웜 빌드 **시간 -20.2% ~ -25.9% · Max RSS -25.6% ~ -28.2% (-277 ~ -359 MiB)** 절감
+- **C++ 전용 `mono_ir` 경량 스캔 & 병렬 모듈 링크 (`crates/atlas-common/src/mono_ir/*.rs`, `crates/atlas-cpp/src/mono.rs`)**:
+  - C++ 전용 ordinal `CppScan`/`contract_units_cpp`(불필요한 `sample_ir_chain`·문자열 맵 제거), 모듈별 `SymId -> Option<usize>` 선해석·병렬 링크, generation-stamped BFS, 64-샤드 `SymTable`, 병렬 `StoredIr::into_ir()` 스트리밍 해제로 `mono_ir` 구간을 대폭 단축
+- **조립 해소·코드 절단·빌드 자체 검증 고속화 (`crates/atlas-cpp/src/{assembly,direct,indirect/*,poly/*,context/*,placement,records,targets,tests_api/*,cli/*}.rs`, `crates/atlas-cli/src/cpp_build.rs`, `crates/atlas-model/src/validate/*.rs`)**:
+  - `context::apply` 상태 라벨 선포맷·O(E+R) 버킷 그룹핑·병렬 적용, `indirect/channels` `Fx`·중복 제거, `poly` `Fx`·소형 정렬 `Vec`·병렬 `ReceiverPlan`, 지연 `build_commands`
+  - `Source::line_starts` 단일 패스 계산 재사용, `--no-ir --no-code` 시 불필요한 `outline` 생략, `path_name` 정확 용량 할당, 병렬 `function_records`/`ref_index`/`tests_api`, `build_cpp` 자체 검증의 중복 `body_hash` 재계산 생략(독립 `repo-atlas validate`는 전수 해시 검증 유지)으로 RocksDB `assemble` **-36% ~ -40%** 단축
+- **`atlas-harness triage` 2.6× ~ 2.8× 가속 (`crates/atlas-harness/{Cargo.toml,src/{main,triage}.rs}`, `crates/atlas-engine/src/{view,hotspots,smells,graph/{build,reach}}.rs`, `crates/atlas-model/src/{schema,json/read}.rs`)**:
+  - `atlas-harness`에 `mimalloc` 전역 할당자 적용, `File` 직접 스트리밍 `load_atlas` + `triage`의 미사용 `refs` 스킵, `View::command_counts_while` 64-wide 비트 병렬 BFS, `CtxGraph::build` 엣지 1회 순회 역전, `StaticMetricsIndex` 루프 플래그 + 병렬 `loop_hot_ops`로 `triage` 실행 시간 **-62.2% ~ -64.5% (2.64× ~ 2.82×)** 단축
+
 ## v0.5.8 (2026-12-23)
 
 Wave 3 C/C++ RSI 프로파일 기반 최적화(7개 커밋)를 통합해 **대규모 C/C++ 색인(병합·`mono_ir`·조립)·`triage` 후보 분석의 실행 시간과 Peak RSS를 동시에 절감**한 성능 패치 릴리스. RocksDB 377 C++ TU(full / `--no-ir --no-code` / `--max-rss`)·libgit2 225 C TU·`validate`·`triage` 9종 출력 및 `report.unreached` 전 항목의 **100% 바이트 동등성**을 유지하며, 신규 외부 크레이트 없이 `#![forbid(unsafe_code)]`를 그대로 지킨다.
