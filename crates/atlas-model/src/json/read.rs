@@ -277,6 +277,34 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Goes on after the next value, of any type with at most `depth` levels in it.
+    fn skip_value(&mut self, depth: usize) -> Result<()> {
+        let (open, close) = match self.peek()? {
+            b'"' => {
+                self.at += 1;
+                return self.skip_string();
+            }
+            b'{' => (b'{', b'}'),
+            b'[' => (b'[', b']'),
+            b't' => return self.literal("true"),
+            b'f' => return self.literal("false"),
+            b'n' => return self.literal("null"),
+            _ => return self.number().map(drop),
+        };
+        let depth = depth.checked_sub(1).ok_or(Refused)?;
+        self.at += 1;
+        let mut first = true;
+        while self.item(&mut first, close)? {
+            if open == b'{' {
+                self.expect(b'"')?;
+                self.skip_string()?;
+                self.expect(b':')?;
+            }
+            self.skip_value(depth)?;
+        }
+        self.expect(close)
+    }
+
     /// The character the escape at `at` stands for.
     #[inline]
     fn escape(&mut self) -> Result<char> {
@@ -383,9 +411,11 @@ impl<'de> de::Deserializer<'de> for &mut Reader<'_> {
         visitor.visit_bytes(&self.text.as_bytes()[self.at - len - 1..][..len])
     }
 
-    /// No record has a field of any type, and such a value could be nested without an end.
-    fn deserialize_ignored_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value> {
-        Err(Refused)
+    /// Only `refs` is ever passed over like this. Its records nest four levels deep; a value could
+    /// be nested without an end.
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.skip_value(16)?;
+        visitor.visit_unit()
     }
 
     serde::forward_to_deserialize_any! {

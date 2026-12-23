@@ -6,10 +6,11 @@ use crate::{
     macro_plan,
 };
 use atlas_engine::{
-    Engine, HotspotOptions, HotspotSort, MetricsSidecar, Node, Reached, SmellKind, SmellOptions,
-    SmellsResult, StaticTestReach, View, compute_static_metrics, hotspots, static_test_count_for,
+    Engine, HotspotOptions, HotspotSort, HotspotsResult, MetricsSidecar, Node, Reached, SmellKind,
+    SmellOptions, SmellsResult, StaticTestReach, View, compute_static_metrics,
+    static_test_count_for,
 };
-use atlas_model::{Atlas, History, schema::Function};
+use atlas_model::{Atlas, History, fx::FxHashSet, schema::Function};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -276,8 +277,8 @@ fn seed_nodes(
     view: &View<'_>,
     scope: &TriageScope,
     expired: impl Fn() -> bool,
-) -> anyhow::Result<Option<HashSet<Node>>> {
-    let mut seen = HashSet::new();
+) -> anyhow::Result<Option<FxHashSet<Node>>> {
+    let mut seen = FxHashSet::default();
     let mut queue = VecDeque::new();
     let mut reached = Vec::new();
     for seed in &scope.seeds {
@@ -329,8 +330,8 @@ fn seed_nodes(
 /// A [`TriageScope`] resolved against one atlas.
 pub struct ScopeFilter<'a> {
     /// Functions in the seed neighborhood. None without seeds.
-    ids: Option<HashSet<&'a str>>,
-    files: HashSet<String>,
+    ids: Option<FxHashSet<&'a str>>,
+    files: FxHashSet<String>,
     include_prefix: &'a [String],
 }
 
@@ -351,14 +352,16 @@ impl<'a> ScopeFilter<'a> {
         Ok(Some(Self {
             ids: (!scope.seeds.is_empty())
                 .then(|| nodes.into_iter().map(|n| view.graph.id(n)).collect()),
-            files: scope.files_from.iter().map(|p| normalize(p)).collect(),
+            files: (scope.files_from.iter())
+                .map(|p| normalize(p).into_owned())
+                .collect(),
             include_prefix: &scope.include_prefix,
         }))
     }
 
     fn file(&self, file: &str) -> bool {
         (self.files.is_empty() && self.include_prefix.is_empty())
-            || (!self.files.is_empty() && self.files.contains(&normalize(file)))
+            || (!self.files.is_empty() && self.files.contains(&*normalize(file)))
             || self
                 .include_prefix
                 .iter()
@@ -382,8 +385,11 @@ impl<'a> ScopeFilter<'a> {
     }
 }
 
-fn normalize(path: &str) -> String {
-    path.replace('\\', "/").trim_start_matches("./").to_owned()
+fn normalize(path: &str) -> Cow<'_, str> {
+    match slashes(path) {
+        Cow::Borrowed(p) => Cow::Borrowed(p.trim_start_matches("./")),
+        Cow::Owned(p) => Cow::Owned(p.trim_start_matches("./").to_owned()),
+    }
 }
 
 /// At most `limit` functions, each once. `struct`: god_function, then hub, then duplicate smells, then
@@ -823,8 +829,8 @@ fn ranked_candidates(
     // a duplicate names its hash: its first function stands for the group
     let smelly = smelly.map(|i| {
         let id = i.metrics["functions"][0]["id"].as_str();
-        let id = id.unwrap_or(&i.target).to_string();
-        (id, i.kind.as_str().to_string(), i.score, i.reason)
+        let id = Cow::Owned(id.unwrap_or(&i.target).to_string());
+        (id, i.kind.as_str(), i.score, i.reason)
     });
     let options = HotspotOptions {
         sort_by,
@@ -835,7 +841,7 @@ fn ranked_candidates(
     let hot = if unprofiled {
         Vec::new()
     } else {
-        hotspots(atlas, view, &index, sidecar, &options).rows
+        HotspotsResult::ranked(view, &index, sidecar, &options)
     };
     if expired() {
         return timeout(scanned, 0);
@@ -845,14 +851,14 @@ fn ranked_candidates(
         match (mode, &r.profile) {
             (Mode::Perf, Some(p)) if p.self_pct > 0.0 => {
                 let reason = format!("selfPct={}, loopDepth={}", p.self_pct, m.loop_depth);
-                Some((r.id, "profile".to_string(), p.self_pct, reason))
+                Some((Cow::Borrowed(r.id), "profile", p.self_pct, reason))
             }
             (Mode::Perf, _) => None,
             (Mode::Struct, _) => {
                 let (lines, cyc, fan_in, fan_out) = (m.lines, m.cyclomatic, m.fan_in, m.fan_out);
                 let reason =
                     format!("lines={lines}, cyclomatic={cyc}, fanIn={fan_in}, fanOut={fan_out}");
-                Some((r.id, "hotspot".to_string(), r.score, reason))
+                Some((Cow::Borrowed(r.id), "hotspot", r.score, reason))
             }
         }
     });
@@ -864,13 +870,13 @@ fn ranked_candidates(
     let excluded = excluder(queue, readonly);
     let tests = StaticTestReach::new(atlas, view);
     let tested = (mode == Mode::Struct).then(|| tests.functions_reached_by_any_test());
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut out = Vec::new();
     for (id, kind, score, reason) in found {
         if expired() {
             return timeout(scanned, out.len());
         }
-        if let Some((n, _, &f)) = view.snapshot.functions.get_full(id.as_str())
+        if let Some((n, _, &f)) = view.snapshot.functions.get_full(&*id)
             && !excluded(&f.file)
             && filter.function(f)
             && seen.insert(n)
@@ -899,7 +905,7 @@ fn ranked_candidates(
         .into_iter()
         .enumerate()
         .map(|(i, (_, _, f, kind, score, reason))| {
-            with_counts(f, kind, score, reason, commands[i], counts[i])
+            with_counts(f, kind.into(), score, reason, commands[i], counts[i])
         })
         .collect();
     if expired() {

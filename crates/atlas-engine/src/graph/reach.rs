@@ -55,8 +55,14 @@ impl Graph<'_> {
         next.into_iter().collect()
     }
 
-    /// Reuse state and node marks across searches. Reaching several states of a
-    /// node still adds the source's weight only once.
+    /// Edges into and out of `n`, followed or not.
+    pub(crate) fn degrees(&self, n: Node) -> (u32, u32) {
+        (self.incoming(n).len() as u32, self.arcs(n).len() as u32)
+    }
+
+    /// For each target, the weights of the sources that reach it added up. One search is for 64
+    /// sources, each a bit of the marks. Reaching several states of a node still adds the source's
+    /// weight only once. `proceed` is asked once for each source, before the search it is part of.
     pub(crate) fn counts_from_starts<'a, I: Iterator<Item = Start<'a>>>(
         &self,
         targets: &[Node],
@@ -65,16 +71,56 @@ impl Graph<'_> {
         mut proceed: impl FnMut() -> bool,
     ) -> Option<Vec<usize>> {
         let mut counts = vec![0; targets.len()];
-        let mut seen = vec![0; self.state_count()];
-        let mut reached = vec![0; self.len()];
-        for (i, (weight, starts)) in sources.enumerate() {
-            if !proceed() {
-                return None;
+        let mut marks = Marks {
+            seen: vec![0; self.state_count()],
+            fresh: vec![0; self.state_count()],
+            queue: VecDeque::new(),
+        };
+        let mut reached = vec![0u64; self.len()];
+        let mut sources = sources.peekable();
+        while sources.peek().is_some() {
+            marks.seen.fill(0);
+            reached.fill(0);
+            let (mut weights, mut single) = ([0; 64], 0u64);
+            for (bit, (weight, starts)) in sources.by_ref().take(64).enumerate() {
+                if !proceed() {
+                    return None;
+                }
+                weights[bit] = weight;
+                single |= u64::from(weight == 1) << bit;
+                for start in starts {
+                    match start {
+                        Start::State(st) => marks.add(st, 1 << bit),
+                        Start::Unmaterialized(n, c) => {
+                            // Zero hops reaches the entry without enabling its unconstrained arcs.
+                            reached[n as usize] |= 1 << bit;
+                            for &st in &cache[&(n, c)] {
+                                marks.add(st, 1 << bit);
+                            }
+                        }
+                    }
+                }
             }
-            self.forward_from_starts(starts, cache, &mut seen, &mut reached, i + 1);
+            while let Some((st, bits)) = marks.next() {
+                if let Some(cg) = &self.ctx {
+                    reached[cg.state_node[st as usize] as usize] |= bits;
+                    for a in cg.arcs(st).filter(|&a| cg.follow[a]) {
+                        marks.add(cg.to[a], bits);
+                    }
+                } else {
+                    reached[st as usize] |= bits;
+                    for a in self.arcs(st).filter(|&a| self.follow[a]) {
+                        marks.add(self.to[a], bits);
+                    }
+                }
+            }
             for (&n, count) in targets.iter().zip(&mut counts) {
-                if reached[n as usize] == i + 1 {
-                    *count += weight;
+                let bits = reached[n as usize];
+                *count += (bits & single).count_ones() as usize;
+                let mut heavy = bits & !single;
+                while heavy != 0 {
+                    *count += weights[heavy.trailing_zeros() as usize];
+                    heavy &= heavy - 1;
                 }
             }
         }
@@ -124,6 +170,33 @@ impl Graph<'_> {
                 }
             }
         }
+    }
+}
+
+/// The sources, one bit each, that reached each state in a search for up to 64 of them.
+struct Marks {
+    seen: Vec<u64>,
+    /// Those of `seen` that the state has not passed on yet; not 0 for the states in `queue`.
+    fresh: Vec<u64>,
+    queue: VecDeque<u32>,
+}
+
+impl Marks {
+    fn add(&mut self, st: u32, bits: u64) {
+        let i = st as usize;
+        let new = bits & !self.seen[i];
+        if new != 0 {
+            self.seen[i] |= new;
+            if self.fresh[i] == 0 {
+                self.queue.push_back(st);
+            }
+            self.fresh[i] |= new;
+        }
+    }
+
+    fn next(&mut self) -> Option<(u32, u64)> {
+        let st = self.queue.pop_front()?;
+        Some((st, std::mem::take(&mut self.fresh[st as usize])))
     }
 }
 
@@ -424,5 +497,104 @@ impl<'s> Graph<'s> {
             }
         }
         (hops_node, bfs_order, Some(active_edges))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::View;
+    use atlas_model::Atlas;
+    use serde_json::json;
+
+    /// More than two batches of commands, some with the same handler, on graphs with cycles, hidden
+    /// edges and (every second one) contexts: each count is what a search for one source gives.
+    #[test]
+    fn counts_of_64_sources_at_a_time_are_those_of_one_at_a_time() {
+        const N: usize = 180;
+        let mut x = 1u64;
+        let mut rand = |n: usize| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) as usize % n
+        };
+        for round in 0..6 {
+            let functions: Vec<_> = (0..N)
+                .map(|i| {
+                    json!({"id": i.to_string(), "crate": "t", "name": "f", "file": "a.rs",
+                        "line": 1, "code": "", "hash": "0"})
+                })
+                .collect();
+            let edges: Vec<_> = (0..N + 40 * round)
+                .map(|_| {
+                    let kind = if rand(9) == 0 { "chan" } else { "call" };
+                    let mut e = json!({"from": rand(N).to_string(), "to": rand(N).to_string(),
+                        "kind": kind});
+                    if round % 2 == 1 && rand(3) == 0 {
+                        let c = |i: usize| ["x", "y", "z"].get(i).copied();
+                        let rules = (0..1 + rand(3)).map(|_| {
+                            let mut rule = json!({});
+                            for key in ["from", "to"] {
+                                if let Some(c) = c(rand(4)) {
+                                    rule[key] = json!(c);
+                                }
+                            }
+                            rule
+                        });
+                        e["ctx"] = rules.collect();
+                    }
+                    e
+                })
+                .collect();
+            let commands: Vec<_> = (0..190)
+                .map(|i| {
+                    json!({"id": i.to_string(), "group": "g", "verb": "v", "label": "l",
+                        "root": rand(N + 5).to_string()})
+                })
+                .collect();
+            let atlas = Atlas::from_value(json!({
+                "schema": atlas_model::SCHEMA, "repo": {"name": "t"},
+                "crates": [{"id": "t", "name": "t"}],
+                "base": {"commit": {"sha": "0"}, "functions": functions, "edges": edges,
+                    "commands": commands},
+            }))
+            .unwrap();
+            let snapshot = atlas_model::History::new(&atlas).snapshot(0);
+            let view = View::with_hidden(snapshot, |e| e.kind.is_indirect());
+            let g = &view.graph;
+            assert_eq!(g.ctx.is_some(), round % 2 == 1);
+            let nodes: Vec<Node> = (0..g.len() as Node).collect();
+            let mut want = vec![0; nodes.len()];
+            for c in &view.snapshot.commands {
+                if let Some(root) = g.node(&c.root) {
+                    let reached = g.reached_from(&[root]);
+                    want.iter_mut()
+                        .zip(reached)
+                        .for_each(|(n, r)| *n += usize::from(r));
+                }
+            }
+            let mut asked = 0;
+            let mut ask = || {
+                asked += 1;
+                true
+            };
+            assert_eq!(
+                view.command_counts_while(&nodes, &mut ask).as_ref(),
+                Some(&want)
+            );
+            assert!((65..=190).contains(&asked), "{asked}");
+            // the search from the targets
+            let few = view.command_counts_while(&nodes[..9], || true);
+            assert_eq!(few.unwrap(), want[..9]);
+            for &n in &nodes {
+                assert_eq!(view.kinship(g.id(n)).len(), want[n as usize]);
+                assert_eq!(view.command_count_for(g.id(n)), want[n as usize]);
+            }
+            let mut left = 70;
+            let stop = || {
+                left -= 1;
+                left > 0
+            };
+            assert_eq!(view.command_counts_while(&nodes, stop), None);
+        }
     }
 }
