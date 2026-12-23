@@ -27,6 +27,16 @@ pub(crate) fn driver(name: &str) -> Option<PathBuf> {
         .and_then(|p| std::path::absolute(p).ok())
 }
 
+/// What turns off the instrumentation `args` ask for: the call graph reads no counters or coverage
+/// regions. MC/DC is an error without coverage, and older drivers do not know its flag.
+fn without_profile(args: &[String]) -> Vec<&'static str> {
+    let mut off = vec!["-fno-profile-instr-generate", "-fno-coverage-mapping"];
+    if args.iter().any(|a| a == "-fcoverage-mcdc") {
+        off.push("-fno-coverage-mcdc");
+    }
+    off
+}
+
 fn clang_command(unit: &Unit, args: &[String], driver: &Path) -> Command {
     let mut cmd = Command::new(driver);
     cmd.current_dir(&unit.dir).args(args).stdin(Stdio::null());
@@ -55,6 +65,7 @@ pub(super) fn emit_ir(
     driver: &Path,
 ) -> std::io::Result<UnitIr> {
     let mut clang = clang_command(unit, args, driver)
+        .args(without_profile(args))
         .args([
             "-S",
             "-emit-llvm",
@@ -68,6 +79,12 @@ pub(super) fn emit_ir(
             "-disable-llvm-optzns",
             "-Xclang",
             "-disable-lifetime-markers",
+            // The parser reads no columns, TBAA, llvm.ident or linker options.
+            "-gno-column-info",
+            "-Xclang",
+            "-relaxed-aliasing",
+            "-fno-ident",
+            "-fno-autolink",
             "-w",
             "-Wno-error",
             "-o",

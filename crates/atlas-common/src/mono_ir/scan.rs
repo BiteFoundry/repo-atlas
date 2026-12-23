@@ -1,16 +1,19 @@
 use super::contract::contract;
 use super::graph::{Target, graph};
-use super::project::{Frame, Module, project_unit, project_unit_with};
+use super::project::{Module, SymTable, project_unit};
 use super::{CallLine, CppCallSite, DebugIndex, Lang, UnitIr, parse_unit_ir};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use serde::ser::SerializeStruct;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scan {
     pub pairs: Vec<Pair>,
@@ -41,15 +44,39 @@ pub struct Scan {
     #[serde(skip)]
     mapped_units: usize,
     #[serde(skip)]
-    trait_calls: HashMap<CallLine, TraitCalls>,
+    trait_calls: FxHashMap<CallLine, TraitCalls>,
 }
 
 impl Scan {
+    /// [`contract_units`], dropping each unit once it is projected.
+    pub fn contract_units_owned(units: Vec<UnitIr>, index: &DebugIndex, lang: Lang) -> Self {
+        let start = Instant::now();
+        let table = Mutex::default();
+        let modules = consume(units, |_, unit| {
+            project_unit(&unit, index, lang, &table, |_| true)
+        });
+        finish_scan(modules, table, index, lang, start)
+    }
+
+    /// [`contract_units_filtered`], dropping each unit once it is contracted and handing its scan
+    /// to `each` on the same thread. Returns the results of `each` in `units` order.
+    pub fn contract_units_filtered_owned<T: Send>(
+        units: Vec<UnitIr>,
+        index: &DebugIndex,
+        lang: Lang,
+        allow: impl Fn(usize, usize) -> bool + Sync,
+        each: impl Fn(Self) -> T + Sync,
+    ) -> Vec<T> {
+        consume(units, |i, unit| {
+            each(contract_unit(unit, index, lang, |id| allow(i, id)))
+        })
+    }
+
     pub fn mapped_units(&self) -> usize {
         self.mapped_units
     }
 
-    pub fn trait_calls(&self, line: CallLine) -> Option<(bool, &HashSet<usize>)> {
+    pub fn trait_calls(&self, line: CallLine) -> Option<(bool, &FxHashSet<usize>)> {
         self.trait_calls
             .get(&line)
             .map(|calls| (calls.dynamic, &calls.targets))
@@ -70,7 +97,7 @@ impl Scan {
 
 #[derive(Debug, Default)]
 pub(super) struct TraitCalls {
-    pub(super) targets: HashSet<usize>,
+    pub(super) targets: FxHashSet<usize>,
     pub(super) dynamic: bool,
 }
 
@@ -129,7 +156,7 @@ pub fn scan_ir_files(workspace: &Path, files: &[PathBuf], index: &DebugIndex) ->
     .into_iter()
     .collect::<io::Result<Vec<_>>>()?;
     let parse_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let mut scan = contract_units(&units, index, index.lang);
+    let mut scan = Scan::contract_units_owned(units, index, index.lang);
     scan.ir_bytes = sizes.iter().sum();
     scan.parse_ms = parse_ms;
     Ok(scan)
@@ -138,12 +165,13 @@ pub fn scan_ir_files(workspace: &Path, files: &[PathBuf], index: &DebugIndex) ->
 /// Projects each unit onto the merged Atlas function index and contracts the combined call graph.
 pub fn contract_units(units: &[UnitIr], index: &DebugIndex, lang: Lang) -> Scan {
     let start = Instant::now();
+    let table = Mutex::default();
     let modules = crate::par::map(
         units.len(),
         |i| units[i].definitions.len(),
-        |i| project_unit(&units[i], index, lang),
+        |i| project_unit(&units[i], index, lang, &table, |_| true),
     );
-    finish_scan(units, modules, index, lang, start)
+    finish_scan(modules, table, index, lang, start)
 }
 
 /// Projects and contracts each unit independently in parallel against one shared [`DebugIndex`],
@@ -157,37 +185,48 @@ pub fn contract_units_filtered(
     crate::par::map(
         units.len(),
         |i| units[i].definitions.len(),
+        |i| contract_unit(&units[i], index, lang, |id| allow(i, id)),
+    )
+}
+
+/// `f` of every unit by value, in parallel; the results are in `units` order.
+fn consume<T: Send>(units: Vec<UnitIr>, f: impl Fn(usize, UnitIr) -> T + Sync) -> Vec<T> {
+    let weights: Vec<usize> = units.iter().map(|u| u.definitions.len()).collect();
+    let units: Vec<_> = units.into_iter().map(|u| Mutex::new(Some(u))).collect();
+    crate::par::map(
+        units.len(),
+        |i| weights[i],
         |i| {
-            let start = Instant::now();
-            let unit = std::slice::from_ref(&units[i]);
-            let module = project_unit_with(&units[i], index, lang, |id| allow(i, id));
-            finish_scan(unit, vec![module], index, lang, start)
+            let unit = units[i].lock().unwrap().take();
+            f(i, unit.expect("each unit is taken once"))
         },
     )
 }
 
+fn contract_unit(
+    unit: impl Borrow<UnitIr>,
+    index: &DebugIndex,
+    lang: Lang,
+    allow: impl Fn(usize) -> bool,
+) -> Scan {
+    let start = Instant::now();
+    let table = Mutex::default();
+    let module = project_unit(unit.borrow(), index, lang, &table, allow);
+    drop(unit);
+    finish_scan(vec![module], table, index, lang, start)
+}
+
 fn finish_scan(
-    units: &[UnitIr],
-    modules: Vec<Module<'_>>,
+    modules: Vec<Module>,
+    table: Mutex<SymTable>,
     index: &DebugIndex,
     lang: Lang,
     start: Instant,
 ) -> Scan {
-    let mut trait_calls = HashMap::new();
-    let mut registrations = BTreeSet::new();
-    let (nodes, vtable, mut cpp) = graph(
-        units,
-        &modules,
-        index,
-        lang,
-        &mut trait_calls,
-        &mut registrations,
-    );
+    let table = table.into_inner().unwrap();
+    let (nodes, totals, mut cpp) = graph(modules, index, lang);
+    let unresolved = &totals.unresolved;
     let id = |i: usize| index.ids[i].clone();
-    let unresolved: HashSet<_> = modules
-        .iter()
-        .flat_map(|m| m.unresolved.iter().copied())
-        .collect();
     for (from, sites) in &mut cpp.sites {
         for site in sites.values_mut() {
             site.incomplete |= site.indirect_ssa
@@ -200,6 +239,9 @@ fn finish_scan(
     for (&from, dead) in &mut cpp.dead {
         dead.retain(|&to| !unresolved.contains(&from) && !paths.contains_key(&(from, to, false)));
     }
+    // Two functions can share an id, so order the pairs by ordinal before sorting them by id.
+    let mut paths: Vec<_> = paths.into_iter().collect();
+    paths.sort_unstable_by_key(|&(key, _)| key);
     let mut pairs: Vec<_> = paths
         .into_iter()
         .map(|((from, to, direct), chain)| Pair {
@@ -210,10 +252,10 @@ fn finish_scan(
             sample_ir_chain: chain
                 .into_iter()
                 .map(|arc| Step {
-                    file: units[arc.module].file.clone(),
+                    file: totals.files[arc.module].clone(),
                     line: arc.line,
                     symbol: match arc.to {
-                        Target::Node(i) => nodes[i].symbol.into(),
+                        Target::Node(i) => table.name(nodes[i].symbol).into(),
                         Target::Boundary(i) => id(i),
                     },
                 })
@@ -223,29 +265,36 @@ fn finish_scan(
     pairs.sort_unstable_by(|a, b| (&a.from, &a.to, a.direct).cmp(&(&b.from, &b.to, b.direct)));
     Scan {
         pairs,
-        registrations: registrations
+        registrations: totals
+            .registrations
             .into_iter()
             .map(|(from, to)| (id(from), id(to)))
             .collect(),
-        defined_ids: modules
-            .iter()
-            .flat_map(|m| &m.definitions)
-            .filter_map(|d| match d.frame {
-                Frame::Workspace(i) => Some(id(i)),
-                _ => None,
+        defined_ids: totals.defined.into_iter().map(id).collect(),
+        mono_targets: totals.mono.into_iter().map(id).collect(),
+        vtable_owners: totals
+            .owners
+            .into_iter()
+            .map(|(owner, slots)| {
+                let slots = slots.into_iter().map(id).collect();
+                (table.name(owner).to_owned(), slots)
             })
             .collect(),
-        mono_targets: modules
-            .iter()
-            .flat_map(|m| m.mono.iter().copied())
-            .map(id)
-            .collect(),
-        vtable_owners: cpp.owners,
         call_sites: cpp
             .sites
             .into_iter()
             .filter(|(_, s)| !s.is_empty())
-            .map(|(from, s)| (id(from), s))
+            .map(|(from, sites)| {
+                let sites = sites.into_iter().map(|(line, site)| {
+                    let site = CppCallSite {
+                        targets: site.targets.into_iter().map(id).collect(),
+                        indirect_ssa: site.indirect_ssa,
+                        incomplete: site.incomplete,
+                    };
+                    (line, site)
+                });
+                (id(from), sites.collect())
+            })
             .collect(),
         dead_nrvo: cpp
             .dead
@@ -253,22 +302,99 @@ fn finish_scan(
             .filter(|(_, targets)| !targets.is_empty())
             .map(|(from, targets)| (id(from), targets.into_iter().map(id).collect()))
             .collect(),
-        vtable_targets: vtable.into_iter().map(id).collect(),
-        unresolved_targets: unresolved.into_iter().map(id).collect(),
-        ambiguous_debug_map: modules.iter().map(|m| m.ambiguous).sum(),
-        indirect_ssa_calls: units.iter().map(|u| u.ssa).sum(),
+        vtable_targets: totals.vtable.into_iter().map(id).collect(),
+        unresolved_targets: totals.unresolved.into_iter().map(id).collect(),
+        ambiguous_debug_map: totals.ambiguous,
+        indirect_ssa_calls: totals.ssa,
         ir_bytes: 0,
         parse_ms: 0.0,
         contract_ms: start.elapsed().as_secs_f64() * 1000.0,
-        workspace_definitions: (lang == Lang::Cpp)
-            .then(|| modules.iter().map(|m| m.workspace_definitions).sum()),
-        unmapped_workspace_definitions: (lang == Lang::Cpp).then(|| {
-            modules
-                .iter()
-                .map(|m| m.unmapped_workspace_definitions)
-                .sum()
-        }),
-        mapped_units: units.iter().filter(|u| u.metadata.unit.is_some()).count(),
-        trait_calls,
+        workspace_definitions: (lang == Lang::Cpp).then_some(totals.workspace_definitions),
+        unmapped_workspace_definitions: (lang == Lang::Cpp)
+            .then_some(totals.unmapped_workspace_definitions),
+        mapped_units: totals.mapped_units,
+        trait_calls: totals.trait_calls,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn unit(file: &str, defs: &[(&str, u32, &[&str])]) -> UnitIr {
+        let definitions: Vec<_> = (defs.iter().zip(1..))
+            .map(|((symbol, _, calls), debug)| {
+                let calls: Vec<_> = (calls.iter().zip(1..))
+                    .map(|(callee, line)| json!({"symbol": callee, "debug": 50 + debug, "line": line}))
+                    .collect();
+                json!({"symbol": symbol, "local": false, "debug": debug, "calls": calls})
+            })
+            .collect();
+        let subprograms: Vec<_> = (defs.iter().zip(1..))
+            .map(|((symbol, line, _), id)| json!([id, 100, line, symbol]))
+            .collect();
+        let locations: BTreeMap<_, _> = (1..=defs.len())
+            .map(|id| {
+                (
+                    (50 + id).to_string(),
+                    json!({"scope": id, "parent": null, "line": 7}),
+                )
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "file": file, "definitions": definitions, "vtable": [], "ssa": 1,
+            "metadata": {"files": {"100": "src/a.cc"}, "unit": 100, "subprograms": subprograms,
+                         "scopes": {}, "locations": locations},
+        }))
+        .unwrap()
+    }
+
+    /// `run` calls an adapter of the other unit, which reaches `leaf` and a cycle without targets.
+    #[test]
+    fn owned_units_scan_as_borrowed_ones() {
+        let mut index = DebugIndex::new_cpp([
+            ("src/a.cc", 10, "run", "run", ""),
+            ("src/a.cc", 20, "leaf", "leaf", ""),
+        ]);
+        index.track_trait_lines([(0, 7)]);
+        let units = vec![
+            unit("a.ll", &[("run", 10, &["adapter"]), ("leaf", 20, &[])]),
+            unit(
+                "b.ll",
+                &[
+                    ("adapter", 90, &["idle", "leaf"]),
+                    ("idle", 91, &["spin"]),
+                    ("spin", 92, &["idle"]),
+                ],
+            ),
+        ];
+        let borrowed = contract_units(&units, &index, Lang::Cpp);
+        let filtered = contract_units_filtered(&units, &index, Lang::Cpp, |_, id| id == 0);
+        let owned = Scan::contract_units_owned(units.clone(), &index, Lang::Cpp);
+        let allow = |_, id| id == 0;
+        let each =
+            Scan::contract_units_filtered_owned(units, &index, Lang::Cpp, allow, |scan| scan);
+        for scan in [&borrowed, &owned] {
+            let [pair] = &scan.pairs[..] else {
+                panic!("{:?}", scan.pairs)
+            };
+            assert_eq!(
+                (&*pair.from, &*pair.to, pair.direct),
+                ("run", "leaf", false)
+            );
+            let chain: Vec<_> = (pair.sample_ir_chain.iter())
+                .map(|s| (s.file.to_str().unwrap(), s.line, &*s.symbol))
+                .collect();
+            assert_eq!(chain, [("a.ll", 1, "adapter"), ("b.ll", 2, "leaf")]);
+            let site = &scan.call_sites["run"][&7];
+            assert_eq!(site.targets, HashSet::from(["leaf".to_string()]));
+            assert!(!site.incomplete);
+            assert_eq!((scan.mapped_units(), scan.indirect_ssa_calls), (2, 2));
+        }
+        for scans in [&filtered, &each] {
+            let defined: Vec<_> = scans.iter().map(|s| s.defined_ids.len()).collect();
+            assert_eq!(defined, [1, 0]);
+        }
     }
 }
