@@ -2,6 +2,32 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.5.8 (2026-12-23)
+
+Wave 3 C/C++ RSI 프로파일 기반 최적화(7개 커밋)를 통합해 **대규모 C/C++ 색인(병합·`mono_ir`·조립)·`triage` 후보 분석의 실행 시간과 Peak RSS를 동시에 절감**한 성능 패치 릴리스. RocksDB 377 C++ TU(full / `--no-ir --no-code` / `--max-rss`)·libgit2 225 C TU·`validate`·`triage` 9종 출력 및 `report.unreached` 전 항목의 **100% 바이트 동등성**을 유지하며, 신규 외부 크레이트 없이 `#![forbid(unsafe_code)]`를 그대로 지킨다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` **유지**
+- **파싱 캐시**: `repo-atlas-cpp-cache/25`(`.r25` / `AC25`) 와이어 형식 **유지**(`SortedVec` 투명 직렬화 및 `FxHashMap` 전환으로 기존 포맷과 완전 호환)
+- **묶은 형식(`packed`)**: 판 **4 유지**(`atlas-engine` 변경에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.5.8`**로 동기화
+
+### 주요 변경 사항
+
+- **공통 데이터 레이아웃 및 캐시·수집 최적화 (`crates/atlas-cpp/src/{sorted_vec,parse,cache,gather,merge,worker,poly/*}.rs`, `crates/atlas-model/src/fx.rs`)**:
+  - `BTreeSet` 7개 필드를 `SortedVec<T>`(`#[serde(transparent)]`)로, `Call`/`ImplicitDtor`의 `Option<Receiver>`를 `Option<Box<Receiver>>`로 축소하고, `Merged::external_at`을 정렬 `Vec`(`OutsideAt`)으로 교체해 RocksDB 웜 색인 Peak RSS를 **-14.5% ~ -18.3%** 절감
+  - `poly::Facts` 7개 맵을 `FxHashMap`으로 전환하고 `Tu::defs` exact-cap 역직렬화·`PathRestoreDeserializer` 원시 타입 우회·단어 단위 플레이스홀더 검사·클래스 중복 제거 및 병렬 `Gather`(`--max-rss` 시 단일 런)를 결합해 속도와 메모리를 동시 개선
+- **`mono_ir` 스트리밍 소유권·역방향 도달 가지치기 (`crates/atlas-common/src/mono_ir/*.rs`, `crates/atlas-cpp/src/{mono,parse/driver}.rs`)**:
+  - `mono_ir` 전체 맵을 `FxHash*`로 전환하고, 역방향 도달 가지치기(`useful`), 외부 노드 단위 `site_targets` 메모이제이션, `Scan::contract_units_owned` 조기 `UnitIr`/`Module` 해제로 RocksDB full `assemble` 시간을 **-25.1% ~ -33.9%** 단축
+  - `clang++ -S -emit-llvm` 폴백 인자에서 불필요한 디버그 컬럼·TBAA·`llvm.ident`·커버리지 메타데이터를 제거
+- **조립·코드 절단·파서 FFI 절감 (`crates/atlas-cpp/src/{assembly,records,direct,context,indirect*,parse/*,cli/scan,py_bridge,tcl_bridge/wrapper,refs,tests_api/scanner}.rs`)**:
+  - `report.unreached`를 `History`/`View` 생성 없이 최종 엣지 직접 순회로 계산하고, `dep_hashes` 워커 버퍼 재사용·그래프 대상 함수 한정 `cut_code`·중첩 병렬 오버섭스크립션 해소를 적용
+  - 호출 순회 중 Tcl/Py 브리지 힌트를 수집해 빈 워크를 생략하고, 단일 패스 CLI 스캔·지연 `refs` 위치 조회·중복 `libclang` FFI 호출을 제거
+- **`triage` · 정적 메트릭 고속화 (`crates/atlas-engine/src/{hotspots,smells}.rs`, `crates/atlas-harness/src/triage.rs`)**:
+  - 단일 패스 무복사 `function_metrics` + 병렬 `compute_static_metrics`, `SmellsResult::of_kinds` 선택 스캔 및 루프 키워드 사전 필터, 빈 프로파일 `hotspots()` 생략으로 `atlas-harness triage` 실행 시간을 **-30.2% ~ -45.0% (1.43× ~ 1.82×)** 단축
+
 ## v0.5.7 (2026-12-23)
 
 대규모 C/C++ 제품(AlmaLinux 8 / glibc 2.28 / kernel 4.18 / perf 4.18 / Valgrind 3.16+ / `bwrap` / non-Git `prepared`)에서 `atlas-harness` v2 RSI를 첫 라운드부터 끝까지 실행할 때 가로막던 10개 실사용 장애와 운영 불편(Items 1–10)을 일괄 해소한 패치 릴리스. 외부 크레이트 추가 없이 `#![forbid(unsafe_code)]`와 `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
