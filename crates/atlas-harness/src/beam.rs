@@ -2,7 +2,10 @@
 use crate::config::Objective;
 use crate::gate::{self, Gate};
 use crate::ratchet::{Evidence, Job, RsiRound, commit_rsi, head_sha, publish, restore, rollback};
-use crate::{ledger, load_atlas, triage::Candidate};
+use crate::{
+    ledger, load_atlas,
+    triage::{Candidate, ScopeFilter, resolve_candidate},
+};
 use anyhow::{Context, Error, Result, ensure};
 use atlas_model::Atlas;
 use serde::{Deserialize, Serialize};
@@ -381,10 +384,28 @@ impl Batch {
         Ok(())
     }
 
+    /// Finalizes the beams that `filter` leaves out, so none of them runs again or is promoted.
+    fn drop_out_of_scope(&mut self, base: &Atlas, wt: &Path, filter: &ScopeFilter) -> Result<()> {
+        for id in &self.assigned {
+            let i = id["beam"].as_u64().context("missing beam")? as usize;
+            if self.finalized.contains(&i)
+                || resolve_candidate(base, &restore(base, wt, id)?)
+                    .is_none_or(|c| filter.candidate(&c))
+            {
+                continue;
+            }
+            self.finalized.push(i);
+            self.passed.retain(|p| p.beam != i);
+            self.winner_beam.take_if(|w| *w == i);
+        }
+        Ok(())
+    }
+
     pub fn resume(mut self, r: &mut RsiRound, base: &mut Atlas, slots: &mut Slots) -> Result<()> {
         let main = r.gate;
         let sha = head_sha(main)?;
         self.recover(r, &sha)?;
+        self.drop_out_of_scope(base, main.wt, &ScopeFilter::new(base, &r.scope())?)?;
         let mut jobs = Vec::new();
         for id in &self.assigned {
             let i = id["beam"].as_u64().context("missing beam")? as usize;
@@ -629,6 +650,33 @@ mod tests {
         drop(slots);
         assert_eq!(fs::read_to_string(wt.join("draft"))?, "user edit");
         fs::remove_dir_all(repo)?;
+        Ok(())
+    }
+
+    #[test]
+    fn resume_drops_beams_outside_the_scope_even_after_they_passed() -> Result<()> {
+        let base = crate::fixture::atlas(
+            &[("a", 1, ""), ("b", 2, ""), ("c", 3, "")],
+            &[("a", "b", 0)],
+            &[],
+            &["a"],
+        );
+        let scope = crate::triage::run_scope(&["a".into()], None, None, &[]);
+        let filter = ScopeFilter::new(&base, &scope)?;
+        let mut batch: Batch = serde_json::from_value(json!({
+            "round": 1, "tournament": false, "winner_beam": 0, "finalized": [3], "pending_stack": null,
+            "assigned": (["c", "b", "c", "c"].iter().enumerate())
+                .map(|(i, id)| json!({"beam": i, "candidate": id, "kind": "profile"}))
+                .collect::<Vec<_>>(),
+            "passed": [{"beam": 0, "sha": "0"}, {"beam": 1, "sha": "1"}, {"beam": 3, "sha": "3"}],
+        }))?;
+        batch.drop_out_of_scope(&base, Path::new("."), &filter)?;
+        assert_eq!(batch.finalized, [3, 0, 2]);
+        assert_eq!(
+            batch.passed.iter().map(|p| p.beam).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(batch.winner_beam, None);
         Ok(())
     }
 

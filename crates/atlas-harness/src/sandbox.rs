@@ -1,4 +1,7 @@
-use crate::config::{Execution, Sandbox};
+// Callers read the fields of a SandboxError, so it is returned by value.
+#![allow(clippy::result_large_err)]
+
+use crate::config::{self, Execution, Sandbox, StageName, StageSandboxPolicy};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,12 +23,67 @@ pub enum Stage {
     Agent,
     Generate,
     Cdb,
+    Index,
     Build,
     Test,
     Measure,
     Profile,
     Compare,
 }
+
+impl Stage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Preflight => "preflight",
+            Self::Agent => "agent",
+            Self::Generate => "generate",
+            Self::Cdb => "cdb",
+            Self::Index => "index",
+            Self::Build => "build",
+            Self::Test => "test",
+            Self::Measure => "measure",
+            Self::Profile => "profile",
+            Self::Compare => "compare",
+        }
+    }
+
+    fn policy<'a>(&self, execution: &'a Execution) -> Option<&'a StageSandboxPolicy> {
+        execution
+            .stage
+            .iter()
+            .find(|(name, _)| Self::from(**name).as_str() == self.as_str())
+            .map(|(_, policy)| policy)
+    }
+}
+
+impl From<StageName> for Stage {
+    fn from(name: StageName) -> Self {
+        match name {
+            StageName::Agent => Self::Agent,
+            StageName::Generate => Self::Generate,
+            StageName::Cdb => Self::Cdb,
+            StageName::Index => Self::Index,
+            StageName::Build => Self::Build,
+            StageName::Test => Self::Test,
+            StageName::Measure => Self::Measure,
+            StageName::Profile => Self::Profile,
+            StageName::Compare => Self::Compare,
+        }
+    }
+}
+
+/// Host paths no sandbox may expose through ro_paths. An empty path is not set.
+#[derive(Debug, Clone, Default)]
+pub struct ProtectedContext {
+    /// The repository given on the command line, also when a prepared copy is analyzed.
+    pub original: PathBuf,
+    pub prepared_dir: Option<PathBuf>,
+    /// All runs under the state root.
+    pub runs_dir: PathBuf,
+    /// The current run's private folder.
+    pub extra_private: Option<PathBuf>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mount {
@@ -59,17 +117,25 @@ pub struct SandboxError {
     pub stage: String,
     pub path: Option<String>,
     pub path_kind: Option<&'static str>,
+    #[serde(rename = "protectedRule", skip_serializing_if = "Option::is_none")]
+    pub protected_rule: Option<&'static str>,
     pub reason: String,
     pub fix: String,
 }
 
 impl SandboxError {
-    fn new(stage: &Stage, code: &'static str, reason: &'static str, fix: &'static str) -> Self {
+    fn new(
+        stage: &Stage,
+        code: &'static str,
+        reason: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
         Self {
             code,
-            stage: format!("{stage:?}").to_ascii_lowercase(),
+            stage: stage.as_str().into(),
             path: None,
             path_kind: None,
+            protected_rule: None,
             reason: reason.into(),
             fix: fix.into(),
         }
@@ -84,6 +150,29 @@ impl SandboxError {
                 "p4_isolation_failed",
                 reason,
                 "Check mount permissions and remove p4 from the sandbox tool paths.",
+            )
+        }
+    }
+
+    fn protected(stage: &Stage, path: &Path, rule: &'static str) -> Self {
+        let fix = match rule {
+            "HOME" => format!(
+                "List a specific folder below HOME in [execution.stage.{}].ro_paths.",
+                match stage {
+                    Stage::Preflight => "<name>",
+                    stage => stage.as_str(),
+                }
+            ),
+            _ => "Choose a path that neither contains nor lies in the protected path.".into(),
+        };
+        Self {
+            path: Some(path.display().to_string()),
+            protected_rule: Some(rule),
+            ..Self::new(
+                stage,
+                "sandbox_ro_path_protected",
+                format!("ro_paths overlaps protected {rule} path"),
+                fix,
             )
         }
     }
@@ -117,6 +206,7 @@ const SYSTEM: &[&str] = &[
     "/etc/passwd",
     "/etc/group",
 ];
+const P4_CREDENTIALS: [&str; 3] = [".p4tickets", ".p4config", ".p4enviro"];
 const POLL: Duration = Duration::from_millis(25);
 
 fn wrapper(execution: &Execution) -> Result<&[String]> {
@@ -147,30 +237,160 @@ fn executable(path: &Path) -> bool {
     }
 }
 
-fn validate_ro(paths: &[PathBuf], protected: &[PathBuf]) -> Result<()> {
+pub struct ProtectedPath {
+    rule: &'static str,
+    raw: PathBuf,
+    /// Links resolved, also above a path that does not exist yet.
+    real: PathBuf,
+}
+
+fn real_path(path: &Path) -> PathBuf {
+    config::normalized(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Every path the context and the host and configured environments protect.
+pub fn protected_paths(execution: &Execution, ctx: &ProtectedContext) -> Vec<ProtectedPath> {
+    let mut paths = vec![
+        ("original", ctx.original.clone()),
+        ("runs", ctx.runs_dir.clone()),
+    ];
+    paths.extend(ctx.prepared_dir.clone().map(|p| ("prepared", p)));
+    paths.extend(ctx.extra_private.clone().map(|p| ("private", p)));
+    for key in ["HOME", "P4TICKETS"] {
+        let configured = execution.env.get(key).map(OsString::from);
+        for path in env::var_os(key).into_iter().chain(configured) {
+            let path = PathBuf::from(path);
+            if key == "HOME" && !path.as_os_str().is_empty() {
+                paths.extend(P4_CREDENTIALS.map(|name| ("p4_credential", path.join(name))));
+            }
+            paths.push((key, path));
+        }
+    }
+    paths
+        .into_iter()
+        .filter(|(_, path)| !path.as_os_str().is_empty())
+        .map(|(rule, path)| ProtectedPath {
+            rule,
+            real: real_path(&path),
+            raw: std::path::absolute(&path).unwrap_or(path),
+        })
+        .collect()
+}
+
+/// Rejects a path that contains or lies in a protected one, as written or with links resolved.
+/// `allow_home_subpath` accepts what is strictly below HOME. The path need not exist.
+pub fn validate_path_against_protected(
+    stage: &Stage,
+    path: &Path,
+    protected: &[ProtectedPath],
+    allow_home_subpath: bool,
+) -> Result<(), SandboxError> {
+    let real = real_path(path);
+    let overlaps = |p: &&ProtectedPath| {
+        let inside = path.starts_with(&p.raw) || real.starts_with(&p.real);
+        let contains = p.raw.starts_with(path) || p.real.starts_with(&real);
+        contains || inside && !(p.rule == "HOME" && allow_home_subpath)
+    };
+    // Name the closest rule: HOME contains the credentials and often the repository too.
+    let depth = |p: &Path| p.components().count();
+    let nearest = protected
+        .iter()
+        .filter(overlaps)
+        .min_by_key(|p| depth(&real).abs_diff(depth(&p.real)));
+    match nearest {
+        Some(p) => Err(SandboxError::protected(stage, path, p.rule)),
+        None => Ok(()),
+    }
+}
+
+fn validate_ro(
+    stage: &Stage,
+    paths: &[PathBuf],
+    protected: &[ProtectedPath],
+    allow_home_subpath: bool,
+) -> Result<(), SandboxError> {
     for path in paths {
-        ensure!(
-            path.is_absolute(),
-            "ro_paths must be absolute: {}",
-            path.display()
-        );
-        let real = path
-            .canonicalize()
-            .with_context(|| path.display().to_string())?;
-        for p in protected {
-            let other = p.canonicalize().unwrap_or(std::path::absolute(p)?);
-            ensure!(
-                !real.starts_with(&other)
-                    && !other.starts_with(&real)
-                    && !path.starts_with(p)
-                    && !p.starts_with(path),
-                "ro_paths {} overlaps protected {}",
-                path.display(),
-                p.display()
+        let invalid = |code, reason: &str, fix: &str| SandboxError {
+            path: Some(path.display().to_string()),
+            ..SandboxError::new(stage, code, reason, fix)
+        };
+        if !path.is_absolute() {
+            return Err(invalid(
+                "sandbox_ro_path_invalid",
+                "ro_paths entry must be an absolute path",
+                "Write the full path. Variables such as $HOME are not expanded.",
+            ));
+        }
+        if path.canonicalize().is_err() {
+            return Err(invalid(
+                "sandbox_ro_path_missing",
+                "ro_paths entry does not exist or cannot be accessed",
+                "Correct the path or remove the entry.",
+            ));
+        }
+        validate_path_against_protected(stage, path, protected, allow_home_subpath)?;
+    }
+    Ok(())
+}
+
+/// Checks every name a read-only bind of `paths` exposes. Returns the p4 files and links to mask.
+/// Links are checked but not entered: the sandbox resolves them against its own mounts, so what
+/// they point to is visible only when another bind, checked itself, holds it.
+fn scan_ro(
+    stage: &Stage,
+    paths: &[PathBuf],
+    protected: &[ProtectedPath],
+) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut p4 = Vec::new();
+    let mut pending = paths.to_vec();
+    while let Some(path) = pending.pop() {
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        let target = meta
+            .is_symlink()
+            .then(|| path.canonicalize().ok())
+            .flatten();
+        let names = [Some(path.as_path()), target.as_deref()].map(|p| p.and_then(Path::file_name));
+        let named = |name: &str| names.iter().flatten().any(|n| *n == name);
+        if P4_CREDENTIALS.into_iter().any(named) {
+            return Err(SandboxError::protected(stage, &path, "p4_credential"));
+        }
+        if let Some(target) = &target {
+            let real = real_path(target);
+            if let Some(p) = protected
+                .iter()
+                .find(|p| p.rule != "HOME" && p.real == real)
+            {
+                return Err(SandboxError::protected(stage, &path, p.rule));
+            }
+        }
+        if !meta.is_dir() && named("p4") {
+            p4.push(path.clone());
+        }
+        // bwrap follows a link only when it is the bind source itself.
+        if meta.is_dir() || paths.contains(&path) {
+            // A folder this user cannot list stays closed to the same user in the sandbox.
+            pending.extend(
+                fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path()),
             );
         }
     }
-    Ok(())
+    Ok(p4)
+}
+
+fn check_ro(
+    stage: &Stage,
+    paths: &[PathBuf],
+    protected: &[ProtectedPath],
+    allow_home_subpath: bool,
+) -> Result<Vec<PathBuf>, SandboxError> {
+    validate_ro(stage, paths, protected, allow_home_subpath)?;
+    scan_ro(stage, paths, protected)
 }
 
 // Keep paths out of the script. The trailing colon preserves a final empty PATH entry.
@@ -194,7 +414,17 @@ exit 0
 "#;
 
 pub fn preflight(execution: &Execution, original: &Path) -> Result<()> {
-    check_sandbox(execution, original).map_err(|err| {
+    preflight_with_context(
+        execution,
+        &ProtectedContext {
+            original: original.to_owned(),
+            ..Default::default()
+        },
+    )
+}
+
+pub fn preflight_with_context(execution: &Execution, ctx: &ProtectedContext) -> Result<()> {
+    check_sandbox(execution, ctx).map_err(|err| {
         if err.is::<SandboxError>() {
             err
         } else {
@@ -208,7 +438,7 @@ pub fn preflight(execution: &Execution, original: &Path) -> Result<()> {
     })
 }
 
-fn check_sandbox(execution: &Execution, original: &Path) -> Result<()> {
+fn check_sandbox(execution: &Execution, ctx: &ProtectedContext) -> Result<()> {
     if execution.sandbox == Sandbox::Custom {
         let name = Path::new(&wrapper(execution)?[0]);
         let path = execution
@@ -230,9 +460,14 @@ fn check_sandbox(execution: &Execution, original: &Path) -> Result<()> {
         return Ok(());
     }
     ensure!(cfg!(target_os = "linux"), "bwrap requires Linux");
-    validate_ro(&execution.ro_paths, &[original.to_owned()])?;
-    let out = run(
+    // The run below checks the global paths. No stage of the run may start with a bad policy.
+    let protected = protected_paths(execution, ctx);
+    for (name, policy) in &execution.stage {
+        check_ro(&Stage::from(*name), &policy.ro_paths, &protected, true)?;
+    }
+    let out = run_with_context(
         execution,
+        ctx,
         &Invocation {
             stage: Stage::Preflight,
             argv: ["/bin/sh", "-c", CHECK_P4, "_"].map(String::from).into(),
@@ -265,29 +500,60 @@ fn verify_preflight(out: &RunOutput) -> Result<()> {
     Ok(())
 }
 
-fn build_bwrap_args(
-    inv: &Invocation,
-    readonly: &[PathBuf],
-    masks: &[PathBuf],
-) -> Result<Vec<OsString>> {
-    let mut args: Vec<OsString> = [
-        "--unshare-net",
-        "--unshare-pid",
-        "--die-with-parent",
-        "--tmpfs",
-        "/tmp",
-        "--tmpfs",
-        "/home",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-    ]
-    .map(Into::into)
-    .into();
-    for path in readonly {
-        args.extend(["--ro-bind".into(), path.into(), path.into()]);
+/// What the sandbox root holds below the mounts of an invocation. The bwrap arguments and
+/// [`MountTable`] apply it in the same order.
+#[derive(Default)]
+struct Root {
+    network: bool,
+    system: Vec<PathBuf>,
+    home: Option<PathBuf>,
+    readonly: Vec<PathBuf>,
+}
+
+/// The HOME of the command when the sandbox can hold an empty folder there. A HOME that contains
+/// a system bind, such as /, would hide it.
+fn sandbox_home(execution: &Execution, inv: &Invocation) -> Option<PathBuf> {
+    let home = inv
+        .env
+        .get("HOME")
+        .or_else(|| execution.env.get("HOME"))
+        .map(OsString::from)
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)?;
+    (home.has_root()
+        && !home.components().any(|c| c == Component::ParentDir)
+        && home != Path::new("/home")
+        && !SYSTEM.iter().any(|s| Path::new(s).starts_with(&home)))
+    .then_some(home)
+}
+
+fn build_bwrap_args(inv: &Invocation, root: &Root, masks: &[PathBuf]) -> Result<Vec<OsString>> {
+    let mut args: Vec<OsString> = Vec::new();
+    if !root.network {
+        args.push("--unshare-net".into());
     }
+    args.extend(["--unshare-pid", "--die-with-parent"].map(Into::into));
+    let ro_bind = |args: &mut Vec<OsString>, paths: &[PathBuf]| {
+        for path in paths {
+            args.extend(["--ro-bind".into(), path.into(), path.into()]);
+        }
+    };
+    ro_bind(&mut args, &root.system);
+    args.extend(
+        [
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/home",
+        ]
+        .map(Into::into),
+    );
+    if let Some(home) = &root.home {
+        let kind = if home.starts_with("/home") {
+            "--dir"
+        } else {
+            "--tmpfs"
+        };
+        args.extend([kind.into(), home.into()]);
+    }
+    ro_bind(&mut args, &root.readonly);
     for (i, m) in inv.mounts.iter().enumerate() {
         let target = &m.target;
         ensure!(
@@ -307,8 +573,10 @@ fn build_bwrap_args(
             );
         }
         ensure!(
-            !readonly
+            !root
+                .system
                 .iter()
+                .chain(&root.readonly)
                 .any(|p| p.starts_with(target) || m.writable && target.starts_with(p))
                 && !["/proc", "/dev"].iter().any(|p| target.starts_with(p))
                 && target != Path::new("/home")
@@ -358,7 +626,7 @@ fn join_nonempty(base: &Path, rel: &Path) -> PathBuf {
 }
 
 enum MountLayer<'a> {
-    Tmpfs(&'static str),
+    Tmpfs(PathBuf),
     Special(&'static str),
     Bind {
         host_source: &'a Path,
@@ -370,7 +638,8 @@ enum MountLayer<'a> {
 impl MountLayer<'_> {
     fn target(&self) -> &Path {
         match self {
-            Self::Tmpfs(p) | Self::Special(p) => Path::new(p),
+            Self::Tmpfs(p) => p,
+            Self::Special(p) => Path::new(p),
             Self::Bind { target, .. } => target,
         }
     }
@@ -378,6 +647,8 @@ impl MountLayer<'_> {
 
 struct MountTable<'a> {
     layers: Vec<MountLayer<'a>>,
+    /// Empty folders made inside a tmpfs.
+    virtual_dirs: Vec<PathBuf>,
     stage: &'a Stage,
 }
 
@@ -389,19 +660,9 @@ enum SandboxPathKind {
 }
 
 impl<'a> MountTable<'a> {
-    fn new(readonly: &'a [PathBuf], inv: &'a Invocation) -> Result<Self> {
+    fn new(root: &'a Root, inv: &'a Invocation) -> Result<Self> {
         use MountLayer::*;
-        let mut layers = vec![
-            Tmpfs("/tmp"),
-            Tmpfs("/home"),
-            Special("/dev"),
-            Special("/proc"),
-        ];
-        for (host_source, target) in readonly
-            .iter()
-            .map(|p| (p, p))
-            .chain(inv.mounts.iter().map(|m| (&m.source, &m.target)))
-        {
+        let bind = |host_source: &'a PathBuf, target: &'a PathBuf| {
             let host_canonical = host_source.canonicalize().with_context(|| {
                 SandboxError::isolation(
                     &inv.stage,
@@ -410,31 +671,65 @@ impl<'a> MountTable<'a> {
                     "Cannot resolve bind source",
                 )
             })?;
-            layers.push(Bind {
+            Ok(Bind {
                 host_source,
                 host_canonical,
                 target,
-            });
+            })
+        };
+        let mut layers = root
+            .system
+            .iter()
+            .map(|p| bind(p, p))
+            .collect::<Result<Vec<_>>>()?;
+        layers.extend([
+            Special("/dev"),
+            Special("/proc"),
+            Tmpfs("/tmp".into()),
+            Tmpfs("/home".into()),
+        ]);
+        let mut virtual_dirs = Vec::new();
+        if let Some(home) = &root.home {
+            if home.starts_with("/home") {
+                virtual_dirs.push(home.clone());
+            } else {
+                layers.push(Tmpfs(home.clone()));
+            }
+        }
+        for p in &root.readonly {
+            layers.push(bind(p, p)?);
+        }
+        for m in &inv.mounts {
+            layers.push(bind(&m.source, &m.target)?);
         }
         Ok(Self {
             layers,
+            virtual_dirs,
             stage: &inv.stage,
         })
     }
 
     fn lookup(&self, path: &Path) -> SandboxPathKind {
         for layer in self.layers.iter().rev() {
-            if let MountLayer::Bind {
-                host_source,
-                target,
-                ..
-            } = layer
-                && let Ok(rel) = path.strip_prefix(target)
-            {
-                return SandboxPathKind::HostBacked(join_nonempty(host_source, rel));
+            match layer {
+                MountLayer::Bind {
+                    host_source,
+                    target,
+                    ..
+                } => {
+                    if let Ok(rel) = path.strip_prefix(target) {
+                        return SandboxPathKind::HostBacked(join_nonempty(host_source, rel));
+                    }
+                }
+                // It hides every bind below it.
+                MountLayer::Tmpfs(target) if path.starts_with(target) => break,
+                MountLayer::Tmpfs(_) | MountLayer::Special(_) => {}
             }
         }
-        if path == Path::new("/") || self.layers.iter().any(|l| l.target().starts_with(path)) {
+        if path == Path::new("/")
+            || self.virtual_dirs.iter().any(|d| d.starts_with(path))
+            || self.layers.iter().any(|l| l.target().starts_with(path))
+        {
             SandboxPathKind::VirtualDir
         } else {
             SandboxPathKind::Missing
@@ -558,12 +853,8 @@ fn resolve_in_sandbox(
     }
 }
 
-fn plan_p4_masks(
-    inv: &Invocation,
-    readonly: &[PathBuf],
-    candidates: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
-    let table = MountTable::new(readonly, inv)?;
+fn plan_p4_masks(inv: &Invocation, root: &Root, candidates: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let table = MountTable::new(root, inv)?;
     let mut masks = BTreeSet::new();
     for path in candidates {
         if let ResolvedInSandbox::RegularFile {
@@ -589,21 +880,30 @@ fn plan_p4_masks(
     Ok(masks.into_iter().collect())
 }
 
-fn bwrap(execution: &Execution, inv: &Invocation, path: &OsStr) -> Result<Command> {
+fn bwrap(
+    execution: &Execution,
+    ctx: &ProtectedContext,
+    inv: &Invocation,
+    path: &OsStr,
+) -> Result<Command> {
     ensure!(cfg!(target_os = "linux"), "bwrap requires Linux");
-    let protected: Vec<_> = ["HOME", "P4TICKETS"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    validate_ro(&execution.ro_paths, &protected)?;
-    let mut readonly: Vec<_> = SYSTEM
-        .iter()
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .collect();
-    readonly.extend_from_slice(&execution.ro_paths);
+    let protected = protected_paths(execution, ctx);
+    let mut exposed_p4 = check_ro(&inv.stage, &execution.ro_paths, &protected, false)?;
+    let mut root = Root {
+        system: SYSTEM
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect(),
+        home: sandbox_home(execution, inv),
+        readonly: execution.ro_paths.clone(),
+        network: false,
+    };
+    if let Some(policy) = inv.stage.policy(execution) {
+        exposed_p4.extend(check_ro(&inv.stage, &policy.ro_paths, &protected, true)?);
+        root.readonly.extend_from_slice(&policy.ro_paths);
+        root.network = policy.network;
+    }
     for m in &inv.mounts {
         if m.target.starts_with("/atlas") || m.target.starts_with("/bench") {
             ensure!(
@@ -615,7 +915,7 @@ fn bwrap(execution: &Execution, inv: &Invocation, path: &OsStr) -> Result<Comman
     }
     // A second writable name for the same host tree would bypass a read-only bind.
     let mut mounts = Vec::new();
-    for path in &execution.ro_paths {
+    for path in &root.readonly {
         mounts.push((path.canonicalize()?, path));
     }
     for m in inv.mounts.iter().filter(|m| !m.writable) {
@@ -638,8 +938,9 @@ fn bwrap(execution: &Execution, inv: &Invocation, path: &OsStr) -> Result<Comman
     let candidates: Vec<_> = env::split_paths(path)
         .chain(env::split_paths(&host_path))
         .map(|dir| dir.join("p4"))
+        .chain(exposed_p4)
         .collect();
-    let masks = plan_p4_masks(inv, &readonly, &candidates)?;
+    let masks = plan_p4_masks(inv, &root, &candidates)?;
     // Resolve the launcher before applying the sandbox's PATH override.
     let launcher = env::split_paths(&host_path)
         .map(|d| d.join("bwrap"))
@@ -653,7 +954,7 @@ fn bwrap(execution: &Execution, inv: &Invocation, path: &OsStr) -> Result<Comman
             )
         })?;
     let mut cmd = Command::new(launcher);
-    cmd.args(build_bwrap_args(inv, &readonly, &masks)?);
+    cmd.args(build_bwrap_args(inv, &root, &masks)?);
     if matches!(inv.stage, Stage::Preflight) {
         cmd.args(candidates).args(masks);
     }
@@ -676,7 +977,8 @@ fn custom(execution: &Execution, inv: &Invocation) -> Result<Command> {
             arg.replace("{workspace}", &workspace.to_string_lossy())
                 .replace("{build_dir}", &slot.join("build").to_string_lossy())
                 .replace("{gen_dir}", &slot.join("gen").to_string_lossy())
-                .replace("{tmp}", &slot.join("tmp").to_string_lossy()),
+                .replace("{tmp}", &slot.join("tmp").to_string_lossy())
+                .replace("{stage}", inv.stage.as_str()),
         );
     }
     cmd.args(&inv.argv).current_dir(&inv.cwd);
@@ -705,6 +1007,7 @@ fn environment(cmd: &mut Command, execution: &Execution, inv: &Invocation) {
         ("P4PORT", "disabled:0"),
         ("P4CLIENT", "__disabled__"),
         ("P4TICKETS", "/nonexistent"),
+        ("ATLAS_SANDBOX_STAGE", inv.stage.as_str()),
     ]);
 }
 
@@ -747,7 +1050,14 @@ fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<
 }
 
 pub fn run(execution: &Execution, invocation: &Invocation) -> Result<RunOutput> {
-    let inv = invocation;
+    run_with_context(execution, &ProtectedContext::default(), invocation)
+}
+
+pub fn run_with_context(
+    execution: &Execution,
+    ctx: &ProtectedContext,
+    inv: &Invocation,
+) -> Result<RunOutput> {
     ensure!(!inv.argv.is_empty(), "empty sandbox invocation");
     let mut cmd = match execution.sandbox {
         Sandbox::Custom => custom(execution, inv)?,
@@ -759,7 +1069,7 @@ pub fn run(execution: &Execution, invocation: &Invocation) -> Result<RunOutput> 
                 .map(OsString::from)
                 .or_else(|| env::var_os("PATH"))
                 .unwrap_or_default();
-            bwrap(execution, inv, &path)?
+            bwrap(execution, ctx, inv, &path)?
         }
     };
     environment(&mut cmd, execution, inv);
@@ -839,7 +1149,11 @@ mod tests {
             mount("/bench/before-bin", false),
             mount("/bench/after-bin", false),
         ];
-        let build = |i: &Invocation| build_bwrap_args(i, &["/usr".into()], &["/usr/bin/p4".into()]);
+        let root = Root {
+            system: vec!["/usr".into()],
+            ..Default::default()
+        };
+        let build = |i: &Invocation| build_bwrap_args(i, &root, &["/usr/bin/p4".into()]);
         let args = build(&inv)?;
         let args: Vec<_> = args.iter().map(|s| s.to_str().unwrap()).collect();
         for flag in ["--unshare-pid", "--unshare-net", "--die-with-parent"] {
@@ -864,14 +1178,20 @@ mod tests {
         inv.mounts = vec![mount("/bench/after-bin", true)];
         assert!(build(&inv).is_err());
         let here = env::current_dir()?;
-        assert!(validate_ro(std::slice::from_ref(&here), &[here.join("tickets")]).is_err());
-        assert!(
-            validate_ro(
+        for tickets in [here.join("tickets"), here.parent().unwrap().to_owned()] {
+            let exec = Execution {
+                env: [("P4TICKETS".into(), tickets.display().to_string())].into(),
+                ..Default::default()
+            };
+            let protected = protected_paths(&exec, &ProtectedContext::default());
+            let err = validate_ro(
+                &Stage::Preflight,
                 std::slice::from_ref(&here),
-                &[here.parent().unwrap().to_owned()]
-            )
-            .is_err()
-        );
+                &protected,
+                false,
+            );
+            assert!(err.is_err());
+        }
         Ok(())
     }
 
@@ -920,11 +1240,12 @@ mod tests {
     }
 
     fn masks(inv: &Invocation, path: &str) -> Result<Vec<PathBuf>> {
-        plan_p4_masks(inv, &[], &[path.into()])
+        plan_p4_masks(inv, &Root::default(), &[path.into()])
     }
 
     #[test]
     fn virtual_roots_and_usrmerge() -> Result<()> {
+        let root = Root::default();
         use SandboxPathKind::*;
         let f = Fixture::new("usrmerge")?;
         let p4 = f.tool("usr/bin/p4")?;
@@ -932,7 +1253,7 @@ mod tests {
         inv.cwd = "/".into();
         inv.stage = Stage::Preflight;
         inv.mounts = vec![f.bind("usr", "/usr"), f.bind("usr/bin", "/bin")];
-        let table = MountTable::new(&[], &inv)?;
+        let table = MountTable::new(&root, &inv)?;
         for root in ["/", "/tmp", "/home", "/proc", "/dev"] {
             assert_eq!(table.lookup(Path::new(root)), VirtualDir);
             assert_eq!(
@@ -960,6 +1281,7 @@ mod tests {
 
     #[test]
     fn virtual_ancestors_child_binds_and_stage_working_directory() -> Result<()> {
+        let root = Root::default();
         let f = Fixture::new("tools")?;
         f.tool("tools/p4")?;
         fs::create_dir(f.0.join("prepared"))?;
@@ -970,7 +1292,7 @@ mod tests {
             f.bind("tools", "/tmp/slot/tools"),
             f.bind("tools", "/opt/deep/tools"),
         ];
-        let table = MountTable::new(&[], &inv)?;
+        let table = MountTable::new(&root, &inv)?;
         for dir in ["/tmp/slot", "/opt", "/opt/deep"] {
             assert_eq!(table.lookup(Path::new(dir)), SandboxPathKind::VirtualDir);
         }
@@ -990,13 +1312,14 @@ mod tests {
 
     #[test]
     fn single_file_binds_keep_exact_names_and_shadow_earlier_layers() -> Result<()> {
+        let root = Root::default();
         let f = Fixture::new("files")?;
         let source = f.tool("bin/tool")?;
         f.tool("other")?;
         let mut inv = invocation(&["cc"]);
         inv.cwd = "/a".into();
         inv.mounts.push(f.bind("bin/tool", "/a/p4"));
-        let table = MountTable::new(&[], &inv)?;
+        let table = MountTable::new(&root, &inv)?;
         let SandboxPathKind::HostBacked(host) = table.lookup(Path::new("/a/p4")) else {
             panic!("single file must be host-backed")
         };
@@ -1010,12 +1333,252 @@ mod tests {
         );
         inv.mounts
             .extend([f.bind("bin", "/c"), f.bind("other", "/c/tool")]);
-        let table = MountTable::new(&[], &inv)?;
+        let table = MountTable::new(&root, &inv)?;
         assert_eq!(
             table.lookup(Path::new("/c/tool")),
             SandboxPathKind::HostBacked(f.0.join("other"))
         );
         assert_eq!(table.sandbox_visible_targets(&source.canonicalize()?), both);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_policy_and_home_shape_the_root_in_order() -> Result<()> {
+        let mut inv = invocation(&["cc"]);
+        inv.mounts = vec![Mount {
+            source: "/src".into(),
+            target: "/src".into(),
+            writable: true,
+        }];
+        for (home, kind) in [("/home/u", "--dir"), ("/data/u", "--tmpfs")] {
+            let root = Root {
+                network: true,
+                system: vec!["/usr".into()],
+                home: Some(home.into()),
+                readonly: vec!["/opt".into()],
+            };
+            let args = build_bwrap_args(&inv, &root, &["/opt/p4".into()])?;
+            let args: Vec<_> = args.iter().map(|s| s.to_str().unwrap()).collect();
+            let want = format!(
+                "--unshare-pid --die-with-parent --ro-bind /usr /usr --dev /dev --proc /proc \
+                 --tmpfs /tmp --tmpfs /home {kind} {home} --ro-bind /opt /opt --bind /src /src \
+                 --ro-bind /dev/null /opt/p4 --chdir"
+            );
+            assert!(args.join(" ").starts_with(&want), "{args:?}");
+        }
+        let mut exec: Execution =
+            toml::from_str("[stage.agent]\nnetwork = true\n[stage.index]\nro_paths = ['/x']")?;
+        assert!(Stage::Agent.policy(&exec).unwrap().network);
+        assert!(!Stage::Index.policy(&exec).unwrap().network);
+        assert!(Stage::Build.policy(&exec).is_none() && Stage::Preflight.policy(&exec).is_none());
+        for (home, kept) in [
+            ("/home/u", true),
+            ("/home", false),
+            ("/", false),
+            ("u", false),
+        ] {
+            exec.env.insert("HOME".into(), home.into());
+            assert_eq!(sandbox_home(&exec, &inv).is_some(), kept, "{home}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tmpfs_home_hides_earlier_binds_but_not_later_ones() -> Result<()> {
+        use SandboxPathKind::*;
+        let inv = invocation(&["cc"]);
+        #[cfg(unix)]
+        {
+            let root = Root {
+                system: vec!["/usr".into()],
+                home: Some("/usr/bin".into()),
+                readonly: vec!["/usr/bin/env".into()],
+                ..Default::default()
+            };
+            let table = MountTable::new(&root, &inv)?;
+            for (path, want) in [
+                ("/usr/lib", HostBacked("/usr/lib".into())),
+                ("/usr/bin", VirtualDir),
+                ("/usr/bin/sh", Missing),
+                ("/usr/bin/env", HostBacked("/usr/bin/env".into())),
+            ] {
+                assert_eq!(table.lookup(Path::new(path)), want, "{path}");
+            }
+        }
+        let root = Root {
+            home: Some("/home/u".into()),
+            ..Default::default()
+        };
+        let table = MountTable::new(&root, &inv)?;
+        assert_eq!(table.lookup(Path::new("/home/u")), VirtualDir);
+        assert_eq!(table.lookup(Path::new("/home/u/x")), Missing);
+        Ok(())
+    }
+
+    #[test]
+    fn ro_paths_name_the_protected_rule_and_stages_may_use_home_subfolders() -> Result<()> {
+        let f = Fixture::new("protected")?;
+        for dir in [
+            "home/sub",
+            "home/repo/src",
+            "prepared",
+            "state/runs/1/private",
+            "free",
+        ] {
+            fs::create_dir_all(f.0.join(dir))?;
+        }
+        fs::write(f.0.join("tickets"), "")?;
+        let at = |p: &str| f.0.join(p);
+        let exec = Execution {
+            env: [
+                ("HOME".into(), at("home").display().to_string()),
+                ("P4TICKETS".into(), at("tickets").display().to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let ctx = ProtectedContext {
+            original: at("home/repo"),
+            prepared_dir: Some(at("prepared")),
+            runs_dir: at("state/runs"),
+            extra_private: Some(at("state/runs/1/private")),
+        };
+        // The host's own HOME also holds the temporary folder on Windows.
+        let mut protected = protected_paths(&exec, &ctx);
+        protected.retain(|p| p.raw.starts_with(&f.0));
+        for (path, global, stage) in [
+            ("free", None, None),
+            ("home/sub", Some("HOME"), None),
+            ("home", Some("HOME"), Some("HOME")),
+            ("home/repo", Some("original"), Some("original")),
+            ("home/repo/src", Some("original"), Some("original")),
+            ("prepared", Some("prepared"), Some("prepared")),
+            ("state", Some("runs"), Some("runs")),
+            ("state/runs/1/private", Some("private"), Some("private")),
+            ("tickets", Some("P4TICKETS"), Some("P4TICKETS")),
+        ] {
+            for (allow_home, want) in [(false, global), (true, stage)] {
+                let result = validate_ro(&Stage::Agent, &[at(path)], &protected, allow_home);
+                let rule = result.as_ref().err().and_then(|e| e.protected_rule);
+                assert_eq!(rule, want, "{path} {allow_home}");
+                if let Err(e) = result {
+                    assert_eq!(e.code, "sandbox_ro_path_protected");
+                    let json = serde_json::to_value(&e)?;
+                    assert_eq!(json["protectedRule"], want.unwrap());
+                    assert_eq!(json["path"], at(path).display().to_string());
+                    assert_eq!(json["stage"], "agent");
+                    let hint = e.fix.contains("[execution.stage.agent].ro_paths");
+                    assert_eq!(hint, want == Some("HOME"));
+                }
+            }
+        }
+        // A cache folder that does not exist yet is checked the same way.
+        let check = |p: &str| {
+            validate_path_against_protected(&Stage::Index, &at(p), &protected, true)
+                .err()
+                .and_then(|e| e.protected_rule)
+        };
+        assert_eq!(check("home/cache-pch"), None);
+        assert_eq!(check("home/.p4tickets"), Some("p4_credential"));
+        assert_eq!(check("free/../prepared/cache"), Some("prepared"));
+        for (path, code) in [
+            (PathBuf::from("relative"), "sandbox_ro_path_invalid"),
+            (at("absent"), "sandbox_ro_path_missing"),
+        ] {
+            let err = validate_ro(&Stage::Preflight, &[path], &protected, false).unwrap_err();
+            assert_eq!((err.code, err.path.is_some()), (code, true));
+            assert!(serde_json::to_value(&err)?.get("protectedRule").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ro_scan_rejects_nested_credentials_and_finds_p4_off_path() -> Result<()> {
+        let f = Fixture::new("scan")?;
+        let nested = f.tool("tools/bin/p4")?;
+        let single = f.tool("single/p4")?;
+        f.tool("tools/lib/p4/readme")?;
+        let scan = |paths: &[PathBuf]| check_ro(&Stage::Build, paths, &[], true);
+        let paths = [f.0.join("tools"), single.clone()];
+        let mut found = scan(&paths)?;
+        found.sort();
+        assert_eq!(found, [single, nested]);
+        for name in P4_CREDENTIALS {
+            let file = f.0.join("tools/deep").join(name);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(&file, "")?;
+            for path in [&paths[0], &file] {
+                let err = scan(std::slice::from_ref(path)).unwrap_err();
+                assert_eq!(err.protected_rule, Some("p4_credential"));
+                assert_eq!(err.path.map(PathBuf::from).as_ref(), Some(&file));
+            }
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ro_scan_checks_link_targets_and_ends_on_loops() -> Result<()> {
+        let f = Fixture::new("scan-links")?;
+        f.tool("real/p4")?;
+        f.tool("real/client")?;
+        f.link("tools/loop", "../tools")?;
+        f.link("tools/perforce", "../real/p4")?;
+        f.link("entry", "real/p4")?;
+        f.link("dir", "real")?;
+        let at = |p: &str| f.0.join(p);
+        let protected = [ProtectedPath {
+            rule: "original",
+            raw: at("repo"),
+            real: real_path(&at("repo")),
+        }];
+        let scan = |p: &str| check_ro(&Stage::Agent, &[at(p)], &protected, true);
+        assert_eq!(scan("tools")?, [at("tools/perforce")]);
+        assert_eq!(scan("entry")?, [at("entry")]);
+        assert_eq!(scan("dir")?, [at("dir/p4")]);
+        // The p4 behind the renamed bind source is masked under its new name.
+        let root = Root {
+            readonly: vec![at("entry")],
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_p4_masks(&invocation(&["cc"]), &root, &scan("entry")?)?,
+            [at("entry")]
+        );
+        fs::create_dir(at("repo"))?;
+        f.link("tools/alias", "../repo")?;
+        let err = scan("tools").unwrap_err();
+        assert_eq!(err.protected_rule, Some("original"));
+        assert_eq!(err.path, Some(at("tools/alias").display().to_string()));
+        fs::remove_file(at("tools/alias"))?;
+        f.tool("real/.p4config")?;
+        f.link("tools/config", "../real/.p4config")?;
+        assert_eq!(
+            scan("tools").unwrap_err().protected_rule,
+            Some("p4_credential")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_wrapper_and_environment_name_the_stage() -> Result<()> {
+        let exec = Execution {
+            sandbox: Sandbox::Custom,
+            sandbox_cmd: Some(CmdSpec::Args(vec!["wrap".into(), "--stage={stage}".into()])),
+            env: [("ATLAS_SANDBOX_STAGE".into(), "forged".into())].into(),
+            ..Default::default()
+        };
+        for (stage, name) in [(Stage::Generate, "generate"), (Stage::Index, "index")] {
+            let mut inv = invocation(&["cc"]);
+            assert_eq!(serde_json::to_value(&stage)?, name);
+            inv.stage = stage;
+            let mut cmd = custom(&exec, &inv)?;
+            environment(&mut cmd, &exec, &inv);
+            assert_eq!(cmd.get_args().next().unwrap(), &*format!("--stage={name}"));
+            let env = cmd.get_envs().find(|(k, _)| *k == "ATLAS_SANDBOX_STAGE");
+            assert_eq!(env.unwrap().1.unwrap(), name);
+        }
         Ok(())
     }
 
@@ -1371,6 +1934,50 @@ mod tests {
             f.0.join("tools/internal").display().to_string(),
         );
         preflight(&with_tools, &original)?;
+
+        // Only the agent stage gets the network and the folder below HOME.
+        f.tool("home/.sub/bin/p4")?;
+        fs::write(f.0.join("home/secret"), "")?;
+        let home = f.0.join("home");
+        let mut staged = Execution {
+            command_timeout_seconds: 10,
+            env: [("HOME".into(), home.display().to_string())].into(),
+            ..Default::default()
+        };
+        let policy = StageSandboxPolicy {
+            network: true,
+            ro_paths: vec![home.join(".sub")],
+        };
+        staged.stage.insert(StageName::Agent, policy);
+        preflight(&staged, &original)?;
+        let host_net = fs::read_link("/proc/self/ns/net")?;
+        for (stage, open) in [(Stage::Agent, true), (Stage::Build, false)] {
+            let mut inv = invocation(&[
+                "/bin/sh",
+                "-c",
+                r#"test -d "$HOME" && test ! -e "$HOME/secret" || exit 9
+                readlink /proc/self/ns/net; echo "$ATLAS_SANDBOX_STAGE"
+                test -c "$HOME/.sub/bin/p4" && echo masked; test -e "$HOME/.sub" || echo absent"#,
+            ]);
+            inv.cwd = "/tmp".into();
+            inv.stage = stage;
+            let out = run(&staged, &inv)?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(out.exit_code, Some(0), "{out:?}");
+            assert_eq!(Path::new(lines[0]) == host_net, open);
+            let want = if open {
+                ["agent", "masked"]
+            } else {
+                ["build", "absent"]
+            };
+            assert_eq!(lines[1..], want);
+        }
+        fs::write(home.join(".sub/.p4config"), "")?;
+        let err = preflight(&staged, &original).unwrap_err();
+        let error = err.downcast_ref::<SandboxError>().unwrap();
+        assert_eq!(error.protected_rule, Some("p4_credential"));
+        assert_eq!(error.stage, "agent");
         Ok(())
     }
 }

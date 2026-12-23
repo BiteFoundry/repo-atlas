@@ -39,6 +39,17 @@ pub fn command_paths(
     control_repo_atlas: Option<&Path>,
     host: &Path,
 ) -> std::io::Result<(String, bool)> {
+    command_paths_for_sandbox(a, state, wt, control_repo_atlas, host, false)
+}
+/// `inside_bwrap`: the stage's own bwrap confines the agent. Codex cannot nest its sandbox in it.
+pub fn command_paths_for_sandbox(
+    a: &RunArgs,
+    state: &Path,
+    wt: &Path,
+    control_repo_atlas: Option<&Path>,
+    host: &Path,
+    inside_bwrap: bool,
+) -> std::io::Result<(String, bool)> {
     let Some(preset) = a.agent else {
         // the command line has --agent-cmd whenever it has no --agent
         return Ok((a.agent_cmd.clone().unwrap_or_default(), true));
@@ -65,8 +76,13 @@ pub fn command_paths(
             (cmd, true)
         }
         AgentPreset::Codex => {
+            let sandbox = if inside_bwrap {
+                "danger-full-access"
+            } else {
+                "workspace-write"
+            };
             let cmd = format!(
-                "codex exec --sandbox workspace-write --skip-git-repo-check -C \"{}\" \
+                "codex exec --sandbox {sandbox} --skip-git-repo-check -C \"{}\" \
                  -c \"mcp_servers.repo_atlas.command='{}'\" \
                  -c \"mcp_servers.repo_atlas.args=['mcp','{}']\"{} -",
                 slash(wt),
@@ -142,6 +158,12 @@ mod tests {
         let a = args(&["--agent", "codex", "--model", "gpt-5"]);
         let (cmd, _) = command(&a, &state, &wt).unwrap();
         assert_eq!(cmd, format!("{want} -m \"gpt-5\" -"));
+        let codex = args(&["--agent", "codex"]);
+        let (cmd, _) = command_paths_for_sandbox(&codex, &state, &wt, None, &state, true).unwrap();
+        assert_eq!(
+            cmd,
+            format!("{want} -").replace("workspace-write", "danger-full-access")
+        );
     }
 
     #[test]

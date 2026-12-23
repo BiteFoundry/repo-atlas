@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SeedDirection {
     #[default]
     Both,
@@ -28,7 +29,8 @@ pub struct TriageScope {
     pub include_prefix: Vec<String>,
     pub files_from: Vec<String>,
     pub seeds: Vec<String>,
-    pub depth: usize,
+    /// Hops from a seed. None follows calls without a limit.
+    pub depth: Option<usize>,
     pub direction: SeedDirection,
     pub time_budget_secs: Option<u64>,
 }
@@ -36,9 +38,25 @@ pub struct TriageScope {
 impl TriageScope {
     pub fn with_default_depth() -> Self {
         Self {
-            depth: 1,
+            depth: Some(1),
             ..Self::default()
         }
+    }
+}
+
+/// The scope of a run: what the seeds call, without a depth limit unless one is given.
+pub fn run_scope(
+    seeds: &[String],
+    direction: Option<SeedDirection>,
+    depth: Option<usize>,
+    include_prefix: &[String],
+) -> TriageScope {
+    TriageScope {
+        include_prefix: include_prefix.to_vec(),
+        seeds: seeds.to_vec(),
+        depth,
+        direction: direction.unwrap_or(SeedDirection::Callees),
+        ..TriageScope::default()
     }
 }
 
@@ -163,10 +181,40 @@ fn excluded(file: &str, queue: &Queue, readonly: &[String]) -> bool {
         || readonly.iter().any(|p| matches_readonly_prefix(file, p))
 }
 
-fn resolve_seed(view: &View<'_>, seed: &str) -> anyhow::Result<Node> {
+enum ResolvedSeed {
+    Command { id: String, root: Node },
+    Function(Node),
+}
+
+fn resolve_seed(view: &View<'_>, seed: &str) -> anyhow::Result<ResolvedSeed> {
     let functions = &view.snapshot.functions;
     if let Some(n) = functions.get_index_of(seed) {
-        return Ok(n as Node);
+        return Ok(ResolvedSeed::Function(n as Node));
+    }
+    let commands = &view.snapshot.commands;
+    let mut found: Vec<_> = commands.iter().filter(|c| c.id == seed).collect();
+    if found.is_empty() {
+        found = commands.iter().filter(|c| c.label == seed).collect();
+    }
+    match found.as_slice() {
+        [] => {}
+        [c] => {
+            let root = view.graph.node(&c.root).ok_or_else(|| {
+                anyhow::anyhow!("handler {} of seed {seed} is not in the atlas", c.root)
+            })?;
+            return Ok(ResolvedSeed::Command {
+                id: c.id.clone(),
+                root,
+            });
+        }
+        _ => anyhow::bail!(
+            "ambiguous seed {seed}, specify an id from {}",
+            found
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
     let matching = |matches: &dyn Fn(&Function) -> bool| {
         functions
@@ -180,7 +228,7 @@ fn resolve_seed(view: &View<'_>, seed: &str) -> anyhow::Result<Node> {
     }
     match ids.as_slice() {
         [] => anyhow::bail!("seed not found in atlas: {seed}"),
-        [id] => Ok(view.graph.node(id).unwrap()),
+        [id] => Ok(ResolvedSeed::Function(view.graph.node(id).unwrap())),
         _ => anyhow::bail!(
             "ambiguous seed {seed}, specify an id from {}",
             ids.join(", ")
@@ -195,11 +243,22 @@ fn seed_nodes(
 ) -> anyhow::Result<Option<HashSet<Node>>> {
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
+    let mut reached = Vec::new();
     for seed in &scope.seeds {
         if expired() {
             return Ok(None);
         }
-        let node = resolve_seed(view, seed)?;
+        let node = match resolve_seed(view, seed)? {
+            // The command's own search respects call contexts, which the walk below does not.
+            ResolvedSeed::Command { id, .. }
+                if scope.depth.is_none() && scope.direction == SeedDirection::Callees =>
+            {
+                let reach = view.shortest(&id).unwrap();
+                reached.extend((0..view.graph.len() as Node).filter(|&n| reach.has(n)));
+                continue;
+            }
+            ResolvedSeed::Command { root, .. } | ResolvedSeed::Function(root) => root,
+        };
         if seen.insert(node) {
             queue.push_back((node, 0));
         }
@@ -208,7 +267,7 @@ fn seed_nodes(
         if expired() {
             return Ok(None);
         }
-        if depth == scope.depth {
+        if Some(depth) == scope.depth {
             break;
         }
         let mut visit = |n| {
@@ -227,7 +286,68 @@ fn seed_nodes(
             }
         }
     }
+    seen.extend(reached);
     Ok(Some(seen))
+}
+
+/// A [`TriageScope`] resolved against one atlas.
+pub struct ScopeFilter<'a> {
+    /// Functions in the seed neighborhood. None without seeds.
+    ids: Option<HashSet<&'a str>>,
+    files: HashSet<String>,
+    include_prefix: &'a [String],
+}
+
+impl<'a> ScopeFilter<'a> {
+    pub fn new(atlas: &'a Atlas, scope: &'a TriageScope) -> anyhow::Result<Self> {
+        let view = Engine::new(atlas)?.view(0);
+        Ok(Self::of_view(&view, scope, || false)?.expect("no time budget"))
+    }
+
+    fn of_view(
+        view: &View<'a>,
+        scope: &'a TriageScope,
+        expired: impl Fn() -> bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(nodes) = seed_nodes(view, scope, expired)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            ids: (!scope.seeds.is_empty())
+                .then(|| nodes.into_iter().map(|n| view.graph.id(n)).collect()),
+            files: scope.files_from.iter().map(|p| normalize(p)).collect(),
+            include_prefix: &scope.include_prefix,
+        }))
+    }
+
+    fn file(&self, file: &str) -> bool {
+        (self.files.is_empty() && self.include_prefix.is_empty())
+            || (!self.files.is_empty() && self.files.contains(&normalize(file)))
+            || self
+                .include_prefix
+                .iter()
+                .any(|p| matches_exclude_prefix(file, p))
+    }
+
+    fn function(&self, f: &Function) -> bool {
+        self.ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(f.id.as_str()))
+            && self.file(&f.file)
+    }
+
+    /// Whether every function and the type definition the candidate edits are in scope.
+    pub fn candidate(&self, c: &ResolvedCandidate) -> bool {
+        self.ids
+            .as_ref()
+            .is_none_or(|ids| c.members.iter().all(|id| ids.contains(id.as_str())))
+            && c.member_files.iter().all(|f| self.file(f))
+            && c.type_def.as_ref().is_none_or(|(f, _)| self.file(f))
+    }
+}
+
+fn normalize(path: &str) -> String {
+    path.replace('\\', "/").trim_start_matches("./").to_owned()
 }
 
 /// At most `limit` functions, each once. `struct`: god_function, then hub, then duplicate smells, then
@@ -257,6 +377,7 @@ fn select_target(
     view: &View<'_>,
     mut out: Vec<Candidate>,
     excluded: impl Fn(&str) -> bool,
+    filter: &ScopeFilter<'_>,
     target: Option<&str>,
 ) -> anyhow::Result<Vec<Candidate>> {
     if let Some(id) = target {
@@ -271,6 +392,10 @@ fn select_target(
                 !excluded(&f.file),
                 "target {id} is in excluded/read-only path {}",
                 f.file
+            );
+            anyhow::ensure!(
+                filter.function(f),
+                "target {id} is outside the scope set by seed and include_prefix"
             );
             out.push(candidate(
                 atlas,
@@ -356,11 +481,43 @@ pub fn rsi_candidates_with_scope(
     scope: Scope,
     root: &Path,
 ) -> anyhow::Result<Vec<Candidate>> {
+    rsi_candidates_scoped(
+        atlas,
+        queue,
+        objective,
+        sidecar,
+        readonly,
+        exhausted,
+        skip_ids,
+        target,
+        scope,
+        root,
+        &TriageScope::default(),
+    )
+}
+
+/// Scores in the full graph, then keeps what `filter` allows before the limit applies.
+#[allow(clippy::too_many_arguments)]
+pub fn rsi_candidates_scoped(
+    atlas: &Atlas,
+    queue: &Queue,
+    objective: Objective,
+    sidecar: Option<&MetricsSidecar>,
+    readonly: &[String],
+    exhausted: &HashSet<(String, String)>,
+    skip_ids: &HashSet<String>,
+    target: Option<&str>,
+    scope: Scope,
+    root: &Path,
+    filter: &TriageScope,
+) -> anyhow::Result<Vec<Candidate>> {
     let engine = Engine::new(atlas)?;
     let view = engine.view(0);
+    let filter = ScopeFilter::of_view(&view, filter, || false)?.expect("no time budget");
     let excluded = |file: &str| excluded(file, queue, readonly);
     let eligible = |f: &Function| {
         !excluded(&f.file)
+            && filter.function(f)
             && (target == Some(&f.id)
                 || (!skip_ids.contains(&f.id)
                     && !exhausted.contains(&(f.id.clone(), f.hash.clone()))))
@@ -373,7 +530,9 @@ pub fn rsi_candidates_with_scope(
             macros = macro_plan::discover(atlas, &view, root, s, objective, &loops, excluded);
             macros.retain(|c| {
                 resolve_candidate(atlas, c).is_some_and(|r| {
-                    !exhausted.contains(&(r.id, r.fn_hash)) && !skip_ids.contains(&c.id)
+                    filter.candidate(&r)
+                        && !exhausted.contains(&(r.id, r.fn_hash))
+                        && !skip_ids.contains(&c.id)
                 })
             });
             macros = macro_plan::select(atlas, &view, macros, queue.limit);
@@ -487,7 +646,7 @@ pub fn rsi_candidates_with_scope(
     .take(queue.limit)
     .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason));
     if macros.is_empty() {
-        return select_target(atlas, &view, micro.collect(), excluded, target);
+        return select_target(atlas, &view, micro.collect(), excluded, &filter, target);
     }
     let mut micro = micro;
     let mut macros = macros.into_iter();
@@ -585,19 +744,8 @@ fn ranked_candidates(
         return timeout(0, 0);
     }
     let view = &Engine::new(atlas)?.view(0);
-    let Some(seeds) = seed_nodes(view, scope, expired)? else {
+    let Some(filter) = ScopeFilter::of_view(view, scope, expired)? else {
         return timeout(0, 0);
-    };
-    let normalize = |p: &str| p.replace('\\', "/").trim_start_matches("./").to_owned();
-    let files: HashSet<_> = scope.files_from.iter().map(|p| normalize(p)).collect();
-    let in_scope = |node, file: &str| {
-        (scope.seeds.is_empty() || seeds.contains(&node))
-            && ((files.is_empty() && scope.include_prefix.is_empty())
-                || (!files.is_empty() && files.contains(&normalize(file)))
-                || scope
-                    .include_prefix
-                    .iter()
-                    .any(|p| matches_exclude_prefix(file, p)))
     };
     if expired() {
         return timeout(0, 0);
@@ -671,7 +819,7 @@ fn ranked_candidates(
         }
         if let Some((n, _, &f)) = view.snapshot.functions.get_full(id.as_str())
             && !excluded(&f.file, queue, readonly)
-            && in_scope(n as Node, &f.file)
+            && filter.function(f)
             && seen.insert(n)
         {
             let key = (
@@ -705,7 +853,7 @@ fn ranked_candidates(
         return timeout(scanned, scored);
     }
     let excluded = |file: &str| excluded(file, queue, readonly);
-    select_target(atlas, view, winners, excluded, target).map(TriageOutcome::Complete)
+    select_target(atlas, view, winners, excluded, &filter, target).map(TriageOutcome::Complete)
 }
 
 #[cfg(test)]
@@ -862,6 +1010,116 @@ mod tests {
         }
     }
 
+    fn run_ids(
+        a: &Atlas,
+        s: &MetricsSidecar,
+        kind: Scope,
+        limit: usize,
+        target: Option<&str>,
+        scope: &TriageScope,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut q = crate::fixture::run_args(&[]).queue;
+        q.limit = limit;
+        let none = Default::default();
+        let found = rsi_candidates_scoped(
+            a,
+            &q,
+            Objective::Runtime,
+            Some(s),
+            &[],
+            &none,
+            &Default::default(),
+            target,
+            kind,
+            Path::new("."),
+            scope,
+        )?;
+        Ok(found.into_iter().map(|c| c.id).collect())
+    }
+
+    #[test]
+    fn run_scope_filters_micro_macro_and_target_before_the_limit() {
+        let (mut a, s) = paired();
+        a.base.commands[1].label = "serve".into();
+        let seed = |id: &str| run_scope(&[id.into()], None, None, &[]);
+        assert_eq!(seed("a").direction, SeedDirection::Callees);
+        let pick =
+            |kind, limit, target, scope: &TriageScope| run_ids(&a, &s, kind, limit, target, scope);
+        assert_eq!(pick(Scope::Micro, 1, None, &seed("serve")).unwrap(), ["c"]);
+        assert_eq!(
+            pick(Scope::Micro, 9, None, &seed("serve")).unwrap(),
+            ["c", "d"]
+        );
+        assert_eq!(
+            pick(Scope::Macro, 1, None, &seed("serve")).unwrap(),
+            ["macro:chain:c"]
+        );
+        // One member outside the scope drops the cluster.
+        let root = run_scope(&["serve".into()], None, Some(0), &[]);
+        assert_eq!(pick(Scope::Hybrid, 9, None, &root).unwrap(), ["c"]);
+        assert_eq!(pick(Scope::Micro, 9, Some("d"), &seed("c")).unwrap(), ["d"]);
+        let err = pick(Scope::Micro, 9, Some("b"), &seed("c")).unwrap_err();
+        assert!(err.to_string().contains("outside the scope"), "{err}");
+        assert!(pick(Scope::Micro, 9, None, &seed("absent")).is_err());
+        a.base.commands[0].label = "serve".into();
+        let err = run_ids(&a, &s, Scope::Micro, 9, None, &seed("serve")).unwrap_err();
+        assert!(err.to_string().contains("ambiguous seed serve"), "{err}");
+    }
+
+    #[test]
+    fn include_prefix_covers_the_type_definition_of_a_cluster() {
+        let (mut a, s) = paired();
+        a.refs = Some(
+            serde_json::from_value(serde_json::json!({
+                "symbols": [{"symbol": "T", "name": "T", "kind": "type", "file": "inc/t.h", "line": 1}],
+                "byFn": {"a": [{"sym": 0}], "b": [{"sym": 0}]}
+            }))
+            .unwrap(),
+        );
+        a.base.edges.clear();
+        let pick = |prefixes: &[&str]| {
+            let prefixes: Vec<_> = prefixes.iter().map(|p| p.to_string()).collect();
+            let scope = run_scope(&[], None, None, &prefixes);
+            run_ids(&a, &s, Scope::Macro, 9, None, &scope).unwrap()
+        };
+        assert_eq!(pick(&[]), ["macro:type:T"]);
+        assert_eq!(pick(&["src", "inc"]), ["macro:type:T"]);
+        assert!(pick(&["src"]).is_empty());
+        assert!(pick(&["inc"]).is_empty());
+    }
+
+    #[test]
+    fn unlimited_command_seed_follows_call_contexts() {
+        use atlas_model::schema::EdgeContext;
+        let mut a = atlas(
+            &[("a", 1, ""), ("b", 2, ""), ("c", 3, ""), ("d", 4, "")],
+            &[("a", "b", 0), ("b", "c", 0), ("b", "d", 0)],
+            &[],
+            &["a"],
+        );
+        a.base.commands[0].id = "cmd".into();
+        let ctx = |from: Option<&str>, to: Option<&str>| {
+            Some(vec![EdgeContext {
+                from: from.map(Into::into),
+                to: to.map(Into::into),
+            }])
+        };
+        a.base.edges[0].ctx = ctx(None, Some("x"));
+        a.base.edges[1].ctx = ctx(Some("x"), None);
+        a.base.edges[2].ctx = ctx(Some("y"), None);
+        let nodes = |seed: &str, depth| {
+            let scope = run_scope(&[seed.into()], None, depth, &[]);
+            let filter = ScopeFilter::new(&a, &scope).unwrap();
+            let mut ids: Vec<_> = filter.ids.unwrap().into_iter().collect();
+            ids.sort();
+            ids.concat()
+        };
+        assert_eq!(nodes("cmd", None), "abc");
+        assert_eq!(nodes("a", None), "abcd");
+        assert_eq!(nodes("cmd", Some(1)), "ab");
+        assert_eq!(nodes("cmd", Some(0)), "a");
+    }
+
     fn ids(found: &[Candidate]) -> Vec<(&str, &str)> {
         (found.iter().map(|c| (c.id.as_str(), c.kind.as_str()))).collect()
     }
@@ -985,10 +1243,10 @@ mod tests {
         check(&scope, &["a", "b"]);
         scope.direction = SeedDirection::Callees;
         check(&scope, &["b", "c"]);
-        scope.depth = 2;
+        scope.depth = Some(2);
         check(&scope, &["b", "c", "d"]);
         scope.direction = SeedDirection::Both;
-        scope.depth = 3;
+        scope.depth = Some(3);
         check(&scope, &["a", "b", "c", "d", "e"]);
         scope.direction = SeedDirection::Callees;
         scope.include_prefix = vec!["src".into()];
@@ -997,7 +1255,7 @@ mod tests {
         scope.files_from = vec!["other/c.rs".into(), "unrelated".into()];
         check(&scope, &["c"]);
         scope.files_from.clear();
-        scope.depth = 0;
+        scope.depth = Some(0);
         for seed in ["b", "usr", "unique"] {
             scope.seeds = vec![seed.into()];
             check(&scope, &["b"]);

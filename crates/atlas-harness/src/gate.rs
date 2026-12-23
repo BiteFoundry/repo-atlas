@@ -12,12 +12,16 @@ use crate::measure::{
     self, MeasureObjective, MeasureTimeMetric, ParetoThresholds, Stage2Verdict, WorkloadBench,
 };
 use crate::{RunArgs, cpp};
-use atlas_engine::{Engine, GraphDiffOptions, TestMatch, compute_static_metrics, graph_diff};
+use anyhow::Context as _;
+use atlas_engine::{
+    Engine, GraphDiffOptions, MetricsSidecar, TestMatch, compute_static_metrics, graph_diff,
+};
 use atlas_model::Atlas;
 use atlas_model::fx::FxHashMap;
 use atlas_model::schema::{Function, Test};
 use serde::Serialize;
 use serde_json::Value;
+use std::io::Read as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -424,6 +428,9 @@ impl Gate<'_> {
                 "PATH",
                 env::join_paths(paths).expect("control-bin must fit in PATH"),
             );
+            if let Some(lib) = frozen_libclang(dir) {
+                c.env("LIBCLANG_PATH", lib);
+            }
             // cmd.exe otherwise searches the candidate worktree before PATH.
             #[cfg(windows)]
             c.env("NoDefaultCurrentDirectoryInExePath", "1");
@@ -808,26 +815,155 @@ fn clear_scratch(path: &Path) -> Result<(), String> {
     }
 }
 
-fn find_control_bin(path: &std::ffi::OsStr) -> Option<PathBuf> {
-    let name = format!("repo-atlas{}", env::consts::EXE_SUFFIX);
-    env::split_paths(path).find_map(|dir| {
-        let bin = dir.join(&name);
-        let meta = bin.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        // Unix npm shims have the same name and break when copied away from node_modules.
+#[derive(Debug)]
+pub struct ResolvedControl {
+    pub bin: PathBuf,
+    /// The libclang package npm installed next to the native one.
+    pub libclang_path: Option<PathBuf>,
+}
+
+/// The native repo-atlas behind `input`: a path, or a bare name to look up on PATH. The scripts npm
+/// installs break when copied away from node_modules, so they are followed to the platform package.
+pub fn resolve_control_bin(input: &Path) -> anyhow::Result<ResolvedControl> {
+    if input.components().count() > 1 {
+        return resolve_control_file(input);
+    }
+    find_control_bin(input, &env::var_os("PATH").unwrap_or_default())
+}
+
+fn find_control_bin(name: &Path, path: &std::ffi::OsStr) -> anyhow::Result<ResolvedControl> {
+    let mut names = vec![name.as_os_str().to_owned()];
+    if cfg!(windows) && name.extension().is_none() {
+        let exts = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        names = exts
+            .split(';')
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| {
+                let mut file = names[0].clone();
+                file.push(ext.to_ascii_lowercase());
+                file
+            })
+            .collect();
+    }
+    let mut skipped = String::new();
+    for bin in env::split_paths(path).flat_map(|dir| names.iter().map(move |n| dir.join(n))) {
+        let Ok(meta) = bin.metadata() else { continue };
         #[cfg(unix)]
-        {
-            use std::io::Read;
-            let mut magic = [0; 2];
-            fs::File::open(&bin).ok()?.read_exact(&mut magic).ok()?;
-            if meta.permissions().mode() & 0o111 == 0 || &magic == b"#!" {
-                return None;
+        let runs = meta.permissions().mode() & 0o111 != 0;
+        #[cfg(not(unix))]
+        let runs = true;
+        if meta.is_file() && runs {
+            match resolve_control_file(&bin) {
+                Ok(found) => return Ok(found),
+                Err(e) => skipped.push_str(&format!("\nskipped {e:#}")),
             }
         }
-        Some(bin)
+    }
+    anyhow::bail!(
+        "native {} not found on PATH, pass --control-bin with the native executable{skipped}",
+        name.display()
+    )
+}
+
+fn resolve_control_file(input: &Path) -> anyhow::Result<ResolvedControl> {
+    let shown = || input.display().to_string();
+    let mut magic = Vec::new();
+    fs::File::open(input)
+        .and_then(|f| f.take(2).read_to_end(&mut magic))
+        .with_context(shown)?;
+    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let ext = ext.to_ascii_lowercase();
+    if magic != b"#!" && !matches!(ext.as_str(), "js" | "cmd" | "bat" | "ps1") {
+        return Ok(ResolvedControl {
+            bin: std::path::absolute(input)?,
+            libclang_path: None,
+        });
+    }
+    let text = String::from_utf8_lossy(&fs::read(input)?).into_owned();
+    let mut js = std::path::absolute(input)?;
+    if ext != "js" && !text.contains("require('./run')") {
+        js.set_file_name(
+            shim_target(&text)
+                .with_context(|| format!("{} is not an npm repo-atlas wrapper", shown()))?,
+        );
+    }
+    let js = js
+        .canonicalize()
+        .with_context(|| format!("{}: {}", shown(), js.display()))?;
+    // Windows puts \\?\ on a canonical path, which the libclang loader does not find.
+    let js = match js.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(plain) if !plain.starts_with("UNC") => PathBuf::from(plain),
+        _ => js,
+    };
+    let os = match env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        os => os,
+    };
+    let arch = match env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        arch => arch,
+    };
+    let package = format!("repo-atlas-{os}-{arch}");
+    let exe = format!("repo-atlas{}", env::consts::EXE_SUFFIX);
+    let bin = npm_file(&js, &package, "bin", |name| name == exe).with_context(|| {
+        format!(
+            "{}: missing platform package @bitefoundry/{package}. Reinstall without --omit=optional or pass --control-bin with the native executable",
+            shown()
+        )
+    })?;
+    let (dir, lib) = match os {
+        "win32" => ("bin", "libclang.dll"),
+        "darwin" => ("lib", "libclang.dylib"),
+        _ => ("lib", "libclang.so"),
+    };
+    let clang = format!("repo-atlas-clang-{os}-{arch}");
+    Ok(ResolvedControl {
+        bin,
+        libclang_path: npm_file(&js, &clang, dir, |name| {
+            name == lib || os == "linux" && name.starts_with("libclang.so.")
+        }),
     })
+}
+
+/// The path of repo-atlas.js in a shim, relative to the shim's folder. npm and pnpm write it in
+/// quotes after `%dp0%\`, `%~dp0\` or `$basedir/`.
+fn shim_target(text: &str) -> Option<String> {
+    let end = text.find("repo-atlas.js")? + "repo-atlas.js".len();
+    let start = text[..end].rfind('"')? + 1;
+    let path = text[start..end].replace('\\', "/");
+    ["%dp0%", "%~dp0", "$basedir"]
+        .iter()
+        .find_map(|base| path.strip_prefix(base))
+        .map(|rest| rest.trim_start_matches('/').to_owned())
+}
+
+/// A file of an @bitefoundry package, found as node resolves it from `js`: the nearest
+/// node_modules above, then the folder beside the wrapper's own package.
+fn npm_file(js: &Path, package: &str, dir: &str, named: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let above = js.ancestors().skip(1);
+    above
+        .map(|p| p.join("node_modules").join("@bitefoundry"))
+        .chain(js.ancestors().nth(3).map(Path::to_owned))
+        .find_map(|scope| {
+            fs::read_dir(scope.join(package).join(dir))
+                .ok()?
+                .flatten()
+                .filter(|e| e.file_name().to_str().is_some_and(&named))
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .min()
+        })
+}
+
+/// The libclang frozen with a control binary, unless the user set LIBCLANG_PATH.
+pub fn frozen_libclang(control_bin_dir: &Path) -> Option<String> {
+    if env::var_os("LIBCLANG_PATH").is_none_or(|v| v.is_empty()) {
+        fs::read_to_string(control_bin_dir.join("libclang.path")).ok()
+    } else {
+        None
+    }
 }
 
 impl Gate<'_> {
@@ -841,12 +977,14 @@ impl Gate<'_> {
         let dest = Self::control_bin_exe(state);
         let dir = state.join("control-bin");
         env::join_paths([&dir]).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let source = match control_bin {
-            Some(bin) => bin.to_owned(),
-            None => env::var_os("PATH").as_deref().and_then(find_control_bin)
-                .ok_or("native repo-atlas not found on PATH, pass --control-bin with the native executable")?,
-        };
+        let control = resolve_control_bin(control_bin.unwrap_or(Path::new("repo-atlas")))
+            .map_err(|e| format!("{e:#}"))?;
+        let source = control.bin;
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if let Some(lib) = control.libclang_path {
+            fs::write(dir.join("libclang.path"), lib.to_string_lossy().as_bytes())
+                .map_err(|e| format!("libclang.path: {e}"))?;
+        }
         fs::copy(&source, &dest)
             .map_err(|e| format!("copy {} to {}: {e}", source.display(), dest.display()))?;
         #[cfg(unix)]
@@ -1317,11 +1455,27 @@ impl Gate<'_> {
             {
                 ingest.arg("--strip-prefix").arg(source.trim());
             }
+            if let Some(root) = &p.root {
+                ingest.arg("--root").arg(root);
+            }
             if merge {
                 ingest.arg("--merge").arg(&tmp);
             }
             ingest.arg("--out").arg(&tmp);
             run(&mut self.at(ingest))?;
+            // Check before the next channel merges: DHAT input also fills an empty CPU profile.
+            let text = fs::read_to_string(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            let sidecar = MetricsSidecar::from_json(&text)?;
+            let empty = if cpu {
+                sidecar.profile.is_empty()
+            } else {
+                sidecar.memory.is_empty()
+            };
+            if empty {
+                return Err(format!(
+                    "{label} profile maps to no atlas function, check profile.{label}_cmd, strip_prefix and root"
+                ));
+            }
             merge = true;
         }
         let head = self.git(&["rev-parse", "HEAD"])?;
@@ -1394,6 +1548,11 @@ mod tests {
     #[cfg(unix)]
     fn path_lookup_skips_npm_shims() {
         let dir = temp("npm-shim");
+        let find_control_bin = |path: &std::ffi::OsStr| {
+            super::find_control_bin(Path::new("repo-atlas"), path)
+                .ok()
+                .map(|c| c.bin)
+        };
         let shim = dir.join("repo-atlas");
         fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1401,6 +1560,132 @@ mod tests {
         let native = Gate::freeze_control_bin(&dir, Some(Path::new("/bin/sh"))).unwrap();
         let path = env::join_paths([&dir, &native]).unwrap();
         assert_eq!(find_control_bin(&path), Some(Gate::control_bin_exe(&dir)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn npm_wrappers_resolve_to_the_platform_packages() {
+        let dir = temp("npm-control");
+        let os = match env::consts::OS {
+            "windows" => "win32",
+            "macos" => "darwin",
+            os => os,
+        };
+        let arch = if cfg!(target_arch = "x86_64") {
+            "x64"
+        } else {
+            "arm64"
+        };
+        let lib = match os {
+            "win32" => "bin/libclang.dll",
+            "darwin" => "lib/libclang.dylib",
+            _ => "lib/libclang.so",
+        };
+        let put = |path: PathBuf, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let same = |a: &Path, b: &Path| {
+            assert_eq!(a.canonicalize().unwrap(), b.canonicalize().unwrap());
+        };
+        let modules = dir.join("node_modules");
+        let scope = modules.join("@bitefoundry");
+        let js = put(
+            scope.join("repo-atlas/bin/repo-atlas.js"),
+            "#!/usr/bin/env node\n'use strict';\nrequire('./run')('repo-atlas');\n",
+        );
+        let shims = [
+            js.clone(),
+            put(
+                dir.join("repo-atlas.cmd"),
+                "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@bitefoundry\\repo-atlas\\bin\\repo-atlas.js\" %*\r\n",
+            ),
+            put(
+                modules.join(".bin/pnpm.cmd"),
+                "@node  \"%~dp0\\..\\@bitefoundry\\repo-atlas\\bin\\repo-atlas.js\" %*\r\n",
+            ),
+            put(
+                dir.join("repo-atlas.ps1"),
+                "& \"node$exe\"  \"$basedir/node_modules/@bitefoundry/repo-atlas/bin/repo-atlas.js\" $args\n",
+            ),
+            put(
+                modules.join(".bin/repo-atlas"),
+                "#!/bin/sh\nexec node  \"$basedir/../@bitefoundry/repo-atlas/bin/repo-atlas.js\" \"$@\"\n",
+            ),
+        ];
+        for shim in &shims {
+            let err = resolve_control_bin(shim).unwrap_err().to_string();
+            assert!(err.contains(&format!("repo-atlas-{os}-{arch}")), "{err}");
+        }
+        let native = put(
+            scope.join(format!(
+                "repo-atlas-{os}-{arch}/bin/repo-atlas{}",
+                env::consts::EXE_SUFFIX
+            )),
+            "native",
+        );
+        assert_eq!(resolve_control_bin(&js).unwrap().libclang_path, None);
+        let lib = put(
+            scope
+                .join(format!("repo-atlas-clang-{os}-{arch}"))
+                .join(lib),
+            "lib",
+        );
+        for shim in &shims {
+            let found = resolve_control_bin(shim).unwrap();
+            same(&found.bin, &native);
+            same(&found.libclang_path.unwrap(), &lib);
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("linked");
+            std::os::unix::fs::symlink(&js, &link).unwrap();
+            same(&resolve_control_bin(&link).unwrap().bin, &native);
+        }
+        let other = put(dir.join("other.cmd"), "@echo off\r\n");
+        assert!(resolve_control_bin(&other).is_err());
+        // PATH lookup goes past a script it cannot follow.
+        let name = if cfg!(windows) {
+            "repo-atlas.cmd"
+        } else {
+            "repo-atlas"
+        };
+        let early = put(dir.join("early").join(name), "#!/bin/sh\nexit 1\n");
+        let path = env::join_paths([early.parent().unwrap()]).unwrap();
+        let err = find_control_bin(Path::new("repo-atlas"), &path).unwrap_err();
+        assert!(err.to_string().contains("--control-bin"), "{err}");
+        let shim_dir = if cfg!(windows) {
+            dir.clone()
+        } else {
+            modules.join(".bin")
+        };
+        let path = env::join_paths([early.parent().unwrap(), &shim_dir]).unwrap();
+        same(
+            &find_control_bin(Path::new("repo-atlas"), &path)
+                .unwrap()
+                .bin,
+            &native,
+        );
+
+        let args = run_args(&[]);
+        let mut gate = test_gate(&dir, &args);
+        let frozen = Gate::freeze_control_bin(&dir, Some(&js)).unwrap();
+        assert_eq!(fs::read(Gate::control_bin_exe(&dir)).unwrap(), b"native");
+        same(
+            Path::new(&fs::read_to_string(frozen.join("libclang.path")).unwrap()),
+            &lib,
+        );
+        gate.control_bin_dir = Some(frozen);
+        let cmd = gate.at(shell("echo test"));
+        let given = cmd.get_envs().find(|(k, _)| *k == "LIBCLANG_PATH");
+        if env::var_os("LIBCLANG_PATH").is_none_or(|v| v.is_empty()) {
+            same(Path::new(given.unwrap().1.unwrap()), &lib);
+        } else {
+            assert!(given.is_none());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1792,17 +2077,25 @@ mod tests {
                 assert_eq!(std::path::Path::new(&a[i+1]), std::env::current_dir().unwrap());
                 assert_eq!(a[i+2..i+4], ["--strip-prefix", "gone-arm"]);
                 i += 4;
+                if std::path::Path::new("root").exists() {
+                    assert_eq!(a[i..i+2], ["--root", "handler"]);
+                    i += 2;
+                }
                 let out = a.last().unwrap();
-                let mut data = String::new();
+                let mut data = "{\"schema\":\"repo-atlas-metrics/1\",\"profile\":{},\"memory\":{}}".to_owned();
+                let mut channel = "profile";
                 if raw.starts_with("mem") {
                     assert_eq!(a[i], "--merge");
                     assert_eq!(&a[i+1], out);
                     data = std::fs::read_to_string(out).unwrap();
+                    channel = "memory";
                 } else {
                     assert_eq!(a[i], "--out");
                     assert!(!std::path::Path::new(out).exists());
                 }
-                data.push_str(raw.trim());
+                if !raw.ends_with("unmapped") {
+                    data = data.replace(&format!("\"{channel}\":{{}}"), &format!("\"{channel}\":{{\"{raw}\":{{}}}}"));
+                }
                 std::fs::write(out, data).unwrap();
             }
         "#,
@@ -1828,11 +2121,14 @@ mod tests {
         cfg.profile.strip_prefix.push("src root".into());
         fs::write(scratch.join("metrics.next.json"), "stale").unwrap();
         fs::write(dir.join("metrics.json"), "old").unwrap();
+        let mapped = |cpu: &str, mem: &str| {
+            let text = fs::read_to_string(dir.join("metrics.json")).unwrap();
+            let found = MetricsSidecar::from_json(&text).unwrap();
+            assert_eq!(found.profile.keys().collect::<Vec<_>>(), [cpu]);
+            assert_eq!(found.memory.keys().collect::<Vec<_>>(), [mem]);
+        };
         assert!(gate.run_rsi_profile(&cfg, &dir, &release).unwrap());
-        assert_eq!(
-            fs::read_to_string(dir.join("metrics.json")).unwrap(),
-            "cpumem"
-        );
+        mapped("cpu", "mem");
         assert_eq!(
             fs::read_to_string(dir.join("metrics.head")).unwrap(),
             gate.git(&["rev-parse", "HEAD"]).unwrap().trim()
@@ -1862,10 +2158,7 @@ mod tests {
         cfg.profile.cpu_cmd.push(collect.clone());
         cfg.profile.mem_cmd.push(collect);
         assert!(gate.run_rsi_profile(&cfg, &dir, &release).unwrap());
-        assert_eq!(
-            fs::read_to_string(dir.join("metrics.json")).unwrap(),
-            "cpucpumemmem"
-        );
+        mapped("cpucpu", "memmem");
         assert!(!arm.join("metrics.json").exists());
         for label in ["cpu", "mem"] {
             for k in 0..2 {
@@ -1885,10 +2178,23 @@ mod tests {
                 .count(),
             3
         );
-        assert_eq!(
-            fs::read_to_string(dir.join("metrics.json")).unwrap(),
-            "cpusharedmemshared"
-        );
+        mapped("cpushared", "memshared");
+
+        // Each channel must map a function by itself. An empty CPU channel stops before mem_cmd.
+        fs::write(dir.join("root"), "").unwrap();
+        cfg.profile.root = Some("handler".into());
+        cfg.profile.mem_cmd = vec![r#"echo ran > mem-ran && echo mem unmapped> "{out}""#.into()];
+        assert!(!dir.join("mem-ran").exists());
+        for (cpu, channel) in [("cpu unmapped", "cpu"), ("cpu", "mem")] {
+            cfg.profile.cpu_cmd = vec![format!(r#"echo {cpu}> "{{out}}""#)];
+            let err = gate.run_rsi_profile(&cfg, &dir, &release).unwrap_err();
+            assert!(
+                err.contains(&format!("{channel} profile maps to no atlas function")),
+                "{err}"
+            );
+            assert_eq!(dir.join("mem-ran").exists(), channel == "mem");
+        }
+        mapped("cpushared", "memshared");
         fs::remove_dir_all(dir).unwrap();
     }
 
