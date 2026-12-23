@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
+use std::thread::LocalKey;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -160,17 +161,38 @@ impl Drop for ReadingGuard {
 /// A list of `base`, starting with space for a record in every `bytes` of the text. JSON does not
 /// say how long a list is, and growing the longest two step by step leaves more than their size
 /// behind in outgrown blocks. The guess need not be right, but should be a little too long: a
-/// longer list still grows, while the allocator may keep the space that a shorter one leaves, and
-/// where memory comes in huge pages that takes up memory without being touched.
+/// longer list still grows, by a quarter and not to twice its size, while the allocator may keep
+/// the space that a shorter one leaves, and where memory comes in huge pages that takes up memory
+/// without being touched.
 fn read_records<'de, D, T>(de: D, bytes: usize) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    let mut records = Vec::with_capacity(READING.get().text_len / bytes);
-    Vec::deserialize_in_place(de, &mut records)?;
-    records.shrink_to_fit();
-    Ok(records)
+    struct Visitor<T>(usize, PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut records = Vec::with_capacity(self.0);
+            while let Some(record) = seq.next_element()? {
+                if records.len() == records.capacity() {
+                    records.reserve_exact((records.len() / 4).max(16));
+                }
+                records.push(record);
+            }
+            // a block that is nearly full is not worth another one
+            if records.capacity() - records.len() > records.len() / 8 {
+                records.shrink_to_fit();
+            }
+            Ok(records)
+        }
+    }
+
+    de.deserialize_seq(Visitor(READING.get().text_len / bytes, PhantomData))
 }
 
 /// A built file has about 2 KB for each function, counting its body, its edges and the tests.
@@ -178,9 +200,89 @@ fn read_functions<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Functio
     read_records(de, 2048)
 }
 
-/// A built file has an edge for every 650 to 1200 bytes, and a large one for about 900.
+/// A built file has an edge for every 600 to 1200 bytes, the fewest without bodies (`--no-code`).
 fn read_edges<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Edge>, D::Error> {
-    read_records(de, 768)
+    read_records(de, 576)
+}
+
+/// A short list, of which a file has very many. It is read into a buffer that the thread keeps, and
+/// then gets one block of just its size: growing from nothing takes several, and leaves the last
+/// one half empty for as long as the records live.
+struct Exact<T>(Vec<T>);
+
+trait Buffered: Sized + 'static {
+    fn buffer() -> &'static LocalKey<Cell<Vec<Self>>>;
+}
+
+macro_rules! buffered {
+    ($($of:ty),*) => {$(
+        impl Buffered for $of {
+            fn buffer() -> &'static LocalKey<Cell<Vec<Self>>> {
+                thread_local! {
+                    static BUFFER: Cell<Vec<$of>> = const { Cell::new(Vec::new()) };
+                }
+                &BUFFER
+            }
+        }
+    )*};
+}
+
+buffered!(u32, CallSite, EdgeContext, RefUse);
+
+impl<'de, T: Buffered + Deserialize<'de>> Deserialize<'de> for Exact<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let mut buffer = T::buffer().take();
+        Vec::deserialize_in_place(de, &mut buffer)?;
+        let mut list = Vec::with_capacity(buffer.len());
+        list.append(&mut buffer);
+        T::buffer().set(buffer);
+        Ok(Self(list))
+    }
+}
+
+fn read_list<'de, D, T>(de: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Buffered + Deserialize<'de>,
+{
+    Ok(Exact::deserialize(de)?.0)
+}
+
+fn read_some_list<'de, D, T>(de: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Buffered + Deserialize<'de>,
+{
+    Ok(Option::<Exact<T>>::deserialize(de)?.map(|list| list.0))
+}
+
+/// [`RefIndex::by_fn`]. The map is made of all its entries at once: they are in order in a built
+/// file, and putting them in one by one would leave its nodes half empty.
+fn read_uses<'de, D>(de: D) -> Result<BTreeMap<String, Vec<RefUse>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = BTreeMap<String, Vec<RefUse>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some((id, uses)) = map.next_entry::<String, Exact<RefUse>>()? {
+                entries.push((id, uses.0));
+            }
+            // of a repeated key this keeps the last, as inserting does
+            Ok(entries.into_iter().collect())
+        }
+    }
+
+    de.deserialize_map(Visitor)
 }
 
 fn read_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
@@ -458,7 +560,11 @@ record!(
         #[serde(default, skip_serializing_if = "is_zero_u8")]
         pub access: u8,
         /// Sorted, deduplicated 1-based expansion line numbers inside the function body.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(
+            default,
+            deserialize_with = "read_list",
+            skip_serializing_if = "Vec::is_empty"
+        )]
         pub lines: Vec<u32>,
     }
 );
@@ -472,6 +578,7 @@ record!(
         /// Function ID -> sorted list of [`RefUse`] entries.
         #[serde(
             default,
+            deserialize_with = "read_uses",
             skip_serializing_if = "std::collections::BTreeMap::is_empty"
         )]
         pub by_fn: std::collections::BTreeMap<String, Vec<RefUse>>,
@@ -682,12 +789,16 @@ record!(Edge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conf: Option<Confidence>,
     /// Optional call-context transition/guard rules (absent for normal context-free edges).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_some_list",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ctx: Option<Vec<EdgeContext>>,
     /// Call-site locations inside `from`'s file (sorted, deduped); absent when location is unknown.
     #[serde(
         default,
-        deserialize_with = "read_sites",
+        deserialize_with = "read_some_list",
         skip_serializing_if = "Option::is_none"
     )]
     pub sites: Option<Vec<CallSite>>,
@@ -695,22 +806,6 @@ record!(Edge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<u32>,
 });
-
-// Most edges have only one site. Start with space for one instead of the four
-// records Vec allocates on its first push when the sequence length is unknown.
-fn read_sites<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<CallSite>>, D::Error> {
-    struct Sites(Vec<CallSite>);
-
-    impl<'de> Deserialize<'de> for Sites {
-        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-            let mut sites = Vec::with_capacity(1);
-            Vec::deserialize_in_place(de, &mut sites)?;
-            Ok(Self(sites))
-        }
-    }
-
-    Ok(Option::<Sites>::deserialize(de)?.map(|sites| sites.0))
-}
 
 impl Edge {
     /// Outgoing call context(s) entered on `self.to` when traversing this edge from `(self.from, cur)`.

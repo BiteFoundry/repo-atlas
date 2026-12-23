@@ -105,7 +105,7 @@ impl Seen {
     }
 }
 
-/// The buffers entries are read and written through.
+/// The buffers an entry is read and written through.
 #[derive(Default)]
 struct Bufs {
     /// a frame as it is in the file
@@ -120,7 +120,6 @@ struct Bufs {
 
 thread_local! {
     static SEEN: RefCell<Seen> = RefCell::default();
-    static BUFS: RefCell<Bufs> = RefCell::default();
 }
 
 /// The next [`Session::id`]: none is 0, what [`SEEN`] starts with.
@@ -132,20 +131,6 @@ pub(crate) fn trim(buf: &mut Vec<u8>) {
     if buf.capacity() > BUF_MAX {
         buf.shrink_to(BUF_KEPT);
     }
-}
-
-/// `f` given this thread's buffers. They keep their bytes, so that [`sized`] writes zeros only
-/// where a buffer grows.
-fn with_bufs<T>(f: impl FnOnce(&mut Bufs) -> T) -> T {
-    BUFS.with_borrow_mut(|bufs| {
-        let out = f(bufs);
-        for buf in [&mut bufs.packed, &mut bufs.list, &mut bufs.result] {
-            if buf.capacity() > BUF_MAX {
-                trim(buf);
-            }
-        }
-        out
-    })
 }
 
 /// The first `len` bytes of `buf`, whatever they are, to be written over.
@@ -329,8 +314,16 @@ impl Placeholders {
     }
 
     /// Whether [`Self::concrete`] changes `s`.
+    #[inline]
     pub(crate) fn has_placeholder(s: &str) -> bool {
-        s.as_bytes().contains(&1)
+        // every string of a result is looked through, and most are names of 20 to 100 bytes: whole
+        // blocks take a few instructions each, where a search first sets up for a long text
+        let any = |block: &[u8; 16]| block.iter().fold(false, |any, &b| any | (b == 1));
+        let bytes = s.as_bytes();
+        match bytes.last_chunk() {
+            Some(last) => bytes.as_chunks().0.iter().any(any) || any(last),
+            None => bytes.contains(&1),
+        }
     }
 
     /// Appends `s` with the build folder and the checkout written as placeholders (the build
@@ -375,6 +368,13 @@ impl Placeholders {
             };
         }
         out.push_str(rest);
+    }
+
+    /// What [`Self::push_concrete`] appends for a path in the checkout, which is most of the strings
+    /// with a placeholder, in a string of its size; none for any other string.
+    pub(crate) fn in_root(&self, s: &str) -> Option<String> {
+        let (root, after) = (self.root.as_deref()?, s.strip_prefix(ROOT)?);
+        (!Self::has_placeholder(after)).then(|| [root, after].concat())
     }
 
     /// [`Self::push_generic`], `s` itself when it has neither path.
@@ -423,12 +423,17 @@ fn unpack<'b>(
     packed: &mut Vec<u8>,
     raw: &'b mut Vec<u8>,
 ) -> Option<&'b [u8]> {
-    // LZ4 unpacks to at most 255 times its size: a longer length is no frame's
-    if u64::from(raw_len) > 255 * u64::from(lz4_len) + 16 {
-        return None;
-    }
     let packed = sized(packed, lz4_len as usize);
     r.read_exact(packed).ok()?;
+    unpack_read(raw_len, packed, raw)
+}
+
+/// [`unpack`] of a frame's bytes that were read.
+fn unpack_read<'b>(raw_len: u32, packed: &[u8], raw: &'b mut Vec<u8>) -> Option<&'b [u8]> {
+    // LZ4 unpacks to at most 255 times its size: a longer length is no frame's
+    if raw_len as usize > 255 * packed.len() + 16 {
+        return None;
+    }
     let raw = sized(raw, raw_len as usize);
     let n = lz4_flex::block::decompress_into(packed, raw).ok()?;
     (n == raw.len()).then_some(&*raw)
@@ -454,9 +459,20 @@ struct Entry<'b> {
     len: u64,
 }
 
-/// The entry at `path`, its list unpacked into `list`: none when it is missing, of another format
-/// or its list cannot be read.
-fn open_entry<'b>(path: &Path, packed: &mut Vec<u8>, list: &'b mut Vec<u8>) -> Option<Entry<'b>> {
+/// Where a matched result is in its entry, as long as the entry has the same list: then it is read
+/// without unpacking the list again.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// a hash of the list as it is packed
+    list: u64,
+    /// the bytes of the results before it, and its own frame's lengths
+    skip: u64,
+    frame: (u32, u32),
+}
+
+/// The file of the entry at `path` after its list, which is read into `packed` as it is: with the
+/// list, its unpacked length and the file's length.
+fn open_list<'p>(path: &Path, packed: &'p mut Vec<u8>) -> Option<(File, &'p [u8], u32, u64)> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let mut head = [0u8; 12];
@@ -465,24 +481,45 @@ fn open_entry<'b>(path: &Path, packed: &mut Vec<u8>, list: &'b mut Vec<u8>) -> O
     if magic != MAGIC {
         return None;
     }
-    let frame = lens(frame.try_into().ok()?);
-    let at = 12 + u64::from(frame.1);
-    if at > len {
+    let (raw_len, lz4_len) = lens(frame.try_into().ok()?);
+    if 12 + u64::from(lz4_len) > len {
         return None;
     }
-    let metas = postcard::from_bytes(unpack(&mut file, frame, packed, list)?).ok()?;
+    let packed = sized(packed, lz4_len as usize);
+    file.read_exact(packed).ok()?;
+    Some((file, packed, raw_len, len))
+}
+
+/// The entry at `path`, its list unpacked into `list`: none when it is missing, of another format
+/// or its list cannot be read.
+fn open_entry<'b>(path: &Path, packed: &mut Vec<u8>, list: &'b mut Vec<u8>) -> Option<Entry<'b>> {
+    let (file, packed, raw_len, len) = open_list(path, packed)?;
+    let metas = postcard::from_bytes(unpack_read(raw_len, packed, list)?).ok()?;
     Some(Entry {
         metas,
         file,
-        at,
+        at: 12 + packed.len() as u64,
         len,
     })
+}
+
+fn list_hash(packed: &[u8]) -> u64 {
+    FxBuild::default().hash_one(packed)
 }
 
 impl Entry<'_> {
     /// Whether every result's frame is in the file.
     fn whole(&self) -> bool {
         self.at + self.metas.iter().map(VariantMeta::frame_len).sum::<u64>() <= self.len
+    }
+
+    /// How far past the list variant `i`'s frame is, and its lengths; none when the file ends
+    /// before it does.
+    fn frame(&self, i: usize) -> Option<(u64, (u32, u32))> {
+        let skip: u64 = self.metas[..i].iter().map(VariantMeta::frame_len).sum();
+        let meta = &self.metas[i];
+        let whole = self.at + skip + meta.frame_len() <= self.len;
+        whole.then_some((skip, (meta.payload_raw_len, meta.payload_lz4_len)))
     }
 
     /// Variant `i`'s result as stored, unpacked into `raw`: its frame is past those before it.
@@ -492,22 +529,29 @@ impl Entry<'_> {
         packed: &mut Vec<u8>,
         raw: &'r mut Vec<u8>,
     ) -> Option<&'r [u8]> {
-        let skip: u64 = self.metas[..i].iter().map(VariantMeta::frame_len).sum();
-        let meta = &self.metas[i];
-        if self.at + skip + meta.frame_len() > self.len {
-            return None;
-        }
-        if skip > 0 {
-            self.file.seek(SeekFrom::Start(self.at + skip)).ok()?;
-        }
-        let mut head = [0u8; 8];
-        self.file.read_exact(&mut head).ok()?;
-        let frame = (meta.payload_raw_len, meta.payload_lz4_len);
-        if lens(head) != frame {
-            return None;
-        }
-        unpack(&mut self.file, frame, packed, raw)
+        let (skip, frame) = self.frame(i)?;
+        payload(&mut self.file, skip, frame, packed, raw)
     }
+}
+
+/// The result `skip` bytes further in `file`, unpacked into `raw`, when its frame has the lengths
+/// `frame`.
+fn payload<'r>(
+    file: &mut File,
+    skip: u64,
+    frame: (u32, u32),
+    packed: &mut Vec<u8>,
+    raw: &'r mut Vec<u8>,
+) -> Option<&'r [u8]> {
+    if skip > 0 {
+        file.seek(SeekFrom::Current(skip.try_into().ok()?)).ok()?;
+    }
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head).ok()?;
+    if lens(head) != frame {
+        return None;
+    }
+    unpack(file, frame, packed, raw)
 }
 
 impl Cache {
@@ -562,6 +606,7 @@ impl Cache {
             build,
             id: SESSIONS.fetch_add(1, Ordering::Relaxed),
             local: Hashes::default(),
+            bufs: Mutex::default(),
             stats: Stats::default(),
         }
     }
@@ -578,6 +623,9 @@ pub struct Session<'a> {
     id: u64,
     /// content hashes of files in the checkout and the build folder
     local: Hashes,
+    /// the buffers no thread uses now: there are as many as threads used at once, which for the
+    /// threads that store results is mostly one, however many wait for the next
+    bufs: Mutex<Vec<Bufs>>,
     pub stats: Stats,
 }
 
@@ -607,6 +655,27 @@ impl Session<'_> {
             Cow::Borrowed(s) => Cow::Borrowed(Path::new(s)),
             Cow::Owned(s) => Cow::Owned(PathBuf::from(s)),
         }
+    }
+
+    /// `f` given buffers no other thread uses. They keep their bytes, so that [`sized`] writes zeros
+    /// only where a buffer grows.
+    fn with_bufs<T>(&self, f: impl FnOnce(&mut Bufs) -> T) -> T {
+        let free = || self.bufs.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = free().pop();
+        let mut bufs = last.unwrap_or_default();
+        let out = f(&mut bufs);
+        for buf in [&mut bufs.packed, &mut bufs.list, &mut bufs.result] {
+            if buf.capacity() > BUF_MAX {
+                trim(buf);
+            }
+        }
+        free().push(bufs);
+        out
+    }
+
+    /// Lets go of the buffers: what comes after a parse needs the memory.
+    fn drop_bufs(&mut self) {
+        self.bufs = Mutex::default();
     }
 
     fn hash(&self, path: &Path) -> Option<Digest16> {
@@ -732,7 +801,7 @@ impl Session<'_> {
         key: &Key,
         pick: impl FnOnce(&[VariantMeta<&str>]) -> Option<usize>,
     ) -> Option<Tu> {
-        with_bufs(|bufs| {
+        self.with_bufs(|bufs| {
             let mut entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
             let i = pick(&entry.metas)?;
             let bytes = entry.payload(i, &mut bufs.packed, &mut bufs.result)?;
@@ -756,15 +825,37 @@ impl Session<'_> {
             .collect()
     }
 
-    /// The id and the head of that result, from the first frame of the entry only.
-    fn check_meta(&self, key: &Key, heads: bool) -> Option<([u8; 32], CachedHead)> {
-        with_bufs(|bufs| {
-            let entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
-            let mut meta = entry.metas.into_iter().find(|m| self.matches(m))?;
+    /// The id, the head and the place of that result, from the first frame of the entry only. No
+    /// place when it is not whole in the file, or when its list is needed again for the files it
+    /// read.
+    fn check_meta(&self, key: &Key, heads: bool) -> Option<([u8; 32], CachedHead, Option<Place>)> {
+        self.with_bufs(|bufs| {
+            let mut entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
+            let i = entry.metas.iter().position(|m| self.matches(m))?;
+            let frame = entry.frame(i).filter(|_| !self.collect_coverage);
+            let place = frame.map(|(skip, frame)| Place {
+                list: list_hash(&bufs.packed[..entry.at as usize - 12]),
+                skip,
+                frame,
+            });
+            let mut meta = entry.metas.swap_remove(i);
             if heads && self.collect_coverage {
                 meta.head.includes = self.includes(&meta);
             }
-            Some((meta.id, meta.head))
+            Some((meta.id, meta.head, place))
+        })
+    }
+
+    /// The result at `place`; none when the entry of `key` has another list by now.
+    fn load_place(&self, key: &Key, place: &Place) -> Option<Tu> {
+        self.with_bufs(|bufs| {
+            let (mut file, list, ..) = open_list(&key.path, &mut bufs.packed)?;
+            if list_hash(list) != place.list {
+                return None;
+            }
+            let (packed, raw) = (&mut bufs.packed, &mut bufs.result);
+            let bytes = payload(&mut file, place.skip, place.frame, packed, raw)?;
+            crate::worker::decode(bytes, &self.places).ok()
         })
     }
 
@@ -860,11 +951,11 @@ impl Session<'_> {
     /// and the rest written as placeholders.
     fn store(&self, key: &Key, unit: &Unit, tu: &mut Tu) -> bool {
         let head = ReplyHead::take(tu);
-        let buf = BUFS.with_borrow_mut(|bufs| std::mem::take(&mut bufs.encoded));
+        let buf = self.with_bufs(|bufs| std::mem::take(&mut bufs.encoded));
         let stored = crate::worker::encode(&*tu, &self.places, buf).is_ok_and(|mut raw| {
             let stored = self.put_raw(key, unit, &head, &raw) == PutOutcome::Stored;
             trim(&mut raw);
-            BUFS.with_borrow_mut(|bufs| bufs.encoded = raw);
+            self.with_bufs(|bufs| bufs.encoded = raw);
             stored
         });
         tu.includes = head.includes;
@@ -888,7 +979,7 @@ impl Session<'_> {
             return PutOutcome::NotStored;
         };
         meta.head = CachedHead::of(head, &self.places);
-        with_bufs(|bufs| {
+        self.with_bufs(|bufs| {
             let Some((lens, payload)) = pack(raw, &mut bufs.result) else {
                 return PutOutcome::NotStored;
             };
@@ -1011,6 +1102,7 @@ pub(crate) struct Cached<'c> {
     session: &'c Session<'c>,
     keys: Vec<Option<Key>>,
     ids: Vec<Option<[u8; 32]>>,
+    places: Vec<Option<Place>>,
     /// the hits' heads, kept when they are all a build hands on (`Out::Heads`)
     heads: Vec<Option<CachedHead>>,
     store: Option<crate::pch::Store>,
@@ -1034,7 +1126,11 @@ impl Cached<'_> {
     /// Unit `i`'s result; none when it is gone since it was matched.
     pub(crate) fn load(&self, i: usize) -> Option<Tu> {
         let key = self.keys[i].as_ref()?;
-        self.session.load_variant(key, self.ids[i].as_ref()?)
+        let id = self.ids[i].as_ref()?;
+        let placed = self.places[i].as_ref();
+        placed
+            .and_then(|place| self.session.load_place(key, place))
+            .or_else(|| self.session.load_variant(key, id))
     }
 
     /// Unit `i`'s head as its entry listed it, no result read; none when heads were not kept.
@@ -1175,6 +1271,7 @@ pub fn parse(
             order.put(i, tu);
         })?;
     }
+    session.drop_bufs();
     if order.taken() < units.len() {
         anyhow::bail!("파싱 결과가 모자람");
     }
@@ -1239,6 +1336,7 @@ pub(crate) fn parse_cached_with_plan(
         session: shared,
         keys: std::iter::repeat_with(|| None).take(units.len()).collect(),
         ids: vec![None; units.len()],
+        places: vec![None; units.len()],
         heads: std::iter::repeat_with(|| None).take(units.len()).collect(),
         // PCHs are kept beside the cache, but not of files an overlay changes
         store: (scope.overlay.is_none())
@@ -1252,8 +1350,9 @@ pub(crate) fn parse_cached_with_plan(
     };
     lookup_units(units, jobs, lookup, |i, (key, found)| {
         cached.keys[i] = key;
-        if let Some((id, head)) = found {
+        if let Some((id, head, place)) = found {
             cached.ids[i] = Some(id);
+            cached.places[i] = place;
             cached.heads[i] = heads.then_some(head);
         }
     });
@@ -1268,6 +1367,7 @@ pub(crate) fn parse_cached_with_plan(
         out,
         &mut progress,
     )?;
+    session.drop_bufs();
     let stats = &mut session.stats;
     stats.hits += ran.hits;
     stats.parsed += ran.parsed;
@@ -1887,8 +1987,11 @@ mod tests {
         assert_eq!(s.load_variant(&k, &[0; 32]), None);
         std::fs::write(&header, "one").expect("write");
         let s = c.session(&scope, None);
-        let (id, head) = s.check_meta(&k, false).expect("matched");
+        let (id, head, place) = s.check_meta(&k, false).expect("matched");
         assert_eq!((id, head.errors), (ids[0], vec!["one".to_string()]));
+        let place = place.expect("whole");
+        assert!(place.skip > 0, "second now");
+        assert_eq!(s.load_place(&k, &place), Some(tu("one")));
         let whole = std::fs::read(&k.path).expect("read");
         let list_len = u32::from_le_bytes(whole[8..12].try_into().expect("len"));
         let results = 12 + list_len as usize;
@@ -1900,6 +2003,7 @@ mod tests {
             std::fs::write(&k.path, bytes).expect("write");
             assert_eq!(id(&s), Some(ids[0]));
             assert_eq!(s.load_variant(&k, &ids[0]), None);
+            assert_eq!(s.load_place(&k, &place), None);
         }
         // an entry of another format, or a list cut short, is not matched
         let mut other = whole.clone();
@@ -1910,6 +2014,20 @@ mod tests {
             assert_eq!(s.load_variant(&k, &ids[0]), None);
         }
         std::fs::write(&k.path, &whole).expect("write");
+        assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")));
+        // written again, the entry has the result first: not where it was, but still by its id
+        let includes = std::slice::from_ref(&header);
+        let (head, raw) = {
+            let mut t = Tu {
+                includes: includes.to_vec(),
+                ..tu("one")
+            };
+            let head = ReplyHead::take(&mut t);
+            let raw = crate::worker::encode(&t, &s.places, Vec::new()).expect("encode");
+            (head, raw)
+        };
+        assert_eq!(s.put_raw(&k, &unit, &head, &raw), PutOutcome::Stored);
+        assert_eq!(s.load_place(&k, &place), None);
         assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")));
         std::fs::remove_file(&k.path).expect("remove");
         assert_eq!(id(&s), None);

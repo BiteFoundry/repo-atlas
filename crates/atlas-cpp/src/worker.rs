@@ -704,6 +704,10 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restore<'_, V> {
         if !Placeholders::has_placeholder(v) {
             return self.inner.visit_str(v);
         }
+        // handed on as it is, not written for a copy to be made of
+        if let Some(path) = self.places.in_root(v) {
+            return self.inner.visit_string(path);
+        }
         let write = |text: &mut String| self.places.push_concrete(v, text);
         rewritten(write, |v| self.inner.visit_str(v))
     }
