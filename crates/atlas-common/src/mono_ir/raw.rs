@@ -1,8 +1,8 @@
 use super::Lang;
 use super::debug::cpp_short_name;
 use super::nrvo::ReturnSlot;
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
@@ -11,17 +11,17 @@ use std::path::{Path, PathBuf};
 pub struct UnitIr {
     pub(super) file: PathBuf,
     pub(super) definitions: Vec<RawDefinition>,
-    pub(super) vtable: HashSet<String>,
+    pub(super) vtable: FxHashSet<String>,
     #[serde(default)]
-    pub(super) cpp_tables: HashMap<String, Vec<String>>,
+    pub(super) cpp_tables: FxHashMap<String, Vec<String>>,
     #[serde(default)]
-    pub(super) dead_cleanups: HashSet<usize>,
+    pub(super) dead_cleanups: FxHashSet<usize>,
     #[serde(default)]
-    pub(super) rust_tables: HashMap<String, Vec<String>>,
+    pub(super) rust_tables: FxHashMap<String, Vec<String>>,
     #[serde(default)]
-    pub(super) table_args: HashMap<usize, Vec<String>>,
+    pub(super) table_args: FxHashMap<usize, Vec<String>>,
     #[serde(default)]
-    pub(super) generic_subprograms: HashMap<u32, u32>,
+    pub(super) generic_subprograms: FxHashMap<u32, u32>,
     pub(super) metadata: Metadata,
     pub(super) ssa: usize,
 }
@@ -29,7 +29,7 @@ pub struct UnitIr {
 impl UnitIr {
     /// A body without its subprogram can be an unaccounted-for specialization.
     pub fn has_body_debug(&self) -> bool {
-        let subprograms: HashSet<_> = self.metadata.subprograms.iter().map(|s| s.0).collect();
+        let subprograms: FxHashSet<_> = self.metadata.subprograms.iter().map(|s| s.0).collect();
         !self.metadata.files.is_empty()
             && self
                 .definitions
@@ -62,13 +62,13 @@ pub(super) struct Location {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Metadata {
-    pub(super) files: HashMap<u32, String>,
+    pub(super) files: FxHashMap<u32, String>,
     pub(super) unit: Option<u32>,
     pub(super) subprograms: Vec<(u32, Option<u32>, u32, String)>,
-    pub(super) scopes: HashMap<u32, u32>,
+    pub(super) scopes: FxHashMap<u32, u32>,
     #[serde(default)]
-    pub(super) scope_files: HashMap<u32, u32>,
-    pub(super) locations: HashMap<u32, Location>,
+    pub(super) scope_files: FxHashMap<u32, u32>,
+    pub(super) locations: FxHashMap<u32, Location>,
 }
 
 /// A subprogram's id, file, line and name.
@@ -285,7 +285,7 @@ fn scan_lines(mut reader: impl BufRead, mut visit: impl FnMut(&[u8])) -> io::Res
 struct Parser {
     unit: UnitIr,
     cpp: bool,
-    vtable_storage: HashMap<String, Vec<String>>,
+    vtable_storage: FxHashMap<String, Vec<String>>,
     vtable_aliases: Vec<(String, String)>,
     in_body: bool,
     pending: bool,
@@ -493,7 +493,7 @@ impl Parser {
     }
 }
 
-fn table_args(tables: &mut HashMap<usize, Vec<String>>, line_no: usize, args: &str) {
+fn table_args(tables: &mut FxHashMap<usize, Vec<String>>, line_no: usize, args: &str) {
     let operands = args.split(';').next().unwrap();
     for (i, _) in operands.match_indices(" @vtable.") {
         if let Some((table, rest)) = ident(&operands[i + 2..])
@@ -555,21 +555,21 @@ struct RawJsonMeta {
     files: Vec<RawJsonFile>,
     unit: Option<u32>,
     subprograms: Vec<(u32, Option<u32>, u32, String)>,
-    scopes: HashMap<u32, u32>,
+    scopes: FxHashMap<u32, u32>,
     #[serde(default)]
-    scope_files: HashMap<u32, u32>,
-    locations: HashMap<u32, Location>,
+    scope_files: FxHashMap<u32, u32>,
+    locations: FxHashMap<u32, Location>,
 }
 
 #[derive(Deserialize)]
 struct RawJsonUnitIr {
     definitions: Vec<RawDefinition>,
     #[serde(default)]
-    vtable: HashSet<String>,
+    vtable: FxHashSet<String>,
     #[serde(default)]
-    cpp_tables: HashMap<String, Vec<String>>,
+    cpp_tables: FxHashMap<String, Vec<String>>,
     #[serde(default)]
-    dead_cleanups: HashSet<usize>,
+    dead_cleanups: FxHashSet<usize>,
     metadata: RawJsonMeta,
     #[serde(default)]
     ssa: usize,
@@ -655,7 +655,7 @@ impl<'a> Air1<'a> {
         Ok(out)
     }
 
-    fn pairs(&mut self) -> io::Result<HashMap<u32, u32>> {
+    fn pairs(&mut self) -> io::Result<FxHashMap<u32, u32>> {
         Ok(self
             .list(|r| Ok((r.u32()?, r.u32()?)))?
             .into_iter()
@@ -743,7 +743,7 @@ fn read_air1(bytes: &[u8]) -> io::Result<RawJsonUnitIr> {
     }
     Ok(RawJsonUnitIr {
         definitions,
-        vtable: HashSet::new(),
+        vtable: FxHashSet::default(),
         cpp_tables,
         dead_cleanups,
         metadata,
@@ -755,7 +755,8 @@ fn read_air1(bytes: &[u8]) -> io::Result<RawJsonUnitIr> {
 /// the vtable methods, as [`parse_unit_ir`] makes them.
 fn normalize_raw(raw: RawJsonUnitIr, root: &str, lang: Lang) -> UnitIr {
     let cpp = lang == Lang::Cpp;
-    let mut files = HashMap::with_capacity(raw.metadata.files.len());
+    let mut files =
+        FxHashMap::with_capacity_and_hasher(raw.metadata.files.len(), Default::default());
     for f in raw.metadata.files {
         if let Some(rel) = relative_file_parts(&f.filename, &f.directory, root) {
             files.insert(f.id, rel);
@@ -771,9 +772,9 @@ fn normalize_raw(raw: RawJsonUnitIr, root: &str, lang: Lang) -> UnitIr {
         vtable,
         cpp_tables: raw.cpp_tables,
         dead_cleanups: raw.dead_cleanups,
-        rust_tables: HashMap::new(),
-        table_args: HashMap::new(),
-        generic_subprograms: HashMap::new(),
+        rust_tables: FxHashMap::default(),
+        table_args: FxHashMap::default(),
+        generic_subprograms: FxHashMap::default(),
         metadata: Metadata {
             files,
             unit: raw.metadata.unit,
@@ -942,7 +943,7 @@ mod tests {
         assert!(rust.vtable.is_empty());
         assert_eq!(rust.metadata.subprograms[0].3, "operator()");
         assert_eq!(rust.metadata.subprograms[1].3, "std::sort");
-        assert_eq!(rust.generic_subprograms, HashMap::from([(2, 1)]));
+        assert_eq!(rust.generic_subprograms, FxHashMap::from_iter([(2, 1)]));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::{CallLine, Lang};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 type DebugKey = (u32, String);
@@ -46,10 +46,10 @@ impl<'a> Borrow<dyn DebugKeyRef + 'a> for DebugKey {
 /// Exact Atlas source keys. Keep all IDs at a shared key so projection can detect ambiguity.
 pub struct DebugIndex {
     pub(super) lang: Lang,
-    pub(super) files: HashMap<String, HashMap<DebugKey, Vec<usize>>>,
-    pub(super) ranges: HashMap<String, Vec<(u32, u32, usize)>>,
+    pub(super) files: FxHashMap<String, FxHashMap<DebugKey, Vec<usize>>>,
+    pub(super) ranges: FxHashMap<String, Vec<(u32, u32, usize)>>,
     pub(super) ids: Vec<String>,
-    pub(super) trait_lines: HashSet<CallLine>,
+    pub(super) trait_lines: FxHashSet<CallLine>,
 }
 
 impl DebugIndex {
@@ -58,10 +58,10 @@ impl DebugIndex {
     ) -> Self {
         let mut index = Self {
             lang: Lang::Rust,
-            files: HashMap::new(),
-            ranges: HashMap::new(),
+            files: FxHashMap::default(),
+            ranges: FxHashMap::default(),
             ids: Vec::new(),
-            trait_lines: HashSet::new(),
+            trait_lines: FxHashSet::default(),
         };
         for (file, line, id, code, fn_line_offset) in functions {
             let name = id.rsplit("::").next().unwrap_or(id);
@@ -91,13 +91,13 @@ impl DebugIndex {
     ) -> Self {
         let mut index = Self {
             lang: Lang::Cpp,
-            files: HashMap::new(),
-            ranges: HashMap::new(),
+            files: FxHashMap::default(),
+            ranges: FxHashMap::default(),
             ids: Vec::new(),
-            trait_lines: HashSet::new(),
+            trait_lines: FxHashSet::default(),
         };
-        let mut ids = HashMap::new();
-        let mut headers = HashMap::<String, HashMap<DebugKey, Vec<usize>>>::new();
+        let mut ids = FxHashMap::default();
+        let mut headers = FxHashMap::<String, FxHashMap<DebugKey, Vec<usize>>>::default();
         for (file, line, id, name, code) in functions {
             let i = *ids.entry(id).or_insert_with(|| {
                 index.ids.push(id.into());
@@ -172,7 +172,7 @@ impl DebugIndex {
         &mut self,
         entries: impl IntoIterator<Item = (&'a str, u32, u32, &'a str, usize)>,
     ) {
-        let mut headers = HashMap::<String, HashMap<DebugKey, Vec<usize>>>::new();
+        let mut headers = FxHashMap::<String, FxHashMap<DebugKey, Vec<usize>>>::default();
         for (file, start_line, body_line, name, id) in entries {
             if body_line <= start_line {
                 continue;
@@ -192,7 +192,7 @@ impl DebugIndex {
     }
 }
 
-fn insert_key(keys: &mut HashMap<DebugKey, Vec<usize>>, key: DebugKey, id: usize) {
+fn insert_key(keys: &mut FxHashMap<DebugKey, Vec<usize>>, key: DebugKey, id: usize) {
     let ids = keys.entry(key).or_default();
     if !ids.contains(&id) {
         ids.push(id);

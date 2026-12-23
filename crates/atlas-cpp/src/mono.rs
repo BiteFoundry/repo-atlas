@@ -3,11 +3,13 @@ use crate::parse::{FnKind, Tu, guards_at};
 use crate::placement::Placed;
 use crate::report::label_at;
 use crate::{indirect, tests_api};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::schema::EdgeKind;
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Mutex;
 
-use atlas_common::mono_ir::{DebugIndex, Lang, Scan, contract_units, contract_units_filtered};
+use atlas_common::mono_ir::{DebugIndex, Lang, Scan};
 
 pub(super) struct IrInput<'a> {
     pub linked: &'a [BTreeSet<usize>],
@@ -97,7 +99,7 @@ fn unresolved_places(
     unresolved_at: &IndexMap<String, usize>,
 ) -> Vec<(usize, u32)> {
     // each unresolved place in the graph functions around it: (function, line)
-    let mut by_file = HashMap::<&str, Vec<usize>>::new();
+    let mut by_file = FxHashMap::<&str, Vec<usize>>::default();
     for i in (0..p.merged.len()).filter(|&i| c2.graph(i)) {
         by_file.entry(&p.merged[i].def.file).or_default().push(i);
     }
@@ -129,13 +131,13 @@ fn scan_units(
         ..
     } = *input;
     let test = c2.test_units();
-    let mut prod_file_counts: HashMap<&str, usize> = HashMap::new();
+    let mut prod_file_counts: FxHashMap<&str, usize> = FxHashMap::default();
     for (u, tu) in tus.iter().enumerate() {
         if !test[u] {
             *prod_file_counts.entry(tu.file.as_str()).or_default() += 1;
         }
     }
-    let multi_files: HashSet<String> = prod_file_counts
+    let multi_files: FxHashSet<String> = prod_file_counts
         .into_iter()
         .filter(|&(_, n)| n > 1)
         .map(|(f, _)| f.to_string())
@@ -187,64 +189,68 @@ fn scan_units(
                 .iter()
                 .filter_map(|&(i, line)| Some((kept_fns.binary_search(&i).ok()?, line))),
         );
+        let (meta, irs): (Vec<_>, Vec<_>) = unit_irs
+            .into_iter()
+            .map(|(u, file, ir)| ((u, file), ir))
+            .unzip();
         if multi_files.is_empty() {
-            let irs: Vec<_> = unit_irs.into_iter().map(|(_, _, ir)| ir).collect();
-            Some(contract_units(&irs, &index, Lang::Cpp))
-        } else {
-            let meta: Vec<(usize, String)> =
-                unit_irs.iter().map(|(u, f, _)| (*u, f.clone())).collect();
-            let irs: Vec<_> = unit_irs.into_iter().map(|(_, _, ir)| ir).collect();
-            let parts = contract_units_filtered(&irs, &index, Lang::Cpp, |idx, fn_ord| {
-                let (u, ref tu_file) = meta[idx];
-                let i = kept_fns[fn_ord];
-                let m = &p.merged[i];
-                if !multi_files.contains(m.def.file.as_str()) {
-                    return true;
-                }
-                if m.def.file == *tu_file {
-                    m.units.contains(&u)
-                } else {
-                    p.unit_owners[u]
-                        .iter()
-                        .any(|&t| linked.get(t).is_some_and(|l| l.contains(&p.target_of[i])))
-                }
-            });
-            combine_scans(parts)
+            return Some(Scan::contract_units_owned(irs, &index, Lang::Cpp));
         }
+        let allow = |idx: usize, fn_ord: usize| {
+            let (u, ref tu_file) = meta[idx];
+            let i = kept_fns[fn_ord];
+            let m = &p.merged[i];
+            if !multi_files.contains(m.def.file.as_str()) {
+                return true;
+            }
+            if m.def.file == *tu_file {
+                m.units.contains(&u)
+            } else {
+                p.unit_owners[u]
+                    .iter()
+                    .any(|&t| linked.get(t).is_some_and(|l| l.contains(&p.target_of[i])))
+            }
+        };
+        // Only the pairs depend on the order of the units; the rest is folded as units finish.
+        let merged = Mutex::new(Scan::default());
+        let pairs =
+            Scan::contract_units_filtered_owned(irs, &index, Lang::Cpp, allow, |mut part| {
+                let mut pairs = std::mem::take(&mut part.pairs);
+                for pair in &mut pairs {
+                    pair.sample_ir_chain = Vec::new();
+                }
+                fold_scan(&mut merged.lock().unwrap(), part);
+                pairs
+            });
+        let mut merged = merged.into_inner().unwrap();
+        merged.pairs = pairs.into_iter().flatten().collect();
+        Some(merged)
     }
 }
 
-fn combine_scans(parts: Vec<Scan>) -> Option<Scan> {
-    let mut merged_scan: Option<Scan> = None;
-    for part in parts {
-        let Some(acc) = merged_scan.as_mut() else {
-            merged_scan = Some(part);
-            continue;
-        };
-        acc.pairs.extend(part.pairs);
-        for (id, lines) in part.call_sites {
-            let dest = acc.call_sites.entry(id).or_default();
-            for (line, site) in lines {
-                let entry = dest.entry(line).or_default();
-                entry.targets.extend(site.targets);
-                entry.incomplete |= site.incomplete;
-            }
+/// Folds the call sites and dead cleanups of one unit's scan into those of the others.
+fn fold_scan(acc: &mut Scan, part: Scan) {
+    for (id, lines) in part.call_sites {
+        let dest = acc.call_sites.entry(id).or_default();
+        for (line, site) in lines {
+            let entry = dest.entry(line).or_default();
+            entry.targets.extend(site.targets);
+            entry.incomplete |= site.incomplete;
         }
-        for id in part.defined_ids {
-            let part_dead = part.dead_nrvo.get(&id);
-            if acc.defined_ids.insert(id.clone()) {
-                if let Some(dead) = part_dead {
-                    acc.dead_nrvo.insert(id, dead.clone());
-                }
-            } else if let Some(existing) = acc.dead_nrvo.get_mut(&id) {
-                match part_dead {
-                    Some(dead) => existing.retain(|t| dead.contains(t)),
-                    None => existing.clear(),
-                }
+    }
+    for id in part.defined_ids {
+        let part_dead = part.dead_nrvo.get(&id);
+        if acc.defined_ids.insert(id.clone()) {
+            if let Some(dead) = part_dead {
+                acc.dead_nrvo.insert(id, dead.clone());
+            }
+        } else if let Some(existing) = acc.dead_nrvo.get_mut(&id) {
+            match part_dead {
+                Some(dead) => existing.retain(|t| dead.contains(t)),
+                None => existing.clear(),
             }
         }
     }
-    merged_scan
 }
 
 fn prune_sites(
@@ -281,13 +287,13 @@ fn fill_gaps(
     scan: &Scan,
     dead_dtor: &impl Fn(&Scan, usize, usize) -> bool,
 ) {
-    let ids: HashMap<_, _> = p
+    let ids: FxHashMap<_, _> = p
         .ids
         .iter()
         .enumerate()
         .map(|(i, id)| (id.as_str(), i))
         .collect();
-    let mut existing: HashSet<_> = out
+    let mut existing: FxHashSet<_> = out
         .iter()
         .enumerate()
         .flat_map(|(from, sites)| sites.iter().map(move |site| (from, site.to)))

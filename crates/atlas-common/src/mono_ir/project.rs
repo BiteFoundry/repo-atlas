@@ -1,7 +1,45 @@
 use super::debug::DebugKeyRef;
-use super::raw::{Location, Metadata, RawCall, RawDefinition, drop_glue};
+use super::raw::{Location, Metadata, RawCall, drop_glue};
 use super::{DebugIndex, Lang, UnitIr};
-use std::collections::{HashMap, HashSet};
+use atlas_model::fx::{FxHashMap, FxHashSet, FxIndexSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// A symbol's place in the scan's [`SymTable`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SymId(u32);
+
+/// The symbol names of all units, each held once, so a projected [`Module`] outlives its unit.
+/// Units intern in the order their threads finish: an id is a key, never an order.
+#[derive(Default)]
+pub(super) struct SymTable(FxIndexSet<Box<str>>);
+
+impl SymTable {
+    pub(super) fn name(&self, id: SymId) -> &str {
+        &self.0[id.0 as usize]
+    }
+
+    fn intern(&mut self, name: &str) -> SymId {
+        let known = self.0.get_index_of(name);
+        SymId(known.unwrap_or_else(|| self.0.insert_full(name.into()).0) as u32)
+    }
+}
+
+/// One unit's symbols under ids of its own, so the shared table is locked once per unit.
+#[derive(Default)]
+struct UnitSymbols<'a> {
+    ids: FxHashMap<&'a str, SymId>,
+    names: Vec<&'a str>,
+}
+
+impl<'a> UnitSymbols<'a> {
+    fn id(&mut self, name: &'a str) -> SymId {
+        *self.ids.entry(name).or_insert_with(|| {
+            self.names.push(name);
+            SymId(self.names.len() as u32 - 1)
+        })
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) enum Frame {
@@ -14,25 +52,37 @@ pub(super) enum Frame {
 }
 
 #[derive(Default)]
-pub(super) struct Module<'a> {
+pub(super) struct Module {
+    pub(super) file: PathBuf,
+    /// The unit's metadata names its compile unit.
+    pub(super) mapped: bool,
+    pub(super) ssa: usize,
     /// External generic body, forwarding callee, and concrete vtable slot in this unit.
-    pub(super) forwarded: Vec<(&'a str, &'a str, &'a str)>,
-    pub(super) definitions: Vec<Definition<'a>>,
-    pub(super) mono: HashSet<usize>,
-    pub(super) unresolved: HashSet<usize>,
+    pub(super) forwarded: Vec<(SymId, SymId, SymId)>,
+    /// C++ vtable symbols with their slots.
+    pub(super) cpp_tables: Vec<(SymId, Vec<SymId>)>,
+    /// The slots of every vtable.
+    pub(super) vtable: Vec<SymId>,
+    pub(super) definitions: Vec<Definition>,
+    pub(super) mono: FxHashSet<usize>,
+    pub(super) unresolved: FxHashSet<usize>,
     pub(super) ambiguous: usize,
     pub(super) workspace_definitions: usize,
     pub(super) unmapped_workspace_definitions: usize,
 }
 
-pub(super) struct Definition<'a> {
-    pub(super) raw: &'a RawDefinition,
+pub(super) struct Definition {
+    pub(super) symbol: SymId,
+    pub(super) local: bool,
     pub(super) frame: Frame,
-    pub(super) calls: Vec<Call<'a>>,
+    pub(super) calls: Vec<Call>,
 }
 
-pub(super) struct Call<'a> {
-    pub(super) raw: &'a RawCall,
+pub(super) struct Call {
+    pub(super) symbol: Option<SymId>,
+    pub(super) line: usize,
+    /// A cleanup on the NRVO path that never runs.
+    pub(super) dead: bool,
     pub(super) boundary: Frame,
     pub(super) inline_closure: Option<usize>,
     pub(super) inlined_external: bool,
@@ -157,7 +207,7 @@ impl Source<'_> {
 
     fn frame(
         &self,
-        module: &mut Module<'_>,
+        module: &mut Module,
         index: &DebugIndex,
         cpp: bool,
         allow: &impl Fn(usize) -> bool,
@@ -176,7 +226,29 @@ impl Source<'_> {
     }
 }
 
-impl Module<'_> {
+impl Module {
+    /// Replaces the unit's own symbol ids with those of the shared table.
+    fn intern(&mut self, names: &[&str], table: &Mutex<SymTable>) {
+        let ids: Vec<SymId> = {
+            let mut table = table.lock().unwrap();
+            names.iter().map(|name| table.intern(name)).collect()
+        };
+        let shared = |id: &mut SymId| *id = ids[id.0 as usize];
+        for def in &mut self.definitions {
+            shared(&mut def.symbol);
+            let callees = def.calls.iter_mut().filter_map(|c| c.symbol.as_mut());
+            callees.for_each(shared);
+        }
+        for (body, callee, slot) in &mut self.forwarded {
+            [body, callee, slot].into_iter().for_each(shared);
+        }
+        for (owner, slots) in &mut self.cpp_tables {
+            shared(owner);
+            slots.iter_mut().for_each(shared);
+        }
+        self.vtable.iter_mut().for_each(shared);
+    }
+
     fn match_allowed(&mut self, ids: &[usize], allow: &impl Fn(usize) -> bool) -> Option<Frame> {
         let mut kept = ids.iter().copied().filter(|&x| allow(x));
         let first = kept.next()?;
@@ -194,9 +266,9 @@ impl Module<'_> {
 
 #[derive(Default)]
 struct Subprograms {
-    frames: HashMap<u32, Frame>,
-    workspace_debug: HashSet<u32>,
-    cpp_files: HashMap<u32, u32>,
+    frames: FxHashMap<u32, Frame>,
+    workspace_debug: FxHashSet<u32>,
+    cpp_files: FxHashMap<u32, u32>,
 }
 
 fn project_subprograms(
@@ -204,12 +276,12 @@ fn project_subprograms(
     index: &DebugIndex,
     cpp: bool,
     allow: &impl Fn(usize) -> bool,
-    module: &mut Module<'_>,
+    module: &mut Module,
 ) -> Subprograms {
     let mut subs = Subprograms::default();
     let meta = &unit.metadata;
-    let mut unmatched = HashMap::<&str, HashSet<&str>>::new();
-    let symbols: HashMap<_, _> = unit
+    let mut unmatched = FxHashMap::<&str, FxHashSet<&str>>::default();
+    let symbols: FxHashMap<_, _> = unit
         .definitions
         .iter()
         .filter_map(|d| d.debug.map(|id| (id, d.symbol.as_str())))
@@ -278,17 +350,21 @@ fn cpp_call_line(
 }
 
 impl Subprograms {
-    fn project_call<'a>(
+    /// `body` is the calling definition's subprogram and frame.
+    fn project_call(
         &self,
-        raw: &'a RawCall,
-        definition: &Definition<'_>,
+        raw: &RawCall,
+        body: (Option<u32>, Frame),
         meta: &Metadata,
         index: &DebugIndex,
         cpp: bool,
         frames: &mut Vec<Frame>,
-    ) -> Call<'a> {
+    ) -> Call {
+        let (debug, frame) = body;
         let mut call = Call {
-            raw,
+            symbol: None,
+            line: raw.line,
+            dead: false,
             boundary: Frame::External,
             inline_closure: None,
             inlined_external: false,
@@ -308,9 +384,8 @@ impl Subprograms {
                     scope = outer;
                 }
                 frames.push(self.frames.get(&scope).copied().unwrap_or_default());
-            } else if let Frame::Workspace(from) | Frame::Closure(from) = definition.frame {
+            } else if let Frame::Workspace(from) | Frame::Closure(from) = frame {
                 if cpp {
-                    let debug = definition.raw.debug;
                     let body_file = debug.and_then(|id| self.cpp_files.get(&id));
                     call.trait_line = cpp_call_line(meta, scope, line, body_file, debug);
                 } else if index.trait_lines.contains(&(from, line)) {
@@ -319,12 +394,12 @@ impl Subprograms {
             }
             location = parent;
         }
-        call.apply_frames(definition.frame, frames);
+        call.apply_frames(frame, frames);
         call
     }
 }
 
-impl Call<'_> {
+impl Call {
     fn apply_frames(&mut self, body: Frame, frames: &mut Vec<Frame>) {
         for frame in frames.drain(..).rev() {
             match frame {
@@ -340,18 +415,22 @@ impl Call<'_> {
     }
 }
 
-pub(super) fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<'a> {
-    project_unit_with(unit, index, lang, |_| true)
-}
-
-pub(super) fn project_unit_with<'a>(
-    unit: &'a UnitIr,
+/// Projects `unit` onto the functions of `index` that `allow` keeps, its symbols interned in `table`.
+pub(super) fn project_unit(
+    unit: &UnitIr,
     index: &DebugIndex,
     lang: Lang,
+    table: &Mutex<SymTable>,
     allow: impl Fn(usize) -> bool,
-) -> Module<'a> {
-    let mut module = Module::default();
+) -> Module {
     let meta = &unit.metadata;
+    let mut module = Module {
+        file: unit.file.clone(),
+        mapped: meta.unit.is_some(),
+        ssa: unit.ssa,
+        ..Module::default()
+    };
+    let mut symbols = UnitSymbols::default();
     let cpp = lang == Lang::Cpp;
     let subs = project_subprograms(unit, index, cpp, &allow, &mut module);
     let mut frames = Vec::new();
@@ -381,33 +460,46 @@ pub(super) fn project_unit_with<'a>(
                     .is_some_and(|path| index.files.contains_key(path))
             });
         let mut definition = Definition {
-            raw,
+            symbol: symbols.id(&raw.symbol),
+            local: raw.local,
             frame,
             calls: Vec::with_capacity(raw.calls.len()),
         };
+        let body = (raw.debug, frame);
         for raw in &raw.calls {
             if !cpp && raw.symbol.as_deref().is_some_and(drop_glue) {
                 continue;
             }
-            let call = subs.project_call(raw, &definition, meta, index, cpp, &mut frames);
+            let mut call = subs.project_call(raw, body, meta, index, cpp, &mut frames);
+            call.symbol = raw.symbol.as_deref().map(|s| symbols.id(s));
+            call.dead = unit.dead_cleanups.contains(&raw.line);
             if external_generic
                 && call.boundary == Frame::External
                 && call.inline_closure.is_none()
-                && let Some(callee) = raw.symbol.as_deref()
+                && let Some(callee) = call.symbol
                 && let Some(tables) = unit.table_args.get(&raw.line)
             {
                 let slots = tables
                     .iter()
                     .filter_map(|t| unit.rust_tables.get(t))
                     .flatten();
-                let body = definition.raw.symbol.as_str();
                 module
                     .forwarded
-                    .extend(slots.map(|slot| (body, callee, slot.as_str())));
+                    .extend(slots.map(|slot| (definition.symbol, callee, symbols.id(slot))));
             }
             definition.calls.push(call);
         }
         module.definitions.push(definition);
     }
+    for (owner, slots) in &unit.cpp_tables {
+        let slots = slots.iter().map(|s| symbols.id(s)).collect();
+        module.cpp_tables.push((symbols.id(owner), slots));
+    }
+    let slots = unit
+        .vtable
+        .iter()
+        .chain(unit.rust_tables.values().flatten());
+    module.vtable = slots.map(|s| symbols.id(s)).collect();
+    module.intern(&symbols.names, table);
     module
 }
