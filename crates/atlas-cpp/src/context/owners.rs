@@ -1,5 +1,5 @@
 use super::*;
-use atlas_model::fx::FxIndexSet;
+use atlas_model::fx::FxBuild;
 
 pub(super) struct Owners<'a> {
     pub tus: &'a [Tu],
@@ -8,18 +8,19 @@ pub(super) struct Owners<'a> {
     pub owners: Vec<Vec<usize>>,
     pub all_owners: Vec<Vec<usize>>,
     /// each target's functions: by `owners`, and by `all_owners`
-    owned: [Vec<Vec<usize>>; 2],
+    owned: [Lists; 2],
     /// the classes, by the index a program's made set holds
     pub class_ids: FxIndexSet<&'a String>,
     /// the classes each function makes
     pub makers: Vec<Vec<usize>>,
     /// the classes each production unit makes at namespace scope
     pub made_first: Vec<Vec<usize>>,
-    pub by_usr: HashMap<&'a str, Vec<usize>>,
+    pub by_usr: FxHashMap<&'a str, Vec<usize>>,
     /// each class's contents
-    contents: Vec<Vec<usize>>,
-    pub methods: HashMap<&'a String, &'a poly::Method>,
-    pub universe: BTreeSet<&'a String>,
+    contents: Lists,
+    pub methods: FxHashMap<&'a String, &'a poly::Method>,
+    /// the classes production makes, with their contents
+    pub universe: Nodes,
 }
 
 impl<'a> Owners<'a> {
@@ -27,29 +28,26 @@ impl<'a> Owners<'a> {
         let prod = |unit: usize| !test_units.get(unit).copied().unwrap_or(false);
         let unit_owners: Vec<&[usize]> = p.unit_owners.iter().map(Vec::as_slice).collect();
         let mut class_ids = FxIndexSet::default();
-        let mut owners = Vec::new();
-        let mut all_owners = Vec::new();
-        let mut makers = Vec::new();
-        let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+        let n = p.merged.len();
+        let mut owners = Vec::with_capacity(n);
+        let mut all_owners = Vec::with_capacity(n);
+        let mut by_usr: FxHashMap<&str, Vec<usize>> =
+            FxHashMap::with_capacity_and_hasher(n, FxBuild::default());
+        let mut buf = Vec::new();
         for (i, def) in p.merged.iter().enumerate() {
             by_usr.entry(&def.def.usr).or_default().push(i);
             // A test function keeps its test targets, which no program links.
             let tested = def.units.iter().all(|&unit| !prod(unit));
             let kept = def.units.iter().filter(|&&unit| tested || prod(unit));
-            owners.push(targets_of(kept.map(|&unit| unit_owners[unit])));
+            owners.push(targets_of(kept.map(|&unit| unit_owners[unit]), &mut buf));
             // A test target also links what its own units compile: a helper it shares with a program.
-            all_owners.push(targets_of(def.units.iter().map(|&unit| unit_owners[unit])));
-            let mut made: Vec<usize> = (def.units.iter().filter(|&&unit| prod(unit)))
-                .flat_map(|&unit| tus[unit].poly.made_in(&def.def.usr))
-                .map(|c| class_ids.insert_full(c).0)
-                .collect();
-            made.sort_unstable();
-            made.dedup();
-            makers.push(made);
+            let all = def.units.iter().map(|&unit| unit_owners[unit]);
+            all_owners.push(targets_of(all, &mut buf));
         }
         let mut pairs = Vec::new();
-        let mut methods = HashMap::new();
-        let mut witnessed = Vec::new();
+        let mut methods = FxHashMap::default();
+        let mut witnessed = Nodes::new();
+        let mut makers = vec![Vec::new(); n];
         let mut made_first = vec![Vec::new(); tus.len()];
         for (i, tu) in tus.iter().enumerate().filter(|&(i, _)| prod(i)) {
             for (u, xs) in &tu.poly.contains {
@@ -62,21 +60,30 @@ impl<'a> Owners<'a> {
             for m in tu.poly.methods.values() {
                 class_ids.insert(&m.class);
             }
-            witnessed.extend(tu.poly.makers.values().flatten());
+            // from the units' side (a function's `units` are sorted): few functions make a class
+            for (usr, made) in &tu.poly.makers {
+                let made: Vec<usize> = made.iter().map(|c| class_ids.insert_full(c).0).collect();
+                witnessed.extend(made.iter().copied());
+                for &f in by_usr.get(usr.as_str()).into_iter().flatten() {
+                    if p.merged[f].units.binary_search(&i).is_ok() {
+                        makers[f].extend_from_slice(&made);
+                    }
+                }
+            }
             made_first[i] = (tu.poly.made_in("").map(|c| class_ids.insert_full(c).0)).collect();
         }
-        let witnessed: Vec<usize> = (witnessed.into_iter())
-            .map(|c| class_ids.insert_full(c).0)
-            .collect();
-        let mut contents = vec![Vec::new(); class_ids.len()];
-        for (u, x) in pairs {
-            contents[u].push(x);
+        for made in &mut makers {
+            made.sort_unstable();
+            made.dedup();
         }
+        // a header's class comes from every unit that reads it
+        pairs.sort_unstable();
+        pairs.dedup();
+        let contents = Lists::new(class_ids.len(), pairs.iter().copied());
         let mut universe = Nodes::new();
-        expand(&mut universe, witnessed, |u, stack| {
-            stack.extend(contents[u].iter().copied())
+        expand(&mut universe, witnessed.iter(), |u, stack| {
+            stack.extend_from_slice(&contents[u])
         });
-        let universe = universe.iter().map(|c| class_ids[c]).collect();
         let owned = [&owners, &all_owners].map(|of| owned_by(of, p.targets.list.len()));
 
         Self {
@@ -96,7 +103,7 @@ impl<'a> Owners<'a> {
     }
 
     pub(super) fn children(&self, u: usize, stack: &mut Vec<usize>) {
-        stack.extend(self.contents[u].iter().copied());
+        stack.extend_from_slice(&self.contents[u]);
     }
 
     /// Whether each function is outside the targets `linked`: it has targets (of `all_owners`
@@ -114,20 +121,17 @@ impl<'a> Owners<'a> {
 }
 
 /// Each of `targets` targets' functions, by the functions' targets `of`.
-fn owned_by(of: &[Vec<usize>], targets: usize) -> Vec<Vec<usize>> {
-    let mut owned = vec![Vec::new(); targets];
-    for (f, ts) in of.iter().enumerate() {
-        for &t in ts {
-            owned[t].push(f);
-        }
-    }
-    owned
+fn owned_by(of: &[Vec<usize>], targets: usize) -> Lists {
+    let pairs = (of.iter().enumerate()).flat_map(|(f, ts)| ts.iter().map(move |&t| (t, f)));
+    Lists::new(targets, pairs)
 }
 
-/// The targets of units, sorted, each once.
-fn targets_of<'u>(units: impl Iterator<Item = &'u [usize]>) -> Vec<usize> {
-    let mut of: Vec<usize> = units.flatten().copied().collect();
-    of.sort_unstable();
-    of.dedup();
-    of
+/// The targets of units, sorted, each once: gathered in `buf`, as a header's function has many
+/// units of few targets.
+fn targets_of<'u>(units: impl Iterator<Item = &'u [usize]>, buf: &mut Vec<usize>) -> Vec<usize> {
+    buf.clear();
+    buf.extend(units.flatten());
+    buf.sort_unstable();
+    buf.dedup();
+    buf.to_vec()
 }

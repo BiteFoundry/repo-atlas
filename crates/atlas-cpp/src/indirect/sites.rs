@@ -5,13 +5,13 @@ use super::*;
 pub(super) fn site_edges(
     tus: &[crate::parse::Tu],
     ix: &Index,
-    held: &mut HashMap<String, Held>,
-    leafy: &HashSet<String>,
+    held: &mut Slots,
+    leafy: &FxHashSet<&str>,
     report: &mut Report,
     attribute_spawns: bool,
 ) -> (Vec<Found>, Vec<Timer>, Vec<String>, HashMap<usize, u32>) {
     let bindings = Bindings::new(tus, ix, held);
-    let held: &HashMap<String, Held> = held;
+    let held: &Slots = held;
     let sites = ordered_sites(tus, ix);
     let timers_of = timer_periods(tus, ix);
     // each site's reach on the machine's threads; counted and emitted in site order
@@ -55,14 +55,14 @@ pub(super) fn site_edges(
 }
 
 /// A site's reach, and its edges' (source, target) pairs when it reaches other functions.
-fn site_pairs(
+fn site_pairs<'h>(
     tus: &[crate::parse::Tu],
     ix: &Index,
-    held: &HashMap<String, Held>,
+    held: &'h Slots,
     bindings: &Bindings,
     (from, unit, s): (usize, usize, &Site),
     attribute_spawns: bool,
-) -> (Vec<Reach>, Option<Vec<(usize, usize)>>) {
+) -> (Vec<Reach<'h>>, Option<Vec<(usize, usize)>>) {
     let (reach, field_dispatch) = candidates(ix, held, bindings, (from, unit), s, tus[unit].c);
     let mut targets: Vec<usize> = reach.iter().map(|r| r.0).filter(|t| *t != from).collect();
     targets.sort_unstable();
@@ -101,8 +101,8 @@ fn count_site(report: &mut Report, s: &Site, file: &str) {
     }
 }
 
-fn timer_periods(tus: &[crate::parse::Tu], ix: &Index) -> HashMap<usize, Option<u64>> {
-    let mut timers_of: HashMap<usize, Option<u64>> = HashMap::new();
+fn timer_periods(tus: &[crate::parse::Tu], ix: &Index) -> FxHashMap<usize, Option<u64>> {
+    let mut timers_of: FxHashMap<usize, Option<u64>> = FxHashMap::default();
     for (unit, tu) in ix.units(tus) {
         for (o, p) in &tu.indirect.timers {
             if let Some(i) = ix.owner(o, unit) {
@@ -116,7 +116,7 @@ fn timer_periods(tus: &[crate::parse::Tu], ix: &Index) -> HashMap<usize, Option<
 fn ordered_sites<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Vec<(usize, usize, &'t Site)> {
     let thread_ctors = thread_ctors(tus);
     let mut sites: Vec<(usize, usize, &Site)> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     for (unit, tu) in ix.units(tus) {
         for s in &tu.indirect.sites {
             if rejected(s, &thread_ctors) {
@@ -134,14 +134,14 @@ fn ordered_sites<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Vec<(usize, usi
     sites
 }
 
-fn candidates(
+fn candidates<'h>(
     ix: &Index,
-    held: &HashMap<String, Held>,
+    held: &'h Slots,
     bindings: &Bindings,
     (from, unit): (usize, usize),
     s: &Site,
     c: bool,
-) -> (Vec<Reach>, bool) {
+) -> (Vec<Reach<'h>>, bool) {
     let mut reach: Vec<Reach> = Vec::new();
     let field = match s.from.as_slice() {
         [v] if c && s.kind == SiteKind::Dyn => bindings.field_dispatch(ix, held, from, unit, v),
@@ -168,14 +168,14 @@ fn candidates(
 fn unresolved(
     s: &Site,
     (from, file): (usize, &str),
-    leafy: &HashSet<String>,
+    leafy: &FxHashSet<&str>,
     report: &mut Report,
     unresolved_by_owner: &mut HashMap<usize, u32>,
     unresolved_at: &mut Vec<String>,
 ) {
     let leaf = !s.from.is_empty()
         && s.from.iter().all(|v| match v {
-            Val::Slot(k) | Val::Member { field: k, .. } => leafy.contains(k),
+            Val::Slot(k) | Val::Member { field: k, .. } => leafy.contains(k.as_str()),
             v => *v == Val::Leaf,
         });
     if s.kind != SiteKind::Call && !(s.lambda && s.moved.is_empty()) && !leaf {
@@ -190,7 +190,7 @@ fn emit(
     (from, file): (usize, &str),
     reach: &[Reach],
     pairs: Vec<(usize, usize)>,
-    timers_of: &HashMap<usize, Option<u64>>,
+    timers_of: &FxHashMap<usize, Option<u64>>,
     edges: &mut Vec<Found>,
     timers: &mut Vec<Timer>,
 ) {
@@ -203,10 +203,12 @@ fn emit(
         _ => None,
     };
     for (source, t) in pairs.into_iter().filter(|(src, t)| src != t) {
-        let direct = reach.iter().filter(|r| r.0 == t).all(|r| r.2);
         let (kind, inferred) = match s.kind {
             SiteKind::Dyn => (EdgeKind::Dyn, true),
-            SiteKind::Spawn => (EdgeKind::Spawn, !direct),
+            SiteKind::Spawn => {
+                let direct = reach.iter().filter(|r| r.0 == t).all(|r| r.2);
+                (EdgeKind::Spawn, !direct)
+            }
             SiteKind::Call => (EdgeKind::Call, s.callback),
         };
         edges.push(Found {
@@ -232,10 +234,9 @@ fn emit(
 }
 
 /// `via` of a call through a value: a table, a container's element, the slot.
-fn via(s: &Site, reach: &[(usize, Option<String>, bool)]) -> Option<String> {
-    let tables: BTreeSet<&Option<String>> = reach.iter().map(|r| &r.1).collect();
-    if tables.len() == 1
-        && let Some(Some(t)) = tables.into_iter().next()
+fn via(s: &Site, reach: &[Reach]) -> Option<String> {
+    if let Some((_, Some(t), _)) = reach.first()
+        && reach.iter().all(|r| r.1 == Some(t))
     {
         return Some(format!("{t} 표"));
     }

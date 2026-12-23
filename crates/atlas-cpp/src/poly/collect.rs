@@ -2,11 +2,11 @@ use super::{Facts, Slot, THIS, facts::Method};
 use crate::indirect::{std_class, std_name};
 use crate::parse::file_cache::{FileCache, TuCache};
 use crate::parse::{Scope, origin};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use clang::{
     Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, TemplateArgument, Type,
     TypeKind as T,
 };
-use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shape {
@@ -20,10 +20,10 @@ pub(super) enum Shape {
 pub(crate) struct Collect<'a, 'tu> {
     scope: &'a Scope,
     pub(crate) facts: Facts,
-    classes: HashMap<Entity<'tu>, Option<String>>,
+    classes: FxHashMap<Entity<'tu>, Option<String>>,
     // Classes only the repository can derive from: internal concrete ones and `final` ones.
-    pub(super) closed: HashSet<String>,
-    built: HashMap<Entity<'tu>, u64>,
+    pub(super) closed: FxHashSet<String>,
+    built: FxHashMap<Entity<'tu>, u64>,
     // A file's path relative to the repository; None outside it.
     files: FileCache,
     pub(super) names: TuCache<'tu>,
@@ -34,9 +34,9 @@ impl<'a, 'tu> Collect<'a, 'tu> {
         Self {
             scope,
             facts: Facts::default(),
-            classes: HashMap::new(),
-            closed: HashSet::new(),
-            built: HashMap::new(),
+            classes: FxHashMap::default(),
+            closed: FxHashSet::default(),
+            built: FxHashMap::default(),
             files: FileCache::default(),
             names: TuCache::default(),
         }

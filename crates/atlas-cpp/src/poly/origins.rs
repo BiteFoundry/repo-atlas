@@ -1,24 +1,27 @@
 use super::{Origin, SET_MAX, Slot, THIS, facts::Method};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use std::borrow::{Borrow, Cow};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
 pub(crate) struct Origins<'a> {
-    pub(super) values: HashMap<Key<'a>, Val<'a>>,
+    pub(super) values: FxHashMap<Key<'a>, Val<'a>>,
     pub(super) bases: HashMap<&'a str, &'a [String]>,
-    pub(super) virtual_bases: HashMap<&'a str, &'a [String]>,
-    pub(super) specs: HashMap<&'a str, &'a str>,
-    pub(super) by_primary: HashMap<&'a str, Vec<&'a str>>,
-    pub(super) ancestors: HashMap<&'a str, HashSet<&'a str>>,
+    pub(super) virtual_bases: FxHashMap<&'a str, &'a [String]>,
+    pub(super) specs: FxHashMap<&'a str, &'a str>,
+    pub(super) by_primary: FxHashMap<&'a str, Vec<&'a str>>,
+    pub(super) ancestors: FxHashMap<&'a str, FxHashSet<&'a str>>,
     pub(super) methods: HashMap<&'a str, &'a Method>,
-    pub(super) defined: HashSet<&'a str>,
-    pub(super) derived: HashSet<&'a str>,
+    // The pure ones of `methods`: a dispatch never runs them.
+    pub(super) pure: FxHashSet<&'a str>,
+    pub(super) defined: FxHashSet<&'a str>,
+    pub(super) derived: FxHashSet<&'a str>,
     // Each class and its repository subclasses, without those a pure method of their own keeps
     // abstract: the objects `this` may be in its virtual methods.
-    pub(super) below: HashMap<&'a str, Val<'a>>,
+    pub(super) below: FxHashMap<&'a str, Val<'a>>,
     // Class templates a specialization declaring methods of its own replaces for some arguments.
-    pub(super) respecialized: HashSet<&'a str>,
+    pub(super) respecialized: FxHashSet<&'a str>,
 }
 
 /// A slot by borrowed parts: a call's method is a slot without building a [`Slot`].
@@ -29,18 +32,6 @@ pub(super) enum SlotRef<'s> {
     Param(&'s str, usize),
     Return(&'s str),
     Written(&'s str, usize),
-}
-
-impl SlotRef<'_> {
-    pub(super) fn to_slot(self) -> Slot {
-        match self {
-            Self::Local(u) => Slot::Local(u.into()),
-            Self::Field(u) => Slot::Field(u.into()),
-            Self::Param(m, i) => Slot::Param(m.into(), i),
-            Self::Return(m) => Slot::Return(m.into()),
-            Self::Written(m, i) => Slot::Written(m.into(), i),
-        }
-    }
 }
 
 /// What [`Origins::values`] is looked up by: a [`Slot`] or a [`SlotRef`].
@@ -111,6 +102,10 @@ pub(super) enum Val<'a> {
 
 impl<'a> Val<'a> {
     pub(super) fn extend(&mut self, other: Self) -> bool {
+        self.extend_from(&other)
+    }
+
+    pub(super) fn extend_from(&mut self, other: &Self) -> bool {
         let Self::Set(set) = self else { return false };
         if let Self::Set(other) = other {
             let before = set.len();
@@ -135,20 +130,20 @@ impl<'a> Origins<'a> {
         let overrides = if dynamic { overrides } else { &[] };
         std::iter::once(usr)
             .chain(overrides.iter().copied())
-            .filter(move |m| !(dynamic && self.methods.get(m).is_some_and(|m| m.pure)))
+            .filter(move |m| !(dynamic && self.pure.contains(m)))
     }
 
-    fn value(&self, slot: SlotRef) -> Val<'a> {
+    pub(super) fn value(&self, slot: SlotRef) -> &Val<'a> {
+        const TOP: &Val = &Val::Top;
         if let Some(value) = self.values.get(&slot as &dyn SlotKey) {
-            return value.clone();
+            return value;
         }
         match slot {
             // Only dispatch calls a virtual method code outside may not call.
             SlotRef::Param(m, THIS) => (self.methods.get(m))
                 .and_then(|m| self.below.get(m.class.as_str()))
-                .cloned()
-                .unwrap_or(Val::Top),
-            _ => Val::Top,
+                .unwrap_or(TOP),
+            _ => TOP,
         }
     }
 
@@ -161,7 +156,7 @@ impl<'a> Origins<'a> {
             Origin::Top | Origin::OpenEntry => Val::Top,
             Origin::Empty => Val::Set(BTreeSet::new()),
             Origin::Concrete(class) => Val::Set(BTreeSet::from([class.as_str()])),
-            Origin::Slot(slot) => self.value(slot.key()),
+            Origin::Slot(slot) => self.value(slot.key()).clone(),
             Origin::Out { usr, dynamic, .. } | Origin::Written { usr, dynamic, .. }
                 if (self.runs(usr, *dynamic, overrides(usr)))
                     .any(|m| !self.defined.contains(m)) =>
@@ -195,7 +190,7 @@ impl<'a> Origins<'a> {
                 let mut value = Val::Set(BTreeSet::new());
                 self.source_slots(from, overrides, &mut |slot| {
                     if value != Val::Top {
-                        value.extend(self.value(slot));
+                        value.extend_from(self.value(slot));
                     }
                 });
                 // Keep the call's subclasses and those that may hide their bases (`Mixin<T> : T`).
@@ -264,12 +259,15 @@ impl<'a> Origins<'a> {
             return None;
         };
         let mut targets = BTreeSet::new();
+        // Each base reached, and whether through a virtual base edge.
+        let mut seen = FxHashMap::default();
+        let mut matches = Vec::new();
         for class in classes {
             if self.respecialized.contains(class) {
                 return None;
             }
-            // Each base reached, and whether through a virtual base edge.
-            let mut seen = HashMap::new();
+            seen.clear();
+            matches.clear();
             let mut stack = vec![(class, false)];
             while let Some((c, shared)) = stack.pop() {
                 if let Some(&before) = seen.get(c) {
@@ -289,7 +287,6 @@ impl<'a> Origins<'a> {
                         .map(|b| (b.as_str(), virtuals.contains(b))),
                 );
             }
-            let mut matches = Vec::new();
             for u in std::iter::once(method).chain(children.iter().copied()) {
                 let m = self.methods.get(u)?;
                 if seen.contains_key(m.class.as_str()) {

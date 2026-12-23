@@ -1,5 +1,4 @@
 use super::*;
-use atlas_model::fx::FxIndexSet;
 
 type Job = (usize, Vec<usize>, bool);
 type Cuts = (usize, Nodes, Nodes);
@@ -9,11 +8,11 @@ type Key = (Vec<usize>, bool, Option<Vec<usize>>);
 type Solution = (Nodes, Nodes, Nodes);
 
 pub(super) struct Programs<'a> {
-    pub programs: IndexSet<Cuts>,
-    pub mains: HashMap<usize, usize>,
-    pub lib_roots: HashSet<usize>,
+    pub programs: FxIndexSet<Cuts>,
+    pub mains: FxHashMap<usize, usize>,
+    pub lib_roots: FxHashSet<usize>,
     pub open_pid: Option<usize>,
-    pub test_pids: HashMap<&'a str, usize>,
+    pub test_pids: FxHashMap<&'a str, usize>,
 }
 
 impl<'a> Programs<'a> {
@@ -25,7 +24,7 @@ impl<'a> Programs<'a> {
         jobs: usize,
     ) -> Self {
         let p = graph.p;
-        let by_id: HashMap<_, _> = p
+        let by_id: Ids = p
             .targets
             .list
             .iter()
@@ -34,7 +33,7 @@ impl<'a> Programs<'a> {
             .collect();
         let (found, mut lib_roots) = command_jobs(p, &graph.ids, &owners.owners, commands);
         // a job's solution depends on its root only through its key: one solve for each
-        let mut keys = IndexSet::new();
+        let mut keys = FxIndexSet::default();
         let roots: Vec<(usize, usize)> = (found.into_iter())
             .map(|(root, seeds, makes)| {
                 let exes = (owners.owners[root].iter().copied())
@@ -47,9 +46,9 @@ impl<'a> Programs<'a> {
         let solved = in_runs(keys.len(), jobs, |k| {
             solve_program(&keys[k], graph, owners, &by_id)
         });
-        let mut closures = IndexSet::new();
-        let mut programs = IndexSet::new();
-        let mut mains = HashMap::new();
+        let mut closures = FxIndexSet::default();
+        let mut programs = FxIndexSet::default();
+        let mut mains = FxHashMap::default();
         let mut lids = vec![None; keys.len()];
         let mut pids = vec![None; keys.len()];
         for (root, k) in roots {
@@ -105,10 +104,10 @@ fn command_jobs(
     ids: &Ids,
     owners: &[Vec<usize>],
     commands: &[Command],
-) -> (Vec<Job>, HashSet<usize>) {
+) -> (Vec<Job>, FxHashSet<usize>) {
     let executable = |t: &usize| p.targets.list[*t].executable;
     // each executable's mains: the roots of its `bin:` commands
-    let mut mains_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut mains_of: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     for c in commands.iter().filter(|c| c.id.starts_with("bin:")) {
         let root = ids[&c.root];
         for &t in &owners[root] {
@@ -127,13 +126,13 @@ fn command_jobs(
             "CLI" | "HTTP API" | "gRPC" | "내부 트리거"
         )
     };
-    let open: HashSet<_> = commands
+    let open: FxHashSet<_> = commands
         .iter()
         .filter(|c| !c.id.starts_with("bin:") && !after_main(c))
         .map(|c| ids[&c.root])
         .collect();
-    let mut entered = HashSet::new();
-    let mut lib_roots = HashSet::new();
+    let mut entered = FxHashSet::default();
+    let mut lib_roots = FxHashSet::default();
     let mut jobs = Vec::new();
     for c in commands {
         let root = ids[&c.root];
@@ -272,8 +271,8 @@ fn propagate<'a>(
         ..
     } = graph;
     let makers = &ownership.makers;
-    let mut waiting: HashMap<_, Vec<Entry>> = HashMap::new();
-    let mut seen = HashSet::new();
+    let mut waiting: FxHashMap<_, Vec<Entry>> = FxHashMap::default();
+    let mut seen = FxHashSet::default();
     while let Some(entry @ (u, recv, tpl)) = queue.pop() {
         if !seen.insert(entry) {
             continue;
@@ -304,14 +303,14 @@ fn test_programs<'a>(
     owners: &Owners,
     by_id: &Ids,
     tests: &[Test],
-    (programs, jobs): (&mut IndexSet<Cuts>, usize),
-) -> HashMap<&'a str, usize> {
+    (programs, jobs): (&mut FxIndexSet<Cuts>, usize),
+) -> FxHashMap<&'a str, usize> {
     let p = graph.p;
-    let mut test_pids = HashMap::new();
+    let mut test_pids = FxHashMap::default();
     if !p.targets.from_cmake {
         return test_pids;
     }
-    let tested: HashSet<&str> = tests.iter().filter_map(|t| t.krate.as_deref()).collect();
+    let tested: FxHashSet<&str> = tests.iter().filter_map(|t| t.krate.as_deref()).collect();
     // targets that link the same cut the same: one solve for each set, on `jobs` threads
     let mut linked_sets = FxIndexSet::default();
     let mut of_target = Vec::new();

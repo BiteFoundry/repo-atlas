@@ -8,12 +8,15 @@
 //! record instance. Calls on unknown receivers use the field's pooled values. Arrays and
 //! containers share a slot with their elements.
 use crate::parse::{At, Call, Def, Scope, at_of, is_function, origin};
+use atlas_model::fx::{FxBuild, FxHashMap, FxHashSet, FxIndexSet};
 use atlas_model::schema::{Command, EdgeKind};
 use clang::source::{Location, SourceLocation};
 use clang::{Entity, EntityKind, EntityVisitResult, Type, TypeKind};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 
 mod bindings;
@@ -139,15 +142,15 @@ fn pass(tus: &[crate::parse::Tu], ix: &Index, attribute_spawns: bool) -> Resolve
     // 1. slots: functions go in, slots flow into slots, to a fixed point
     let (mut held, mut next) = flows(tus, ix);
     laps.lap("flows");
-    let work = held.keys().cloned().collect();
+    let work = (held.keys().filter(|k| next.contains_key(*k)).cloned()).collect();
     fixpoint(&mut held, &next, work);
     bind_args(tus, ix, &mut held, &mut next);
     // the slots a leaf lambda reaches: a call through them has nothing to draw
-    let (mut leafy, mut work) = (HashSet::new(), vec![LEAF.to_string()]);
+    let (mut leafy, mut work) = (FxHashSet::default(), vec![LEAF]);
     while let Some(k) = work.pop() {
-        for t in next.get(&k).into_iter().flatten() {
-            if leafy.insert(t.clone()) {
-                work.push(t.clone());
+        for t in next.get(k).into_iter().flatten() {
+            if leafy.insert(t.as_str()) {
+                work.push(t);
             }
         }
     }
@@ -157,16 +160,12 @@ fn pass(tus: &[crate::parse::Tu], ix: &Index, attribute_spawns: bool) -> Resolve
     let (mut edges, timers, mut unresolved_at, unresolved_by_owner) =
         site_edges(tus, ix, &mut held, &leafy, &mut report, attribute_spawns);
     // 17-2: a set beside the list, which keeps its order
-    let mut listed: HashSet<String> = unresolved_at.iter().cloned().collect();
-    for (_, tu) in ix.units(tus) {
-        for o in &tu.indirect.outside {
-            if !listed.contains(o) {
-                listed.insert(o.clone());
-                report.unresolved += 1;
-                unresolved_at.push(o.clone());
-            }
-        }
-    }
+    let mut listed: FxHashSet<&str> = unresolved_at.iter().map(String::as_str).collect();
+    let outside: Vec<&String> = (ix.units(tus).flat_map(|(_, tu)| &tu.indirect.outside))
+        .filter(|o| listed.insert(o))
+        .collect();
+    report.unresolved += outside.len();
+    unresolved_at.extend(outside.into_iter().cloned());
     report.timers = timers.len();
 
     laps.lap("sites");

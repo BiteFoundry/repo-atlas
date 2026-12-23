@@ -4,9 +4,10 @@ use crate::gather::{add_group, has_group};
 use crate::parse::Tu;
 use crate::placement::Placed;
 use crate::{BuildReport, poly};
+use atlas_model::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use atlas_model::schema::{Command, Confidence, Edge, EdgeContext, EdgeKind, Test, TestEntryCtx};
-use indexmap::IndexSet;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use std::ops::Index;
 
 mod apply_edges;
 mod owners;
@@ -73,6 +74,41 @@ impl FromIterator<usize> for Nodes {
     }
 }
 
+/// A list of indices for each node, end to end.
+struct Lists {
+    /// where each node's list starts, and the last one's end
+    starts: Vec<usize>,
+    items: Vec<usize>,
+}
+
+impl Lists {
+    /// `nodes` lists from (node, item) pairs, each in the pairs' order.
+    fn new(nodes: usize, pairs: impl Iterator<Item = (usize, usize)> + Clone) -> Self {
+        let mut starts = vec![0; nodes + 1];
+        for (n, _) in pairs.clone() {
+            starts[n + 1] += 1;
+        }
+        for n in 0..nodes {
+            starts[n + 1] += starts[n];
+        }
+        let mut next = starts.clone();
+        let mut items = vec![0; starts[nodes]];
+        for (n, item) in pairs {
+            items[next[n]] = item;
+            next[n] += 1;
+        }
+        Self { starts, items }
+    }
+}
+
+impl Index<usize> for Lists {
+    type Output = [usize];
+
+    fn index(&self, node: usize) -> &[usize] {
+        &self.items[self.starts[node]..self.starts[node + 1]]
+    }
+}
+
 /// A set [`expand`] grows; `grow` says whether `v` was new.
 trait Grow<T> {
     fn grow(&mut self, v: T) -> bool;
@@ -126,13 +162,13 @@ pub(super) fn apply(
     rules.apply(edges, report);
 }
 
-type Ids<'a> = HashMap<&'a String, usize>;
+type Ids<'a> = FxHashMap<&'a String, usize>;
 struct Graph<'a> {
     p: &'a Placed<'a>,
     ids: Ids<'a>,
     pairs: Vec<(usize, usize)>,
-    outgoing: Vec<Vec<usize>>,
-    incoming: Vec<Vec<usize>>,
+    outgoing: Lists,
+    incoming: Lists,
     receivers: poly::ReceiverPlan,
     ordinary: Vec<bool>,
     classes: Vec<Option<usize>>,
@@ -147,14 +183,13 @@ impl<'a> Graph<'a> {
         edges: &'a [Edge],
         sites: &[Vec<Site>],
     ) -> Self {
-        let ids: HashMap<_, _> = p.ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
+        let ids: Ids = p.ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
         let pairs: Vec<_> = edges.iter().map(|e| (ids[&e.from], ids[&e.to])).collect();
-        let mut outgoing = vec![Vec::new(); ids.len()];
-        let mut incoming = outgoing.clone();
-        for (i, &(u, v)) in pairs.iter().enumerate() {
-            outgoing[u].push(i);
-            incoming[v].push(u);
-        }
+        let outgoing = Lists::new(
+            ids.len(),
+            pairs.iter().enumerate().map(|(i, &(u, _))| (u, i)),
+        );
+        let incoming = Lists::new(ids.len(), pairs.iter().map(|&(u, v)| (v, u)));
         let Owners {
             tus,
             test_units,
@@ -163,9 +198,14 @@ impl<'a> Graph<'a> {
             class_ids,
             ..
         } = owners;
-        let mut direct = HashSet::new();
-        let mut callbacks = HashSet::new();
-        for (u, list) in sites.iter().enumerate() {
+        // only a dispatch asks what else its function's sites make of the same callee
+        let mut dispatches = vec![false; ids.len()];
+        for (e, &(u, _)) in edges.iter().zip(&pairs) {
+            dispatches[u] |= e.kind == EdgeKind::Dyn;
+        }
+        let mut direct = FxHashSet::default();
+        let mut callbacks = FxHashSet::default();
+        for (u, (list, _)) in (sites.iter().zip(dispatches).enumerate()).filter(|(_, l)| l.1) {
             for s in list {
                 if s.kind == EdgeKind::Call && !s.inferred {
                     direct.insert((u, s.to));
@@ -179,8 +219,8 @@ impl<'a> Graph<'a> {
         }
         // A concrete subclass no unit constructs is outside the universe, yet still never made.
         let concrete = poly::concrete(tus, test_units);
-        let mut classes = Vec::new();
-        let mut ordinary = Vec::new();
+        let mut classes = Vec::with_capacity(edges.len());
+        let mut ordinary = Vec::with_capacity(edges.len());
         for (e, &(u, v)) in edges.iter().zip(&pairs) {
             let dispatch = e.kind == EdgeKind::Dyn && !direct.contains(&(u, v));
             // Incoming receivers bind the callee's own virtual calls, not a callback to the same target.
@@ -189,14 +229,14 @@ impl<'a> Graph<'a> {
                 && (e.via.is_none() || implicit_dtor(e.via.as_deref()))
                 && !callbacks.contains(&(u, v));
             ordinary.push(virtual_edge);
-            let class = methods.get(&p.merged[v].def.usr).map(|m| &m.class);
+            let method = (dispatch.then_some(&p.merged[v].def.usr)).and_then(|u| methods.get(u));
             // A callback may bind a root's method on an outside object (`std::bind(&C::f, get())`);
             // a concrete subclass's method still runs only on an object the program makes.
-            let class = class.filter(|c| {
-                (virtual_edge && universe.contains(c))
-                    || (dispatch && concrete.contains(c.as_str()))
-            });
-            classes.push(class.and_then(|c| class_ids.get_index_of(c)));
+            classes.push(method.and_then(|m| {
+                let class = class_ids.get_index_of(&m.class)?;
+                let made = virtual_edge && universe.contains(&class);
+                (made || concrete.contains(m.class.as_str())).then_some(class)
+            }));
         }
         Self {
             p,

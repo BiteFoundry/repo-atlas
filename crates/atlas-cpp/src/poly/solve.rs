@@ -1,10 +1,12 @@
 use super::origins::{Key, SlotKey, SlotRef, Val};
 use super::{Origin, Origins, Slot, THIS, facts::Flow};
 use crate::parse::Tu;
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, VecDeque};
 
-type Flows<'a> = HashSet<(Cow<'a, Slot>, &'a Origin)>;
+type Flows<'a> = FxHashSet<(Cow<'a, Slot>, &'a Origin)>;
 
 impl<'a> Origins<'a> {
     pub(crate) fn solve<'o>(
@@ -40,7 +42,7 @@ impl<'a> Origins<'a> {
     }
 
     fn collect_flows(&mut self, tus: &'a [Tu], test_units: &[bool]) -> Flows<'a> {
-        let mut flows = Flows::new();
+        let mut flows = Flows::default();
         for (i, t) in tus.iter().enumerate() {
             if test_units.get(i).copied().unwrap_or(false) {
                 continue;
@@ -72,11 +74,14 @@ impl<'a> Origins<'a> {
         for (&spec, &primary) in &self.specs {
             self.by_primary.entry(primary).or_default().push(spec);
         }
+        self.pure = (self.methods.iter())
+            .filter_map(|(&u, m)| m.pure.then_some(u))
+            .collect();
         self.respecialized = (self.methods.values())
             .filter_map(|m| self.specs.get(m.class.as_str()).copied())
             .collect();
         for &class in self.bases.keys() {
-            let mut ancestors = HashSet::new();
+            let mut ancestors = FxHashSet::default();
             let mut stack = vec![class];
             while let Some(c) = stack.pop() {
                 if ancestors.insert(c)
@@ -89,28 +94,38 @@ impl<'a> Origins<'a> {
                 .extend(ancestors.iter().filter(|&&a| a != class));
             self.ancestors.insert(class, ancestors);
         }
-        let pure: HashSet<_> = (self.methods.values())
+        let kept_abstract: FxHashSet<_> = (self.methods.values())
             .filter_map(|m| m.pure.then_some(m.class.as_str()))
             .collect();
         for (&class, ancestors) in &self.ancestors {
-            for &a in ancestors.iter().filter(|_| !pure.contains(class)) {
+            if kept_abstract.contains(class) {
+                continue;
+            }
+            let class = Val::Set(BTreeSet::from([class]));
+            for &a in ancestors {
                 (self.below.entry(a))
                     .or_insert_with(|| Val::Set(BTreeSet::new()))
-                    .extend(Val::Set(BTreeSet::from([class])));
+                    .extend_from(&class);
             }
         }
     }
 
     fn propagate<'o>(&mut self, flows: Flows<'a>, overrides: &impl Fn(&str) -> &'o [&'o str]) {
-        for (to, _) in &flows {
-            self.values
-                .insert(Key(to.clone()), Val::Set(BTreeSet::new()));
-        }
         let flows: Vec<_> = flows.into_iter().collect();
-        let mut readers: HashMap<Slot, Vec<usize>> = HashMap::new();
+        // Each destination and the flows that read it: no other slot's value changes.
+        let mut readers: FxHashMap<Key, Vec<usize>> = FxHashMap::default();
+        for (to, _) in &flows {
+            if let Entry::Vacant(new) = readers.entry(Key(Cow::Borrowed(to.as_ref()))) {
+                new.insert(Vec::new());
+                self.values
+                    .insert(Key(to.clone()), Val::Set(BTreeSet::new()));
+            }
+        }
         for (i, (_, from)) in flows.iter().enumerate() {
             self.source_slots(from, overrides, &mut |slot| {
-                readers.entry(slot.to_slot()).or_default().push(i)
+                if let Some(readers) = readers.get_mut(&slot as &dyn SlotKey) {
+                    readers.push(i);
+                }
             });
         }
         let mut queue: VecDeque<_> = (0..flows.len()).collect();
@@ -120,17 +135,24 @@ impl<'a> Origins<'a> {
             let (to, from) = &flows[i];
             let key: &dyn SlotKey = to.as_ref();
             // a destination that may hold any class stays so
-            if self.values[key] == Val::Top {
+            let Val::Set(held) = &self.values[key] else {
                 continue;
-            }
-            let value = self.eval(from, overrides);
+            };
+            let value = match from {
+                // one slot read whole: copied only when it holds a class the destination lacks
+                Origin::Slot(slot) => match self.value(slot.key()) {
+                    Val::Set(set) if set.is_subset(held) => continue,
+                    value => value.clone(),
+                },
+                _ => self.eval(from, overrides),
+            };
             if self
                 .values
                 .get_mut(key)
                 .expect("flow destination")
                 .extend(value)
             {
-                for &j in readers.get(to.as_ref()).into_iter().flatten() {
+                for &j in &readers[key] {
                     if !queued[j] {
                         queue.push_back(j);
                         queued[j] = true;

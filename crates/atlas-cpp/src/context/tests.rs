@@ -1,6 +1,7 @@
 use super::*;
 use crate::parse::{Def, FnKind};
 use crate::{Merged, Targets, compdb, parse};
+use std::collections::HashSet;
 
 fn add_program_methods(tus: &mut [Tu], merged: &[Merged]) {
     // both.cpp makes an Impl and other.cpp an Extra at namespace scope; lib.cpp defines
