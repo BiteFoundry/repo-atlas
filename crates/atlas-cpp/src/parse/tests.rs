@@ -102,7 +102,7 @@ fn dependent_virtual_member_calls_dispatch_through_pointers_and_references() {
             "{caller}"
         );
         if caller != "global" {
-            assert_eq!(call.recv_slot, recv, "{caller}");
+            assert_eq!(call.recv_slot.as_deref(), recv.as_ref(), "{caller}");
         }
     }
     assert!(tu.sites.unresolved_at.is_empty(), "{:?}", tu.sites);

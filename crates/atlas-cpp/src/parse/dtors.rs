@@ -190,7 +190,11 @@ impl<'tu> Walker<'_, 'tu> {
         Some(ImplicitDtor {
             base_cleanup: false,
             dynamic,
-            recv_slot: if dynamic { self.poly.held(decl) } else { None },
+            recv_slot: if dynamic {
+                self.poly.held(decl).map(Box::new)
+            } else {
+                None
+            },
             usr: dtor.get_usr()?.0,
             at,
         })

@@ -1,6 +1,7 @@
+use crate::sorted_vec::SortedVec;
 use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Slot {
@@ -75,12 +76,12 @@ pub struct Facts {
     pub(crate) flows: Vec<Flow>,
     #[serde(default)]
     // Empty owner denotes a namespace-scope initializer in this TU.
-    pub(crate) makers: HashMap<String, BTreeSet<String>>,
+    pub(crate) makers: HashMap<String, SortedVec<String>>,
     #[serde(default)]
     // Functions called by namespace-scope initializers or constructor attributes in this TU.
-    pub(crate) init_calls: BTreeSet<String>,
+    pub(crate) init_calls: SortedVec<String>,
     #[serde(default)]
-    pub(crate) contains: HashMap<String, BTreeSet<String>>,
+    pub(crate) contains: HashMap<String, SortedVec<String>>,
     #[serde(default)]
     pub(crate) bindings: HashMap<String, Vec<Flow>>,
     pub(super) bases: HashMap<String, Vec<String>>,
@@ -90,7 +91,7 @@ pub struct Facts {
     #[serde(default)]
     pub(super) specs: HashMap<String, String>,
     #[serde(default)]
-    pub(super) static_locals: BTreeSet<String>,
+    pub(super) static_locals: SortedVec<String>,
     pub(crate) methods: HashMap<String, Method>,
 }
 

@@ -28,9 +28,9 @@ fn dispatched(d: &crate::Merged) -> impl Iterator<Item = (&str, bool, Option<&Re
     let calls = d
         .calls
         .iter()
-        .map(|(c, _)| (c.usr.as_str(), c.dynamic, c.recv_slot.as_ref()));
+        .map(|(c, _)| (c.usr.as_str(), c.dynamic, c.recv_slot.as_deref()));
     let dtors =
-        (d.implicit_dtors.iter()).map(|(t, _)| (t.usr.as_str(), t.dynamic, t.recv_slot.as_ref()));
+        (d.implicit_dtors.iter()).map(|(t, _)| (t.usr.as_str(), t.dynamic, t.recv_slot.as_deref()));
     calls.chain(dtors)
 }
 

@@ -137,9 +137,9 @@ pub struct Facts {
     #[serde(default)]
     pub(super) constructors: Vec<(String, String, Vec<String>)>, // constructor, record, forwarded-to methods
     #[serde(default)]
-    pub(super) launchers: BTreeSet<String>,
+    pub(super) launchers: crate::sorted_vec::SortedVec<String>,
     #[serde(default)]
-    pub(super) open_functions: BTreeSet<String>,
+    pub(super) open_functions: crate::sorted_vec::SortedVec<String>,
     /// Whole-record writes, including calls with mutable arguments if their body is unavailable.
     #[serde(default)]
     pub(super) record_writes: Vec<(Owner, String, Option<String>)>,

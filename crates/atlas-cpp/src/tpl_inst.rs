@@ -1,11 +1,12 @@
 //! Concrete class template arguments and the predicates of dependent overloads.
 use crate::parse::{class_of, member_base, member_name, origin, peel_type_param_name};
+use crate::sorted_vec::SortedVec;
 use clang::{Entity, EntityKind as E, EntityVisitResult, Type, TypeKind as K};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Facts(BTreeSet<(String, usize, ConcreteArg)>);
+pub struct Facts(SortedVec<(String, usize, ConcreteArg)>);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 struct ConcreteArg {
