@@ -22,6 +22,7 @@ type Meta = (
     Vec<(String, bool)>,
     u32,
     u32,
+    bool,
 );
 
 /// The next frame of a cache entry, `[u32 raw_len][u32 lz4_len][lz4]`, unpacked.
@@ -38,10 +39,11 @@ fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
     for bucket in fs::read_dir(cache.dir()).unwrap() {
         for entry in fs::read_dir(bucket.unwrap().path()).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
-            let mut data = bytes.strip_prefix(b"AC25").unwrap();
+            let mut data = bytes.strip_prefix(b"AC26").unwrap();
             // the variants first, then the newest one's unit
             let metas: Vec<Meta> = postcard::from_bytes(&frame(&mut data)).unwrap();
-            let tu: atlas_cpp::parse::Tu = postcard::from_bytes(&frame(&mut data)).unwrap();
+            let tu: atlas_cpp::parse::Tu =
+                atlas_cpp::cache::decode_cached_tu(&frame(&mut data)).unwrap();
             let tu = serde_json::to_value(tu).unwrap();
             let unit = tu["file"].as_str().unwrap().to_owned();
             let (_, _, deps, excluded_deps, ..) = &metas[0];

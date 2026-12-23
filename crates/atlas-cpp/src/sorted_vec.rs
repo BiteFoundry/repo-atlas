@@ -1,6 +1,6 @@
 //! Compact sorted, deduplicated vector replacing `BTreeSet` on cache-deserialized `Tu` fields.
 //! Uses `#[serde(transparent)]` so its `postcard` sequence wire layout is byte-identical to
-//! `BTreeSet<T>` (cache FORMAT 25 compatible) while avoiding 280 B `BTreeSet` leaf allocations.
+//! `BTreeSet<T>` (sequence-compatible wire encoding) while avoiding 280 B `BTreeSet` leaf allocations.
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 

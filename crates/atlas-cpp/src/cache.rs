@@ -181,6 +181,12 @@ pub struct Stats {
     pub not_stored: usize,
 }
 
+/// Decodes a FORMAT 26 cached [`Tu`] payload without placeholder restoration (for integration tests).
+#[doc(hidden)]
+pub fn decode_cached_tu(bytes: &[u8]) -> Result<Tu, String> {
+    crate::worker::decode_table(bytes, None).map_err(|e| e.to_string())
+}
+
 /// The first frame of an entry lists these, one per stored result, in the order of the frames
 /// after. Its paths are borrowed (`&str`) from the list when read.
 #[derive(Serialize, Deserialize)]
