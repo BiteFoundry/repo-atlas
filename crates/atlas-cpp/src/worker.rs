@@ -998,9 +998,13 @@ pub(crate) fn run(
         collect_coverage: matches!(&out, Out::InOrder(order) if order.collect_coverage),
         run_size,
         runs,
-        // each loader's result, and two that wait
+        // each loader's result, and two that wait (at least 4 when single-run so j1 does not stall)
         hit_window: if need_tu {
-            (jobs.min(8) + 2).div_ceil(runs)
+            if runs == 1 {
+                (jobs.min(8) + 2).max(4)
+            } else {
+                (jobs.min(8) + 2).div_ceil(runs).max(2)
+            }
         } else {
             usize::MAX
         },

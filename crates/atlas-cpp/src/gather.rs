@@ -191,12 +191,18 @@ fn note_shown(
     (ui, from): (usize, u64),
     to: (usize, u64),
 ) {
-    let bits = before.remove(&(list, ui, from));
+    let bits = if before.is_empty() {
+        None
+    } else {
+        before.remove(&(list, ui, from))
+    };
     if to.0 == ui && bits.is_none() {
         return;
     }
     let all = shown.entry((list, to.0, to.1)).or_default();
-    or_bits(all, &bits.unwrap_or_default());
+    if let Some(bits) = bits {
+        or_bits(all, &bits);
+    }
     if to.0 != ui {
         add_group(all, ui);
     }
@@ -409,23 +415,29 @@ fn keep_new_at<'a, T: 'a>(
 /// Drops the entries of `map`, unit `ui`'s, that repeat the one an earlier unit of the same `group`
 /// keeps ([`SeenEntry`]) and that `stands` for it; `kept` gives an earlier unit's map.
 fn drop_entry_repeats<'a, V: PartialEq + 'a>(
-    map: &mut HashMap<String, V>,
+    map: &mut FxHashMap<String, V>,
     (ui, group): (usize, Option<usize>),
     seen: &mut SeenEntries,
     stands: impl Fn(&str, usize) -> bool,
-    kept: impl Fn(usize) -> Option<&'a HashMap<String, V>>,
+    kept: impl Fn(usize) -> Option<&'a FxHashMap<String, V>>,
     mut placed: impl FnMut(u64, usize),
 ) {
     map.retain(|usr, v| {
         let hash = hash_of(usr);
         let s = seen.entry(hash).or_default();
-        if let Some(&(_, u)) = s.kept.first() {
+        if !s.mixed
+            && let Some(&(_, u)) = s.kept.first()
+        {
             // another function of the same hash is not found there, and counts as mixed
-            s.mixed |= kept(u).and_then(|m| m.get(usr)) != Some(&*v);
+            s.mixed = kept(u).and_then(|m| m.get(usr)) != Some(&*v);
         }
-        let first = (s.kept.iter())
-            .find(|k| k.0 == group && !s.mixed && stands(usr, k.1))
-            .map(|k| k.1);
+        let first = if s.mixed {
+            None
+        } else {
+            (s.kept.iter())
+                .find(|k| k.0 == group && stands(usr, k.1))
+                .map(|k| k.1)
+        };
         if first.is_none() && !s.mixed {
             s.kept.push((group, ui));
         }
@@ -547,7 +559,7 @@ fn give_back_entries<V: Clone>(
     tus: &mut [Tu],
     (list, u): (u8, usize),
     takers: &impl Fn(u8, usize, u64, bool) -> Vec<usize>,
-    of: impl Fn(&mut Tu) -> &mut HashMap<String, V>,
+    of: impl Fn(&mut Tu) -> &mut FxHashMap<String, V>,
 ) {
     let mut given = Vec::new();
     for (usr, v) in of(&mut tus[u]).iter() {

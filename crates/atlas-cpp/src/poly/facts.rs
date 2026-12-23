@@ -1,7 +1,7 @@
 use crate::sorted_vec::SortedVec;
+use atlas_model::fx::FxHashMap;
 use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Slot {
@@ -76,23 +76,23 @@ pub struct Facts {
     pub(crate) flows: Vec<Flow>,
     #[serde(default)]
     // Empty owner denotes a namespace-scope initializer in this TU.
-    pub(crate) makers: HashMap<String, SortedVec<String>>,
+    pub(crate) makers: FxHashMap<String, SortedVec<String>>,
     #[serde(default)]
     // Functions called by namespace-scope initializers or constructor attributes in this TU.
     pub(crate) init_calls: SortedVec<String>,
     #[serde(default)]
-    pub(crate) contains: HashMap<String, SortedVec<String>>,
+    pub(crate) contains: FxHashMap<String, SortedVec<String>>,
     #[serde(default)]
-    pub(crate) bindings: HashMap<String, Vec<Flow>>,
-    pub(super) bases: HashMap<String, Vec<String>>,
+    pub(crate) bindings: FxHashMap<String, Vec<Flow>>,
+    pub(super) bases: FxHashMap<String, Vec<String>>,
     // Direct bases inherited `virtual`: one shared subobject however many paths reach it.
     #[serde(default)]
-    pub(super) virtual_bases: HashMap<String, Vec<String>>,
+    pub(super) virtual_bases: FxHashMap<String, Vec<String>>,
     #[serde(default)]
-    pub(super) specs: HashMap<String, String>,
+    pub(super) specs: FxHashMap<String, String>,
     #[serde(default)]
     pub(super) static_locals: SortedVec<String>,
-    pub(crate) methods: HashMap<String, Method>,
+    pub(crate) methods: FxHashMap<String, Method>,
 }
 
 impl Facts {

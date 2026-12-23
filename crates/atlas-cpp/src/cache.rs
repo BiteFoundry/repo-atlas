@@ -49,9 +49,10 @@ const BUILD: &str = "\u{1}B";
 const BUF_KEPT: usize = 4 * 1024 * 1024;
 const BUF_MAX: usize = 16 * 1024 * 1024;
 /// How large a [`Session`]'s buffers may stay between two results, and what is kept of a larger
-/// one: a frame or a list, and a result. As many wait as threads read the cache at once.
-const FRAME_BUF: (usize, usize) = (1024 * 1024, 512 * 1024);
-const RESULT_BUF: (usize, usize) = (4 * 1024 * 1024, 2 * 1024 * 1024);
+/// one: a frame or a list, and a result. Sized so ordinary TUs reuse their buffers without
+/// per-unit mmap/munmap churn; `drop_bufs` releases all of them before assembly.
+const FRAME_BUF: (usize, usize) = (2 * 1024 * 1024, 512 * 1024);
+const RESULT_BUF: (usize, usize) = (12 * 1024 * 1024, 4 * 1024 * 1024);
 
 /// The first 16 bytes of the SHA-256 of a file's content (what `atlas_model::hash::file_hash`
 /// writes in hex).
@@ -1680,7 +1681,7 @@ mod tests {
         let sizes = |b: &mut Bufs| [&b.packed, &b.list, &b.result].map(Vec::capacity);
         s.with_bufs(|b| {
             for buf in [&mut b.packed, &mut b.list, &mut b.result] {
-                sized(buf, 8 << 20);
+                sized(buf, 16 << 20);
             }
         });
         let [packed, list, result] = s.with_bufs(|b| sizes(b));
