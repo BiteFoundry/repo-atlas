@@ -2,7 +2,7 @@ use super::{Format, chart, diff};
 use crate::output_guard::{StagedSet, preflight};
 use anyhow::Context;
 use atlas_common::par;
-use atlas_model::validate::validate_atlas;
+use atlas_model::validate::{read_validated, validate_atlas};
 use atlas_model::{Atlas, CallGraph, Report, json, validate};
 use atlas_pack as pack;
 use serde_json::Value;
@@ -141,21 +141,38 @@ fn open_page(page: &Path, hash: &str, n: u32) -> anyhow::Result<PathBuf> {
     Ok(link)
 }
 
-/// The data in `path` when it passes validation; errors go to stderr.
-pub(super) fn read_checked(path: &Path) -> Result<atlas_model::Atlas, Failure> {
-    let data = read_json(path)?;
-    let report = validate(&data);
-    if !report.ok() {
-        for e in &report.errors {
-            eprintln!("ERROR {}  {}", e.code, e.message);
-        }
-        eprintln!(
-            "데이터 오류 {}건. repo-atlas validate로 확인하세요.",
-            report.errors.len()
-        );
-        return Err(Failure::Data);
+/// The records in `path` and their report, checked while neither the text nor a `Value` of it is
+/// in memory. `None` for a pipe, which can be read only once, and for what [`read_validated`]
+/// leaves to [`validate`].
+fn read_typed(path: &Path) -> Option<(Atlas, Report)> {
+    let len = file_len(path)?;
+    read_validated(&mut std::fs::File::open(path).ok()?, len)
+}
+
+/// Fails when `report` has errors, which go to stderr.
+fn passed(report: &Report) -> Result<(), Failure> {
+    if report.ok() {
+        return Ok(());
     }
-    Ok(atlas_model::Atlas::from_value(data).context("데이터 읽기")?)
+    for e in &report.errors {
+        eprintln!("ERROR {}  {}", e.code, e.message);
+    }
+    eprintln!(
+        "데이터 오류 {}건. repo-atlas validate로 확인하세요.",
+        report.errors.len()
+    );
+    Err(Failure::Data)
+}
+
+/// The data in `path` when it passes validation; errors go to stderr.
+pub(super) fn read_checked(path: &Path) -> Result<Atlas, Failure> {
+    if let Some((atlas, report)) = read_typed(path) {
+        passed(&report)?;
+        return Ok(atlas);
+    }
+    let data = read_json(path)?;
+    passed(&validate(&data))?;
+    Ok(Atlas::from_value(data).context("데이터 읽기")?)
 }
 
 /// The text report, line for line what the Node validator printed before it was retired.
@@ -297,8 +314,10 @@ pub(super) fn run_validate(
     format: Format,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
-    let data = read_json(file)?;
-    let report = validate(&data);
+    let report = match read_typed(file) {
+        Some((_, report)) => report,
+        None => validate(&read_json(file)?),
+    };
     let text = match format {
         Format::Text => text_report(&report),
         Format::Json => json_pretty(&report) + "\n",
@@ -423,16 +442,7 @@ fn checked_pack(
     for w in &report.warnings {
         writeln!(stdout, "WARN  {}  {}", w.code, w.message).context("출력 실패")?;
     }
-    if !report.ok() {
-        for e in &report.errors {
-            eprintln!("ERROR {}  {}", e.code, e.message);
-        }
-        eprintln!(
-            "데이터 오류 {}건. repo-atlas validate로 확인하세요.",
-            report.errors.len()
-        );
-        return Err(Failure::Data);
-    }
+    passed(&report)?;
     Ok(prepared)
 }
 

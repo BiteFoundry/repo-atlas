@@ -6,6 +6,7 @@
 
 mod chart;
 mod fields;
+mod file;
 mod refs;
 mod replay;
 mod typed;
@@ -14,6 +15,7 @@ mod typed_tests;
 mod unreached;
 mod walk;
 
+pub use file::read_validated;
 pub use typed::validate_atlas;
 
 use crate::fx::FxHashMap;
