@@ -46,9 +46,9 @@ fn control(args: &[String]) {
         exit(2);
     }
     let status = real().args(args).status().unwrap();
-    if mode == "partial" && args[0] == "update" && args[1] != "--help" {
+    if let Some(state) = mode.strip_prefix("update-") && args[0] == "update" && args[1] != "--help" {
         let at = args.iter().position(|a| a == "--report").unwrap();
-        let report = read(&args[at + 1]).replace("\"ok\"", "\"skipped\"");
+        let report = read(&args[at + 1]).replace("\"ok\"", &format!("\"{state}\""));
         fs::write(&args[at + 1], report).unwrap();
     }
     exit(status.code().unwrap());
@@ -618,7 +618,7 @@ fn t1c_index_cmd_writes_the_shared_cache_under_bwrap() {
 #[test]
 fn t1c_full_reindex_can_be_turned_off() {
     let mut p = Project::new();
-    p.env.push(("CONTROL", "partial".into()));
+    p.env.push(("CONTROL", "update-skipped".into()));
     success(p.cmd("run", &[]));
     assert_eq!(p.log()[1]["outcome"], "commit");
     assert_eq!(p.control("build").len(), 2);
@@ -633,6 +633,192 @@ fn t1c_full_reindex_can_be_turned_off() {
         "{reason}"
     );
     assert_eq!(p.control("build").len(), 1);
+}
+
+#[test]
+fn v060_a_coverage_regression_is_rejected_without_a_full_index() {
+    let mut p = Project::new();
+    for state in ["failed", "error"] {
+        p.env = vec![("CONTROL", format!("update-{state}"))];
+        success(p.cmd("run", &[]));
+        let row = &p.log()[1];
+        assert_eq!(row["outcome"], "reject");
+        let reason = row["reason"].as_str().unwrap();
+        assert!(reason.contains("coverage regression"), "{reason}");
+        assert_eq!(p.control("build").len(), 1);
+        p.reset();
+    }
+    // an error that S0 has too does not count against a candidate elsewhere
+    p.env.clear();
+    let other = p.dir.join("src/product/core/other.cc");
+    fs::write(&other, format!("#include \"no_such.h\"\n{}", read(&other))).unwrap();
+    success(p.cmd("run", &["--include-prefix", "core/a.cc"]));
+    let coverage = value(p.private().join("snapshots/s0/coverage.json"));
+    assert_eq!(coverage["unitCoverage"][1]["status"], "error", "{coverage}");
+    assert_eq!(p.log()[1]["outcome"], "commit", "{:?}", p.log());
+    let update = p.control("update");
+    let report = Path::new("s0").join("coverage.json");
+    assert!(
+        update[0].contains("--base-report") && update[0].contains(report.to_str().unwrap()),
+        "{update:?}"
+    );
+}
+
+#[test]
+fn v060_a_0_5_3_atlas_takes_its_units_from_the_report() {
+    let p = Project::indexed();
+    let path = p.dir.join("atlas.json");
+    let mut base = value(&path);
+    let units = base["compileConfig"]["units"].take();
+    base["compileConfig"]
+        .as_object_mut()
+        .unwrap()
+        .remove("units");
+    fs::write(&path, base.to_string()).unwrap();
+    let supplied = ["--baseline-only", "--atlas", "atlas.json", "--atlas-report"];
+    failure(p.cmd("run", &supplied[..3]), "repo-atlas migrate");
+    success(p.cmd("run", &[&supplied[..], &["report.json"]].concat()));
+    let s0 = p.private().join("snapshots/s0");
+    assert_eq!(value(s0.join("base.json"))["compileConfig"]["units"], units);
+    assert!(p.control("build").is_empty());
+
+    p.reset();
+    let mut report = value(p.dir.join("report.json"));
+    report["unitCoverage"][1]["unit"] = json!("core/a.cc");
+    fs::write(p.dir.join("other.json"), report.to_string()).unwrap();
+    failure(
+        p.cmd("run", &[&supplied[..], &["other.json"]].concat()),
+        "S0 compileConfig.units mismatch: missing [\"core/other.cc\"]",
+    );
+    base.as_object_mut().unwrap().remove("snapshot");
+    fs::write(&path, base.to_string()).unwrap();
+    failure(
+        p.cmd("run", &[&supplied[..], &["report.json"]].concat()),
+        "repo-atlas migrate --snapshot-id",
+    );
+}
+
+#[test]
+fn v060_the_agent_sees_the_profile_of_the_round() {
+    let mut p = Project::new();
+    p.env.push(("AGENT", "fail".into()));
+    fs::write(p.dir.join("cpu"), "main;hot0 90\nmain;hot0;sum0 10\n").unwrap();
+    p.set(
+        "profile",
+        &format!("cpu_cmd = [{}]", p.tool("profile cpu {profile_out}")),
+    );
+    success(p.cmd("run", &[]));
+    let slot = p.log()[1]["slot"].as_str().unwrap().to_owned();
+    let host = p.private().join("work-host").join(slot);
+    let prompt = read(host.join("attempt-1/prompt.md"));
+    assert!(prompt.contains("- profile: self 90%"), "{prompt}");
+}
+
+#[test]
+fn v060_prepare_makes_a_copy_that_plan_and_run_accept() {
+    let mut p = Project::new();
+    let sdk = p.dir.join("sdk.h");
+    fs::write(&sdk, "// sdk").unwrap();
+    let linked = super::p4_rsi::link("../../sdk.h", p.dir.join("src/product/sdk.h"), false);
+    let args = ["--out", "copy/ws", "--config-out", "prepared.toml"];
+    let dry = p.cmd(
+        "prepare",
+        &[&args[..], &["--dry-run", "--format", "json"]].concat(),
+    );
+    let plan: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    success(dry);
+    assert_eq!(plan["dryRun"], true);
+    assert_eq!(plan["links"].as_array().unwrap().len(), usize::from(linked));
+    assert!(!p.dir.join("copy").exists() && !p.dir.join("prepared.toml").exists());
+
+    let done = p.cmd("prepare", &args);
+    assert!(text(&done).starts_with("prepared "), "{}", text(&done));
+    success(done);
+    failure(p.cmd("prepare", &args), "already exists");
+    let config = std::mem::replace(&mut p.config, read(p.dir.join("prepared.toml")));
+    let v = p.plan(&["--full", "--check-execution"]);
+    assert_eq!(v["diagnostics"], json!([]), "{v}");
+    success(p.cmd("run", &["--baseline-only"]));
+
+    // a dry run reports what blocks the copy and exits with an error
+    p.config = config;
+    let editable = p.dir.join("src/product/core/linked.h");
+    if super::p4_rsi::link("../../../sdk.h", editable, false) {
+        let out = p.cmd("prepare", &["--out", "other/ws", "--dry-run"]);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("error editable_symlink"));
+        failure(out, "1 errors block the preparation");
+    }
+}
+
+/// Needs bwrap.
+#[test]
+fn v060_plan_checks_commands_inside_the_sandbox_and_redacts_their_paths() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let mut p = Project::new();
+    let tool = |name: &str, script: &str| {
+        let path = p.dir.join("src").join(name);
+        fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    };
+    tool("good.sh", "#!/bin/sh\n");
+    tool("bad.sh", "#!/opt/corp_secret/py\n");
+    let original = slash(&tool("original.sh", "#!/bin/sh\n"));
+    let test = p.tool("test {test_report}");
+    let config = p
+        .config
+        .replace("sandbox = \"custom\"", "sandbox = \"bwrap\"");
+    for (program, code) in [
+        ("{workspace}/good.sh", None),
+        ("/bin/sh", None),
+        (
+            "{workspace}/bad.sh",
+            Some("sandbox_interpreter_unreachable"),
+        ),
+        (
+            "{workspace}/none.sh",
+            Some("sandbox_executable_unreachable"),
+        ),
+        ("corp_secret_tool", Some("sandbox_executable_not_found")),
+        (&original, Some("sandbox_ro_path_protected")),
+    ] {
+        p.config = config.replace(&test, &format!("[\"{program}\"]"));
+        let v = p.plan(&["--check-execution"]);
+        let item = &v["readiness"]["test"];
+        let Some(code) = code else {
+            assert_eq!(item["status"], "pass", "{v}");
+            continue;
+        };
+        assert_eq!(item["code"], code, "{v}");
+        assert!(item["evidence"]["path"].is_string(), "{v}");
+        let diagnostic = &v["diagnostics"][0];
+        assert_eq!(diagnostic["field"], "test", "{v}");
+        assert_eq!(diagnostic["details"]["path"], item["evidence"]["path"]);
+        for format in ["json", "text"] {
+            let args = ["--check-execution", "--redact", "--format", format];
+            let out = text(&p.cmd("plan", &args));
+            assert!(out.contains(code), "{out}");
+            for secret in ["corp_secret", "/opt", &slash(&p.dir)] {
+                assert!(!out.contains(secret), "{secret}: {out}");
+            }
+        }
+    }
+    // the optional commands and the workloads are checked in their own stages
+    p.config = config.clone();
+    p.set("cpp", "gen_cmd = [\"{gen_dir}/made\"]");
+    p.set("execution", "extra_check = [\"{workspace}/good.sh\"]");
+    p.set("profile", "cpu_cmd = [[\"{workspace}/bad.sh\"]]");
+    let v = p.plan(&["--check-execution"]);
+    assert_eq!(v["readiness"]["generate"]["status"], "not_checked", "{v}");
+    assert_eq!(v["readiness"]["extraCheck"]["status"], "pass", "{v}");
+    assert_eq!(v["readiness"]["profile"]["code"], "profile_failed", "{v}");
+    assert_eq!(v["diagnostics"][0]["details"]["stage"], "profile", "{v}");
 }
 
 #[test]

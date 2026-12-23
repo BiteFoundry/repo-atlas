@@ -3,6 +3,7 @@
 //! `repo-atlas update` delta.
 
 use crate::RunArgs;
+use crate::cdb_remap::{Coverage, UnitCoverage};
 use crate::gate::{Bench, COMMAND_LINE_MAX};
 use atlas_engine::{AtlasDelta, DeltaApplyOutcome, TestMatch, apply_delta, build_refs_index};
 use atlas_model::Atlas;
@@ -74,22 +75,71 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
-pub fn control_supports_compile_units(bin: &Path) -> anyhow::Result<bool> {
-    let help = crate::gate::run(Command::new(bin).args(["update", "--help"]))
-        .map_err(anyhow::Error::msg)?;
-    Ok(help.contains("--base-report"))
+pub fn update_help(control_bin: &Path) -> anyhow::Result<String> {
+    crate::gate::run(Command::new(control_bin).args(["update", "--help"]))
+        .map_err(anyhow::Error::msg)
 }
 
-fn has_units(base: &Atlas) -> bool {
-    base.compile_config
-        .as_ref()
-        .is_some_and(|c| !c.units.is_empty())
+pub fn supports_compile_units(update_help: &str) -> bool {
+    update_help.contains("--base-report")
+}
+
+/// Whether `update --base-report` accepts the TUs that failed before. The versions before 0.6.0 have
+/// the option too, but refuse every failed TU.
+pub fn supports_v060_update(update_help: &str) -> bool {
+    update_help.contains("--diagnostics-out")
+}
+
+/// The TUs of the atlas, one for each configuration.
+pub fn base_units(base: &Atlas) -> &[String] {
+    base.compile_config.as_ref().map_or(&[], |c| &c.units)
+}
+
+/// The coverage of an atlas that came without a report: no known error in any configuration.
+pub fn assumed_coverage(base: &Atlas) -> Coverage {
+    let units = base_units(base).iter().map(|unit| UnitCoverage {
+        unit: unit.clone(),
+        status: "ok".into(),
+        includes: vec![],
+    });
+    Coverage {
+        unit_coverage: units.collect(),
+        ..Default::default()
+    }
+}
+
+/// Whether a changed file can be a TU or a header of one, by its extension.
+pub fn is_c_file(file: &str) -> bool {
+    let ext = Path::new(file).extension().unwrap_or_default();
+    let ext = ext.to_ascii_lowercase();
+    matches!(
+        ext.to_str(),
+        Some(
+            "c" | "cc"
+                | "cpp"
+                | "cxx"
+                | "c++"
+                | "m"
+                | "mm"
+                | "h"
+                | "hh"
+                | "hpp"
+                | "hxx"
+                | "inl"
+                | "inc"
+                | "ipp"
+                | "tpp"
+                | "cuh"
+        )
+    )
 }
 
 pub fn check_cpp_base_compat(base: &Atlas, supports_compile_units: bool) -> anyhow::Result<()> {
     if is_cpp(base) {
-        match (supports_compile_units, has_units(base)) {
-            (true, false) => anyhow::bail!("rebuild base atlas with 0.5.4+ or omit --atlas"),
+        match (supports_compile_units, !base_units(base).is_empty()) {
+            (true, false) => anyhow::bail!(
+                "compileConfig.units is missing: add it with repo-atlas migrate, rebuild base atlas with 0.5.4+ or omit --atlas"
+            ),
             (false, true) => anyhow::bail!(
                 "upgrade --control-bin to 0.5.4+ or rebuild base atlas with the matching version"
             ),
@@ -99,13 +149,9 @@ pub fn check_cpp_base_compat(base: &Atlas, supports_compile_units: bool) -> anyh
     Ok(())
 }
 
-pub fn apply_update(
-    base: &Atlas,
-    delta: &str,
-    report: &crate::cdb_remap::Coverage,
-) -> Result<Atlas, String> {
+pub fn apply_update(base: &Atlas, delta: &str, report: &Coverage) -> Result<Atlas, String> {
     let mut head = apply(base, delta)?;
-    if has_units(base) {
+    if !base_units(base).is_empty() {
         let mut units: Vec<_> = report
             .unit_coverage
             .iter()
@@ -121,16 +167,21 @@ pub fn apply_update(
 }
 
 /// The shell command that writes the delta of the worktree (the current folder) against `base`.
+/// `base_report` is the report of the build that made `base`.
 pub fn update(
     base: &Path,
     compile_commands: &Path,
     out: &Path,
     report: &Path,
+    base_report: Option<&Path>,
     no_ir: bool,
 ) -> String {
     let flags = if no_ir { " --no-ir" } else { "" };
+    let base_report = base_report.map_or_else(String::new, |p| {
+        format!(" --base-report \"{}\"", p.display())
+    });
     format!(
-        "repo-atlas update \"{}\" . --compile-commands \"{}\"{flags} --report \"{}\" --out \"{}\"",
+        "repo-atlas update \"{}\" . --compile-commands \"{}\"{flags} --report \"{}\"{base_report} --out \"{}\"",
         base.display(),
         compile_commands.display(),
         report.display(),
@@ -317,6 +368,7 @@ mod tests {
                 &compile_commands(&run),
                 Path::new("delta.json"),
                 Path::new("report"),
+                None,
                 false
             ),
             r#"repo-atlas update "base.json" . --compile-commands "cdb.json" --report "report" --out "delta.json""#
@@ -340,9 +392,10 @@ mod tests {
                 Path::new("db"),
                 Path::new("delta"),
                 Path::new("report"),
+                Some(Path::new("parent")),
                 true
             ),
-            r#"repo-atlas update "base" . --compile-commands "db" --no-ir --report "report" --out "delta""#
+            r#"repo-atlas update "base" . --compile-commands "db" --no-ir --report "report" --base-report "parent" --out "delta""#
         );
     }
 

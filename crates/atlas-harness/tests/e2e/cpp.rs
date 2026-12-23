@@ -169,14 +169,14 @@ fn cpp_struct_mode_builds_with_cmake_falls_back_to_every_ctest_test_and_applies_
         assert_eq!(&call[..6], want);
         assert!(call[6].starts_with(&format!(
             "{}.pending.",
-            case.state("update-report.json").display()
+            case.state("candidate-report.json").display()
         )));
         assert_eq!(call[7], "--out");
         assert!(call[8].starts_with(&format!("{}.pending.", delta_path.display())));
         assert!(!Path::new(call[6]).exists() && !Path::new(call[8]).exists());
     }
     assert_ne!(args[8], args[17]);
-    assert!(delta_path.is_file() && case.state("update-report.json").is_file());
+    assert!(delta_path.is_file() && case.state("candidate-report.json").is_file());
     let calls = fs::read_to_string(case.worktree().join("build/ctest.log")).unwrap();
     assert_eq!(
         calls.lines().collect::<Vec<_>>(),

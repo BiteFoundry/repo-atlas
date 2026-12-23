@@ -76,7 +76,7 @@ fn verify(
     entry: &mut Value,
 ) -> Result<Atlas, (u8, String)> {
     let a = gate.args;
-    gate.stage0().map_err(|e| (0, e))?;
+    let changed = gate.stage0().map_err(|e| (0, e))?;
     let ran_all_tests = gate.stage1(base, &pack.tests).map_err(|e| (1, e))?;
     if let Some(before) = before {
         let bench = gate.stage2(before).map_err(|e| (2, e))?;
@@ -86,7 +86,7 @@ fn verify(
     let strict = a.queue.mode == Mode::Struct;
     let head_file = gate.state.join("head.json");
     let (head, violations) = gate
-        .stage3(base, &head_file, strict, ran_all_tests)
+        .stage3(base, &head_file, &changed, strict, ran_all_tests)
         .map_err(|e| (3, e))?;
     entry["violations"] = json!(violations);
     Ok(head)
@@ -203,10 +203,12 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
             .map(std::path::absolute)
             .transpose()?,
         args: &a,
-        cpp: false,
+        cpp: cpp_language(&a.atlas_cmd),
     };
 
     let base = initial_atlas(&gate, &base_file)?;
+    gate.start_reports(&base, !a.resume && a.atlas.is_none())
+        .map_err(Error::msg)?;
     gate.cpp = cpp::is_cpp(&base);
     let queue = pending_candidates(&a, &base, sidecar.as_ref(), &earlier, &branch)?;
     let committed = run_queue(
@@ -351,6 +353,7 @@ fn run_queue(
                     // the next candidate is read from, and compared with, the atlas of this commit
                     base = head;
                     fs::copy(gate.state.join("head.json"), base_file)?;
+                    gate.promote_report(gate.state)?;
                     committed += 1;
                     true
                 }
@@ -437,6 +440,7 @@ fn save_before(state: &Path, bin: &Path, source_wt: &Path) -> anyhow::Result<()>
 
 pub fn publish(gate: &Gate, head: &Path, after: &Path, source_wt: &Path) -> anyhow::Result<()> {
     fs::copy(head, gate.run_state.join("base.json"))?;
+    gate.promote_report(head.parent().context("missing state folder")?)?;
     save_before(gate.run_state, after, source_wt)?;
     fs::write(gate.run_state.join("base.head"), head_sha(gate)?)?;
     Ok(())
@@ -626,10 +630,12 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
             .map_err(Error::msg)?;
         fs::write(&roles_file, serde_json::to_vec(&roles)?)?;
     }
+    let built = saved.is_none();
     let mut base = match saved {
         Some(base) => base,
         None => gate.snapshot(&base_file).map_err(Error::msg)?,
     };
+    gate.start_reports(&base, built).map_err(Error::msg)?;
     fs::write(marker, sha)?;
     if !a.resume {
         fs::write(root.join("runs/latest-rsi"), &branch)?;
@@ -987,6 +993,7 @@ pub struct StageSeconds {
 pub struct PhaseAOutcome {
     pub ran_all_tests: bool,
     pub after_bin: Option<PathBuf>,
+    pub changed_files: Vec<String>,
     pub changed_loc: usize,
     pub stage_seconds: StageSeconds,
     pub error: Option<(u8, String)>,
@@ -1174,7 +1181,7 @@ impl RsiRound<'_> {
                     beam::verify_owned_detached_worktree(&gate.args.repo, gate.wt)
                         .map_err(|e| e.to_string())?;
                 }
-                gate.changed_paths()?;
+                out.changed_files = gate.changed_paths()?;
                 let limit = cfg
                     .gate
                     .complexity
@@ -1239,8 +1246,13 @@ impl RsiRound<'_> {
             })?;
             timed(&mut t.stage3, 3, || {
                 gate.run_extra_check(a.after_bin.as_deref())?;
-                let (head, violations) =
-                    gate.stage3(base, &gate.state.join("head.json"), false, a.ran_all_tests)?;
+                let (head, violations) = gate.stage3(
+                    base,
+                    &gate.state.join("head.json"),
+                    &a.changed_files,
+                    false,
+                    a.ran_all_tests,
+                )?;
                 out.violations = violations;
                 if let Some(lim) = &cfg.gate.complexity {
                     gate::complexity_gate(base, &head, lim)?;

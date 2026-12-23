@@ -7,6 +7,7 @@
 //! - [`gate`]: the four gates of a change
 //! - [`cpp`]: what the gates and the pack do for a C or C++ repository (`repo.lang` of the atlas)
 //! - [`ratchet`]: the worktree loop that commits or rolls back
+//! - [`prepare`]: a self-contained copy of a workspace for version 2 runs
 //! - [`report`]: a run of the log as Markdown
 #![forbid(unsafe_code)]
 
@@ -116,6 +117,40 @@ enum Cmd {
         /// Replace identifying paths and names in plan output and diagnostics
         #[arg(long)]
         redact: bool,
+    },
+    /// Copy the baseline and what its links reach outside it to a folder for baseline = "prepared".
+    ///
+    /// The source is only read. With --dry-run nothing is written, and the exit code is 1 when the report lists errors.
+    Prepare {
+        repo: PathBuf,
+        /// Version 2 configuration of the source workspace
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        /// New or empty folder for the copy, outside the source
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// File list with hashes for vcs.prepared_manifest (default <OUT>.manifest.json)
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
+        /// Write a configuration that uses the copy
+        #[arg(long, value_name = "PATH")]
+        config_out: Option<PathBuf>,
+        /// Compilation database to remap in place of cpp.compile_commands
+        #[arg(long, value_name = "PATH")]
+        compile_commands: Option<PathBuf>,
+        /// Build report whose external non-system headers are copied too
+        #[arg(long, value_name = "PATH")]
+        report: Option<PathBuf>,
+        /// Copy external files from below this folder only. Repeatable
+        #[arg(long, value_name = "DIR")]
+        allow_external_root: Vec<PathBuf>,
+        #[arg(long, value_enum, default_value = "auto")]
+        vcs: prepare::PrepareVcsArg,
+        /// Report the plan and what blocks it without writing
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, value_enum, default_value = "text")]
+        format: prepare::PrepareFormat,
     },
     /// .atlas-harness/log.jsonl 실행 결과를 Markdown 표로 요약한다
     Report {
@@ -493,6 +528,40 @@ fn main() -> anyhow::Result<()> {
                 external_links_out,
             },
         ),
+        Cmd::Prepare {
+            repo,
+            config,
+            out,
+            manifest,
+            config_out,
+            compile_commands,
+            report,
+            allow_external_root,
+            vcs,
+            dry_run,
+            format,
+        } => {
+            let report = prepare::run(&prepare::PrepareOptions {
+                repo,
+                config,
+                out,
+                manifest,
+                config_out,
+                compile_commands,
+                report,
+                allow_external_root,
+                vcs,
+                dry_run,
+                format,
+            })?;
+            println!("{}", report.render(format)?);
+            anyhow::ensure!(
+                report.errors.is_empty(),
+                "{} errors block the preparation",
+                report.errors.len()
+            );
+            Ok(())
+        }
         Cmd::Report { path, run, format } => report::show(&path, run.as_deref(), format),
     }
 }

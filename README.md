@@ -78,6 +78,10 @@ repo-atlas build . --no-code --out mycpp.json
 
 - `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함
 - `cdb slice <atlas> --command <id|라벨>… --cdb <전체 CDB> --out <부분 CDB>`: 커맨드에서 닿는 함수의 번역 단위만 담은 CDB를 씀. `--depth <N>`은 핸들러에서 N홉까지, `--report <빌드 보고서>`는 닿은 헤더를 포함하는 번역 단위까지, `--include-files <목록 파일>`은 한 줄에 하나씩 적은 파일을 더함. `cdb units <폴더> --compile-commands <CDB>`는 `build`가 고를 번역 단위를 JSON 배열로 출력함
+- `build --diagnostics-out <파일>` / `update --diagnostics-out <파일>`: C/C++의 모든 번역 단위에서 나온 오류를 한 줄에 하나씩 JSON으로 씀. 보고서의 `errors`는 처음 20건만 담음
+- `gate <atlas> --report <보고서> --prev-report <이전 보고서> --max-new-unit-errors 0 --max-new-failed-units 0`: 전부터 있던 C/C++ 오류는 두고, 새로 생긴 오류와 파싱 실패만 종료 코드 1로 막음
+- `migrate --atlas <옛 atlas> --report <그 빌드 보고서> --out <파일>`: 0.5.3 이하 C/C++ 데이터에 `update`와 하네스가 쓰는 `compileConfig.units`를 다시 색인하지 않고 채움. 옵션은 `docs/BUILD-GUIDE.md` 2.8
+- `atlas-harness prepare <폴더> --config <v2.toml> --out <사본>`: 저장소 밖을 가리키는 링크가 있는 소스를 `baseline = "prepared"`로 쓸 수 있는 사본으로 만듦. `docs/P4-RSI-GUIDE.md` 2.1
 - `build --cache-errors`: `#include`를 찾지 못했거나 파싱에 실패한 C/C++ 번역 단위의 결과도 캐시에 두고 다시 씀
 - `build --max-rss <크기>` / `update --max-rss <크기>`: C/C++ 색인의 메모리 소프트 상한(`24G`, `512MiB`, `1.5G`. 단위는 1024의 거듭제곱). Linux에서만 동작하고 다른 OS에서는 경고 후 무시함
 - `build --shard K/N --cache-dir <폴더>`: 번역 단위 중 `i % N == K`인 조각만 파싱해 캐시에 넣고 끝남(`0 <= K < N`). 데이터를 쓰지 않고 검사도 하지 않으며, `--report`를 주면 보고서만 씀. 모든 조각이 같은 `--cache-dir`과 같은 빌드 옵션을 써야 하고, 마지막의 평소 `build --cache-dir <폴더>`가 캐시에서 읽어 데이터를 만듦. `--no-cache`, 히스토리 옵션(`--append`, `--commits`, `--last`), C/C++가 아닌 언어와는 함께 쓸 수 없음

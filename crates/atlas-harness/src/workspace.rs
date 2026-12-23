@@ -2,7 +2,7 @@
 use crate::{
     PlanFormat, RunArgs, agent,
     baseline::{self, BaselineError, Manifest},
-    cdb_remap::{self, CandidateIdentity, Coverage, RemapPaths},
+    cdb_remap::{self, CandidateIdentity, Coverage, CoverageError, RemapPaths},
     config::{self, CmdSpec, ConfigDiagnostic, ConfigV2, OracleV2, Sandbox, VcsArg, WorkloadV2},
     context, cpp, export, gate, load_atlas,
     measure::{self, MeasureTimeMetric, WorkloadBench},
@@ -545,11 +545,52 @@ fn check_execution(
     let skip =
         |reason: &str| json!({"status":"not_checked","reason":reason,"fix":"","evidence":{}});
     let fail = |code: &str, reason: &str, fix: &str, e: Value| json!({"status":"fail","code":code,"reason":reason,"fix":fix,"evidence":e});
-    let cmd = |args: &[String], cwd: Option<&str>, empty: &str| {
+    let protected = protected_context(cfg, path, root);
+    let sandbox = match preflight(cfg, &protected) {
+        Ok(()) => pass(json!({"sandbox":cfg.execution.sandbox})),
+        Err(e) => {
+            let err = e
+                .downcast_ref::<SandboxError>()
+                .expect("typed preflight error");
+            fail(err.code, &err.reason, &err.fix, json!(err))
+        }
+    };
+    // A sandbox that cannot start says nothing about the commands.
+    let preview_root = root.filter(|_| {
+        cfg!(target_os = "linux")
+            && cfg.execution.sandbox == Sandbox::Bwrap
+            && sandbox["status"] == "pass"
+    });
+    let cmd = |stage: Stage, args: &[String], cwd: Option<&str>, empty: &str| {
         let Some(exe) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             return fail(empty, "empty command", "set an executable", json!({}));
         };
-        let evidence = json!({"executable":exe,"argv":args});
+        let mut evidence = json!({"executable":exe,"argv":args});
+        if let Some(root) = preview_root {
+            let inv = preview(cfg, root, stage, exe, cwd);
+            if has_run_time_path(&inv.argv[0])
+                || has_run_time_path(&inv.cwd.to_string_lossy())
+                || !sandbox::preview_cwd_is_dir(&cfg.execution, &inv).unwrap_or(false)
+            {
+                let mut item = skip("executable or working folder resolved at run time");
+                item["evidence"] = evidence;
+                return item;
+            }
+            let exe = Path::new(&inv.argv[0]);
+            return match sandbox::verify_executable_in_sandbox(
+                &cfg.execution,
+                &protected,
+                &inv,
+                exe,
+            ) {
+                Ok(_) => pass(evidence),
+                Err(e) => {
+                    evidence["path"] = json!(e.path);
+                    evidence["stage"] = json!(e.stage);
+                    fail(e.code, &e.reason, &e.fix, evidence)
+                }
+            };
+        }
         // Resolve relative program paths against the same cwd as invoke().
         let relative = Path::new(exe).is_relative() && Path::new(exe).components().count() > 1;
         let cwd = cwd.unwrap_or(&cfg.execution.cwd);
@@ -580,8 +621,9 @@ fn check_execution(
             )
         }
     };
-    let command = |spec: Option<&CmdSpec>| {
+    let command = |stage: Stage, spec: Option<&CmdSpec>| {
         cmd(
+            stage,
             spec.map_or(&[], CmdSpec::argv),
             spec.and_then(CmdSpec::cwd),
             "command_empty",
@@ -613,17 +655,8 @@ fn check_execution(
     } else {
         pass(json!({"snapshotId":v["baseline"]["snapshotId"]}))
     };
-    let sandbox = match preflight(cfg, &protected_context(cfg, path, root)) {
-        Ok(()) => pass(json!({"sandbox":cfg.execution.sandbox})),
-        Err(e) => {
-            let err = e
-                .downcast_ref::<SandboxError>()
-                .expect("typed preflight error");
-            fail(err.code, &err.reason, &err.fix, json!(err))
-        }
-    };
     let cdb = if let Some(spec) = &cfg.cpp.cdb_cmd {
-        cmd(spec.argv(), spec.cwd(), "cdb_cmd_empty")
+        cmd(Stage::Cdb, spec.argv(), spec.cwd(), "cdb_cmd_empty")
     } else if let Some(input) = &cfg.cpp.compile_commands
         && input.is_file()
     {
@@ -656,40 +689,46 @@ fn check_execution(
             json!({"path":cfg.cpp.compile_commands}),
         )
     };
+    let all = |checks: Vec<Value>, code: &str, reason: &str, fix: &str| {
+        if checks.iter().any(|c| c["status"] == "fail") {
+            fail(code, reason, fix, json!({"checks":checks}))
+        } else {
+            pass(json!({"checks":checks}))
+        }
+    };
     let mut checks = vec![];
     if !cfg.workloads.is_empty() {
         checks.push(match &cfg.execution.benchmark {
-            Some(spec) => command(Some(spec)),
-            None => cmd(&["hyperfine".into()], None, "command_empty"),
+            Some(spec) => command(Stage::Measure, Some(spec)),
+            None => cmd(Stage::Measure, &["hyperfine".into()], None, "command_empty"),
         });
     }
     for w in &cfg.workloads {
         checks.push(cmd(
+            Stage::Measure,
             &measure::parse_direct_cmd(&w.cmd).unwrap_or_default(),
             w.cwd.as_deref(),
             "invalid_workload",
         ));
         if w.oracle == OracleV2::Custom {
-            checks.push(command(w.comparator.as_ref()));
+            checks.push(command(Stage::Compare, w.comparator.as_ref()));
             if let Some(spec) = &w.comparator_version_cmd {
-                checks.push(command(Some(spec)));
+                checks.push(command(Stage::Compare, Some(spec)));
             }
         }
     }
     let workload = if checks.is_empty() {
         skip("no workloads")
-    } else if checks.iter().any(|c| c["status"] == "fail") {
-        fail(
+    } else {
+        all(
+            checks,
             "workload_failed",
             "workload command unavailable",
             "check workload, benchmark and comparator commands",
-            json!({"checks":checks}),
         )
-    } else {
-        pass(json!({"checks":checks}))
     };
     let mut readiness = json!({"mapping":mapping,"baseline":baseline,"snapshotCompatibility":skip("requires a base atlas"),
-        "sandbox":sandbox,"cdb":cdb,"build":command(cfg.execution.build.as_ref()),"test":command(cfg.execution.test.as_ref()),
+        "sandbox":sandbox,"cdb":cdb,"build":command(Stage::Build, cfg.execution.build.as_ref()),"test":command(Stage::Test, cfg.execution.test.as_ref()),
         "workload":workload,"agent":skip("agent selected at run time")});
     let mut stages = vec![
         "preflight",
@@ -703,8 +742,24 @@ fn check_execution(
         "compare",
     ];
     if cfg.cpp.index_cmd.is_some() {
-        readiness["index"] = command(cfg.cpp.index_cmd.as_ref());
+        readiness["index"] = command(Stage::Index, cfg.cpp.index_cmd.as_ref());
         stages.insert(4, "index");
+    }
+    if cfg.cpp.gen_cmd.is_some() {
+        readiness["generate"] = command(Stage::Generate, cfg.cpp.gen_cmd.as_ref());
+    }
+    if cfg.execution.extra_check.is_some() {
+        readiness["extraCheck"] = command(Stage::Test, cfg.execution.extra_check.as_ref());
+    }
+    let profile = cfg.profile.cpu_cmd.iter().chain(&cfg.profile.mem_cmd);
+    let profile: Vec<_> = profile.map(|c| command(Stage::Profile, Some(c))).collect();
+    if !profile.is_empty() {
+        readiness["profile"] = all(
+            profile,
+            "profile_failed",
+            "profile command unavailable",
+            "check profile.cpu_cmd and profile.mem_cmd",
+        );
     }
     if errors.is_empty()
         && v["diagnostics"][0].is_null()
@@ -714,17 +769,45 @@ fn check_execution(
             .iter()
             .find(|(_, i)| i["status"] == "fail")
     {
+        let checks = item["evidence"]["checks"].as_array();
+        let failed = checks.and_then(|c| c.iter().find(|c| c["status"] == "fail"));
+        // Only a SandboxError names a stage.
+        let details = failed.unwrap_or(item)["evidence"].clone();
         errors.push(ConfigDiagnostic {
             field: field.clone(),
             code: item["code"].as_str().map(str::to_owned),
             reason: item["reason"].as_str().map(str::to_owned),
             fix: item["fix"].as_str().unwrap_or_default().into(),
-            details: None,
+            details: details["stage"].is_string().then_some(details),
         });
     }
     v["readiness"] = readiness;
     v["budgetScope"] = json!({"commandTimeoutSeconds":cfg.execution.command_timeout_seconds,"maxWallSeconds":cfg.rsi.max_wall_seconds,
         "commandTimeoutAppliesTo":stages});
+}
+
+/// A command as a bwrap stage would start it. The source is mounted where a slot has it, so that a path
+/// into the original fails here too.
+fn preview(cfg: &ConfigV2, root: &Path, stage: Stage, exe: &str, cwd: Option<&str>) -> Invocation {
+    let state = &cfg.workspace.state_root;
+    let state = config::normalized(state).unwrap_or_else(|_| state.clone());
+    let src = state.join("plan/src");
+    let vars = Vars::from([("workspace", src.clone())]);
+    let mut inv = Invocation {
+        cwd: src.join(render(cwd.unwrap_or(&cfg.execution.cwd), &vars)),
+        argv: vec![render(exe, &vars)],
+        env: Default::default(),
+        stage,
+        mounts: vec![],
+        stdin: vec![],
+    };
+    bind(&mut inv, root, &src, false);
+    inv
+}
+
+/// Whether `invoke` or the measurement fills in part of the path.
+fn has_run_time_path(path: &str) -> bool {
+    path.split('{').skip(1).any(|s| s.contains('}'))
 }
 
 fn export_links(
@@ -1561,15 +1644,22 @@ fn invoke(fs: &FsWorkspace, stage: Stage, cmd: &CmdSpec, v: &Vars) -> Result<Inv
     if let Some(prog) = inv.argv.first().map(PathBuf::from)
         && prog.is_absolute()
         && prog.is_file()
-        && !inv.mounts.iter().any(|m| prog.starts_with(&m.target))
         // The caller mounts the measured binaries itself.
         && !v.values().any(|p| *p == prog)
     {
         // Only bwrap mounts it.
-        if cfg.execution.sandbox == Sandbox::Bwrap {
-            check_exposed(cfg, &fs.protected(), &inv.stage, "executable", &prog)?;
+        let bwrap = cfg.execution.sandbox == Sandbox::Bwrap;
+        let needed = if bwrap && cfg!(target_os = "linux") {
+            sandbox::needs_auto_bind(&cfg.execution, &inv, &prog)?
+        } else {
+            !inv.mounts.iter().any(|m| prog.starts_with(&m.target))
+        };
+        if needed {
+            if bwrap {
+                check_exposed(cfg, &fs.protected(), &inv.stage, "executable", &prog)?;
+            }
+            bind(&mut inv, &prog, &prog, false);
         }
-        bind(&mut inv, &prog, &prog, false);
     }
     Ok(inv)
 }
@@ -1579,17 +1669,20 @@ fn execute(fs: &FsWorkspace, inv: &Invocation) -> Result<RunOutput> {
     Ok(out)
 }
 fn check_exit(stage: &Stage, out: &RunOutput) -> Result<()> {
-    ensure!(!out.timed_out, "{stage:?} timed out");
-    ensure!(
-        out.exit_code == Some(0),
-        "{stage:?} failed {:?}: {}",
-        out.exit_code,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let tail = || sandbox::format_output_tail(out);
+    ensure!(!out.timed_out, "{stage:?} timed out ({})", tail());
+    ensure!(out.exit_code == Some(0), "{stage:?} failed ({})", tail());
     Ok(())
 }
-fn base_units(base: &atlas_model::Atlas) -> &[String] {
-    base.compile_config.as_ref().map_or(&[], |c| &c.units)
+/// Fails with `what` and the output of the command that left no regular file at `path`.
+fn check_file(what: &str, path: &Path, out: &RunOutput) -> Result<()> {
+    ensure!(
+        path.symlink_metadata().is_ok_and(|m| m.is_file()),
+        "{what} {} ({})",
+        path.display(),
+        sandbox::format_output_tail(out)
+    );
+    Ok(())
 }
 impl FsWorkspace {
     fn generate(&self, s: &Slot) -> Result<String> {
@@ -1647,7 +1740,7 @@ impl FsWorkspace {
             bin.starts_with(&v["build_dir"]) && !bin.try_exists()?,
             "release_bin must be fresh under build_dir"
         );
-        execute(
+        let out = execute(
             self,
             &invoke(
                 self,
@@ -1656,12 +1749,13 @@ impl FsWorkspace {
                 &v,
             )?,
         )?;
+        check_file("invalid release_bin", &bin, &out)?;
         ensure!(
-            bin.symlink_metadata()?.is_file()
-                && bin
-                    .canonicalize()?
-                    .starts_with(v["build_dir"].canonicalize()?),
-            "invalid release_bin"
+            bin.canonicalize()?
+                .starts_with(v["build_dir"].canonicalize()?),
+            "invalid release_bin {} ({})",
+            bin.display(),
+            sandbox::format_output_tail(&out)
         );
         fs::copy(bin, s.bin())?;
         permissions(&s.bin(), 0o555)
@@ -1693,7 +1787,7 @@ impl FsWorkspace {
         if cpp::is_cpp(base) {
             cpp::check_cpp_base_compat(
                 base,
-                cpp::control_supports_compile_units(&self.control())?,
+                cpp::supports_compile_units(&cpp::update_help(&self.control())?),
             )?;
         }
         Ok(())
@@ -1730,6 +1824,12 @@ impl FsWorkspace {
             None if s0_cache.is_dir() => s0_cache,
             None => s.host.join("atlas-cache"),
         };
+        let mut base_report = None;
+        if let Some(base) = parent
+            && cpp::supports_v060_update(&cpp::update_help(&self.control())?)
+        {
+            base_report = Some(base.join("coverage.json"));
+        }
         let command = || {
             let mut c = self.control_cmd();
             let src = s.src().join(&self.config.workspace.source_subdir);
@@ -1739,6 +1839,9 @@ impl FsWorkspace {
                     .arg(src)
                     .arg("--changed-files-json")
                     .arg(s.attempt().join("changed-files.json"));
+                if let Some(report) = &base_report {
+                    c.arg("--base-report").arg(report);
+                }
             } else {
                 c.arg("build")
                     .arg(src)
@@ -1831,33 +1934,38 @@ impl FsWorkspace {
             fs::create_dir_all(&dir)?;
             bind(&mut inv, &dir, &dir, true);
         }
-        execute(self, &inv)?;
-        let regular = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_file());
-        ensure!(
-            regular(out),
-            "cpp.index_cmd did not write {}",
-            out.display()
-        );
+        let ran = execute(self, &inv)?;
+        check_file("cpp.index_cmd did not write", out, &ran)?;
         let has_report = report.symlink_metadata().is_ok();
-        ensure!(
-            !has_report || regular(report),
-            "cpp.index_cmd report {} is not a regular file",
-            report.display()
-        );
-        let base = load_atlas(out)?;
+        if has_report {
+            check_file("cpp.index_cmd report is not a regular file", report, &ran)?;
+        }
+        let mut base = load_atlas(out)?;
         self.check_base(&base)?;
-        let cov = self.adopt(s, m, &base, has_report.then_some(report))?;
+        let cov = self.adopt(s, m, &mut base, has_report.then_some(report))?;
         Ok((base, cov))
     }
-    /// Check that an atlas made outside this run describes S0. Returns its coverage.
+    /// Check that an atlas made outside this run describes S0. Returns its coverage. The report fills
+    /// in the compileConfig.units that an atlas from 0.5.3 lacks.
     fn adopt(
         &self,
         s: &Slot,
         m: &Manifest,
-        base: &atlas_model::Atlas,
+        base: &mut atlas_model::Atlas,
         report: Option<&Path>,
     ) -> Result<Coverage> {
         check_snapshot(base, m)?;
+        let mut legacy = None;
+        if cpp::is_cpp(base)
+            && cpp::base_units(base).is_empty()
+            && let Some(path) = report
+        {
+            let (coverage, mut units) = cdb_remap::load_full_report_legacy(path, base)?;
+            units.sort();
+            base.compile_config.get_or_insert_default().units = units;
+            legacy = Some(coverage);
+        }
+        let base = &*base;
         if cpp::is_cpp(base) {
             let mut c = self.control_cmd();
             c.args(["cdb", "units"])
@@ -1875,7 +1983,7 @@ impl FsWorkspace {
             for unit in &units {
                 *counts.entry(unit).or_default() += 1;
             }
-            for unit in base_units(base) {
+            for unit in cpp::base_units(base) {
                 *counts.entry(unit).or_default() -= 1;
             }
             let sample = |sign: i64| -> Vec<&str> {
@@ -1900,21 +2008,11 @@ impl FsWorkspace {
                 );
             }
         }
-        if let Some(path) = report {
-            return cdb_remap::load_full_report(path, base);
+        match (legacy, report) {
+            (Some(coverage), _) => Ok(coverage),
+            (None, Some(path)) => cdb_remap::load_full_report(path, base),
+            (None, None) => Ok(cpp::assumed_coverage(base)),
         }
-        let units: std::collections::BTreeSet<_> = base_units(base).iter().cloned().collect();
-        Ok(Coverage {
-            unit_coverage: units
-                .into_iter()
-                .map(|unit| cdb_remap::UnitCoverage {
-                    unit,
-                    status: "ok".into(),
-                    includes: vec![],
-                })
-                .collect(),
-            ..Default::default()
-        })
     }
 }
 fn check_snapshot(base: &atlas_model::Atlas, m: &Manifest) -> Result<()> {
@@ -1922,7 +2020,8 @@ fn check_snapshot(base: &atlas_model::Atlas, m: &Manifest) -> Result<()> {
         base.snapshot
             .as_ref()
             .is_some_and(|v| v.id == m.snapshot_id),
-        "S0 snapshot.id mismatch"
+        "S0 snapshot.id mismatch: name this S0 with repo-atlas migrate --snapshot-id {} or omit --atlas",
+        m.snapshot_id
     );
     Ok(())
 }
@@ -2017,7 +2116,7 @@ impl Bench<'_> {
             let bytes = if w.oracle == OracleV2::StdoutEqual {
                 result.stdout
             } else {
-                ensure!(out.symlink_metadata()?.is_file(), "invalid oracle output");
+                check_file("invalid oracle output", out, &result)?;
                 fs::read(out)?
             };
             if metric.is_none() {
@@ -2194,8 +2293,8 @@ impl FsWorkspace {
                 tree_hash(&self.private().join("baseline"))?,
             ),
         ]);
-        let mut validator = |key: String, cmd: &CmdSpec| -> Result<()> {
-            let inv = invoke(self, Stage::Compare, cmd, &v)?;
+        let mut validator = |key: String, stage: Stage, cmd: &CmdSpec| -> Result<()> {
+            let inv = invoke(self, stage, cmd, &v)?;
             let exe = Path::new(inv.argv.first().context("empty validator")?);
             let file = inv.cwd.join(exe);
             let file = if file.is_file() {
@@ -2211,10 +2310,15 @@ impl FsWorkspace {
             hashes.insert(key, digest(&file)?);
             Ok(())
         };
-        validator("test".into(), cfg.execution.test.as_ref().unwrap())?;
+        validator(
+            "test".into(),
+            Stage::Test,
+            cfg.execution.test.as_ref().unwrap(),
+        )?;
         if !cfg.workloads.is_empty() {
             validator(
                 "benchmark".into(),
+                Stage::Measure,
                 cfg.execution
                     .benchmark
                     .as_ref()
@@ -2225,6 +2329,7 @@ impl FsWorkspace {
             if w.oracle == OracleV2::Custom {
                 validator(
                     format!("comparator.{}", w.name),
+                    Stage::Compare,
                     w.comparator.as_ref().unwrap(),
                 )?;
             }
@@ -2351,15 +2456,19 @@ impl FsWorkspace {
                 let start = Instant::now();
                 let result = $work;
                 summary["durationsMs"][$name] = json!(start.elapsed().as_millis());
-                if result.is_err() {
+                if let Err(err) = &result {
                     summary["failedPhase"] = json!($name);
+                    summary["failedDetail"] = json!(format!("{err:#}"));
                     save(&summary_file, &summary)?;
                 }
                 result?
             }};
         }
         let supplied = a.atlas.as_deref().map(load_atlas).transpose()?;
-        if let Some(base) = &supplied {
+        // `adopt` takes missing units from the report.
+        if let Some(base) = &supplied
+            && !(cpp::base_units(base).is_empty() && self.supplied_report(a).is_some())
+        {
             self.check_base(base)?;
         }
         let m = timed!(
@@ -2379,9 +2488,12 @@ impl FsWorkspace {
         s.init()?;
         timed!("generate_cdb", self.generate(&s));
         let source;
-        let (base, cov) = if let Some(base) = supplied {
+        let (base, cov) = if let Some(mut base) = supplied {
             source = "supplied";
-            let cov = timed!("index", self.adopt(&s, &m, &base, self.supplied_report(a)));
+            let cov = timed!(
+                "index",
+                self.adopt(&s, &m, &mut base, self.supplied_report(a))
+            );
             summary["durationsMs"]["index"] = json!(0);
             summary["indexSkipped"] = json!(true);
             (base, cov)
@@ -2628,11 +2740,19 @@ impl Round<'_> {
         let src = s.work.join("src");
         let parent = self.fs.snapshot(self.parent);
         let base = load_atlas(&parent.join("base.json"))?;
+        let mut queue = self.args.queue.clone();
+        let profile = self
+            .fs
+            .private()
+            .join(format!("metrics-{}.json", self.round));
+        if profile.is_file() {
+            queue.metrics = Some(profile);
+        }
         let pack = context::pack(
             &base,
             &parent.join("src").join(&cfg.workspace.source_subdir),
             c,
-            None,
+            queue.sidecar()?.as_ref(),
         )?;
         let mut prompt = format!(
             "Optimize {:?} in {} {}:{} (analysis root {}). Preserve behavior, calls and tests. Edit existing writable files only. Arm {}.\n{}",
@@ -2816,20 +2936,25 @@ impl Round<'_> {
         save(&host.join("changed-files.json"), &frozen.changed_files)?;
         self.clock.check(self.fs)?;
         let base = load_atlas(&p.join("base.json"))?;
+        let s0 = load(&self.fs.s0().work.join("coverage.json"))?;
         let parent = load(&p.join("coverage.json"))?;
-        let check = |cov: &Coverage| cdb_remap::check_coverage(&parent, cov, &frozen.changed_files);
+        let check =
+            |cov: &Coverage| cdb_remap::check_coverage_v2(&s0, &parent, cov, &frozen.changed_files);
         let (delta, mut cov) = self.fs.index(s, &id.candidate_id, Some(&p), false)?;
-        let mut head = if let Err(e) = check(&cov) {
-            ensure!(
-                self.fs.config.cpp.allow_full_reindex,
-                "incomplete update coverage (cpp.allow_full_reindex = false): {e:#}"
-            );
-            let full = self.fs.index(s, &id.candidate_id, None, false)?;
-            cov = full.1;
-            check(&cov)?;
-            load_atlas(&full.0)?
-        } else {
-            cpp::apply_update(&base, &crate::read(&delta)?, &cov).map_err(Error::msg)?
+        let mut head = match check(&cov) {
+            Ok(()) => cpp::apply_update(&base, &crate::read(&delta)?, &cov).map_err(Error::msg)?,
+            // The same sources fail the same way in a full index.
+            Err(e @ CoverageError::Regression(_)) => return Err(e.into()),
+            Err(e) => {
+                ensure!(
+                    self.fs.config.cpp.allow_full_reindex,
+                    "incomplete update coverage (cpp.allow_full_reindex = false): {e}"
+                );
+                let full = self.fs.index(s, &id.candidate_id, None, false)?;
+                cov = full.1;
+                check(&cov)?;
+                load_atlas(&full.0)?
+            }
         };
         head.snapshot = Some(atlas_model::schema::SnapshotMeta {
             id: id.candidate_id.clone(),
@@ -3042,8 +3167,8 @@ impl FsWorkspace {
                 let raw = s.reports().join(format!("profile-{i}.json"));
                 v.insert("out", raw.clone());
                 v.insert("profile_out", raw.clone());
-                execute(self, &invoke(self, Stage::Profile, cmd, &v)?)?;
-                ensure!(raw.symlink_metadata()?.is_file(), "invalid profile");
+                let ran = execute(self, &invoke(self, Stage::Profile, cmd, &v)?)?;
+                check_file("invalid profile", &raw, &ran)?;
                 ingest.arg("--input").arg(raw);
             }
             for prefix in &profile.strip_prefix {
@@ -3595,6 +3720,8 @@ mod tests {
         for (dir, ok) in [(&tools, true), (&ws.original_root, false)] {
             let prog = dir.join("run.sh");
             fs::write(&prog, "")?;
+            #[cfg(unix)]
+            permissions(&prog, 0o755)?;
             let cmd = CmdSpec::Args(vec![string(&prog)]);
             match invoke(&ws, Stage::Test, &cmd, &v) {
                 Ok(inv) => {
@@ -3605,6 +3732,12 @@ mod tests {
                     assert!(!ok && e.protected_rule == Some("original"), "{e}");
                 }
             }
+        }
+        if cfg!(target_os = "linux") {
+            // The system folders are mounted already, and a second bind fails on a link.
+            let cmd = CmdSpec::Args(vec!["/bin/sh".into()]);
+            let inv = invoke(&ws, Stage::Test, &cmd, &v)?;
+            assert!(inv.mounts.iter().all(|m| m.target != Path::new("/bin/sh")));
         }
         remove_tree(&ws.run_dir)
     }

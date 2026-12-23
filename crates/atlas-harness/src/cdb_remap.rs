@@ -522,7 +522,6 @@ pub fn load_full_report(path: &Path, base: &atlas_model::Atlas) -> Result<Covera
 
 /// `load_full_report` for an atlas that may predate `compileConfig.units`. Also returns the report's
 /// units, one per configuration, for the caller to compare and store.
-#[allow(dead_code)] // Wave 2 calls it when it adopts a 0.5.3 atlas.
 pub fn load_full_report_legacy(
     path: &Path,
     base: &atlas_model::Atlas,
@@ -551,7 +550,6 @@ fn is_header(file: &str) -> bool {
 
 /// Why a candidate's coverage is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Wave 2 switches the callers of check_coverage.
 pub enum CoverageError {
     /// A TU got worse, or a changed one failed. Indexing again cannot help.
     Regression(String),
@@ -614,7 +612,6 @@ impl<'a> StatusCounts<'a> {
 
 /// Accepts the errors and failures that both `s0` and `parent` have, unless the change affects the
 /// failed TU. A regression is reported before a gap.
-#[allow(dead_code)] // Wave 2 switches the callers of check_coverage.
 pub fn check_coverage_v2(
     s0: &Coverage,
     parent: &Coverage,
@@ -684,55 +681,6 @@ pub fn check_coverage_v2(
     } else {
         Err(CoverageError::Incomplete(gaps.join(", ")))
     }
-}
-
-pub fn check_coverage(
-    parent: &Coverage,
-    candidate: &Coverage,
-    changed_files: &[String],
-) -> Result<()> {
-    ensure!(
-        candidate.failed_units.is_empty(),
-        "failed TUs: {:?}",
-        candidate.failed_units
-    );
-    let changed: BTreeSet<_> = changed_files.iter().collect();
-    let mut expected = BTreeSet::new();
-    let mut included = BTreeSet::new();
-    for u in parent.unit_coverage.iter().chain(&candidate.unit_coverage) {
-        if changed.contains(&u.unit) {
-            expected.insert(&u.unit);
-        }
-        for h in u.includes.iter().filter(|h| changed.contains(h)) {
-            expected.insert(&u.unit);
-            included.insert(h);
-        }
-    }
-    for file in changed {
-        if is_header(file) {
-            ensure!(
-                included.contains(file) || expected.contains(file),
-                "no affected TU for header {file}"
-            );
-        } else {
-            expected.insert(file);
-        }
-    }
-    let ok: BTreeSet<_> = candidate
-        .unit_coverage
-        .iter()
-        .filter(|u| u.status == "ok")
-        .map(|u| &u.unit)
-        .collect();
-    let missing: Vec<_> = expected
-        .into_iter()
-        .filter(|u| candidate.skipped_unit_files.contains(u) || !ok.contains(u))
-        .collect();
-    ensure!(
-        missing.is_empty(),
-        "missing, skipped or failed TUs: {missing:?}"
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1031,12 +979,12 @@ mod tests {
         };
         let parent = coverage("old.cc");
         let mut next = coverage("new.cc");
-        let check = |c: &Coverage| check_coverage(&parent, c, &["api.h".into()]);
+        let check = |c: &Coverage| check_coverage_v2(&parent, &parent, c, &["api.h".into()]);
         assert!(check(&next).unwrap_err().to_string().contains("old.cc"));
         next.unit_coverage.push(unit("old.cc"));
         check(&next)?;
         for file in ["missing.cc", "unused.h"] {
-            assert!(check_coverage(&parent, &next, &[file.into()]).is_err());
+            assert!(check_coverage_v2(&parent, &parent, &next, &[file.into()]).is_err());
         }
         next.failed_units.push("another.cc".into());
         assert!(check(&next).is_err());

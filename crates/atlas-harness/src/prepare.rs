@@ -3,7 +3,6 @@
 //! Copies the baseline of a client to a directory that `vcs.baseline = "prepared"` accepts. What a link
 //! reaches outside the declared inputs is copied below one external input folder, and the link points
 //! straight at the copy.
-#![allow(dead_code)] // Wave 2 adds the command that calls `run`.
 
 use crate::{
     baseline::{self, PrepareScan},

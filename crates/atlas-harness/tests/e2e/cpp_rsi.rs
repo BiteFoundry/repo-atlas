@@ -18,7 +18,7 @@ fn main() {
         "agent" => {
             let task = io::read_to_string(io::stdin()).unwrap();
             assert!(task.contains("Avoid C/C++ undefined behavior") && task.contains("header/ABI"));
-            let file = if task.contains("macro:type:c:@S@Left") {"left.cpp"} else {"right.cpp"};
+            let file = if task.contains("Optimize `macro:type:c:@S@Left`") {"left.cpp"} else {"right.cpp"};
             fs::write(file, fs::read_to_string(file).unwrap().replace(" + 0", "")).unwrap();
         }
         "oracle" => {
@@ -53,7 +53,7 @@ fn main() {
                     eprintln!("probe failed");
                     std::process::exit(9);
                 }
-                if side.join("modern").exists() { println!("--base-report"); }
+                if side.join("modern").exists() { println!("--base-report --diagnostics-out"); }
                 return;
             }
             let update = a[1] == "update";
@@ -63,9 +63,12 @@ fn main() {
                 wt.join("build/compile_commands.json")
             };
             assert!(db.is_file(), "{db:?}");
+            let report = a.iter().position(|x|x=="--report").unwrap();
+            fs::copy(side.join(if update {"update-report.json"} else {"build-report.json"}), &a[report+1]).unwrap();
             if update {
-                let report = a.iter().position(|x|x=="--report").unwrap();
-                fs::write(&a[report+1],r#"{"unitCoverage":[{"unit":"left.cpp","status":"ok","includes":[]},{"unit":"right.cpp","status":"ok","includes":[]}]}"#).unwrap();
+                let base_report = a.iter().position(|x|x=="--base-report");
+                assert_eq!(base_report.is_some(), side.join("modern").exists());
+                assert!(base_report.is_none_or(|i| a[i+1].ends_with("parent-report.json") && Path::new(&a[i+1]).is_file()));
                 assert_eq!(a[3..5], [".","--compile-commands"]);
                 assert_eq!(Path::new(&a[5]), db);
                 assert_eq!(a[6]=="--no-ir",side.join("no-ir").exists());
@@ -149,6 +152,17 @@ fn success(out: Output) {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// What the mock reports for the two TUs when it builds or updates.
+fn reports(c: &Case, kind: &str, left: &str, right: &str) {
+    let unit = |unit: &str, status: &str| json!({"unit":unit,"status":status,"includes":[]});
+    let report = json!({"unitCoverage":[unit("left.cpp", left), unit("right.cpp", right)]});
+    fs::write(
+        c.side.join(format!("{kind}-report.json")),
+        report.to_string(),
+    )
+    .unwrap();
+}
+
 fn setup(name: &str, project: &str, config: &str) -> Option<Case> {
     if !available("cmake") || cfg!(windows) && !available("ninja") {
         eprintln!("SKIP {name}: missing CMake or Ninja");
@@ -192,6 +206,9 @@ fn setup(name: &str, project: &str, config: &str) -> Option<Case> {
     let delta = json!({"schema":"repo-atlas-delta/1","base":{"functions":4,"edges":0},"fileHashes":{"left.cpp":"updated"}});
     for (file, data) in [("atlas", base), ("metrics", metrics), ("delta", delta)] {
         fs::write(c.side.join(format!("{file}.json")), data.to_string()).unwrap();
+    }
+    for kind in ["build", "update"] {
+        reports(&c, kind, "ok", "ok");
     }
     git(&c.repo, &["add", "-A"]);
     git(&c.repo, &["commit", "-qm", "cpp"]);
@@ -315,15 +332,74 @@ fn disjoint_cpp_clusters_stack_and_resume() {
         git(&wt, &["rev-parse", "HEAD"])
     );
 
-    // Replay the same promotion with no saved executable, forcing a fresh main build.
-    git(&wt, &["reset", "--hard", "main"]);
-    fs::write(c.state("log.jsonl"), "").unwrap();
+    // Replay the same promotion with no saved executable, forcing a fresh main build. A state file
+    // of an older version names no changed files.
     fs::remove_file(batch["passed"][0]["after_bin"].as_str().unwrap()).unwrap();
-    fs::write(file, batch.to_string()).unwrap();
-    success(run(&c, &["--resume"]));
+    assert_eq!(batch["passed"][0]["changed_files"], json!(["left.cpp"]));
+    batch["passed"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("changed_files");
+    let first = read(state.join("s0-report.json"));
+    for status in ["failed", "ok"] {
+        git(&wt, &["reset", "--hard", "main"]);
+        fs::write(c.state("log.jsonl"), "").unwrap();
+        fs::write(&file, batch.to_string()).unwrap();
+        reports(&c, "build", status, "ok");
+        success(run(&c, &["--resume"]));
+        let rows = c.log();
+        let row = rows.iter().find(|r| r["beam"] == 0).unwrap();
+        if status == "ok" {
+            assert_eq!(row["outcome"], "commit", "{rows:#?}");
+        } else {
+            assert_eq!(row["outcome"], "pruned", "{rows:#?}");
+            assert!(row["reason"].as_str().unwrap().contains("left.cpp"));
+            assert_eq!(git(&wt, &["rev-list", "--count", "main..HEAD"]), "0");
+        }
+        assert_eq!(read(state.join("s0-report.json")), first);
+    }
     assert_eq!(Path::new(read(state.join("before.wt")).trim()), wt);
     assert_eq!(git(&wt, &["rev-parse", "HEAD"]), batch["passed"][0]["sha"]);
     fs::remove_dir_all(c.repo.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_tu_that_failed_before_blocks_only_the_candidate_that_changes_it() {
+    for width in ["1", "2"] {
+        // The mock's extra check expects one candidate in a state folder.
+        let extra = CONFIG.lines().find(|l| l.starts_with("extra_check"));
+        let config = CONFIG
+            .replace(extra.unwrap(), "")
+            .replace("beam_width = 2", &format!("beam_width = {width}"));
+        let Some(c) = setup(&format!("cpp-failed-{width}"), PROJECT, &config) else {
+            return;
+        };
+        for kind in ["build", "update"] {
+            reports(&c, kind, "ok", "failed");
+        }
+        success(run(&c, &[]));
+        let rows = c.log();
+        assert_eq!(rows.len(), 2, "{rows:#?}");
+        let of = |ty: &str| {
+            let id = format!("macro:type:c:@S@{ty}");
+            rows.iter().find(|r| r["candidate"] == id).unwrap()
+        };
+        assert_eq!(of("Left")["outcome"], "commit", "{rows:#?}");
+        let right = of("Right");
+        assert_eq!(
+            (&right["outcome"], &right["stage"]),
+            (&json!("fail"), &json!(3))
+        );
+        assert_eq!(
+            right["reason"],
+            "coverage regression: changed TU right.cpp failed"
+        );
+        let state = state(&c);
+        for name in ["s0-report.json", "parent-report.json"] {
+            assert!(read(state.join(name)).contains("failed"), "{name}");
+        }
+        fs::remove_dir_all(c.repo.parent().unwrap()).unwrap();
+    }
 }
 
 fn collision(c: &Case, args: &[&str]) {

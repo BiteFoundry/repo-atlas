@@ -1744,7 +1744,7 @@ fn s2_partial_parent_submodules() {
     }
 }
 
-fn link(target: &str, path: PathBuf, dir: bool) -> bool {
+pub(super) fn link(target: &str, path: PathBuf, dir: bool) -> bool {
     #[cfg(windows)]
     let result = if dir {
         std::os::windows::fs::symlink_dir(target.replace('/', "\\"), path)
@@ -2914,6 +2914,8 @@ fn e04_baseline_phase_errors_and_completed_failures() {
         assert!(!out.status.success());
         let summary = value(p.private().join("baseline-summary.json"));
         assert_eq!(summary["failedPhase"], phase);
+        let detail = summary["failedDetail"].as_str().unwrap();
+        assert!(detail.contains("Some("), "{detail}");
         if phase == "tests" {
             assert_eq!(summary["tests"]["outcome"], "runnerError");
         }
