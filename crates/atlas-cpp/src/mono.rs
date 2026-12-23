@@ -3,9 +3,8 @@ use crate::parse::{FnKind, Tu, guards_at};
 use crate::placement::Placed;
 use crate::report::label_at;
 use crate::{indirect, tests_api};
-use atlas_model::fx::{FxHashMap, FxHashSet};
+use atlas_model::fx::{FxHashMap, FxHashSet, FxIndexMap};
 use atlas_model::schema::EdgeKind;
-use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Mutex;
 
@@ -17,7 +16,7 @@ pub(super) struct IrInput<'a> {
     pub names: &'a [String],
     pub c2: &'a tests_api::Found,
     pub indirect: &'a [indirect::Found],
-    pub unresolved_at: &'a IndexMap<String, usize>,
+    pub unresolved_at: &'a FxIndexMap<String, usize>,
 }
 
 /// Fills the edges from the compiled IR; returns the unresolved places (`file`, `line`) whose
@@ -96,7 +95,7 @@ pub(super) fn merge_mono_ir<'a>(
 fn unresolved_places(
     p: &Placed,
     c2: &tests_api::Found,
-    unresolved_at: &IndexMap<String, usize>,
+    unresolved_at: &FxIndexMap<String, usize>,
 ) -> Vec<(usize, u32)> {
     // each unresolved place in the graph functions around it: (function, line)
     let mut by_file = FxHashMap::<&str, Vec<usize>>::default();
@@ -147,7 +146,7 @@ fn scan_units(
         .enumerate()
         .filter_map(|(u, tu)| {
             let ir = tu.ir.take().filter(|_| !test[u])?;
-            Some((u, tu.file.clone(), ir))
+            Some((u, tu.file.clone(), ir.into_ir()))
         })
         .collect();
     if unit_irs.is_empty() {

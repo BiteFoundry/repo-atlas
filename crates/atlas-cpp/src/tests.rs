@@ -136,7 +136,7 @@ fn a_header_near_no_sources_uses_its_top_folder() {
     };
     // read by the program's unit, the first library's one and two of the second library's
     let merged = [Merged {
-        def,
+        def: def.into(),
         units: vec![0, 1, 2, 3],
         calls: Vec::new(),
         implicit_dtors: Vec::new(),
@@ -222,7 +222,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
     let merged = [
         // Header listed under `util`, compiled in `cli`'s TU: must stay `util`, not `cli`.
         Merged {
-            def: mk_def("c:@F@git__free", "src/util/alloc.h", "git__free"),
+            def: mk_def("c:@F@git__free", "src/util/alloc.h", "git__free").into(),
             units: vec![0],
             calls: Vec::new(),
             implicit_dtors: Vec::new(),
@@ -235,7 +235,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
         },
         // Multi-variant primary source listed under both `prod_a` and `prod_b`: follows unit.
         Merged {
-            def: mk_def("c:@F@run", "src/shared.cpp", "run"),
+            def: mk_def("c:@F@run", "src/shared.cpp", "run").into(),
             units: vec![1],
             calls: Vec::new(),
             implicit_dtors: Vec::new(),
@@ -247,7 +247,7 @@ fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
             has_clean: true,
         },
         Merged {
-            def: mk_def("c:@F@run", "src/shared.cpp", "run"),
+            def: mk_def("c:@F@run", "src/shared.cpp", "run").into(),
             units: vec![2],
             calls: Vec::new(),
             implicit_dtors: Vec::new(),
@@ -311,7 +311,8 @@ fn a_header_goes_to_the_nearest_target_by_name_then_index() {
             def: Def {
                 file: h.into(),
                 ..base.clone()
-            },
+            }
+            .into(),
             units: Vec::new(),
             calls: Vec::new(),
             implicit_dtors: Vec::new(),

@@ -1,5 +1,5 @@
 //! Stage 1 C++ symbol metadata and banner-free summary extraction (owned by Track S1).
-use crate::parse::Def;
+use crate::merge::MergedDef;
 use atlas_model::schema::{DeclSite, OverrideRef, SymbolMeta};
 
 /// Default comment labels prioritized when stripping decorative banners.
@@ -8,18 +8,19 @@ pub const DEFAULT_SUMMARY_LABELS: &[&str] = &["ABSTRACT:", "DESCRIPTION:", "PURP
 /// Labels whose block says nothing about what the function does.
 const DROPPED: &[&str] = &["HISTORY:", "MODIFICATION HISTORY:", "AUTHOR:", "COPYRIGHT"];
 
-/// Builds optional `SymbolMeta` from a parsed C/C++ `Def`.
-pub(crate) fn meta_of(def: &Def) -> Option<SymbolMeta> {
+/// Builds optional `SymbolMeta` from a merged C/C++ definition.
+pub(crate) fn meta_of(def: &MergedDef) -> Option<SymbolMeta> {
+    let m = def.meta.as_deref()?;
     let meta = SymbolMeta {
-        access: def.access.clone(),
-        qualifiers: (!def.qualifiers.is_empty()).then(|| def.qualifiers.clone()),
-        decl_site: def.decl_site.clone().map(|(file, line, col)| DeclSite {
+        access: m.access.clone(),
+        qualifiers: (!m.qualifiers.is_empty()).then(|| m.qualifiers.clone()),
+        decl_site: m.decl_site.clone().map(|(file, line, col)| DeclSite {
             file,
             line,
             col: (col > 0).then_some(col),
         }),
-        overrides: (!def.override_refs.is_empty()).then(|| {
-            def.override_refs
+        overrides: (!m.override_refs.is_empty()).then(|| {
+            m.override_refs
                 .iter()
                 .map(|(symbol, name)| OverrideRef {
                     symbol: symbol.clone(),

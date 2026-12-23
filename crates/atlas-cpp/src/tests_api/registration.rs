@@ -1,6 +1,6 @@
 use super::{Case, Class, MacroVar, Reg, Report};
 use crate::Merged;
-use crate::parse::{Def, FnKind};
+use crate::parse::FnKind;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -36,7 +36,7 @@ impl<'a> Lookup<'a> {
         l
     }
 
-    fn index(&mut self, k: usize, d: &'a Def) {
+    fn index(&mut self, k: usize, d: &'a crate::merge::MergedDef) {
         let u = d.usr.as_str();
         self.by_usr.entry(u).or_default().push(k);
         if d.name == "TestBody" {

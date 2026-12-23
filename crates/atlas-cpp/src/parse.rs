@@ -61,6 +61,89 @@ where
     deserializer.deserialize_seq(ExactVecVisitor(std::marker::PhantomData))
 }
 
+/// Compiled IR for a translation unit, kept live or LZ4-compressed postcard so `Gather` and
+/// early `assemble` phases do not hold hundreds of megabytes of decoded `UnitIr` heap at once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum StoredIr {
+    Live(Box<UnitIr>),
+    Compressed {
+        bytes: Vec<u8>,
+        has_body_debug: bool,
+    },
+}
+
+impl StoredIr {
+    pub fn live(ir: UnitIr) -> Self {
+        Self::Live(Box::new(ir))
+    }
+
+    pub fn compress(ir: &UnitIr) -> Result<Self, String> {
+        let raw = postcard::to_allocvec(ir).map_err(|e| format!("UnitIr encode: {e}"))?;
+        let bytes = lz4_flex::compress_prepend_size(&raw);
+        Ok(Self::Compressed {
+            bytes,
+            has_body_debug: ir.has_body_debug(),
+        })
+    }
+
+    /// Converts `Live` to `Compressed` in place; no-op if already `Compressed`.
+    pub fn compress_in_place(&mut self) {
+        if let Self::Live(ir) = self
+            && let Ok(compressed) = Self::compress(ir)
+        {
+            *self = compressed;
+        }
+    }
+
+    pub fn has_body_debug(&self) -> bool {
+        match self {
+            Self::Live(ir) => ir.has_body_debug(),
+            Self::Compressed { has_body_debug, .. } => *has_body_debug,
+        }
+    }
+
+    pub fn into_ir(self) -> UnitIr {
+        match self {
+            Self::Live(ir) => *ir,
+            Self::Compressed { bytes, .. } => {
+                let raw = lz4_flex::decompress_size_prepended(&bytes)
+                    .expect("StoredIr LZ4 payload valid");
+                postcard::from_bytes(&raw).expect("StoredIr postcard payload valid")
+            }
+        }
+    }
+
+    pub fn to_ir(&self) -> UnitIr {
+        match self {
+            Self::Live(ir) => (**ir).clone(),
+            Self::Compressed { bytes, .. } => {
+                let raw =
+                    lz4_flex::decompress_size_prepended(bytes).expect("StoredIr LZ4 payload valid");
+                postcard::from_bytes(&raw).expect("StoredIr postcard payload valid")
+            }
+        }
+    }
+}
+
+impl PartialEq for StoredIr {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Live(a), Self::Live(b)) => a == b,
+            (
+                Self::Compressed {
+                    bytes: a,
+                    has_body_debug: da,
+                },
+                Self::Compressed {
+                    bytes: b,
+                    has_body_debug: db,
+                },
+            ) => da == db && a == b,
+            _ => self.to_ir() == other.to_ir(),
+        }
+    }
+}
+
 /// The result of one translation unit.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tu {
@@ -79,7 +162,7 @@ pub struct Tu {
     pub c: bool,
     /// Compiled definitions and call evidence, with checkout-relative debug paths.
     #[serde(default)]
-    pub ir: Option<UnitIr>,
+    pub ir: Option<StoredIr>,
     /// A qualified unit has either IR or the driver/read error.
     #[serde(default)]
     pub ir_error: Option<String>,
@@ -415,7 +498,7 @@ impl Engine<'_> {
             prof.lap("mono_ir");
         } else if let Some(ext) = self.atlas_ext {
             match active_ir(ext, &scope.root) {
-                Ok(ir) => tu.ir = Some(ir),
+                Ok(ir) => tu.ir = Some(StoredIr::live(ir)),
                 Err(reason) => tu.ir_error = Some(format!("libatlas_clang: {reason}")),
             }
             prof.lap("mono_ir");
@@ -429,7 +512,7 @@ impl Engine<'_> {
                 .ok_or_else(|| format!("{name} driver missing"))
                 .and_then(|d| emit_ir(unit, scope, &args, d).map_err(|e| format!("{name}: {e}")))
             {
-                Ok(ir) => tu.ir = Some(ir),
+                Ok(ir) => tu.ir = Some(StoredIr::live(ir)),
                 Err(reason) => tu.ir_error = Some(reason),
             }
             prof.lap("mono_ir");

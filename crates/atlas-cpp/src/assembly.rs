@@ -16,11 +16,10 @@ use crate::{
     member_ptr, parse, poly, py_bridge, tcl_bridge, tests_api,
 };
 use atlas_common::config::Config;
-use atlas_model::fx::{FxHashMap, FxHashSet};
+use atlas_model::fx::{FxHashMap, FxHashSet, FxIndexMap};
 use atlas_model::schema::{
     Atlas, Base, Command, Crate, Edge, Function, Policy, RefIndex, Repo, SnapshotMeta, Test,
 };
-use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -133,8 +132,7 @@ fn build_commands(
     let summary_of = |k: usize| {
         merged[k]
             .def
-            .comment
-            .as_deref()
+            .comment()
             .and_then(doc_comment)
             .and_then(|c| atlas_common::source::first_sentence(&c))
     };
@@ -173,7 +171,10 @@ fn build_commands(
         let cli = cli::commands(
             &cli::Graph {
                 ids,
-                keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
+                keys: merged
+                    .iter()
+                    .map(|m| cli::FnRef::of_merged(&m.def))
+                    .collect(),
                 units: merged.iter().map(|m| m.units.as_slice()).collect(),
                 target_of: p.target_of,
                 linked: i.linked,
@@ -304,7 +305,7 @@ pub(super) fn assemble(
     let inputs = EdgeInput {
         linked: &linked,
         direct,
-        prod_overrides: prod_overrides.into_iter().collect(),
+        prod_overrides,
         sites: &sites,
         unresolved_at,
         names,
@@ -451,7 +452,8 @@ fn prepare(
         targets,
     });
     laps.lap("names");
-    let (codes, facts) = cut_code(sources, merged, &names, &c2, no_code);
+    let need_outline = !no_code || tus.iter().any(|t| t.ir.is_some());
+    let (codes, facts) = cut_code(sources, merged, &names, &c2, no_code, need_outline);
     laps.lap("code_facts");
     Prepared {
         target_of,
@@ -638,14 +640,14 @@ fn ir_complete(scope: &Scope, report: &BuildReport) -> bool {
         && report.units_with_errors == 0
 }
 
-type Bases = HashMap<String, Vec<String>>;
+type Bases = FxHashMap<String, Vec<String>>;
 struct EdgeInput<'a> {
     linked: &'a [BTreeSet<usize>],
     direct: DirectSites,
     /// `direct::descendants` of production's bases
-    prod_overrides: HashMap<&'a str, Vec<&'a str>>,
+    prod_overrides: FxHashMap<&'a str, Vec<&'a str>>,
     sites: &'a Sites,
-    unresolved_at: IndexMap<String, usize>,
+    unresolved_at: FxIndexMap<String, usize>,
     names: Vec<String>,
     codes: &'a [String],
 }
