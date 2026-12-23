@@ -1,6 +1,6 @@
 use super::{Facts, Origin, Origins, SET_MAX, facts::Method, origins::Val};
 use crate::parse::Scope;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 #[test]
 fn an_abstract_or_undefined_final_method_keeps_the_override_candidates() {
@@ -16,8 +16,12 @@ fn an_abstract_or_undefined_final_method_keeps_the_override_candidates() {
             pure,
         };
         let origins = Origins {
-            bases: HashMap::from([("Base", &[][..]), ("Child", parents.as_slice())]),
-            methods: HashMap::from([("run", &base), ("override", &concrete)]),
+            bases: [("Base", &[][..]), ("Child", parents.as_slice())]
+                .into_iter()
+                .collect(),
+            methods: [("run", &base), ("override", &concrete)]
+                .into_iter()
+                .collect(),
             defined: ["override"]
                 .into_iter()
                 .chain(defined.then_some("run"))
@@ -97,11 +101,11 @@ int f() { return reg_d(); }
 fn a_set_holds_set_max_classes_and_one_more_is_top() {
     assert_eq!(SET_MAX, 64);
     let names: Vec<_> = (0..=SET_MAX).map(|i| format!("C{i}")).collect();
-    let mut val = Val::Set(BTreeSet::new());
+    let mut val = Val::Set(Vec::new());
     for name in &names[..SET_MAX] {
-        val.extend(Val::Set(BTreeSet::from([name.as_str()])));
+        val.extend(Val::Set(vec![name.as_str()]));
     }
     assert!(matches!(&val, Val::Set(s) if s.len() == SET_MAX));
-    assert!(val.extend(Val::Set(BTreeSet::from([names[SET_MAX].as_str()]))));
+    assert!(val.extend(Val::Set(vec![names[SET_MAX].as_str()])));
     assert!(val == Val::Top);
 }

@@ -127,6 +127,22 @@ impl<'a> Index<'a> {
         own.into_iter().chain(picks)
     }
 
+    /// Whether the functions `v` holds depend on the unit reading it: one of its definitions is
+    /// picked among several.
+    pub(super) fn unit_bound(&self, v: &Val) -> bool {
+        let Val::Fn { usr, def, .. } = v else {
+            return false;
+        };
+        let usr = usr.as_str();
+        let several = |list: Option<&Vec<usize>>| list.is_some_and(|l| l.len() > 1);
+        let defined = def.as_ref().and_then(|(f, l)| {
+            (self.exact.get(&(usr, f.as_str(), *l)))
+                .or_else(|| self.by_file.get(&(usr, f.as_str())))
+        });
+        several(defined.or_else(|| self.by_usr.get(usr)))
+            || (self.overrides(usr).iter()).any(|o| several(self.by_usr.get(o)))
+    }
+
     pub(super) fn overrides(&self, usr: &str) -> &[&'a str] {
         self.g.bases.get(usr).map_or(&[], Vec::as_slice)
     }

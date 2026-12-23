@@ -1,8 +1,8 @@
 use super::*;
 
 /// Per function: its queue uses, merged over units.
-fn queue_uses(tus: &[crate::parse::Tu], ix: &Index) -> HashMap<usize, Queues> {
-    let mut q: HashMap<usize, Queues> = HashMap::new();
+fn queue_uses(tus: &[crate::parse::Tu], ix: &Index) -> FxHashMap<usize, Queues> {
+    let mut q: FxHashMap<usize, Queues> = FxHashMap::default();
     for (unit, tu) in ix.units(tus) {
         for (o, u) in &tu.indirect.queues {
             let Some(i) = ix.owner(o, unit) else { continue };
@@ -24,14 +24,14 @@ fn queue_uses(tus: &[crate::parse::Tu], ix: &Index) -> HashMap<usize, Queues> {
 }
 
 /// The callers of a function and their call facts.
-type Callers<'t> = HashMap<usize, Vec<(usize, &'t CallFact)>>;
+type Callers<'t> = FxHashMap<usize, Vec<(usize, &'t CallFact)>>;
 
 /// Callers: (caller, call fact) per callee, each sorted by caller and object type.
 fn callers<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Callers<'t> {
-    let mut callers: Callers = HashMap::new();
+    let mut callers: Callers = FxHashMap::default();
     // 17-2: (callee, caller, fwd, obj_t) already there; looking each up in the callee's list was
     // quadratic for a function called from many places
-    let mut kept: HashSet<(usize, usize, bool, Option<&str>)> = HashSet::new();
+    let mut kept: FxHashSet<(usize, usize, bool, Option<&str>)> = FxHashSet::default();
     // a call fact seen before in a unit of the same target reaches the same functions, all kept
     type FactKey<'t> = (
         &'t Owner,
@@ -40,7 +40,7 @@ fn callers<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Callers<'t> {
         [Option<&'t str>; 2],
         Option<usize>,
     );
-    let mut seen: HashSet<FactKey> = HashSet::new();
+    let mut seen: FxHashSet<FactKey> = FxHashSet::default();
     for (unit, tu) in ix.units(tus) {
         let target = ix.g.unit_targets.get(unit).copied().flatten();
         for c in &tu.indirect.calls {
@@ -83,7 +83,7 @@ fn lift(
     let mut frontier = vec![(start, t, more)];
     // a function that forwards to itself through an override (`EnvWrapper::Schedule`) is
     // lifted once
-    let mut seen: HashSet<usize> = HashSet::from([start]);
+    let mut seen: FxHashSet<usize> = FxHashSet::from_iter([start]);
     for _ in 0..levels {
         let mut nextf = Vec::new();
         for (f, t, more) in frontier {
@@ -120,9 +120,9 @@ fn lift(
 /// The condition variables each function wakes and waits on, its own and through methods that
 /// only wake or wait on their object's own one.
 fn wakes_and_waits(
-    q: &HashMap<usize, Queues>,
+    q: &FxHashMap<usize, Queues>,
     callers: &Callers,
-) -> [HashMap<usize, BTreeSet<String>>; 2] {
+) -> [FxHashMap<usize, BTreeSet<String>>; 2] {
     // condition variable wrappers: methods that only wake or wait on their own one
     let wrapper = |i: usize, wait: bool| -> bool {
         q.get(&i).is_some_and(|u| {
@@ -130,8 +130,8 @@ fn wakes_and_waits(
             !ops.is_empty() && ops.iter().all(|c| c.own) && u.push.is_empty() && u.pop.is_empty()
         })
     };
-    let mut wakes: HashMap<usize, BTreeSet<String>> = HashMap::new();
-    let mut waits: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut wakes: FxHashMap<usize, BTreeSet<String>> = FxHashMap::default();
+    let mut waits: FxHashMap<usize, BTreeSet<String>> = FxHashMap::default();
     for (i, u) in q {
         wakes
             .entry(*i)
@@ -170,8 +170,8 @@ pub(super) fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usi
     propagate_takes(&mut q, &callers);
     let [wakes, waits] = wakes_and_waits(&q, &callers);
     // senders and receivers by (queue, condition variable)
-    let mut send = Endpoints::new();
-    let mut recv = Endpoints::new();
+    let mut send = Endpoints::default();
+    let mut recv = Endpoints::default();
     let mut keys: Vec<usize> = q.keys().copied().collect();
     keys.sort_unstable();
     for i in keys {
@@ -199,9 +199,9 @@ pub(super) fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usi
     channel_edges(send, &recv)
 }
 
-fn propagate_takes(q: &mut HashMap<usize, Queues>, callers: &Callers) {
+fn propagate_takes(q: &mut FxHashMap<usize, Queues>, callers: &Callers) {
     // pop wrappers: functions that take an element and return it, without waiting
-    let mut takes: HashMap<usize, Vec<QueueUse>> = HashMap::new();
+    let mut takes: FxHashMap<usize, Vec<QueueUse>> = FxHashMap::default();
     for (callee, list) in callers {
         let Some(u) = q.get(callee) else { continue };
         if u.pop.is_empty() || !u.returns || !u.wait.is_empty() {
@@ -220,7 +220,7 @@ fn propagate_takes(q: &mut HashMap<usize, Queues>, callers: &Callers) {
         dedup(&mut e.pop);
     }
 }
-type Endpoints = HashMap<(String, String), Vec<(usize, Option<String>)>>;
+type Endpoints = FxHashMap<(String, String), Vec<(usize, Option<String>)>>;
 fn channel_edges(send: Endpoints, recv: &Endpoints) -> (Vec<Found>, usize) {
     let mut out = Vec::new();
     let mut found: BTreeSet<(String, String, String)> = BTreeSet::new();

@@ -1,6 +1,7 @@
 //! Concrete class template arguments and the predicates of dependent overloads.
 use crate::parse::{class_of, member_base, member_name, origin, peel_type_param_name};
 use crate::sorted_vec::SortedVec;
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use clang::{Entity, EntityKind as E, EntityVisitResult, Type, TypeKind as K};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -142,16 +143,17 @@ fn concrete_arg(t: Type<'_>) -> Option<ConcreteArg> {
     })
 }
 
-type Bindings<'a> = HashMap<(&'a str, usize), HashSet<&'a ConcreteArg>>;
+type Bindings<'a> = FxHashMap<(&'a str, usize), FxHashSet<&'a ConcreteArg>>;
 
-pub fn merged<'a>(facts: impl Iterator<Item = &'a Facts>) -> Observed<'a> {
-    let mut by_param = Bindings::new();
+/// `seen` with the arguments of `facts` too.
+pub fn merged<'a>(mut seen: Observed<'a>, facts: impl Iterator<Item = &'a Facts>) -> Observed<'a> {
     for (usr, i, arg) in facts.flat_map(|f| &f.0) {
-        by_param.entry((usr, *i)).or_default().insert(arg);
+        seen.0.entry((usr, *i)).or_default().insert(arg);
     }
-    Observed(by_param)
+    seen
 }
 
+#[derive(Clone, Default)]
 pub struct Observed<'a>(Bindings<'a>);
 
 impl Observed<'_> {

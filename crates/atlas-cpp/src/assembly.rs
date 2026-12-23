@@ -179,7 +179,7 @@ fn build_commands(
                 target_of: p.target_of,
                 linked: i.linked,
                 bins: &bins,
-                summaries: atlas_common::par::map(merged.len(), |_| 1, summary_of),
+                summaries: &summary_of,
                 graph: (0..merged.len()).map(|k| c2.graph(k)).collect(),
             },
             i.tus,
@@ -195,8 +195,11 @@ fn build_commands(
         &|k| c2.graph(k),
     ));
     report.indirect = i.ind.report;
-    let fn_ids: HashSet<&str> = i.functions.iter().map(|f| f.id.as_str()).collect();
-    for c in i.config.commands() {
+    let configured = i.config.commands();
+    let fn_ids: FxHashSet<&str> = (i.functions.iter().filter(|_| !configured.is_empty()))
+        .map(|f| f.id.as_str())
+        .collect();
+    for c in configured {
         if fn_ids.contains(c.root.as_str()) {
             commands.push(c);
         } else {
@@ -315,7 +318,6 @@ pub(super) fn assemble(
     free(prod_bases);
     let records = RecordSources {
         config: o.config,
-        jobs: o.jobs.max(1),
         scope: input.scope,
         linked: &linked,
         tus,
@@ -469,7 +471,6 @@ fn prepare(
 
 struct RecordSources<'a> {
     config: &'a Config,
-    jobs: usize,
     scope: &'a Scope,
     linked: &'a [BTreeSet<usize>],
     tus: Vec<Tu>,
@@ -494,7 +495,6 @@ fn build_graph(
     let RecordSources {
         scope,
         config,
-        jobs,
         linked,
         tus,
         c2,
@@ -563,7 +563,6 @@ fn build_graph(
         &mut edges,
         site_targets,
         report,
-        jobs,
     );
     free((tus, names));
     laps.lap("context");
@@ -752,8 +751,15 @@ fn resolve_calls<'a>(
     laps.lap("mono_ir");
     let edges = edge_list(&out, &edge_ctxs, placed, c2, report);
     drop(edge_ctxs);
-    let adj: Vec<Vec<usize>> = (out.iter())
-        .map(|l| l.iter().map(|s| s.to).collect())
+    // a test's walk stops at the graph's functions, but may start at a fixture's set-up there
+    let set_up = |d: &crate::merge::MergedDef| {
+        matches!(d.kind, FnKind::Constructor | FnKind::Destructor)
+            || d.name.starts_with("SetUp")
+            || d.name.starts_with("TearDown")
+    };
+    let walked = |i: usize| !c2.graph(i) || set_up(&merged[i].def);
+    let adj: Vec<Vec<usize>> = (out.iter().enumerate())
+        .map(|(i, l)| l.iter().filter(|_| walked(i)).map(|s| s.to).collect())
         .collect();
     let tests = c2.tests(&adj, ids, targets);
     let site_targets = context::SiteTargets::new(&out, |i| c2.graph(i));

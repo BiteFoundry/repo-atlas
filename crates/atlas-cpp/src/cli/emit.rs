@@ -1,6 +1,6 @@
 use super::{Adapters, Cand, Graph, Inline, Out};
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::Command;
-use std::collections::HashMap;
 
 /// The commands and the report of the candidates: a command with commands below it is a group,
 /// unless the words below are looked at only when there are some (the function does its own
@@ -32,8 +32,8 @@ pub(super) fn emit(g: &Graph, cands: &[Cand], inline: &[Inline]) -> Out {
 
     let mut report = Adapters::default();
     let mut commands: Vec<Command> = Vec::new();
-    let mut count: HashMap<String, usize> = HashMap::new();
-    let mut places: HashMap<String, Vec<String>> = HashMap::new();
+    let mut count: FxHashMap<String, usize> = FxHashMap::default();
+    let mut places: FxHashMap<String, Vec<String>> = FxHashMap::default();
     for c in &kept {
         let Some(root) = c.root.filter(|&r| r < n) else {
             continue;
@@ -54,7 +54,7 @@ pub(super) fn emit(g: &Graph, cands: &[Cand], inline: &[Inline]) -> Out {
             verb: "CLI".into(),
             label,
             root: g.ids[root].clone(),
-            desc: c.desc.clone().or_else(|| g.summaries[root].clone()),
+            desc: c.desc.clone().or_else(|| (g.summaries)(root)),
             reg: Some(reg),
         });
     }

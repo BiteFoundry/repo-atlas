@@ -126,17 +126,32 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
         .collect();
     let tests = prod.contains(&false);
     let ix = Index::new(g, prod);
+    let ctors = thread_ctors(tus);
     if !tests {
-        return finish(tus, &ix, flowed(tus, &ix), false);
+        return finish(tus, &ix, flowed(tus, &ix, &ctors), &ctors);
     }
     // the tests' values beside production's, on the same lookups; then each pass's sites, which
     // take all the machine's threads, one pass after the other
     let all = ix.with_reads(vec![true; tus.len()]);
-    let (test, prod) = atlas_common::par::both(|| flowed(tus, &all), || flowed(tus, &ix));
-    let test_edges = finish(tus, &all, test, true).edges;
-    let mut r = finish(tus, &ix, prod, false);
+    let (test, prod) =
+        atlas_common::par::both(|| flowed(tus, &all, &ctors), || flowed(tus, &ix, &ctors));
+    let test_edges = test_edges(tus, &all, test, &ctors);
+    let mut r = finish(tus, &ix, prod, &ctors);
     r.test_edges = test_edges;
     r
+}
+
+/// The tests' pass: only its edges are read, so nothing is counted or listed.
+fn test_edges(
+    tus: &[crate::parse::Tu],
+    ix: &Index,
+    mut flowed: Flowed,
+    ctors: &FxHashSet<&str>,
+) -> Vec<Found> {
+    let mut edges = site_edges(tus, ix, &mut flowed.held, ctors, None).0;
+    flowed.laps.lap("sites");
+    edges.extend(flowed.channels.0);
+    edges
 }
 
 /// The part of a pass that runs on one thread.
@@ -148,14 +163,14 @@ struct Flowed {
     laps: crate::Laps,
 }
 
-fn flowed(tus: &[crate::parse::Tu], ix: &Index) -> Flowed {
+fn flowed(tus: &[crate::parse::Tu], ix: &Index, ctors: &FxHashSet<&str>) -> Flowed {
     let mut laps = crate::Laps::new("indirect");
     // 1. slots: functions go in, slots flow into slots, to a fixed point
     let (mut held, mut next) = flows(tus, ix);
     laps.lap("flows");
     let work = (held.keys().filter(|k| next.contains_key(*k)).cloned()).collect();
     fixpoint(&mut held, &next, work);
-    bind_args(tus, ix, &mut held, &mut next);
+    bind_args((tus, ctors), ix, &mut held, &mut next);
     laps.lap("fixpoint");
     let channels = channels(tus, ix);
     laps.lap("channels");
@@ -171,7 +186,7 @@ fn finish(
     tus: &[crate::parse::Tu],
     ix: &Index,
     flowed: Flowed,
-    attribute_spawns: bool,
+    ctors: &FxHashSet<&str>,
 ) -> Resolved {
     let Flowed {
         mut held,
@@ -192,7 +207,7 @@ fn finish(
 
     // 2. sites, each once, in function and source order
     let (mut edges, timers, mut unresolved_at, unresolved_by_owner) =
-        site_edges(tus, ix, &mut held, &leafy, &mut report, attribute_spawns);
+        site_edges(tus, ix, &mut held, ctors, Some((&leafy, &mut report)));
     // 17-2: a set beside the list, which keeps its order
     let mut listed: FxHashSet<&str> = unresolved_at.iter().map(String::as_str).collect();
     let outside: Vec<&String> = (ix.units(tus).flat_map(|(_, tu)| &tu.indirect.outside))

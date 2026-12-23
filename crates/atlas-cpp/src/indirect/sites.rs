@@ -1,19 +1,24 @@
 use super::*;
 
 /// The edges and timers of the sites, each once, in function and source order; the sites that
-/// reach nothing are counted and listed.
+/// reach nothing are counted and listed. Without `count` (the slots a leaf lambda reaches and the
+/// report) it is the tests' pass, of which only the edges are read.
 pub(super) fn site_edges(
     tus: &[crate::parse::Tu],
     ix: &Index,
     held: &mut Slots,
-    leafy: &FxHashSet<&str>,
-    report: &mut Report,
-    attribute_spawns: bool,
+    ctors: &FxHashSet<&str>,
+    mut count: Option<(&FxHashSet<&str>, &mut Report)>,
 ) -> (Vec<Found>, Vec<Timer>, Vec<String>, HashMap<usize, u32>) {
+    let attribute_spawns = count.is_none();
     let bindings = Bindings::new(tus, ix, held);
     let held: &Slots = held;
-    let sites = ordered_sites(tus, ix);
-    let timers_of = timer_periods(tus, ix);
+    let sites = ordered_sites(tus, ix, ctors);
+    let timers_of = if attribute_spawns {
+        FxHashMap::default()
+    } else {
+        timer_periods(tus, ix)
+    };
     // each site's reach on the machine's threads; counted and emitted in site order
     let found = atlas_common::par::map(
         sites.len(),
@@ -26,21 +31,22 @@ pub(super) fn site_edges(
     let mut unresolved_by_owner: HashMap<usize, u32> = HashMap::new();
     for (&(from, unit, s), (reach, pairs)) in sites.iter().zip(found) {
         let file = tus[unit].indirect.owner(s.owner).file.as_str();
-        count_site(report, s, file);
-        let Some(pairs) = pairs else {
-            unresolved(
-                s,
-                (from, file),
-                leafy,
-                report,
-                &mut unresolved_by_owner,
-                &mut unresolved_at,
-            );
-            continue;
-        };
-        if s.kind == SiteKind::Dyn {
-            report.sites_with_targets += 1;
+        if let Some((leafy, report)) = &mut count {
+            count_site(report, s, file);
+            if pairs.is_none() {
+                unresolved(
+                    s,
+                    (from, file),
+                    leafy,
+                    report,
+                    &mut unresolved_by_owner,
+                    &mut unresolved_at,
+                );
+            } else if s.kind == SiteKind::Dyn {
+                report.sites_with_targets += 1;
+            }
         }
+        let Some(pairs) = pairs else { continue };
         emit(
             s,
             (from, file),
@@ -113,13 +119,16 @@ fn timer_periods(tus: &[crate::parse::Tu], ix: &Index) -> FxHashMap<usize, Optio
     timers_of
 }
 
-fn ordered_sites<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Vec<(usize, usize, &'t Site)> {
-    let thread_ctors = thread_ctors(tus);
+fn ordered_sites<'t>(
+    tus: &'t [crate::parse::Tu],
+    ix: &Index,
+    ctors: &FxHashSet<&str>,
+) -> Vec<(usize, usize, &'t Site)> {
     let mut sites: Vec<(usize, usize, &Site)> = Vec::new();
     let mut seen = FxHashSet::default();
     for (unit, tu) in ix.units(tus) {
         for s in &tu.indirect.sites {
-            if rejected(s, &thread_ctors) {
+            if rejected(s, ctors) {
                 continue;
             }
             let Some(from) = ix.owner(tu.indirect.owner(s.owner), unit) else {

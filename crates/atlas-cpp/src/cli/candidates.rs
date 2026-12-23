@@ -5,7 +5,8 @@ use super::{
 };
 use crate::parse::{At, Tu};
 use crate::tables::{self};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use atlas_model::fx::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 
 /// A path of words leading to a word site.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -27,14 +28,14 @@ type ChainKey = (usize, At, Word);
 /// The graph's functions by key and by USR.
 pub(super) struct Index<'a> {
     g: &'a Graph<'a>,
-    by_key: HashMap<&'a FnRef, Vec<usize>>,
-    by_usr: HashMap<&'a str, Vec<usize>>,
+    by_key: FxHashMap<&'a FnRef, Vec<usize>>,
+    by_usr: FxHashMap<&'a str, Vec<usize>>,
 }
 
 impl<'a> Index<'a> {
     pub(super) fn new(g: &'a Graph<'a>) -> Self {
-        let mut by_key: HashMap<&FnRef, Vec<usize>> = HashMap::new();
-        let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_key: FxHashMap<&FnRef, Vec<usize>> = FxHashMap::default();
+        let mut by_usr: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
         for (i, k) in g.keys.iter().enumerate() {
             by_key.entry(k).or_default().push(i);
             by_usr.entry(k.usr.as_str()).or_default().push(i);
@@ -117,8 +118,8 @@ struct Seen<'a> {
     calls: Vec<(&'a WordCall, usize)>,
     lookups: Vec<(&'a Lookup, usize, usize)>,
     cli11: Vec<(&'a Cli11, usize)>,
-    fn_calls: HashMap<usize, &'a FnCalls>,
-    dispatched_by: HashMap<usize, BTreeSet<String>>,
+    fn_calls: FxHashMap<usize, &'a FnCalls>,
+    dispatched_by: FxHashMap<usize, BTreeSet<String>>,
 }
 
 impl<'a> Seen<'a> {
@@ -127,11 +128,11 @@ impl<'a> Seen<'a> {
         let mut calls: Vec<(&WordCall, usize)> = Vec::new();
         let mut lookups: Vec<(&Lookup, usize, usize)> = Vec::new();
         let mut cli11: Vec<(&Cli11, usize)> = Vec::new();
-        let mut fn_calls: HashMap<usize, &FnCalls> = HashMap::new();
-        let mut seen_b = HashSet::new();
-        let mut seen_c = HashSet::new();
-        let mut seen_l = HashSet::new();
-        let mut seen_x = HashSet::new();
+        let mut fn_calls: FxHashMap<usize, &FnCalls> = FxHashMap::default();
+        let mut seen_b = FxHashSet::default();
+        let mut seen_c = FxHashSet::default();
+        let mut seen_l = FxHashSet::default();
+        let mut seen_x = FxHashSet::default();
         for (ui, tu) in tus.iter().enumerate() {
             let f = &tu.cli;
             for b in &f.branches {
@@ -171,7 +172,7 @@ impl<'a> Seen<'a> {
         let dispatched_by = if lookups.iter().any(|(l, _, _)| l.external) {
             Self::dispatches(tus, ix)
         } else {
-            HashMap::new()
+            FxHashMap::default()
         };
         Self {
             dispatched_by,
@@ -183,10 +184,10 @@ impl<'a> Seen<'a> {
         }
     }
 
-    fn dispatches(tus: &[Tu], ix: &Index) -> HashMap<usize, BTreeSet<String>> {
-        let mut dispatched_by = HashMap::<usize, BTreeSet<String>>::new();
-        let mut calls_from = HashMap::<usize, Vec<usize>>::new();
-        let mut dispatches = HashMap::<usize, Vec<usize>>::new();
+    fn dispatches(tus: &[Tu], ix: &Index) -> FxHashMap<usize, BTreeSet<String>> {
+        let mut dispatched_by = FxHashMap::<usize, BTreeSet<String>>::default();
+        let mut calls_from = FxHashMap::<usize, Vec<usize>>::default();
+        let mut dispatches = FxHashMap::<usize, Vec<usize>>::default();
         for (ui, tu) in tus.iter().enumerate() {
             for (owner, lookup) in &tu.cli.dispatches {
                 if let Some(f) = ix.function(owner, ui)
@@ -205,7 +206,7 @@ impl<'a> Seen<'a> {
         }
         for (main, bin) in ix.g.bins {
             let mut work = vec![*main];
-            let mut seen = HashSet::new();
+            let mut seen = FxHashSet::default();
             while let Some(f) = work.pop() {
                 if seen.insert(f) {
                     work.extend(calls_from.get(&f).into_iter().flatten());
@@ -232,8 +233,8 @@ impl<'a> Seen<'a> {
 
     /// Chains: the branches of one function comparing one word in one block, with their words
     /// and the end of the chain's last statement.
-    fn chains(&self) -> HashMap<ChainKey, (BTreeSet<String>, At)> {
-        let mut chains: HashMap<ChainKey, (BTreeSet<String>, At)> = HashMap::new();
+    fn chains(&self) -> FxHashMap<ChainKey, (BTreeSet<String>, At)> {
+        let mut chains: FxHashMap<ChainKey, (BTreeSet<String>, At)> = FxHashMap::default();
         for (b, i) in &self.branches {
             let c = chains
                 .entry((*i, b.block, b.word.clone()))
@@ -250,8 +251,8 @@ impl<'a> Seen<'a> {
 /// The paths found so far: of each handler, and of each function parameter given a word.
 #[derive(Default)]
 struct Known {
-    handler: HashMap<usize, BTreeSet<Path>>,
-    param: HashMap<(usize, u32), BTreeSet<Path>>,
+    handler: FxHashMap<usize, BTreeSet<Path>>,
+    param: FxHashMap<(usize, u32), BTreeSet<Path>>,
 }
 
 impl Known {
@@ -362,7 +363,7 @@ impl Known {
 fn branch_cands(
     ix: &Index,
     seen: &Seen,
-    chains: &HashMap<ChainKey, (BTreeSet<String>, At)>,
+    chains: &FxHashMap<ChainKey, (BTreeSet<String>, At)>,
     known: &Known,
     cands: &mut Vec<Cand>,
     inline: &mut Vec<Inline>,
@@ -547,8 +548,8 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
 /// CLI11 paths across functions (C3-5): the paths each app parameter gets from its callers and
 /// the subcommands functions return below a parameter.
 struct AppPaths {
-    params: HashMap<(usize, u32), BTreeSet<Vec<String>>>,
-    rets: HashMap<usize, Vec<(u32, Vec<Step>)>>,
+    params: FxHashMap<(usize, u32), BTreeSet<Vec<String>>>,
+    rets: FxHashMap<usize, Vec<(u32, Vec<Step>)>>,
 }
 
 type Resolve<'a> = dyn Fn(&str, Option<usize>) -> Option<usize> + 'a;
@@ -562,8 +563,8 @@ impl AppPaths {
         bin_of: &BinOf,
     ) -> Self {
         let mut a = Self {
-            params: HashMap::new(),
-            rets: HashMap::new(),
+            params: FxHashMap::default(),
+            rets: FxHashMap::default(),
         };
         let mut passes: Vec<(&AppPass, usize)> = Vec::new();
         for (ui, tu) in tus.iter().enumerate() {
@@ -684,7 +685,7 @@ fn pick_handler(body: &[Stmt], fns: &[Option<usize>]) -> Option<usize> {
         if fns[last].is_some() {
             return fns[last];
         }
-        let from: HashSet<usize> = (0..last)
+        let from: FxHashSet<usize> = (0..last)
             .filter(|&k| {
                 body[k].kind == StmtKind::Let && body[k].binds.iter().any(|b| s.uses.contains(b))
             })
@@ -697,7 +698,7 @@ fn pick_handler(body: &[Stmt], fns: &[Option<usize>]) -> Option<usize> {
     if s.kind == StmtKind::Other && s.returns && fns[last].is_some() {
         return None;
     }
-    let dropped: HashSet<usize> = (0..body.len())
+    let dropped: FxHashSet<usize> = (0..body.len())
         .filter(|&k| body[k].kind == StmtKind::Dropped)
         .filter_map(|k| fns[k])
         .collect();

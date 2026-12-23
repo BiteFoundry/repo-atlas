@@ -280,19 +280,18 @@ impl<'a> ArgumentSite<'a> {
 /// A function pointer call's arguments go into the parameters of the functions it reaches; what
 /// they reach in turn can widen other calls, to a fixed point.
 pub(super) fn bind_args<S: BuildHasher>(
-    tus: &[crate::parse::Tu],
+    (tus, ctors): (&[crate::parse::Tu], &FxHashSet<&str>),
     ix: &Index,
     held: &mut Slots<S>,
     next: &mut Next,
 ) {
-    let ctors = thread_ctors(tus);
     let mut sites = Vec::new();
     for (unit, tu) in ix.units(tus) {
         for s in tu
             .indirect
             .sites
             .iter()
-            .filter(|s| !s.args.is_empty() && !rejected(s, &ctors))
+            .filter(|s| !s.args.is_empty() && !rejected(s, ctors))
         {
             let Some(from) = ix.owner(tu.indirect.owner(s.owner), unit) else {
                 continue;

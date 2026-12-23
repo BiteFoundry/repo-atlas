@@ -3,8 +3,8 @@ use super::{Origin, Origins, Slot, THIS, facts::Flow};
 use crate::parse::Tu;
 use atlas_model::fx::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, VecDeque};
 
 type Flows<'a> = FxHashSet<(Cow<'a, Slot>, &'a Origin)>;
 
@@ -37,6 +37,7 @@ impl<'a> Origins<'a> {
         flows.extend(passed);
 
         out.index_classes();
+        out.lines = out.bases.keys().map(|&c| (c, out.line(c))).collect();
         out.propagate(flows, overrides);
         out
     }
@@ -101,10 +102,10 @@ impl<'a> Origins<'a> {
             if kept_abstract.contains(class) {
                 continue;
             }
-            let class = Val::Set(BTreeSet::from([class]));
+            let class = Val::Set(vec![class]);
             for &a in ancestors {
                 (self.below.entry(a))
-                    .or_insert_with(|| Val::Set(BTreeSet::new()))
+                    .or_insert_with(|| Val::Set(Vec::new()))
                     .extend_from(&class);
             }
         }
@@ -117,8 +118,7 @@ impl<'a> Origins<'a> {
         for (to, _) in &flows {
             if let Entry::Vacant(new) = readers.entry(Key(Cow::Borrowed(to.as_ref()))) {
                 new.insert(Vec::new());
-                self.values
-                    .insert(Key(to.clone()), Val::Set(BTreeSet::new()));
+                self.values.insert(Key(to.clone()), Val::Set(Vec::new()));
             }
         }
         for (i, (_, from)) in flows.iter().enumerate() {
@@ -141,7 +141,7 @@ impl<'a> Origins<'a> {
             let value = match from {
                 // one slot read whole: copied only when it holds a class the destination lacks
                 Origin::Slot(slot) => match self.value(slot.key()) {
-                    Val::Set(set) if set.is_subset(held) => continue,
+                    Val::Set(set) if set.iter().all(|c| held.binary_search(c).is_ok()) => continue,
                     value => value.clone(),
                 },
                 _ => self.eval(from, overrides),

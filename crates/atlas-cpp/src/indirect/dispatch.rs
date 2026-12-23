@@ -52,7 +52,7 @@ impl<'a> Bindings<'a> {
         let mut work = vec![(f, i)];
         let mut visited = FxHashSet::from_iter([(f, i)]);
         while let Some((g, j)) = work.pop() {
-            for &(caller, _, call) in self.incoming.get(&g)? {
+            for &(caller, _, call) in self.calls_once(ix, g)? {
                 let obj = call.actuals.iter().find(|a| a.0 == j)?.1.as_deref()?;
                 // A caller passing its own parameter on: the record comes from its callers.
                 let caller = caller as usize;
@@ -133,18 +133,18 @@ impl<'a> Bindings<'a> {
             None => vec![(f, Cow::Borrowed(v))],
         };
         let expanded = starts.iter().flat_map(|(start, v)| {
-            self.expand(*start, u, None, Some(v))
-                .into_iter()
-                .map(move |(caller, unit, obj, v)| {
+            self.expand(ix, (*start, u), None, Some(v)).into_iter().map(
+                move |(caller, unit, obj, v)| {
                     (if caller == *start { f } else { caller }, unit, obj, v)
-                })
+                },
+            )
         });
         for (caller, unit, _, v) in expanded {
             let Some(v) = v else { continue };
             let mut resolved = false;
             let mut unknown = BTreeSet::new();
             if let Val::Member { object, field } = v {
-                for (consumer, _, obj, _) in self.expand(caller, unit, Some(object), None) {
+                for (consumer, _, obj, _) in self.expand(ix, (caller, unit), Some(object), None) {
                     // A record that holds an unknown value or went to an outside function may
                     // hold any of the field's functions (as in `field_dispatch`): pooled ones.
                     if obj.as_deref().is_some_and(|obj| {

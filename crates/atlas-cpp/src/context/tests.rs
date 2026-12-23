@@ -209,7 +209,6 @@ fn programs_follow_the_commands_order_past_an_uncut_one_and_a_shared_closure() {
         &mut edges,
         &sites,
         &mut report,
-        2,
     );
     let got: Vec<String> = edges
         .iter()
@@ -373,7 +372,6 @@ fn solve_tests(
         edges_mut,
         &sites,
         &mut report,
-        2,
     );
     edges
 }
