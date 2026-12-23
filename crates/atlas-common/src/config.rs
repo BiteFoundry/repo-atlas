@@ -38,6 +38,11 @@
 //! build_dir = "/tmp/proj-build"        # where CMake configures (default: the temporary folder)
 //! exclude = ["third_party/"]           # more path prefixes left out, for C and C++ only
 //! test_macros = ["MY_TEST"]            # the repository's own macros that register a test
+//!
+//! [[cpp.command_registrars]]           # functions that register a command; first match wins
+//! function = "app::Registry::add"      # `*` matches any run; without `::`, the bare name
+//! name_arg = 0                         # 0-based, not counting `this`: a string literal
+//! handler_arg = 2                      # 0-based: a function of the repository
 //! ```
 use atlas_model::schema::{Command, Coupling, Policy, Ui, UiStart};
 use serde::Deserialize;

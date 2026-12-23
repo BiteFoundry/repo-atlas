@@ -42,13 +42,15 @@ repo-atlas mcp atlas-data.json --repo .                                         
 
 ```
 repo-atlas ingest-profile atlas-data.json --input perf.folded --format folded -o metrics.json   # CPU: folded stacks
-repo-atlas ingest-profile atlas-data.json --input dhat-heap.json --format dhat -o metrics.json  # 할당: dhat-rs
+repo-atlas ingest-profile atlas-data.json --input perf.txt --format perf-script --root report_timing -o metrics.json   # perf script 출력, 커맨드 하나 아래만
+repo-atlas ingest-profile atlas-data.json --input dhat-heap.json --format dhat -o metrics.json  # 할당: dhat-rs, Valgrind DHAT(3.16의 v1 포함)
 atlas-harness triage atlas-data.json --mode perf --metrics metrics.json                         # 후보 큐(JSON)
 atlas-harness run <repo> --mode struct --agent claude --atlas atlas-data.json                   # 후보마다 에이전트 실행
 atlas-harness run <repo> --mode struct --agent claude --atlas atlas-data.json --resume          # 끊긴 실행 이어 가기
 atlas-harness report <repo>                                                                     # 마지막 실행의 결과 표
 ```
 
+- `ingest-profile`에는 `perf.data`가 아니라 `perf script -i perf.data`의 출력을 준다. 유효한 기록이 0건이면 종료 코드 2. `--root`는 호출 사슬이 있는 형식(`folded`, `perf script`, `firefox`, `dhat`)에만 쓴다
 - `triage --mode struct`는 `god_function`, `hub`, `duplicate` 스멜과 hotspot 상위, `--mode perf`는 프로파일 상위 함수와 `nested_loop`, `loop_hot_op` 스멜을 후보로 냄
 - `run`은 후보마다 git worktree에서 에이전트를 돌리고 게이트를 통과한 변경만 커밋함. `--agent`는 `claude`, `codex`, `agy` 중 하나이고 `claude`와 `codex`에는 `repo-atlas mcp`가 자동으로 붙음. 다른 에이전트는 `--agent-cmd "<명령>"`(프롬프트를 표준 입력으로 받음)
 - `report`는 `<repo>/.atlas-harness/log.jsonl`에서 후보별 결과를 Markdown 표로 냄
@@ -61,3 +63,24 @@ repo-atlas validate atlas-data.json                                  # 검사. �
 repo-atlas pack atlas-data.json --out repo-atlas.html                # 네트워크 없이 열리는 HTML 한 파일
 repo-atlas tui atlas-data.json                                       # 터미널에서 보기
 ```
+
+## 큰 C/C++ 저장소
+
+```
+repo-atlas build <repo> --compile-commands full.json --cache-errors --max-rss 24G --out atlas-data.json --report report.json
+repo-atlas cdb slice atlas-data.json --command report_timing --cdb full.json --report report.json --out sub.json   # 커맨드 하나의 번역 단위만
+repo-atlas cdb units <repo> --compile-commands full.json             # build가 고를 번역 단위(JSON 배열)
+```
+
+- `--cache-errors`(`build`만): `#include` 누락·파싱 실패 번역 단위도 캐시함. `--max-rss`(`build`, `update`): 메모리 소프트 상한(Linux만)
+- `cdb slice`는 `--report`가 있어야 닿은 헤더를 포함하는 번역 단위까지 넣는다. `--depth <N>`으로 깊이를, `--include-files <목록 파일>`로 추가 파일을 정한다
+- 사내 등록 함수로 만든 커맨드가 안 보이면 저장소의 `atlas.toml`에 적고 다시 `build`한다. 인자 위치는 0부터이고 멤버 호출의 `this`는 세지 않는다
+
+```toml
+[[cpp.command_registrars]]
+function = "*_register_command"   # *는 임의의 문자열, ::가 있으면 한정 이름과 비교. 먼저 맞은 항목을 씀
+name_arg = 0
+handler_arg = 1
+```
+
+- `build`가 `비리터럴 등록/참조 N건`을 알리면 이름 인자가 리터럴이 아닌 등록이 빠진 것이다. 람다, `std::bind`, 함수 포인터 변수, 색인하지 않은 함수가 핸들러이거나 인자 위치가 틀린 등록은 알림 없이 빠진다

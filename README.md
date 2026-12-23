@@ -77,6 +77,9 @@ repo-atlas build . --no-code --out mycpp.json
 ```
 
 - `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함
+- `cdb slice <atlas> --command <id|라벨>… --cdb <전체 CDB> --out <부분 CDB>`: 커맨드에서 닿는 함수의 번역 단위만 담은 CDB를 씀. `--depth <N>`은 핸들러에서 N홉까지, `--report <빌드 보고서>`는 닿은 헤더를 포함하는 번역 단위까지, `--include-files <목록 파일>`은 한 줄에 하나씩 적은 파일을 더함. `cdb units <폴더> --compile-commands <CDB>`는 `build`가 고를 번역 단위를 JSON 배열로 출력함
+- `build --cache-errors`: `#include`를 찾지 못했거나 파싱에 실패한 C/C++ 번역 단위의 결과도 캐시에 두고 다시 씀
+- `build --max-rss <크기>` / `update --max-rss <크기>`: C/C++ 색인의 메모리 소프트 상한(`24G`, `512MiB`, `1.5G`. 단위는 1024의 거듭제곱). Linux에서만 동작하고 다른 OS에서는 경고 후 무시함
 - `build --shard K/N --cache-dir <폴더>`: 번역 단위 중 `i % N == K`인 조각만 파싱해 캐시에 넣고 끝남(`0 <= K < N`). 데이터를 쓰지 않고 검사도 하지 않으며, `--report`를 주면 보고서만 씀. 모든 조각이 같은 `--cache-dir`과 같은 빌드 옵션을 써야 하고, 마지막의 평소 `build --cache-dir <폴더>`가 캐시에서 읽어 데이터를 만듦. `--no-cache`, 히스토리 옵션(`--append`, `--commits`, `--last`), C/C++가 아닌 언어와는 함께 쓸 수 없음
 - `build --no-code`: 모든 함수의 `code`를 비우고 선언부(`signature`), 정적 지표(`metrics`), 본문 해시(`hash`)만 남김. 모든 언어에서 되고, 언어 브리지를 합친 뒤에 지움. `validate`, `pack`, `diff`, `mcp`(시그니처와 hotspots 지표 포함)는 그대로 되고, `pack`의 화면과 `tui`는 코드 칸이 비어 보임. 이 데이터를 기준으로 한 `update`는 delta도 본문 없이 만듦. 엣지의 분기 조건(`cond`, `sites[].cond`)은 소스의 조건 글자 그대로 남음. 함수 이름, 선언부, 요약, 파일 경로는 남으므로 접근이 제한된 저장소의 데이터는 파일 권한을 소스와 같은 범위로 두고(예: `chmod 640`), 파싱 캐시 폴더(`--cache-dir`)에는 본문이 그대로 있으니 같은 권한으로 둠. 형식은 `docs/DATA-SCHEMA.md` 18장
 - `build --no-ir` / `update --no-ir`: Rust와 C/C++의 히스토리 없는 빌드에서 LLVM IR 2차 컴파일(Mono-IR)을 건너뛰는 빠른 색인. 히스토리 옵션(`--commits`, `--last`, `--append`)과는 함께 쓸 수 없음. C/C++는 람다·템플릿 간접 호출을 좁히지 않고, 보고서에 `irComplete: false`가 기록되며 캐시 키가 기본 빌드와 분리됨. IR이 있고 없음에 따라 간접 호출 엣지가 달라지므로 `update`에는 기준 데이터를 만든 `build`와 같은 값을 줌
@@ -107,7 +110,22 @@ samples = ["설정은 어디서 읽나?"]      # 검색 예시
 features = ["self-update"]            # 명령줄의 --features 등이 있으면 그것이 앞섬
 ```
 
-- 그 밖에 `[policy]`(바뀌면 테스트 전체를 돌릴 경로), `[[couplings]]`(호출 그래프에 보이지 않는 데이터 결합)가 있다. 형식은 `crates/atlas-extract/src/config.rs` 맨 위 주석
+- 그 밖에 `[policy]`(바뀌면 테스트 전체를 돌릴 경로), `[[couplings]]`(호출 그래프에 보이지 않는 데이터 결합)가 있다. 형식은 `crates/atlas-common/src/config.rs` 맨 위 주석
+
+C/C++ 저장소의 사내 커맨드 등록 함수는 `[[cpp.command_registrars]]`로 알려 준다. 여러 번 쓸 수 있다.
+
+```toml
+[[cpp.command_registrars]]            # registry.add("report_timing", "설명", &report_timing_cmd)
+function = "app::Registry::add"       # 등록 함수 이름. *는 임의의 문자열
+name_arg = 0                          # 커맨드 이름 인자의 위치
+handler_arg = 2                       # 핸들러 함수 인자의 위치
+```
+
+- 인자 위치는 0부터 센다. 멤버 함수 호출의 `this`는 세지 않는다
+- `function`에 `::`가 있으면 이름공간과 클래스를 붙인 한정 이름과, 없으면 함수 이름만 비교한다(어느 이름공간이나 클래스에 있어도 맞음). 여러 항목이 맞으면 먼저 적은 것을 쓴다
+- 이름 인자는 문자열 리터럴, 리터럴로 펼쳐지는 `#define`, 괄호나 캐스트(`(char*)"name"`, `static_cast` 등)로 감싼 리터럴, 리터럴로 초기화한 `const char*` 변수를 읽는다. 실행 중에 정해지는 변수, `std::string` 생성자 인자, `const char k[]` 배열은 읽지 않고 `INFO  surfaces: 비리터럴 등록/참조 N건은 정적 추출에서 제외됨`의 N에 더한다
+- 인자 위치가 범위를 벗어나거나 핸들러를 저장소 함수로 풀 수 없으면(람다, `std::bind`, 함수 포인터 변수, 색인하지 않은 함수) 메시지 없이 빠지고 N에도 들어가지 않는다
+- 찾은 등록은 `base.commands`의 커맨드(`id = "tcl:cmd:<이름>:<파일>:<줄>"`, `group = "Tcl"`, `verb = "CMD"`, `label = <이름>`, `root = <핸들러>`)와 `surfaces`의 `kind = "tcl_command"` 레코드가 된다
 
 ### 4. 화면 보기
 
@@ -187,7 +205,8 @@ cargo build --release
 - `build --statechart <폴더>`: TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 `trace.json`으로 상태 차트를 넣고, 구현 함수가 없거나 어느 커맨드에서도 닿지 않는 action을 보고함. 데이터만 있으면 `build --data <파일> --statechart <폴더>`. 화면에 `상태 차트` 탭이 생김(같은 두 상태 사이 전이는 서로 다른 쪽으로 휘어 그림). 형식은 `docs/BUILD-GUIDE.md` 4장
 - `build --features <a,b>`, `--all-features`, `--no-default-features`: 이 cargo feature로 색인함(옵션이 없으면 기본 feature). rust-analyzer와 그것이 빌드 스크립트에 돌리는 `cargo check`에 넘기고, 데이터의 `index`와 보고서, 요약에 적음. `atlas.toml`의 `[index]`로도 주고 명령줄이 앞섬. 히스토리와 `--append`도 같은 설정으로 색인하고, `--append`는 기존 데이터와 설정이 다르면 거부함(`docs/BUILD-GUIDE.md` 2.7)
 - `build <폴더> --lang cpp`, `--compile-commands <파일>`: C/C++ 저장소에서 만듦(`--lang`이 없으면 폴더를 보고 고름). `--jobs <N>`은 번역 단위를 나눠 파싱할 프로세스 수(기본 코어 수, 16까지). `atlas.toml`의 `[cpp]`에 `compile_commands`, `cmake_args`, `build_dir`, `exclude`. 히스토리 옵션(`--commits`, `--last`, `--append`)은 Rust와 같고 커밋마다 필요할 때만 configure함. 파싱 결과 캐시(`--cache-dir`, `--no-cache`)로 바뀌지 않은 번역 단위는 다시 파싱하지 않음. `diff`는 C/C++ 데이터에서 ctest 명령을 보임. `--scip`, feature 옵션은 받지 않음. `docs/BUILD-GUIDE.md` 2.8
-- `build --no-code`, `build --shard K/N`, `cdb generate|audit`: 본문 없는 데이터, 캐시를 나눠 채우기, `compile_commands.json` 만들기와 점검. 위 "C/C++ 저장소"
+- `build --no-code`, `build --shard K/N`, `cdb generate|audit|slice|units`: 본문 없는 데이터, 캐시를 나눠 채우기, `compile_commands.json` 만들기, 점검, 자르기. 위 "C/C++ 저장소"
+- `ingest-profile <atlas> --input <파일>… -o <metrics.json>`: 프로파일을 지표 사이드카로 만듦. `perf script` 텍스트(RHEL 8의 perf 4.18 포함)와 Valgrind 3.16의 DHAT v1(`aps`)도 읽음. `--root <함수|커맨드>`는 그 함수 아래의 호출 사슬만 집계함(`folded`, `perf script`, `firefox`, `dhat`). `perf.data` 바이너리를 주거나 유효한 기록이 0건인 입력이 있으면 사이드카를 쓰지 않고 종료 코드 2
 - `update <기준 파일> <저장소> --out <delta.json>`: 기준 데이터와 지금 작업 트리의 차이만 담은 delta를 만듦. Rust와 C/C++ 데이터에서 되고(기준 데이터의 언어를 따름), `--no-ir`는 기준을 만든 `build`와 같은 값으로 줌. `mcp --delta`와 `diff-data --delta`가 읽음. 형식은 `docs/DATA-SCHEMA.md` 12장
 - `build --jobs <N>`: 히스토리(`--commits`, `--last`, `--append`)에서 커밋 N개를 동시에 색인함(기본 1). 커밋마다 따로 색인하므로 결과는 같고, rust-analyzer가 N개 떠서 메모리도 N배(uv에서 하나에 약 7GB). 히스토리용 임시 worktree는 대상 저장소의 target 폴더를 같이 써서 의존성의 빌드 스크립트와 proc-macro를 커밋마다 다시 빌드하지 않음
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
