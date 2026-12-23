@@ -48,7 +48,7 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
     }
     let mut stdout = std::io::stdout().lock();
     let done: Result<(), Failure> = match cli.command {
-        Command::Cdb { cmd } => return Ok(cdb::run(cmd)?),
+        Command::Cdb { cmd } => return cdb::run(cmd),
         Command::Mcp {
             file,
             data,

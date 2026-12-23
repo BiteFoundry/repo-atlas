@@ -423,6 +423,46 @@ pub fn check_generated(paths: &RemapPaths, headers: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// The coverage of a complete C/C++ `build --report` of `base`. Shard and pch-warm reports fail.
+pub fn load_full_report(path: &Path, base: &atlas_model::Atlas) -> Result<Coverage> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Full {
+        lang: String,
+        targets_from: String,
+        translation_units: usize,
+        functions: Option<usize>,
+        #[serde(flatten)]
+        coverage: Coverage,
+    }
+    let shown = || format!("build report {}", path.display());
+    let r: Full =
+        serde_json::from_slice(&fs::read(path).with_context(shown)?).with_context(shown)?;
+    let units = &r.coverage.unit_coverage;
+    ensure!(
+        matches!(r.lang.as_str(), "cpp" | "c")
+            && !r.targets_from.trim().is_empty()
+            && !units.is_empty()
+            && units.iter().all(|u| !u.unit.trim().is_empty())
+            && r.translation_units == units.len()
+            && (base.base.functions.is_empty() || r.functions.unwrap_or(0) > 0),
+        "{}: not the report of a complete C/C++ build",
+        shown()
+    );
+    let mut covered: Vec<_> = units.iter().map(|u| &u.unit).collect();
+    let mut expected: Vec<_> = (base.compile_config.iter())
+        .flat_map(|c| &c.units)
+        .collect();
+    covered.sort();
+    expected.sort();
+    ensure!(
+        covered == expected,
+        "{}: unitCoverage differs from the atlas's compileConfig.units",
+        shown()
+    );
+    Ok(r.coverage)
+}
+
 pub fn check_coverage(
     parent: &Coverage,
     candidate: &Coverage,
