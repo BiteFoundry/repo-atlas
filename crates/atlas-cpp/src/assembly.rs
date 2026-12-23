@@ -1,4 +1,6 @@
-use crate::direct::{Site, Unreached, direct_sites, edge_list, populate_dyn_candidates};
+use crate::direct::{
+    DirectSites, Site, Unreached, direct_sites, edge_list, populate_dyn_candidates,
+};
 use crate::gather::{Gather, Gathered, production_first};
 use crate::mono::{IrInput, merge_mono_ir};
 use crate::parse::{FnKind, Scope, Sites, Tu, Unit};
@@ -14,8 +16,7 @@ use crate::{
 };
 use atlas_common::config::Config;
 use atlas_model::schema::{
-    Atlas, Base, Command, Crate, Edge, EdgeContext, Function, Policy, RefIndex, Repo, SnapshotMeta,
-    Test,
+    Atlas, Base, Command, Crate, Edge, Function, Policy, RefIndex, Repo, SnapshotMeta, Test,
 };
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -156,6 +157,7 @@ fn build_commands(
         )
     };
     commands.extend(found.commands);
+    edges.reserve_exact(found.edges.len());
     for e in found.edges {
         report.inferred_edges += 1;
         *report.edges.entry(e.kind.as_str().to_string()).or_default() += 1;
@@ -207,6 +209,11 @@ pub(super) struct AssemblyInput<'a> {
     pub read: &'a (dyn Fn(&str) -> Option<String> + Sync),
 }
 
+/// Frees `x`, which no later step reads, on another thread while the caller goes on.
+fn free(x: impl Send + 'static) {
+    std::thread::spawn(move || drop(x));
+}
+
 /// The data from the gathered units. `read` gives a repository file by its relative path.
 pub(super) fn assemble(
     o: &Options,
@@ -231,7 +238,7 @@ pub(super) fn assemble(
         codes,
     } = prepare(o, &input, &mut targets, &mut gathered, &mut laps);
     let Gathered {
-        merged,
+        mut merged,
         unit_owners,
         mut tus,
         bases,
@@ -240,9 +247,41 @@ pub(super) fn assemble(
         mut report,
         unit_bad,
         ref_symbols,
-        ..
+        groups,
+        base_groups,
+        witnesses: _,
     } = gathered;
+    free((groups, base_groups));
     let targets = &targets;
+    laps.lap("ids");
+    // 4. edges; indirect edges after the direct ones: edge_list selects the representative kind
+    let linked = targets.linked();
+    let direct = direct_sites(
+        &Placed {
+            merged: &merged,
+            target_of: &target_of,
+            unit_targets: &unit_targets,
+            unit_owners: &unit_owners,
+            ids: &ids,
+            targets,
+        },
+        &linked,
+        [&bases, &prod_bases],
+        &c2,
+        &tus,
+    );
+    // the calls are sites now
+    let calls: Vec<_> = (merged.iter_mut())
+        .map(|m| {
+            (
+                std::mem::take(&mut m.calls),
+                std::mem::take(&mut m.implicit_dtors),
+                std::mem::take(&mut m.template_bindings),
+            )
+        })
+        .collect();
+    free((bases, calls));
+    laps.lap("edges");
     let placed = Placed {
         merged: &merged,
         target_of: &target_of,
@@ -251,13 +290,10 @@ pub(super) fn assemble(
         ids: &ids,
         targets,
     };
-    laps.lap("ids");
-    // 4. edges; indirect edges after the direct ones: edge_list selects the representative kind
-    let linked = targets.linked();
     let inputs = EdgeInput {
         linked: &linked,
-        bases: &bases,
-        prod_bases: &prod_bases,
+        direct,
+        prod_bases,
         sites: &sites,
         unresolved_at,
         codes: &codes,
@@ -268,33 +304,19 @@ pub(super) fn assemble(
         jobs: o.jobs.max(1),
         scope: input.scope,
         linked: &linked,
-        tus: &tus,
+        tus,
         c2: &c2,
         unit_bad: &unit_bad,
         ref_symbols: &ref_symbols,
     };
-    let (graph, tcl, py, scratch) =
-        build_graph(&placed, calls, codes, records, &mut report, &mut laps);
+    let (graph, tcl, py) = build_graph(&placed, calls, codes, records, &mut report, &mut laps);
+    free((merged, unit_targets, target_of, c2, ids, ref_symbols));
     let atlas = snapshot_atlas(o, input.units, targets, snapshot, graph, &mut report);
     laps.lap("snapshot");
     let history = atlas_model::History::new(&atlas);
     let u = atlas_engine::View::new(history.snapshot(0)).unreached();
     report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
     laps.lap("unreached");
-    // the build's own data is freed on another thread while the caller goes on with the result
-    std::thread::spawn(move || {
-        drop((
-            tus,
-            merged,
-            bases,
-            prod_bases,
-            unit_targets,
-            target_of,
-            c2,
-            ids,
-            scratch,
-        ))
-    });
     (atlas, tcl, py, report)
 }
 
@@ -379,7 +401,7 @@ struct RecordSources<'a> {
     jobs: usize,
     scope: &'a Scope,
     linked: &'a [BTreeSet<usize>],
-    tus: &'a [Tu],
+    tus: Vec<Tu>,
     c2: &'a tests_api::Found,
     unit_bad: &'a [bool],
     ref_symbols: &'a [parse::RawRefSymbol],
@@ -396,7 +418,6 @@ fn build_graph(
     Graph,
     tcl_bridge::ResolvedTclBridge,
     py_bridge::ResolvedPyBridge,
-    CallScratch,
 ) {
     let RecordSources {
         scope,
@@ -414,48 +435,45 @@ fn build_graph(
         ..
     } = *placed;
     let Calls {
-        scratch,
+        out,
+        names,
+        call_sites,
+        unreached,
         ind,
         recovered,
         mut edges,
         mut tests,
         receivers,
     } = calls;
-    let CallScratch {
-        out,
-        names,
-        call_sites,
-        unreached,
-        ..
-    } = &scratch;
     // 5. hubs and names
-    report.hub_threshold = hub_threshold(call_sites);
+    report.hub_threshold = hub_threshold(&call_sites);
     // 6. records
     let mut functions = function_records(
         placed,
         codes,
         RecordInput {
             scope,
-            names,
-            call_sites,
+            names: &names,
+            call_sites: &call_sites,
             recovered: &recovered,
             unresolved_indirect: &ind.unresolved_by_owner,
-            unreached,
+            unreached: &unreached,
             unit_bad,
             c2,
         },
         report,
     );
+    free((call_sites, unreached));
     let unit_target =
         |unit: usize| unit_targets[unit].map(|target| targets.list[target].name.as_str());
-    let tcl = tcl_bridge::resolve(tus, &functions, unit_target);
-    let py = py_bridge::resolve(tus, &functions, unit_target);
+    let tcl = tcl_bridge::resolve(&tus, &functions, unit_target);
+    let py = py_bridge::resolve(&tus, &functions, unit_target);
     laps.lap("records");
     let cmd_input = CommandInput {
         config,
         linked,
-        tus,
-        names,
+        tus: &tus,
+        names: &names,
         functions: &functions,
         c2,
         ind,
@@ -464,16 +482,17 @@ fn build_graph(
     laps.lap("build_commands");
     context::apply(
         placed,
-        tus,
+        &tus,
         c2.test_units(),
         receivers,
         &commands,
         &mut tests,
         &mut edges,
-        out,
+        &out,
         report,
         jobs,
     );
+    free((tus, out, names));
     laps.lap("context");
     populate_dyn_candidates(&mut edges);
     laps.lap("dyn_candidates");
@@ -486,7 +505,7 @@ fn build_graph(
         tests,
         refs,
     };
-    (graph, tcl, py, scratch)
+    (graph, tcl, py)
 }
 
 fn report_ir(tus: &[Tu], unit_targets: &[Option<usize>], scope: &Scope, report: &mut BuildReport) {
@@ -551,25 +570,18 @@ fn ir_complete(scope: &Scope, report: &BuildReport) -> bool {
 type Bases = HashMap<String, Vec<String>>;
 struct EdgeInput<'a> {
     linked: &'a [BTreeSet<usize>],
-    bases: &'a Bases,
-    prod_bases: &'a Bases,
+    direct: DirectSites,
+    prod_bases: Bases,
     sites: &'a Sites,
     unresolved_at: IndexMap<String, usize>,
     codes: &'a [String],
 }
 
-// Keep the large call tables together until the background drop after assembly.
-struct CallScratch {
-    out: Vec<Vec<Site>>,
-    call_sites: Vec<u64>,
-    edge_ctxs: HashMap<(usize, usize), Vec<EdgeContext>>,
-    names: Vec<String>,
-    adj: Vec<Vec<usize>>,
-    unreached: Vec<Unreached>,
-}
-
 struct Calls<'a> {
-    scratch: CallScratch,
+    out: Vec<Vec<Site>>,
+    names: Vec<String>,
+    call_sites: Vec<u64>,
+    unreached: Vec<Unreached>,
     ind: indirect::Resolved,
     recovered: HashSet<(&'a str, u32)>,
     edges: Vec<Edge>,
@@ -587,7 +599,7 @@ fn resolve_calls<'a>(
 ) -> Calls<'a> {
     let EdgeInput {
         linked,
-        bases,
+        direct,
         prod_bases,
         sites,
         unresolved_at,
@@ -601,16 +613,14 @@ fn resolve_calls<'a>(
         targets,
         ..
     } = *placed;
-    let mut base_cleanups = Vec::new();
-    let (mut out, call_sites, edge_ctxs, unreached, receivers) = direct_sites(
-        placed,
-        linked,
-        [bases, prod_bases],
-        c2,
-        tus,
-        &mut base_cleanups,
-    );
-    laps.lap("edges");
+    let DirectSites {
+        mut out,
+        call_sites,
+        edge_ctxs,
+        unreached,
+        receivers,
+        base_cleanups,
+    } = direct;
     member_ptr::bind(tus, c2.test_units());
     let ind = indirect::resolve(
         tus,
@@ -623,10 +633,11 @@ fn resolve_calls<'a>(
             def_units: merged.iter().map(|m| m.units.as_slice()).collect(),
             unit_targets,
             linked,
-            bases: prod_bases,
+            bases: &prod_bases,
             test_units: c2.test_units(),
         },
     );
+    free(prod_bases);
     laps.lap("indirect");
     let names = display_names(placed);
     laps.lap("names");
@@ -665,23 +676,18 @@ fn resolve_calls<'a>(
         }
     }
     laps.lap("mono_ir");
-    let adj: Vec<Vec<usize>> = out
-        .iter()
+    let edges = edge_list(&out, &edge_ctxs, placed, c2, report);
+    drop(edge_ctxs);
+    let adj: Vec<Vec<usize>> = (out.iter())
         .map(|l| l.iter().map(|s| s.to).collect())
         .collect();
-    let scratch = CallScratch {
-        out,
-        call_sites,
-        edge_ctxs,
-        names,
-        adj,
-        unreached,
-    };
-    let edges = edge_list(&scratch.out, &scratch.edge_ctxs, placed, c2, report);
-    let tests = c2.tests(&scratch.adj, ids, targets);
+    let tests = c2.tests(&adj, ids, targets);
     laps.lap("edge_list_tests");
     Calls {
-        scratch,
+        out,
+        names,
+        call_sites,
+        unreached,
         ind,
         recovered,
         edges,

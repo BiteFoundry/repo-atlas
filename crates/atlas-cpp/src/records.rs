@@ -1,8 +1,10 @@
+use crate::merge::SeenUnits;
 use crate::parse::Scope;
-use crate::placement::Placed;
+use crate::placement::{Placed, path_name, rename, repeated};
 use crate::{BuildReport, Merged, extract_meta, parse, tests_api};
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::{Edge, Function, Hub, RefIndex, RefSymbol, RefUse};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const HUB_MIN: u64 = 5;
 const HUB_SHARE: f64 = 0.02;
@@ -26,57 +28,45 @@ pub(super) fn hub_threshold(call_sites: &[u64]) -> u64 {
 pub(super) fn display_names(p: &Placed) -> Vec<String> {
     let merged = p.merged;
     let short = |m: &Merged| {
-        let mut parts: Vec<&str> = m.def.scope[m.def.namespaces.min(m.def.scope.len())..]
-            .iter()
-            .map(String::as_str)
-            .collect();
-        parts.push(&m.def.name);
-        parts.join("::")
+        let classes = &m.def.scope[m.def.namespaces.min(m.def.scope.len())..];
+        path_name(classes.iter().chain([&m.def.name]).map(String::as_str))
     };
     let mut names: Vec<String> = merged.iter().map(short).collect();
     type Step<'a> = &'a dyn Fn(usize, &str) -> String;
     let steps: [Step; 2] = [
         &|i, _| {
             let d = &merged[i].def;
-            let mut parts = d.scope.clone();
-            parts.push(d.name.clone());
-            parts.join("::")
+            path_name(d.scope.iter().chain([&d.name]).map(String::as_str))
         },
         &|i, n| format!("{n}{}", merged[i].def.params),
     ];
     for step in steps {
-        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, n) in names.iter().enumerate() {
-            groups.entry(n.clone()).or_default().push(i);
-        }
-        for list in groups.into_values().filter(|l| l.len() > 1) {
+        let mut renamed = Vec::new();
+        for list in repeated(&names) {
             let next: Vec<String> = list.iter().map(|&i| step(i, &names[i])).collect();
             if next.iter().any(|n| n != &next[0]) {
-                for (&i, n) in list.iter().zip(next) {
-                    names[i] = n;
-                }
+                renamed.extend(list.into_iter().zip(next));
             }
         }
+        rename(&mut names, renamed);
     }
     // still the same: the target when each is in another, else the file
-    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, n) in names.iter().enumerate() {
-        groups.entry(n.clone()).or_default().push(i);
-    }
-    for list in groups.into_values().filter(|l| l.len() > 1) {
+    let mut renamed = Vec::new();
+    for list in repeated(&names) {
         let mut t: Vec<usize> = list.iter().map(|&i| p.target_of[i]).collect();
         t.sort_unstable();
         t.dedup();
         let by_target = t.len() == list.len();
-        for &i in &list {
+        for i in list {
             let tail = if by_target {
                 p.targets.list[p.target_of[i]].name.as_str()
             } else {
                 merged[i].def.file.as_str()
             };
-            names[i] = format!("{} ({tail})", names[i]);
+            renamed.push((i, format!("{} ({tail})", names[i])));
         }
     }
+    rename(&mut names, renamed);
     names
 }
 
@@ -103,12 +93,13 @@ fn outside_calls(
     let unindexed = (unreached.unindexed.iter())
         .filter(|(at, _)| !recovered.contains(&(file, at.line)))
         .count();
-    let external: BTreeSet<parse::At> = (m.external_at.iter())
-        .filter(|(_, seen)| seen.any(&m.units, |u| !test[u]))
-        .map(|(&at, _)| at)
-        .chain(unreached.external.iter().copied())
-        .collect();
-    (unindexed as u32, external.len() as u32)
+    let shown = |seen: &SeenUnits| seen.any(&m.units, |u| !test[u]);
+    let external = m.external_at.values().filter(|seen| shown(seen)).count();
+    // the virtual calls' places not counted yet
+    let dynamic = (unreached.external.iter())
+        .filter(|at| !m.external_at.get(at).is_some_and(shown))
+        .count();
+    (unindexed as u32, (external + dynamic) as u32)
 }
 
 /// The graph functions' records, with their code moved in; summaries, templates, hubs and files
@@ -129,9 +120,9 @@ pub(super) fn function_records(
         unit_bad,
         c2,
     } = input;
-    let mut functions = Vec::with_capacity(p.merged.len());
-    let mut files = HashSet::new();
     let graph: Vec<bool> = (0..codes.len()).map(|i| c2.graph(i)).collect();
+    let mut functions = Vec::with_capacity(graph.iter().filter(|&&g| g).count());
+    let mut files = HashSet::new();
     let hashes = atlas_common::par::map(
         codes.len(),
         |i| codes[i].len(),
@@ -250,11 +241,16 @@ pub(super) fn ref_index(
     syms: &[parse::RawRefSymbol],
 ) -> Option<RefIndex> {
     let kept = || merged.iter().enumerate().filter(|(i, _)| graph(*i));
-    let used: BTreeSet<u32> = kept()
-        .flat_map(|(_, m)| m.refs.iter().map(|r| r.0))
-        .filter(|&s| (s as usize) < syms.len())
+    let mut is_used = vec![false; syms.len()];
+    for r in kept().flat_map(|(_, m)| &m.refs) {
+        if let Some(u) = is_used.get_mut(r.0 as usize) {
+            *u = true;
+        }
+    }
+    let mut used: Vec<u32> = (0..)
+        .zip(is_used)
+        .filter_map(|(s, u)| u.then_some(s))
         .collect();
-    let mut used: Vec<u32> = used.into_iter().collect();
     used.sort_by_key(|&s| {
         let r = &syms[s as usize];
         (r.kind.as_str(), &r.symbol, &r.file, r.line, &r.name)
@@ -266,21 +262,19 @@ pub(super) fn ref_index(
     let mut by_fn = BTreeMap::new();
     for (i, m) in kept() {
         // `m.refs` is in (symbol, line) order: each symbol's lines come sorted and once
-        let mut uses: BTreeMap<u32, RefUse> = BTreeMap::new();
-        for &(s, line, access) in &m.refs {
-            let Some(sym) = new_of.get(s as usize).copied().flatten() else {
-                continue;
-            };
-            let u = uses.entry(sym).or_insert(RefUse {
-                sym,
-                access: 0,
-                lines: Vec::new(),
-            });
-            u.access |= access;
-            u.lines.push(line);
-        }
+        let mut uses: Vec<RefUse> = (m.refs.chunk_by(|a, b| a.0 == b.0))
+            .filter_map(|run| {
+                Some(RefUse {
+                    sym: new_of.get(run[0].0 as usize).copied().flatten()?,
+                    access: run.iter().fold(0, |access, r| access | r.2),
+                    lines: run.iter().map(|r| r.1).collect(),
+                })
+            })
+            .collect();
         if !uses.is_empty() {
-            by_fn.insert(ids[i].clone(), uses.into_values().collect());
+            uses.sort_unstable_by_key(|u| u.sym);
+            uses.shrink_to_fit();
+            by_fn.insert(ids[i].clone(), uses);
         }
     }
     let symbols = (used.iter().map(|&s| &syms[s as usize]))
@@ -305,7 +299,7 @@ pub(super) fn dep_hashes(
     syms: &[parse::RawRefSymbol],
     graph: &[bool],
 ) -> Vec<Option<String>> {
-    let by_id: HashMap<&str, usize> = (ids.iter().enumerate())
+    let by_id: FxHashMap<&str, usize> = (ids.iter().enumerate())
         .map(|(i, id)| (id.as_str(), i))
         .collect();
     let mut out_edges: Vec<Vec<&Edge>> = vec![Vec::new(); merged.len()];
@@ -314,24 +308,44 @@ pub(super) fn dep_hashes(
             out_edges[from].push(e);
         }
     }
-    let callee = |e: &Edge| {
-        let kind = e.kind.as_str();
-        match by_id.get(e.to.as_str()) {
-            Some(&to) => {
-                let d = &merged[to].def;
-                format!("{kind}\t{}\t{}\t{}", d.usr, d.name, d.params)
-            }
-            None => format!("{kind}\t{}", e.to),
-        }
-    };
     let hash = |i: usize| {
-        let callees: BTreeSet<String> = out_edges[i].iter().map(|e| callee(e)).collect();
-        let refs: BTreeSet<String> = (merged[i].refs.iter())
-            .filter_map(|r| syms.get(r.0 as usize))
-            .map(|r| format!("{}\t{}\t{}", r.kind.as_str(), r.symbol, r.sig))
-            .collect();
-        let lines = callees.iter().map(String::as_str).chain(["--refs"]);
-        hex16(lines.chain(refs.iter().map(String::as_str)))
+        // the lines one after another in one buffer, and where each is
+        let mut text = String::new();
+        let mut lines: Vec<(usize, usize)> = Vec::with_capacity(out_edges[i].len());
+        let mut add = |parts: &[&str]| {
+            let start = text.len();
+            for (k, part) in parts.iter().enumerate() {
+                if k > 0 {
+                    text.push('\t');
+                }
+                text.push_str(part);
+            }
+            lines.push((start, text.len()));
+        };
+        for e in &out_edges[i] {
+            let kind = e.kind.as_str();
+            match by_id.get(e.to.as_str()) {
+                Some(&to) => {
+                    let d = &merged[to].def;
+                    add(&[kind, &d.usr, &d.name, &d.params]);
+                }
+                None => add(&[kind, &e.to]),
+            }
+        }
+        // a symbol's uses are next to each other in `refs`: one line for them
+        for uses in merged[i].refs.chunk_by(|a, b| a.0 == b.0) {
+            if let Some(r) = syms.get(uses[0].0 as usize) {
+                add(&[r.kind.as_str(), &r.symbol, &r.sig]);
+            }
+        }
+        let sorted = |lines: &[(usize, usize)]| {
+            let mut v: Vec<&str> = lines.iter().map(|&(a, b)| &text[a..b]).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let (callees, refs) = lines.split_at(out_edges[i].len());
+        hex16((sorted(callees).into_iter().chain(["--refs"])).chain(sorted(refs)))
     };
     atlas_common::par::map(
         merged.len(),

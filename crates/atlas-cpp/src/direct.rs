@@ -1,27 +1,37 @@
-use crate::parse::{At, Call, Tu, intersect_guards, join_guards};
+use crate::parse::{At, Call, Tu, join_guards};
 use crate::placement::Placed;
 use crate::template_context::resolve_template_contexts;
 use crate::{BuildReport, Merged, Near, parse, pick_definition, poly, tests_api, tpl_inst};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::schema::{CallSite, Confidence, Edge, EdgeContext, EdgeKind};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 /// Orders an edge's call sites by position and keeps one per position: the deepest in loops,
 /// guarded by what the calls there share.
-pub(super) fn merge_call_sites(mut v: Vec<(CallSite, Vec<String>)>) -> Vec<CallSite> {
+pub(super) fn merge_call_sites<G: AsRef<[String]>>(mut v: Vec<(CallSite, G)>) -> Vec<CallSite> {
     v.sort_by_key(|(c, _)| (c.line, c.col, std::cmp::Reverse(c.loop_depth)));
-    v.dedup_by(|(c, g), (kept, kept_g)| {
-        let same = (c.line, c.col) == (kept.line, kept.col);
-        if same {
-            intersect_guards(kept_g, g);
-        }
-        same
-    });
-    (v.into_iter())
-        .map(|(c, g)| CallSite {
-            cond: join_guards(&g),
-            ..c
-        })
-        .collect()
+    let mut out = Vec::with_capacity(v.len());
+    for run in v.chunk_by(|(a, _), (b, _)| (a.line, a.col) == (b.line, b.col)) {
+        let c = &run[0].0;
+        out.push(CallSite {
+            line: c.line,
+            col: c.col,
+            loop_depth: c.loop_depth,
+            cond: shared_guards(run.iter().map(|(_, g)| g.as_ref())),
+        });
+    }
+    out.shrink_to_fit();
+    out
+}
+
+/// The guards of the first of `guards` that all the others have too, joined.
+fn shared_guards<'g>(mut guards: impl Iterator<Item = &'g [String]> + Clone) -> Option<String> {
+    let first = guards.next()?;
+    let shared: Vec<String> = (first.iter())
+        .filter(|&g| guards.clone().all(|other| other.contains(g)))
+        .cloned()
+        .collect();
+    join_guards(&shared)
 }
 
 /// A function's calls that make no graph edge, by place.
@@ -47,26 +57,30 @@ pub(super) struct Site {
     pub(super) cond: Vec<String>,
 }
 
-/// The edges each function's calls make, per-edge context transition rules for specialized
-/// templates, and how many graph functions call each with a plain `call` (what hubs count, as
-/// Rust's do).
-#[allow(clippy::type_complexity)]
+/// What the functions' calls make ([`direct_sites`]).
+pub(super) struct DirectSites {
+    /// each function's edges
+    pub(super) out: Vec<Vec<Site>>,
+    /// how many graph functions call each with a plain `call` (what hubs count, as Rust's do)
+    pub(super) call_sites: Vec<u64>,
+    /// per-edge context transition rules for specialized templates
+    pub(super) edge_ctxs: HashMap<(usize, usize), Vec<EdgeContext>>,
+    pub(super) unreached: Vec<Unreached>,
+    pub(super) receivers: poly::ReceiverPlan,
+    /// (function, edge) of the base destructors its cleanups run
+    pub(super) base_cleanups: Vec<(usize, Site)>,
+}
+
+/// The edges each function's calls make. Nothing after this reads the functions' calls.
 pub(super) fn direct_sites(
     p: &Placed,
     linked: &[BTreeSet<usize>],
     [bases, prod_bases]: [&HashMap<String, Vec<String>>; 2],
     c2: &tests_api::Found,
     tus: &[Tu],
-    base_cleanups: &mut Vec<(usize, Site)>,
-) -> (
-    Vec<Vec<Site>>,
-    Vec<u64>,
-    HashMap<(usize, usize), Vec<EdgeContext>>,
-    Vec<Unreached>,
-    poly::ReceiverPlan,
-) {
+) -> DirectSites {
     let merged = p.merged;
-    let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_usr: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (i, m) in merged.iter().enumerate() {
         by_usr.entry(m.def.usr.as_str()).or_default().push(i);
     }
@@ -86,7 +100,7 @@ pub(super) fn direct_sites(
     let template_args = [args(false), args(true)];
     // the definition a call names; a header's is owned by the targets of the units reading it
     // (only one of several definitions of a USR is picked)
-    let owners_of: HashMap<usize, Vec<usize>> = (by_usr.values())
+    let owners_of: FxHashMap<usize, Vec<usize>> = (by_usr.values())
         .filter(|list| list.len() > 1)
         .flatten()
         .map(|&i| {
@@ -101,7 +115,7 @@ pub(super) fn direct_sites(
             (i, t)
         })
         .collect();
-    let owners = |i: usize| owners_of[&i].clone();
+    let owners = |i: usize| owners_of[&i].as_slice();
     let pick = |usr: &str, from: usize, unit: usize| -> Option<usize> {
         let near = Near {
             file: Some(&merged[from].def.file),
@@ -134,16 +148,19 @@ pub(super) fn direct_sites(
             origins: &origins,
             graph_of: &graph_of,
         };
-        let (mut sites, mut unreached, mut called, mut cleanups) = Default::default();
+        let mut sites = Vec::with_capacity(weight(from));
+        let (mut unreached, mut called, mut cleanups) = Default::default();
         let m = &merged[from];
         let args = &template_args[usize::from(!graph)];
         caller.calls(m, args, (&mut sites, &mut unreached), &mut called);
         caller.destructors(m, &mut sites, &mut cleanups);
+        sites.shrink_to_fit();
         (sites, unreached, called, cleanups)
     });
     let mut out: Vec<Vec<Site>> = Vec::with_capacity(merged.len());
     let mut unreached: Vec<Unreached> = Vec::with_capacity(merged.len());
     let mut call_sites = vec![0u64; merged.len()];
+    let mut base_cleanups = Vec::new();
     for (sites, u, called, cleanups) in per {
         out.push(sites);
         unreached.push(u);
@@ -159,12 +176,19 @@ pub(super) fn direct_sites(
 
     // Specialized template receiver bindings and per-caller call-context rules (RCA 6).
     let edge_ctxs = resolve_template_contexts(p, &pick, &prod_overrides, c2, &mut out);
-    (out, call_sites, edge_ctxs, unreached, receivers)
+    DirectSites {
+        out,
+        call_sites,
+        edge_ctxs,
+        unreached,
+        receivers,
+        base_cleanups,
+    }
 }
 
 /// Base method → the methods overriding it, directly or through others.
-pub(super) fn descendants(bases: &HashMap<String, Vec<String>>) -> HashMap<&str, Vec<&str>> {
-    let mut overriders: HashMap<&str, Vec<&str>> = HashMap::new();
+fn descendants(bases: &HashMap<String, Vec<String>>) -> FxHashMap<&str, Vec<&str>> {
+    let mut overriders: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
     for (m, list) in bases {
         for b in list {
             overriders.entry(b.as_str()).or_default().push(m.as_str());
@@ -177,7 +201,7 @@ pub(super) fn descendants(bases: &HashMap<String, Vec<String>>) -> HashMap<&str,
     let collect_overrides = |usr: &str| -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         let mut stack = vec![usr];
-        let mut seen = HashSet::from([usr]);
+        let mut seen = FxHashSet::from_iter([usr]);
         while let Some(u) = stack.pop() {
             for &o in overriders.get(u).into_iter().flatten() {
                 if seen.insert(o) {
@@ -240,7 +264,8 @@ impl<'a> Caller<'a> {
                         || static_class
                             .is_none_or(|c| origins.compatible(c, target, overrides_of(target))))
             };
-            if let Some(to) = pick(&c.usr, from, *unit)
+            let own = pick(&c.usr, from, *unit);
+            if let Some(to) = own
                 && to != from
                 && admits(&c.usr)
             {
@@ -266,21 +291,32 @@ impl<'a> Caller<'a> {
                 }
             }
             self.overrides(c, *unit, overrides, admits, out);
-            self.unreached(c, *unit, overrides, unreached);
+            self.unreached(c, (own, *unit), overrides, unreached);
         }
     }
 
     /// Counts a call that reaches no graph function: neither the callee nor, for a virtual
     /// call, an override is defined in the graph. One RTA or a context pruned is reached.
-    fn unreached(&self, c: &Call, unit: usize, overrides: &[&str], unreached: &mut Unreached) {
+    /// `own`: the callee's definition.
+    fn unreached(
+        &self,
+        c: &Call,
+        (own, unit): (Option<usize>, usize),
+        overrides: &[&str],
+        unreached: &mut Unreached,
+    ) {
         let Self {
             from,
             pick,
             graph_of,
             ..
         } = *self;
-        let picks = |usr: &str| pick(usr, from, unit).is_some_and(|to| to == from || graph_of(to));
-        if c.inferred || c.generated || picks(&c.usr) || overrides.iter().any(|o| picks(o)) {
+        let reached = |to: Option<usize>| to.is_some_and(|to| to == from || graph_of(to));
+        if c.inferred
+            || c.generated
+            || reached(own)
+            || overrides.iter().any(|o| reached(pick(o, from, unit)))
+        {
             return;
         }
         if c.external {
@@ -383,59 +419,6 @@ impl<'a> Caller<'a> {
     }
 }
 
-struct Positions<'a> {
-    sites: HashMap<usize, Vec<CallSite>>,
-    macros: HashMap<usize, (u32, u32, &'a str)>,
-    /// the guards every call to a function shares
-    conds: HashMap<usize, Vec<String>>,
-}
-
-fn positions(list: &[Site]) -> Positions<'_> {
-    let mut sites_by_to: HashMap<usize, Vec<(CallSite, Vec<String>)>> = HashMap::new();
-    let mut macro_by_to: HashMap<usize, (u32, u32, &str)> = HashMap::new();
-    let mut conds: HashMap<usize, Vec<String>> = HashMap::new();
-    for s in list {
-        (conds.entry(s.to))
-            .and_modify(|g| intersect_guards(g, &s.cond))
-            .or_insert_with(|| s.cond.clone());
-        if let Some(a) = s.at
-            && a.line > 0
-        {
-            let site = CallSite {
-                line: a.line,
-                col: (a.col > 0).then_some(a.col),
-                loop_depth: (s.loop_depth > 0).then_some(s.loop_depth),
-                cond: None,
-            };
-            sites_by_to
-                .entry(s.to)
-                .or_default()
-                .push((site, s.cond.clone()));
-        }
-        if s.kind == EdgeKind::Call
-            && !s.inferred
-            && let Some(name) = s.macro_name.as_deref()
-        {
-            let pos = s.at.map_or((u32::MAX, u32::MAX), |a| (a.line, a.col));
-            macro_by_to
-                .entry(s.to)
-                .and_modify(|cur| {
-                    if pos < (cur.0, cur.1) {
-                        *cur = (pos.0, pos.1, name);
-                    }
-                })
-                .or_insert((pos.0, pos.1, name));
-        }
-    }
-    Positions {
-        sites: (sites_by_to.into_iter())
-            .map(|(to, v)| (to, merge_call_sites(v)))
-            .collect(),
-        macros: macro_by_to,
-        conds,
-    }
-}
-
 /// Emit and count each graph pair once. A spawn or channel takes precedence over a call.
 pub(super) fn edge_list(
     out: &[Vec<Site>],
@@ -450,7 +433,8 @@ pub(super) fn edge_list(
         |from| out[from].len(),
         |from| edges_from(from, &out[from], edge_ctxs, p, c2),
     );
-    let edges: Vec<Edge> = per.into_iter().flatten().collect();
+    let mut edges: Vec<Edge> = Vec::with_capacity(per.iter().map(Vec::len).sum());
+    edges.extend(per.into_iter().flatten());
     // the kinds counted in the order they first come, as edge by edge
     let mut count = [0usize; 6];
     let mut first = Vec::new();
@@ -468,7 +452,8 @@ pub(super) fn edge_list(
     edges
 }
 
-/// The edges out of function `from` with its sites `list`, each graph pair once.
+/// The edges out of function `from` with its sites `list`, each graph pair once, as the first of
+/// its sites comes.
 fn edges_from(
     from: usize,
     list: &[Site],
@@ -476,70 +461,81 @@ fn edges_from(
     p: &Placed,
     c2: &tests_api::Found,
 ) -> Vec<Edge> {
-    let ids = p.ids;
-    let mut edges = Vec::new();
-    if c2.graph(from) {
-        let mut done = HashSet::new();
-        // a `call` written plainly somewhere is certain even when a template's dependent call to
-        // the same function comes first (C3-2)
-        let certain: HashSet<usize> = list
-            .iter()
-            .filter(|s| s.kind == EdgeKind::Call && !s.inferred)
-            .map(|s| s.to)
-            .collect();
-        let concurrent: HashMap<_, _> = list
-            .iter()
-            .filter(|s| matches!(s.kind, EdgeKind::Spawn | EdgeKind::Chan))
-            .rev()
-            .map(|s| (s.to, s))
-            .collect();
-        let Positions {
-            sites: mut sites_by_to,
-            macros: macro_by_to,
-            conds,
-        } = positions(list);
-        for s in list {
-            let s = if matches!(s.kind, EdgeKind::Call | EdgeKind::Dyn) {
-                concurrent.get(&s.to).copied().unwrap_or(s)
-            } else {
-                s
-            };
-            if !c2.graph(s.to) || !done.insert(s.to) {
-                continue;
-            }
-            let is_certain = s.kind == EdgeKind::Call && certain.contains(&s.to);
-            let inferred = s.inferred && !is_certain;
-            let mut via = if is_certain { None } else { s.via.clone() };
-            if s.kind == EdgeKind::Call
-                && !inferred
-                && via.is_none()
-                && let Some(&(_, _, name)) = macro_by_to.get(&s.to)
-            {
-                via = Some(format!("macro:{name}"));
-            }
-            let ctx = edge_ctxs.get(&(from, s.to)).cloned();
-            let call_sites = sites_by_to.remove(&s.to).filter(|v| !v.is_empty());
-            edges.push(Edge {
-                from: ids[from].clone(),
-                to: ids[s.to].clone(),
-                kind: s.kind,
-                cond: conds.get(&s.to).and_then(|g| join_guards(g)),
-                via,
-                conf: inferred.then_some(Confidence::Inferred),
-                ctx,
-                sites: call_sites,
-                candidates: None,
-            });
-        }
+    if !c2.graph(from) {
+        return Vec::new();
     }
-    edges
+    // the sites by the function they reach, in their order: a run for each edge
+    let mut order: Vec<usize> = (0..list.len()).filter(|&k| c2.graph(list[k].to)).collect();
+    order.sort_unstable_by_key(|&k| (list[k].to, k));
+    let mut runs: Vec<&[usize]> = (order.chunk_by(|&a, &b| list[a].to == list[b].to)).collect();
+    runs.sort_unstable_by_key(|run| run[0]);
+    (runs.into_iter())
+        .map(|run| edge_of(from, list, run, edge_ctxs, p.ids))
+        .collect()
+}
+
+/// The edge that `run`, all the sites in `list` that reach one function, make.
+fn edge_of(
+    from: usize,
+    list: &[Site],
+    run: &[usize],
+    edge_ctxs: &HashMap<(usize, usize), Vec<EdgeContext>>,
+    ids: &[String],
+) -> Edge {
+    let sites = || run.iter().map(|&k| &list[k]);
+    let plain = |s: &&Site| s.kind == EdgeKind::Call && !s.inferred;
+    let first = &list[run[0]];
+    let s = if matches!(first.kind, EdgeKind::Call | EdgeKind::Dyn) {
+        sites()
+            .find(|s| matches!(s.kind, EdgeKind::Spawn | EdgeKind::Chan))
+            .unwrap_or(first)
+    } else {
+        first
+    };
+    // a `call` written plainly somewhere is certain even when a template's dependent call to
+    // the same function comes first (C3-2)
+    let is_certain = s.kind == EdgeKind::Call && sites().any(|s| plain(&s));
+    let inferred = s.inferred && !is_certain;
+    let mut via = if is_certain { None } else { s.via.clone() };
+    if s.kind == EdgeKind::Call && !inferred && via.is_none() {
+        // the macro of the first place, the earliest site's of several there
+        via = (sites().filter(plain))
+            .filter_map(|s| {
+                let pos = s.at.map_or((u32::MAX, u32::MAX), |a| (a.line, a.col));
+                Some((pos, s.macro_name.as_deref()?))
+            })
+            .min_by_key(|&(pos, _)| pos)
+            .map(|(_, name)| format!("macro:{name}"));
+    }
+    let mut placed: Vec<(CallSite, &[String])> = Vec::with_capacity(run.len());
+    placed.extend(sites().filter_map(|s| {
+        let a = s.at.filter(|a| a.line > 0)?;
+        let site = CallSite {
+            line: a.line,
+            col: (a.col > 0).then_some(a.col),
+            loop_depth: (s.loop_depth > 0).then_some(s.loop_depth),
+            cond: None,
+        };
+        Some((site, s.cond.as_slice()))
+    }));
+    Edge {
+        from: ids[from].clone(),
+        to: ids[s.to].clone(),
+        kind: s.kind,
+        cond: shared_guards(sites().map(|s| s.cond.as_slice())),
+        via,
+        conf: inferred.then_some(Confidence::Inferred),
+        ctx: edge_ctxs.get(&(from, s.to)).cloned(),
+        sites: (!placed.is_empty()).then(|| merge_call_sites(placed)),
+        candidates: None,
+    }
 }
 
 /// Populates `Edge.candidates` on final `dyn` edges after context pruning (A4).
 /// Each `dyn` edge with recorded call sites gets the minimum number of `dyn` edges sharing
 /// `(from, site)` across its sites; edges without call sites omit `candidates`.
 pub(super) fn populate_dyn_candidates(edges: &mut [Edge]) {
-    let mut by_site: HashMap<(&str, u32, Option<u32>), u32> = HashMap::new();
+    let mut by_site: FxHashMap<(&str, u32, Option<u32>), u32> = FxHashMap::default();
     for e in edges.iter() {
         if e.kind != EdgeKind::Dyn {
             continue;
