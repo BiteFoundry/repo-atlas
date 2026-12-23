@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use atlas_common::config::CppConfig;
+use atlas_common::config::{Config, CppConfig};
 
 /// The repository's units to parse, sorted by path, and the number left out.
 fn select_units(
@@ -82,12 +82,16 @@ pub(super) struct Inputs {
     skipped_unit_files: Vec<String>,
     collect_coverage: bool,
     no_cmake: bool,
+    cache_errors: bool,
+    /// `--max-rss` in bytes, where it works (Linux)
+    max_rss: Option<u64>,
     cpp: CppConfig,
     libclang: LibclangInfo,
 }
 
 fn configure(
-    o: &Options,
+    dir: &Path,
+    config: &Config,
     extra: &Extra,
 ) -> anyhow::Result<(Scope, vfs::OverlayVfs, vfs::PathMap, CppConfig)> {
     if let Some((k, n)) = extra.shard {
@@ -101,15 +105,15 @@ fn configure(
     if extra.pch_warm && extra.cache.is_none() {
         bail!("--pch-warm은 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)");
     }
-    let cpp = o.config.cpp.clone().unwrap_or_default();
+    let cpp = config.cpp.clone().unwrap_or_default();
     let symlinks_keep = extra
         .symlinks_keep
         .unwrap_or_else(|| cpp.symlinks.as_deref() == Some("keep"));
-    if !o.dir.is_dir() {
-        bail!("{} 폴더가 없음", o.dir.display());
+    if !dir.is_dir() {
+        bail!("{} 폴더가 없음", dir.display());
     }
-    let root = paths::normalize_path(&o.dir, symlinks_keep);
-    let mut exclude = o.config.exclude.clone();
+    let root = paths::normalize_path(dir, symlinks_keep);
+    let mut exclude = config.exclude.clone();
     exclude.extend(cpp.exclude.iter().cloned());
     let mut raw_include_roots = cpp.include_roots.clone();
     raw_include_roots.extend(extra.include_roots.iter().cloned());
@@ -151,6 +155,50 @@ fn configure(
     Ok((scope, overlay_vfs, path_map, cpp))
 }
 
+/// The units of the compile commands `cc` a build parses, and the number left out
+/// ([`select_units`]): an error when there is none.
+fn read_units(
+    cc: &Path,
+    scope: &Scope,
+    path_map: &vfs::PathMap,
+    build: Option<&Path>,
+    skipped_files: Option<&mut Vec<String>>,
+) -> anyhow::Result<(Vec<(String, Unit)>, usize)> {
+    let units = compdb::read_with_options(cc, path_map, scope.symlinks_keep)?;
+    let (units, skipped) = select_units(units, scope, build, skipped_files);
+    if units.is_empty() {
+        bail!(
+            "{}에 이 저장소({})의 파일을 컴파일하는 명령이 없음",
+            cc.display(),
+            scope.root.display()
+        );
+    }
+    Ok((units, skipped))
+}
+
+/// The units a build of `dir` with these compile commands and options parses, as
+/// `compileConfig.units` lists them: a file once per configuration, sorted. `symlinks_keep` wins
+/// over `config`'s `[cpp] symlinks`; the include roots and path maps are added to `config`'s.
+pub fn selected_compile_units(
+    dir: &Path,
+    compile_commands: &Path,
+    symlinks_keep: bool,
+    include_roots: &[String],
+    path_map: &[String],
+    config: &Config,
+) -> anyhow::Result<Vec<String>> {
+    let extra = Extra {
+        symlinks_keep: Some(symlinks_keep),
+        include_roots: include_roots.to_vec(),
+        path_map: path_map.to_vec(),
+        ..Extra::default()
+    };
+    let (scope, _, path_map, _) = configure(dir, config, &extra)?;
+    let cc = compdb::find(&scope.root, Some(compile_commands))?.expect("given");
+    let (units, _) = read_units(&cc, &scope, &path_map, None, None)?;
+    Ok(units.into_iter().map(|(rel, _)| rel).collect())
+}
+
 /// One load of libclang for what the units need of it.
 fn probe(scope: &mut Scope, units: &[(String, Unit)]) -> anyhow::Result<LibclangInfo> {
     let sample = (scope.vfs_overlay.is_some()).then(|| {
@@ -175,9 +223,12 @@ fn probe(scope: &mut Scope, units: &[(String, Unit)]) -> anyhow::Result<Libclang
 
 impl Inputs {
     pub(super) fn select(o: &Options, extra: &Extra) -> anyhow::Result<Self> {
-        let (mut scope, overlay_vfs, path_map, cpp) = configure(o, extra)?;
+        let max_rss = extra.max_rss.filter(|_| cfg!(target_os = "linux"));
+        if max_rss != extra.max_rss {
+            eprintln!("WARN  --max-rss는 Linux에서만 지원되어 무시됩니다");
+        }
+        let (mut scope, overlay_vfs, path_map, cpp) = configure(&o.dir, o.config, extra)?;
         let root = &scope.root;
-        let symlinks_keep = scope.symlinks_keep;
         let given = o
             .compile_commands
             .clone()
@@ -195,24 +246,17 @@ impl Inputs {
                 root.display()
             ),
         };
-        let units = compdb::read_with_options(&cc, &path_map, symlinks_keep)?;
         // the File API reply next to the compile commands (CMake's build folder)
         let build_of_cc = cc.parent().map(Path::to_path_buf);
         let api_dir = cmake_build.clone().or(build_of_cc);
         let mut skipped_unit_files = Vec::new();
-        let (units, skipped) = select_units(
-            units,
+        let (units, skipped) = read_units(
+            &cc,
             &scope,
+            &path_map,
             cmake_build.as_deref(),
             extra.collect_coverage.then_some(&mut skipped_unit_files),
-        );
-        if units.is_empty() {
-            bail!(
-                "{}에 이 저장소({})의 파일을 컴파일하는 명령이 없음",
-                cc.display(),
-                root.display()
-            );
-        }
+        )?;
         let libclang = probe(&mut scope, &units)?;
         Ok(Self {
             scope,
@@ -225,6 +269,8 @@ impl Inputs {
             skipped_unit_files,
             collect_coverage: extra.collect_coverage,
             no_cmake: extra.no_cmake,
+            cache_errors: extra.cache_errors,
+            max_rss,
             cpp,
             libclang,
         })
@@ -287,6 +333,7 @@ impl Inputs {
         let t = Instant::now();
         let mut session = cache.session(&scope, cmake_build.as_deref());
         session.collect_coverage = self.collect_coverage;
+        session.cache_errors = self.cache_errors;
         let mut heads: Vec<Option<ReplyHead>> = (0..plain.len()).map(|_| None).collect();
         let worker_rss = cache::parse_cached_with_plan(
             Some(&mut session),
@@ -299,6 +346,7 @@ impl Inputs {
                 units: &all_units,
                 to_plan: &shard_to_all,
             }),
+            self.max_rss,
             Out::Heads(&mut |i, mut h| {
                 if !self.collect_coverage {
                     h.includes = Vec::new();
@@ -575,8 +623,9 @@ impl Inputs {
         let skip_ir = project.ir_skip_units(targets, &unit_owners);
         // the results are gathered between the parses: "gather" is the time that took, and
         // "parse" the rest of this step. M3-D: a large build gathers runs of units on threads of
-        // their own as they come, merged in order when the parses end
-        let runs = if units.len() >= RUN_UNITS {
+        // their own as they come, merged in order when the parses end; under `--max-rss` one run
+        // does, as each holds a table of the shared headers' definitions
+        let runs = if units.len() >= RUN_UNITS && self.max_rss.is_none() {
             jobs.min(4)
         } else {
             1
@@ -584,19 +633,22 @@ impl Inputs {
         let mut session = cache.map(|c| c.session(scope, cmake_build.as_deref()));
         if let Some(s) = session.as_mut() {
             s.collect_coverage = self.collect_coverage;
+            s.cache_errors = self.cache_errors;
         }
         let coverage_root = self.collect_coverage.then(|| scope.root.clone());
         let parse = |take: cache::Done<'_>| {
             let mut order = cache::InOrder::in_runs(runs, units.len(), take);
             order.collect_coverage = self.collect_coverage;
             let out = Out::InOrder(&mut order);
-            cache::parse_cached(
+            cache::parse_cached_with_plan(
                 session.as_mut(),
                 scope,
                 &plain,
                 &skip_ir,
                 jobs,
                 o.worker,
+                None,
+                self.max_rss,
                 out,
             )
         };

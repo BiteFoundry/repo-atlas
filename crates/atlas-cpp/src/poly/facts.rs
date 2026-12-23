@@ -1,3 +1,4 @@
+use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
@@ -33,12 +34,37 @@ pub enum Origin {
         #[serde(default)]
         dynamic: bool,
     },
-    Either(Box<Origin>, Box<Origin>),
+    /// Any one of these, made by [`Origin::any`]: a flat list, whatever number of elements an
+    /// initializer has.
+    Any(Vec<Origin>),
     // `dynamic_cast<D*>(value)`: those of the value's classes that are `D` or derive from it.
     Cast(Box<Origin>, String),
     Empty,
     OpenEntry,
     Top,
+}
+
+impl Origin {
+    /// Any one of `items`, each kept once in the order they first come: `Top` when one is, the
+    /// item itself when it is alone.
+    pub fn any(items: impl IntoIterator<Item = Self>) -> Self {
+        let mut all = IndexSet::new();
+        for item in items {
+            match item {
+                Self::Top => return Self::Top,
+                Self::Empty => {}
+                // its items were flattened, and neither `Top` nor `Empty`, when it was made
+                Self::Any(nested) => all.extend(nested),
+                one => {
+                    all.insert(one);
+                }
+            }
+        }
+        match all.len() {
+            0 | 1 => all.pop().unwrap_or(Self::Empty),
+            _ => Self::Any(all.into_iter().collect()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -89,4 +115,20 @@ impl Facts {
 pub(crate) struct Method {
     pub(crate) class: String,
     pub(super) pure: bool,
+}
+
+#[test]
+fn any_is_flat_and_keeps_each_origin_once() {
+    let slot = |i: usize| Origin::Slot(Slot::Local(format!("v{i}")));
+    let (a, b) = (slot(0), slot(1));
+    assert_eq!(Origin::any([]), Origin::Empty);
+    assert_eq!(Origin::any([Origin::Empty, a.clone(), a.clone()]), a);
+    let nested = Origin::any([b.clone(), a.clone()]);
+    assert_eq!(
+        Origin::any([a.clone(), nested, Origin::Empty]),
+        Origin::Any(vec![a.clone(), b])
+    );
+    assert_eq!(Origin::any([a, Origin::Top]), Origin::Top);
+    // more slots than a value holds classes: they may all hold one class
+    assert!(matches!(Origin::any((0..65).map(slot)), Origin::Any(v) if v.len() == 65));
 }

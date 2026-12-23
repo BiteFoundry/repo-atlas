@@ -482,6 +482,8 @@ fn cpp_extra(
         shard,
         shard_by: atlas_cpp::ShardBy::Mod,
         pch_warm: false,
+        cache_errors: cpp.cache_errors,
+        max_rss: cpp.max_rss,
     }
 }
 

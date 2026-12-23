@@ -178,7 +178,7 @@ pub(super) struct BuildArgs {
     #[arg(long)]
     pub(super) statechart: Option<PathBuf>,
     /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
-    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard", "shard_by", "pch_warm"])]
+    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard", "shard_by", "pch_warm", "cache_errors", "max_rss"])]
     pub(super) data: Option<PathBuf>,
     /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 16까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -261,6 +261,12 @@ pub(super) struct CppArgs {
     /// C/C++: 매크로-격리 클러스터 PCH를 활성화해 대규모 C/C++ 콜드 인덱싱을 가속한다
     #[arg(long)]
     pub(super) fast_pch: bool,
+    /// C/C++: `#include`를 찾지 못했거나 파싱에 실패한 번역 단위의 결과도 캐시에 저장하고 다시 쓴다. 없던 헤더를 나중에 추가해도 그 결과를 계속 쓰므로, 그때는 이 옵션 없이 빌드할 것
+    #[arg(long)]
+    pub(super) cache_errors: bool,
+    /// C/C++: 색인에 쓸 메모리 상한 (예: 24G, 512MiB). 상한에 가까워지면 파싱 프로세스를 새로 띄우고 동시에 파싱하는 수를 줄인다. Linux에서만 동작함
+    #[arg(long, value_name = "SIZE", value_parser = atlas_common::parse_byte_size)]
+    pub(super) max_rss: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -363,4 +369,28 @@ pub(super) fn mcp_slots(
         });
     }
     Ok(slots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_rss_is_a_size_and_not_for_data() {
+        let parse = |more: &[&str]| {
+            Cli::try_parse_from(["repo-atlas", "build"].iter().chain(more)).map(|c| c.command)
+        };
+        let Ok(Command::Build(args)) = parse(&[".", "--max-rss", "24G", "--cache-errors"]) else {
+            panic!("a build");
+        };
+        assert_eq!(args.cpp.max_rss, Some(24 << 30));
+        assert!(args.cpp.cache_errors);
+        for bad in ["0", "-1G", "4X"] {
+            assert!(parse(&[".", "--max-rss", bad]).is_err(), "{bad}");
+        }
+        let data = ["--data", "a.json", "--statechart", "sc"];
+        assert!(parse(&data).is_ok());
+        assert!(parse(&[&data[..], &["--max-rss", "1G"]].concat()).is_err());
+        assert!(parse(&[&data[..], &["--cache-errors"]].concat()).is_err());
+    }
 }

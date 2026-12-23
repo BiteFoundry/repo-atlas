@@ -179,6 +179,8 @@ fn worker_ends_with_its_peak_memory_on_linux_only() {
     input.extend_from_slice(&0u32.to_le_bytes());
     let mut out = Vec::new();
     atlas_cpp::worker_lines(input.as_slice(), &mut out).unwrap();
+    // it says it is ready before anything else
+    let out = out.strip_prefix(b"RDY1").expect("ready");
     if cfg!(target_os = "linux") {
         // [u8 2][u32 len][postcard WorkerMeta]
         assert_eq!(out[0], 2, "{out:?}");
@@ -273,6 +275,164 @@ fn shards_warm_the_cache_for_an_identical_unsharded_build() {
         warm_json == baseline_json,
         "the atlas of the warmed cache differs"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// `--max-rss` far below what any process holds: units and cached results go one at a time and
+/// each worker process parses one unit (Linux), and the data is the same.
+#[test]
+fn a_build_over_its_memory_limit_ends_with_the_same_atlas() {
+    let (root, db) = project("max-rss");
+    let baseline = build(&root, &db, 1, None, None).unwrap();
+    let baseline_json = serde_json::to_string(&baseline.atlas).unwrap();
+    for jobs in [1, 4] {
+        let cache = Cache::open(&root.join(format!("cache-{jobs}"))).unwrap();
+        let limited = |shard| Extra {
+            cache: Some(&cache),
+            max_rss: Some(1),
+            shard,
+            ..Extra::default()
+        };
+        let shard = build_extra(&root, &db, jobs, &limited(Some((0, 2)))).unwrap();
+        assert_eq!(shard.report.cache.unwrap().stored, 3);
+        for hits in [3, 6] {
+            let built = build_extra(&root, &db, jobs, &limited(None)).unwrap();
+            assert_eq!(built.report.cache.as_ref().unwrap().hits, hits);
+            let peak = built.report.worker_peak_rss_bytes;
+            assert_eq!(peak.is_some(), cfg!(target_os = "linux") && hits < 6);
+            assert!(serde_json::to_string(&built.atlas).unwrap() == baseline_json);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A unit with a missing `#include` is read from the cache with `--cache-errors` alone.
+#[test]
+fn cache_errors_keeps_a_unit_with_a_missing_include() {
+    let (root, db) = project("cache-errors");
+    fs::write(
+        root.join("f.c"),
+        "#include \"gone.h\"\nint f_c(int v) { return v; }\n",
+    )
+    .unwrap();
+    let cache = Cache::open(&root.join("cache")).unwrap();
+    let run = |cache_errors, shard| {
+        let extra = Extra {
+            cache: Some(&cache),
+            cache_errors,
+            shard,
+            ..Extra::default()
+        };
+        let built = build_extra(&root, &db, 2, &extra).unwrap();
+        assert_eq!(built.report.units_with_errors, 1);
+        let stats = built.report.cache.unwrap();
+        let atlas = serde_json::to_string(&built.atlas).unwrap();
+        ((stats.hits, stats.stored, stats.not_stored), atlas)
+    };
+    let all = Some((0, 1));
+    let (stats, cold) = run(false, None);
+    assert_eq!(stats, (0, 5, 1));
+    assert_eq!(run(true, None).0, (5, 1, 0));
+    let (stats, warm) = run(true, None);
+    assert_eq!(stats, (6, 0, 0));
+    assert!(warm == cold);
+    assert_eq!(run(true, all).0, (6, 0, 0));
+    assert_eq!(run(false, None).0, (5, 0, 1));
+    assert_eq!(run(false, all).0, (5, 0, 1));
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// An initializer of 2,000 pointers parses in the worker processes, and a call through one of 65
+/// that all hold one class reaches that class's method alone.
+#[test]
+fn a_large_initializer_parses_and_keeps_its_classes() {
+    let (root, db) = project("initializer");
+    let list = |n: usize, item: &dyn Fn(usize) -> String| -> String { (0..n).map(item).collect() };
+    let header = "struct Base { virtual int m() = 0; };\n\
+                  struct A : Base { int m() override { return 1; } };\n\
+                  struct B : Base { int m() override { return 2; } };\n";
+    let slots = format!(
+        "{header}int slots() {{\n{}Base* all[] = {{{}}};\nreturn all[0]->m();\n}}\n",
+        list(65, &|i| format!("Base* p{i} = new A;\n")),
+        list(65, &|i| format!("p{i}, ")),
+    );
+    let large = format!(
+        "{header}{}Base* table[] = {{{}}};\nint large() {{ return table[0]->m(); }}\n",
+        list(2000, &|i| format!("static Base* g{i} = new A;\n")),
+        list(2000, &|i| format!("g{i}, ")),
+    );
+    fs::write(root.join("a.cpp"), slots).unwrap();
+    fs::write(root.join("b.cpp"), large).unwrap();
+    let mut atlases = Vec::new();
+    for jobs in [1, 4] {
+        let cache = Cache::open(&root.join(format!("cache-{jobs}"))).unwrap();
+        for hits in [0, FILES.len()] {
+            let built = build(&root, &db, jobs, Some(&cache), None).unwrap();
+            assert_eq!(built.report.failed_units, Vec::<String>::new());
+            assert_eq!(built.report.cache.as_ref().unwrap().hits, hits);
+            atlases.push(built.atlas);
+        }
+    }
+    let name = |id: &str| {
+        let f = atlases[0].base.functions.iter().find(|f| f.id == id);
+        f.unwrap().name.clone()
+    };
+    let from_slots: Vec<String> = (atlases[0].base.edges.iter())
+        .filter(|e| name(&e.from) == "slots")
+        .map(|e| e.to.clone())
+        .collect();
+    assert_eq!(from_slots.len(), 1, "{from_slots:?}");
+    assert!(from_slots[0].contains("A::m"), "{from_slots:?}");
+    let first = serde_json::to_string(&atlases[0]).unwrap();
+    for atlas in &atlases[1..] {
+        assert!(serde_json::to_string(atlas).unwrap() == first);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_selected_units_are_those_a_build_records() {
+    let (root, db) = project("units");
+    let mut entries: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&db).unwrap()).unwrap();
+    let list = entries.as_array_mut().unwrap();
+    // the same command again, another configuration, and a resource script
+    list.push(list[0].clone());
+    let mut variant = list[1].clone();
+    variant["arguments"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!("-DOTHER"));
+    list.push(variant);
+    list.push(json!({"directory": root, "file": "x.rc", "arguments": ["rc", "x.rc"]}));
+    fs::write(&db, entries.to_string()).unwrap();
+    let config = Config::from_toml("[cpp]\nexclude = ['e.cpp']\n").unwrap();
+    let units = atlas_cpp::selected_compile_units(&root, &db, false, &[], &[], &config).unwrap();
+    assert_eq!(units, ["a.cpp", "b.cpp", "b.cpp", "c.cpp", "d.cpp", "f.c"]);
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let options = Options {
+        dir: root.clone(),
+        compile_commands: Some(db),
+        worker: Some(&worker),
+        jobs: 2,
+        repo: Repo {
+            name: "units".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+            library: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &config,
+    };
+    let built = atlas_cpp::build(&options).unwrap();
+    assert_eq!(built.atlas.compile_config.unwrap().units, units);
     fs::remove_dir_all(root).unwrap();
 }
 

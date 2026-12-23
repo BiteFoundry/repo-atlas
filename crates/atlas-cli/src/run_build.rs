@@ -144,7 +144,7 @@ fn check_snapshot_options(
         || (lang != Lang::Cpp && (cpp_only || (no_ir && lang != Lang::Rust)))
     {
         return Err(Failure::Other(anyhow::anyhow!(
-            "--no-git, --no-cmake, --snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir, --fast-pch는 히스토리 없는 C/C++ 빌드(--lang cpp)에만, --no-ir는 히스토리 없는 Rust나 C/C++ 빌드에만 씀"
+            "--no-git, --no-cmake, --snapshot-id, --snapshot-label, --symlinks, --include-root, --path-map, --overlay, --clang-resource-dir, --fast-pch, --cache-errors, --max-rss는 히스토리 없는 C/C++ 빌드(--lang cpp)에만, --no-ir는 히스토리 없는 Rust나 C/C++ 빌드에만 씀"
         )));
     }
     Ok(())

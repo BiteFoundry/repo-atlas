@@ -63,7 +63,7 @@ fn uses_own(f: &str, from: &Origin, static_locals: &FxHashSet<&str>) -> bool {
     match from {
         Origin::Slot(Slot::Param(g, _)) => g == f,
         Origin::Slot(Slot::Local(u)) => call_local(u, static_locals),
-        Origin::Either(a, b) => uses_own(f, a, static_locals) || uses_own(f, b, static_locals),
+        Origin::Any(items) => items.iter().any(|o| uses_own(f, o, static_locals)),
         Origin::Cast(v, _) => uses_own(f, v, static_locals),
         _ => false,
     }
@@ -108,9 +108,12 @@ impl<'a> Frame<'a, '_> {
                 self.values.insert(slot, v.clone());
                 v
             }
-            Origin::Either(a, b) => {
-                let mut v = self.eval(origins, overrides, a);
-                v.extend(self.eval(origins, overrides, b));
+            Origin::Any(items) => {
+                // every item is read, also past `Top`: its slots join the frame
+                let mut v = Val::Set(BTreeSet::new());
+                for item in items {
+                    v.extend(self.eval(origins, overrides, item));
+                }
                 v
             }
             Origin::Cast(value, class) => match self.eval(origins, overrides, value) {

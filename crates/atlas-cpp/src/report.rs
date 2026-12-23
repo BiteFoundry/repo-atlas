@@ -373,7 +373,12 @@ impl Laps {
 /// The peak resident memory (`VmHWM`, in kB) in the text of Linux's `/proc/self/status`, in
 /// bytes (B4).
 pub fn parse_proc_status_vmhwm(text: &str) -> Option<u64> {
-    let rest = text.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    proc_status_bytes(text, "VmHWM:")
+}
+
+/// The memory of `field` in the text of a `/proc/<pid>/status`, in bytes.
+fn proc_status_bytes(text: &str, field: &str) -> Option<u64> {
+    let rest = text.lines().find_map(|l| l.strip_prefix(field))?;
     let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
     Some(kb.saturating_mul(1024))
 }
@@ -388,6 +393,17 @@ pub(crate) fn current_peak_rss_bytes() -> Option<u64> {
     {
         None
     }
+}
+
+/// The resident memory in bytes of process `pid`, this one without; none where there is no
+/// `/proc/<pid>/status`.
+pub(crate) fn current_rss_bytes(pid: Option<u32>) -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let pid = pid.map_or_else(|| "self".into(), |p| p.to_string());
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    proc_status_bytes(&status, "VmRSS:")
 }
 
 /// One more entry of [`BuildReport::timings`]: a phase that took `wall`, and the peak memory now.

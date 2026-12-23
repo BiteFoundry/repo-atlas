@@ -178,10 +178,12 @@ impl<'tu> Collect<'_, 'tu> {
             }
             E::NullPtrLiteralExpr => Origin::Empty,
             // The elements: `std::vector<Base*>{new A, new B}`, `Base* p{q}`.
-            E::InitListExpr => children(e)
-                .map(|c| self.expr(c, owner))
-                .reduce(|a, b| Origin::Either(Box::new(a), Box::new(b)))
-                .unwrap_or(Origin::Empty),
+            E::InitListExpr => {
+                // every element is read, also after one that may hold anything: reading a call
+                // or a cast records facts of its own
+                let elements: Vec<_> = children(e).map(|c| self.expr(c, owner)).collect();
+                Origin::any(elements)
+            }
             E::ConditionalOperator => self.conditional_value(e, owner),
             E::DynamicCastExpr => match e.get_type().and_then(|t| self.typed(t)) {
                 Some((_, class)) => Origin::Cast(Box::new(inner(self)), class),
@@ -200,9 +202,7 @@ impl<'tu> Collect<'_, 'tu> {
 
     fn conditional_value(&mut self, e: Entity<'tu>, owner: Entity<'tu>) -> Origin {
         match children(e).collect::<Vec<_>>().as_slice() {
-            &[_, a, b] => {
-                Origin::Either(Box::new(self.expr(a, owner)), Box::new(self.expr(b, owner)))
-            }
+            &[_, a, b] => Origin::any([self.expr(a, owner), self.expr(b, owner)]),
             _ => Origin::Top,
         }
     }

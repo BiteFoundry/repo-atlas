@@ -9,12 +9,13 @@
 //! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
 //!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
 //!   those hashes and the exclusion status of its checkout dependencies still match
-//! - an entry is `b"AC24"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
+//! - an entry is `b"AC25"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
 //!   variants' read files, ids and heads (`VariantMeta`, postcard) first, then each variant's
 //!   `Tu` (postcard) in the same order. A lookup that misses reads only the first frame, a hit
 //!   seeks to its own past the lengths the list gives, a shard (`--shard`) reads none
 //! - a unit with an `#include` clang did not find is not stored: a file of that name added later
-//!   would change it
+//!   would change it. With `--cache-errors` it is stored, as is one libclang could not parse, and
+//!   only builds with `--cache-errors` read such a result
 //!
 //! The same inputs give the same `Tu` with or without the cache, so the data does not depend on
 //! it (`tests/history.rs` builds every commit both ways).
@@ -35,9 +36,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/24";
+const FORMAT: &str = "repo-atlas-cpp-cache/25";
 /// What an entry starts with.
-const MAGIC: &[u8; 4] = b"AC24";
+const MAGIC: &[u8; 4] = b"AC25";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
@@ -202,6 +203,8 @@ struct CachedHead {
     error_count: usize,
     errors: Vec<String>,
     error_categories: crate::parse::ErrorCategories,
+    missing_include: bool,
+    failed: Option<String>,
 }
 
 impl CachedHead {
@@ -216,17 +219,19 @@ impl CachedHead {
                 .map(|e| places.generic(e).into())
                 .collect(),
             error_categories: head.error_categories.clone(),
+            missing_include: head.missing_include,
+            failed: head.failed.as_deref().map(|f| places.generic(f).into()),
         }
     }
 
-    /// The head in this checkout: a stored result has no failure and no missing `#include`.
+    /// The head in this checkout.
     fn reply(&self, places: &Placeholders) -> ReplyHead {
         ReplyHead {
             file: places.concrete(&self.file).into_owned(),
             includes: self.includes.clone(),
-            failed: None,
+            failed: self.failed.as_deref().map(|f| places.concrete(f).into()),
             error_count: self.error_count,
-            missing_include: false,
+            missing_include: self.missing_include,
             errors: self
                 .errors
                 .iter()
@@ -600,6 +605,7 @@ impl Cache {
         let build = build.map(|b| scope.normalize(b));
         Session {
             collect_coverage: false,
+            cache_errors: false,
             cache: self,
             scope,
             places: Placeholders::new(&scope.root, build.as_deref()),
@@ -615,6 +621,8 @@ impl Cache {
 /// The cache while one checkout is built: file hashes inside it are read once per build.
 pub struct Session<'a> {
     pub(crate) collect_coverage: bool,
+    /// `--cache-errors` ([`Self::keeps`])
+    pub(crate) cache_errors: bool,
     cache: &'a Cache,
     scope: &'a Scope,
     build: Option<PathBuf>,
@@ -779,16 +787,27 @@ impl Session<'_> {
         let digest = h.finalize();
         let k = hex(&digest);
         Some(Key {
-            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r24")),
+            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r25")),
             byte: digest[0],
         })
     }
 
-    /// Whether the files `meta`'s parse read still have their content and exclusion status.
+    /// Whether the session stores and reads a result: one with a missing `#include` or a failed
+    /// parse only with `--cache-errors`.
+    pub(crate) fn keeps(&self, missing_include: bool, failed: bool) -> bool {
+        self.cache_errors || !(missing_include || failed)
+    }
+
+    fn reads(&self, meta: &VariantMeta<&str>) -> bool {
+        self.keeps(meta.head.missing_include, meta.head.failed.is_some())
+    }
+
+    /// Whether the session reads `meta`'s result and the files its parse read still have their
+    /// content and exclusion status.
     fn matches(&self, meta: &VariantMeta<&str>) -> bool {
-        meta.excluded_deps
-            .iter()
-            .all(|(rel, excluded)| self.scope.excluded(rel) == *excluded)
+        self.reads(meta)
+            && (meta.excluded_deps.iter())
+                .all(|(rel, excluded)| self.scope.excluded(rel) == *excluded)
             && meta
                 .deps
                 .iter()
@@ -862,13 +881,18 @@ impl Session<'_> {
     /// The stored result of `key` with id `expected_id`, wherever later writes moved it, read from
     /// the entry the id was found in; none when it is gone or cannot be read.
     pub(crate) fn load_variant(&self, key: &Key, expected_id: &[u8; 32]) -> Option<Tu> {
-        self.read_tu(key, |metas| metas.iter().position(|m| m.id == *expected_id))
+        self.read_tu(key, |metas| {
+            (metas.iter()).position(|m| m.id == *expected_id && self.reads(m))
+        })
     }
 
+    /// The files a parse read, with their hashes; none when one cannot be read, which an `error`
+    /// result goes without.
     fn dependency_hashes(
         &self,
         unit: &Unit,
         includes: &[PathBuf],
+        error: bool,
     ) -> Option<Vec<(String, Digest16)>> {
         let mut deps: Vec<(String, Digest16)> = Vec::with_capacity(includes.len());
         let mut dirs = Vec::new();
@@ -903,7 +927,11 @@ impl Session<'_> {
                 &canonical
             };
 
-            let h = self.hash(p)?;
+            let h = match self.hash(p) {
+                Some(h) => h,
+                None if error => continue,
+                None => return None,
+            };
             deps.push((self.generic(&p.to_string_lossy()).into_owned(), h));
         }
         deps.sort();
@@ -912,8 +940,8 @@ impl Session<'_> {
         Some(deps)
     }
 
-    fn meta(&self, unit: &Unit, includes: &[PathBuf]) -> Option<VariantMeta> {
-        let deps = self.dependency_hashes(unit, includes)?;
+    fn meta(&self, unit: &Unit, includes: &[PathBuf], error: bool) -> Option<VariantMeta> {
+        let deps = self.dependency_hashes(unit, includes, error)?;
         let mut excluded_deps: Vec<_> = std::iter::once(&unit.file)
             .chain(includes)
             .filter_map(|p| crate::paths::relative_to(&self.scope.root, p))
@@ -935,11 +963,11 @@ impl Session<'_> {
         })
     }
 
-    /// Stores a parsed result under `key` and counts it: one with a missing `#include` or a
-    /// failed parse is not stored.
+    /// Stores a parsed result under `key` when the session keeps it, and counts it.
     pub fn put(&mut self, key: &Key, unit: &Unit, tu: &mut Tu) {
         self.stats.parsed += 1;
-        let stored = !tu.missing_include && tu.failed.is_none() && self.store(key, unit, tu);
+        let stored =
+            self.keeps(tu.missing_include, tu.failed.is_some()) && self.store(key, unit, tu);
         if stored {
             self.stats.stored += 1;
         } else {
@@ -964,7 +992,7 @@ impl Session<'_> {
 
     /// Stores a parsed result, given as its head (with the files it read) and its bytes as a
     /// worker process writes them, under `key` (newest first, [`VARIANTS`] at most). The caller
-    /// stores only results without a missing `#include` or a failure. The results of one key are
+    /// stores only results the session keeps ([`Self::keeps`]). The results of one key are
     /// merged one at a time, those of other keys at once; the results kept are copied as they are
     /// stored. Writing goes through a temporary file and a rename, so a reader never sees half an
     /// entry; a failed write only loses the entry.
@@ -975,7 +1003,8 @@ impl Session<'_> {
         head: &ReplyHead,
         raw: &[u8],
     ) -> PutOutcome {
-        let Some(mut meta) = self.meta(unit, &head.includes) else {
+        let error = head.missing_include || head.failed.is_some();
+        let Some(mut meta) = self.meta(unit, &head.includes, error) else {
             return PutOutcome::NotStored;
         };
         meta.head = CachedHead::of(head, &self.places);
@@ -1111,6 +1140,11 @@ pub(crate) struct Cached<'c> {
 impl Cached<'_> {
     pub(crate) fn hit(&self, i: usize) -> bool {
         self.ids[i].is_some()
+    }
+
+    /// Whether the cache keeps a result ([`Session::keeps`]).
+    pub(crate) fn keeps(&self, missing_include: bool, failed: bool) -> bool {
+        self.session.keeps(missing_include, failed)
     }
 
     /// The session's build folder.
@@ -1286,10 +1320,8 @@ pub(crate) struct PchPlan<'a> {
     pub to_plan: &'a [usize],
 }
 
-/// The results of `units` handed to `out` (`worker::run`): those `session` has, each read
-/// when its turn comes, and the others parsed and stored meanwhile; without a session, all parsed.
-/// Gives the largest peak memory the worker processes told of (Linux), in bytes. A unit `skip_ir`
-/// marks parses without IR, and is stored so.
+/// [`parse_cached_with_plan`] with the PCHs planned over `units` and no `--max-rss`.
+#[cfg(test)]
 pub(crate) fn parse_cached(
     session: Option<&mut Session>,
     scope: &Scope,
@@ -1299,10 +1331,16 @@ pub(crate) fn parse_cached(
     worker: Option<&crate::WorkerCommand>,
     out: crate::worker::Out,
 ) -> anyhow::Result<Option<u64>> {
-    parse_cached_with_plan(session, scope, units, skip_ir, jobs, worker, None, out)
+    parse_cached_with_plan(
+        session, scope, units, skip_ir, jobs, worker, None, None, out,
+    )
 }
 
-/// [`parse_cached`] with the PCHs planned over `plan`'s units.
+/// The results of `units` handed to `out` (`worker::run`): those `session` has, each read
+/// when its turn comes, and the others parsed and stored meanwhile; without a session, all parsed.
+/// Gives the largest peak memory the worker processes told of (Linux), in bytes. A unit `skip_ir`
+/// marks parses without IR, and is stored so. The PCHs are planned over `plan`'s units, else over
+/// `units`; `max_rss` is `--max-rss` in bytes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_cached_with_plan(
     session: Option<&mut Session>,
@@ -1312,6 +1350,7 @@ pub(crate) fn parse_cached_with_plan(
     jobs: usize,
     worker: Option<&crate::WorkerCommand>,
     plan: Option<PchPlan>,
+    max_rss: Option<u64>,
     out: crate::worker::Out,
 ) -> anyhow::Result<Option<u64>> {
     use crate::worker::run;
@@ -1325,6 +1364,7 @@ pub(crate) fn parse_cached_with_plan(
             worker,
             None,
             plan,
+            max_rss,
             out,
             &mut progress,
         )?;
@@ -1364,6 +1404,7 @@ pub(crate) fn parse_cached_with_plan(
         worker,
         Some(&cached),
         plan,
+        max_rss,
         out,
         &mut progress,
     )?;
@@ -1980,7 +2021,7 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         let s = c.session(&scope, None);
         let k = s.key(&unit).expect("key");
-        assert_eq!(k.path.extension(), Some("r24".as_ref()));
+        assert_eq!(k.path.extension(), Some("r25".as_ref()));
         assert_eq!(s.get(&k), Some(tu("two")));
         assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")), "second now");
         assert_eq!(s.load_variant(&k, &ids[1]), Some(tu("two")));
@@ -2083,7 +2124,10 @@ mod tests {
             }
         });
         for (i, h) in headers.iter().enumerate() {
-            let id = s.meta(first, std::slice::from_ref(h)).expect("meta").id;
+            let id = s
+                .meta(first, std::slice::from_ref(h), false)
+                .expect("meta")
+                .id;
             assert_eq!(s.load_variant(&key, &id), Some(tu(i)));
         }
         let bucket = key.path.parent().expect("bucket");
@@ -2160,24 +2204,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A cache that has every unit starts no worker process; a result gone after it was matched
-    /// is parsed here.
+    /// A cache that has every unit starts a worker process only for a result gone after it was
+    /// matched, and one for all of those.
     #[test]
-    fn a_full_cache_starts_no_worker_and_parses_a_result_gone_here() {
+    fn a_full_cache_starts_a_worker_only_for_a_result_gone() {
         let (dir, scope, units, c) = stored("full", 8);
         let mut fill = c.session(&scope, None);
         let k = fill.key(&units[0]).expect("key");
         fill.put(&k, &units[0], &mut Tu::default());
         let mut session = c.session(&scope, None);
-        let gone = session.key(&units[5]).expect("key").path;
+        // past the window (4 with 2 jobs) until the first result is handed on
+        let gone = [5, 7].map(|i| session.key(&units[i]).expect("key").path);
         let mut names = Vec::new();
         let mut take = |i: usize, tu: Tu| {
             if i == 0 {
-                std::fs::remove_file(&gone).expect("remove");
+                gone.iter()
+                    .for_each(|g| std::fs::remove_file(g).expect("remove"));
             }
             names.push(tu.defs.first().map(|d| d.name.clone()));
         };
-        let no_worker = || -> std::process::Command { panic!("a worker process for a full cache") };
+        let started = std::sync::Arc::new(AtomicU64::new(0));
+        let count = started.clone();
+        let counted = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            worker()
+        };
         let out = Out::InOrder(&mut InOrder::new(&mut take));
         parse_cached(
             Some(&mut session),
@@ -2185,17 +2236,19 @@ mod tests {
             &units,
             &[],
             2,
-            Some(&no_worker),
+            Some(&counted),
             out,
         )
         .expect("parse");
+        assert_eq!(started.load(Ordering::Relaxed), 1);
         let mut expected = vec![None; 8];
         expected[5] = Some("f5".to_string());
+        expected[7] = Some("f7".to_string());
         assert_eq!(names, expected);
         let stats = Stats {
-            hits: 7,
-            parsed: 1,
-            stored: 1,
+            hits: 6,
+            parsed: 2,
+            stored: 2,
             not_stored: 0,
         };
         assert_eq!(session.stats, stats);
@@ -2203,6 +2256,50 @@ mod tests {
         let s = c.session(&scope, None);
         let k = s.key(&units[5]).expect("key");
         assert_eq!(s.get(&k).expect("stored").defs[0].name, "f5");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A result with a missing `#include` or a failure is stored and read with `--cache-errors`
+    /// alone, whichever way it is looked up, with its paths in this checkout.
+    #[test]
+    fn error_results_are_kept_with_cache_errors_alone() {
+        let dir = temp("errors");
+        let unit = unit(&dir, "a.cpp");
+        let scope = scope(&dir.to_string_lossy());
+        let missing = Tu {
+            includes: vec![dir.join("gone.h")],
+            missing_include: true,
+            ..Tu::default()
+        };
+        let failed = Tu {
+            failed: Some(format!("{}: no", unit.file.display())),
+            ..Tu::default()
+        };
+        for (n, mut tu) in [missing, failed].into_iter().enumerate() {
+            let c = Cache::new(dir.join(format!("cache{n}")), String::new());
+            let session = |cache_errors| {
+                let mut s = c.session(&scope, None);
+                s.cache_errors = cache_errors;
+                s
+            };
+            let (mut on, mut off) = (session(true), session(false));
+            let k = on.key(&unit).expect("key");
+            off.put(&k, &unit, &mut tu);
+            assert_eq!((off.stats.stored, off.stats.not_stored), (0, 1));
+            on.put(&k, &unit, &mut tu);
+            assert_eq!((on.stats.stored, on.stats.not_stored), (1, 0));
+            tu.includes.clear();
+            let (id, head, _) = on.check_meta(&k, true).expect("matched");
+            let head = head.reply(&on.places);
+            assert_eq!(
+                (head.missing_include, &head.failed),
+                (tu.missing_include, &tu.failed)
+            );
+            assert_eq!(on.get(&k).as_ref(), Some(&tu));
+            assert_eq!(on.load_variant(&k, &id).as_ref(), Some(&tu));
+            assert!(off.check_meta(&k, true).is_none());
+            assert_eq!((off.get(&k), off.load_variant(&k, &id)), (None, None));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
