@@ -508,7 +508,7 @@ impl Collect<'_> {
 /// The calls of a spawned lambda (to move off its function's calls), and its loops outside the
 /// lambdas in it (what [`Collect::timer_in`] looks for).
 fn lambda_body(a: Entity) -> (Vec<Call>, Vec<Entity>) {
-    let (mut moved, mut loops, mut nested) = (Vec::new(), Vec::new(), HashSet::new());
+    let (mut moved, mut loops, mut nested) = (Vec::new(), Vec::new(), FxHashSet::default());
     a.visit_children(|x, parent| {
         let kind = x.get_kind();
         if kind == EntityKind::LambdaExpr || !nested.is_empty() && nested.contains(&parent) {

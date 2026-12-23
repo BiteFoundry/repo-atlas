@@ -2,31 +2,34 @@ use super::*;
 use std::sync::Arc;
 
 /// (USR, file, line) → the definitions there.
-type Exact<'a> = HashMap<(&'a str, &'a str, u32), Vec<usize>>;
+type Exact<'a> = FxHashMap<(&'a str, &'a str, u32), Vec<usize>>;
 
 /// The definitions' lookups, shared by the passes, and the units a pass reads.
 pub(super) struct Index<'a> {
     pub(super) g: &'a Graph<'a>,
     exact: Arc<Exact<'a>>,
-    by_file: Arc<HashMap<(&'a str, &'a str), Vec<usize>>>,
-    pub(super) by_usr: Arc<HashMap<&'a str, Vec<usize>>>,
+    by_file: Arc<FxHashMap<(&'a str, &'a str), Vec<usize>>>,
+    pub(super) by_usr: Arc<FxHashMap<&'a str, Vec<usize>>>,
     /// method → the methods overriding it, directly or through others, sorted
-    overrides: Arc<HashMap<&'a str, Vec<&'a str>>>,
+    overrides: Arc<FxHashMap<&'a str, Vec<&'a str>>>,
     /// per unit: this pass reads its facts and resolves its sites
     reads: Vec<bool>,
 }
 
 impl<'a> Index<'a> {
     pub(super) fn new(g: &'a Graph<'a>, reads: Vec<bool>) -> Self {
-        let mut exact = Exact::new();
-        let mut by_file: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
-        let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+        let n = g.defs.len();
+        let mut exact = Exact::with_capacity_and_hasher(n, FxBuild::default());
+        let mut by_file: FxHashMap<(&str, &str), Vec<usize>> =
+            FxHashMap::with_capacity_and_hasher(n, FxBuild::default());
+        let mut by_usr: FxHashMap<&str, Vec<usize>> =
+            FxHashMap::with_capacity_and_hasher(n, FxBuild::default());
         for (i, &(u, f, l, _)) in g.defs.iter().enumerate() {
             exact.entry((u, f, l)).or_default().push(i);
             by_file.entry((u, f)).or_default().push(i);
             by_usr.entry(u).or_default().push(i);
         }
-        let mut overriders: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut overriders: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
         for (m, list) in g.bases {
             for b in list {
                 overriders.entry(b.as_str()).or_default().push(m.as_str());
@@ -36,7 +39,7 @@ impl<'a> Index<'a> {
             v.sort_unstable();
             v.dedup();
         }
-        let overrides: HashMap<_, _> = (overriders.keys())
+        let overrides: FxHashMap<_, _> = (overriders.keys())
             .map(|&usr| (usr, overrides_of(&overriders, usr)))
             .collect();
         Self {
@@ -94,7 +97,7 @@ impl<'a> Index<'a> {
             unit: Some(unit),
             target: self.g.unit_targets.get(unit).copied().flatten(),
         };
-        let (file, owners) = (|i: usize| defs[i].1, |i: usize| vec![defs[i].3]);
+        let (file, owners) = (|i: usize| defs[i].1, |i: usize| [defs[i].3]);
         let units = |i: usize| self.g.def_units.get(i).copied().unwrap_or(&[]);
         let list = self.by_usr.get(usr)?;
         crate::pick_definition(list, &near, self.g.linked, file, units, owners)
@@ -109,7 +112,7 @@ impl<'a> Index<'a> {
         dynamic: bool,
         from: Option<usize>,
         unit: usize,
-    ) -> Vec<usize> {
+    ) -> impl Iterator<Item = usize> {
         let defined = def.as_ref().and_then(|(f, l)| {
             self.exact
                 .get(&(usr, f.as_str(), *l))
@@ -120,18 +123,25 @@ impl<'a> Index<'a> {
                         .and_then(|list| self.select(list, unit))
                 })
         });
-        let mut out: Vec<usize> = defined
-            .or_else(|| self.pick(usr, from, unit))
-            .into_iter()
-            .collect();
-        if dynamic || !self.by_usr.contains_key(usr) {
-            out.extend(
-                self.overrides(usr)
-                    .iter()
-                    .filter_map(|o| self.pick(o, from, unit)),
-            );
-        }
-        out
+        // `pick` finds none only for a method without a definition
+        let own = defined.or_else(|| self.pick(usr, from, unit));
+        self.with_overrides(own, usr, dynamic || own.is_none(), from, unit)
+    }
+
+    /// The definition `own`, then those of the methods overriding `usr` when `dynamic`.
+    fn with_overrides(
+        &self,
+        own: Option<usize>,
+        usr: &str,
+        dynamic: bool,
+        from: Option<usize>,
+        unit: usize,
+    ) -> impl Iterator<Item = usize> {
+        let overrides = if dynamic { self.overrides(usr) } else { &[] };
+        let picks = overrides
+            .iter()
+            .filter_map(move |o| self.pick(o, from, unit));
+        own.into_iter().chain(picks)
     }
 
     pub(super) fn overrides(&self, usr: &str) -> &[&'a str] {
@@ -145,24 +155,16 @@ impl<'a> Index<'a> {
         dynamic: bool,
         from: Option<usize>,
         unit: usize,
-    ) -> Vec<usize> {
-        let mut out: Vec<usize> = self.pick(usr, from, unit).into_iter().collect();
-        if dynamic {
-            out.extend(
-                self.overrides(usr)
-                    .iter()
-                    .filter_map(|o| self.pick(o, from, unit)),
-            );
-        }
-        out
+    ) -> impl Iterator<Item = usize> {
+        self.with_overrides(self.pick(usr, from, unit), usr, dynamic, from, unit)
     }
 }
 
 /// The methods overriding `usr`, directly or through others, sorted.
-fn overrides_of<'a>(overriders: &HashMap<&'a str, Vec<&'a str>>, usr: &'a str) -> Vec<&'a str> {
+fn overrides_of<'a>(overriders: &FxHashMap<&'a str, Vec<&'a str>>, usr: &'a str) -> Vec<&'a str> {
     let mut out: Vec<&'a str> = Vec::new();
     let mut stack: Vec<&str> = vec![usr];
-    let mut seen: HashSet<&str> = HashSet::from([usr]);
+    let mut seen: FxHashSet<&str> = FxHashSet::from_iter([usr]);
     while let Some(u) = stack.pop() {
         for &o in overriders.get(u).into_iter().flatten() {
             if seen.insert(o) {

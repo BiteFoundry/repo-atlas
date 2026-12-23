@@ -1,16 +1,17 @@
 use super::{Origin, Origins, Slot, facts::Flow, origins::Val};
 use crate::parse::{Receiver, Tu};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use atlas_model::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
+use std::collections::BTreeSet;
 
 /// Repository subclasses not kept abstract by a pure method of their own.
-pub(crate) fn concrete<'a>(tus: &'a [Tu], test_units: &[bool]) -> HashSet<&'a str> {
+pub(crate) fn concrete<'a>(tus: &'a [Tu], test_units: &[bool]) -> FxHashSet<&'a str> {
     let facts = || {
         tus.iter()
             .enumerate()
             .filter(|&(i, _)| !test_units.get(i).copied().unwrap_or(false))
             .map(|(_, t)| &t.poly)
     };
-    let pure: HashSet<_> = facts()
+    let pure: FxHashSet<_> = facts()
         .flat_map(|f| f.methods.values())
         .filter_map(|m| m.pure.then_some(m.class.as_str()))
         .collect();
@@ -44,13 +45,13 @@ pub(crate) struct ReceiverPlan {
     // the virtual destinations each state's function cannot dispatch to
     blocked: Vec<BTreeSet<String>>,
     // (caller's state, caller, callee) → callee's state; `None` is the caller's base state
-    enter: HashMap<(Option<RecvStateId>, usize, usize), RecvStateId>,
+    enter: FxHashMap<(Option<RecvStateId>, usize, usize), RecvStateId>,
 }
 
 /// A variable of one call: Clang names a function's locals by their offset in the file
 /// (`c:f.cc@120@F@g#@q`), namespace-scope variables by name alone; `static` locals persist across
 /// calls and stay global.
-fn call_local(usr: &str, static_locals: &HashSet<&str>) -> bool {
+fn call_local(usr: &str, static_locals: &FxHashSet<&str>) -> bool {
     !static_locals.contains(usr)
         && usr
             .split('@')
@@ -58,7 +59,7 @@ fn call_local(usr: &str, static_locals: &HashSet<&str>) -> bool {
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn uses_own(f: &str, from: &Origin, static_locals: &HashSet<&str>) -> bool {
+fn uses_own(f: &str, from: &Origin, static_locals: &FxHashSet<&str>) -> bool {
     match from {
         Origin::Slot(Slot::Param(g, _)) => g == f,
         Origin::Slot(Slot::Local(u)) => call_local(u, static_locals),
@@ -73,8 +74,8 @@ fn uses_own(f: &str, from: &Origin, static_locals: &HashSet<&str>) -> bool {
 struct Frame<'a, 'f> {
     usr: &'f str,
     formals: &'f [(usize, BTreeSet<&'a str>)],
-    static_locals: &'f HashSet<&'a str>,
-    values: indexmap::IndexMap<&'a Slot, Val<'a>>,
+    static_locals: &'f FxHashSet<&'a str>,
+    values: FxIndexMap<&'a Slot, Val<'a>>,
 }
 
 impl<'a> Frame<'a, '_> {
@@ -133,7 +134,7 @@ impl<'a> Frame<'a, '_> {
         &mut self,
         origins: &Origins<'a>,
         overrides: &impl Fn(&str) -> &'o [&'o str],
-        writes: &HashMap<&'a Slot, Vec<&'a Origin>>,
+        writes: &FxHashMap<&'a Slot, Vec<&'a Origin>>,
         roots: impl IntoIterator<Item = &'a Origin>,
     ) {
         for from in roots {
@@ -162,7 +163,7 @@ impl<'a> Frame<'a, '_> {
         d: &'a crate::Merged,
         origins: &Origins<'a>,
         overrides: &impl Fn(&str) -> &'a [&'a str],
-        (by_usr, bases): (&HashMap<&str, Vec<usize>>, &[Targets<'a>]),
+        (by_usr, bases): (&FxHashMap<&str, Vec<usize>>, &[Targets<'a>]),
     ) -> BTreeSet<String> {
         let mut excluded = BTreeSet::new();
         let mut admitted = BTreeSet::new();
@@ -197,7 +198,7 @@ type Targets<'a> = Option<BTreeSet<&'a str>>;
 /// Each dispatch's destinations [`Origins`] narrow its receiver to in every calling context,
 /// in [`dispatched`] order: found once per function `v`, whatever its states.
 fn base_targets<'m, 'a>(
-    found: &'m mut HashMap<usize, Vec<Targets<'a>>>,
+    found: &'m mut FxHashMap<usize, Vec<Targets<'a>>>,
     (v, d): (usize, &'a crate::Merged),
     origins: &Origins<'a>,
     overrides: &impl Fn(&str) -> &'a [&'a str],
@@ -246,24 +247,24 @@ fn incoming<'a>(
 
 struct DirectCalls<'a> {
     calls: Vec<Vec<(usize, usize, &'a Origin)>>,
-    writes: HashMap<&'a Slot, Vec<&'a Origin>>,
+    writes: FxHashMap<&'a Slot, Vec<&'a Origin>>,
 }
 
 fn direct_sites<'a>(
     tus: &'a [Tu],
     defs: &[crate::Merged],
     prod: impl Fn(usize) -> bool,
-    by_usr: &HashMap<&str, Vec<usize>>,
+    by_usr: &FxHashMap<&str, Vec<usize>>,
 ) -> DirectCalls<'a> {
     // Every write of a slot. A function's calls of itself write its formals too: the
     // recursive entry joins the incoming one (`direct_sites` keeps no self edge).
-    let mut flows: HashSet<&Flow> = HashSet::new();
-    let mut defined: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut flows: FxHashSet<&Flow> = FxHashSet::default();
+    let mut defined: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (u, d) in defs.iter().enumerate() {
         defined.entry(&d.def.usr).or_default().push(u);
     }
     // each function's bindings in its production units, from the units' side (`units` is sorted)
-    let mut bound: Vec<HashSet<&Flow>> = defs.iter().map(|_| HashSet::new()).collect();
+    let mut bound: Vec<FxHashSet<&Flow>> = defs.iter().map(|_| FxHashSet::default()).collect();
     for (unit, t) in tus.iter().enumerate().filter(|&(i, _)| prod(i)) {
         flows.extend(&t.poly.flows);
         for (caller, sites) in &t.poly.bindings {
@@ -294,7 +295,7 @@ fn direct_sites<'a>(
         out.sort_by_key(|&(v, i, _)| (v, i));
         calls.push(out);
     }
-    let mut writes: HashMap<&Slot, Vec<&Origin>> = HashMap::new();
+    let mut writes: FxHashMap<&Slot, Vec<&Origin>> = FxHashMap::default();
     for Flow(slot, from) in flows {
         if *from != Origin::OpenEntry {
             writes.entry(slot).or_default().push(from);
@@ -332,7 +333,7 @@ impl ReceiverPlan {
     ) -> Self {
         let prod = |unit: usize| !test_units.get(unit).copied().unwrap_or(false);
         let prod_def = |d: &crate::Merged| prod_def(d, test_units);
-        let static_locals: HashSet<&str> = tus
+        let static_locals: FxHashSet<&str> = tus
             .iter()
             .enumerate()
             .filter(|&(i, _)| prod(i))
@@ -352,7 +353,7 @@ impl ReceiverPlan {
         if !dispatches.contains(&true) {
             return Self::default();
         }
-        let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_usr: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
         for (i, d) in defs.iter().enumerate() {
             if prod_def(d) {
                 by_usr.entry(&d.def.usr).or_default().push(i);
@@ -381,7 +382,7 @@ impl ReceiverPlan {
         let origins = solved.or(solving.as_ref()).expect("given or solved");
 
         // One id per (callee, formals) however many callers pass the same classes.
-        let mut states = indexmap::IndexSet::new();
+        let mut states = FxIndexSet::default();
         let mut transitions = Vec::new();
         for (u, sites) in calls.iter().enumerate() {
             let keep = |v: usize| dispatches[v] || forwards[v];
@@ -393,7 +394,7 @@ impl ReceiverPlan {
         }
         let first_hop = states.len();
         let mut blocked = Vec::new();
-        let mut bases = HashMap::new();
+        let mut bases = FxHashMap::default();
         let mut k = 0;
         while let Some((v, formals)) = states.get_index(k) {
             let (v, formals) = (*v, formals.clone());
@@ -402,7 +403,7 @@ impl ReceiverPlan {
                 usr: &d.def.usr,
                 formals: &formals,
                 static_locals: &static_locals,
-                values: indexmap::IndexMap::new(),
+                values: FxIndexMap::default(),
             };
             let receivers = dispatched(d).filter_map(|(_, dynamic, recv)| {
                 recv.filter(|r| dynamic && own(&d.def.usr, &r.origin))

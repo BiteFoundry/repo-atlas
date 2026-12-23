@@ -1,13 +1,15 @@
 use super::*;
 
-type States<'a> = IndexSet<(Entry<'a>, Option<usize>)>;
-type Queue<'a> = VecDeque<(Entry<'a>, Option<usize>, Option<usize>)>;
+type States<'a> = FxIndexSet<(Entry<'a>, Option<usize>)>;
+type Queue<'a> = VecDeque<(Entry<'a>, Option<usize>, Option<u32>)>;
 
-/// An edge's rule as state ids: `(from, to)` of its `EdgeContext`, `cpp:<id>` once kept.
-type Rule = (Option<usize>, Option<usize>);
+/// A rule of an edge as state ids: `(edge, from, to)`, the latter those of its `EdgeContext`,
+/// `cpp:<id>` once kept.
+type Rule = (usize, Option<u32>, Option<u32>);
 
 pub(super) struct Rules {
-    rules: Vec<Vec<Rule>>,
+    /// by edge, each edge's in the order they were found
+    rules: Vec<Rule>,
     guarded: Vec<bool>,
     cut: Nodes,
 }
@@ -30,11 +32,11 @@ pub(super) fn trace(graph: &Graph, plan: &Programs, tests: &mut [Test]) -> Rules
     // distinction and to other entries, which then keep it. A receiver applies at the next
     // callee, and template keys follow step_ctx.
     let mut queue: VecDeque<_> = (0..ids.len())
-        .map(|u| ((u, None, None), None, None::<usize>))
+        .map(|u| ((u, None, None), None, None::<u32>))
         .collect();
-    let mut states = IndexSet::new();
+    let mut states = States::default();
     enter_tests(tests, ids, plan, &mut states, &mut queue);
-    let mut rules = vec![Vec::new(); edges.len()];
+    let mut rules: Vec<Rule> = Vec::with_capacity(edges.len());
     let mut guarded = vec![false; edges.len()];
     let mut cut = Nodes::new();
     while let Some(((u, recv, tpl), program, from)) = queue.pop_front() {
@@ -57,16 +59,18 @@ pub(super) fn trace(graph: &Graph, plan: &Programs, tests: &mut [Test]) -> Rules
                     .or_else(|| open_pid.filter(|_| lib_roots.contains(&v)));
                 let to = (program.is_some() || recv.is_some() || tpl.is_some()).then(|| {
                     let (id, new) = states.insert_full((entry, program));
+                    let id = u32::try_from(id).expect("fewer than 2^32 states");
                     if new {
                         queue.push_back((entry, program, Some(id)));
                     }
                     id
                 });
-                rules[i].push((from, to));
+                rules.push((i, from, to));
             });
             guarded[i] |= !entered;
         }
     }
+    rules.sort_by_key(|r| r.0); // stable
     Rules {
         rules,
         guarded,
@@ -104,7 +108,8 @@ fn enter_tests<'a>(
             if pid.is_some() {
                 let (state, new) = states.insert_full(((node, None, None), pid));
                 if new {
-                    queue.push_back(((node, None, None), pid, Some(state)));
+                    let id = u32::try_from(state).expect("fewer than 2^32 states");
+                    queue.push_back(((node, None, None), pid, Some(id)));
                 }
                 entry_ctx.push(TestEntryCtx {
                     entry: id.clone(),
@@ -123,20 +128,26 @@ impl Rules {
             guarded,
             cut,
         } = self;
-        let remove: Nodes = cut.iter().filter(|&i| rules[i].is_empty()).collect();
-        let label = |state: Option<usize>| state.map(|s| format!("cpp:{s}"));
-        for (i, (edge, rules)) in edges.iter_mut().zip(rules).enumerate() {
-            if !guarded[i] && rules.iter().all(|r| r.1.is_none()) {
+        let mut remove = Nodes::new();
+        let mut rest = rules.as_slice();
+        let label = |state: Option<u32>| state.map(|s| format!("cpp:{s}"));
+        for (i, edge) in edges.iter_mut().enumerate() {
+            let (rules, after) = rest.split_at(rest.iter().take_while(|r| r.0 == i).count());
+            rest = after;
+            if rules.is_empty() && cut.contains(&i) {
+                remove.insert(i);
+            }
+            if !guarded[i] && rules.iter().all(|r| r.2.is_none()) {
                 edge.ctx = None;
                 continue;
             }
             let mut ctx: Vec<EdgeContext> = (rules.iter())
-                .map(|&(from, to)| EdgeContext {
+                .map(|&(_, from, to)| EdgeContext {
                     from: label(from),
                     to: label(to),
                 })
                 .collect();
-            if guarded[i] && rules.iter().all(|r| r.0.is_none()) {
+            if guarded[i] && rules.iter().all(|r| r.1.is_none()) {
                 // Base-only rules are wildcards for specialized callers. An unentered source
                 // preserves the base path while requiring an exact match for specialized callers.
                 ctx.push(EdgeContext {

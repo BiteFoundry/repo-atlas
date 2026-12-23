@@ -4,14 +4,14 @@ impl<'a> Bindings<'a> {
     /// Narrow a direct C field invocation only if every call supplies a known receiver, up through
     /// callers that pass their own parameter on.
     /// Keep the edges at the invocation, including its explicit default when a store was null.
-    pub(super) fn field_dispatch(
+    pub(super) fn field_dispatch<'h>(
         &self,
         ix: &Index,
-        held: &HashMap<String, Held>,
+        held: &'h Slots,
         f: usize,
         u: usize,
         v: &Val,
-    ) -> Option<Vec<Reach>> {
+    ) -> Option<Vec<Reach<'h>>> {
         let (member, fallback) = match v {
             Val::Slot(k)
                 if let Some(Some(flow)) = self.aliases.get(k.as_str())
@@ -39,24 +39,27 @@ impl<'a> Bindings<'a> {
         Some(narrow.unwrap_or_else(|| held_of(ix, held, v, f, u)))
     }
 
-    fn narrow_field(
+    fn narrow_field<'h>(
         &self,
         ix: &Index,
-        held: &HashMap<String, Held>,
+        held: &'h Slots,
         (f, u): (usize, usize),
         i: usize,
         field: &str,
         fallback: Option<&Val>,
-    ) -> Option<Vec<Reach>> {
+    ) -> Option<Vec<Reach<'h>>> {
         let mut reach = Vec::new();
         let mut work = vec![(f, i)];
-        let mut visited = HashSet::from([(f, i)]);
+        let mut visited = FxHashSet::from_iter([(f, i)]);
         while let Some((g, j)) = work.pop() {
             for &(caller, _, call) in self.incoming.get(&g)? {
                 let obj = call.actuals.iter().find(|a| a.0 == j)?.1.as_deref()?;
                 // A caller passing its own parameter on: the record comes from its callers.
+                let caller = caller as usize;
                 let usr = ix.g.defs[caller].0;
-                if let Some(k) = formal(obj).filter(|_| obj.starts_with(&format!("p:{usr}#"))) {
+                let own = (obj.strip_prefix("p:").and_then(|o| o.strip_prefix(usr)))
+                    .is_some_and(|o| o.starts_with('#'));
+                if let Some(k) = formal(obj).filter(|_| own) {
                     if self.open.contains(usr) {
                         return None;
                     }
@@ -70,7 +73,7 @@ impl<'a> Bindings<'a> {
                     return None;
                 }
                 let targets = held.get(&key)?;
-                reach.extend(targets.iter().map(|(i, t)| (*i, t.clone(), false)));
+                reach.extend(targets.iter().map(|(i, t)| (*i, t.as_deref(), false)));
                 if self.nullable.contains(&key)
                     && let Some(default) = fallback
                 {
@@ -109,7 +112,7 @@ impl<'a> Bindings<'a> {
     pub(super) fn attributed(
         &self,
         ix: &Index,
-        held: &HashMap<String, Held>,
+        held: &Slots,
         f: usize,
         u: usize,
         v: &Val,
@@ -118,16 +121,16 @@ impl<'a> Bindings<'a> {
         // A scope guard's destructor runs what each constructor call passed: start from the
         // constructors' parameters. Without a caller the targets stay at the destructor.
         let guarded = self.guarded(ix, f, v);
-        let starts: Vec<(usize, Val)> = match &guarded {
+        let starts: Vec<(usize, Cow<Val>)> = match &guarded {
             Some(params) => params
                 .iter()
                 .filter_map(|p| Some((p.strip_prefix("p:")?.rsplit_once('#')?.0, p)))
                 .flat_map(|(ctor, p)| {
                     let defs = ix.by_usr.get(ctor).into_iter().flatten();
-                    defs.map(|&c| (c, Val::Slot(p.to_string())))
+                    defs.map(|&c| (c, Cow::Owned(Val::Slot(p.to_string()))))
                 })
                 .collect(),
-            None => vec![(f, v.clone())],
+            None => vec![(f, Cow::Borrowed(v))],
         };
         let expanded = starts.iter().flat_map(|(start, v)| {
             self.expand(*start, u, None, Some(v))
@@ -140,7 +143,7 @@ impl<'a> Bindings<'a> {
             let Some(v) = v else { continue };
             let mut resolved = false;
             let mut unknown = BTreeSet::new();
-            if let Val::Member { object, field } = &v {
+            if let Val::Member { object, field } = v {
                 for (consumer, _, obj, _) in self.expand(caller, unit, Some(object), None) {
                     // A record that holds an unknown value or went to an outside function may
                     // hold any of the field's functions (as in `field_dispatch`): pooled ones.
@@ -172,7 +175,7 @@ impl<'a> Bindings<'a> {
             }
             for source in unknown {
                 out.extend(
-                    held_of(ix, held, &v, caller, unit)
+                    held_of(ix, held, v, caller, unit)
                         .into_iter()
                         .map(|r| (source, r.0)),
                 );
@@ -180,7 +183,7 @@ impl<'a> Bindings<'a> {
         }
         // what no constructor call is known to pass stays at the destructor
         if guarded.is_some() {
-            let passed: HashSet<usize> = out.iter().map(|p| p.1).collect();
+            let passed: FxHashSet<usize> = out.iter().map(|p| p.1).collect();
             let pooled = held_of(ix, held, v, f, u).into_iter().map(|r| r.0);
             out.extend(pooled.filter(|t| !passed.contains(t)).map(|t| (f, t)));
         }
