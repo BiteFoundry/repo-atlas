@@ -3,8 +3,10 @@ use crate::parse::Scope;
 use crate::placement::{Placed, path_name, rename, repeated};
 use crate::{BuildReport, Merged, extract_meta, parse, tests_api};
 use atlas_model::fx::FxHashMap;
-use atlas_model::schema::{Edge, Function, Hub, RefIndex, RefSymbol, RefUse};
+use atlas_model::hash::body_hash;
+use atlas_model::schema::{Edge, Function, FunctionMetrics, Hub, RefIndex, RefSymbol, RefUse};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 
 const HUB_MIN: u64 = 5;
 const HUB_SHARE: f64 = 0.02;
@@ -102,11 +104,120 @@ fn outside_calls(
     (unindexed as u32, (external + dynamic) as u32)
 }
 
-/// The graph functions' records, with their code moved in; summaries, templates, hubs and files
-/// counted in the report.
+/// What a graph function's record says of its code.
+pub(super) struct CodeFacts {
+    hash: String,
+    /// what stands in for the code when it is left out: its declaration and metrics
+    stored: Option<(String, FunctionMetrics)>,
+}
+
+/// Each graph function's [`CodeFacts`]. With `no_code` its code is dropped as soon as they are
+/// taken, and `codes` keeps the [`outline`]s, nothing for the functions outside the graph.
+pub(super) fn code_facts(
+    codes: &mut Vec<String>,
+    merged: &[Merged],
+    names: &[String],
+    c2: &tests_api::Found,
+    no_code: bool,
+) -> Vec<Option<CodeFacts>> {
+    if !no_code {
+        let hash = |i: usize| CodeFacts {
+            hash: body_hash(&codes[i]),
+            stored: None,
+        };
+        return atlas_common::par::map(
+            codes.len(),
+            |i| codes[i].len(),
+            |i| c2.graph(i).then(|| hash(i)),
+        );
+    }
+    let sizes: Vec<usize> = codes.iter().map(String::len).collect();
+    let bodies: Vec<Mutex<String>> = codes.drain(..).map(Mutex::new).collect();
+    let taken = atlas_common::par::map(
+        bodies.len(),
+        |i| sizes[i],
+        |i| {
+            let code = std::mem::take(&mut *bodies[i].lock().unwrap_or_else(|e| e.into_inner()));
+            if !c2.graph(i) {
+                return (String::new(), None);
+            }
+            let (hash, outline) = (body_hash(&code), outline(&code));
+            let stored = Some(stored_facts(&merged[i].def.file, &names[i], code));
+            (outline, Some(CodeFacts { hash, stored }))
+        },
+    );
+    let (outlines, facts) = taken.into_iter().unzip();
+    *codes = outlines;
+    facts
+}
+
+/// All the IR's debug lines are matched by (`DebugIndex::new_cpp`): the text before the body's
+/// `{` and the number of lines.
+fn outline(code: &str) -> String {
+    let Some((head, body)) = code.split_once('{') else {
+        return code.into();
+    };
+    let lines = body.matches('\n').count();
+    let mut out = String::with_capacity(head.len() + lines + 2);
+    out.push_str(head);
+    out.push('{');
+    out.extend(std::iter::repeat_n('\n', lines));
+    out.push('}');
+    out
+}
+
+/// `Function.signature` and `Function.metrics` of a function whose code is left out, as the
+/// `--no-code` of the other languages takes them (`strip_code` in atlas-cli).
+fn stored_facts(file: &str, name: &str, code: String) -> (String, FunctionMetrics) {
+    let head = if file.ends_with(".py") || !code.contains('{') {
+        code.lines().next().unwrap_or_default()
+    } else {
+        &code
+    };
+    let signature = atlas_engine::extract_signature(head);
+    // the metrics read a record's name and code only
+    let m = atlas_engine::StaticMetrics::of(&Function {
+        id: String::new(),
+        symbol: None,
+        krate: String::new(),
+        name: name.into(),
+        file: String::new(),
+        line: 1,
+        summary: None,
+        keywords: None,
+        doc: None,
+        code,
+        hash: String::new(),
+        hub: None,
+        note: None,
+        lib_trait: None,
+        end_line: None,
+        unresolved_calls: None,
+        indirect_calls: None,
+        unindexed_calls: None,
+        external_calls: None,
+        meta: None,
+        partial: None,
+        sem_hash: None,
+        sem_lines: None,
+        dep_hash: None,
+        signature: None,
+        metrics: None,
+    });
+    let metrics = FunctionMetrics {
+        cyclomatic: m.cyclomatic,
+        max_nesting: m.max_nesting,
+        params: m.params,
+        loop_depth: (m.loop_depth > 0).then_some(m.loop_depth),
+    };
+    (signature, metrics)
+}
+
+/// The graph functions' records, with their code moved in (left out when its facts hold what is
+/// stored for it); summaries, templates, hubs and files counted in the report.
 pub(super) fn function_records(
     p: &Placed,
-    codes: Vec<String>,
+    (codes, facts): (Vec<String>, Vec<Option<CodeFacts>>),
     input: RecordInput,
     report: &mut BuildReport,
 ) -> Vec<Function> {
@@ -120,18 +231,18 @@ pub(super) fn function_records(
         unit_bad,
         c2,
     } = input;
-    let graph: Vec<bool> = (0..codes.len()).map(|i| c2.graph(i)).collect();
-    let mut functions = Vec::with_capacity(graph.iter().filter(|&&g| g).count());
+    let mut functions = Vec::with_capacity(facts.iter().flatten().count());
     let mut files = HashSet::new();
-    let hashes = atlas_common::par::map(
-        codes.len(),
-        |i| codes[i].len(),
-        |i| graph[i].then(|| atlas_model::hash::body_hash(&codes[i])),
-    );
-    for (i, ((m, code), hash)) in p.merged.iter().zip(codes).zip(hashes).enumerate() {
-        let Some(hash) = hash else {
+    for (i, ((m, code), facts)) in p.merged.iter().zip(codes).zip(facts).enumerate() {
+        let Some(CodeFacts { hash, stored }) = facts else {
             continue;
         };
+        let code = if stored.is_some() {
+            String::new()
+        } else {
+            code
+        };
+        let (signature, metrics) = stored.unzip();
         let d = &m.def;
         files.insert(d.file.as_str());
         let comment = d
@@ -190,8 +301,8 @@ pub(super) fn function_records(
             sem_hash: None,
             sem_lines: d.sem_lines,
             dep_hash: None,
-            signature: None,
-            metrics: None,
+            signature,
+            metrics,
         });
     }
     report.files = files.len();
@@ -352,4 +463,28 @@ pub(super) fn dep_hashes(
         |i| out_edges[i].len() + merged[i].refs.len(),
         |i| graph[i].then(|| hash(i)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outline;
+
+    #[test]
+    fn outline_keeps_what_the_ir_matching_reads() {
+        for code in [
+            "int f();",
+            "int f() { return 1; }",
+            "int\nf(int a)\n{\n  if (a) {\n  }\n  return a;\n}",
+            "int f() {\r\n  g();\r\n}",
+            "F(a,\n  b)",
+        ] {
+            let kept = outline(code);
+            assert_eq!(kept.lines().count(), code.lines().count(), "{code}");
+            assert_eq!(
+                kept.split_once('{').map(|s| s.0),
+                code.split_once('{').map(|s| s.0)
+            );
+        }
+        assert_eq!(outline("int f() { return 1; }"), "int f() {}");
+    }
 }

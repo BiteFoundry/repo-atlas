@@ -6,7 +6,8 @@ use crate::mono::{IrInput, merge_mono_ir};
 use crate::parse::{FnKind, Scope, Sites, Tu, Unit};
 use crate::placement::{Placed, cut_code, function_ids, function_targets};
 use crate::records::{
-    RecordInput, dep_hashes, display_names, function_records, hub_threshold, ref_index, sem_hash_of,
+    CodeFacts, RecordInput, code_facts, dep_hashes, display_names, function_records, hub_threshold,
+    ref_index, sem_hash_of,
 };
 use crate::report::{ERRORS_KEPT, ratio, report_sites};
 use crate::targets::compile_config_of;
@@ -207,6 +208,7 @@ pub(super) struct AssemblyInput<'a> {
     pub project: &'a tests_api::Project,
     pub units: &'a [(String, Unit)],
     pub read: &'a (dyn Fn(&str) -> Option<String> + Sync),
+    pub no_code: bool,
 }
 
 /// Frees `x`, which no later step reads, on another thread while the caller goes on.
@@ -235,7 +237,9 @@ pub(super) fn assemble(
         ids,
         mut c2,
         prod_bases,
+        names,
         codes,
+        facts,
     } = prepare(o, &input, &mut targets, &mut gathered, &mut laps);
     let Gathered {
         mut merged,
@@ -296,6 +300,7 @@ pub(super) fn assemble(
         prod_bases,
         sites: &sites,
         unresolved_at,
+        names,
         codes: &codes,
     };
     let calls = resolve_calls(&placed, &mut tus, &mut c2, inputs, &mut report, &mut laps);
@@ -308,6 +313,7 @@ pub(super) fn assemble(
         c2: &c2,
         unit_bad: &unit_bad,
         ref_symbols: &ref_symbols,
+        facts,
     };
     let (graph, tcl, py) = build_graph(&placed, calls, codes, records, &mut report, &mut laps);
     free((merged, unit_targets, target_of, c2, ids, ref_symbols));
@@ -326,7 +332,9 @@ struct Prepared {
     ids: Vec<String>,
     c2: tests_api::Found,
     prod_bases: Bases,
+    names: Vec<String>,
     codes: Vec<String>,
+    facts: Vec<Option<CodeFacts>>,
 }
 
 fn prepare(
@@ -341,6 +349,7 @@ fn prepare(
         project,
         units,
         read,
+        no_code,
     } = *input;
     // 1. definitions: merged as the units came (`Gather`)
     let Gathered {
@@ -360,7 +369,7 @@ fn prepare(
     report_ir(tus, &unit_targets, scope, report);
     let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
     report.lang = lang.into();
-    let (codes, kept) = cut_code(merged, read);
+    let (mut codes, kept) = cut_code(merged, read);
     laps.lap("code");
     // 2. targets
     let target_of = function_targets(targets, scope, merged, &unit_targets, &o.repo.name);
@@ -386,13 +395,26 @@ fn prepare(
     laps.lap("tests_api");
     // 3. ids
     let ids = function_ids(merged, &target_of, targets);
+    let names = display_names(&Placed {
+        merged,
+        target_of: &target_of,
+        unit_targets: &unit_targets,
+        unit_owners,
+        ids: &ids,
+        targets,
+    });
+    laps.lap("names");
+    let facts = code_facts(&mut codes, merged, &names, &c2, no_code);
+    laps.lap("code_facts");
     Prepared {
         target_of,
         unit_targets,
         ids,
         c2,
         prod_bases,
+        names,
         codes,
+        facts,
     }
 }
 
@@ -405,6 +427,7 @@ struct RecordSources<'a> {
     c2: &'a tests_api::Found,
     unit_bad: &'a [bool],
     ref_symbols: &'a [parse::RawRefSymbol],
+    facts: Vec<Option<CodeFacts>>,
 }
 
 fn build_graph(
@@ -428,6 +451,7 @@ fn build_graph(
         c2,
         unit_bad,
         ref_symbols,
+        facts,
     } = sources;
     let Placed {
         unit_targets,
@@ -450,7 +474,7 @@ fn build_graph(
     // 6. records
     let mut functions = function_records(
         placed,
-        codes,
+        (codes, facts),
         RecordInput {
             scope,
             names: &names,
@@ -574,6 +598,7 @@ struct EdgeInput<'a> {
     prod_bases: Bases,
     sites: &'a Sites,
     unresolved_at: IndexMap<String, usize>,
+    names: Vec<String>,
     codes: &'a [String],
 }
 
@@ -603,6 +628,7 @@ fn resolve_calls<'a>(
         prod_bases,
         sites,
         unresolved_at,
+        names,
         codes,
     } = input;
     let Placed {
@@ -639,8 +665,6 @@ fn resolve_calls<'a>(
     );
     free(prod_bases);
     laps.lap("indirect");
-    let names = display_names(placed);
-    laps.lap("names");
     let recovered = merge_mono_ir(
         tus,
         placed,

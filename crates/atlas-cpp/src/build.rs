@@ -499,6 +499,7 @@ impl Inputs {
                     project: &project,
                     units: &units,
                     read: &read,
+                    no_code: extra.no_code,
                 },
                 targets,
                 gathered,

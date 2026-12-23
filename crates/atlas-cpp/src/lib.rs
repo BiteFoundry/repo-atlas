@@ -65,7 +65,7 @@ use placement::{Near, pick_definition};
 use report::phase;
 
 pub use report::{
-    Adapters, BuildReport, CallSites, IrSkipped, Laps, PhaseTiming, UnitCoverage,
+    Adapters, BuildReport, CallSites, IncludePath, IrSkipped, Laps, PhaseTiming, UnitCoverage,
     parse_proc_status_vmhwm, text,
 };
 use std::path::PathBuf;
@@ -289,6 +289,10 @@ pub struct Extra<'a> {
     pub clang_resource_dir: Option<PathBuf>,
     /// Skip second-pass Clang LLVM IR (`mono_ir`) compilation (`--no-ir`).
     pub no_ir: bool,
+    /// Leave the function bodies out of the data (`--no-code`): each one is dropped once its hash,
+    /// `signature` and `metrics` are taken, before the edges are worked out. The caller marks the
+    /// data (`Atlas.no_code`).
+    pub no_code: bool,
     /// Opt-in macro-isolated cluster PCH for faster cold C/C++ indexing (`--fast-pch`).
     pub fast_pch: bool,
     /// Optional cache-warming shard `(k, n)` where `0 <= k < n`: parses only the units
