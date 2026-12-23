@@ -44,9 +44,12 @@ pub(crate) struct IngestProfileArgs {
     /// 프로파일 입력 파일 (gzip 지원, 같은 채널의 여러 파일은 같은 비중으로 평균)
     #[arg(long = "input", required = true, value_name = "INPUT")]
     pub inputs: Vec<PathBuf>,
-    /// 입력 형식: auto, json, perf, folded, dhat, firefox (samply)
+    /// 입력 형식: auto, json, perf, perf-script, folded, dhat, firefox (samply)
     #[arg(long, default_value = "auto")]
     pub format: String,
+    /// 이 함수나 커맨드 아래의 스택만 집계 (함수 id·symbol·이름, 커맨드 id·label)
+    #[arg(long, value_name = "ID")]
+    pub root: Option<String>,
     /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
     #[arg(long, value_name = "PREFIX")]
     pub strip_prefix: Vec<String>,
@@ -197,12 +200,15 @@ fn profile_format<'a>(format: &'a str, text: &str) -> Result<(&'a str, Value), F
         "" | "auto" if doc.get("meta").is_some() && doc.get("threads").is_some() => "firefox",
         "" | "auto" if !doc.is_null() => "json",
         "" | "auto" if text.lines().any(stacked) => "folded",
+        "" | "auto" if text.lines().any(|l| perf_header(l).is_some()) => "perf-script",
         "" | "auto" => "perf",
-        f @ ("json" | "perf" | "folded" | "dhat" | "firefox") => f,
+        "perf" if !text.lines().any(|l| perf_row(l).is_some()) => "perf-script",
+        f @ ("json" | "perf" | "perf-script" | "folded" | "dhat" | "firefox") => f,
         f => {
-            return Err(
-                anyhow!("--format {f}: auto, json, perf, folded, dhat, firefox 중 하나").into(),
-            );
+            return Err(anyhow!(
+                "--format {f}: auto, json, perf, perf-script, folded, dhat, firefox 중 하나"
+            )
+            .into());
         }
     };
     Ok((format, doc))
@@ -237,11 +243,62 @@ fn cpu_rows(rows: Vec<Row<'_>>, totals: HashMap<&str, f64>, stats: &mut MetricsI
     profile
 }
 
+/// The function `--root` names: a function id, a command id or label, a symbol, or a name.
+fn root_function<'a>(atlas: &'a Atlas, key: &str) -> anyhow::Result<&'a str> {
+    let fns = &atlas.base.functions;
+    let commands = &atlas.base.commands;
+    let by_id = fns.iter().filter(|f| f.id == key).map(|f| f.id.as_str());
+    let command = commands.iter().filter(|c| c.id == key);
+    let label = commands.iter().filter(|c| c.label == key);
+    let symbol = fns.iter().filter(|f| f.symbol.as_deref() == Some(key));
+    let name = fns.iter().filter(|f| f.name == key);
+    let tiers: [BTreeSet<&str>; 5] = [
+        by_id.collect(),
+        command.map(|c| c.root.as_str()).collect(),
+        label.map(|c| c.root.as_str()).collect(),
+        symbol.map(|f| f.id.as_str()).collect(),
+        name.map(|f| f.id.as_str()).collect(),
+    ];
+    let found = tiers.into_iter().find(|ids| !ids.is_empty());
+    let found = found.with_context(|| format!("--root {key}: 맞는 함수나 커맨드 없음"))?;
+    unique(found.iter().copied()).with_context(|| {
+        let ids = found.iter().copied().collect::<Vec<_>>().join(", ");
+        format!("--root {key}: 여러 함수에 맞음, id로 지정해 주세요 ({ids})")
+    })
+}
+
+/// An input without records, or without any under `--root`, is an error, so that it does not
+/// replace the profile of a sidecar with nothing.
+fn need_records(path: &Path, records: usize, root: Option<&str>) -> anyhow::Result<()> {
+    match root {
+        _ if records > 0 => Ok(()),
+        Some(root) => Err(anyhow!(
+            "{}: 레코드는 있지만 --root {root}에 맞는 스택 0건",
+            path.display()
+        )),
+        None => Err(anyhow!(
+            "{}: 읽은 프로파일 레코드 0건. 입력 내용과 --format을 확인해 주세요",
+            path.display()
+        )),
+    }
+}
+
+fn need_stacks(path: &Path, root: Option<&str>) -> anyhow::Result<()> {
+    root.map_or(Ok(()), |root| {
+        Err(anyhow!(
+            "{}: --root {root}에는 콜스택이 있는 입력이 필요 (folded, perf record -g로 기록한 perf script, dhat, firefox)",
+            path.display()
+        ))
+    })
+}
+
 /// Each input contributes one workload, regardless of its sample or allocation count.
 pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
     let atlas = crate::read_checked(&args.atlas)?;
     let ix = AtlasIndex::build(&atlas);
     let strip = &args.strip_prefix;
+    let root = args.root.as_deref();
+    let root = root.map(|key| root_function(&atlas, key)).transpose()?;
     let mut sidecar = load_metrics(args.merge.as_deref())?;
     let mut sums = MetricsSidecar::default();
     let mut sources = BTreeSet::new();
@@ -257,23 +314,41 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
             .into());
         }
         if format == "dhat" {
-            peaks += usize::from(merge_dhat(&mut sums, &ix, strip, doc)?);
+            peaks += usize::from(merge_dhat(&mut sums, input, &ix, strip, root, doc)?);
             continue;
         }
         let stats = sums.profile_stats.get_or_insert_default();
         let cpu = match format {
-            "firefox" => firefox(&doc, input, &ix, strip, stats)?,
+            "firefox" => firefox(&doc, input, &ix, strip, root, stats)?,
             "perf" => {
                 let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
-                let rows = text.lines().filter_map(perf_row).map(row);
-                cpu_rows(rows.collect(), HashMap::new(), stats)
+                let rows: Vec<Row> = text.lines().filter_map(perf_row).map(row).collect();
+                need_records(input, rows.len(), None)?;
+                need_stacks(input, root)?;
+                cpu_rows(rows, HashMap::new(), stats)
             }
-            "folded" => {
-                let (rows, totals) = stack_rows(&ix, strip, text.lines().filter_map(folded_row));
+            "folded" | "perf-script" => {
+                let mut stacks = if format == "folded" {
+                    text.lines().filter_map(folded_row).collect()
+                } else {
+                    perf_script(&text)
+                };
+                let weighted = |stacks: &[Stack]| stacks.iter().filter(|s| s.1 > 0.0).count();
+                need_records(input, weighted(&stacks), None)?;
+                if let Some(id) = root {
+                    if format == "perf-script" && stacks.iter().all(|s| s.0.len() == 1) {
+                        need_stacks(input, root)?;
+                    }
+                    cut_to_root(&mut stacks, &ix, strip, id);
+                    need_records(input, weighted(&stacks), root)?;
+                }
+                let (rows, totals) = stack_rows(&ix, strip, stacks);
                 cpu_rows(rows, totals, stats)
             }
             _ => {
-                let entries = json_list(doc, "entries")?;
+                let entries: Vec<ProfileEntry> = json_list(doc, "entries")?;
+                need_records(input, entries.len(), None)?;
+                need_stacks(input, root)?;
                 let row = |e: ProfileEntry| (ix.find(&e.at, strip), e.at.label(), e.metric);
                 cpu_rows(
                     entries.into_iter().map(row).collect(),
@@ -513,6 +588,83 @@ fn folded_row(line: &str) -> Option<Stack> {
     Some((frames.split(';').map(frame).collect(), count as f64, count))
 }
 
+/// The first word of `s` and what follows it.
+fn next_word(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    (end > 0).then(|| s.split_at(end))
+}
+
+/// A `perf script` sample header, `comm tid [cpu] secs.usecs: [period] event:`: its period, and
+/// the text after the event, which holds the frame of a sample without a callchain.
+fn perf_header(line: &str) -> Option<(f64, &str)> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut rest = line;
+    while let Some((word, tail)) = next_word(rest) {
+        rest = tail;
+        let time = word.strip_suffix(':').and_then(|w| w.split_once('.'));
+        if !time.is_some_and(|(secs, part)| digits(secs) && digits(part)) {
+            continue;
+        }
+        let (mut event, mut after) = next_word(tail)?;
+        let mut period = 1.0;
+        if digits(event) {
+            period = event.parse().ok()?;
+            (event, after) = next_word(after)?;
+        }
+        if event.len() > 1 && event.ends_with(':') {
+            return Some((period, after));
+        }
+    }
+    None
+}
+
+/// A `perf script` frame, `ip symbol[+0xoffset] (dso)` or `ip symbol (inlined)`.
+fn perf_frame(text: &str) -> Option<Locator> {
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let (_, named) = next_word(text).filter(|(ip, _)| hex(ip))?;
+    let named = named.trim();
+    let name = dhat_location(named).map_or(named, |(name, _)| name);
+    let offset = name.rsplit_once("+0x").filter(|(_, offset)| hex(offset));
+    let name = offset.map_or(name, |(name, _)| name);
+    (!name.is_empty()).then(|| Locator {
+        function: Some(name.into()),
+        ..Locator::default()
+    })
+}
+
+/// The samples of `perf script` that have frames. A header can start with spaces, as perf
+/// right-aligns the command, so a line is a frame only when it is not a header.
+fn perf_script(text: &str) -> Vec<Stack> {
+    let mut stacks: Vec<Stack> = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        if let Some((period, frame)) = perf_header(line) {
+            stacks.push((perf_frame(frame).into_iter().collect(), period, 1));
+        } else if line.starts_with([' ', '\t'])
+            && let Some((frames, ..)) = stacks.last_mut()
+        {
+            frames.extend(perf_frame(line));
+        }
+    }
+    stacks.retain(|(frames, ..)| !frames.is_empty());
+    // perf writes the innermost frame first
+    stacks.iter_mut().for_each(|(frames, ..)| frames.reverse());
+    stacks
+}
+
+/// Keeps the stacks that pass through the function `root`, from its outermost frame inwards.
+fn cut_to_root(stacks: &mut Vec<Stack>, ix: &AtlasIndex<'_>, strip: &[String], root: &str) {
+    let mut known = HashMap::new();
+    stacks.retain_mut(|(frames, ..)| {
+        let start = frames.iter().position(|at| {
+            let is_root = || matches!(ix.find(at, strip)[..], [f] if f.id == root);
+            *known.entry(at.label()).or_insert_with(is_root)
+        });
+        frames.drain(..start.unwrap_or(0));
+        start.is_some()
+    });
+}
+
 #[derive(PartialEq)]
 enum NormId {
     Absent,
@@ -691,6 +843,7 @@ fn firefox(
     path: &Path,
     ix: &AtlasIndex<'_>,
     strip: &[String],
+    root: Option<&str>,
     stats: &mut MetricsIngestStats,
 ) -> anyhow::Result<Cpu> {
     let companion = path.with_extension("syms.json");
@@ -704,9 +857,11 @@ fn firefox(
     }
     let symbols = symbol_tables(doc, &precog);
     let mut sums: BTreeMap<&str, ProfileMetric> = BTreeMap::new();
-    let mut labels = BTreeMap::new();
+    // each resolved frame: its label, its function, whether a kept sample has it
+    let mut found: Vec<(String, Option<&str>, bool)> = Vec::new();
     let mut symbolic = false;
     let mut whole = 0.0;
+    let (mut parsed, mut kept) = (0, 0);
     for thread in array(&doc["threads"]) {
         let samples = &thread["samples"];
         let stacks = doc["shared"]
@@ -718,40 +873,30 @@ fn firefox(
             if !weight.is_finite() || weight <= 0.0 {
                 continue;
             }
-            whole += weight;
-            let mut on = BTreeSet::new();
+            parsed += 1;
+            // innermost first, as indices into `found`
+            let mut chain: Vec<usize> = Vec::new();
             let mut stack = index(leaf);
             while let Some(k) = stack {
                 let Some(frame) = index(&stacks["frame"][k]) else {
                     break;
                 };
-                let ids = resolved.entry(frame).or_insert_with(|| {
-                    firefox_frame(doc, thread, frame, &symbols)
-                        .into_iter()
-                        .filter_map(|at| {
-                            let name = at.function.as_deref().unwrap_or_default().trim();
-                            let raw = name
-                                .strip_prefix("0x")
-                                .or_else(|| name.strip_prefix("0X"))
-                                .is_some_and(|s| s.bytes().all(|c| c.is_ascii_hexdigit()));
-                            symbolic |=
-                                !name.is_empty() && !raw || at.file.is_some() && at.line.is_some();
-                            let hit = ix.find_strict(&at, strip);
-                            labels.insert(at.label(), hit.is_some());
-                            hit.map(|f| f.id.as_str())
-                        })
-                        .collect::<Vec<_>>()
-                });
-                for &id in ids.iter() {
-                    if on.insert(id) {
-                        let m = sums.entry(id).or_default();
-                        *m.total_pct.get_or_insert(0.0) += weight;
-                        if on.len() == 1 {
-                            m.self_pct += weight;
-                            *m.samples.get_or_insert(0) += 1;
-                        }
+                let frames = resolved.entry(frame).or_insert_with(|| {
+                    let first = found.len();
+                    for at in firefox_frame(doc, thread, frame, &symbols) {
+                        let name = at.function.as_deref().unwrap_or_default().trim();
+                        let raw = name
+                            .strip_prefix("0x")
+                            .or_else(|| name.strip_prefix("0X"))
+                            .is_some_and(|s| s.bytes().all(|c| c.is_ascii_hexdigit()));
+                        symbolic |=
+                            !name.is_empty() && !raw || at.file.is_some() && at.line.is_some();
+                        let hit = ix.find_strict(&at, strip);
+                        found.push((at.label(), hit.map(|f| f.id.as_str()), false));
                     }
-                }
+                    first..found.len()
+                });
+                chain.extend(frames.clone());
                 stack = if let Some(offsets) = stacks.get("prefixOffset") {
                     index(&offsets[k]).and_then(|n| k.checked_sub(n))
                 } else {
@@ -759,14 +904,40 @@ fn firefox(
                 }
                 .filter(|&parent| parent < k);
             }
+            if root.is_some() {
+                let Some(k) = chain.iter().rposition(|&n| found[n].1 == root) else {
+                    continue;
+                };
+                chain.truncate(k + 1);
+            }
+            kept += 1;
+            whole += weight;
+            let mut on = BTreeSet::new();
+            for n in chain {
+                found[n].2 = true;
+                if let Some(id) = found[n].1
+                    && on.insert(id)
+                {
+                    let m = sums.entry(id).or_default();
+                    *m.total_pct.get_or_insert(0.0) += weight;
+                    if on.len() == 1 {
+                        m.self_pct += weight;
+                        *m.samples.get_or_insert(0) += 1;
+                    }
+                }
+            }
         }
     }
+    need_records(path, parsed, None)?;
     if !symbolic {
         anyhow::bail!(
             "{}: Firefox 심볼 없음. samply record --unstable-presymbolicate 또는 --presymbolicate로 다시 기록해 주세요",
             path.display()
         );
     }
+    need_records(path, kept, root)?;
+    let used = found.into_iter().filter(|f| f.2);
+    let labels: BTreeMap<_, _> = used.map(|(label, hit, _)| (label, hit.is_some())).collect();
     for (label, mapped) in labels {
         tally(stats, mapped, || label);
     }
@@ -837,12 +1008,16 @@ fn dhat_frame(raw: &str) -> Locator {
 /// and the frames (`fs`, innermost first, into `ftbl`).
 fn merge_dhat(
     sidecar: &mut MetricsSidecar,
+    path: &Path,
     ix: &AtlasIndex<'_>,
     strip: &[String],
+    root: Option<&str>,
     doc: Value,
 ) -> anyhow::Result<bool> {
     #[derive(Deserialize)]
     struct Dhat {
+        /// `aps` in DHAT v1 (Valgrind 3.16)
+        #[serde(alias = "aps")]
         pps: Vec<Point>,
         ftbl: Vec<String>,
     }
@@ -861,14 +1036,33 @@ fn merge_dhat(
         live: u128,
         blocks: Option<u128>,
     }
-    let doc: Dhat = serde_json::from_value(doc).context("dhat JSON 형식 오류")?;
+    let doc: Dhat = serde_json::from_value(doc)
+        .context("dhat JSON 형식 오류 (valgrind DHAT v1 'aps' 또는 v2 'pps' 형식 필요)")?;
+    need_records(path, doc.pps.len(), None)?;
     // Resolve each table entry once. As with folded stacks, stats count distinct frame labels.
     let mut resolved = HashMap::new();
-    let mut labels = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    let mut kept = 0;
     let mut sums: BTreeMap<&str, Bytes> = BTreeMap::new();
     let mut allocated = 0u128;
     let mut peak = None;
-    for p in doc.pps {
+    for mut p in doc.pps {
+        for &k in &p.fs {
+            resolved.entry(k).or_insert_with(|| {
+                let at = dhat_frame(doc.ftbl.get(k).map_or("", String::as_str));
+                (
+                    at.label(),
+                    ix.find_strict(&at, strip).map(|f| f.id.as_str()),
+                )
+            });
+        }
+        if root.is_some() {
+            let Some(k) = p.fs.iter().rposition(|k| resolved[k].1 == root) else {
+                continue;
+            };
+            p.fs.truncate(k + 1);
+        }
+        kept += 1;
         let bytes = u128::from(p.tb);
         allocated += bytes;
         if let Some(live) = p.gb {
@@ -877,14 +1071,8 @@ fn merge_dhat(
         // Climb through unresolved frames. Recursion counts once towards the inclusive share.
         let mut on = BTreeSet::new();
         for k in p.fs {
-            let hit = resolved.entry(k).or_insert_with(|| {
-                let at = dhat_frame(doc.ftbl.get(k).map_or("", String::as_str));
-                let f = ix.find_strict(&at, strip);
-                labels.insert(at.label(), f.is_some());
-                f
-            });
-            let Some(f) = *hit else { continue };
-            let id = f.id.as_str();
+            used.insert(k);
+            let Some(id) = resolved[&k].1 else { continue };
             if !on.insert(id) {
                 continue;
             }
@@ -897,9 +1085,14 @@ fn merge_dhat(
             }
         }
     }
+    need_records(path, kept, root)?;
     let stats = sidecar.memory_stats.get_or_insert_default();
-    for (label, mapped) in labels {
-        tally(stats, mapped, || label);
+    let labels: BTreeMap<_, _> = used
+        .iter()
+        .map(|k| (&resolved[k].0, &resolved[k].1))
+        .collect();
+    for (label, hit) in labels {
+        tally(stats, hit.is_some(), || label.clone());
     }
     let pct = |n: u128, total: u128| n as f64 / total.max(1) as f64 * 100.0;
     for (id, sum) in sums {
@@ -924,9 +1117,8 @@ fn merge_dhat(
 fn stack_rows<'a>(
     ix: &AtlasIndex<'a>,
     strip: &[String],
-    stacks: impl Iterator<Item = Stack>,
+    stacks: Vec<Stack>,
 ) -> (Vec<Row<'a>>, HashMap<&'a str, f64>) {
-    let stacks: Vec<Stack> = stacks.collect();
     let whole: f64 = stacks.iter().map(|s| s.1).sum();
     let mut frames: BTreeMap<String, (Vec<&Function>, ProfileMetric)> = BTreeMap::new();
     let mut totals: HashMap<&str, f64> = HashMap::new();
@@ -1383,9 +1575,16 @@ fn read_profile_text(path: &Path) -> anyhow::Result<String> {
         flate2::read::GzDecoder::new(&bytes[..])
             .read_to_end(&mut plain)
             .with_context(|| format!("{} gzip 압축 해제 실패", path.display()))?;
-        return Ok(decode_text(&plain));
+    } else {
+        plain = bytes;
     }
-    Ok(decode_text(&bytes))
+    if plain.starts_with(b"PERFILE2") || plain.starts_with(b"PERFFILE") {
+        anyhow::bail!(
+            "{}: 바이너리 perf.data는 읽을 수 없음. `perf script -i perf.data`나 `perf report --stdio -i perf.data`의 출력을 주세요",
+            path.display()
+        );
+    }
+    Ok(decode_text(&plain))
 }
 
 fn decode_text(bytes: &[u8]) -> String {
