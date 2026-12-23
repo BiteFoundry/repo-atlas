@@ -27,12 +27,14 @@ pub(crate) use templates::peel_type_param_name;
 
 use atlas_clang_ext::{AtlasClangExt, DeclFilter, FileClass, IrEngine, LoadedPpMode};
 use atlas_common::mono_ir::{Lang, UnitIr, parse_air1, parse_unit_ir_json};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use clang::{Clang, Entity, EntityKind, EntityVisitResult, Index};
 use driver::{Profile, emit_ir, includes};
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The result of one translation unit.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -511,9 +513,9 @@ struct RootChildren<'tu> {
     directives: HashMap<PathBuf, Vec<Option<PathBuf>>>,
     /// where a macro written in a repository file starts expanding → its name (A5); the
     /// outermost of nested expansions comes first and is kept
-    macro_expansions: HashMap<(FileId, u32, u32), String>,
+    macro_expansions: FxHashMap<(FileId, u32, u32), String>,
     /// file → whether it is a repository file
-    macro_files: HashMap<FileId, bool>,
+    macro_files: FxHashMap<FileId, bool>,
     /// every macro expansion written in a repository file, for the references (C1)
     expansions: Vec<(FileId, u32, Entity<'tu>)>,
 }
@@ -632,7 +634,7 @@ fn collect_facts(
     tu.vendored = crate::vendored::libraries_in(&decls, scope);
     let walker = Walker {
         scope,
-        files: HashMap::new(),
+        files: FxHashMap::default(),
         tu,
         template_infos: HashMap::new(),
         base_arguments: HashMap::new(),
@@ -643,13 +645,15 @@ fn collect_facts(
         cond_at: Vec::new(),
         macro_expansions,
         refs: crate::refs::Refs::new(scope, expansions),
-        user_destructors: HashMap::new(),
+        user_destructors: FxHashMap::default(),
         frames: conds::Frames::default(),
-        builtins: HashMap::new(),
+        builtins: FxHashMap::default(),
         cli_tables: HashMap::new(),
-        tpl_usrs: HashMap::new(),
-        class_parts: HashMap::new(),
+        tpl_usrs: FxHashMap::default(),
+        tpl_classes: FxHashSet::default(),
+        class_parts: FxHashMap::default(),
         cache: Default::default(),
+        found: Default::default(),
     };
     let callback = walker.walk(root, &decls);
     prof.lap("walk");
@@ -694,10 +698,10 @@ pub(crate) type FileId = (u64, u64, u64);
 struct Walker<'a, 'tu> {
     scope: &'a Scope,
     /// clang file unique ID → relative path (None: outside or excluded)
-    files: HashMap<FileId, Option<String>>,
+    files: FxHashMap<FileId, Option<String>>,
     tu: &'a mut Tu,
     /// cached template receiver/forwarding metadata per primary template USR
-    template_infos: HashMap<String, TemplateInfo<'tu>>,
+    template_infos: HashMap<String, Rc<TemplateInfo<'tu>>>,
     base_arguments: HashMap<Entity<'tu>, Vec<Entity<'tu>>>,
     poly: crate::poly::Collect<'a, 'tu>,
     /// a standard algorithm runs a repository lambda or functor: only IR shows the call
@@ -709,23 +713,27 @@ struct Walker<'a, 'tu> {
     /// the guards of its calls that make no `Call` (`Def::cond_at`)
     cond_at: Vec<(At, Vec<String>)>,
     /// (file unique ID, line, column) where a macro written in the repository expands → its name (A5)
-    macro_expansions: HashMap<(FileId, u32, u32), String>,
+    macro_expansions: FxHashMap<(FileId, u32, u32), String>,
     /// the repository symbols the functions name, and their semantic hashes (C1, C5)
     refs: crate::refs::Refs<'a, 'tu>,
     /// cached user-declared destructor USR per class entity
-    user_destructors: HashMap<Entity<'tu>, Option<String>>,
+    user_destructors: FxHashMap<Entity<'tu>, Option<String>>,
     /// the branches around the calls of the function being read
     frames: conds::Frames<'tu>,
     /// whether a function the units call is a compiler builtin
-    builtins: HashMap<Entity<'tu>, bool>,
+    builtins: FxHashMap<Entity<'tu>, bool>,
     /// the `{"name", function}` table of each array variable the functions name (canonical)
     cli_tables: HashMap<Entity<'tu>, Option<crate::tables::Table>>,
     /// the USR of each repository class template a specialization's type names
-    tpl_usrs: HashMap<Entity<'tu>, Option<String>>,
+    tpl_usrs: FxHashMap<Entity<'tu>, Option<String>>,
+    /// the classes whose template arguments `Tu::tpl_inst` has
+    tpl_classes: FxHashSet<Entity<'tu>>,
     /// a class's base and member subobject classes and its smart pointer fields
     #[allow(clippy::type_complexity)]
-    class_parts: HashMap<Entity<'tu>, (Vec<Entity<'tu>>, Vec<Entity<'tu>>)>,
+    class_parts: FxHashMap<Entity<'tu>, (Vec<Entity<'tu>>, Vec<Entity<'tu>>)>,
     cache: file_cache::TuCache<'tu>,
+    /// the call expressions of the function being read: a buffer kept from one to the next
+    found: calls::CallExpressions<'tu>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -782,7 +790,77 @@ impl<'tu> Walker<'_, 'tu> {
         self.file_ref(e).is_some()
     }
 
-    fn collect_tpl_inst(&mut self, e: Entity<'tu>) {
+    /// What a node of a C++ unit, of kind `k`, adds beside its calls: a registration row, or
+    /// the template arguments its type names.
+    fn cpp_node(&mut self, e: Entity<'tu>, k: EntityKind) {
+        if k == EntityKind::InitListExpr {
+            crate::member_ptr::row(e, &mut self.tu.member_ptr);
+        } else {
+            self.collect_tpl_inst(e, k);
+        }
+    }
+
+    /// Whether [`crate::tpl_inst::Facts::collect`] has nothing new to say of `t`: a class
+    /// collected before (its declaration has all its arguments), a number or an enum, or a
+    /// pointer or reference to one. A class not collected yet counts as collected from here on.
+    fn tpl_collected(&mut self, t: clang::Type<'tu>) -> bool {
+        use clang::TypeKind as T;
+        let mut t = t.get_canonical_type();
+        loop {
+            match t.get_kind() {
+                T::Pointer | T::LValueReference | T::RValueReference => {
+                    match t.get_pointee_type() {
+                        Some(p) => t = p.get_canonical_type(),
+                        None => return false,
+                    }
+                }
+                T::Record => {
+                    return (t.get_declaration()).is_some_and(|d| !self.tpl_classes.insert(d));
+                }
+                T::Void
+                | T::Bool
+                | T::CharS
+                | T::SChar
+                | T::UChar
+                | T::Short
+                | T::UShort
+                | T::Int
+                | T::UInt
+                | T::Long
+                | T::ULong
+                | T::LongLong
+                | T::ULongLong
+                | T::Float
+                | T::Double
+                | T::Enum => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    fn collect_tpl_inst(&mut self, e: Entity<'tu>, k: EntityKind) {
+        let collected = match k {
+            EntityKind::TypeAliasDecl
+            | EntityKind::TypedefDecl
+            | EntityKind::ClassDecl
+            | EntityKind::StructDecl
+            | EntityKind::UnionDecl => false,
+            EntityKind::VarDecl | EntityKind::FieldDecl | EntityKind::ParmDecl => {
+                e.get_type().is_none_or(|t| self.tpl_collected(t))
+            }
+            EntityKind::CallExpr => {
+                let receiver = e
+                    .get_reference()
+                    .and_then(|r| r.get_semantic_parent()?.get_type());
+                // both, as `collect` reads both
+                let value = e.get_type().is_none_or(|t| self.tpl_collected(t));
+                receiver.is_none_or(|t| self.tpl_collected(t)) && value
+            }
+            _ => return,
+        };
+        if collected {
+            return;
+        }
         let mut facts = std::mem::take(&mut self.tu.tpl_inst);
         let mut usrs = std::mem::take(&mut self.tpl_usrs);
         facts.collect(e, &mut |primary| {
@@ -807,10 +885,51 @@ pub(crate) fn at_of(e: &Entity) -> At {
         })
 }
 
+/// The first child of `e` that `want` takes; those after it are not visited.
+pub(crate) fn find_child<'tu>(
+    e: &Entity<'tu>,
+    mut want: impl FnMut(&Entity<'tu>) -> bool,
+) -> Option<Entity<'tu>> {
+    let mut found = None;
+    e.visit_children(|c, _| {
+        if want(&c) {
+            found = Some(c);
+            return EntityVisitResult::Break;
+        }
+        EntityVisitResult::Continue
+    });
+    found
+}
+
+pub(crate) fn first_child<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
+    find_child(e, |_| true)
+}
+
+/// A node libclang visits no child of: a reference (by definition), a literal, `this`.
+pub(crate) fn childless(k: EntityKind) -> bool {
+    matches!(
+        k,
+        EntityKind::TypeRef
+            | EntityKind::TemplateRef
+            | EntityKind::NamespaceRef
+            | EntityKind::MemberRef
+            | EntityKind::LabelRef
+            | EntityKind::OverloadedDeclRef
+            | EntityKind::VariableRef
+            | EntityKind::IntegerLiteral
+            | EntityKind::FloatingLiteral
+            | EntityKind::StringLiteral
+            | EntityKind::CharacterLiteral
+            | EntityKind::BoolLiteralExpr
+            | EntityKind::NullPtrLiteralExpr
+            | EntityKind::ThisExpr
+    )
+}
+
 fn function_body<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
-    e.get_children()
-        .into_iter()
-        .find(|c| matches!(c.get_kind(), EntityKind::CompoundStmt | EntityKind::TryStmt))
+    find_child(e, |c| {
+        matches!(c.get_kind(), EntityKind::CompoundStmt | EntityKind::TryStmt)
+    })
 }
 
 #[cfg(test)]

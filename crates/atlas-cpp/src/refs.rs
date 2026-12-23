@@ -7,13 +7,14 @@
 //! macros a body expands come from the unit's preprocessing record, by line.
 use crate::indirect::{binop_kids, unop_kids};
 use crate::parse::file_cache::with_file_id;
-use crate::parse::{RawRefSymbol, RawRefUse, Scope, origin};
+use crate::parse::{RawRefSymbol, RawRefUse, Scope, childless, origin};
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::{
     REF_MAY_WRITE as MAY_WRITE, REF_READ as READ, REF_WRITE as WRITE, RefKind,
 };
-use clang::{Entity, EntityKind as K, Type, TypeKind};
+use clang::{Entity, EntityKind as K, EntityVisitResult, Type, TypeKind};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
 /// An argument passed to a `const T*` or `const T&` parameter; never stored.
 const CONST_ARG: u8 = 8;
@@ -37,18 +38,35 @@ const UPDATE_OPS: &[&str] = &[
 pub(crate) struct Refs<'a, 'tu> {
     scope: &'a Scope,
     /// clang file unique ID → relative path (None: outside the repository)
-    files: HashMap<(u64, u64, u64), Option<String>>,
+    files: FxHashMap<(u64, u64, u64), Option<String>>,
     /// file unique ID → (line, expansion) of the macros expanded in it, by line
-    macros: HashMap<(u64, u64, u64), Vec<(u32, Entity<'tu>)>>,
+    macros: FxHashMap<(u64, u64, u64), Vec<(u32, Entity<'tu>)>>,
     /// a referenced entity → its place in `symbols` (None: not a repository symbol)
-    targets: HashMap<Entity<'tu>, Option<u32>>,
+    targets: FxHashMap<Entity<'tu>, Option<u32>>,
     /// cached canonical key (USR or name) for `semHash` reference hashing
-    ref_keys: HashMap<Entity<'tu>, String>,
+    ref_keys: FxHashMap<Entity<'tu>, String>,
     /// what a call of each function called gives its arguments
-    passing: HashMap<Entity<'tu>, Passing>,
-    by_symbol: HashMap<String, u32>,
+    passing: FxHashMap<Entity<'tu>, Passing>,
+    by_symbol: FxHashMap<String, u32>,
+    buffers: Buffers<'tu>,
     pub(crate) symbols: Vec<RawRefSymbol>,
     pub(crate) op_unknown: usize,
+}
+
+/// What the walk of one function fills, kept for the next one's: empty between two walks.
+#[derive(Default)]
+struct Buffers<'tu> {
+    /// the nodes to visit, the next one last; None closes the node opened before it. The access
+    /// is what a node's place in its parent gives; the flag: inside the body's braces
+    stack: Vec<Option<(Entity<'tu>, u8, bool)>>,
+    /// the children of the node visited
+    kids: Vec<Entity<'tu>>,
+    /// the access of those of `kids` that do not get the node's common one
+    given: Vec<(Entity<'tu>, u8)>,
+    /// parameters and locals by the order they are declared in, so a new name changes nothing
+    locals: FxHashMap<Entity<'tu>, u32>,
+    /// the lines the body's nodes start on
+    lines: Vec<u32>,
 }
 
 /// First 16 lowercase hex digits of a SHA-256, as `atlas_model::hash::body_hash` writes them.
@@ -229,7 +247,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         scope: &'a Scope,
         expansions: Vec<((u64, u64, u64), u32, Entity<'tu>)>,
     ) -> Self {
-        let mut macros: HashMap<(u64, u64, u64), Vec<(u32, Entity<'tu>)>> = HashMap::new();
+        let mut macros: FxHashMap<(u64, u64, u64), Vec<(u32, Entity<'tu>)>> = FxHashMap::default();
         for (file, line, e) in expansions {
             macros.entry(file).or_default().push((line, e));
         }
@@ -238,12 +256,13 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         }
         Self {
             scope,
-            files: HashMap::new(),
+            files: FxHashMap::default(),
             macros,
-            targets: HashMap::new(),
-            ref_keys: HashMap::new(),
-            passing: HashMap::new(),
-            by_symbol: HashMap::new(),
+            targets: FxHashMap::default(),
+            ref_keys: FxHashMap::default(),
+            passing: FxHashMap::default(),
+            by_symbol: FxHashMap::default(),
+            buffers: Buffers::default(),
             symbols: Vec::new(),
             op_unknown: 0,
         }
@@ -331,26 +350,24 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         }))
     }
 
-    /// The access each argument of a call gets from the parameter it is passed to.
-    fn argument_access(&mut self, call: &Entity<'tu>) -> Vec<(Entity<'tu>, u8)> {
+    /// Adds to `given` the access each argument of a call gets from the parameter it is passed to.
+    fn argument_access(&mut self, call: &Entity<'tu>, given: &mut Vec<(Entity<'tu>, u8)>) {
         let Some(callee) = call.get_reference() else {
-            return Vec::new();
+            return;
         };
         let p = (self.passing.entry(callee)).or_insert_with(|| Passing::of(&callee));
         if p.object == 0 && p.params.iter().all(|&a| a == 0) {
-            return Vec::new();
+            return;
         }
         let Some(args) = call.get_arguments() else {
-            return Vec::new();
+            return;
         };
         let member = p.method && args.len() == p.params.len() + 1;
-        let mut out = Vec::new();
         if member && p.object != 0 {
-            out.push((args[0], p.object));
+            given.push((args[0], p.object));
         }
-        let given = args.into_iter().skip(usize::from(member)).zip(&p.params);
-        out.extend(given.filter(|(_, a)| **a != 0).map(|(e, &a)| (e, a)));
-        out
+        let passed = args.into_iter().skip(usize::from(member)).zip(&p.params);
+        given.extend(passed.filter(|(_, a)| **a != 0).map(|(e, &a)| (e, a)));
     }
 
     /// Cached canonical hash key (USR or name) for a non-local referenced entity.
@@ -381,17 +398,16 @@ impl<'a, 'tu> Refs<'a, 'tu> {
     ) -> (Vec<RawRefUse>, String, u32) {
         let mut uses: BTreeMap<(u32, u32), u8> = BTreeMap::new();
         let mut hash = Sha256::new();
-        // parameters and locals by the order they are declared in, so a new name changes nothing
-        let mut locals: HashMap<Entity<'tu>, u32> = HashMap::new();
-        // None closes the node opened before it; the access is what its place in the parent gives
-        // the flag: inside the body's braces
-        let mut stack: Vec<Option<(Entity<'tu>, u8, bool)>> = e
-            .get_children()
-            .into_iter()
-            .rev()
-            .map(|c| Some((c, READ, false)))
-            .collect();
-        let mut active_lines: BTreeSet<u32> = BTreeSet::new();
+        let mut buffers = std::mem::take(&mut self.buffers);
+        let Buffers {
+            stack,
+            kids,
+            given,
+            locals,
+            lines,
+        } = &mut buffers;
+        children_into(e, kids);
+        stack.extend(kids.drain(..).rev().map(|c| Some((c, READ, false))));
         while let Some(next) = stack.pop() {
             let Some((n, access, in_body)) = next else {
                 hash.update(b")\0");
@@ -403,32 +419,42 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             if in_body
                 && k != K::CompoundStmt
                 && let Some(line) = at
+                && lines.last() != Some(&line)
             {
-                active_lines.insert(line);
+                lines.push(line);
             }
             hash.update(b"(");
             hash.update((k as i32).to_le_bytes());
             hash.update([0]);
             stack.push(None);
-            let kids = n.get_children();
-            let (given, rest) = self.child_access(n, k, access, &kids, &mut hash, &mut locals);
+            if !childless(k) {
+                children_into(n, kids);
+            }
+            let rest = self.child_access(n, k, access, (kids, given), &mut hash, locals);
             if let Some(t) = reference_target(n, k)
-                && let Some((sym, access)) =
-                    self.record_reference(t, k, access, &mut locals, &mut hash)
+                && let Some((sym, access)) = self.record_reference(t, k, access, locals, &mut hash)
             {
                 *uses.entry((sym, at.unwrap_or(first))).or_default() |= access;
             }
-            for c in kids.into_iter().rev() {
+            let in_body = in_body || k == K::CompoundStmt;
+            stack.extend(kids.drain(..).rev().map(|c| {
                 let access = given.iter().find(|(g, _)| *g == c).map_or(rest, |g| g.1);
-                stack.push(Some((c, access, in_body || k == K::CompoundStmt)));
-            }
+                Some((c, access, in_body))
+            }));
+            given.clear();
         }
+        lines.sort_unstable();
+        lines.dedup();
+        let active_lines = lines.len() as u32;
+        lines.clear();
+        locals.clear();
+        self.buffers = buffers;
         self.macro_uses(e, first, last, &mut uses);
         let uses = uses
             .into_iter()
             .map(|((sym, line), access)| RawRefUse { sym, access, line })
             .collect();
-        (uses, hex16(hash), active_lines.len() as u32)
+        (uses, hex16(hash), active_lines)
     }
 
     fn macro_uses(
@@ -442,15 +468,14 @@ impl<'a, 'tu> Refs<'a, 'tu> {
             .get_location()
             .and_then(|l| l.get_expansion_location().file)
             .map(|f| f.get_id());
-        let expanded: Vec<(u32, Entity<'tu>)> = file
-            .and_then(|f| self.macros.get(&f))
-            .map(|list| {
-                let from = list.partition_point(|(line, _)| *line < first);
-                let to = list.partition_point(|(line, _)| *line <= last);
-                list[from..to].to_vec()
-            })
-            .unwrap_or_default();
-        for (line, expansion) in expanded {
+        let Some(file) = file else { return };
+        let Some(list) = self.macros.get(&file) else {
+            return;
+        };
+        let from = list.partition_point(|(line, _)| *line < first);
+        let to = list.partition_point(|(line, _)| *line <= last);
+        for i in from..to {
+            let (line, expansion) = self.macros[&file][i];
             if let Some(definition) = expansion.get_reference()
                 && let Some((sym, _)) = self.symbol(definition)
             {
@@ -459,17 +484,17 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         }
     }
 
+    /// Hashes what node `n` is and fills `given` with the access of some of its children `kids`;
+    /// the access of the others.
     fn child_access(
         &mut self,
         n: Entity<'tu>,
         k: K,
         access: u8,
-        kids: &[Entity<'tu>],
+        (kids, given): (&[Entity<'tu>], &mut Vec<(Entity<'tu>, u8)>),
         hash: &mut Sha256,
-        locals: &mut HashMap<Entity<'tu>, u32>,
-    ) -> (Vec<(Entity<'tu>, u8)>, u8) {
-        let mut given: Vec<(Entity<'tu>, u8)> = Vec::new();
-        // the access of the children no entry of `given` names
+        locals: &mut FxHashMap<Entity<'tu>, u32>,
+    ) -> u8 {
         let mut rest = READ;
         match k {
             K::VarDecl | K::ParmDecl => {
@@ -502,10 +527,10 @@ impl<'a, 'tu> Refs<'a, 'tu> {
                 let target = self.operator_access(n, k, access, kids, hash);
                 given.extend(kids.first().map(|lhs| (*lhs, target)));
             }
-            K::CallExpr => given = self.argument_access(&n),
+            K::CallExpr => self.argument_access(&n, given),
             _ => hash_value(n, k, hash),
         }
-        (given, rest)
+        rest
     }
 
     fn operator_access(
@@ -548,7 +573,7 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         t: Entity<'tu>,
         k: K,
         access: u8,
-        locals: &mut HashMap<Entity<'tu>, u32>,
+        locals: &mut FxHashMap<Entity<'tu>, u32>,
         hash: &mut Sha256,
     ) -> Option<(u32, u8)> {
         let local = locals.get(&t).copied().or_else(|| {
@@ -577,6 +602,14 @@ impl<'a, 'tu> Refs<'a, 'tu> {
         let (sym, kind) = self.symbol(t)?;
         Some((sym, symbol_access(kind, k, t, access)))
     }
+}
+
+/// Adds the children of `e` to `out`, in libclang's order.
+fn children_into<'tu>(e: Entity<'tu>, out: &mut Vec<Entity<'tu>>) {
+    e.visit_children(|c, _| {
+        out.push(c);
+        EntityVisitResult::Continue
+    });
 }
 
 fn hash_value(n: Entity, k: K, hash: &mut Sha256) {

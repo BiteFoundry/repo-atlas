@@ -1,9 +1,9 @@
 use super::arguments::class_template_arguments;
 use super::dependent::TYPE_DEPTH;
 use super::dtors::class_members;
-use super::{At, Def, FnKind, Scope, Virtual, Walker, at_of, class_of, function_body};
+use super::{At, Def, FnKind, Scope, Virtual, Walker, at_of, class_of, find_child, function_body};
+use atlas_model::fx::FxHashMap;
 use clang::{Entity, EntityKind, EntityVisitResult, Linkage};
-use std::collections::HashMap;
 
 pub(crate) fn is_function(k: EntityKind) -> bool {
     matches!(
@@ -40,7 +40,7 @@ pub(crate) fn visit_decls<'tu>(
     scope: &Scope,
     mut visit: impl FnMut(Entity<'tu>),
 ) {
-    let mut system_in_repo: HashMap<(u64, u64, u64), bool> = HashMap::new();
+    let mut system_in_repo: FxHashMap<(u64, u64, u64), bool> = FxHashMap::default();
     let mut enter = |e: Entity<'tu>| {
         if is_container(e.get_kind()) {
             match e.get_location() {
@@ -71,9 +71,7 @@ pub(crate) fn visit_decls<'tu>(
 }
 
 pub(super) fn has_body(e: &Entity) -> bool {
-    e.get_children()
-        .iter()
-        .any(|c| matches!(c.get_kind(), EntityKind::CompoundStmt | EntityKind::TryStmt))
+    function_body(e).is_some()
 }
 
 /// The entity a use names, mapped to its template: a function template specialization to the
@@ -143,8 +141,7 @@ impl<'tu> Walker<'_, 'tu> {
         if matches!(k, EntityKind::FieldDecl | EntityKind::VarDecl) {
             self.poly.variable(e, parent);
             e.visit_children(|child, _| {
-                crate::member_ptr::row(child, &mut self.tu.member_ptr);
-                self.collect_tpl_inst(child);
+                self.cpp_node(child, child.get_kind());
                 EntityVisitResult::Recurse
             });
         }
@@ -161,7 +158,7 @@ impl<'tu> Walker<'_, 'tu> {
         if k == EntityKind::BaseSpecifier {
             self.collect_base_arguments(e);
         }
-        self.collect_tpl_inst(e);
+        self.collect_tpl_inst(e, k);
     }
 
     fn collect_base_arguments(&mut self, e: Entity<'tu>) {
@@ -184,18 +181,19 @@ impl<'tu> Walker<'_, 'tu> {
     }
 
     fn function(&mut self, e: Entity<'tu>) {
-        let Some(file) = self.file_of(&e) else { return };
+        if !self.in_repo(&e) {
+            return;
+        }
         if crate::vendored::of(&e, &self.tu.vendored) {
             return;
         }
         if !self.tu.c {
-            for p in e
-                .get_children()
-                .into_iter()
-                .filter(|c| c.get_kind() == EntityKind::ParmDecl)
-            {
-                self.collect_tpl_inst(p);
-            }
+            e.visit_children(|c, _| {
+                if c.get_kind() == EntityKind::ParmDecl {
+                    self.collect_tpl_inst(c, EntityKind::ParmDecl);
+                }
+                EntityVisitResult::Continue
+            });
         }
         if !e.is_definition() && virtual_like(&e) {
             if !self.tu.c {
@@ -213,7 +211,9 @@ impl<'tu> Walker<'_, 'tu> {
         if !e.is_definition() || e.is_defaulted() || !has_body(&e) {
             return;
         }
-        self.function_definition(e, file);
+        if let Some(file) = self.file_of(&e) {
+            self.function_definition(e, file);
+        }
     }
 
     fn function_definition(&mut self, e: Entity<'tu>, file: String) {
@@ -318,7 +318,7 @@ impl<'tu> Walker<'_, 'tu> {
     }
 
     fn collect_cli(&mut self, e: Entity<'tu>, key: crate::cli::FnRef) {
-        let libs = self.tu.vendored.clone();
+        let libs = std::mem::take(&mut self.tu.vendored);
         let mut tables = std::mem::take(&mut self.cli_tables);
         let cli = crate::cli::scan(
             e,
@@ -327,6 +327,7 @@ impl<'tu> Walker<'_, 'tu> {
             &mut tables,
         );
         self.cli_tables = tables;
+        self.tu.vendored = libs;
         self.tu.cli.append(cli);
     }
 }
@@ -461,12 +462,13 @@ pub(super) fn virtual_like(e: &Entity) -> bool {
         return false;
     }
     let marked = |d: Entity| {
-        d.get_children().iter().any(|a| {
+        find_child(&d, |a| {
             matches!(
                 a.get_kind(),
                 EntityKind::OverrideAttr | EntityKind::FinalAttr
             )
         })
+        .is_some()
     };
     e.is_virtual_method() || marked(*e) || {
         let canon = e.get_canonical_entity();

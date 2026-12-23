@@ -3,7 +3,9 @@ use super::conds;
 use super::decls::virtual_like;
 use super::dependent::{Dependent, function_address};
 use super::dtors::{class_members, owned_value_class};
-use super::{At, Call, Receiver, TemplateBinding, Walker, at_of, class_of, is_function, origin};
+use super::{
+    At, Call, Receiver, TemplateBinding, Walker, at_of, class_of, first_child, is_function, origin,
+};
 use crate::sfinae;
 use clang::{Entity, EntityKind, EntityVisitResult};
 
@@ -16,7 +18,7 @@ struct Place {
 }
 
 #[derive(Default)]
-struct CallExpressions<'tu> {
+pub(super) struct CallExpressions<'tu> {
     found: Vec<(Entity<'tu>, Option<Entity<'tu>>, Place)>,
     implicit: Vec<(Entity<'tu>, Entity<'tu>, Place)>,
 }
@@ -54,10 +56,10 @@ impl<'tu> Walker<'_, 'tu> {
         out: &mut Vec<Call>,
         template_bindings: &mut Vec<TemplateBinding>,
     ) {
-        let mut found = CallExpressions::default();
+        let mut found = std::mem::take(&mut self.found);
         self.frames.clear();
         self.walk_calls(e, e.get_children(), 0, None, &mut found);
-        for (c, class, place) in found.implicit {
+        for (c, class, place) in found.implicit.drain(..) {
             for (_, usr) in self.destructors_run(vec![class]).0 {
                 out.push(Call {
                     usr,
@@ -74,7 +76,7 @@ impl<'tu> Walker<'_, 'tu> {
                 });
             }
         }
-        for (c, reference, place) in found.found {
+        for (c, reference, place) in found.found.drain(..) {
             self.tu.sites.total += 1;
             let site = CallSite {
                 caller: e,
@@ -85,9 +87,9 @@ impl<'tu> Walker<'_, 'tu> {
             // a value a call returns or a subscript reads, called (`get_fn()()`, `v[i]()`): libclang
             // names the inner call's function
             if reference.is_some_and(|r| r.get_kind() != EntityKind::Constructor)
-                && c.get_children().first().is_some_and(|first| {
-                    crate::indirect::strip(*first).get_kind() == EntityKind::CallExpr
-                        && pointer_callee(first)
+                && first_child(&c).is_some_and(|first| {
+                    crate::indirect::strip(first).get_kind() == EntityKind::CallExpr
+                        && pointer_callee(&first)
                 })
             {
                 self.indirect_call(&site);
@@ -116,6 +118,7 @@ impl<'tu> Walker<'_, 'tu> {
             }
             self.referenced_call(&site, r, out, template_bindings);
         }
+        self.found = found;
     }
 
     /// The guards around a call's place, outermost first.
@@ -184,15 +187,14 @@ impl<'tu> Walker<'_, 'tu> {
         at: Option<usize>,
         found: &mut CallExpressions<'tu>,
     ) -> bool {
+        let kind = c.get_kind();
         if !self.tu.c {
-            crate::member_ptr::row(c, &mut self.tu.member_ptr);
-            self.collect_tpl_inst(c);
+            self.cpp_node(c, kind);
         }
         let place = Place {
             loop_depth: depth,
             guard: at,
         };
-        let kind = c.get_kind();
         match kind {
             EntityKind::CallExpr => found.found.push((c, c.get_reference(), place)),
             EntityKind::DeleteExpr => self.walk_delete(c, place, found),
@@ -239,10 +241,6 @@ impl<'tu> Walker<'_, 'tu> {
         found: &mut CallExpressions<'tu>,
     ) {
         let stmts = if body.get_kind() == EntityKind::CompoundStmt {
-            if !self.tu.c {
-                crate::member_ptr::row(body, &mut self.tu.member_ptr);
-                self.collect_tpl_inst(body);
-            }
             body.get_children()
         } else {
             vec![body]
@@ -285,10 +283,6 @@ impl<'tu> Walker<'_, 'tu> {
             let Some((&inner, values)) = kids.split_last() else {
                 break;
             };
-            if !self.tu.c {
-                crate::member_ptr::row(stmt, &mut self.tu.member_ptr);
-                self.collect_tpl_inst(stmt);
-            }
             for &v in values {
                 self.walk_call(v, depth, at, found);
             }
@@ -632,13 +626,13 @@ fn algorithm_callback<'tu>(c: &Entity<'tu>, r: Entity<'tu>, name: &str) -> Optio
 /// a member `env_.f()` of class type): the object's own type is known, so it is not dynamic.
 /// `clang_Cursor_isDynamicCall` says true for these too.
 fn on_value_object(c: &Entity) -> bool {
-    let Some(callee) = c.get_children().into_iter().next() else {
+    let Some(callee) = first_child(c) else {
         return false;
     };
     if callee.get_kind() != EntityKind::MemberRefExpr {
         return false;
     }
-    let Some(mut base) = callee.get_children().into_iter().next() else {
+    let Some(mut base) = first_child(&callee) else {
         return false;
     };
     // `UnexposedExpr` wraps implicit casts
@@ -646,7 +640,7 @@ fn on_value_object(c: &Entity) -> bool {
         if base.get_kind() != EntityKind::UnexposedExpr {
             break;
         }
-        match base.get_children().into_iter().next() {
+        match first_child(&base) {
             Some(b) => base = b,
             None => return false,
         }
