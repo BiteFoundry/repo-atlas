@@ -61,12 +61,36 @@ where
     deserializer.deserialize_seq(ExactVecVisitor(std::marker::PhantomData))
 }
 
+/// Bytes written and read whole, where serde takes a `Vec<u8>` a byte at a time.
+mod whole_bytes {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl de::Visitor<'_> for Bytes {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+        }
+        d.deserialize_byte_buf(Bytes)
+    }
+}
+
 /// Compiled IR for a translation unit, kept live or LZ4-compressed postcard so `Gather` and
 /// early `assemble` phases do not hold hundreds of megabytes of decoded `UnitIr` heap at once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StoredIr {
     Live(Box<UnitIr>),
     Compressed {
+        #[serde(with = "whole_bytes")]
         bytes: Vec<u8>,
         has_body_debug: bool,
     },
@@ -129,16 +153,10 @@ impl PartialEq for StoredIr {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Live(a), Self::Live(b)) => a == b,
-            (
-                Self::Compressed {
-                    bytes: a,
-                    has_body_debug: da,
-                },
-                Self::Compressed {
-                    bytes: b,
-                    has_body_debug: db,
-                },
-            ) => da == db && a == b,
+            (Self::Compressed { bytes: a, .. }, Self::Compressed { bytes: b, .. }) if a == b => {
+                true
+            }
+            // the same maps may be written in another order
             _ => self.to_ir() == other.to_ir(),
         }
     }
@@ -216,6 +234,13 @@ pub struct Tu {
 }
 
 impl Tu {
+    /// Compresses the IR, as the cache and the worker processes' replies hold it.
+    pub(crate) fn compress_ir(&mut self) {
+        if let Some(ir) = &mut self.ir {
+            ir.compress_in_place();
+        }
+    }
+
     /// `callback`: the unit hands a repository callable to a standard algorithm's template.
     fn needs_ir(&self, scope: &Scope, callback: bool) -> bool {
         !scope.no_ir

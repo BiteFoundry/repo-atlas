@@ -660,11 +660,14 @@ impl Inputs {
                     multi_variant_files.clone(),
                 )
                 .with_coverage(coverage_root.clone())
+                .with_file_api(project.file_api)
             };
             gather::in_runs(runs, units.len(), new, parse)?
         } else {
             gather::one_run(
-                Gather::new(unit_owners, groups, multi_variant_files).with_coverage(coverage_root),
+                Gather::new(unit_owners, groups, multi_variant_files)
+                    .with_coverage(coverage_root)
+                    .with_file_api(project.file_api),
                 parse,
             )?
         };

@@ -4,6 +4,7 @@ use crate::report::{current_peak_rss_bytes, current_rss_bytes};
 use crate::{WorkerCommand, lock, parse, pch};
 use anyhow::{Context, bail};
 use atlas_clang_ext::LoadedPpMode;
+use atlas_model::fx::FxIndexSet;
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
     VariantAccess, Visitor,
@@ -120,8 +121,7 @@ pub(super) fn worker_meta(mut output: impl Read) -> Option<u64> {
 /// `[u32 len][postcard]` (little-endian): the first the [`Scope`] and the normalized build folder,
 /// each next a job (a [`Unit`] with `exclude_pch`, `loaded_pp` and `speculative`), `[u32 0]` the end.
 /// Writes [`READY_MAGIC`] when it has loaded libclang, then a reply for each unit as soon as it is
-/// parsed, `[u8 1][u32][ReplyHead][u32][Tu]`: the [`Tu`] without `includes`, the checkout and the build folder written as placeholders, as the
-/// cache stores it. Where peak memory is known (Linux), ends with `[u8 2][u32][WorkerMeta]` (B4).
+/// parsed, `[u8 1][u32][ReplyHead][u32][Tu]`: the [`Tu`] without `includes`, as [`encode`] writes it. Where peak memory is known (Linux), ends with `[u8 2][u32][WorkerMeta]` (B4).
 /// A first frame of [`PCH_BUILD_MAGIC`] and a [`PchBuildReq`] asks for one PCH instead: the
 /// answer is one frame, `Result<PchBuildResp, String>`, and the process ends.
 pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::Result<()> {
@@ -155,6 +155,7 @@ pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::
         let head = ReplyHead::take(&mut tu);
         buf.push(REPLY);
         put_block(&mut buf, |b| postcard::to_extend(&head, b))?;
+        tu.compress_ir();
         put_block(&mut buf, |b| encode(&tu, &places, b))?;
         drop(tu);
         output.write_all(&buf).context("결과 쓰기")?;
@@ -278,14 +279,31 @@ fn write_worker_meta(mut output: impl Write) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `value` as postcard after `buf`, every string with the checkout and the build folder written as
-/// placeholders ([`PathRewriteSerializer`]): the same bytes for every checkout of a commit.
+/// The distinct strings of a value, in the order first seen.
+type Strings = RefCell<FxIndexSet<String>>;
+
+/// `value` after `buf` as `[u8 placeholders][table][body]`, the latter two postcard: the table has
+/// each distinct string once, the checkout and the build folder written as placeholders (the first
+/// byte says whether any is), and the body has a string's place in it for each
+/// ([`StringTableSerializer`]). The same bytes for every checkout of a commit.
 pub(crate) fn encode<T: Serialize + ?Sized>(
     value: &T,
     places: &Placeholders,
-    buf: Vec<u8>,
+    mut buf: Vec<u8>,
 ) -> postcard::Result<Vec<u8>> {
-    postcard::serialize_with_flavor(&Rewritten { value, places }, Append(buf))
+    let start = buf.len() + 1;
+    buf.push(0);
+    let strings = Strings::default();
+    let table = &strings;
+    let buf = postcard::serialize_with_flavor(&Interned { value, table }, Append(buf))?;
+    let body_end = buf.len();
+    let strings = strings.into_inner();
+    let table: Vec<Cow<str>> = strings.iter().map(|s| places.generic(s)).collect();
+    let mut buf = postcard::serialize_with_flavor(&table, Append(buf))?;
+    buf[start - 1] = u8::from(table.iter().any(|s| matches!(s, Cow::Owned(_))));
+    // the table is known only after the body, and is read before it
+    buf[start..].rotate_left(body_end - start);
+    Ok(buf)
 }
 
 /// postcard's output after what a `Vec` has: a string is copied whole, where `to_extend` takes
@@ -316,62 +334,65 @@ impl postcard::ser_flavors::Flavor for Append {
     }
 }
 
-thread_local! {
-    /// The text a path is rewritten in, kept for the next ([`rewritten`]).
-    static TEXT: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
-/// `f` given what `write` writes: a string made of it is allocated once, at its size.
-fn rewritten<T>(write: impl FnOnce(&mut String), f: impl FnOnce(&str) -> T) -> T {
-    TEXT.with_borrow_mut(|text| {
-        text.clear();
-        write(text);
-        f(text)
-    })
-}
-
-/// What [`encode`] wrote, with the placeholders back in this checkout ([`PathRestoreDeserializer`]).
+/// What [`encode`] wrote, with the placeholders back in this checkout.
 pub(crate) fn decode<T: DeserializeOwned>(
     bytes: &[u8],
     places: &Placeholders,
 ) -> postcard::Result<T> {
-    let inner = &mut postcard::Deserializer::from_bytes(bytes);
-    T::deserialize(PathRestoreDeserializer { inner, places })
+    let (&placeholders, bytes) =
+        (bytes.split_first()).ok_or(postcard::Error::DeserializeUnexpectedEnd)?;
+    decode_table(bytes, (placeholders != 0).then_some(places))
+}
+
+/// [`decode`] of what follows the first byte; without `places`, the strings as they are written.
+pub(crate) fn decode_table<T: DeserializeOwned>(
+    bytes: &[u8],
+    places: Option<&Placeholders>,
+) -> postcard::Result<T> {
+    let (table, body): (Vec<&str>, _) = postcard::take_from_bytes(bytes)?;
+    let table: Vec<Cow<str>> = (table.into_iter())
+        .map(|s| places.map_or(Cow::Borrowed(s), |p| p.concrete(s)))
+        .collect();
+    let inner = &mut postcard::Deserializer::from_bytes(body);
+    T::deserialize(StringTableDeserializer {
+        inner,
+        table: &table,
+    })
 }
 
 /// A serializer that writes every string, at any depth (fields, variants, sequences, map keys and
-/// values, options, newtypes, paths), with [`Placeholders::generic`], and the rest as `inner` does.
-pub(crate) struct PathRewriteSerializer<'p, S> {
+/// values, options, newtypes, paths), as a `u32`: 0 the empty one, else one more than its index in
+/// `table`, where it is put when new. The rest it writes as `inner` does.
+pub(crate) struct StringTableSerializer<'t, S> {
     inner: S,
-    places: &'p Placeholders,
+    table: &'t Strings,
 }
 
-/// `value` serialized through [`PathRewriteSerializer`].
-struct Rewritten<'p, 'v, T: ?Sized> {
+/// `value` serialized through [`StringTableSerializer`].
+struct Interned<'t, 'v, T: ?Sized> {
     value: &'v T,
-    places: &'p Placeholders,
+    table: &'t Strings,
 }
 
-impl<T: Serialize + ?Sized> Serialize for Rewritten<'_, '_, T> {
+impl<T: Serialize + ?Sized> Serialize for Interned<'_, '_, T> {
     fn serialize<S: Serializer>(&self, inner: S) -> Result<S::Ok, S::Error> {
-        let places = self.places;
-        self.value
-            .serialize(PathRewriteSerializer { inner, places })
+        let table = self.table;
+        self.value.serialize(StringTableSerializer { inner, table })
     }
 }
 
-/// The parts of a sequence, a tuple, a map or a struct of [`PathRewriteSerializer`]: each one
+/// The parts of a sequence, a tuple, a map or a struct of [`StringTableSerializer`]: each one
 /// through it too.
-pub(crate) struct RewriteParts<'p, C> {
+pub(crate) struct RewriteParts<'t, C> {
     inner: C,
-    places: &'p Placeholders,
+    table: &'t Strings,
 }
 
-impl<'p, C> RewriteParts<'p, C> {
-    fn of<'v, T: ?Sized>(&self, value: &'v T) -> Rewritten<'p, 'v, T> {
-        Rewritten {
+impl<'t, C> RewriteParts<'t, C> {
+    fn of<'v, T: ?Sized>(&self, value: &'v T) -> Interned<'t, 'v, T> {
+        Interned {
             value,
-            places: self.places,
+            table: self.table,
         }
     }
 }
@@ -388,21 +409,21 @@ macro_rules! rewrite_compound {
     ($($f:ident($($arg:ident: $t:ty),* $(,)?) -> $kind:ident),* $(,)?) => {$(
         fn $f(self, $($arg: $t),*) -> Result<Self::$kind, S::Error> {
             let inner = self.inner.$f($($arg),*)?;
-            Ok(RewriteParts { inner, places: self.places })
+            Ok(RewriteParts { inner, table: self.table })
         }
     )*};
 }
 
-impl<'p, S: Serializer> Serializer for PathRewriteSerializer<'p, S> {
+impl<'t, S: Serializer> Serializer for StringTableSerializer<'t, S> {
     type Ok = S::Ok;
     type Error = S::Error;
-    type SerializeSeq = RewriteParts<'p, S::SerializeSeq>;
-    type SerializeTuple = RewriteParts<'p, S::SerializeTuple>;
-    type SerializeTupleStruct = RewriteParts<'p, S::SerializeTupleStruct>;
-    type SerializeTupleVariant = RewriteParts<'p, S::SerializeTupleVariant>;
-    type SerializeMap = RewriteParts<'p, S::SerializeMap>;
-    type SerializeStruct = RewriteParts<'p, S::SerializeStruct>;
-    type SerializeStructVariant = RewriteParts<'p, S::SerializeStructVariant>;
+    type SerializeSeq = RewriteParts<'t, S::SerializeSeq>;
+    type SerializeTuple = RewriteParts<'t, S::SerializeTuple>;
+    type SerializeTupleStruct = RewriteParts<'t, S::SerializeTupleStruct>;
+    type SerializeTupleVariant = RewriteParts<'t, S::SerializeTupleVariant>;
+    type SerializeMap = RewriteParts<'t, S::SerializeMap>;
+    type SerializeStruct = RewriteParts<'t, S::SerializeStruct>;
+    type SerializeStructVariant = RewriteParts<'t, S::SerializeStructVariant>;
 
     forward_ser!(
         serialize_bool(bool),
@@ -450,11 +471,17 @@ impl<'p, S: Serializer> Serializer for PathRewriteSerializer<'p, S> {
     }
 
     fn serialize_str(self, v: &str) -> Result<S::Ok, S::Error> {
-        if !self.places.has_path(v) {
-            return self.inner.serialize_str(v);
-        }
-        let write = |text: &mut String| self.places.push_generic(v, text);
-        rewritten(write, |v| self.inner.serialize_str(v))
+        let id = if v.is_empty() {
+            0
+        } else {
+            let mut table = self.table.borrow_mut();
+            let index = match table.get_index_of(v) {
+                Some(index) => index,
+                None => table.insert_full(v.to_owned()).0,
+            };
+            index as u32 + 1
+        };
+        self.inner.serialize_u32(id)
     }
 
     fn serialize_none(self) -> Result<S::Ok, S::Error> {
@@ -475,8 +502,8 @@ impl<'p, S: Serializer> Serializer for PathRewriteSerializer<'p, S> {
     }
 
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<S::Ok, S::Error> {
-        let places = self.places;
-        self.inner.serialize_some(&Rewritten { value, places })
+        let table = self.table;
+        self.inner.serialize_some(&Interned { value, table })
     }
 
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
@@ -484,9 +511,9 @@ impl<'p, S: Serializer> Serializer for PathRewriteSerializer<'p, S> {
         name: &'static str,
         value: &T,
     ) -> Result<S::Ok, S::Error> {
-        let places = self.places;
+        let table = self.table;
         self.inner
-            .serialize_newtype_struct(name, &Rewritten { value, places })
+            .serialize_newtype_struct(name, &Interned { value, table })
     }
 
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
@@ -496,8 +523,8 @@ impl<'p, S: Serializer> Serializer for PathRewriteSerializer<'p, S> {
         variant: &'static str,
         value: &T,
     ) -> Result<S::Ok, S::Error> {
-        let places = self.places;
-        let value = &Rewritten { value, places };
+        let table = self.table;
+        let value = &Interned { value, table };
         self.inner
             .serialize_newtype_variant(name, index, variant, value)
     }
@@ -575,47 +602,48 @@ macro_rules! rewrite_fields {
 
 rewrite_fields!(SerializeStruct, SerializeStructVariant);
 
-/// A deserializer that reads every string, at any depth, with [`Placeholders::concrete`]: what
-/// [`PathRewriteSerializer`] wrote, back in this checkout.
-pub(crate) struct PathRestoreDeserializer<'p, D> {
+/// A deserializer that reads every string, at any depth, from `table`: what
+/// [`StringTableSerializer`] wrote.
+pub(crate) struct StringTableDeserializer<'t, D> {
     inner: D,
-    places: &'p Placeholders,
+    table: &'t [Cow<'t, str>],
 }
 
-/// A visitor, a seed or an access of [`PathRestoreDeserializer`]: what it hands on goes through
+/// A visitor, a seed or an access of [`StringTableDeserializer`]: what it hands on goes through
 /// it too.
-pub(crate) struct Restore<'p, T> {
+pub(crate) struct Restore<'t, T> {
     inner: T,
-    places: &'p Placeholders,
+    table: &'t [Cow<'t, str>],
 }
 
-impl<'p, D> PathRestoreDeserializer<'p, D> {
-    fn restore<T>(&self, inner: T) -> Restore<'p, T> {
+impl<'t, D> StringTableDeserializer<'t, D> {
+    fn restore<T>(&self, inner: T) -> Restore<'t, T> {
         Restore {
             inner,
-            places: self.places,
+            table: self.table,
         }
     }
 }
 
-impl<'p, T> Restore<'p, T> {
-    fn restore<U>(&self, inner: U) -> Restore<'p, U> {
+impl<'t, T> Restore<'t, T> {
+    fn restore<U>(&self, inner: U) -> Restore<'t, U> {
         Restore {
             inner,
-            places: self.places,
+            table: self.table,
         }
     }
 
-    fn deserializer<D>(&self, inner: D) -> PathRestoreDeserializer<'p, D> {
-        PathRestoreDeserializer {
+    fn deserializer<D>(&self, inner: D) -> StringTableDeserializer<'t, D> {
+        StringTableDeserializer {
             inner,
-            places: self.places,
+            table: self.table,
         }
     }
 }
 
 macro_rules! restore_de {
     ($($f:ident($($arg:ident: $t:ty),*)),* $(,)?) => {$(
+        #[inline]
         fn $f<V: Visitor<'de>>(self, $($arg: $t,)* visitor: V) -> Result<V::Value, D::Error> {
             let visitor = self.restore(visitor);
             self.inner.$f($($arg,)* visitor)
@@ -623,7 +651,7 @@ macro_rules! restore_de {
     )*};
 }
 
-/// Values with no string in them: read by the visitor itself.
+/// Values with no string in them, and the names of fields and variants: read by the visitor itself.
 macro_rules! forward_de {
     ($($f:ident($($arg:ident: $t:ty),*)),* $(,)?) => {$(
         #[inline]
@@ -633,7 +661,7 @@ macro_rules! forward_de {
     )*};
 }
 
-impl<'de, D: Deserializer<'de>> Deserializer<'de> for PathRestoreDeserializer<'_, D> {
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for StringTableDeserializer<'_, D> {
     type Error = D::Error;
 
     forward_de!(
@@ -655,12 +683,11 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for PathRestoreDeserializer<'_
         deserialize_byte_buf(),
         deserialize_unit(),
         deserialize_unit_struct(name: &'static str),
+        deserialize_identifier(),
     );
 
     restore_de!(
         deserialize_any(),
-        deserialize_str(),
-        deserialize_string(),
         deserialize_option(),
         deserialize_newtype_struct(name: &'static str),
         deserialize_seq(),
@@ -669,11 +696,25 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for PathRestoreDeserializer<'_
         deserialize_map(),
         deserialize_struct(name: &'static str, fields: &'static [&'static str]),
         deserialize_enum(name: &'static str, variants: &'static [&'static str]),
-        deserialize_identifier(),
         deserialize_ignored_any(),
     );
 
-    /// as [`PathRewriteSerializer::is_human_readable`]
+    #[inline]
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        let text = match u32::deserialize(self.inner)? {
+            0 => "",
+            id => (self.table.get(id as usize - 1))
+                .ok_or_else(|| de::Error::custom("a string past the table"))?,
+        };
+        visitor.visit_str(text)
+    }
+
+    #[inline]
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    /// as [`StringTableSerializer::is_human_readable`]
     fn is_human_readable(&self) -> bool {
         self.inner.is_human_readable()
     }
@@ -681,6 +722,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for PathRestoreDeserializer<'_
 
 macro_rules! forward_visit {
     ($($f:ident($t:ty)),* $(,)?) => {$(
+        #[inline]
         fn $f<E: de::Error>(self, v: $t) -> Result<V::Value, E> {
             self.inner.$f(v)
         }
@@ -712,64 +754,46 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restore<'_, V> {
         visit_bytes(&[u8]),
         visit_borrowed_bytes(&'de [u8]),
         visit_byte_buf(Vec<u8>),
+        visit_str(&str),
+        visit_borrowed_str(&'de str),
+        visit_string(String),
     );
 
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<V::Value, E> {
-        if !Placeholders::has_placeholder(v) {
-            return self.inner.visit_str(v);
-        }
-        // handed on as it is, not written for a copy to be made of
-        if let Some(path) = self.places.in_root(v) {
-            return self.inner.visit_string(path);
-        }
-        let write = |text: &mut String| self.places.push_concrete(v, text);
-        rewritten(write, |v| self.inner.visit_str(v))
-    }
-
-    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<V::Value, E> {
-        if Placeholders::has_placeholder(v) {
-            self.visit_str(v)
-        } else {
-            self.inner.visit_borrowed_str(v)
-        }
-    }
-
-    fn visit_string<E: de::Error>(self, v: String) -> Result<V::Value, E> {
-        if Placeholders::has_placeholder(&v) {
-            self.visit_str(&v)
-        } else {
-            self.inner.visit_string(v)
-        }
-    }
-
+    #[inline]
     fn visit_none<E: de::Error>(self) -> Result<V::Value, E> {
         self.inner.visit_none()
     }
 
+    #[inline]
     fn visit_unit<E: de::Error>(self) -> Result<V::Value, E> {
         self.inner.visit_unit()
     }
 
+    #[inline]
     fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<V::Value, D::Error> {
         let d = self.deserializer(d);
         self.inner.visit_some(d)
     }
 
+    #[inline]
     fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<V::Value, D::Error> {
         let d = self.deserializer(d);
         self.inner.visit_newtype_struct(d)
     }
 
+    #[inline]
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<V::Value, A::Error> {
         let seq = self.restore(seq);
         self.inner.visit_seq(seq)
     }
 
+    #[inline]
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
         let map = self.restore(map);
         self.inner.visit_map(map)
     }
 
+    #[inline]
     fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<V::Value, A::Error> {
         let data = self.restore(data);
         self.inner.visit_enum(data)
@@ -779,6 +803,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restore<'_, V> {
 impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Restore<'_, S> {
     type Value = S::Value;
 
+    #[inline]
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<S::Value, D::Error> {
         let d = self.deserializer(d);
         self.inner.deserialize(d)
@@ -788,6 +813,7 @@ impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Restore<'_, S> {
 impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Restore<'_, A> {
     type Error = A::Error;
 
+    #[inline]
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
         seed: T,
@@ -796,6 +822,7 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Restore<'_, A> {
         self.inner.next_element_seed(seed)
     }
 
+    #[inline]
     fn size_hint(&self) -> Option<usize> {
         self.inner.size_hint()
     }
@@ -804,6 +831,7 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Restore<'_, A> {
 impl<'de, A: MapAccess<'de>> MapAccess<'de> for Restore<'_, A> {
     type Error = A::Error;
 
+    #[inline]
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
@@ -812,47 +840,54 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Restore<'_, A> {
         self.inner.next_key_seed(seed)
     }
 
+    #[inline]
     fn next_value_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<T::Value, A::Error> {
         let seed = self.restore(seed);
         self.inner.next_value_seed(seed)
     }
 
+    #[inline]
     fn size_hint(&self) -> Option<usize> {
         self.inner.size_hint()
     }
 }
 
-impl<'de, 'p, A: EnumAccess<'de>> EnumAccess<'de> for Restore<'p, A> {
+impl<'de, 't, A: EnumAccess<'de>> EnumAccess<'de> for Restore<'t, A> {
     type Error = A::Error;
-    type Variant = Restore<'p, A::Variant>;
+    type Variant = Restore<'t, A::Variant>;
 
+    #[inline]
     fn variant_seed<T: DeserializeSeed<'de>>(
         self,
         seed: T,
     ) -> Result<(T::Value, Self::Variant), A::Error> {
-        let places = self.places;
+        let table = self.table;
         let (value, inner) = self.inner.variant_seed(seed)?;
-        Ok((value, Restore { inner, places }))
+        Ok((value, Restore { inner, table }))
     }
 }
 
 impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Restore<'_, A> {
     type Error = A::Error;
 
+    #[inline]
     fn unit_variant(self) -> Result<(), A::Error> {
         self.inner.unit_variant()
     }
 
+    #[inline]
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, A::Error> {
         let seed = self.restore(seed);
         self.inner.newtype_variant_seed(seed)
     }
 
+    #[inline]
     fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, A::Error> {
         let visitor = self.restore(visitor);
         self.inner.tuple_variant(len, visitor)
     }
 
+    #[inline]
     fn struct_variant<V: Visitor<'de>>(
         self,
         fields: &'static [&'static str],
@@ -1373,6 +1408,9 @@ fn load_hits(c: &Ctx, hits: &[usize], next: &AtomicUsize, tx: &Sender<(usize, Re
         // enough to grow past its items, are let go of as soon as they are gathered
         // the receiver lives until every thread has ended
         let _ = tx.send((i, reply, Src::Cache));
+    }
+    if let Some(cached) = c.cached {
+        cached.drop_bufs();
     }
 }
 
@@ -2445,15 +2483,17 @@ pub(crate) mod tests {
         let mut ser = postcard::Serializer {
             output: postcard::ser_flavors::AllocVec::new(),
         };
-        let places = &a;
+        let table = &Strings::default();
         let inner = &mut ser;
-        assert!(!PathRewriteSerializer { inner, places }.is_human_readable());
+        assert!(!StringTableSerializer { inner, table }.is_human_readable());
         let inner = &mut postcard::Deserializer::from_bytes(&[]);
-        assert!(!PathRestoreDeserializer { inner, places }.is_human_readable());
+        assert!(!StringTableDeserializer { inner, table: &[] }.is_human_readable());
         let facts = crate::tcl_bridge::Facts::default();
         let plain = postcard::to_stdvec(&facts).unwrap();
-        assert_eq!(encode(&facts, &a, Vec::new()).unwrap(), plain);
-        let back: crate::tcl_bridge::Facts = decode(&plain, &b).unwrap();
+        // no placeholder, no string, then the value
+        let bytes = encode(&facts, &a, Vec::new()).unwrap();
+        assert_eq!((&bytes[..2], &bytes[2..]), (&[0, 0][..], &plain[..]));
+        let back: crate::tcl_bridge::Facts = decode(&bytes, &b).unwrap();
         assert_eq!(back, facts);
         let tu = |root: &str| Tu {
             file: format!("{root}/src/a.c"),
@@ -2463,6 +2503,14 @@ pub(crate) mod tests {
         };
         let bytes = encode(&tu("/wt-a"), &a, Vec::new()).unwrap();
         assert_eq!(decode::<Tu>(&bytes, &b).unwrap(), tu("/wt-b"));
+        // a string is written once, after what the buffer has, and read as it is where no path was
+        // rewritten; one past the table is an error
+        let twice = ["", "name", "\u{1}R", "name"].map(String::from);
+        let bytes = encode(&twice, &a, vec![9]).unwrap();
+        assert_eq!(bytes, b"\x09\x00\x02\x04name\x02\x01R\x00\x01\x02\x01");
+        assert_eq!(decode::<[String; 4]>(&bytes[1..], &b).unwrap(), twice);
+        assert!(decode::<String>(&[0, 0, 1], &b).is_err());
+        assert!(decode::<String>(&[], &b).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;

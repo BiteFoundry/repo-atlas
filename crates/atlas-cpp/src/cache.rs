@@ -9,9 +9,10 @@
 //! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
 //!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
 //!   those hashes and the exclusion status of its checkout dependencies still match
-//! - an entry is `b"AC25"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
+//! - an entry is `b"AC26"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
 //!   variants' read files, ids and heads (`VariantMeta`, postcard) first, then each variant's
-//!   `Tu` (postcard) in the same order. A lookup that misses reads only the first frame, a hit
+//!   `Tu` in the same order: its distinct strings, then the rest with their places among them
+//!   (postcard, `worker::encode`). A lookup that misses reads only the first frame, a hit
 //!   seeks to its own past the lengths the list gives, a shard (`--shard`) reads none
 //! - a unit with an `#include` clang did not find is not stored: a file of that name added later
 //!   would change it. With `--cache-errors` it is stored, as is one libclang could not parse, and
@@ -36,9 +37,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/25";
+const FORMAT: &str = "repo-atlas-cpp-cache/26";
 /// What an entry starts with.
-const MAGIC: &[u8; 4] = b"AC25";
+const MAGIC: &[u8; 4] = b"AC26";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
@@ -52,7 +53,7 @@ const BUF_MAX: usize = 16 * 1024 * 1024;
 /// one: a frame or a list, and a result. Sized so ordinary TUs reuse their buffers without
 /// per-unit mmap/munmap churn; `drop_bufs` releases all of them before assembly.
 const FRAME_BUF: (usize, usize) = (2 * 1024 * 1024, 512 * 1024);
-const RESULT_BUF: (usize, usize) = (12 * 1024 * 1024, 4 * 1024 * 1024);
+const RESULT_BUF: (usize, usize) = (8 * 1024 * 1024, 4 * 1024 * 1024);
 
 /// The first 16 bytes of the SHA-256 of a file's content (what `atlas_model::hash::file_hash`
 /// writes in hex).
@@ -195,6 +196,8 @@ struct VariantMeta<S = String> {
     /// the frames kept are copied as they are when an entry is written again
     payload_lz4_len: u32,
     payload_raw_len: u32,
+    /// a string of the result has a placeholder: the others' are not looked through
+    has_placeholders: bool,
 }
 
 impl<S> VariantMeta<S> {
@@ -403,13 +406,6 @@ impl Placeholders {
         out.push_str(rest);
     }
 
-    /// What [`Self::push_concrete`] appends for a path in the checkout, which is most of the strings
-    /// with a placeholder, in a string of its size; none for any other string.
-    pub(crate) fn in_root(&self, s: &str) -> Option<String> {
-        let (root, after) = (self.root.as_deref()?, s.strip_prefix(ROOT)?);
-        (!Self::has_placeholder(after)).then(|| [root, after].concat())
-    }
-
     /// [`Self::push_generic`], `s` itself when it has neither path.
     pub(crate) fn generic<'s>(&self, s: &'s str) -> Cow<'s, str> {
         if !self.has_path(s) {
@@ -501,6 +497,8 @@ struct Place {
     /// the bytes of the results before it, and its own frame's lengths
     skip: u64,
     frame: (u32, u32),
+    /// [`VariantMeta::has_placeholders`]
+    has_placeholders: bool,
 }
 
 /// The file of the entry at `path` after its list, which is read into `packed` as it is: with the
@@ -708,9 +706,9 @@ impl Session<'_> {
         out
     }
 
-    /// Lets go of the buffers: what comes after a parse needs the memory.
-    fn drop_bufs(&mut self) {
-        self.bufs = Mutex::default();
+    /// Lets go of the buffers no thread uses now: what comes after a parse needs the memory.
+    fn drop_bufs(&self) {
+        *self.bufs.lock().unwrap_or_else(PoisonError::into_inner) = Vec::new();
     }
 
     fn hash(&self, path: &Path) -> Option<Digest16> {
@@ -814,7 +812,7 @@ impl Session<'_> {
         let digest = h.finalize();
         let k = hex(&digest);
         Some(Key {
-            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r25")),
+            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r26")),
             byte: digest[0],
         })
     }
@@ -850,8 +848,9 @@ impl Session<'_> {
         self.with_bufs(|bufs| {
             let mut entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
             let i = pick(&entry.metas)?;
+            let places = entry.metas[i].has_placeholders.then_some(&self.places);
             let bytes = entry.payload(i, &mut bufs.packed, &mut bufs.result)?;
-            let mut tu: Tu = crate::worker::decode(bytes, &self.places).ok()?;
+            let mut tu: Tu = crate::worker::decode_table(bytes, places).ok()?;
             if self.collect_coverage {
                 tu.includes = self.includes(&entry.metas[i]);
             }
@@ -883,6 +882,7 @@ impl Session<'_> {
                 list: list_hash(&bufs.packed[..entry.at as usize - 12]),
                 skip,
                 frame,
+                has_placeholders: entry.metas[i].has_placeholders,
             });
             let mut meta = entry.metas.swap_remove(i);
             if heads && self.collect_coverage {
@@ -903,7 +903,8 @@ impl Session<'_> {
             let bytes = payload(&mut file, place.skip, place.frame, packed, raw)?;
             // only storing a result parsed here uses it
             bufs.encoded = Vec::new();
-            crate::worker::decode(bytes, &self.places).ok()
+            let places = place.has_placeholders.then_some(&self.places);
+            crate::worker::decode_table(bytes, places).ok()
         })
     }
 
@@ -989,6 +990,7 @@ impl Session<'_> {
             excluded_deps,
             payload_lz4_len: 0,
             payload_raw_len: 0,
+            has_placeholders: false,
         })
     }
 
@@ -1008,6 +1010,7 @@ impl Session<'_> {
     /// and the rest written as placeholders.
     fn store(&self, key: &Key, unit: &Unit, tu: &mut Tu) -> bool {
         let head = ReplyHead::take(tu);
+        tu.compress_ir();
         let buf = self.with_bufs(|bufs| std::mem::take(&mut bufs.encoded));
         let stored = crate::worker::encode(&*tu, &self.places, buf).is_ok_and(|mut raw| {
             let stored = self.put_raw(key, unit, &head, &raw) == PutOutcome::Stored;
@@ -1032,11 +1035,15 @@ impl Session<'_> {
         head: &ReplyHead,
         raw: &[u8],
     ) -> PutOutcome {
+        let Some((&placeholders, raw)) = raw.split_first() else {
+            return PutOutcome::NotStored;
+        };
         let error = head.missing_include || head.failed.is_some();
         let Some(mut meta) = self.meta(unit, &head.includes, error) else {
             return PutOutcome::NotStored;
         };
         meta.head = CachedHead::of(head, &self.places);
+        meta.has_placeholders = placeholders != 0;
         self.with_bufs(|bufs| {
             let Some((lens, payload)) = pack(raw, &mut bufs.result) else {
                 return PutOutcome::NotStored;
@@ -1195,6 +1202,11 @@ impl Cached<'_> {
         placed
             .and_then(|place| self.session.load_place(key, place))
             .or_else(|| self.session.load_variant(key, id))
+    }
+
+    /// Lets go of the session's buffers when a thread has read its last result.
+    pub(crate) fn drop_bufs(&self) {
+        self.session.drop_bufs();
     }
 
     /// Unit `i`'s head as its entry listed it, no result read; none when heads were not kept.
@@ -1544,7 +1556,8 @@ pub(crate) fn stored_variants(path: &Path) -> Vec<serde_json::Value> {
             break;
         }
         let bytes = entry.payload(i, &mut bufs.packed, &mut bufs.result);
-        let tu: Tu = postcard::from_bytes(bytes.expect("result")).expect("result");
+        let mut tu: Tu = crate::worker::decode_table(bytes.expect("result"), None).expect("result");
+        tu.ir = (tu.ir).map(|ir| crate::parse::StoredIr::live(ir.into_ir()));
         let m = &entry.metas[i];
         let (deps, excluded_deps) = (&m.deps, &m.excluded_deps);
         variants.push(serde_json::json!({"deps": deps, "excluded_deps": excluded_deps, "tu": tu}));
@@ -1740,6 +1753,7 @@ mod tests {
             excluded_deps: vec![(format!("{n}.h"), n == 1)],
             payload_lz4_len: 70_000,
             payload_raw_len: 5,
+            has_placeholders: n == 2,
         };
         let all = [meta(1), meta(2), meta(3)];
         let sequence = postcard::to_stdvec(all.as_slice()).expect("list");
@@ -2055,6 +2069,41 @@ mod tests {
         }
     }
 
+    /// An entry says whether its result has a path to put back, and the IR is stored compressed.
+    #[test]
+    fn a_result_with_a_path_in_it_is_marked_and_read_back() {
+        let dir = temp("placeholders");
+        let c = Cache::new(dir.join("cache"), String::new());
+        let scope = scope(&dir.to_string_lossy());
+        let mut s = c.session(&scope, None);
+        let path = format!("{}/h.h:1:1: error", dir.to_string_lossy());
+        for (name, error, marked) in [("a.cpp", "error", false), ("b.cpp", path.as_str(), true)] {
+            let unit = unit(&dir, name);
+            let k = s.key(&unit).expect("key");
+            let mut tu = Tu {
+                file: name.into(),
+                errors: vec![error.into(), error.into()],
+                ir: Some(crate::parse::StoredIr::live(Default::default())),
+                ..Tu::default()
+            };
+            let parsed = tu.clone();
+            s.put(&k, &unit, &mut tu);
+            let compressed = |tu: &Tu| {
+                let ir = tu.ir.as_ref();
+                ir.is_some_and(|ir| matches!(ir, crate::parse::StoredIr::Compressed { .. }))
+            };
+            assert!(compressed(&tu));
+            let place = s.check_meta(&k, false).expect("stored").2.expect("whole");
+            assert_eq!(place.has_placeholders, marked, "{name}");
+            for read in [s.get(&k), s.load_place(&k, &place)] {
+                let read = read.expect("read");
+                assert!(compressed(&read));
+                assert_eq!(read, parsed);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The matching reads only the first frame; a result is loaded by its id wherever a later
     /// write moved it, and not when it is gone, cut short or does not unpack.
     #[test]
@@ -2084,7 +2133,7 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         let s = c.session(&scope, None);
         let k = s.key(&unit).expect("key");
-        assert_eq!(k.path.extension(), Some("r25".as_ref()));
+        assert_eq!(k.path.extension(), Some("r26".as_ref()));
         assert_eq!(s.get(&k), Some(tu("two")));
         assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")), "second now");
         assert_eq!(s.load_variant(&k, &ids[1]), Some(tu("two")));
