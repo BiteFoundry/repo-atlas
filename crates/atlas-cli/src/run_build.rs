@@ -1,5 +1,5 @@
 use super::{args::*, build, chart, cpp_build, format::*, script_build};
-use crate::output_guard::{StagedSet, preflight, same_file};
+use crate::output_guard::{StagedSet, preflight_many, same_file};
 use anyhow::Context;
 use atlas_model::validate::validate_atlas;
 use std::io::Write;
@@ -71,9 +71,12 @@ impl BuildArgs {
                     .filter(|p| p.exists()),
             );
         }
-        preflight(
+        preflight_many(
             out.then(|| self.output()),
-            self.report.as_deref().filter(|_| report),
+            &[
+                ("--report", self.report.as_deref().filter(|_| report)),
+                ("--diagnostics-out", self.diagnostics_out.as_deref()),
+            ],
             self.append.as_deref().or(self.data.as_deref()),
             &inputs,
             self.overwrite,
@@ -100,6 +103,11 @@ pub(super) fn run_build(mut args: BuildArgs, stdout: &mut impl Write) -> Result<
         .unwrap_or_else(|| detect_lang(dir, args.compile_commands.is_some()));
     let history = args.commits.is_some() || args.last.is_some() || args.append.is_some();
     let shard = args.shard.as_deref().map(parse_shard).transpose()?;
+    if args.diagnostics_out.is_some() && lang != Lang::Cpp {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--diagnostics-out은 C/C++ 빌드(--lang cpp)에만 씀"
+        )));
+    }
     // the builds that only fill the cache
     let cache_only = (shard.map(|_| "--shard는")).or(args.pch_warm.then_some("--pch-warm은"));
     check_snapshot_options(lang, history, cache_only, args.no_cache, &args.cpp)?;

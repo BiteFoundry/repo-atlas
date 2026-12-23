@@ -6,14 +6,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs, process::Command, time::Duration};
 
-/// What a cache entry lists of each variant: id, head (file, errors and their counts, whether an
-/// `#include` was missing, the failure), read files, excluded ones, the lengths of the result's frame.
+/// What a cache entry lists of each variant: id, head (file, errors, their diagnostics and counts,
+/// whether an `#include` was missing, the failure), read files, excluded ones, the lengths of the result's frame.
 type Meta = (
     [u8; 32],
     (
         String,
         usize,
         Vec<String>,
+        Vec<atlas_cpp::parse::DiagRecord>,
         (usize, usize, usize),
         bool,
         Option<String>,
@@ -39,7 +40,7 @@ fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
     for bucket in fs::read_dir(cache.dir()).unwrap() {
         for entry in fs::read_dir(bucket.unwrap().path()).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
-            let mut data = bytes.strip_prefix(b"AC26").unwrap();
+            let mut data = bytes.strip_prefix(b"AC27").unwrap();
             // the variants first, then the newest one's unit
             let metas: Vec<Meta> = postcard::from_bytes(&frame(&mut data)).unwrap();
             let tu: atlas_cpp::parse::Tu =

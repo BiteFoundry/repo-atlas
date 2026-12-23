@@ -47,6 +47,7 @@ pub(crate) struct ReplyHead {
     pub(crate) error_count: usize,
     pub(crate) missing_include: bool,
     pub(crate) errors: Vec<String>,
+    pub(crate) diagnostics: Vec<parse::DiagRecord>,
     pub(crate) error_categories: parse::ErrorCategories,
 }
 
@@ -60,6 +61,7 @@ impl ReplyHead {
             error_count: tu.error_count,
             missing_include: tu.missing_include,
             errors: tu.errors.clone(),
+            diagnostics: tu.diagnostics.clone(),
             error_categories: tu.error_categories.clone(),
         }
     }
@@ -2065,6 +2067,7 @@ pub(crate) mod tests {
             error_count,
             missing_include: false,
             errors: Vec::new(),
+            diagnostics: Vec::new(),
             error_categories: Default::default(),
         }
     }

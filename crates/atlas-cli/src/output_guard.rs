@@ -53,15 +53,29 @@ pub(super) fn preflight(
     inputs: &[PathBuf],
     overwrite: bool,
 ) -> Result<()> {
-    if let (Some(out), Some(report)) = (out, report)
-        && same_file(out, report)
-    {
-        bail!("--out과 --report가 같음: {}", out.display());
+    preflight_many(out, &[("--report", report)], in_place, inputs, overwrite)
+}
+
+/// [`preflight`] of the data output and any others, each with its option.
+pub(super) fn preflight_many(
+    out: Option<&Path>,
+    others: &[(&str, Option<&Path>)],
+    in_place: Option<&Path>,
+    inputs: &[PathBuf],
+    overwrite: bool,
+) -> Result<()> {
+    let mut seen: Vec<(&str, &Path)> = out.map(|out| ("--out", out)).into_iter().collect();
+    for &(option, dest) in others {
+        let Some(dest) = dest else { continue };
+        if let Some((other, _)) = seen.iter().find(|(_, d)| same_file(d, dest)) {
+            bail!("{other}, {option}가 같음: {}", dest.display());
+        }
+        if let Some(src) = in_place {
+            protect(dest, src)?;
+        }
+        seen.push((option, dest));
     }
-    if let (Some(report), Some(src)) = (report, in_place) {
-        protect(report, src)?;
-    }
-    for dest in out.into_iter().chain(report) {
+    for (_, dest) in seen {
         for input in inputs {
             protect(dest, input)?;
         }
@@ -83,8 +97,7 @@ pub(super) fn check_cdb(
     root: &Path,
     explicit: Option<&Path>,
     config: &atlas_common::config::Config,
-    out: Option<&Path>,
-    report: Option<&Path>,
+    outputs: &[Option<&Path>],
 ) -> Result<()> {
     let configured = config
         .cpp
@@ -96,7 +109,7 @@ pub(super) fn check_cdb(
         None => atlas_cpp::compdb::find(root, None)?,
     };
     if let Some(cc) = cc {
-        for dest in out.into_iter().chain(report) {
+        for dest in outputs.iter().flatten() {
             protect(dest, &cc)?;
         }
     }
@@ -120,27 +133,36 @@ impl Drop for StagedSet {
 }
 
 impl StagedSet {
-    pub fn write(
-        &mut self,
-        dest: &Path,
-        write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
-    ) -> Result<()> {
+    /// The empty file that becomes `dest`, for a writer that takes a path.
+    pub fn reserve(&mut self, dest: &Path) -> Result<PathBuf> {
+        self.create(dest).map(|(tmp, _)| tmp)
+    }
+
+    fn create(&mut self, dest: &Path) -> Result<(PathBuf, File)> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let file = loop {
+        loop {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
             let tmp = dest.with_file_name(format!(".atlas-tmp.{}.{seq}", std::process::id()));
             match OpenOptions::new().create_new(true).write(true).open(&tmp) {
                 Ok(file) => {
                     self.0.push(StagedFile {
-                        tmp,
+                        tmp: tmp.clone(),
                         dest: dest.to_owned(),
                     });
-                    break file;
+                    return Ok((tmp, file));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e).with_context(|| format!("{} 쓰기 실패", dest.display())),
             }
-        };
+        }
+    }
+
+    pub fn write(
+        &mut self,
+        dest: &Path,
+        write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+    ) -> Result<()> {
+        let (_, file) = self.create(dest)?;
         let mut w = BufWriter::with_capacity(256 * 1024, file);
         write(&mut w)
             .and_then(|()| w.flush())
@@ -152,7 +174,7 @@ impl StagedSet {
     }
 
     pub fn commit(mut self) -> Result<()> {
-        // Publish data first, then its report. Drop cleans only unpublished files.
+        // In the order staged: the report after its data. Drop cleans only unpublished files.
         while let Some(f) = self.0.first() {
             fs::rename(&f.tmp, &f.dest)
                 .with_context(|| format!("{} 게시 실패", f.dest.display()))?;

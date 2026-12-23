@@ -3,7 +3,7 @@ use crate::indirect::{Flow, Val};
 use crate::member_ptr::Fact;
 use crate::merge::{Firsts, extend_unique};
 use crate::parse::{Def, Sites, Tu};
-use crate::report::ERRORS_KEPT;
+use crate::report::{CoverageScope, Diagnostics, ERRORS_KEPT};
 use crate::tcl_bridge::RawWrapper;
 use crate::tests_api::Decl;
 use crate::{BuildReport, Merged, parse};
@@ -56,7 +56,9 @@ pub(super) fn count_failures_fields(
 /// soon as each unit comes, and the copies are let go with their unit.
 #[derive(Default)]
 pub(super) struct Gather {
-    coverage_root: Option<std::path::PathBuf>,
+    coverage: Option<CoverageScope>,
+    /// `--diagnostics-out`: what the units so far have in it
+    pub(super) diagnostics: Option<Diagnostics>,
     /// the failed units and the error lines of the report
     pub(super) report: BuildReport,
     /// the call sites' counts (their places are in `unresolved_at`)
@@ -773,8 +775,13 @@ fn merge_runs(mut runs: Vec<Gather>) -> Gather {
 }
 
 impl Gather {
-    pub(super) fn with_coverage(mut self, root: Option<std::path::PathBuf>) -> Self {
-        self.coverage_root = root;
+    pub(super) fn with_coverage(mut self, scope: Option<CoverageScope>) -> Self {
+        self.coverage = scope;
+        self
+    }
+
+    pub(super) fn with_diagnostics(mut self, out: Option<Diagnostics>) -> Self {
+        self.diagnostics = out;
         self
     }
 
@@ -823,10 +830,14 @@ impl Gather {
             firsts,
             first,
             mut shown,
+            diagnostics,
             ..
         } = r;
         drops.finish();
         merge_report(&mut self.report, report);
+        if let (Some(out), Some(next)) = (&mut self.diagnostics, diagnostics) {
+            out.append(next);
+        }
         add_sites(&mut self.sites, &sites);
         for (at, n) in unresolved_at {
             *self.unresolved_at.entry(at).or_default() += n;
@@ -1032,9 +1043,9 @@ impl Gather {
     pub(super) fn add(&mut self, mut tu: Tu) {
         let ui = self.first + self.tus.len();
         let bad = tu.failed.is_some() || tu.error_count > 0 || tu.missing_include;
-        if let Some(root) = &self.coverage_root {
+        if let Some(scope) = &self.coverage {
             self.report.unit_coverage.push(crate::UnitCoverage::new(
-                root,
+                scope,
                 &tu.file,
                 &tu.includes,
                 tu.failed.is_some(),
@@ -1400,11 +1411,15 @@ impl Gather {
         );
     }
 
-    /// The unit's failure, error lines and call sites in the report's counts; its error lines
-    /// and unresolved places are taken.
+    /// The unit's failure, error lines and call sites in the report's counts, its diagnostics in
+    /// `--diagnostics-out`; its error lines, diagnostics and unresolved places are taken.
     fn count(&mut self, tu: &mut Tu) {
         count_failures(&mut self.report, tu);
         tu.errors = Vec::new();
+        let found = std::mem::take(&mut tu.diagnostics);
+        if let Some(out) = &mut self.diagnostics {
+            out.unit(&tu.file, tu.failed.as_deref(), &found);
+        }
         add_sites(&mut self.sites, &tu.sites);
         // C3-3: a set that keeps the order, so that a large repository's tens of thousands of
         // unresolved calls are not compared with each other
@@ -1556,12 +1571,15 @@ mod tests {
     fn new(n: usize, groups: &[usize], variants: &[&str]) -> Gather {
         let variants = variants.iter().map(|f| f.to_string()).collect();
         Gather::new(vec![vec![0]; n], groups.to_vec(), variants)
+            .with_diagnostics(Some(Diagnostics::default()))
     }
 
     /// All of a gather, maps sorted; the units' facts apart, as their maps have no order.
-    fn dump(g: Gather) -> (String, Vec<Tu>) {
+    fn dump(mut g: Gather) -> (String, Vec<Tu>) {
+        let diagnostics = g.diagnostics.take().expect("asked for").lines;
         let p = g.into_parts();
-        let mut out = format!("{:?}\n{:?}\n{:?}\n", p.report, p.sites, p.unresolved_at);
+        let mut out = String::from_utf8(diagnostics).expect("JSON");
+        out += &format!("{:?}\n{:?}\n{:?}\n", p.report, p.sites, p.unresolved_at);
         for m in &p.merged {
             out += &format!(
                 "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {}\n",
@@ -2355,6 +2373,12 @@ mod tests {
             let mut tu = unit(file, bad, defs);
             if bad {
                 tu.errors.insert(0, "/co/a/out/gen.h:1: error".into());
+                tu.diagnostics = vec![parse::DiagRecord {
+                    file: "/co/a/out/gen.h".into(),
+                    line: 1,
+                    message: format!("in /co/a, unit {i}"),
+                    ..Default::default()
+                }];
                 tu.error_count += 1;
                 tu.missing_include = self.below(2) == 0;
                 tu.failed = self.maybe(|_| "/co/a: no".into());
@@ -2593,7 +2617,10 @@ mod tests {
                 let runs = bounds.windows(2).enumerate().map(|(r, w)| {
                     let mut g = new(UNITS, &groups, &["m.cc"])
                         .with_file_api(file_api)
-                        .with_coverage(Some("/co/b".into()))
+                        .with_coverage(Some(CoverageScope::of(&parse::Scope {
+                            root: "/co/b".into(),
+                            ..Default::default()
+                        })))
                         .starting_at(w[0]);
                     for (u, tu) in tus.iter().enumerate().take(w[1]).skip(w[0]) {
                         let raw = stored(tu);

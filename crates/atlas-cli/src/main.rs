@@ -14,6 +14,7 @@ mod gate;
 mod ingest;
 mod mcp;
 mod merge;
+mod migrate;
 mod mir;
 mod output_guard;
 mod run_build;
@@ -119,6 +120,7 @@ fn run_data(command: Command, stdout: &mut impl std::io::Write) -> Result<(), Fa
         Command::IngestProfile(args) => print_summary(ingest::run_ingest_profile(args)?, stdout),
         Command::IngestHistory(args) => print_summary(ingest::run_ingest_history(args)?, stdout),
         Command::Update(args) => update::run(args, stdout),
+        Command::Migrate(args) => migrate::run(&args, stdout),
         Command::Gate(args) => gate::run(&args, stdout),
         Command::Pack {
             file,

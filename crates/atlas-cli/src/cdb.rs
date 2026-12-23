@@ -132,20 +132,30 @@ pub(crate) fn run(cmd: CdbCommand) -> Result<ExitCode, Failure> {
         CdbCommand::Slice(args) => slice(&args),
         CdbCommand::Units(args) => {
             let config = crate::load_config(&args.dir, None)?;
-            let symlinks = (args.paths.symlinks.as_deref())
-                .or_else(|| config.cpp.as_ref().and_then(|c| c.symlinks.as_deref()));
-            let units = atlas_cpp::selected_compile_units(
-                &args.dir,
-                &args.compile_commands,
-                symlinks == Some("keep"),
-                &args.paths.include_root,
-                &args.paths.path_map,
-                &config,
-            )?;
+            let units = compile_units(&args.dir, &args.compile_commands, &args.paths, &config)?;
             println!("{}", json!(units));
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// The units a build of `dir` with these compile commands and path options parses.
+pub(crate) fn compile_units(
+    dir: &Path,
+    compile_commands: &Path,
+    paths: &PathArgs,
+    config: &atlas_common::config::Config,
+) -> anyhow::Result<Vec<String>> {
+    let symlinks = (paths.symlinks.as_deref())
+        .or_else(|| config.cpp.as_ref().and_then(|c| c.symlinks.as_deref()));
+    atlas_cpp::selected_compile_units(
+        dir,
+        compile_commands,
+        symlinks == Some("keep"),
+        &paths.include_root,
+        &paths.path_map,
+        config,
+    )
 }
 
 fn run_audit(args: &AuditArgs) -> anyhow::Result<ExitCode> {

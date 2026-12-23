@@ -162,6 +162,20 @@ impl PartialEq for StoredIr {
     }
 }
 
+/// An error or fatal diagnostic of a unit, as `--diagnostics-out` lists it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagRecord {
+    /// relative to the root (or absolute when outside); empty when clang gives no place
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    /// `error` or `fatal`
+    pub severity: String,
+    /// `missing_header`, `undeclared` or `other`
+    pub category: String,
+    pub message: String,
+}
+
 /// The result of one translation unit.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tu {
@@ -172,6 +186,8 @@ pub struct Tu {
     /// error diagnostics (the first few as text)
     pub error_count: usize,
     pub errors: Vec<String>,
+    /// every error diagnostic libclang gave; `errors` is made from the first ones
+    pub diagnostics: Vec<DiagRecord>,
     #[serde(deserialize_with = "de_exact_vec")]
     pub defs: Vec<Def>,
     pub virtuals: Vec<Virtual>,
@@ -269,6 +285,7 @@ impl Tu {
     pub fn shrink(&mut self) {
         self.includes = Vec::new();
         self.errors.shrink_to_fit();
+        self.diagnostics.shrink_to_fit();
         self.defs.shrink_to_fit();
         for d in &mut self.defs {
             d.scope.shrink_to_fit();
@@ -301,6 +318,7 @@ impl Tu {
     }
 }
 
+/// How many of a unit's diagnostics [`Tu::errors`] shows as text.
 const ERRORS_KEPT: usize = 5;
 
 /// Per-parse options passed to [`Parser::parse_with_opts`].
@@ -600,38 +618,50 @@ fn unit_args(unit: &Unit, scope: &Scope, speculative: bool) -> Vec<String> {
 fn collect_diagnostics(parsed: &clang::TranslationUnit, scope: &Scope, tu: &mut Tu) {
     for d in parsed.get_diagnostics() {
         use clang::diagnostic::Severity;
-        if matches!(d.get_severity(), Severity::Error | Severity::Fatal) {
-            tu.error_count += 1;
-            let text = d.get_text().to_lowercase();
-            let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
-            let cats = &mut tu.error_categories;
-            if has(&["file not found", "cannot open", "no such file"]) {
-                cats.missing_header += 1;
-            } else if has(&[
-                "undeclared",
-                "not declared",
-                "unknown type name",
-                "does not name a type",
-            ]) {
-                cats.undeclared += 1;
-            } else {
-                cats.other += 1;
-            }
-            if tu.errors.len() < ERRORS_KEPT {
-                let loc = d.get_location().get_file_location();
-                let at = loc
-                    .file
-                    .map(|f| {
-                        let p = scope.normalize(&f.get_path());
-                        let shown = scope
-                            .relative(&p)
-                            .unwrap_or_else(|| p.to_string_lossy().into_owned());
-                        format!("{shown}:{}: ", loc.line)
-                    })
-                    .unwrap_or_default();
-                tu.errors.push(format!("{at}{}", d.get_text()));
-            }
+        let severity = match d.get_severity() {
+            Severity::Error => "error",
+            Severity::Fatal => "fatal",
+            _ => continue,
+        };
+        tu.error_count += 1;
+        let message = d.get_text();
+        let text = message.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+        let cats = &mut tu.error_categories;
+        let (category, count) = if has(&["file not found", "cannot open", "no such file"]) {
+            ("missing_header", &mut cats.missing_header)
+        } else if has(&[
+            "undeclared",
+            "not declared",
+            "unknown type name",
+            "does not name a type",
+        ]) {
+            ("undeclared", &mut cats.undeclared)
+        } else {
+            ("other", &mut cats.other)
+        };
+        *count += 1;
+        let loc = d.get_location().get_file_location();
+        let file = loc.file.map(|f| {
+            let p = scope.normalize(&f.get_path());
+            scope
+                .relative(&p)
+                .unwrap_or_else(|| p.to_string_lossy().into_owned())
+        });
+        if tu.errors.len() < ERRORS_KEPT {
+            tu.errors.push(match &file {
+                Some(shown) => format!("{shown}:{}: {message}", loc.line),
+                None => message.clone(),
+            });
         }
+        tu.diagnostics.push(DiagRecord {
+            file: file.unwrap_or_default(),
+            line: loc.line,
+            column: loc.column,
+            severity: severity.into(),
+            category: category.into(),
+            message,
+        });
     }
 }
 

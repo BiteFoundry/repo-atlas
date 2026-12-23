@@ -9,7 +9,7 @@
 //! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
 //!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
 //!   those hashes and the exclusion status of its checkout dependencies still match
-//! - an entry is `b"AC26"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
+//! - an entry is `b"AC27"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
 //!   variants' read files, ids and heads (`VariantMeta`, postcard) first, then each variant's
 //!   `Tu` in the same order: its distinct strings, then the rest with their places among them
 //!   (postcard, `worker::encode`). A lookup that misses reads only the first frame, a hit
@@ -20,7 +20,7 @@
 //!
 //! The same inputs give the same `Tu` with or without the cache, so the data does not depend on
 //! it (`tests/history.rs` builds every commit both ways).
-use crate::parse::{Scope, Tu, Unit};
+use crate::parse::{DiagRecord, Scope, Tu, Unit};
 use crate::worker::ReplyHead;
 use anyhow::Context;
 use atlas_model::fx::{FxBuild, FxHashMap};
@@ -37,9 +37,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/26";
+const FORMAT: &str = "repo-atlas-cpp-cache/27";
 /// What an entry starts with.
-const MAGIC: &[u8; 4] = b"AC26";
+const MAGIC: &[u8; 4] = b"AC27";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
@@ -228,7 +228,7 @@ impl GatheredTu {
     }
 }
 
-/// Decodes a FORMAT 26 cached [`Tu`] payload without placeholder restoration (for integration tests).
+/// Decodes a FORMAT 27 cached [`Tu`] payload without placeholder restoration (for integration tests).
 #[doc(hidden)]
 pub fn decode_cached_tu(bytes: &[u8]) -> Result<Tu, String> {
     crate::worker::decode_table(bytes, None).map_err(|e| e.to_string())
@@ -269,6 +269,7 @@ struct CachedHead {
     file: String,
     error_count: usize,
     errors: Vec<String>,
+    diagnostics: Vec<DiagRecord>,
     error_categories: crate::parse::ErrorCategories,
     missing_include: bool,
     failed: Option<String>,
@@ -290,6 +291,7 @@ impl CachedHead {
                 .iter()
                 .map(|e| places.generic(e).into())
                 .collect(),
+            diagnostics: diagnostics_with(&head.diagnostics, |s| places.generic(s).into()),
             error_categories: head.error_categories.clone(),
             missing_include: head.missing_include,
             failed: head.failed.as_deref().map(|f| places.generic(f).into()),
@@ -309,9 +311,20 @@ impl CachedHead {
                 .iter()
                 .map(|e| places.concrete(e).into())
                 .collect(),
+            diagnostics: diagnostics_with(&self.diagnostics, |s| places.concrete(s).into()),
             error_categories: self.error_categories.clone(),
         }
     }
+}
+
+/// `records` with the texts that may hold a path rewritten by `path`.
+fn diagnostics_with(records: &[DiagRecord], path: impl Fn(&str) -> String) -> Vec<DiagRecord> {
+    let rewritten = records.iter().map(|d| DiagRecord {
+        file: path(&d.file),
+        message: path(&d.message),
+        ..d.clone()
+    });
+    rewritten.collect()
 }
 
 /// Whether [`Session::put_raw`] wrote the result.
@@ -862,7 +875,7 @@ impl Session<'_> {
         let digest = h.finalize();
         let k = hex(&digest);
         Some(Key {
-            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r26")),
+            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r27")),
             byte: digest[0],
         })
     }
@@ -2195,7 +2208,7 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         let s = c.session(&scope, None);
         let k = s.key(&unit).expect("key");
-        assert_eq!(k.path.extension(), Some("r26".as_ref()));
+        assert_eq!(k.path.extension(), Some("r27".as_ref()));
         assert_eq!(s.get(&k), Some(tu("two")));
         assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")), "second now");
         assert_eq!(s.load_variant(&k, &ids[1]), Some(tu("two")));
@@ -2568,6 +2581,11 @@ mod tests {
             file: u.file.display().to_string(),
             error_count: 1,
             errors: vec![format!("{}:1:1: error", u.file.display())],
+            diagnostics: vec![DiagRecord {
+                file: u.file.display().to_string(),
+                message: format!("in {}", dir.display()),
+                ..DiagRecord::default()
+            }],
             ..Tu::default()
         };
         let mut fill = c.session(&scope, None);
@@ -2604,6 +2622,7 @@ mod tests {
                 let (head, tu) = (head.expect("head"), result(u));
                 let got = (head.file, head.error_count, head.errors, head.failed);
                 assert_eq!(got, (tu.file, 1, tu.errors, None), "jobs {jobs}");
+                assert_eq!(head.diagnostics, tu.diagnostics, "jobs {jobs}");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
