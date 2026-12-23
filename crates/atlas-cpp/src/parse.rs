@@ -36,6 +36,31 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// Deserializes a `Vec<T>` pre-sized to the deserializer's exact length hint (capped at 1M to
+/// bound corrupt input), avoiding serde's 4 KiB cautious cap (~9 `Def`s) and ~10 doublings per TU.
+fn de_exact_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ExactVecVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ExactVecVisitor<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a sequence")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(1_000_000);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(item) = seq.next_element()? {
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(ExactVecVisitor(std::marker::PhantomData))
+}
+
 /// The result of one translation unit.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tu {
@@ -46,6 +71,7 @@ pub struct Tu {
     /// error diagnostics (the first few as text)
     pub error_count: usize,
     pub errors: Vec<String>,
+    #[serde(deserialize_with = "de_exact_vec")]
     pub defs: Vec<Def>,
     pub virtuals: Vec<Virtual>,
     pub sites: Sites,

@@ -7,18 +7,18 @@ use clang::{
     Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, TemplateArgument, Type,
     TypeKind as T,
 };
-use std::collections::HashMap;
-
-type Bases = HashMap<String, Vec<String>>;
+type Bases = FxHashMap<String, Vec<String>>;
 
 // What the units say of each class, for `gather` to keep once.
 impl Facts {
     /// The direct bases, the virtual ones, and the primary template of each specialization.
-    pub(crate) fn classes(&self) -> (&Bases, &Bases, &HashMap<String, String>) {
+    pub(crate) fn classes(&self) -> (&Bases, &Bases, &FxHashMap<String, String>) {
         (&self.bases, &self.virtual_bases, &self.specs)
     }
 
-    pub(crate) fn classes_mut(&mut self) -> (&mut Bases, &mut Bases, &mut HashMap<String, String>) {
+    pub(crate) fn classes_mut(
+        &mut self,
+    ) -> (&mut Bases, &mut Bases, &mut FxHashMap<String, String>) {
         (&mut self.bases, &mut self.virtual_bases, &mut self.specs)
     }
 }
