@@ -161,7 +161,30 @@ impl<'a> Reader<'a> {
     }
 
     /// A whole number without a sign.
+    #[inline]
     fn number(&mut self) -> Result<u64> {
+        self.peek()?;
+        let bytes = &self.text.as_bytes()[self.at..];
+        let mut n = 0;
+        // 18 digits and what ends them: a `u64` holds any 19
+        for (len, &b) in bytes.iter().take(19).enumerate() {
+            let digit = b.wrapping_sub(b'0');
+            if digit < 10 {
+                n = n * 10 + u64::from(digit);
+                continue;
+            }
+            if len == 0 || (bytes[0] == b'0' && len > 1) || matches!(b, b'.' | b'e' | b'E') {
+                return Err(Refused);
+            }
+            self.at += len;
+            return Ok(n);
+        }
+        self.longer_number()
+    }
+
+    /// [`Self::number`] when it has more digits or goes on after the text in memory.
+    #[cold]
+    fn longer_number(&mut self) -> Result<u64> {
         let first = self.peek()?;
         let (mut n, mut digits) = (0u64, 0);
         loop {

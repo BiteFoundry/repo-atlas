@@ -1,12 +1,23 @@
 //! Writes JSON with one space of indentation per level.
 
-use super::plain_len;
+use super::{VECTORS, bits, is_special, plain_len, plain_len_after};
 use serde::ser::{self, Serialize};
 use std::fmt::Display;
 use std::io::{self, Write};
 
 /// What is written is collected up to about this many bytes.
 const PIECE: usize = 32 * 1024;
+
+/// The numbers below 100 with two digits each.
+const PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[b'0'; 2]; 100];
+    let mut n = 0;
+    while n < 100 {
+        pairs[n] = [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+        n += 1;
+    }
+    pairs
+};
 
 /// The error of the output, or of a value that has no JSON.
 #[derive(Debug)]
@@ -69,7 +80,11 @@ impl Writer<'_> {
         // 16 bytes are copied faster than fewer.
         let line = if comma { AFTER_COMMA } else { LINE };
         self.text.extend_from_slice(line);
-        self.text.resize(end, b' ');
+        if end <= self.text.len() {
+            self.text.truncate(end);
+        } else {
+            self.text.resize(end, b' ');
+        }
     }
 
     fn string(&mut self, text: &str) -> Result<()> {
@@ -77,8 +92,7 @@ impl Writer<'_> {
         self.text.push(b'"');
         let mut rest = text.as_bytes();
         loop {
-            let len = plain_len(rest);
-            self.text.extend_from_slice(&rest[..len]);
+            let len = self.plain(rest);
             let Some(&special) = rest.get(len) else { break };
             self.escape(special)?;
             rest = &rest[len + 1..];
@@ -87,6 +101,29 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Writes what `text` starts with that stands in a string as it is, and returns its length.
+    #[inline]
+    fn plain(&mut self, text: &[u8]) -> usize {
+        let len = match text.first_chunk::<16>() {
+            Some(block) if VECTORS => match bits(block, is_special) {
+                0 => plain_len_after(text, 16),
+                // Between two escapes of a body there is often less than a block, and 16 bytes are
+                // copied faster than fewer.
+                special => {
+                    let len = special.trailing_zeros() as usize;
+                    let end = self.text.len() + len;
+                    self.text.extend_from_slice(block);
+                    self.text.truncate(end);
+                    return len;
+                }
+            },
+            _ => plain_len(text),
+        };
+        self.text.extend_from_slice(&text[..len]);
+        len
+    }
+
+    #[inline]
     fn escape(&mut self, special: u8) -> Result<()> {
         let short = match special {
             b'\n' => b'n',
@@ -102,14 +139,25 @@ impl Writer<'_> {
     }
 
     fn whole(&mut self, mut n: u64) -> Result<()> {
-        let mut digits = [0; 20];
-        let mut at = digits.len();
-        while n > 0 || at == digits.len() {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
-            n /= 10;
+        if n < 10 {
+            self.text.push(b'0' + n as u8);
+            return Ok(());
         }
-        self.text.extend_from_slice(&digits[at..]);
+        // the digits end at 20; what is after them is there for the copy
+        let mut digits = [0; 40];
+        let mut at = 20;
+        while n >= 10 {
+            at -= 2;
+            digits[at..at + 2].copy_from_slice(&PAIRS[(n % 100) as usize]);
+            n /= 100;
+        }
+        if n > 0 {
+            at -= 1;
+            digits[at] = b'0' + n as u8;
+        }
+        let end = self.text.len() + 20 - at;
+        self.text.extend_from_slice(&digits[at..][..20]);
+        self.text.truncate(end);
         Ok(())
     }
 
@@ -170,15 +218,17 @@ impl<'w, 'a> Open<'w, 'a> {
     #[inline]
     fn colon(&mut self) {
         let w = &mut *self.writer;
-        w.text.push(b':');
         if w.depth <= w.levels {
             w.space += 1;
-            w.text.push(b' ');
+            w.text.extend_from_slice(b": ");
+        } else {
+            w.text.push(b':');
         }
     }
 
-    /// The start of a field, whose name comes from the source and has nothing to escape.
-    #[inline]
+    /// The start of a field, whose name comes from the source and has nothing to escape. Where this
+    /// is inlined the length of the name is known, and copying it takes no call.
+    #[inline(always)]
     fn name(&mut self, name: &'static str) -> Result<()> {
         debug_assert_eq!(plain_len(name.as_bytes()), name.len(), "{name}");
         self.item()?;
@@ -321,7 +371,7 @@ macro_rules! items {
             type Ok = ();
             type Error = Failed;
 
-            #[inline]
+            #[inline(always)]
             fn $write<T: Serialize + ?Sized>(
                 &mut self,
                 $($name: &'static str,)?
