@@ -1,10 +1,16 @@
 use super::*;
+use std::sync::OnceLock;
+
+/// A function's calls: (caller, unit, call).
+type Calls<'a> = Vec<(u32, u32, &'a CallFact)>;
 
 /// Resolve a setter's receiver and callback against the same call, including forwarding wrappers.
 #[derive(Default)]
 pub(super) struct Bindings<'a> {
-    /// Function → its calls: (caller, unit, call).
-    pub(super) incoming: FxHashMap<usize, Vec<(u32, u32, &'a CallFact)>>,
+    /// Function → its calls, and those calls each once ([`Self::calls_once`]).
+    incoming: FxHashMap<usize, (Calls<'a>, OnceLock<Calls<'a>>)>,
+    /// The stores are applied: what is read from here on changes no slot.
+    settled: bool,
     pub(super) aliases: FxHashMap<&'a str, Option<&'a Flow>>,
     pub(super) open: FxHashSet<&'a str>,
     pub(super) opaque: FxHashSet<String>,
@@ -48,15 +54,35 @@ impl<'a> Bindings<'a> {
                 last = Some((call.owner, caller));
                 let Some(caller) = caller else { continue };
                 for target in ix.targets(&call.usr, call.dynamic, Some(caller), unit) {
-                    b.incoming
-                        .entry(target)
-                        .or_default()
-                        .push((caller as u32, unit as u32, call));
+                    b.incoming.entry(target).or_default().0.push((
+                        caller as u32,
+                        unit as u32,
+                        call,
+                    ));
                 }
             }
         }
         b.apply_stores(tus, ix, held);
+        b.settled = true;
         b
+    }
+
+    /// The calls of `f`, each once however many units show it; one that passes a function its unit
+    /// picks ([`Index::unit_bound`]) stays for every unit. Not for the stores: a repeated one
+    /// reads what those before it wrote.
+    pub(super) fn calls_once(&self, ix: &Index, f: usize) -> Option<&[(u32, u32, &'a CallFact)]> {
+        let (calls, once) = self.incoming.get(&f)?;
+        Some(once.get_or_init(|| {
+            let mut seen = FxHashSet::default();
+            let mut calls = calls.clone();
+            calls.retain(|&(caller, unit, call)| {
+                let bound = (call.actuals.iter().flat_map(|a| &a.2))
+                    .any(|v| ix.unit_bound(self.origin(v)))
+                    .then_some(unit);
+                seen.insert((caller, bound, call.in_lambda, call.actuals.as_slice()))
+            });
+            calls
+        }))
     }
 
     fn note_flow(&mut self, flow: &'a Flow, held: &mut Slots) {
@@ -122,7 +148,7 @@ impl<'a> Bindings<'a> {
                 if let Some(f) = ix.owner(owner, unit)
                     && written.insert((f, obj.as_str()))
                 {
-                    for (_, _, obj, _) in self.expand(f, unit, Some(obj), None) {
+                    for (_, _, obj, _) in self.expand(ix, (f, unit), Some(obj), None) {
                         if let Some(obj) = obj {
                             self.opaque.insert(Self::field_key(&obj, ""));
                         }
@@ -134,7 +160,7 @@ impl<'a> Bindings<'a> {
                     continue;
                 };
                 for val in vals.iter().map(Some).chain(vals.is_empty().then_some(None)) {
-                    for bound in self.expand(f, unit, Some(object), val) {
+                    for bound in self.expand(ix, (f, unit), Some(object), val) {
                         self.store_bound(ix, held, field, bound);
                     }
                 }
@@ -184,8 +210,8 @@ impl<'a> Bindings<'a> {
 
     pub(super) fn expand<'v>(
         &self,
-        f: usize,
-        unit: usize,
+        ix: &Index,
+        (f, unit): (usize, usize),
         object: Option<&'v str>,
         value: Option<&'v Val>,
     ) -> Vec<Bound<'v>>
@@ -204,10 +230,13 @@ impl<'a> Bindings<'a> {
                 Some(Val::Slot(k)) => formal(k),
                 _ => None,
             };
-            let incoming = self
-                .incoming
-                .get(&f)
-                .filter(|_| receiver.is_some() || callback.is_some());
+            let incoming = if receiver.is_none() && callback.is_none() {
+                None
+            } else if self.settled && !value.is_some_and(|v| ix.unit_bound(v)) {
+                self.calls_once(ix, f)
+            } else {
+                self.incoming.get(&f).map(|(calls, _)| calls.as_slice())
+            };
             // most start where they end: nothing seen, nothing else waiting
             if incoming.is_none() && seen.is_empty() {
                 return vec![(f, u, object, value)];

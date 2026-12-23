@@ -459,7 +459,7 @@ fn propagate(sites: Vec<Site>, initial: Vec<Flow>) -> (HashMap<String, Held>, Ne
     let (mut held, mut next) = flows(&tus, &ix);
     let work = held.keys().cloned().collect();
     fixpoint(&mut held, &next, work);
-    bind_args(&tus, &ix, &mut held, &mut next);
+    bind_args((&tus, &thread_ctors(&tus)), &ix, &mut held, &mut next);
     (held, next)
 }
 
@@ -511,4 +511,56 @@ fn existing_site_binds_a_second_target_discovered_next_round() {
         next["src"].iter().collect::<Vec<_>>(),
         ["p:first#1", "p:second#1"]
     );
+}
+
+#[test]
+fn a_call_two_units_show_stays_for_both_only_when_its_function_depends_on_the_unit() {
+    // both units compile the caller; `two` is defined once in each target
+    let call = |callee: &str| CallFact {
+        owner: 0,
+        usr: "run".into(),
+        dynamic: false,
+        fwd: false,
+        actuals: vec![(0, None, vec![function(callee)])],
+        in_lambda: false,
+        obj: None,
+        obj_t: None,
+    };
+    let tus = [0, 1].map(|_| {
+        let mut tu = crate::parse::Tu::default();
+        tu.indirect.owners.push(Owner {
+            usr: "caller".into(),
+            file: "a.cpp".into(),
+            line: 1,
+        });
+        tu.indirect.calls = vec![call("one"), call("two")];
+        tu
+    });
+    let g = Graph {
+        defs: vec![
+            ("caller", "a.cpp", 1, 0),
+            ("run", "a.cpp", 2, 0),
+            ("one", "b.cpp", 1, 0),
+            ("two", "b.cpp", 2, 0),
+            ("two", "c.cpp", 1, 1),
+        ],
+        def_units: vec![&[0, 1], &[0, 1], &[0, 1], &[0], &[1]],
+        unit_targets: &[Some(0), Some(1)],
+        linked: &[BTreeSet::new(), BTreeSet::new()],
+        bases: &FxHashMap::default(),
+        test_units: &[],
+    };
+    let ix = Index::new(&g, vec![true; 2]);
+    let held = &mut Slots::default();
+    let bindings = Bindings::new(&tus, &ix, held);
+    let calls = bindings.calls_once(&ix, 1).unwrap();
+    let units: Vec<_> = (calls.iter())
+        .map(|&(_, unit, call)| (unit, &call.actuals[0].2[0]))
+        .collect();
+    let (one, two) = (function("one"), function("two"));
+    assert_eq!(units, [(0, &one), (0, &two), (1, &two)]);
+    // a parameter called in `run` reaches each unit's own definition
+    let mut pairs = bindings.attributed(&ix, held, 1, 0, &Val::Slot("p:run#0".into()));
+    dedup(&mut pairs);
+    assert_eq!(pairs, [(0, 2), (0, 3), (0, 4)]);
 }

@@ -100,7 +100,7 @@ pub(crate) struct Graph<'a> {
     /// (index of a `main`, its executable's name)
     pub bins: &'a [(usize, String)],
     /// per function: the first sentence of its doc comment
-    pub summaries: Vec<Option<String>>,
+    pub summaries: &'a dyn Fn(usize) -> Option<String>,
     /// per function: false for tests and the code only tests use (C2-2), whose comparisons
     /// are not commands
     pub graph: Vec<bool>,
@@ -167,7 +167,7 @@ mod tests {
             target_of: &[1, 2, 0],
             linked: &linked,
             bins: &[],
-            summaries: vec![None; 3],
+            summaries: &|_| None,
             graph: vec![true; 3],
         };
         let ix = Index::new(&g);

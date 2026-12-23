@@ -2,6 +2,7 @@ use super::{Origin, Origins, Slot, facts::Flow, origins::Val};
 use crate::parse::{Receiver, Tu};
 use atlas_model::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 /// Repository subclasses not kept abstract by a pure method of their own.
 pub(crate) fn concrete<'a>(tus: &'a [Tu], test_units: &[bool]) -> FxHashSet<&'a str> {
@@ -42,8 +43,8 @@ pub(crate) type RecvStateId = usize;
 /// state (one hop) or from the caller's own state (two hops); further hops take the base transition.
 #[derive(Default)]
 pub(crate) struct ReceiverPlan {
-    // the virtual destinations each state's function cannot dispatch to
-    blocked: Vec<BTreeSet<String>>,
+    // the virtual destinations each state's function cannot dispatch to: every definition, sorted
+    blocked: Vec<Vec<usize>>,
     // (caller's state, caller, callee) → callee's state; `None` is the caller's base state
     enter: FxHashMap<(Option<RecvStateId>, usize, usize), RecvStateId>,
 }
@@ -73,7 +74,7 @@ fn uses_own(f: &str, from: &Origin, static_locals: &FxHashSet<&str>) -> bool {
 /// those formals and of its locals, each the union of that and every write in the function.
 struct Frame<'a, 'f> {
     usr: &'f str,
-    formals: &'f [(usize, BTreeSet<&'a str>)],
+    formals: &'f [(usize, Vec<&'a str>)],
     static_locals: &'f FxHashSet<&'a str>,
     values: FxIndexMap<&'a Slot, Val<'a>>,
 }
@@ -86,7 +87,7 @@ impl<'a> Frame<'a, '_> {
                 .iter()
                 .find(|(j, _)| j == i)
                 .map(|(_, set)| Val::Set(set.clone())),
-            Slot::Local(u) if call_local(u, self.static_locals) => Some(Val::Set(BTreeSet::new())),
+            Slot::Local(u) if call_local(u, self.static_locals) => Some(Val::Set(Vec::new())),
             _ => None,
         }
     }
@@ -110,7 +111,7 @@ impl<'a> Frame<'a, '_> {
             }
             Origin::Any(items) => {
                 // every item is read, also past `Top`: its slots join the frame
-                let mut v = Val::Set(BTreeSet::new());
+                let mut v = Val::Set(Vec::new());
                 for item in items {
                     v.extend(self.eval(origins, overrides, item));
                 }
@@ -166,10 +167,10 @@ impl<'a> Frame<'a, '_> {
         d: &'a crate::Merged,
         origins: &Origins<'a>,
         overrides: &impl Fn(&str) -> &'a [&'a str],
-        (by_usr, bases): (&FxHashMap<&str, Vec<usize>>, &[Targets<'a>]),
-    ) -> BTreeSet<String> {
-        let mut excluded = BTreeSet::new();
-        let mut admitted = BTreeSet::new();
+        (index, bases): (&Defined, &[Targets<'a>]),
+    ) -> Vec<usize> {
+        let mut excluded = FxHashSet::default();
+        let mut admitted = FxHashSet::default();
         for ((usr, dynamic, recv), base) in dispatched(d).zip(bases) {
             let children = overrides(usr);
             let narrowed = recv
@@ -180,7 +181,9 @@ impl<'a> Frame<'a, '_> {
                 });
             for target in std::iter::once(usr)
                 .chain(children.iter().copied().filter(|_| dynamic))
-                .filter(|t| by_usr.contains_key(t) && base.as_ref().is_none_or(|b| b.contains(t)))
+                .filter(|t| {
+                    index.prod_of(t).next().is_some() && base.as_ref().is_none_or(|b| b.contains(t))
+                })
             {
                 if narrowed.as_ref().is_some_and(|ts| !ts.contains(target)) {
                     excluded.insert(target);
@@ -189,9 +192,11 @@ impl<'a> Frame<'a, '_> {
                 }
             }
         }
-        excluded.retain(|u| !admitted.contains(u));
-
-        excluded.into_iter().map(str::to_owned).collect()
+        let mut blocked: Vec<usize> = (excluded.difference(&admitted))
+            .flat_map(|&u| index.all_of(u).iter().copied())
+            .collect();
+        blocked.sort_unstable();
+        blocked
     }
 }
 
@@ -199,25 +204,38 @@ impl<'a> Frame<'a, '_> {
 type Targets<'a> = Option<BTreeSet<&'a str>>;
 
 /// Each dispatch's destinations [`Origins`] narrow its receiver to in every calling context,
-/// in [`dispatched`] order: found once per function `v`, whatever its states.
-fn base_targets<'m, 'a>(
-    found: &'m mut FxHashMap<usize, Vec<Targets<'a>>>,
-    (v, d): (usize, &'a crate::Merged),
+/// in [`dispatched`] order.
+fn base_targets<'a>(
+    d: &'a crate::Merged,
     origins: &Origins<'a>,
     overrides: &impl Fn(&str) -> &'a [&'a str],
-) -> &'m [Targets<'a>] {
-    found.entry(v).or_insert_with(|| {
-        dispatched(d)
-            .map(|(usr, dynamic, recv)| {
-                recv.filter(|_| dynamic)
-                    .and_then(|r| origins.targets(&r.origin, usr, overrides(usr), overrides))
-            })
-            .collect()
-    })
+) -> Vec<Targets<'a>> {
+    dispatched(d)
+        .map(|(usr, dynamic, recv)| {
+            recv.filter(|_| dynamic)
+                .and_then(|r| origins.targets(&r.origin, usr, overrides(usr), overrides))
+        })
+        .collect()
 }
 
-/// Formals by index, each with the classes it receives.
-type Formals<'a> = Vec<(usize, BTreeSet<&'a str>)>;
+/// The definitions by USR, and which are production's ([`prod_def`]).
+struct Defined<'d> {
+    by_usr: FxHashMap<&'d str, Vec<usize>>,
+    prod: Vec<bool>,
+}
+
+impl Defined<'_> {
+    fn all_of(&self, usr: &str) -> &[usize] {
+        self.by_usr.get(usr).map_or(&[], Vec::as_slice)
+    }
+
+    fn prod_of(&self, usr: &str) -> impl Iterator<Item = usize> {
+        (self.all_of(usr).iter().copied()).filter(|&i| self.prod[i])
+    }
+}
+
+/// Formals by index, each with the classes it receives, sorted.
+type Formals<'a> = Vec<(usize, Vec<&'a str>)>;
 
 /// Each callee's formals as a caller's sites pass them, sorted by callee then formal: per formal,
 /// the union over every site, leaving out formals that may receive any class.
@@ -233,7 +251,7 @@ fn incoming<'a>(
         }
         let mut formals = Vec::new();
         for formal in callee.chunk_by(|a, b| a.1 == b.1) {
-            let mut value = Val::Set(BTreeSet::new());
+            let mut value = Val::Set(Vec::new());
             for &(_, _, from) in formal {
                 value.extend(eval(from));
             }
@@ -257,39 +275,35 @@ fn direct_sites<'a>(
     tus: &'a [Tu],
     defs: &[crate::Merged],
     prod: impl Fn(usize) -> bool,
-    by_usr: &FxHashMap<&str, Vec<usize>>,
+    index: &Defined,
 ) -> DirectCalls<'a> {
     // Every write of a slot. A function's calls of itself write its formals too: the
     // recursive entry joins the incoming one (`direct_sites` keeps no self edge).
     let mut flows: FxHashSet<&Flow> = FxHashSet::default();
-    let mut defined: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-    for (u, d) in defs.iter().enumerate() {
-        defined.entry(&d.def.usr).or_default().push(u);
-    }
     // each function's bindings in its production units, from the units' side (`units` is sorted)
-    let mut bound: Vec<FxHashSet<&Flow>> = defs.iter().map(|_| FxHashSet::default()).collect();
+    let mut bound: FxHashMap<usize, FxHashSet<&Flow>> = FxHashMap::default();
     for (unit, t) in tus.iter().enumerate().filter(|&(i, _)| prod(i)) {
         flows.extend(&t.poly.flows);
         for (caller, sites) in &t.poly.bindings {
-            for &u in defined.get(caller.as_str()).into_iter().flatten() {
+            for &u in index.all_of(caller) {
                 if defs[u].units.binary_search(&unit).is_ok() {
-                    bound[u].extend(sites);
+                    bound.entry(u).or_default().extend(sites);
                 }
             }
         }
     }
     // each function's direct calls: (callee, formal, actual), sorted by callee then formal
     let mut calls = Vec::with_capacity(defs.len());
-    for ((u, d), sites) in defs.iter().enumerate().zip(bound) {
+    for (u, d) in defs.iter().enumerate() {
         let mut out = Vec::new();
-        for flow in sites {
+        for flow in bound.remove(&u).into_iter().flatten() {
             let Flow(Slot::Param(callee, i), from) = flow else {
                 continue;
             };
             if callee == &d.def.usr {
                 flows.insert(flow);
             }
-            for &v in by_usr.get(callee.as_str()).into_iter().flatten() {
+            for v in index.prod_of(callee) {
                 if v != u {
                     out.push((v, *i, from));
                 }
@@ -331,7 +345,7 @@ impl ReceiverPlan {
         tus: &'a [Tu],
         test_units: &[bool],
         defs: &'a [crate::Merged],
-        overrides: &impl Fn(&str) -> &'o [&'o str],
+        overrides: &(impl Fn(&str) -> &'o [&'o str] + Sync),
         solved: Option<&Origins<'o>>,
     ) -> Self {
         let prod = |unit: usize| !test_units.get(unit).copied().unwrap_or(false);
@@ -356,14 +370,15 @@ impl ReceiverPlan {
         if !dispatches.contains(&true) {
             return Self::default();
         }
-        let mut by_usr: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        let mut index = Defined {
+            by_usr: FxHashMap::default(),
+            prod: defs.iter().map(prod_def).collect(),
+        };
         for (i, d) in defs.iter().enumerate() {
-            if prod_def(d) {
-                by_usr.entry(&d.def.usr).or_default().push(i);
-            }
+            index.by_usr.entry(&d.def.usr).or_default().push(i);
         }
 
-        let DirectCalls { calls, writes } = direct_sites(tus, defs, prod, &by_usr);
+        let DirectCalls { calls, writes } = direct_sites(tus, defs, prod, &index);
         let forwards: Vec<bool> = calls
             .iter()
             .zip(defs)
@@ -396,15 +411,15 @@ impl ReceiverPlan {
             }
         }
         let first_hop = states.len();
-        let mut blocked = Vec::new();
-        let mut bases = FxHashMap::default();
-        let mut k = 0;
-        while let Some((v, formals)) = states.get_index(k) {
-            let (v, formals) = (*v, formals.clone());
+        // a function's base targets are the same in all its states
+        let bases: Vec<OnceLock<Vec<Targets>>> = defs.iter().map(|_| OnceLock::new()).collect();
+        // what a state blocks, and the states its function's calls enter from one of the first hop
+        let solve = |(v, formals): &(usize, Formals<'o>), first: bool| {
+            let v = *v;
             let d = &defs[v];
             let mut frame = Frame {
                 usr: &d.def.usr,
-                formals: &formals,
+                formals,
                 static_locals: &static_locals,
                 values: FxIndexMap::default(),
             };
@@ -413,35 +428,50 @@ impl ReceiverPlan {
                     .map(|r| &r.origin)
             });
             let forwarded = calls[v].iter().map(|&(_, _, from)| from);
-            let forwarded = forwarded.filter(|_| k < first_hop);
+            let forwarded = forwarded.filter(|_| first);
             frame.solve(origins, overrides, &writes, receivers.chain(forwarded));
 
-            let base = base_targets(&mut bases, (v, d), origins, overrides);
-            blocked.push(frame.blocked(d, origins, overrides, (&by_usr, base)));
-            if k < first_hop {
-                let keep = |w: usize| dispatches[w];
-                let eval = |from| frame.eval(origins, overrides, from);
-                for state in incoming(&calls[v], keep, eval) {
-                    let w = state.0;
-                    let (id, _) = states.insert_full(state);
-                    transitions.push((Some(k), v, w, id));
-                }
+            let base = bases[v].get_or_init(|| base_targets(d, origins, overrides));
+            let blocked = frame.blocked(d, origins, overrides, (&index, base));
+            if !first {
+                return (blocked, Vec::new());
             }
-            k += 1;
+            let keep = |w: usize| dispatches[w];
+            let eval = |from| frame.eval(origins, overrides, from);
+            (blocked, incoming(&calls[v], keep, eval))
+        };
+        // each hop's states on the machine's threads; what they enter is numbered in their order
+        let weight = |v: usize| calls[v].len() + defs[v].calls.len();
+        let hop = atlas_common::par::map(
+            first_hop,
+            |k| weight(states[k].0),
+            |k| solve(&states[k], true),
+        );
+        let mut blocked = Vec::with_capacity(first_hop);
+        for (k, (blocks, entered)) in hop.into_iter().enumerate() {
+            blocked.push(blocks);
+            let v = states[k].0;
+            for state in entered {
+                let w = state.0;
+                let (id, _) = states.insert_full(state);
+                transitions.push((Some(k), v, w, id));
+            }
         }
+        blocked.extend(atlas_common::par::map(
+            states.len() - first_hop,
+            |k| weight(states[first_hop + k].0),
+            |k| solve(&states[first_hop + k], false).0,
+        ));
 
         Self::from_transitions(blocked, transitions)
     }
 
     fn from_transitions(
-        blocked: Vec<BTreeSet<String>>,
+        blocked: Vec<Vec<usize>>,
         transitions: Vec<(Option<RecvStateId>, usize, usize, RecvStateId)>,
     ) -> Self {
         // A state matters when its function blocks a destination or enters a state that does.
-        let mut useful: Vec<bool> = blocked
-            .iter()
-            .map(|b: &BTreeSet<_>| !b.is_empty())
-            .collect();
+        let mut useful: Vec<bool> = blocked.iter().map(|b| !b.is_empty()).collect();
         let mut changed = true;
         while changed {
             changed = false;
@@ -482,8 +512,8 @@ impl ReceiverPlan {
             .copied()
     }
 
-    /// Whether the function in `state` cannot dispatch to `target`.
-    pub(crate) fn blocks(&self, state: Option<RecvStateId>, target: &str) -> bool {
-        state.is_some_and(|s| self.blocked[s].contains(target))
+    /// Whether the function in `state` cannot dispatch to the function `target`.
+    pub(crate) fn blocks(&self, state: Option<RecvStateId>, target: usize) -> bool {
+        state.is_some_and(|s| self.blocked[s].binary_search(&target).is_ok())
     }
 }

@@ -21,7 +21,6 @@ impl<'a> Programs<'a> {
         owners: &Owners<'a>,
         commands: &[Command],
         tests: &[Test],
-        jobs: usize,
     ) -> Self {
         let p = graph.p;
         let by_id: Ids = p
@@ -43,9 +42,11 @@ impl<'a> Programs<'a> {
                 (root, keys.insert_full(key).0)
             })
             .collect();
-        let solved = in_runs(keys.len(), jobs, |k| {
-            solve_program(&keys[k], graph, owners, &by_id)
-        });
+        let solved = atlas_common::par::map(
+            keys.len(),
+            |_| 1,
+            |k| solve_program(&keys[k], graph, owners, &by_id),
+        );
         let mut closures = FxIndexSet::default();
         let mut programs = FxIndexSet::default();
         let mut mains = FxHashMap::default();
@@ -70,7 +71,7 @@ impl<'a> Programs<'a> {
                 .insert_full((usize::MAX, Nodes::new(), Nodes::new()))
                 .0
         });
-        let test_pids = test_programs(graph, owners, &by_id, tests, (&mut programs, jobs));
+        let test_pids = test_programs(graph, owners, &by_id, tests, &mut programs);
         Self {
             programs,
             mains,
@@ -79,24 +80,6 @@ impl<'a> Programs<'a> {
             test_pids,
         }
     }
-}
-
-/// `f(k)` for each `k` in `0..n`, in order: a run of them on each of `jobs` threads.
-fn in_runs<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if n < 2 || jobs < 2 {
-        return (0..n).map(f).collect();
-    }
-    let per = n.div_ceil(jobs);
-    let f = &f;
-    std::thread::scope(|s| {
-        let runs: Vec<_> = (0..n)
-            .step_by(per)
-            .map(|start| s.spawn(move || (start..n.min(start + per)).map(f).collect::<Vec<_>>()))
-            .collect();
-        runs.into_iter()
-            .flat_map(|run| run.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    })
 }
 
 fn command_jobs(
@@ -303,7 +286,7 @@ fn test_programs<'a>(
     owners: &Owners,
     by_id: &Ids,
     tests: &[Test],
-    (programs, jobs): (&mut FxIndexSet<Cuts>, usize),
+    programs: &mut FxIndexSet<Cuts>,
 ) -> FxHashMap<&'a str, usize> {
     let p = graph.p;
     let mut test_pids = FxHashMap::default();
@@ -311,7 +294,14 @@ fn test_programs<'a>(
         return test_pids;
     }
     let tested: FxHashSet<&str> = tests.iter().filter_map(|t| t.krate.as_deref()).collect();
-    // targets that link the same cut the same: one solve for each set, on `jobs` threads
+    // a target that owns no function with an edge changes no cut (a test's own)
+    let mut owns = vec![false; p.targets.list.len()];
+    for (f, targets) in owners.all_owners.iter().enumerate() {
+        if !graph.outgoing[f].is_empty() || !graph.incoming[f].is_empty() {
+            targets.iter().for_each(|&t| owns[t] = true);
+        }
+    }
+    // targets that link the same cut the same: one solve for each set
     let mut linked_sets = FxIndexSet::default();
     let mut of_target = Vec::new();
     for (ti, target) in p.targets.list.iter().enumerate() {
@@ -322,11 +312,14 @@ fn test_programs<'a>(
         expand(&mut linked, [ti], |u, q| {
             q.extend(p.targets.list[u].links.iter().map(|id| by_id[id]))
         });
+        let linked: Nodes = linked.iter().filter(|&t| owns[t]).collect();
         of_target.push((target.name.as_str(), linked_sets.insert_full(linked).0));
     }
-    let cuts = in_runs(linked_sets.len(), jobs, |k| {
-        test_cuts(graph, owners, &linked_sets[k])
-    });
+    let cuts = atlas_common::par::map(
+        linked_sets.len(),
+        |_| 1,
+        |k| test_cuts(graph, owners, &linked_sets[k]),
+    );
     let pids: Vec<Option<usize>> = (cuts.into_iter())
         .map(|c| c.map(|(denied, live)| programs.insert_full((usize::MAX - 1, denied, live)).0))
         .collect();

@@ -5,7 +5,7 @@ use crate::{BuildReport, Merged, Near, parse, pick_definition, poly, tests_api, 
 use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::schema::{CallSite, Confidence, Edge, EdgeContext, EdgeKind};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// Orders an edge's call sites by position and keeps one per position: the deepest in loops,
 /// guarded by what the calls there share.
@@ -65,7 +65,7 @@ pub(super) struct DirectSites {
     /// how many graph functions call each with a plain `call` (what hubs count, as Rust's do)
     pub(super) call_sites: Vec<u64>,
     /// per-edge context transition rules for specialized templates
-    pub(super) edge_ctxs: HashMap<(usize, usize), Vec<EdgeContext>>,
+    pub(super) edge_ctxs: FxHashMap<(usize, usize), Vec<EdgeContext>>,
     pub(super) unreached: Vec<Unreached>,
     pub(super) receivers: poly::ReceiverPlan,
     /// (function, edge) of the base destructors its cleanups run
@@ -91,19 +91,22 @@ pub(super) fn direct_sites(
         by_usr.entry(m.def.usr.as_str()).or_default().push(i);
     }
     // tests' callers see every override; production's only those production units declare (C-1)
-    let descendants = descendants(bases);
+    let test = c2.test_units();
+    let tested = test.contains(&true);
+    let all_descendants = tested.then(|| descendants(bases));
+    let descendants = all_descendants.as_ref().unwrap_or(prod_descendants);
     let all_overrides = |usr: &str| descendants.get(usr).map_or(&[][..], Vec::as_slice);
     let prod_overrides = |usr: &str| prod_descendants.get(usr).map_or(&[][..], Vec::as_slice);
-    let test = c2.test_units();
     let defined = (by_usr.iter())
         .filter(|(_, list)| list.iter().any(|&k| c2.graph(k)))
         .map(|(&usr, _)| usr);
     let origins = poly::Origins::solve(tus, test, defined, &prod_overrides);
-    let args = |tests: bool| {
-        let units = tus.iter().zip(test).filter(|&(_, &t)| tests || !t);
-        tpl_inst::merged(units.map(|(tu, _)| &tu.tpl_inst))
+    let args = |seen, tests: bool| {
+        let units = tus.iter().zip(test).filter(|&(_, &t)| t == tests);
+        tpl_inst::merged(seen, units.map(|(tu, _)| &tu.tpl_inst))
     };
-    let template_args = [args(false), args(true)];
+    let prod_args = args(tpl_inst::Observed::default(), false);
+    let all_args = tested.then(|| args(prod_args.clone(), true));
     // the definition a call names; a header's is owned by the targets of the units reading it
     // (only one of several definitions of a USR is picked)
     let owners_of: FxHashMap<usize, Vec<usize>> = (by_usr.values())
@@ -156,7 +159,7 @@ pub(super) fn direct_sites(
         };
         let (mut unreached, mut called, mut cleanups) = Default::default();
         let m = &merged[from];
-        let args = &template_args[usize::from(!graph)];
+        let args = (all_args.as_ref().filter(|_| !graph)).unwrap_or(&prod_args);
         let sites: Vec<Site> = SITES.with_borrow_mut(|sites| {
             caller.calls(m, args, (sites, &mut unreached), &mut called);
             caller.destructors(m, sites, &mut cleanups);
@@ -442,7 +445,7 @@ impl<'a> Caller<'a> {
 /// Emit and count each graph pair once. A spawn or channel takes precedence over a call.
 pub(super) fn edge_list(
     out: &[Vec<Site>],
-    edge_ctxs: &HashMap<(usize, usize), Vec<EdgeContext>>,
+    edge_ctxs: &FxHashMap<(usize, usize), Vec<EdgeContext>>,
     p: &Placed,
     c2: &tests_api::Found,
     report: &mut BuildReport,
@@ -477,7 +480,7 @@ pub(super) fn edge_list(
 fn edges_from(
     from: usize,
     list: &[Site],
-    edge_ctxs: &HashMap<(usize, usize), Vec<EdgeContext>>,
+    edge_ctxs: &FxHashMap<(usize, usize), Vec<EdgeContext>>,
     p: &Placed,
     c2: &tests_api::Found,
 ) -> Vec<Edge> {
@@ -499,7 +502,7 @@ fn edge_of(
     from: usize,
     list: &[Site],
     run: &[usize],
-    edge_ctxs: &HashMap<(usize, usize), Vec<EdgeContext>>,
+    edge_ctxs: &FxHashMap<(usize, usize), Vec<EdgeContext>>,
     ids: &[String],
 ) -> Edge {
     let sites = || run.iter().map(|&k| &list[k]);
@@ -555,32 +558,19 @@ fn edge_of(
 /// Each `dyn` edge with recorded call sites gets the minimum number of `dyn` edges sharing
 /// `(from, site)` across its sites; edges without call sites omit `candidates`.
 pub(super) fn populate_dyn_candidates(edges: &mut [Edge]) {
-    let mut by_site: FxHashMap<(&str, u32, Option<u32>), u32> = FxHashMap::default();
-    for e in edges.iter() {
-        if e.kind != EdgeKind::Dyn {
-            continue;
-        }
-        let Some(sites) = e.sites.as_deref() else {
-            continue;
-        };
-        for s in sites {
-            *by_site.entry((e.from.as_str(), s.line, s.col)).or_default() += 1;
-        }
-    }
-    let counts: Vec<Option<u32>> = edges
-        .iter()
-        .map(|e| {
-            if e.kind != EdgeKind::Dyn {
-                return None;
+    let mut by_site: FxHashMap<(u32, Option<u32>), u32> = FxHashMap::default();
+    // the `dyn` edges of one function follow each other (`edge_list`)
+    for run in edges.chunk_by_mut(|a, b| a.from == b.from) {
+        by_site.clear();
+        for e in run.iter().filter(|e| e.kind == EdgeKind::Dyn) {
+            for s in e.sites.iter().flatten() {
+                *by_site.entry((s.line, s.col)).or_default() += 1;
             }
-            let sites = e.sites.as_deref()?;
-            sites
-                .iter()
-                .filter_map(|s| by_site.get(&(e.from.as_str(), s.line, s.col)).copied())
-                .min()
-        })
-        .collect();
-    for (e, c) in edges.iter_mut().zip(counts) {
-        e.candidates = c;
+        }
+        for e in run {
+            let sites = e.sites.iter().flatten();
+            let counts = sites.filter_map(|s| by_site.get(&(s.line, s.col)).copied());
+            e.candidates = counts.min().filter(|_| e.kind == EdgeKind::Dyn);
+        }
     }
 }

@@ -3,13 +3,14 @@ use super::*;
 type States<'a> = FxIndexSet<(Entry<'a>, Option<usize>)>;
 type Queue<'a> = VecDeque<(Entry<'a>, Option<usize>, Option<u32>)>;
 
-/// A rule of an edge as state ids: `(edge, from, to)`, the latter those of its `EdgeContext`,
-/// `cpp:<id>` once kept.
-type Rule = (usize, Option<u32>, Option<u32>);
+/// A rule of an edge as state ids: the `(from, to)` of its `EdgeContext`, `cpp:<id>` once kept.
+type Rule = (Option<u32>, Option<u32>);
 
 pub(super) struct Rules {
     /// by edge, each edge's in the order they were found
-    rules: Vec<Rule>,
+    rules: Lists<Rule>,
+    /// how many states the ids are of
+    states: usize,
     guarded: Vec<bool>,
     cut: Nodes,
 }
@@ -36,7 +37,7 @@ pub(super) fn trace(graph: &Graph, plan: &Programs, tests: &mut [Test]) -> Rules
         .collect();
     let mut states = States::default();
     enter_tests(tests, ids, plan, &mut states, &mut queue);
-    let mut rules: Vec<Rule> = Vec::with_capacity(edges.len());
+    let mut rules: Vec<(usize, Rule)> = Vec::with_capacity(edges.len());
     let mut guarded = vec![false; edges.len()];
     let mut cut = Nodes::new();
     while let Some(((u, recv, tpl), program, from)) = queue.pop_front() {
@@ -65,14 +66,14 @@ pub(super) fn trace(graph: &Graph, plan: &Programs, tests: &mut [Test]) -> Rules
                     }
                     id
                 });
-                rules.push((i, from, to));
+                rules.push((i, (from, to)));
             });
             guarded[i] |= !entered;
         }
     }
-    rules.sort_by_key(|r| r.0); // stable
     Rules {
-        rules,
+        rules: Lists::new(edges.len(), rules.iter().copied()),
+        states: states.len(),
         guarded,
         cut,
     }
@@ -125,25 +126,20 @@ impl Rules {
     pub(super) fn apply(self, edges: &mut Vec<Edge>, report: &mut BuildReport) {
         let Self {
             rules,
+            states,
             guarded,
             cut,
         } = self;
-        let mut remove = Nodes::new();
-        let mut rest = rules.as_slice();
-        let label = |state: Option<u32>| state.map(|s| format!("cpp:{s}"));
-        for (i, edge) in edges.iter_mut().enumerate() {
-            let (rules, after) = rest.split_at(rest.iter().take_while(|r| r.0 == i).count());
-            rest = after;
-            if rules.is_empty() && cut.contains(&i) {
-                remove.insert(i);
+        let labels: Vec<String> = (0..states).map(|s| format!("cpp:{s}")).collect();
+        let label = |state: Option<u32>| state.map(|s| labels[s as usize].clone());
+        let ctx_of = |i: usize| {
+            let rules = &rules[i];
+            if !guarded[i] && rules.iter().all(|r| r.1.is_none()) {
+                return None;
             }
-            if !guarded[i] && rules.iter().all(|r| r.2.is_none()) {
-                edge.ctx = None;
-                continue;
-            }
-            let open = guarded[i] && rules.iter().all(|r| r.1.is_none());
+            let open = guarded[i] && rules.iter().all(|r| r.0.is_none());
             let mut ctx: Vec<EdgeContext> = Vec::with_capacity(rules.len() + usize::from(open));
-            ctx.extend(rules.iter().map(|&(_, from, to)| EdgeContext {
+            ctx.extend(rules.iter().map(|&(from, to)| EdgeContext {
                 from: label(from),
                 to: label(to),
             }));
@@ -155,11 +151,16 @@ impl Rules {
                     to: None,
                 });
             }
-            edge.ctx = Some(ctx);
+            Some(ctx)
+        };
+        // each edge's on the machine's threads
+        let ctxs = atlas_common::par::map(edges.len(), |i| rules[i].len(), ctx_of);
+        for (edge, ctx) in edges.iter_mut().zip(ctxs) {
+            edge.ctx = ctx;
         }
         let mut index = 0;
         edges.retain(|e| {
-            let keep = !remove.contains(&index);
+            let keep = !(rules[index].is_empty() && cut.contains(&index));
             index += 1;
             if !keep {
                 *report.edges.get_mut(e.kind.as_str()).expect("counted edge") -= 1;

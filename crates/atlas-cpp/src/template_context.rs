@@ -2,8 +2,9 @@ use crate::direct::Site;
 use crate::parse::TemplateBinding;
 use crate::placement::Placed;
 use crate::{parse, tests_api};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use atlas_model::schema::{EdgeContext, EdgeKind};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A template and a binding's key, borrowed from the merged functions' facts.
 type Key<'m> = (usize, &'m str);
@@ -29,7 +30,7 @@ pub(super) fn resolve_template_contexts<'b>(
     all_overrides: &dyn Fn(&str) -> &'b [&'b str],
     c2: &tests_api::Found,
     out: &mut [Vec<Site>],
-) -> HashMap<(usize, usize), Vec<EdgeContext>> {
+) -> FxHashMap<(usize, usize), Vec<EdgeContext>> {
     let merged = p.merged;
     let mut bindings = Bindings::default();
     let resolve_targets = |owner, unit, targets: &[parse::TemplateTarget]| {
@@ -56,13 +57,14 @@ pub(super) fn resolve_template_contexts<'b>(
     }
 
     if bindings.tpl_keys.is_empty() {
-        return HashMap::new();
+        return FxHashMap::default();
     }
     // Track plain non-inferred direct edges already on each template so we never guard an
-    // unconditional call with a receiver-specialization context.
-    let mut certain_edges: HashSet<(usize, usize)> = HashSet::new();
-    for (from, sites) in out.iter().enumerate() {
-        for s in sites {
+    // unconditional call with a receiver-specialization context: those of the functions rules
+    // are made for (`tpl_targets`' are all in `tpl_keys`).
+    let mut certain_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
+    for &from in bindings.tpl_keys.keys() {
+        for s in &out[from] {
             if s.kind == EdgeKind::Call && !s.inferred {
                 certain_edges.insert((from, s.to));
             }
@@ -72,7 +74,7 @@ pub(super) fn resolve_template_contexts<'b>(
     bindings.emit(out);
     let (labels, useful_tpls) = bindings.labels(&bindings.reachable());
     if useful_tpls.is_empty() {
-        return HashMap::new();
+        return FxHashMap::default();
     }
 
     bindings.rules(&labels, &useful_tpls, &certain_edges)
@@ -174,7 +176,7 @@ impl<'m> Bindings<'m> {
     }
     // Emit resolved receiver method sites (and any forwarded template call sites if absent).
     fn emit(&self, out: &mut [Vec<Site>]) {
-        let mut emitted_targets: HashSet<(usize, usize)> = HashSet::new();
+        let mut emitted_targets: FxHashSet<(usize, usize)> = FxHashSet::default();
         for (&(tpl, _), targets) in &self.tpl_targets {
             for &(to, is_dyn) in targets {
                 if emitted_targets.insert((tpl, to)) {
@@ -255,9 +257,9 @@ impl<'m> Bindings<'m> {
     }
     // Assign deterministic context labels (`c0`, `c1`, ...) to templates whose callers produce at
     // least two distinct resolved target sets.
-    fn labels(&self, reach_targets: &Reachable) -> (Labels<'m>, HashSet<usize>) {
+    fn labels(&self, reach_targets: &Reachable) -> (Labels<'m>, FxHashSet<usize>) {
         let mut labels: Labels = BTreeMap::new();
-        let mut useful_tpls: HashSet<usize> = HashSet::new();
+        let mut useful_tpls: FxHashSet<usize> = FxHashSet::default();
         for (&tpl, keys) in &self.tpl_keys {
             let distinct: BTreeSet<&BTreeSet<usize>> = keys
                 .iter()
@@ -276,9 +278,9 @@ impl<'m> Bindings<'m> {
     fn rules(
         &self,
         labels: &Labels,
-        useful_tpls: &HashSet<usize>,
-        certain_edges: &HashSet<(usize, usize)>,
-    ) -> HashMap<(usize, usize), Vec<EdgeContext>> {
+        useful_tpls: &FxHashSet<usize>,
+        certain_edges: &FxHashSet<(usize, usize)>,
+    ) -> FxHashMap<(usize, usize), Vec<EdgeContext>> {
         type CtxRule<'l> = (Option<&'l str>, Option<&'l str>);
         fn label<'l>(labels: &'l Labels, key: &Key<'l>) -> Option<&'l str> {
             labels.get(key).map(String::as_str)

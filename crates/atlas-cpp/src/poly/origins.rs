@@ -1,18 +1,18 @@
 use super::{Origin, SET_MAX, Slot, THIS, facts::Method};
 use atlas_model::fx::{FxHashMap, FxHashSet};
 use std::borrow::{Borrow, Cow};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
 pub(crate) struct Origins<'a> {
     pub(super) values: FxHashMap<Key<'a>, Val<'a>>,
-    pub(super) bases: HashMap<&'a str, &'a [String]>,
+    pub(super) bases: FxHashMap<&'a str, &'a [String]>,
     pub(super) virtual_bases: FxHashMap<&'a str, &'a [String]>,
     pub(super) specs: FxHashMap<&'a str, &'a str>,
     pub(super) by_primary: FxHashMap<&'a str, Vec<&'a str>>,
     pub(super) ancestors: FxHashMap<&'a str, FxHashSet<&'a str>>,
-    pub(super) methods: HashMap<&'a str, &'a Method>,
+    pub(super) methods: FxHashMap<&'a str, &'a Method>,
     // The pure ones of `methods`: a dispatch never runs them.
     pub(super) pure: FxHashSet<&'a str>,
     pub(super) defined: FxHashSet<&'a str>,
@@ -22,6 +22,8 @@ pub(crate) struct Origins<'a> {
     pub(super) below: FxHashMap<&'a str, Val<'a>>,
     // Class templates a specialization declaring methods of its own replaces for some arguments.
     pub(super) respecialized: FxHashSet<&'a str>,
+    // Each class's [`Origins::line`].
+    pub(super) lines: FxHashMap<&'a str, Option<Vec<&'a str>>>,
 }
 
 /// A slot by borrowed parts: a call's method is a slot without building a [`Slot`].
@@ -96,7 +98,8 @@ impl<'a: 'b, 'b> Borrow<dyn SlotKey + 'b> for Key<'a> {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Val<'a> {
-    Set(BTreeSet<&'a str>),
+    /// sorted, each once
+    Set(Vec<&'a str>),
     Top,
 }
 
@@ -109,7 +112,11 @@ impl<'a> Val<'a> {
         let Self::Set(set) = self else { return false };
         if let Self::Set(other) = other {
             let before = set.len();
-            set.extend(other);
+            for class in other {
+                if let Err(at) = set.binary_search(class) {
+                    set.insert(at, class);
+                }
+            }
             if set.len() <= SET_MAX {
                 return set.len() != before;
             }
@@ -154,8 +161,8 @@ impl<'a> Origins<'a> {
     ) -> Val<'a> {
         match from {
             Origin::Top | Origin::OpenEntry => Val::Top,
-            Origin::Empty => Val::Set(BTreeSet::new()),
-            Origin::Concrete(class) => Val::Set(BTreeSet::from([class.as_str()])),
+            Origin::Empty => Val::Set(Vec::new()),
+            Origin::Concrete(class) => Val::Set(vec![class.as_str()]),
             Origin::Slot(slot) => self.value(slot.key()).clone(),
             Origin::Out { usr, dynamic, .. } | Origin::Written { usr, dynamic, .. }
                 if (self.runs(usr, *dynamic, overrides(usr)))
@@ -165,10 +172,10 @@ impl<'a> Origins<'a> {
             }
             // Nothing derives from an internal concrete class: the call returns exactly it.
             Origin::Ret { class: Some(c), .. } if !self.derived.contains(c.as_str()) => {
-                Val::Set(BTreeSet::from([c.as_str()]))
+                Val::Set(vec![c.as_str()])
             }
             Origin::Any(items) => {
-                let mut value = Val::Set(BTreeSet::new());
+                let mut value = Val::Set(Vec::new());
                 for item in items {
                     value.extend(self.eval(item, overrides));
                     if value == Val::Top {
@@ -190,7 +197,7 @@ impl<'a> Origins<'a> {
                 top => top,
             },
             _ => {
-                let mut value = Val::Set(BTreeSet::new());
+                let mut value = Val::Set(Vec::new());
                 self.source_slots(from, overrides, &mut |slot| {
                     if value != Val::Top {
                         value.extend_from(self.value(slot));
@@ -248,6 +255,32 @@ impl<'a> Origins<'a> {
         self.class_targets(self.eval(recv, overrides), method, children, overrides)
     }
 
+    /// The classes an object of `class` is, itself and its bases, when each is known and gives
+    /// it one subobject and no specialization replaces `class`.
+    pub(super) fn line(&self, class: &'a str) -> Option<Vec<&'a str>> {
+        if self.respecialized.contains(class) {
+            return None;
+        }
+        // Each base reached, and whether through a virtual base edge.
+        let mut seen: Vec<(&str, bool)> = Vec::new();
+        let mut stack = vec![(class, false)];
+        while let Some((c, shared)) = stack.pop() {
+            if let Some(&(_, before)) = seen.iter().find(|s| s.0 == c) {
+                // Virtual bases share one subobject; any other repeated base gives the call
+                // two, either of which it may name.
+                if before && shared {
+                    continue;
+                }
+                return None;
+            }
+            seen.push((c, shared));
+            let virtuals = self.virtual_bases.get(c).copied().unwrap_or_default();
+            let bases = self.bases.get(c)?.iter();
+            stack.extend(bases.map(|b| (b.as_str(), virtuals.contains(b))));
+        }
+        Some(seen.into_iter().map(|s| s.0).collect())
+    }
+
     pub(super) fn class_targets<'o>(
         &self,
         value: Val<'a>,
@@ -261,41 +294,24 @@ impl<'a> Origins<'a> {
         let Val::Set(classes) = value else {
             return None;
         };
+        let methods = std::iter::once(method).chain(children.iter().copied());
+        let methods: Vec<(&'a str, &str)> = methods
+            .map(|u| Some((u, self.methods.get(u)?.class.as_str())))
+            .collect::<Option<_>>()?;
         let mut targets = BTreeSet::new();
-        // Each base reached, and whether through a virtual base edge.
-        let mut seen = FxHashMap::default();
         let mut matches = Vec::new();
         for class in classes {
-            if self.respecialized.contains(class) {
-                return None;
-            }
-            seen.clear();
+            let unsolved;
+            let line = match self.lines.get(class) {
+                Some(line) => line,
+                None => {
+                    unsolved = self.line(class);
+                    &unsolved
+                }
+            };
+            let line = line.as_ref()?;
             matches.clear();
-            let mut stack = vec![(class, false)];
-            while let Some((c, shared)) = stack.pop() {
-                if let Some(&before) = seen.get(c) {
-                    // Virtual bases share one subobject; any other repeated base gives the call
-                    // two, either of which it may name.
-                    if before && shared {
-                        continue;
-                    }
-                    return None;
-                }
-                seen.insert(c, shared);
-                let virtuals = self.virtual_bases.get(c).copied().unwrap_or_default();
-                stack.extend(
-                    self.bases
-                        .get(c)?
-                        .iter()
-                        .map(|b| (b.as_str(), virtuals.contains(b))),
-                );
-            }
-            for u in std::iter::once(method).chain(children.iter().copied()) {
-                let m = self.methods.get(u)?;
-                if seen.contains_key(m.class.as_str()) {
-                    matches.push(u)
-                }
-            }
+            matches.extend(methods.iter().filter(|m| line.contains(&m.1)).map(|m| m.0));
             if matches.is_empty() {
                 return None;
             }

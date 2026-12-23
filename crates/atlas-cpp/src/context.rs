@@ -75,15 +75,15 @@ impl FromIterator<usize> for Nodes {
 }
 
 /// A list of indices for each node, end to end.
-pub(super) struct Lists {
+pub(super) struct Lists<T = usize> {
     /// where each node's list starts, and the last one's end
     starts: Vec<usize>,
-    items: Vec<usize>,
+    items: Vec<T>,
 }
 
-impl Lists {
+impl<T: Copy + Default> Lists<T> {
     /// `nodes` lists from (node, item) pairs, each in the pairs' order.
-    pub(super) fn new(nodes: usize, pairs: impl Iterator<Item = (usize, usize)> + Clone) -> Self {
+    pub(super) fn new(nodes: usize, pairs: impl Iterator<Item = (usize, T)> + Clone) -> Self {
         let mut starts = vec![0; nodes + 1];
         for (n, _) in pairs.clone() {
             starts[n + 1] += 1;
@@ -92,7 +92,7 @@ impl Lists {
             starts[n + 1] += starts[n];
         }
         let mut next = starts.clone();
-        let mut items = vec![0; starts[nodes]];
+        let mut items = vec![T::default(); starts[nodes]];
         for (n, item) in pairs {
             items[next[n]] = item;
             next[n] += 1;
@@ -101,10 +101,10 @@ impl Lists {
     }
 }
 
-impl Index<usize> for Lists {
-    type Output = [usize];
+impl<T> Index<usize> for Lists<T> {
+    type Output = [T];
 
-    fn index(&self, node: usize) -> &[usize] {
+    fn index(&self, node: usize) -> &[T] {
         &self.items[self.starts[node]..self.starts[node + 1]]
     }
 }
@@ -188,11 +188,10 @@ pub(super) fn apply(
     edges: &mut Vec<Edge>,
     sites: impl Into<SiteTargets>,
     report: &mut BuildReport,
-    jobs: usize,
 ) {
     let owners = Owners::new(p, tus, test_units);
     let graph = Graph::new(p, &owners, receivers, edges, &sites.into());
-    let programs = Programs::solve(&graph, &owners, commands, tests, jobs);
+    let programs = Programs::solve(&graph, &owners, commands, tests);
     if programs.programs.is_empty() && graph.receivers.is_empty() {
         return;
     }
@@ -222,7 +221,12 @@ impl<'a> Graph<'a> {
         SiteTargets { direct, callbacks }: &SiteTargets,
     ) -> Self {
         let ids: Ids = p.ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
-        let pairs: Vec<_> = edges.iter().map(|e| (ids[&e.from], ids[&e.to])).collect();
+        // the edges of one function follow each other: it is looked up once
+        let mut pairs = Vec::with_capacity(edges.len());
+        for run in edges.chunk_by(|a, b| a.from == b.from) {
+            let u = ids[&run[0].from];
+            pairs.extend(run.iter().map(|e| (u, ids[&e.to])));
+        }
         let outgoing = Lists::new(
             ids.len(),
             pairs.iter().enumerate().map(|(i, &(u, _))| (u, i)),
@@ -279,7 +283,7 @@ impl<'a> Graph<'a> {
         mut visit: impl FnMut(Entry<'a>),
     ) {
         let (u, v) = self.pairs[i];
-        if self.ordinary[i] && self.receivers.blocks(recv, &self.p.merged[v].def.usr) {
+        if self.ordinary[i] && self.receivers.blocks(recv, v) {
             return;
         }
         let next = self.receivers.enter(recv, u, v);
