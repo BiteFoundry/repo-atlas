@@ -113,7 +113,7 @@ pub(crate) fn resolved_graph(name: &str, source: &str) -> (crate::parse::Tu, Res
             def_units: vec![&[0][..]; defs.len()],
             unit_targets: &[Some(0)],
             linked: &[BTreeSet::new()],
-            bases: &HashMap::new(),
+            bases: &FxHashMap::default(),
             test_units: &[],
         },
     );
@@ -452,7 +452,7 @@ fn propagate(sites: Vec<Site>, initial: Vec<Flow>) -> (HashMap<String, Held>, Ne
         def_units: vec![&[0]; 4],
         unit_targets: &[Some(0)],
         linked: &[BTreeSet::new()],
-        bases: &HashMap::new(),
+        bases: &FxHashMap::default(),
         test_units: &[],
     };
     let ix = Index::new(&g, vec![true]);

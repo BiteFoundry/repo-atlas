@@ -2591,7 +2591,7 @@ pub(crate) mod tests {
         .unwrap();
         let pop_tu = Tu {
             file: "src/a.cc".into(),
-            ir: Some(pop_ir),
+            ir: Some(crate::parse::StoredIr::live(pop_ir)),
             tcl: crate::tcl_bridge::Facts {
                 non_literal_registrations: 3,
                 ..Default::default()
@@ -2602,7 +2602,7 @@ pub(crate) mod tests {
             ..Tu::default()
         };
         let empty_ir_tu = Tu {
-            ir: Some(empty_ir),
+            ir: Some(crate::parse::StoredIr::live(empty_ir)),
             ..Tu::default()
         };
         for tu in [Tu::default(), empty_ir_tu, pop_tu] {

@@ -1,6 +1,7 @@
 use crate::parse::Sites;
 use crate::{Built, cache, cli, http, indirect, parse, tests_api};
 use atlas_model::fx::FxHashMap;
+use atlas_model::fx::FxIndexMap;
 use indexmap::IndexMap;
 use serde::Serialize;
 use std::cell::RefCell;
@@ -421,7 +422,7 @@ pub(super) fn phase(timings: &mut Vec<PhaseTiming>, name: &str, wall: std::time:
 pub(super) fn report_sites(
     report: &mut BuildReport,
     sites: &Sites,
-    unresolved_at: IndexMap<String, usize>,
+    unresolved_at: FxIndexMap<String, usize>,
     recovered: &HashSet<(&str, u32)>,
 ) {
     let resolved: usize = unresolved_at

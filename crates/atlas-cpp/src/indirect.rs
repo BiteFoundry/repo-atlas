@@ -86,7 +86,7 @@ pub struct Graph<'a> {
     pub linked: &'a [BTreeSet<usize>],
     /// virtual method → the methods overriding it, directly or through others, sorted
     /// (`direct::descendants`)
-    pub bases: &'a HashMap<&'a str, Vec<&'a str>>,
+    pub bases: &'a FxHashMap<&'a str, Vec<&'a str>>,
     /// per unit: whether it belongs to tests (excluded from production resolution)
     pub test_units: &'a [bool],
 }

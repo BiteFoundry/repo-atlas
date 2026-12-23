@@ -18,6 +18,14 @@ impl FnRef {
             line: d.start.line,
         }
     }
+
+    pub(crate) fn of_merged(d: &crate::merge::MergedDef) -> Self {
+        Self {
+            usr: d.usr.clone(),
+            file: d.file.clone(),
+            line: d.start.line,
+        }
+    }
 }
 
 /// Where a compared string comes from.

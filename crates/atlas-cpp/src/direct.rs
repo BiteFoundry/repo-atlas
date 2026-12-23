@@ -81,7 +81,7 @@ thread_local! {
 pub(super) fn direct_sites(
     p: &Placed,
     linked: &[BTreeSet<usize>],
-    (bases, prod_descendants): (&HashMap<String, Vec<String>>, &Overrides),
+    (bases, prod_descendants): (&FxHashMap<String, Vec<String>>, &Overrides),
     c2: &tests_api::Found,
     tus: &[Tu],
 ) -> DirectSites {
@@ -198,7 +198,7 @@ pub(super) fn direct_sites(
 /// Base method → the methods overriding it, directly or through others, sorted.
 pub(super) type Overrides<'a> = FxHashMap<&'a str, Vec<&'a str>>;
 
-pub(super) fn descendants(bases: &HashMap<String, Vec<String>>) -> Overrides<'_> {
+pub(super) fn descendants(bases: &FxHashMap<String, Vec<String>>) -> Overrides<'_> {
     let mut overriders: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
     for (m, list) in bases {
         for b in list {

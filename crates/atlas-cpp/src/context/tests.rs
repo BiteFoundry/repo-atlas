@@ -117,7 +117,8 @@ fn definition(name: &str, usr: String, file: &str, units: &[usize]) -> Merged {
             refs: Vec::new(),
             sem_hash: None,
             sem_lines: None,
-        },
+        }
+        .into(),
         units: units.to_vec(),
         calls: Vec::new(),
         implicit_dtors: Vec::new(),

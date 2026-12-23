@@ -99,6 +99,14 @@ impl SemHashes {
         self.first.is_none()
     }
 
+    /// The sole hash when exactly one distinct hash was seen, without allocating.
+    pub(crate) fn single(&self) -> Option<&str> {
+        self.more
+            .is_empty()
+            .then_some(self.first.as_deref())
+            .flatten()
+    }
+
     /// The values in sorted order.
     pub(crate) fn sorted(&self) -> Vec<&str> {
         let mut v: Vec<&str> = (self.first.iter().chain(&self.more))
@@ -109,9 +117,110 @@ impl SemHashes {
     }
 }
 
+/// Sparse per-function documentation and symbol metadata, boxed on [`MergedDef`] because most
+/// functions leave most of these empty.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct DefMeta {
+    pub comment: Option<String>,
+    pub qualifiers: Vec<String>,
+    pub access: Option<String>,
+    pub decl_site: Option<(String, u32, u32)>,
+    pub override_refs: Vec<(String, String)>,
+}
+
+impl DefMeta {
+    fn is_empty(&self) -> bool {
+        self.comment.is_none()
+            && self.qualifiers.is_empty()
+            && self.access.is_none()
+            && self.decl_site.is_none()
+            && self.override_refs.is_empty()
+    }
+}
+
+/// The fields of [`Def`] kept after a function's calls, destructors, template bindings,
+/// references, overrides, external call places and semantic hash have moved onto [`Merged`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergedDef {
+    pub usr: String,
+    pub kind: parse::FnKind,
+    pub template: bool,
+    pub scope: Vec<String>,
+    pub namespaces: usize,
+    pub name: String,
+    pub params: String,
+    pub file: String,
+    pub start: At,
+    pub end: At,
+    pub body_line: Option<u32>,
+    pub internal: bool,
+    pub dead_dtors: Vec<String>,
+    pub unresolved_at: Vec<At>,
+    pub cond_at: Vec<(At, Vec<String>)>,
+    pub sem_lines: Option<u32>,
+    pub meta: Option<Box<DefMeta>>,
+}
+
+impl MergedDef {
+    pub(crate) fn comment(&self) -> Option<&str> {
+        self.meta.as_deref().and_then(|m| m.comment.as_deref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decl_site(&self) -> Option<&(String, u32, u32)> {
+        self.meta.as_deref().and_then(|m| m.decl_site.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn access(&self) -> Option<&str> {
+        self.meta.as_deref().and_then(|m| m.access.as_deref())
+    }
+
+    fn meta_mut(&mut self) -> &mut DefMeta {
+        self.meta.get_or_insert_with(Box::default)
+    }
+
+    fn prune_empty_meta(&mut self) {
+        if self.meta.as_deref().is_some_and(DefMeta::is_empty) {
+            self.meta = None;
+        }
+    }
+}
+
+impl From<Def> for MergedDef {
+    fn from(d: Def) -> Self {
+        let meta = DefMeta {
+            comment: d.comment,
+            qualifiers: d.qualifiers,
+            access: d.access,
+            decl_site: d.decl_site,
+            override_refs: d.override_refs,
+        };
+        Self {
+            usr: d.usr,
+            kind: d.kind,
+            template: d.template,
+            scope: d.scope,
+            namespaces: d.namespaces,
+            name: d.name,
+            params: d.params,
+            file: d.file,
+            start: d.start,
+            end: d.end,
+            body_line: d.body_line,
+            internal: d.internal,
+            dead_dtors: d.dead_dtors,
+            unresolved_at: d.unresolved_at,
+            cond_at: d.cond_at,
+            sem_lines: d.sem_lines,
+            meta: (!meta.is_empty()).then(|| Box::new(meta)),
+        }
+    }
+}
+
 /// A function merged from the translation units that define it.
 pub(super) struct Merged {
-    pub(super) def: Def,
+    pub(super) def: MergedDef,
     /// units (by index) that define it, in order
     pub(super) units: Vec<usize>,
     /// (call, unit index) in the order first seen
@@ -140,7 +249,7 @@ impl Gather {
         self.add_bases(ui, &d.usr, &d.overrides);
         let variant =
             (d.file == tu_file && self.multi_variant_files.contains(&d.file)).then_some(ui);
-        let Some(i) = self.find(&d, variant) else {
+        let Some(i) = self.find(&d.usr, &d.file, d.start.line, variant) else {
             self.insert_definition(d, ui, variant);
             return;
         };
@@ -156,11 +265,17 @@ impl Gather {
         self.drops.push(d);
     }
 
-    /// The index of function `d`, with `variant` the unit of its primary-file variant.
-    pub(super) fn find(&self, d: &Def, variant: Option<usize>) -> Option<usize> {
-        self.by_key.get(d.usr.as_str()).and_then(|l| {
+    /// The index of function `(usr, file, line)`, with `variant` the unit of its primary-file variant.
+    pub(super) fn find(
+        &self,
+        usr: &str,
+        file: &str,
+        line: u32,
+        variant: Option<usize>,
+    ) -> Option<usize> {
+        self.by_key.get(usr).and_then(|l| {
             l.iter()
-                .find(|(f, line, v, _)| *f == d.file && *line == d.start.line && *v == variant)
+                .find(|(f, l, v, _)| *f == file && *l == line && *v == variant)
                 .map(|x| x.3)
         })
     }
@@ -222,9 +337,8 @@ impl Gather {
             or_bits(all, &bits);
             add_group(all, self.groups[first]);
         }
-        let mut d = self.merged[i].merge_run(&mut self.firsts[i], r, f);
-        (d.calls, d.implicit_dtors, d.template_bindings) = (calls, dtors, bindings);
-        self.drops.push(d);
+        let d = self.merged[i].merge_run(&mut self.firsts[i], r, f);
+        self.drops.push_merged(d, calls, dtors, bindings);
     }
 
     /// The first definition's facts of function `i` by place, once a second one comes.
@@ -308,7 +422,7 @@ impl Gather {
             i,
         ));
         let mut m = Merged {
-            def: d,
+            def: MergedDef::from(d),
             units: vec![ui],
             calls: calls.into_iter().map(|c| (c, ui)).collect(),
             implicit_dtors: implicit_dtors.into_iter().map(|c| (c, ui)).collect(),
@@ -503,9 +617,17 @@ pub(crate) struct Firsts {
 
 impl Firsts {
     /// Gives definition `d` the values of the units it merges.
-    pub(crate) fn settle(self, d: &mut Def) {
-        d.decl_site = self.decl_site.value(d.decl_site.take());
-        d.access = self.access.value(d.access.take());
+    pub(crate) fn settle(self, d: &mut MergedDef) {
+        let cur_decl = d.meta.as_deref_mut().and_then(|m| m.decl_site.take());
+        let cur_access = d.meta.as_deref_mut().and_then(|m| m.access.take());
+        let decl = self.decl_site.value(cur_decl);
+        let access = self.access.value(cur_access);
+        if decl.is_some() || access.is_some() {
+            let m = d.meta_mut();
+            m.decl_site = decl;
+            m.access = access;
+        }
+        d.prune_empty_meta();
     }
 }
 
@@ -535,33 +657,8 @@ impl Merged {
         self.units.push(ui);
         let refs = std::mem::take(&mut d.refs);
         let sem_hash = d.sem_hash.take();
-        self.merge_firsts(firsts, d, Firsts::default(), incoming_clean);
-        self.merge_lists(d);
-        self.merge_refs(refs, sem_hash, incoming_clean);
-    }
-
-    /// Takes `r`, this function as the units after these merged it (M3-D), as
-    /// [`Self::merge_metadata`] takes their definitions one at a time; `firsts` and `r_firsts` are
-    /// the two's [`Firsts`]. Returns what is left of `r`'s definition.
-    fn merge_run(&mut self, firsts: &mut Firsts, r: Merged, r_firsts: Firsts) -> Def {
-        self.merge_external_run(r.external_at, &r.units);
-        self.units.extend_from_slice(&r.units);
-        let mut d = r.def;
-        self.merge_firsts(firsts, &mut d, r_firsts, r.has_clean);
-        self.merge_lists(&mut d);
-        self.merge_ref_list(r.refs);
-        self.clean_sem_hashes.add_all(&r.clean_sem_hashes);
-        self.all_sem_hashes.add_all(&r.all_sem_hashes);
-        d
-    }
-
-    /// Takes the fields of `d`, the definition of the units after these, that come from the first
-    /// clean unit; `r` is their [`Firsts`], and `r_clean` whether one of them is clean.
-    fn merge_firsts(&mut self, firsts: &mut Firsts, d: &mut Def, r: Firsts, r_clean: bool) {
         let had_clean = self.has_clean;
-        if r_clean && !had_clean {
-            // Prefer clean TU definition metadata over an earlier error TU's partial def,
-            // while still keeping the union of calls, dtors, bindings, and qualifiers.
+        if incoming_clean && !had_clean {
             let def = &mut self.def;
             def.kind = d.kind;
             def.template = d.template;
@@ -573,40 +670,148 @@ impl Merged {
             def.end = d.end;
             def.body_line = d.body_line;
             def.internal = d.internal;
-            std::mem::swap(&mut def.comment, &mut d.comment);
+            if d.comment.is_some() || def.meta.is_some() {
+                std::mem::swap(&mut def.meta_mut().comment, &mut d.comment);
+            }
         }
-        let (decl_site, access) = (d.decl_site.take(), d.access.take());
-        (firsts.decl_site).merge(
-            &mut self.def.decl_site,
+        self.merge_first_fields(
+            firsts,
             had_clean,
-            r.decl_site,
-            decl_site,
-            r_clean,
+            d.decl_site.take(),
+            d.access.take(),
+            Firsts::default(),
+            incoming_clean,
         );
-        (firsts.access).merge(&mut self.def.access, had_clean, r.access, access, r_clean);
-        self.has_clean |= r_clean;
+        self.has_clean |= incoming_clean;
+        self.merge_lists_parts(
+            std::mem::take(&mut d.dead_dtors),
+            std::mem::take(&mut d.qualifiers),
+            std::mem::take(&mut d.override_refs),
+            std::mem::take(&mut d.unresolved_at),
+            std::mem::take(&mut d.cond_at),
+            d.sem_lines,
+        );
+        self.def.prune_empty_meta();
+        self.merge_refs(refs, sem_hash, incoming_clean);
     }
 
-    /// Takes the lists of `d`, a definition of the units after these, that keep each value once.
-    fn merge_lists(&mut self, d: &mut Def) {
-        extend_unique(&mut self.def.dead_dtors, std::mem::take(&mut d.dead_dtors));
-        extend_unique(&mut self.def.qualifiers, std::mem::take(&mut d.qualifiers));
-        extend_unique(
-            &mut self.def.override_refs,
-            std::mem::take(&mut d.override_refs),
-        );
-        extend_unique(
-            &mut self.def.unresolved_at,
+    /// Takes `r`, this function as the units after these merged it (M3-D), as
+    /// [`Self::merge_metadata`] takes their definitions one at a time; `firsts` and `r_firsts` are
+    /// the two's [`Firsts`]. Returns what is left of `r`'s definition.
+    fn merge_run(&mut self, firsts: &mut Firsts, r: Merged, r_firsts: Firsts) -> MergedDef {
+        self.merge_external_run(r.external_at, &r.units);
+        self.units.extend_from_slice(&r.units);
+        let mut d = r.def;
+        let had_clean = self.has_clean;
+        if r.has_clean && !had_clean {
+            let def = &mut self.def;
+            def.kind = d.kind;
+            def.template = d.template;
+            std::mem::swap(&mut def.scope, &mut d.scope);
+            def.namespaces = d.namespaces;
+            std::mem::swap(&mut def.name, &mut d.name);
+            std::mem::swap(&mut def.params, &mut d.params);
+            def.start = d.start;
+            def.end = d.end;
+            def.body_line = d.body_line;
+            def.internal = d.internal;
+            let r_comment = d.meta.as_deref_mut().and_then(|m| m.comment.take());
+            if r_comment.is_some() || def.meta.is_some() {
+                let prev = std::mem::replace(&mut def.meta_mut().comment, r_comment);
+                if let Some(m) = d.meta.as_deref_mut() {
+                    m.comment = prev;
+                }
+            }
+        }
+        let (decl_site, access, qualifiers, override_refs) = match d.meta.as_deref_mut() {
+            Some(m) => (
+                m.decl_site.take(),
+                m.access.take(),
+                std::mem::take(&mut m.qualifiers),
+                std::mem::take(&mut m.override_refs),
+            ),
+            None => (None, None, Vec::new(), Vec::new()),
+        };
+        self.merge_first_fields(firsts, had_clean, decl_site, access, r_firsts, r.has_clean);
+        self.has_clean |= r.has_clean;
+        self.merge_lists_parts(
+            std::mem::take(&mut d.dead_dtors),
+            qualifiers,
+            override_refs,
             std::mem::take(&mut d.unresolved_at),
+            std::mem::take(&mut d.cond_at),
+            d.sem_lines,
         );
+        self.def.prune_empty_meta();
+        self.merge_ref_list(r.refs);
+        self.clean_sem_hashes.add_all(&r.clean_sem_hashes);
+        self.all_sem_hashes.add_all(&r.all_sem_hashes);
+        d
+    }
+
+    fn merge_first_fields(
+        &mut self,
+        firsts: &mut Firsts,
+        had_clean: bool,
+        decl_site: Option<(String, u32, u32)>,
+        access: Option<String>,
+        r: Firsts,
+        r_clean: bool,
+    ) {
+        if decl_site.is_some()
+            || r.decl_site.before.is_some()
+            || r.decl_site.after.is_some()
+            || self.def.meta.is_some()
+        {
+            (firsts.decl_site).merge(
+                &mut self.def.meta_mut().decl_site,
+                had_clean,
+                r.decl_site,
+                decl_site,
+                r_clean,
+            );
+        }
+        if access.is_some()
+            || r.access.before.is_some()
+            || r.access.after.is_some()
+            || self.def.meta.is_some()
+        {
+            (firsts.access).merge(
+                &mut self.def.meta_mut().access,
+                had_clean,
+                r.access,
+                access,
+                r_clean,
+            );
+        }
+    }
+
+    /// Takes the lists of a definition of the units after these, that keep each value once.
+    fn merge_lists_parts(
+        &mut self,
+        dead_dtors: Vec<String>,
+        qualifiers: Vec<String>,
+        override_refs: Vec<(String, String)>,
+        unresolved_at: Vec<At>,
+        cond_at: Vec<(At, Vec<String>)>,
+        sem_lines: Option<u32>,
+    ) {
+        extend_unique(&mut self.def.dead_dtors, dead_dtors);
+        if !qualifiers.is_empty() {
+            extend_unique(&mut self.def.meta_mut().qualifiers, qualifiers);
+        }
+        if !override_refs.is_empty() {
+            extend_unique(&mut self.def.meta_mut().override_refs, override_refs);
+        }
+        extend_unique(&mut self.def.unresolved_at, unresolved_at);
         // the same places and guards again settle to themselves
-        if !d.cond_at.is_empty() && d.cond_at != self.def.cond_at {
+        if !cond_at.is_empty() && cond_at != self.def.cond_at {
             // both are sorted by place: the stable sort merges the two runs, and an unguarded
             // place (`[]`) clears the guards the other shows
-            self.def.cond_at.extend(std::mem::take(&mut d.cond_at));
+            self.def.cond_at.extend(cond_at);
             self.def.cond_at = parse::settle_guards(std::mem::take(&mut self.def.cond_at));
         }
-        self.def.sem_lines = self.def.sem_lines.max(d.sem_lines);
+        self.def.sem_lines = self.def.sem_lines.max(sem_lines);
     }
 
     /// Unit `ui`'s places of calls outside, `incoming` (sorted, each once), before `ui` joins

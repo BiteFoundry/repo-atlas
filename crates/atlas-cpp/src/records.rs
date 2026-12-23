@@ -120,6 +120,7 @@ pub(super) fn cut_code(
     names: &[String],
     c2: &tests_api::Found,
     no_code: bool,
+    _need_outline: bool,
 ) -> (Vec<String>, Vec<Option<CodeFacts>>) {
     // each file split into lines once, for all of its functions (17-2)
     let lines: Vec<Vec<&str>> = atlas_common::par::map(
@@ -257,8 +258,7 @@ pub(super) fn function_records(
         let d = &m.def;
         files.insert(d.file.as_str());
         let comment = d
-            .comment
-            .as_deref()
+            .comment()
             .and_then(|c| extract_meta::clean_summary(c, scope.summary_labels.as_deref()));
         let summary = comment
             .as_deref()
@@ -347,9 +347,12 @@ pub(super) fn sem_hash_of(m: &Merged) -> Option<String> {
     } else {
         &m.clean_sem_hashes
     };
+    if let Some(one) = chosen.single() {
+        return Some(one.to_owned());
+    }
     match chosen.sorted().as_slice() {
         [] => None,
-        [one] => Some(one.to_string()),
+        [one] => Some((*one).to_string()),
         many => Some(hex16(many.iter().copied())),
     }
 }
@@ -622,7 +625,8 @@ mod tests {
                 refs: Vec::new(),
                 sem_hash: None,
                 sem_lines: None,
-            },
+            }
+            .into(),
             units: vec![0],
             calls: Vec::new(),
             implicit_dtors: Vec::new(),

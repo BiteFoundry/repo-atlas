@@ -1,15 +1,14 @@
 use crate::cli::FnRef;
 use crate::indirect::{Flow, Val};
 use crate::member_ptr::Fact;
-use crate::merge::Firsts;
-use crate::parse::{Def, Sites, Tu};
+use crate::merge::{Firsts, MergedDef};
+use crate::parse::{Call, Def, ImplicitDtor, Sites, TemplateBinding, Tu};
 use crate::report::ERRORS_KEPT;
 use crate::tcl_bridge::RawWrapper;
 use crate::tests_api::Decl;
 use crate::{BuildReport, Merged, parse};
-use atlas_model::fx::FxHashMap;
-use indexmap::IndexMap;
-use std::collections::{HashMap, HashSet};
+use atlas_model::fx::{FxHashMap, FxIndexMap};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// The unit's failure and error lines in the report's counts.
@@ -61,7 +60,7 @@ pub(super) struct Gather {
     pub(super) sites: Sites,
     /// the unresolved calls' places, each once, in the order first seen (C3-3), and how many
     /// unresolved calls each stands for across the units
-    pub(super) unresolved_at: IndexMap<String, usize>,
+    pub(super) unresolved_at: FxIndexMap<String, usize>,
     /// definitions merged by (USR, file, line): one function seen by several units is one, and
     /// two programs' functions of the same name (each `main`) stay two
     pub(super) merged: Vec<Merged>,
@@ -76,7 +75,7 @@ pub(super) struct Gather {
     /// (merged index, position) → kept template bindings there (indices into `template_bindings`)
     pub(super) kept_bindings: FxHashMap<(usize, parse::At), OneOrMany<usize>>,
     /// virtual method → the methods it overrides directly
-    pub(super) bases: HashMap<String, Vec<String>>,
+    pub(super) bases: FxHashMap<String, Vec<String>>,
     /// each unit's result without its definitions, virtual methods, error lines, unresolved
     /// places and what only parsing and the cache read, and without the facts that repeat
     /// earlier ones (`Gather::add`)
@@ -137,9 +136,9 @@ pub(super) struct Gather {
 pub(super) struct Gathered {
     pub(super) report: BuildReport,
     pub(super) sites: Sites,
-    pub(super) unresolved_at: IndexMap<String, usize>,
+    pub(super) unresolved_at: FxIndexMap<String, usize>,
     pub(super) merged: Vec<Merged>,
-    pub(super) bases: HashMap<String, Vec<String>>,
+    pub(super) bases: FxHashMap<String, Vec<String>>,
     pub(super) tus: Vec<Tu>,
     pub(super) unit_bad: Vec<bool>,
     pub(super) unit_owners: Vec<Vec<usize>>,
@@ -245,18 +244,29 @@ impl<T> std::ops::Deref for OneOrMany<T> {
     }
 }
 
+#[allow(dead_code, clippy::large_enum_variant)]
+enum DropItem {
+    Def(Def),
+    Merged(
+        MergedDef,
+        Vec<Call>,
+        Vec<ImplicitDtor>,
+        Vec<TemplateBinding>,
+    ),
+}
+
 /// Definitions merged into one kept before, freed on another thread so that the units' merge
 /// does not wait on it: a batch at a time, at most one waiting, so what waits stays small.
 #[derive(Default)]
 pub(super) struct Drops {
-    batch: Vec<Def>,
+    batch: Vec<DropItem>,
     freeing: Option<Freeing>,
 }
 
 /// The thread that frees the batches it is sent, and the emptied lists it gives back.
 struct Freeing {
-    to: std::sync::mpsc::SyncSender<Vec<Def>>,
-    emptied: std::sync::mpsc::Receiver<Vec<Def>>,
+    to: std::sync::mpsc::SyncSender<Vec<DropItem>>,
+    emptied: std::sync::mpsc::Receiver<Vec<DropItem>>,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -264,10 +274,24 @@ impl Drops {
     const BATCH: usize = 256;
 
     pub(super) fn push(&mut self, d: Def) {
-        self.batch.push(d);
+        self.push_item(DropItem::Def(d));
+    }
+
+    pub(super) fn push_merged(
+        &mut self,
+        d: MergedDef,
+        calls: Vec<Call>,
+        dtors: Vec<ImplicitDtor>,
+        bindings: Vec<TemplateBinding>,
+    ) {
+        self.push_item(DropItem::Merged(d, calls, dtors, bindings));
+    }
+
+    fn push_item(&mut self, item: DropItem) {
+        self.batch.push(item);
         if self.batch.len() >= Self::BATCH {
             let freeing = self.freeing.get_or_insert_with(|| {
-                let (to, from) = std::sync::mpsc::sync_channel::<Vec<Def>>(1);
+                let (to, from) = std::sync::mpsc::sync_channel::<Vec<DropItem>>(1);
                 let (back, emptied) = std::sync::mpsc::channel();
                 let thread = std::thread::spawn(move || {
                     for mut batch in from {
@@ -572,7 +596,7 @@ fn give_back_entries<V: Clone>(
 }
 
 /// Adds `overrides` to the methods `usr` overrides directly, each once.
-fn add_bases(bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[String]) {
+fn add_bases(bases: &mut FxHashMap<String, Vec<String>>, usr: &str, overrides: &[String]) {
     if overrides.is_empty() {
         return;
     }
@@ -753,7 +777,10 @@ impl Gather {
                 let variant = (tus[u - first].file == m.def.file
                     && self.multi_variant_files.contains(&m.def.file))
                 .then_some(u);
-                (variant, self.find(&m.def, variant))
+                (
+                    variant,
+                    self.find(&m.def.usr, &m.def.file, m.def.start.line, variant),
+                )
             })
             .collect();
         self.reserve_merged(places.iter().filter(|(_, at)| at.is_none()).count());
@@ -1247,9 +1274,9 @@ pub(super) fn production_first(
     (witnesses, kept): (Witnesses, &[usize]),
     groups: &[usize],
     test: &[bool],
-    bases: &HashMap<String, Vec<String>>,
+    bases: &FxHashMap<String, Vec<String>>,
     base_groups: &FxHashMap<String, Vec<u64>>,
-) -> HashMap<String, Vec<String>> {
+) -> FxHashMap<String, Vec<String>> {
     let mut now = vec![None; kept.iter().max().map_or(0, |&k| k + 1)];
     for (i, &k) in kept.iter().enumerate() {
         now[k] = Some(i);
@@ -1481,8 +1508,11 @@ mod tests {
             let mut g = new(tus.len(), &groups, &[]);
             tus.into_iter().for_each(|tu| g.add(tu));
             let d = &g.into_parts().merged[0].def;
-            assert_eq!(d.decl_site, want.map(|l| ("h.h".to_string(), l, 1)));
-            assert_eq!(d.access, want.map(|l| format!("a{l}")));
+            assert_eq!(
+                d.decl_site().cloned(),
+                want.map(|l| ("h.h".to_string(), l, 1))
+            );
+            assert_eq!(d.access().map(str::to_owned), want.map(|l| format!("a{l}")));
         }
     }
 
