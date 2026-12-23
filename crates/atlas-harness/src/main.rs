@@ -210,6 +210,21 @@ pub struct RunArgs {
     /// HEAD의 atlas-data JSON 파일. 없으면 --atlas-cmd로 만든다
     #[arg(long)]
     pub atlas: Option<PathBuf>,
+    /// Build report of the --atlas file (v2). Overrides [cpp].base_report
+    #[arg(long, value_name = "PATH", requires = "atlas")]
+    pub atlas_report: Option<PathBuf>,
+    /// Limit RSI candidates to what this command or function reaches. Repeatable
+    #[arg(long, value_name = "ID", requires = "config")]
+    pub seed: Vec<String>,
+    /// Which way to follow calls from --seed (default callees)
+    #[arg(long, value_name = "DIRECTION", requires = "config")]
+    pub seed_direction: Option<triage::SeedDirection>,
+    /// Calls to follow from --seed (default unlimited, 0 keeps only the seeds)
+    #[arg(long, value_name = "N", requires = "config")]
+    pub seed_depth: Option<usize>,
+    /// Limit RSI candidates to files under this repository path. Repeatable
+    #[arg(long, value_name = "PREFIX", requires = "config")]
+    pub include_prefix: Vec<String>,
     #[command(flatten)]
     pub queue: Queue,
     /// 에이전트 프리셋. 명령을 조립해 worktree에서 실행하고, claude와 codex에는 이 실행의 atlas를 읽는 repo-atlas MCP 서버를 붙인다
@@ -289,11 +304,8 @@ impl RunArgs {
     fn load_config(&mut self, matches: &ArgMatches) -> anyhow::Result<Option<config::Config>> {
         self.queue.mode = self.mode.unwrap_or(Mode::Perf);
         if let Some(bin) = &self.control_bin {
-            anyhow::ensure!(
-                bin.is_file(),
-                "--control-bin must be a file: {}",
-                bin.display()
-            );
+            gate::resolve_control_bin(bin)
+                .with_context(|| format!("--control-bin {}", bin.display()))?;
         }
         let Some(path) = &self.config else {
             anyhow::ensure!(
@@ -365,7 +377,7 @@ fn main() -> anyhow::Result<()> {
             let mut scope = triage::TriageScope {
                 include_prefix,
                 seeds: seed,
-                depth,
+                depth: Some(depth),
                 direction,
                 time_budget_secs: time_budget,
                 ..triage::TriageScope::with_default_depth()
@@ -432,6 +444,10 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             anyhow::ensure!(!args.baseline_only, "--baseline-only requires version = 2");
+            anyhow::ensure!(
+                args.atlas_report.is_none(),
+                "--atlas-report requires version = 2"
+            );
             if let Some(cfg) = args.load_config(m)? {
                 return ratchet::run_rsi(args, cfg);
             }

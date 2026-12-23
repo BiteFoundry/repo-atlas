@@ -7,7 +7,7 @@ use crate::config::{self, Config, Objective};
 use crate::context::{Pack, pack, pack_with_diff};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
 use crate::measure::{HOLDOUT_FAILED, Stage2Verdict, WorkloadBench};
-use crate::triage::{self, Candidate, candidates, rsi_candidates};
+use crate::triage::{self, Candidate, ScopeFilter, TriageScope, candidates, rsi_candidates};
 use crate::{Mode, Queue, RunArgs, agent, cpp, ledger, load_atlas, report};
 use anyhow::{Context as _, Error};
 use atlas_engine::MetricsSidecar;
@@ -835,6 +835,11 @@ pub struct RsiRound<'a> {
 }
 
 impl RsiRound<'_> {
+    pub fn scope(&self) -> TriageScope {
+        let t = &self.cfg.target;
+        triage::run_scope(&t.seed, t.seed_direction, t.seed_depth, &t.include_prefix)
+    }
+
     fn candidates(
         &self,
         base: &Atlas,
@@ -843,11 +848,12 @@ impl RsiRound<'_> {
     ) -> anyhow::Result<Vec<(Candidate, u32)>> {
         let a = self.gate.args;
         let target = &self.cfg.target;
+        let scope = self.scope();
         let exhausted = ledger::exhausted(&self.rows, self.branch, target.max_attempts);
         let mut skip = resume.completed_in_round;
         let mut pending = Vec::new();
         let pick = |queue: &Queue, skip: &HashSet<String>, id: Option<&str>| {
-            triage::rsi_candidates_with_scope(
+            triage::rsi_candidates_scoped(
                 base,
                 queue,
                 target.objective,
@@ -858,6 +864,7 @@ impl RsiRound<'_> {
                 id,
                 target.scope,
                 self.gate.wt,
+                &scope,
             )
         };
         if let Some((id, attempt)) = resume.interrupted {
@@ -870,7 +877,11 @@ impl RsiRound<'_> {
                 })
                 .unwrap();
             let mut cand = restore(base, self.gate.wt, row)?;
-            if let Some(resolved) = triage::resolve_candidate(base, &cand) {
+            let resolved = triage::resolve_candidate(base, &cand);
+            let filter = ScopeFilter::new(base, &scope)?;
+            // A candidate the scope now leaves out gives its slot back.
+            let in_scope = resolved.as_ref().is_none_or(|r| filter.candidate(r));
+            if let Some(resolved) = resolved.filter(|_| in_scope) {
                 if cand.members.is_empty() && row["stageSeconds"].is_null() {
                     // Rebuild the original Phase 1 micro target, including its triage reason.
                     cand = rsi_candidates(
@@ -891,7 +902,9 @@ impl RsiRound<'_> {
                     .is_none_or(|hash| hash == resolved.fn_hash);
                 pending.push((cand, if unchanged { attempt + 1 } else { 1 }));
             }
-            skip.insert(id);
+            if in_scope {
+                skip.insert(id);
+            }
         }
         queue.limit = target.candidates_per_round.saturating_sub(skip.len());
         // An explicit target overrides triage filters, but cannot spend a second slot on resume.
@@ -1396,7 +1409,63 @@ pub fn commit_rsi(gate: &Gate, id: &Value, trailer: &str) -> anyhow::Result<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::cpp_language;
+    use super::*;
+    use crate::fixture::{atlas, run_args, temp};
+
+    #[test]
+    fn interrupted_candidate_outside_the_scope_gives_its_slot_back() {
+        let dir = temp("interrupted-scope");
+        let base = atlas(
+            &[("a", 1, ""), ("b", 2, ""), ("c", 3, ""), ("d", 4, "")],
+            &[("a", "b", 0), ("c", "d", 0)],
+            &[],
+            &["a", "c"],
+        );
+        let sidecar = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1",
+            "profile":{"a":{"selfPct":8},"b":{"selfPct":7},"c":{"selfPct":3},"d":{"selfPct":2}}}"#,
+        )
+        .unwrap();
+        let args = run_args(&[]);
+        let gate = Gate {
+            wt: &dir,
+            run_state: &dir,
+            state: &dir,
+            target_dir: None,
+            control_bin_dir: None,
+            args: &args,
+            submodules: &[],
+            cpp: false,
+        };
+        let mut log = File::create(dir.join("log")).unwrap();
+        for (seed, want) in [("a", [("a", 2), ("b", 1)]), ("c", [("c", 1), ("d", 1)])] {
+            let cfg: Config = toml::from_str(&format!(
+                "version = 1\n[build]\nrelease_bin = 'x'\n[target]\nobjective = 'runtime'\ncandidates_per_round = 2\nseed = ['{seed}']"
+            ))
+            .unwrap();
+            let round = RsiRound {
+                gate: &gate,
+                cfg: &cfg,
+                corpus: &dir,
+                branch: "run",
+                round: 1,
+                sidecar: Some(sidecar.clone()),
+                prev_sidecar: None,
+                rows: vec![
+                    json!({"run":"run","round":1,"candidate":"a","kind":"profile","fnHash":"a","attempt":1}),
+                ],
+                log: &mut log,
+            };
+            let resume = ledger::RoundResume {
+                interrupted: Some(("a".into(), 1)),
+                ..Default::default()
+            };
+            let found = round.candidates(&base, args.queue.clone(), resume).unwrap();
+            let found: Vec<_> = found.iter().map(|(c, n)| (c.id.as_str(), *n)).collect();
+            assert_eq!(found, want);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn c_family_atlas_flags() {

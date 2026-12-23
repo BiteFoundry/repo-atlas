@@ -1,10 +1,10 @@
 //! Explicit atlas-rsi.toml configuration, shared by the runner and measurement gates.
 
-use crate::RunArgs;
+use crate::{RunArgs, triage::SeedDirection};
 use anyhow::{Context as _, Result, ensure};
 use clap::{ArgMatches, parser::ValueSource};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env::consts::EXE_SUFFIX;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +53,14 @@ pub struct Target {
     pub max_attempts: u32,
     pub exclude_prefix: Vec<String>,
     pub readonly_prefix: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seed: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_direction: Option<SeedDirection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_depth: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include_prefix: Vec<String>,
 }
 
 impl Default for Target {
@@ -66,6 +74,10 @@ impl Default for Target {
             max_attempts: 3,
             exclude_prefix: Vec::new(),
             readonly_prefix: Vec::new(),
+            seed: Vec::new(),
+            seed_direction: None,
+            seed_depth: None,
+            include_prefix: Vec::new(),
         }
     }
 }
@@ -168,6 +180,9 @@ pub struct Profile {
     #[serde(deserialize_with = "commands")]
     pub mem_cmd: Vec<String>,
     pub strip_prefix: Vec<String>,
+    /// Function or command whose subtree the ingested profile is limited to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -254,6 +269,14 @@ impl CliOverrides<'_> {
         if explicit("readonly_prefix") {
             cfg.target.readonly_prefix.clone_from(&a.readonly_prefix);
         }
+        if explicit("seed") {
+            cfg.target.seed.clone_from(&a.seed);
+        }
+        if explicit("include_prefix") {
+            cfg.target.include_prefix.clone_from(&a.include_prefix);
+        }
+        cfg.target.seed_direction = a.seed_direction.or(cfg.target.seed_direction);
+        cfg.target.seed_depth = a.seed_depth.or(cfg.target.seed_depth);
         if explicit("build_dir") {
             cfg.build.build_dir = Some(a.build_dir.to_string_lossy().into_owned());
         }
@@ -622,7 +645,15 @@ fn dot() -> PathBuf {
     ".".into()
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+// New fields are skipped at their defaults so an existing configuration keeps its fingerprint.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Cpp {
     pub compile_commands: Option<PathBuf>,
@@ -633,6 +664,76 @@ pub struct Cpp {
     pub symlinks: Symlinks,
     pub no_ir: bool,
     pub allowed_external_prefixes: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub fast_pch: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub pch_warm: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub cache_errors: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_rss: Option<String>,
+    /// Build report of a supplied atlas, used as the S0 coverage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_report: Option<PathBuf>,
+    /// External S0 indexer that replaces the built-in one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_cmd: Option<CmdSpec>,
+    /// Rebuild the whole index when an update covers too little. Otherwise reject the candidate.
+    #[serde(skip_serializing_if = "is_true")]
+    pub allow_full_reindex: bool,
+}
+impl Default for Cpp {
+    fn default() -> Self {
+        Self {
+            compile_commands: None,
+            gen_cmd: None,
+            cdb_cmd: None,
+            path_map: Vec::new(),
+            include_roots: Vec::new(),
+            symlinks: Symlinks::default(),
+            no_ir: false,
+            allowed_external_prefixes: Vec::new(),
+            jobs: None,
+            cache_dir: None,
+            fast_pch: false,
+            pch_warm: false,
+            cache_errors: false,
+            max_rss: None,
+            base_report: None,
+            index_cmd: None,
+            allow_full_reindex: true,
+        }
+    }
+}
+
+/// A stage that `[execution.stage.<name>]` can configure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StageName {
+    Agent,
+    #[serde(alias = "gen")]
+    Generate,
+    Cdb,
+    Index,
+    Build,
+    Test,
+    Measure,
+    Profile,
+    Compare,
+}
+
+/// What one bwrap stage gets in addition to the global policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageSandboxPolicy {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub network: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ro_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -651,7 +752,9 @@ pub struct Execution {
     pub extra_check: Option<CmdSpec>,
     #[serde(default = "timeout")]
     pub command_timeout_seconds: u64,
-    pub env: std::collections::BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub stage: BTreeMap<StageName, StageSandboxPolicy>,
 }
 fn workspace_cwd() -> String {
     "{workspace}".into()
@@ -670,6 +773,26 @@ pub struct Rsi {
     pub candidates_per_round: usize,
     pub max_attempts: u32,
     pub max_wall_seconds: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seed: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_direction: Option<SeedDirection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_depth: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include_prefix: Vec<String>,
+}
+impl Rsi {
+    fn override_scope(&mut self, m: &ArgMatches) {
+        if let Some(seeds) = m.get_many::<String>("seed") {
+            self.seed = seeds.cloned().collect();
+        }
+        if let Some(prefixes) = m.get_many::<String>("include_prefix") {
+            self.include_prefix = prefixes.cloned().collect();
+        }
+        self.seed_direction = m.get_one("seed_direction").copied().or(self.seed_direction);
+        self.seed_depth = m.get_one("seed_depth").copied().or(self.seed_depth);
+    }
 }
 impl Default for Rsi {
     fn default() -> Self {
@@ -681,6 +804,10 @@ impl Default for Rsi {
             candidates_per_round: 2,
             max_attempts: 1,
             max_wall_seconds: 3600,
+            seed: Vec::new(),
+            seed_direction: None,
+            seed_depth: None,
+            include_prefix: Vec::new(),
         }
     }
 }
@@ -691,6 +818,8 @@ pub struct ProfileV2 {
     pub cpu_cmd: Vec<CmdSpec>,
     pub mem_cmd: Vec<CmdSpec>,
     pub strip_prefix: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -886,6 +1015,21 @@ impl ConfigV2 {
             "cpp.compile_commands",
             "provide a CDB path or cpp.cdb_cmd",
         );
+        require(
+            self.cpp.jobs != Some(0),
+            "cpp.jobs",
+            "use a value from 1 to 65535",
+        );
+        if let Some(size) = &self.cpp.max_rss
+            && let Err(e) = atlas_common::parse_byte_size(size)
+        {
+            require(false, "cpp.max_rss", &e);
+        }
+        require(
+            self.cpp.index_cmd.as_ref().is_none_or(CmdSpec::valid),
+            "cpp.index_cmd",
+            "provide a command argv",
+        );
         let e = &self.execution;
         for (field, cmd) in [("execution.build", &e.build), ("execution.test", &e.test)] {
             require(
@@ -976,6 +1120,7 @@ pub fn load_v2(
         if let Some(scope) = m.get_one("scope") {
             cfg.rsi.scope = *scope;
         }
+        cfg.rsi.override_scope(m);
     }
     let errors = cfg.diagnostics(original)?;
     ensure!(
@@ -1166,6 +1311,149 @@ oracle = "file-equal"
                 .contains("beam_width")
         );
         fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn v2_additions_parse_validate_and_stay_out_of_a_default_config() {
+        let json = serde_json::to_value(ConfigV2::default()).unwrap();
+        for (table, keys) in [
+            (
+                "cpp",
+                "jobs cache_dir fast_pch pch_warm cache_errors max_rss base_report index_cmd allow_full_reindex",
+            ),
+            ("execution", "stage"),
+            ("rsi", "seed seed_direction seed_depth include_prefix"),
+            ("profile", "root"),
+        ] {
+            for key in keys.split(' ') {
+                assert!(json[table].get(key).is_none(), "{table}.{key}");
+            }
+        }
+        assert!(
+            toml::from_str::<ConfigV2>("[cpp]")
+                .unwrap()
+                .cpp
+                .allow_full_reindex
+        );
+        let text = r#"
+            [cpp]
+            jobs = 8
+            cache_dir = "/cache"
+            fast_pch = true
+            pch_warm = true
+            cache_errors = true
+            max_rss = "24G"
+            base_report = "/report.json"
+            index_cmd = ["idx", "{atlas_out}"]
+            allow_full_reindex = false
+            [execution.stage.gen]
+            network = true
+            [execution.stage.agent]
+            ro_paths = ["/home/a/.sub"]
+            [rsi]
+            seed = ["cmd"]
+            seed_direction = "callers"
+            seed_depth = 0
+            include_prefix = ["src"]
+            [profile]
+            root = "main"
+        "#;
+        let cfg: ConfigV2 = toml::from_str(text).unwrap();
+        assert!(cfg.execution.stage[&StageName::Generate].network);
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["cpp"]["allow_full_reindex"], false);
+        assert_eq!(json["execution"]["stage"]["generate"]["network"], true);
+        assert_eq!(json["rsi"]["seed_direction"], "callers");
+        let fields = |cfg: &ConfigV2| -> Vec<String> {
+            let found = cfg.diagnostics(Path::new("client")).unwrap();
+            found.into_iter().map(|d| d.field).collect()
+        };
+        let new = ["cpp.jobs", "cpp.max_rss", "cpp.index_cmd"];
+        assert!(!fields(&cfg).iter().any(|f| new.contains(&f.as_str())));
+        let bad = text
+            .replace("jobs = 8", "jobs = 0")
+            .replace("24G", "0")
+            .replace(r#"["idx", "{atlas_out}"]"#, "[]");
+        let bad = fields(&toml::from_str(&bad).unwrap());
+        assert!(new.iter().all(|f| bad.iter().any(|b| b == f)), "{bad:?}");
+        for text in [
+            "[execution.stage.preflight]",
+            "[execution.stage.agent]\nrw_paths = []",
+            "[rsi]\nseed_direction = 'up'",
+        ] {
+            assert!(toml::from_str::<ConfigV2>(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn explicit_seed_flags_override_both_versions() {
+        use crate::Cli;
+        use clap::{CommandFactory, FromArgMatches};
+        let flags = [
+            "atlas-harness",
+            "run",
+            ".",
+            "--agent-cmd",
+            "true",
+            "--config",
+            "x",
+            "--seed",
+            "a",
+            "--seed",
+            "b",
+            "--seed-direction",
+            "both",
+            "--seed-depth",
+            "2",
+            "--include-prefix",
+            "lib",
+        ];
+        for (given, seed, direction, depth, prefix) in [
+            (7, vec!["t"], SeedDirection::Callers, 9, "src"),
+            (flags.len(), vec!["a", "b"], SeedDirection::Both, 2, "lib"),
+        ] {
+            let matches = Cli::command()
+                .try_get_matches_from(&flags[..given])
+                .unwrap();
+            let crate::Cmd::Run(args) = Cli::from_arg_matches(&matches).unwrap().command else {
+                unreachable!()
+            };
+            let matches = matches.subcommand_matches("run").unwrap();
+            let scope = "seed = ['t']\nseed_direction = 'callers'\nseed_depth = 9\ninclude_prefix = ['src']";
+            let mut v1: Config = toml::from_str(&format!("{MANIFEST}\n[target]\n{scope}")).unwrap();
+            CliOverrides {
+                args: &args,
+                matches,
+            }
+            .apply(&mut v1);
+            let t = v1.target;
+            assert_eq!(
+                (t.seed, t.include_prefix),
+                (
+                    seed.iter().map(|s| s.to_string()).collect(),
+                    vec![prefix.to_owned()]
+                )
+            );
+            assert_eq!(
+                (t.seed_direction, t.seed_depth),
+                (Some(direction), Some(depth))
+            );
+            let mut r = toml::from_str::<ConfigV2>(&format!("[rsi]\n{scope}"))
+                .unwrap()
+                .rsi;
+            r.override_scope(matches);
+            assert_eq!(r.seed, seed);
+            assert_eq!(r.include_prefix, [prefix]);
+            assert_eq!(
+                (r.seed_direction, r.seed_depth),
+                (Some(direction), Some(depth))
+            );
+        }
+        assert!(
+            Cli::command()
+                .try_get_matches_from(flags.iter().filter(|f| !["--config", "x"].contains(f)))
+                .is_err()
+        );
     }
 
     #[test]
