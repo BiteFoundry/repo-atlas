@@ -615,9 +615,9 @@ pub(crate) struct LoopHotOp {
     pub loop_depth: u32,
 }
 
-type HotOps = [(&'static str, &'static [&'static str]); 3];
+type HotOps = [(&'static str, &'static [&'static str])];
 
-const RUST_HOT_OPS: HotOps = [
+const RUST_HOT_OPS: &HotOps = &[
     (
         "alloc",
         &[
@@ -647,34 +647,67 @@ const RUST_HOT_OPS: HotOps = [
     ),
 ];
 
-const C_HOT_OPS: HotOps = [
+/// Calls written with their `.`.
+const C_MEMBER_OPS: &HotOps = &[
     (
         "alloc",
         &[
-            "malloc(",
-            "calloc(",
-            "realloc(",
-            "strdup(",
-            "make_shared<",
-            "make_unique<",
+            ".push_back(",
+            ".emplace_back(",
+            ".insert(",
+            ".resize(",
+            ".append(",
         ],
     ),
+    ("lock", &[".lock("]),
+];
+
+/// C functions: only the global ones, also when written `std::malloc` or `::fopen`.
+const C_FREE_OPS: &HotOps = &[
+    ("alloc", &["malloc(", "calloc(", "realloc(", "strdup("]),
     (
         "lock",
         &[
             "pthread_mutex_lock(",
             "pthread_rwlock_rdlock(",
             "pthread_rwlock_wrlock(",
-            "lock_guard<",
-            "unique_lock<",
-            "scoped_lock<",
-            ".lock(",
         ],
     ),
     (
         "io",
-        &["fopen(", "fread(", "fwrite(", "fsync(", "fdatasync("],
+        &[
+            "fopen(",
+            "fread(",
+            "fwrite(",
+            "fsync(",
+            "fdatasync(",
+            "stat(",
+            "lstat(",
+            "access(",
+            "gzopen(",
+            "gzread(",
+            "uncompress(",
+            "inflate(",
+        ],
     ),
+];
+
+/// C++ library types and functions, after any namespace.
+const CPP_HOT_OPS: &HotOps = &[
+    (
+        "alloc",
+        &[
+            "make_shared<",
+            "make_unique<",
+            "std::string(",
+            "std::vector<",
+            "std::to_string(",
+            "std::ostringstream",
+            "std::stringstream",
+        ],
+    ),
+    ("lock", &["lock_guard<", "unique_lock<", "scoped_lock<"]),
+    ("io", &["ifstream(", "ofstream("]),
 ];
 
 /// The hot operation that starts at `i`, a `.` or the first byte of a word. In C/C++ that is also
@@ -690,10 +723,36 @@ fn hot_op(s: &[u8], i: usize, rust: bool) -> Option<(&'static str, &'static str)
             && (after.find(|c| !c.is_ascii_whitespace())).is_some_and(type_start);
         return (typed && !member).then_some(("alloc", "new"));
     }
-    let table = if rust { &RUST_HOT_OPS } else { &C_HOT_OPS };
-    table.iter().find_map(|(kind, pats)| {
-        let p = pats.iter().find(|p| s[i..].starts_with(p.as_bytes()))?;
-        Some((*kind, &p[..p.len() - 1]))
+    let listed = |table: &HotOps| {
+        table.iter().find_map(|(kind, pats)| {
+            pats.iter().find_map(|p| {
+                let after = s[i..].strip_prefix(p.as_bytes())?;
+                let name = p.strip_suffix(['(', '<', '[']);
+                // a name without its delimiter has to end there
+                let whole = name.is_some() || !after.first().is_some_and(|&c| is_ident(c));
+                whole.then_some((*kind, name.unwrap_or(p)))
+            })
+        })
+    };
+    if rust {
+        return listed(RUST_HOT_OPS);
+    }
+    if s[i] == b'.' {
+        return listed(C_MEMBER_OPS);
+    }
+    let before = &s[..i];
+    if before.ends_with(b".") || before.ends_with(b">") {
+        return None;
+    }
+    listed(CPP_HOT_OPS).or_else(|| {
+        let global = before.strip_suffix(b"::").is_none_or(|scope| {
+            let word = scope.iter().rev().take_while(|&&c| is_ident(c)).count();
+            match &scope[scope.len() - word..] {
+                b"" => !scope.ends_with(b">"),
+                name => name == b"std",
+            }
+        });
+        global.then(|| listed(C_FREE_OPS)).flatten()
     })
 }
 
@@ -1019,6 +1078,98 @@ mod tests {
             "fn f() { loop { x.clone(); } }",
         ] {
             assert_eq!(read(code), (true, true), "{code}");
+        }
+    }
+
+    #[test]
+    fn c_hot_ops_are_named_whole_and_only_where_they_are_the_library_ones() {
+        let ops = |line: &str| -> Vec<_> {
+            let code = format!("void f() {{ for (;;) {{ {line} }} }}");
+            let ops = scan_loop_hot_ops(&code, 1, "a.cc");
+            ops.iter().map(|o| (o.kind, o.op)).collect()
+        };
+        for (kind, names) in [
+            (
+                "alloc",
+                &[
+                    ".push_back",
+                    ".emplace_back",
+                    ".insert",
+                    ".resize",
+                    ".append",
+                ][..],
+            ),
+            ("lock", &[".lock"]),
+        ] {
+            for name in names {
+                assert_eq!(ops(&format!("v{name}(x);")), [(kind, *name)]);
+                assert_eq!(ops(&format!("v{name}_all(x);")), []);
+            }
+        }
+        for (kind, names) in [
+            ("alloc", &["malloc", "calloc", "realloc", "strdup"][..]),
+            (
+                "lock",
+                &[
+                    "pthread_mutex_lock",
+                    "pthread_rwlock_rdlock",
+                    "pthread_rwlock_wrlock",
+                ],
+            ),
+            (
+                "io",
+                &[
+                    "fopen",
+                    "fread",
+                    "fwrite",
+                    "fsync",
+                    "fdatasync",
+                    "stat",
+                    "lstat",
+                    "access",
+                    "gzopen",
+                    "gzread",
+                    "uncompress",
+                    "inflate",
+                ],
+            ),
+        ] {
+            for name in names {
+                for before in ["", "x = ", "return ::", "(::", "std::", "::std::"] {
+                    let line = format!("{before}{name}(p);");
+                    assert_eq!(ops(&line), [(kind, *name)], "{line}");
+                }
+                for before in ["obj.", "p->", "myns::", "mystd::", "T<int>::", "my_"] {
+                    let line = format!("{before}{name}(p);");
+                    assert_eq!(ops(&line), [], "{line}");
+                }
+            }
+        }
+        for (line, want) in [
+            ("std::make_shared<T>();", ("alloc", "make_shared")),
+            ("make_unique<T>();", ("alloc", "make_unique")),
+            ("std::lock_guard<M> g(m);", ("lock", "lock_guard")),
+            ("std::unique_lock<M> g(m);", ("lock", "unique_lock")),
+            ("absl::scoped_lock<M> g(m);", ("lock", "scoped_lock")),
+            ("g(std::string(p));", ("alloc", "std::string")),
+            ("std::vector<int> v;", ("alloc", "std::vector")),
+            ("g(std::to_string(i));", ("alloc", "std::to_string")),
+            ("std::ostringstream oss;", ("alloc", "std::ostringstream")),
+            ("g(std::ostringstream());", ("alloc", "std::ostringstream")),
+            ("std::stringstream{};", ("alloc", "std::stringstream")),
+            ("std::ifstream(p) >> x;", ("io", "ifstream")),
+            ("std::ofstream(p) << x;", ("io", "ofstream")),
+        ] {
+            assert_eq!(ops(line), [want], "{line}");
+        }
+        for line in [
+            "std::ostringstream_like s;",
+            "std::stringstreams s;",
+            "p->make_shared<T>();",
+            "p.lock_guard<T>();",
+            "struct stat st;",
+        ] {
+            assert_eq!(ops(line), [], "{line}");
         }
     }
 
