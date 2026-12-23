@@ -212,14 +212,33 @@ const FLAGS: &[&str] = &[
 
 struct Database {
     map: PathMap,
+    /// `local_key` of each external path with a copy, and where the copy is.
+    copied: BTreeMap<String, String>,
     original: Original,
     dir: PathBuf,
     files: BTreeMap<String, Vec<u8>>,
 }
 impl Database {
+    fn copy_of(&self, path: &Path) -> Result<Option<&String>> {
+        if self.copied.is_empty() {
+            return Ok(None);
+        }
+        let find = |p: &Path| self.copied.get(&crate::p4::local_key(&p.to_string_lossy()));
+        Ok(match find(path) {
+            None => find(&real_path(path)?),
+            copy => copy,
+        })
+    }
     fn path(&self, base: &Path, flag: &str, raw: &str) -> Result<String> {
-        let mapped = self.map.apply_path(&resolve(base, raw));
-        let path = resolve(base, &mapped.to_string_lossy());
+        let source = resolve(base, raw);
+        let mapped = self.map.apply_path(&source);
+        let path = if mapped == source
+            && let Some(copy) = self.copy_of(&source)?
+        {
+            copy.into()
+        } else {
+            resolve(base, &mapped.to_string_lossy())
+        };
         self.original.check(flag, &path)?;
         Ok(path.to_string_lossy().into_owned())
     }
@@ -315,12 +334,6 @@ impl Database {
 
 fn mapped(config: &ConfigV2, paths: &RemapPaths) -> Result<Database> {
     let input = std::path::absolute(&paths.input)?;
-    ensure!(
-        input.symlink_metadata()?.is_file(),
-        "expected regular CDB {}",
-        input.display()
-    );
-    let mut entries: Vec<Entry> = serde_json::from_slice(&fs::read(&input)?)?;
     let slot = paths
         .workspace
         .parent()
@@ -338,8 +351,24 @@ fn mapped(config: &ConfigV2, paths: &RemapPaths) -> Result<Database> {
                 .replace("{cdb_out}", &input.to_string_lossy())
         })
         .collect();
+    database(PathMap::parse(&specs)?, BTreeMap::new(), paths)
+}
+
+fn database(
+    map: PathMap,
+    copied: BTreeMap<String, String>,
+    paths: &RemapPaths,
+) -> Result<Database> {
+    let input = std::path::absolute(&paths.input)?;
+    ensure!(
+        input.symlink_metadata()?.is_file(),
+        "expected regular CDB {}",
+        input.display()
+    );
+    let mut entries: Vec<Entry> = serde_json::from_slice(&fs::read(&input)?)?;
     let mut db = Database {
-        map: PathMap::parse(&specs)?,
+        map,
+        copied,
         original: Original::new(paths)?,
         dir: std::path::absolute(&paths.cdb_dir)?,
         files: BTreeMap::new(),
@@ -355,17 +384,40 @@ fn mapped(config: &ConfigV2, paths: &RemapPaths) -> Result<Database> {
     Ok(db)
 }
 
-pub(crate) fn mapped_digest(config: &ConfigV2, paths: &RemapPaths) -> Result<String> {
+fn digest(db: &Database) -> String {
     let mut hash = Sha256::new();
-    for data in mapped(config, paths)?.files.values() {
+    for data in db.files.values() {
         hash.update(data);
     }
-    Ok(hex(&hash.finalize()))
+    hex(&hash.finalize())
+}
+
+pub(crate) fn mapped_digest(config: &ConfigV2, paths: &RemapPaths) -> Result<String> {
+    Ok(digest(&mapped(config, paths)?))
 }
 
 /// Return the digest of the remapped database and response files.
 pub fn remap(config: &ConfigV2, paths: &RemapPaths) -> Result<String> {
-    let db = mapped(config, paths)?;
+    write_database(mapped(config, paths)?, paths)
+}
+
+/// `remap` with the given `roots` in place of `cpp.path_map`. A path that no root maps goes to its
+/// copy in `copied`, keyed by `local_key`. Without `write` only the digest is computed.
+pub fn remap_with_extra_roots(
+    paths: &RemapPaths,
+    roots: &PathMap,
+    copied: &BTreeMap<String, String>,
+    write: bool,
+) -> Result<String> {
+    let db = database(roots.clone(), copied.clone(), paths)?;
+    if write {
+        write_database(db, paths)
+    } else {
+        Ok(digest(&db))
+    }
+}
+
+fn write_database(db: Database, paths: &RemapPaths) -> Result<String> {
     let mut hash = Sha256::new();
     let source = paths.input.canonicalize()?;
     for (name, data) in db.files {
@@ -423,8 +475,7 @@ pub fn check_generated(paths: &RemapPaths, headers: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// The coverage of a complete C/C++ `build --report` of `base`. Shard and pch-warm reports fail.
-pub fn load_full_report(path: &Path, base: &atlas_model::Atlas) -> Result<Coverage> {
+fn read_full_report(path: &Path, base: &atlas_model::Atlas) -> Result<Coverage> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Full {
@@ -449,7 +500,13 @@ pub fn load_full_report(path: &Path, base: &atlas_model::Atlas) -> Result<Covera
         "{}: not the report of a complete C/C++ build",
         shown()
     );
-    let mut covered: Vec<_> = units.iter().map(|u| &u.unit).collect();
+    Ok(r.coverage)
+}
+
+/// The coverage of a complete C/C++ `build --report` of `base`. Shard and pch-warm reports fail.
+pub fn load_full_report(path: &Path, base: &atlas_model::Atlas) -> Result<Coverage> {
+    let coverage = read_full_report(path, base)?;
+    let mut covered: Vec<_> = coverage.unit_coverage.iter().map(|u| &u.unit).collect();
     let mut expected: Vec<_> = (base.compile_config.iter())
         .flat_map(|c| &c.units)
         .collect();
@@ -457,10 +514,176 @@ pub fn load_full_report(path: &Path, base: &atlas_model::Atlas) -> Result<Covera
     expected.sort();
     ensure!(
         covered == expected,
-        "{}: unitCoverage differs from the atlas's compileConfig.units",
-        shown()
+        "build report {}: unitCoverage differs from the atlas's compileConfig.units",
+        path.display()
     );
-    Ok(r.coverage)
+    Ok(coverage)
+}
+
+/// `load_full_report` for an atlas that may predate `compileConfig.units`. Also returns the report's
+/// units, one per configuration, for the caller to compare and store.
+#[allow(dead_code)] // Wave 2 calls it when it adopts a 0.5.3 atlas.
+pub fn load_full_report_legacy(
+    path: &Path,
+    base: &atlas_model::Atlas,
+) -> Result<(Coverage, Vec<String>)> {
+    let recorded = (base.compile_config.as_ref()).is_some_and(|c| !c.units.is_empty());
+    let coverage = if recorded {
+        load_full_report(path, base)?
+    } else {
+        read_full_report(path, base)?
+    };
+    let units = coverage.unit_coverage.iter();
+    let units = units.map(|u| u.unit.clone()).collect();
+    Ok((coverage, units))
+}
+
+fn is_header(file: &str) -> bool {
+    let ext = Path::new(file)
+        .extension()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        ext.to_str(),
+        Some("h" | "hh" | "hpp" | "hxx" | "inl" | "inc" | "ipp" | "tpp" | "cuh")
+    )
+}
+
+/// Why a candidate's coverage is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Wave 2 switches the callers of check_coverage.
+pub enum CoverageError {
+    /// A TU got worse, or a changed one failed. Indexing again cannot help.
+    Regression(String),
+    /// The candidate's index lacks a TU that the change affects.
+    Incomplete(String),
+}
+impl std::fmt::Display for CoverageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Regression(s) => write!(f, "coverage regression: {s}"),
+            Self::Incomplete(s) => write!(f, "incomplete coverage: {s}"),
+        }
+    }
+}
+impl std::error::Error for CoverageError {}
+
+/// How many configurations of each TU have a status. A file can be compiled more than once.
+#[derive(Default)]
+struct StatusCounts<'a> {
+    total: BTreeMap<&'a str, usize>,
+    ok: BTreeMap<&'a str, usize>,
+    error: BTreeMap<&'a str, usize>,
+    failed: BTreeMap<&'a str, usize>,
+}
+fn count(counts: &BTreeMap<&str, usize>, unit: &str) -> usize {
+    counts.get(unit).copied().unwrap_or(0)
+}
+impl<'a> StatusCounts<'a> {
+    fn new(coverage: &'a Coverage) -> Self {
+        let mut c = Self::default();
+        for u in &coverage.unit_coverage {
+            let unit = u.unit.as_str();
+            *c.total.entry(unit).or_default() += 1;
+            let status = match u.status.as_str() {
+                "ok" => &mut c.ok,
+                "error" => &mut c.error,
+                "failed" => &mut c.failed,
+                _ => continue,
+            };
+            *status.entry(unit).or_default() += 1;
+        }
+        // A failure can be in either list or both.
+        let mut listed = BTreeMap::<&str, usize>::new();
+        for line in &coverage.failed_units {
+            let unit = line
+                .split_once(": ")
+                .map_or(line.as_str(), |(unit, _)| unit);
+            *listed.entry(unit).or_default() += 1;
+        }
+        for (unit, n) in listed {
+            let failed = c.failed.entry(unit).or_default();
+            *failed = n.max(*failed);
+        }
+        c
+    }
+    fn bad(&self, unit: &str) -> usize {
+        count(&self.error, unit) + count(&self.failed, unit)
+    }
+}
+
+/// Accepts the errors and failures that both `s0` and `parent` have, unless the change affects the
+/// failed TU. A regression is reported before a gap.
+#[allow(dead_code)] // Wave 2 switches the callers of check_coverage.
+pub fn check_coverage_v2(
+    s0: &Coverage,
+    parent: &Coverage,
+    candidate: &Coverage,
+    changed_files: &[String],
+) -> std::result::Result<(), CoverageError> {
+    let [first, before, now] = [s0, parent, candidate].map(StatusCounts::new);
+    let allowed_failed = |u: &str| count(&first.failed, u).min(count(&before.failed, u));
+    let allowed_bad = |u: &str| first.bad(u).min(before.bad(u));
+
+    let changed: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
+    let mut affected = BTreeSet::new();
+    let mut included = BTreeSet::new();
+    for u in parent.unit_coverage.iter().chain(&candidate.unit_coverage) {
+        if changed.contains(u.unit.as_str()) {
+            affected.insert(u.unit.as_str());
+        }
+        for h in u.includes.iter().filter(|h| changed.contains(h.as_str())) {
+            affected.insert(&u.unit);
+            included.insert(h.as_str());
+        }
+    }
+    let mut unmapped = vec![];
+    for file in changed {
+        if !is_header(file) {
+            affected.insert(file);
+        } else if !included.contains(file) && !affected.contains(file) {
+            unmapped.push(file);
+        }
+    }
+    let expected: BTreeMap<&str, usize> = (affected.into_iter())
+        .map(|u| (u, count(&before.total, u).max(count(&now.total, u)).max(1)))
+        .collect();
+
+    let mut worse = vec![];
+    for (&u, &failed) in &now.failed {
+        if failed > allowed_failed(u) {
+            worse.push(format!("new failed TU {u}"));
+        } else if failed > 0 && expected.contains_key(u) {
+            worse.push(format!("changed TU {u} failed"));
+        }
+    }
+    for (&u, &errors) in &now.error {
+        // A failure that is allowed uses up its share of the allowed bad configurations.
+        let matched = count(&now.failed, u).min(allowed_failed(u));
+        if errors > allowed_bad(u).saturating_sub(matched) {
+            worse.push(format!("new errors in TU {u}"));
+        }
+    }
+    if !worse.is_empty() {
+        return Err(CoverageError::Regression(worse.join(", ")));
+    }
+
+    let mut gaps: Vec<_> = (unmapped.iter())
+        .map(|h| format!("no affected TU for header {h}"))
+        .collect();
+    for (u, want) in expected {
+        let valid = count(&now.ok, u) + count(&now.error, u).min(allowed_bad(u));
+        if candidate.skipped_unit_files.iter().any(|s| s == u) {
+            gaps.push(format!("skipped TU {u}"));
+        } else if valid < want {
+            gaps.push(format!("TU {u} has {valid} of {want} configurations"));
+        }
+    }
+    if gaps.is_empty() {
+        Ok(())
+    } else {
+        Err(CoverageError::Incomplete(gaps.join(", ")))
+    }
 }
 
 pub fn check_coverage(
@@ -486,14 +709,7 @@ pub fn check_coverage(
         }
     }
     for file in changed {
-        let ext = Path::new(file)
-            .extension()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(
-            ext.to_str(),
-            Some("h" | "hh" | "hpp" | "hxx" | "inl" | "inc" | "ipp" | "tpp" | "cuh")
-        ) {
+        if is_header(file) {
             ensure!(
                 included.contains(file) || expected.contains(file),
                 "no affected TU for header {file}"
@@ -664,6 +880,141 @@ mod tests {
         }
         let id = CandidateIdentity::compute("a", "b", "c", "", "");
         assert_eq!(id.candidate_id, "cand:ba7816bf8f01cfea");
+    }
+
+    fn statuses(units: &[(&str, &str)]) -> Coverage {
+        let unit = |(unit, status): &(&str, &str)| UnitCoverage {
+            unit: (*unit).into(),
+            includes: vec!["api.h".into()],
+            status: (*status).into(),
+        };
+        Coverage {
+            unit_coverage: units.iter().map(unit).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn coverage_counts_new_failures_and_errors_per_configuration() {
+        let of = |list: &[&str]| statuses(&list.iter().map(|s| ("a.cc", *s)).collect::<Vec<_>>());
+        let changed = ["other.cc".to_string()];
+        for (before, after, regressed) in [
+            (&["failed", "ok"][..], &["failed", "error"][..], true),
+            (
+                &["failed", "error", "ok"],
+                &["failed", "error", "error"],
+                true,
+            ),
+            (&["failed"], &["error"], false),
+            (&["error"], &["failed"], true),
+            (&["ok"], &["error"], true),
+            (&["failed", "error"], &["failed", "error"], false),
+            (&["error", "error"], &["ok", "error"], false),
+        ] {
+            let mut next = of(after);
+            next.unit_coverage
+                .extend(statuses(&[("other.cc", "ok")]).unit_coverage);
+            let got = check_coverage_v2(&of(before), &of(before), &next, &changed);
+            assert_eq!(got.is_err(), regressed, "{before:?} {after:?} {got:?}");
+            assert!(!matches!(got, Err(CoverageError::Incomplete(_))));
+            // The parent got better than S0, so S0's failures are no excuse any more.
+            let ok = of(&vec!["ok"; before.len()]);
+            let got = check_coverage_v2(&of(before), &ok, &next, &changed);
+            assert_eq!(got.is_err(), after.iter().any(|s| *s != "ok"));
+        }
+        // A failure in both lists counts once, one that only failedUnits has counts too.
+        let mut both = of(&["failed", "ok"]);
+        both.failed_units.push("a.cc: no such file: x".into());
+        assert_eq!(StatusCounts::new(&both).failed["a.cc"], 1);
+        both.failed_units.push("a.cc: crashed".into());
+        assert_eq!(StatusCounts::new(&both).failed["a.cc"], 2);
+        let mut next = of(&["failed", "ok"]);
+        next.failed_units.push("b.cc: crashed".into());
+        let got = check_coverage_v2(&of(&["failed", "ok"]), &of(&["failed", "ok"]), &next, &[]);
+        assert!(matches!(got, Err(CoverageError::Regression(s)) if s.contains("b.cc")));
+    }
+
+    #[test]
+    fn affected_units_need_every_configuration_and_regressions_come_first() {
+        let check = |parent: &Coverage, next: &Coverage, file: &str| {
+            check_coverage_v2(parent, parent, next, &[file.into()])
+        };
+        let incomplete = |r| matches!(r, Err(CoverageError::Incomplete(_)));
+        let regression = |r| matches!(r, Err(CoverageError::Regression(_)));
+        let two = statuses(&[("a.cc", "ok"), ("a.cc", "ok"), ("b.cc", "ok")]);
+        assert_eq!(check(&two, &two, "api.h"), Ok(()));
+        assert_eq!(check(&two, &two, "a.cc"), Ok(()));
+        for status in ["skipped", "someday"] {
+            let next = statuses(&[("a.cc", "ok"), ("a.cc", status), ("b.cc", "ok")]);
+            assert!(incomplete(check(&two, &next, "api.h")));
+            assert_eq!(check(&two, &next, "b.cc"), Ok(()));
+        }
+        assert!(incomplete(check(
+            &two,
+            &statuses(&[("b.cc", "ok")]),
+            "a.cc"
+        )));
+        assert!(incomplete(check(&two, &two, "new.cc")));
+        assert!(incomplete(check(&two, &two, "unused.h")));
+        let mut skipped = statuses(&[("a.cc", "ok"), ("a.cc", "ok"), ("b.cc", "ok")]);
+        skipped.skipped_unit_files.push("a.cc".into());
+        assert!(incomplete(check(&two, &skipped, "a.cc")));
+
+        // An old error stays valid when its TU changes, an old failure does not.
+        let error = statuses(&[("a.cc", "error")]);
+        assert_eq!(check(&error, &error, "a.cc"), Ok(()));
+        let failed = statuses(&[("a.cc", "failed"), ("b.cc", "ok")]);
+        assert_eq!(check(&failed, &failed, "b.cc"), Ok(()));
+        assert!(regression(check(&failed, &failed, "a.cc")));
+        let both = statuses(&[("a.cc", "ok"), ("b.cc", "error")]);
+        assert!(regression(check(&two, &both, "a.cc")));
+    }
+
+    #[test]
+    fn legacy_report_supplies_the_units() -> Result<()> {
+        let p = fixture("legacy")?;
+        let mut base = crate::fixture::atlas(&[("f", 1, "int f;")], &[], &[], &[]);
+        let mut report = json!({"lang": "cpp", "targetsFrom": "cdb.json", "translationUnits": 2,
+            "functions": 1, "unitCoverage": [{"unit": "a.cc", "includes": [], "status": "ok"},
+                {"unit": "a.cc", "includes": [], "status": "error"}]});
+        fs::write(&p.input, report.to_string())?;
+        assert!(load_full_report(&p.input, &base).is_err());
+        let (coverage, units) = load_full_report_legacy(&p.input, &base)?;
+        assert_eq!(units, ["a.cc", "a.cc"]);
+        assert_eq!(coverage.unit_coverage.len(), 2);
+        base.compile_config = Some(serde_json::from_value(json!({"units": ["b.cc"]}))?);
+        assert!(load_full_report_legacy(&p.input, &base).is_err());
+        base.compile_config = None;
+        report["translationUnits"] = json!(3);
+        fs::write(&p.input, report.to_string())?;
+        assert!(load_full_report_legacy(&p.input, &base).is_err());
+        fs::remove_dir_all(p.input.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn copies_stand_in_for_external_paths_only() -> Result<()> {
+        let p = fixture("copies")?;
+        let ext = p.input.parent().unwrap().join("ext");
+        let word = |dir: &str| format!("-I{}", ext.join(dir).display());
+        let entry = json!([{"directory": p.original_root, "file": "a.cc",
+            "arguments": ["cc", word("inc"), word("other")]}]);
+        fs::write(&p.input, entry.to_string())?;
+        let from = crate::p4::slash(&p.original_root.to_string_lossy());
+        let roots = PathMap::parse(&[format!("{from}=/prepared")])?;
+        let key = crate::p4::local_key(&ext.join("inc").to_string_lossy());
+        let copied = BTreeMap::from([(key, "/prepared/ext/inc".to_string())]);
+        let digest = remap_with_extra_roots(&p, &roots, &copied, false)?;
+        assert!(!p.cdb_dir.exists());
+        assert_eq!(remap_with_extra_roots(&p, &roots, &copied, true)?, digest);
+        let db: Vec<Entry> =
+            serde_json::from_slice(&fs::read(p.cdb_dir.join("compile_commands.json"))?)?;
+        let args = db[0].arguments.as_ref().unwrap();
+        assert_eq!(Path::new(&db[0].file), Path::new("/prepared/a.cc"));
+        assert_eq!(Path::new(&args[1][2..]), Path::new("/prepared/ext/inc"));
+        assert_eq!(Path::new(&args[2][2..]), ext.join("other"));
+        fs::remove_dir_all(p.input.parent().unwrap())?;
+        Ok(())
     }
 
     #[test]
