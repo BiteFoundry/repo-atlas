@@ -1,7 +1,7 @@
 //! `repo-atlas diff-data`: two atlas files, or one and a delta over it, compared as call graphs
 //! (atlas-engine's `graph_diff`).
 
-use crate::{Failure, Format, read_graph_records};
+use crate::{Failure, Format, read_graph_base};
 use anyhow::{Context, bail};
 use atlas_engine::{AtlasDelta, DeltaApplyOutcome, GraphDiffOptions, apply_delta, compare_graphs};
 use atlas_model::{Atlas, CallGraph};
@@ -115,13 +115,7 @@ pub(crate) fn run(
     };
     let (base, head) = match delta {
         Some(delta) => {
-            let base = if base.metadata().is_ok_and(|m| m.is_file())
-                && atlas_model::binary::is_abin(base)
-            {
-                ManuallyDrop::new(crate::read_checked(base)?)
-            } else {
-                ManuallyDrop::new(read_graph_records(base)?)
-            };
+            let base = ManuallyDrop::new(read_graph_base(base)?);
             let head = ManuallyDrop::new(apply(&base, delta)?);
             (CallGraph::of(&base), CallGraph::of(&head))
         }

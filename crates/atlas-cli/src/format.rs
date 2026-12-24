@@ -52,28 +52,64 @@ fn parse_atlas(path: &Path, text: &str) -> anyhow::Result<Atlas> {
         .with_context(|| format!("{} 데이터 읽기 실패", path.display()))
 }
 
-/// A file-to-file graph diff compares hashes and never consults the test index, so the bodies
-/// and the tests are only checked. What this reader refuses goes through [`parse_atlas`], which
-/// takes duplicate fields and says what is wrong with the rest.
-pub(crate) fn read_graph_records(path: &Path) -> anyhow::Result<Atlas> {
-    let text = read_json_text(path)?;
-    Atlas::graph_from_json(&text).or_else(|_| parse_atlas(path, &text))
+/// Reads up to `buf.len()` bytes from `file`, retrying `Interrupted`.
+fn read_prefix(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
-/// The graph in `path`. A file is decoded while it is read, so its text is never in memory as a
-/// whole. What that refuses, and a pipe, which can be read only once, is read as text first. An
-/// `ABIN` file is checked as any other file of records is, and a regular JSON file reuses its
-/// validated `ABIN` cache when present and matching.
+/// Reads the remainder of `file` after `prefix` as UTF-8 text.
+fn read_rest_utf8(path: &Path, file: &mut File, prefix: &[u8]) -> anyhow::Result<String> {
+    let unread = || format!("{} 읽기 실패", path.display());
+    let mut bytes = prefix.to_vec();
+    file.read_to_end(&mut bytes).with_context(unread)?;
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        .with_context(unread)
+}
+
+/// A file-to-file graph diff compares hashes and never consults the test index, so the bodies
+/// and the tests are only checked. What this reader refuses goes through [`parse_atlas`], which
+/// takes duplicate fields and says what is wrong with the rest. Opens `path` once so single-read
+/// pipes (including Windows named pipes) are never reopened; explicit `.abin` inputs are validated
+/// via [`read_checked`].
+pub(crate) fn read_graph_base(path: &Path) -> Result<Atlas, Failure> {
+    let unread = || format!("{} 읽기 실패", path.display());
+    let mut file = File::open(path).with_context(unread)?;
+    let mut head = [0u8; 6];
+    let n = read_prefix(&mut file, &mut head).with_context(unread)?;
+    if n == head.len() && &head == binary::MAGIC {
+        drop(file);
+        return read_checked(path);
+    }
+    let text = read_rest_utf8(path, &mut file, &head[..n])?;
+    let atlas = Atlas::graph_from_json(&text).or_else(|_| parse_atlas(path, &text))?;
+    Ok(atlas)
+}
+
+/// The graph in `path`. Opens `path` once so pipes (including Windows named pipes) are never
+/// reopened. Seekable regular files reuse a validated `ABIN` cache when present, else stream via
+/// [`CallGraph::read`]; explicit `ABIN` files are validated as any other record file.
 pub(crate) fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
-    let len = file_len(path);
-    if len.is_some() && binary::is_abin(path) {
+    let unread = || format!("{} 읽기 실패", path.display());
+    let mut file = File::open(path).with_context(unread)?;
+    let mut head = [0u8; 6];
+    let n = read_prefix(&mut file, &mut head).with_context(unread)?;
+    if n == head.len() && &head == binary::MAGIC {
+        drop(file);
         let atlas = load_validated_result(path, ReadSections::GRAPH, false)?;
         let atlas = atlas.map_err(|r| data_error(&r).context(path.display().to_string()))?;
         return Ok(CallGraph::of(&atlas));
     }
-    if let Some(len) = len
-        && let Ok(mut file) = std::fs::File::open(path)
-    {
+    if file.rewind().is_ok() {
         if let Some(kept) = binary::cache_path(path)
             && kept.is_file()
             && let Ok(source) = Source::of(&mut file, env!("CARGO_PKG_VERSION"))
@@ -81,11 +117,19 @@ pub(crate) fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
         {
             return Ok(CallGraph::of(&atlas));
         }
-        if let Some(graph) = CallGraph::read(&mut file, len) {
+        if let Some(len) = file_len(path)
+            && let Some(graph) = CallGraph::read(&mut file, len)
+        {
             return Ok(graph);
         }
+        file.rewind().with_context(unread)?;
+        let text = read_rest_utf8(path, &mut file, &[])?;
+        let atlas = Atlas::graph_from_json(&text).or_else(|_| parse_atlas(path, &text))?;
+        return Ok(CallGraph::of(&atlas));
     }
-    Ok(CallGraph::of(&read_graph_records(path)?))
+    let text = read_rest_utf8(path, &mut file, &head[..n])?;
+    let atlas = Atlas::graph_from_json(&text).or_else(|_| parse_atlas(path, &text))?;
+    Ok(CallGraph::of(&atlas))
 }
 
 /// The size of a regular file.

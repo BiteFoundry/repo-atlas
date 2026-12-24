@@ -35,23 +35,41 @@ pub(crate) struct UnitCost {
 /// Dedicated checkout-root placeholder distinct from real relative paths like `./inc`.
 const ROOT_TOKEN: &str = "<ROOT>";
 
-/// Compiler option prefixes that may directly precede a path argument without a space or `=`.
+/// Compiler option prefixes that may directly precede a path argument without a space or `=`,
+/// aligned with `history::PATH_OPTS` plus framework/dependency/response-file prefixes.
 const PATH_PREFIXES: &[&str] = &[
-    "-I",
+    "-isystem-after",
     "-isystem",
     "-iquote",
     "-idirafter",
-    "-imacros",
-    "-include",
-    "-F",
-    "-iframework",
+    "--sysroot",
+    "-resource-dir",
     "-isysroot",
-    "-L",
-    "-B",
-    "/I",
-    "/FI",
+    "-ivfsoverlay",
+    "-include-pch",
+    "-include",
+    "-imacros",
+    "-iframework",
+    "-imsvc",
     "/imsvc",
     "/external:I",
+    "-I",
+    "/I",
+    "-F",
+    "/FI",
+    "-FI",
+    "-B",
+    "-L",
+    "-o",
+    "-MF",
+    "-MT",
+    "-MQ",
+    "/Fo",
+    "/Fd",
+    "/Fe",
+    "/Fi",
+    "/Fp",
+    "@",
 ];
 
 /// Replaces checkout root `root` in normalized path/flag string `s` ONLY when `root` starts the
@@ -392,10 +410,36 @@ mod tests {
             "-I/repo/inc must not collide with -I./inc"
         );
         // A relative path whose segment matches the root name (`/src` vs `-I../src/include`)
-        // must stay identical across checkouts.
+        // must stay identical across checkouts, while attached path options like `-o/src/out/a.o`,
+        // `-MF/src/out/a.d`, and `-isystem-after/src/sys` normalize consistently across checkouts.
         let rel_src_a = unit("/src", "a.cpp", &["clang++", "-I../src/include"]);
         let rel_src_b = unit("/work/b", "a.cpp", &["clang++", "-I../src/include"]);
         assert_eq!(key(&rel_src_a), key(&rel_src_b));
+        let attached_a = unit(
+            "/src",
+            "a.cpp",
+            &[
+                "clang++",
+                "-c",
+                "a.cpp",
+                "-o/src/out/a.o",
+                "-MF/src/out/a.d",
+                "-isystem-after/src/sys",
+            ],
+        );
+        let attached_b = unit(
+            "/work/b",
+            "a.cpp",
+            &[
+                "clang++",
+                "-c",
+                "a.cpp",
+                "-o/work/b/out/a.o",
+                "-MF/work/b/out/a.d",
+                "-isystem-after/work/b/sys",
+            ],
+        );
+        assert_eq!(key(&attached_a), key(&attached_b));
         assert_ne!(key(&here), key(&release));
     }
 
