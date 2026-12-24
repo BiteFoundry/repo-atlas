@@ -2,6 +2,41 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.6.1 (2026-12-24)
+
+`v0.6.0` 전수 도그푸딩·버그 헌팅 및 독립 Codex 검수에서 확정된 **24건(`MUST FIX` High 8건 + Medium 16건)**과 최종 diff 검수 보강 사항을 일괄 수정한 안정화·보안·정확도 패치 릴리스. 신규 외부 크레이트 없이 `#![forbid(unsafe_code)]`와 기존 스키마 호환성을 그대로 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` **유지**
+- **파싱 캐시**: `repo-atlas-cpp-cache/28`으로 판 올림(`.r28` / `AC28`). `VariantMeta`와 영구 PCH `Manifest`에 상위 우선순위 헤더 섀도잉 감시 경로(`shadow_paths`)를 저장해 헤더 추가·교체 시 TU 캐시와 영구 PCH 모두 정확히 무효화함(기존 `.r27` 캐시는 자동 무시되고 재생성됨). 기본 캐시 경로(`--cache-dir` 미지정 시)는 사용자 전용 비공개 디렉터리(`$XDG_CACHE_HOME/repo-atlas/cpp-cache` → `$HOME/.cache/repo-atlas/cpp-cache`, Unix `0700`) 아래에 배치해 형제 PCH 저장소(`cpp-cache-pch`)까지 함께 보호함
+- **묶은 형식(`packed`)**: 판 **4 유지**(`viewer/src/app/graph.ts` 수정 및 `atlas-engine` 변경에 맞춰 `viewer/dist/{app.js,atlas.wasm}` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.6.1`**로 동기화
+
+### 주요 변경 사항
+
+- **C/C++ 캐시·PCH 정확도 및 히스토리 재매핑 강화 (`crates/atlas-cpp/src/{cache,history,parse/*,compdb/*,pch/*}.rs`)**:
+  - 캐시 항목과 영구 PCH 임시 파일을 `OpenOptions::create_new(true)`로 독점 생성해 병렬 워커 간 충돌 시 타 워커 파일 절단·삭제를 차단하고, `--cache-dir` 미지정 시 `Cache::open_default()`로 비공개 부모 디렉터리(`0700`) 아래에 캐시와 PCH를 함께 배치
+  - `--fast-pch`가 Clang 우선순위(`-iquote` → `-I` → `CPATH` → 명시적 `-isystem` → `C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH` → `-isystem-after`/`-idirafter`, 상대 환경 경로는 프로세스 cwd 기준 통일)와 `__*` 매크로를 인식하고, 순서가 앞선 미해석 `#include` 뒤에서 개방 매크로를 테스트하는 헤더를 클러스터에서 제외하며 `-D`/`-U` 순서를 보존
+  - TU 캐시(`AC28`)와 영구 PCH 매니페스트에 `shadow_paths`를 기록해 상위 검색 루트·기본 시스템 헤더 경로·계산 `#include` 위치에 새 헤더가 추가되면 즉시 무효화하고, 외부 `--include-root` 파일의 `exclude` 변경도 `excluded_deps`에 반영
+  - `history` CDB 재매핑의 비경계 부분문자열 치환을 제거해 인자·`=path` 옵션·`command` 문자열·내부/외부 심볼릭 링크를 최장 접두어 경계 기준으로 안전하게 매핑하고, Git 추적 디렉터리(`git ls-files -z`)가 아닌 실제 미추적 빌드 폴더만 보존. `-isystem-after`와 `-object-file-name=` 파싱 정렬
+- **`atlas-harness` 샌드박스·`prepare`/`plan`·게이트 강화 (`crates/atlas-harness/src/{prepare,workspace,sandbox,cdb_remap,gate}.rs`, `crates/atlas-common/src/cdb_path.rs`)**:
+  - `prepare`와 `plan`이 상대 `state_root`를 정규화(`config::normalized`)해 다른 작업 디렉터리에서도 생성된 설정의 `plan --full --check-execution`이 정상 통과하도록 수정
+  - 명시적 `--corpus`가 원본 저장소·`prepared_dir` 루트·`state_root`/`runs`/`private`·`$HOME`·P4 자격증명 파일(`.p4tickets`/`.P4TICKETS` 등)과 겹치면 차단하고 `prepared` 하위 정상 디렉터리는 허용
+  - `@response` 파일(중첩 포함) 확장 시 읽기 전 호출 문맥별 허용 루트(정적 CDB vs 생성 CDB 슬롯 경계)를 검증해 원본 작업공간이나 외부 경로 이탈을 차단
+  - `Baseline::Have`의 `plan --full --check-execution`이 슬롯에 실제 복사되는 파일·디렉터리 집합 기준으로 명령과 정적 `cwd`를 검사하고, `cdb_remap`의 `-isystem-after`/`-object-file-name=` 처리 정렬
+  - v1 `--bench-cmd` 숫자 파싱이 음수·선행 소수점(`.5ms`)·지수 표기(`1e3`)를 정확히 읽고, `0 → 0`(`NaN`) 및 비양수/비유한 측정값(hyperfine median·RSS 포함)이 게이트를 통과하지 못하도록 차단
+- **CLI·TUI·MCP·히스토리·스크립트 빌드 하드닝 (`crates/atlas-cli/src/{format,ingest,script_build,cpp_build,update,mcp/tools/*}.rs`, `crates/atlas-common/src/history.rs`)**:
+  - TUI `o` HTML 열기를 Windows에서 `cmd /C start` 대신 `explorer.exe` 직접 실행(`CreateProcessW`)으로 전환하고, 사용자 전용 비공개 디렉터리(`0700`) 아래 고정 파일명(`0600`, `create_new`, 심볼릭 링크·권한 검증, 이전 세션 정리)으로 기록해 셸 메타문자 주입과 공유 임시 디렉터리 노출을 차단
+  - MCP 페이지네이션 도구 8종의 `limit: 0`을 `InvalidParams`로 거부하고 JSON 스키마를 `"minimum": 1`로 일치시킴
+  - Git `--numstat` C-인용 경로(`\303\251`, 이름 변경 대상 포함)를 `unquote_git_path`로 공통 복원, `ingest-profile`에서 `--out`이 `<atlas>`나 `--input` 원본을 덮어쓰는 경우 종료 코드 2로 차단
+  - `script_build.rs`(Tcl·TS/JS·Go·Python)에서 `atlas.toml`의 `[[commands]]`·`[policy]`·`[[couplings]]`·`[ui]`가 일관되게 반영되도록 연결
+- **다중 언어 추출기·엔진·뷰어·데스크톱 수정 (`crates/atlas-{extract,go,ts,py,engine,tui}`, `viewer/`, `desktop/`)**:
+  - Rust 추출기의 비ASCII UTF-8 문자 경계 슬라이싱 패닉 제거, `--features dep/feat` 선택적 워크스페이스 의존성 및 `[repo].version` 반영; Go 추출기의 파일·디렉터리·`go.mod` 읽기 오류 결정적 경고 출력; TS/JS 동명 stem 및 Python `foo.py`/`foo/__init__.py` 모듈 충돌 분리
+  - `atlas-engine` diff에서 엣지 `kind` 변경 감지, `graph_diff` 호출 지점(`sites`) 메타데이터 변경 감지, `delta`의 Base-only 테스트 동기화 및 평탄화 시 `since` 정리; TUI에서 커맨드가 0개인 커밋으로 이동 시 패닉 대신 상태줄 안내 표시
+  - 뷰어 SVG 맵·미니맵 `data-id` 속성 이스케이프(`esc()`), 데스크톱 앱 `POST /open-path` 라우트 및 입력창 제거와 모든 자체 응답에 `Content-Security-Policy` 헤더 직접 부착
+
 ## v0.6.0 (2026-12-23)
 
 대규모 상용 C/C++ Perforce Sparse Client 프로젝트(5,500+ TU, 2,400+ 외부 심볼릭 링크) 실사용 평가에서 확인된 P0 블로커 3건(샌드박스 `/etc/alternatives` 절대 심볼릭 링크 불일치 및 실행 오류 유실, 기존 오류 vs 신규 오류 품질 게이트, `atlas-harness prepare` Prepared Workspace 자동화)과 즉효 개선 3건(`--diagnostics-out` 전수 JSONL·보고서 경량화, `repo-atlas migrate`·레거시 `0.5.3` 채택, `triage` `nested_loop` 편중·`Round::agent()` 프로파일 전달 누락)을 일괄 반영한 마이너 릴리스. 신규 외부 크레이트 없이(`toml` `display` 기능만 활성화) `#![forbid(unsafe_code)]`와 `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
