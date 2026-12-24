@@ -5,9 +5,11 @@ use crate::mcp::tools;
 use crate::{Failure, Format};
 use anyhow::{Context, anyhow};
 use atlas_model::Atlas;
+use atlas_model::binary::ReadSections;
 use atlas_model::schema::EdgeKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -299,10 +301,14 @@ fn delta_checks(a: &GateArgs, atlas: &Atlas, prev: &Atlas, checks: &mut Vec<Valu
     }
 }
 
-fn anchor_check(view: &atlas_engine::View<'_>, spec: &str) -> anyhow::Result<Value> {
+fn anchor_check<'a>(
+    names: &OnceCell<tools::NameIndex<'a>>,
+    view: &atlas_engine::View<'a>,
+    spec: &str,
+) -> anyhow::Result<Value> {
     // the id of the one function a target names; several functions of one name are a
     // mistake in the option, not in the data
-    let find = |target: &str| match tools::resolve(view, target) {
+    let find = |target: &str| match tools::resolve(names, view, target) {
         Ok(f) => Ok(f.map(|(id, _)| id)),
         Err(e) => Err(anyhow!("--anchor {spec}: {e}")),
     };
@@ -340,9 +346,16 @@ fn anchor_check(view: &atlas_engine::View<'_>, spec: &str) -> anyhow::Result<Val
 }
 
 pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
-    let atlas = crate::read_checked(&a.atlas)?;
+    // the bodies are for the signatures of an ambiguous --anchor
+    let sections = ReadSections {
+        code: !a.anchor.is_empty(),
+        ..ReadSections::GRAPH
+    };
+    let atlas = crate::read_checked_sections(&a.atlas, sections)?;
     let report = crate::read_json(&a.report)?;
-    let prev = (a.prev.as_deref().map(crate::read_checked)).transpose()?;
+    let prev = (a.prev.as_deref())
+        .map(|prev| crate::read_checked_sections(prev, ReadSections::GRAPH))
+        .transpose()?;
     let mut checks = report_checks(a, &report)?;
     if let Some(path) = &a.prev_report {
         new_unit_checks(a, &report, path, &mut checks)?;
@@ -353,8 +366,9 @@ pub(crate) fn run(a: &GateArgs, stdout: &mut impl Write) -> Result<(), Failure> 
     if !a.anchor.is_empty() {
         let engine = atlas_engine::Engine::new(&atlas).context("policy 정규식")?;
         let view = engine.view(engine.history().len().saturating_sub(1));
+        let names = OnceCell::new();
         for spec in &a.anchor {
-            checks.push(anchor_check(&view, spec)?);
+            checks.push(anchor_check(&names, &view, spec)?);
         }
     }
 

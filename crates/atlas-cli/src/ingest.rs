@@ -10,7 +10,7 @@ use atlas_engine::{
     COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
     METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
 };
-use atlas_model::{Atlas, schema::Function};
+use atlas_model::{Atlas, binary::ReadSections, schema::Function};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -130,7 +130,7 @@ fn coverage_records(
 /// Which atlas functions each test ran, from `llvm-cov export` JSON or the generic JSON: the
 /// `--test id=file` files, and `--input`, a file or a folder of `*.json` files named by test.
 pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Failure> {
-    let atlas = crate::read_checked(&args.atlas)?;
+    let atlas = crate::read_checked_sections(&args.atlas, ReadSections::GRAPH)?;
     let forced = match args.format.as_str() {
         "" | "auto" => None,
         f @ ("json" | "llvm-cov") => Some(f == "llvm-cov"),
@@ -301,7 +301,7 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
         let (out, input) = (args.out.display(), input.display());
         return Err(anyhow!("--out {out}이 입력 {input}과 같음").into());
     }
-    let atlas = crate::read_checked(&args.atlas)?;
+    let atlas = crate::read_checked_sections(&args.atlas, ReadSections::GRAPH)?;
     let ix = AtlasIndex::build(&atlas);
     let strip = &args.strip_prefix;
     let root = args.root.as_deref();
@@ -417,7 +417,7 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
 /// in `OWNERS` files under `--owners-root`, into the metrics sidecar; a `--merge` file keeps its
 /// profile part.
 pub(crate) fn run_ingest_history(args: IngestHistoryArgs) -> Result<String, Failure> {
-    let atlas = crate::read_checked(&args.atlas)?;
+    let atlas = crate::read_checked_sections(&args.atlas, ReadSections::GRAPH)?;
     let mut sidecar = load_metrics(args.merge.as_deref())?;
     let text = read_text(&args.input)?;
     let has = |start: &str| text.lines().any(|l| l.starts_with(start));

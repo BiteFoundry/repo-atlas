@@ -1,8 +1,5 @@
 use super::*;
 
-/// The largest atlas file `atlas_graph_diff` reads.
-const DIFF_FILE_MAX: u64 = 256 << 20;
-
 fn options(args: &Args) -> Result<GraphDiffOptions, ToolCallResult> {
     let renames = match args.get("renames") {
         None => Default::default(),
@@ -27,10 +24,6 @@ fn fail(e: anyhow::Error) -> ToolCallResult {
 fn side_key(path: Option<&str>, name: Option<&str>) -> Result<Option<String>, ToolCallResult> {
     let stamp = |p: &str| {
         let stamp = crate::mcp::file_stamp(Path::new(p)).map_err(fail)?;
-        if stamp.len > DIFF_FILE_MAX {
-            let msg = format!("{p}: {} bytes, 상한 {DIFF_FILE_MAX} bytes", stamp.len);
-            return Err(ToolCallResult::ToolError(msg));
-        }
         Ok(format!("{p} {stamp:?}"))
     };
     // a file by its path and stamp; a snapshot by its name, since loading it again ends the session
@@ -67,14 +60,17 @@ pub(super) fn diff(slots: &[ActiveSlot<'_>], s: &Session<'_>, atlas: &Atlas, arg
     );
     let mut last = s.diff.borrow_mut();
     if last.as_ref().is_none_or(|(k, _)| *k != key) {
-        let read = |p: &str| crate::read_atlas(Path::new(p)).map_err(fail);
-        let (base, head) = (
-            base_path.map(read).transpose()?,
-            head_path.map(read).transpose()?,
-        );
-        let base = (base.as_ref().or(base_slot.map(|b| b.atlas))).expect("one base, checked above");
-        let head = (head.as_ref().or(head_slot.map(|h| h.atlas))).unwrap_or(atlas);
-        *last = Some((key, graph_diff(base, head, &options)));
+        let graph = |path: Option<&str>, loaded: &Atlas| match path {
+            Some(p) => crate::read_graph(Path::new(p)).map_err(fail),
+            None => Ok(CallGraph::of(loaded)),
+        };
+        let base = graph(base_path, base_slot.map_or(atlas, |b| b.atlas))?;
+        let head = graph(head_path, head_slot.map_or(atlas, |h| h.atlas))?;
+        let d = compare_graphs(&base, &head, &options);
+        *last = Some((
+            key,
+            serde_json::to_value(d).expect("a report is plain JSON"),
+        ));
     }
     let d = &last.as_ref().expect("the comparison made above").1;
     diff_page(s, atlas, d, offset, limit)

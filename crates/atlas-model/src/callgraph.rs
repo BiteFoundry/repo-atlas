@@ -329,7 +329,11 @@ impl CallGraph {
     pub fn read(input: &mut dyn std::io::Read, len: usize) -> Option<Self> {
         let _guard = Reading {
             text_len: len,
-            graph_only: true,
+            options: ReadOptions {
+                skip_refs: true,
+                skip_code: true,
+                skip_tests: true,
+            },
         }
         .enter();
         let mut graph = Self::default();

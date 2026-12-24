@@ -10,6 +10,7 @@ use atlas_cpp::parse::Scope;
 use atlas_cpp::vfs::{PathMap, parse_include_roots};
 use atlas_engine::View;
 use atlas_model::Atlas;
+use atlas_model::binary::ReadSections;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
@@ -247,7 +248,7 @@ fn slice(a: &SliceArgs) -> Result<ExitCode, Failure> {
     inputs.extend(a.include_files.iter().cloned());
     output_guard::preflight(Some(&a.out), None, None, &inputs, a.overwrite)?;
 
-    let atlas = crate::read_checked(&a.atlas)?;
+    let atlas = crate::read_checked_sections(&a.atlas, ReadSections::GRAPH)?;
     let engine = atlas_engine::Engine::new(&atlas).context("policy 정규식")?;
     let view = engine.view(engine.history().len().saturating_sub(1));
     let mut wanted = BTreeSet::new();
