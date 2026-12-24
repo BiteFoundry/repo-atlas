@@ -94,7 +94,7 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
     [
         json!({
             "name": "atlas_impact",
-            "description": "What a change to one function touches: its direct and transitive callers (up to depth), the commands and public surfaces (Tcl commands, app variables, messages) that reach it, the tests that cover it, and a risk score with the factors behind it. change is the kind of edit: rename, signature, body, delete or move. Every answer has counts for all sections and risk; section picks the list paged by offset/limit (summary pages direct). A pure virtual or declared-only method expands to its overriders (target.declarationOnly, target.expandedTo). completeness as in atlas_trace; callers are always a lower bound. target as in atlas_trace.",
+            "description": "What a change to one function touches: its direct and transitive callers (up to depth), the commands and public surfaces (Tcl commands, app variables, messages) that reach it, the tests that cover it (zeroTestsReason says why there are none), and a risk score with the factors behind it. change is the kind of edit: rename, signature, body, delete or move. Every answer has counts for all sections and risk; section picks the list paged by offset/limit (summary pages direct). A pure virtual or declared-only method expands to its overriders (target.declarationOnly, target.expandedTo). completeness as in atlas_trace; callers are always a lower bound. target as in atlas_trace.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -111,7 +111,7 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
         }),
         json!({
             "name": "atlas_tests_for",
-            "description": "The tests that reach one function: statically, from the tests' entry functions over the call graph, and from a coverage sidecar when one is loaded (hasCoverageSidecar). Each test has its source (static, coverage or static+coverage); counts has total, static and coverage; tests are paged by offset/limit. A pure virtual or declared-only method expands to its overriders, as in atlas_impact. target as in atlas_trace.",
+            "description": "The tests that reach one function: statically, from the tests' entry functions over the call graph, and from a coverage sidecar when one is loaded (hasCoverageSidecar). Each test has its source (static, coverage, static+coverage, or file_map: it only shares a file, which proves no execution); zeroTestsReason says why there are none; counts has total, static and coverage; tests are paged by offset/limit. A pure virtual or declared-only method expands to its overriders, as in atlas_impact. target as in atlas_trace.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"target": {"type": "string"}, "offset": count, "limit": limit},

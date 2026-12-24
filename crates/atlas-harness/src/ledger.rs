@@ -198,7 +198,6 @@ pub fn v2_retry_feedback(
 }
 
 /// The section of a v2 prompt for an attempt whose slot starts with the edits of `carry`.
-#[allow(dead_code)]
 pub fn v2_cumulative_retry_feedback(
     carry: &CarryOver,
     rows: &[Value],
@@ -519,11 +518,9 @@ mod tests {
             candidate_id: "c".into(),
             arm_index: 0,
             attempt: 2,
-            slot_name: "slot-0".into(),
             frozen_src: "src".into(),
             diff_stat: "1 file +3 -1".into(),
             workloads: mixed.to_vec(),
-            reason: "hidden: secret crash 77.25".into(),
         };
         let kept = v2_cumulative_retry_feedback(&carry, &rows, &roles(), "r", "c");
         for part in [

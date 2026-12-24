@@ -20,6 +20,8 @@ pub mod baseline;
 mod beam;
 pub mod cdb_remap;
 pub mod config;
+// Every caller passes a coverage sidecar or none; only tests still use the variants without.
+#[cfg_attr(not(test), allow(dead_code))]
 mod context;
 mod cost_plan;
 mod cpp;
@@ -38,13 +40,14 @@ mod report;
 pub mod sandbox;
 mod status;
 pub mod test_runner;
+#[cfg_attr(not(test), allow(dead_code))] // as in context
 mod triage;
 pub mod workspace;
 
 use anyhow::Context as _;
 use config::VcsArg;
 
-use atlas_engine::MetricsSidecar;
+use atlas_engine::{CoverageSidecar, MetricsSidecar};
 use atlas_model::Atlas;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -189,6 +192,16 @@ enum Cmd {
         #[arg(long, default_value = "md")]
         format: ReportFormat,
     },
+    /// Show how far a run is, from its files alone. Nothing is written, and holdouts are not named
+    Status {
+        /// Repository (v1) or state folder (v2)
+        path: PathBuf,
+        /// Run to show (default the last one)
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long, value_enum, default_value_t = status::StatusFormat::Text)]
+        format: status::StatusFormat,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
@@ -246,6 +259,15 @@ impl Queue {
         let sidecar = MetricsSidecar::from_json(&text).map_err(anyhow::Error::msg);
         Ok(Some(sidecar.with_context(|| path.display().to_string())?))
     }
+
+    pub fn coverage_sidecar(&self) -> anyhow::Result<Option<CoverageSidecar>> {
+        self.coverage.as_deref().map(load_coverage).transpose()
+    }
+}
+
+pub(crate) fn load_coverage(path: &Path) -> anyhow::Result<CoverageSidecar> {
+    let sidecar = CoverageSidecar::from_json(&read(path)?).map_err(anyhow::Error::msg);
+    sidecar.with_context(|| path.display().to_string())
 }
 
 const DEFAULT_ATLAS_CMD: &str = "repo-atlas build .";
@@ -358,6 +380,9 @@ pub struct RunArgs {
     /// Limit RSI candidates to files under this repository path. Repeatable
     #[arg(long, value_name = "PREFIX", requires = "config")]
     pub include_prefix: Vec<String>,
+    /// Write live progress events to this new file as JSONL. With --resume, the run's own file goes on
+    #[arg(long, value_name = "PATH", requires = "config")]
+    pub progress_jsonl: Option<PathBuf>,
     #[command(flatten)]
     pub queue: Queue,
     /// 에이전트 프리셋. 명령을 조립해 worktree에서 실행하고, claude와 codex에는 이 실행의 atlas를 읽는 repo-atlas MCP 서버를 붙인다
@@ -463,6 +488,10 @@ impl RunArgs {
         self.queue
             .exclude_prefix
             .clone_from(&cfg.target.exclude_prefix);
+        // A path in the configuration is relative to it, one on the command line to the caller.
+        if let (None, Some(file)) = (&self.queue.coverage, &cfg.target.coverage) {
+            self.queue.coverage = Some(path.parent().unwrap_or(path).join(file));
+        }
         self.readonly_prefix.clone_from(&cfg.target.readonly_prefix);
         self.max_attempts = cfg.target.max_attempts;
         self.min_speedup_pct = cfg.gate.min_speedup_pct;
@@ -579,6 +608,8 @@ fn main() -> anyhow::Result<()> {
             // only a brief reads the reference index
             let atlas = read_atlas(&atlas, !brief)?;
             let sidecar = queue.sidecar()?;
+            let coverage = queue.coverage_sidecar()?;
+            let (sidecar, coverage) = (sidecar.as_ref(), coverage.as_ref());
             let mut scope = triage::TriageScope {
                 include_prefix,
                 seeds: seed,
@@ -600,10 +631,13 @@ fn main() -> anyhow::Result<()> {
                     .map(str::to_owned)
                     .collect();
             }
-            match triage::pick_scoped(&atlas, &queue, sidecar.as_ref(), &[], &scope)? {
+            match triage::pick_scoped_with_coverage(&atlas, &queue, sidecar, &[], &scope, coverage)?
+            {
                 triage::TriageOutcome::Complete(mut found) => {
                     if brief {
-                        triage::attach_briefs(&atlas, &mut found, sidecar.as_ref(), None)?;
+                        triage::attach_briefs_with_coverage(
+                            &atlas, &mut found, sidecar, None, coverage,
+                        )?;
                     }
                     if markdown {
                         print!("{}", triage::format_markdown(&found));
@@ -735,6 +769,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Report { path, run, format } => report::show(&path, run.as_deref(), format),
+        Cmd::Status { path, run, format } => status::show(&path, run.as_deref(), format),
     }
 }
 
