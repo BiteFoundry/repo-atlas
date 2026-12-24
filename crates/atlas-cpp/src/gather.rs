@@ -4,6 +4,7 @@ use crate::member_ptr::Fact;
 use crate::merge::{Firsts, extend_unique};
 use crate::parse::{Def, Sites, Tu};
 use crate::report::{CoverageScope, Diagnostics, ERRORS_KEPT};
+use crate::shard_gather::ShardGatherDisk;
 use crate::tcl_bridge::RawWrapper;
 use crate::tests_api::Decl;
 use crate::{BuildReport, Merged, parse};
@@ -213,7 +214,7 @@ impl SeenEntry {
 
 /// (list, unit, place in its kept list; a map entry's is its USR's hash) → the units (bits) whose
 /// repeats of the fact there were dropped.
-type Shown = FxHashMap<(u8, usize, u64), Vec<u64>>;
+pub(super) type Shown = FxHashMap<(u8, usize, u64), Vec<u64>>;
 
 /// The lists in [`Shown`]'s keys.
 const DECLS: u8 = 0;
@@ -374,7 +375,7 @@ pub(crate) fn has_group(bits: &[u64], g: usize) -> bool {
 }
 
 /// The members of bit set `bits`, in order.
-fn members(bits: &[u64]) -> impl Iterator<Item = usize> {
+pub(super) fn members(bits: &[u64]) -> impl Iterator<Item = usize> {
     bits.iter().enumerate().flat_map(|(w, &word)| {
         std::iter::successors(Some(word), |b| (*b != 0).then(|| b & (b - 1)))
             .take_while(|&b| b != 0)
@@ -903,6 +904,48 @@ impl Gather {
         self.seen_bases = Default::default();
         self.seen_virtual_bases = Default::default();
         self.seen_specs = Default::default();
+    }
+
+    /// What [`Self::merge_from`] reads of this run, for a shard's file.
+    pub(super) fn into_disk(mut self) -> ShardGatherDisk {
+        std::mem::take(&mut self.drops).finish();
+        self.release_temp();
+        ShardGatherDisk {
+            report: self.report.into(),
+            sites: self.sites,
+            unresolved_at: self.unresolved_at.into_iter().collect(),
+            merged: self.merged,
+            bases: self.bases,
+            tus: self.tus,
+            unit_bad_slice: self.unit_bad.split_off(self.first),
+            witnesses: self.witnesses,
+            shown: self.shown,
+            ref_symbols: self.ref_symbols,
+            firsts: self.firsts,
+            diagnostics_lines: self.diagnostics.map_or_else(Vec::new, |d| d.lines),
+        }
+    }
+
+    /// The run [`Self::into_disk`] wrote, of the units from `first` on, for [`Self::merge_from`].
+    pub(super) fn from_disk(d: ShardGatherDisk, first: usize) -> Self {
+        let mut unit_bad = vec![false; first];
+        unit_bad.extend(d.unit_bad_slice);
+        Self {
+            report: d.report.into(),
+            sites: d.sites,
+            unresolved_at: d.unresolved_at.into_iter().collect(),
+            merged: d.merged,
+            bases: d.bases,
+            tus: d.tus,
+            unit_bad,
+            witnesses: d.witnesses,
+            shown: d.shown,
+            ref_symbols: d.ref_symbols,
+            firsts: d.firsts,
+            diagnostics: Some(Diagnostics::from_bytes(d.diagnostics_lines)),
+            first,
+            ..Self::default()
+        }
     }
 
     /// The parts `assemble` reads; the lookups only the units' coming used are let go here.
@@ -1483,7 +1526,7 @@ pub(super) fn production_first(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! M3-D: runs of units gathered apart and merged in order give what one run gives.
     use super::*;
     use crate::cache::{Placeholders, RawTu};
@@ -1568,14 +1611,14 @@ mod tests {
         unit(&format!("u{i}.cc"), bad, vec![d])
     }
 
-    fn new(n: usize, groups: &[usize], variants: &[&str]) -> Gather {
+    pub(crate) fn new(n: usize, groups: &[usize], variants: &[&str]) -> Gather {
         let variants = variants.iter().map(|f| f.to_string()).collect();
         Gather::new(vec![vec![0]; n], groups.to_vec(), variants)
             .with_diagnostics(Some(Diagnostics::default()))
     }
 
     /// All of a gather, maps sorted; the units' facts apart, as their maps have no order.
-    fn dump(mut g: Gather) -> (String, Vec<Tu>) {
+    pub(crate) fn dump(mut g: Gather) -> (String, Vec<Tu>) {
         let diagnostics = g.diagnostics.take().expect("asked for").lines;
         let p = g.into_parts();
         let mut out = String::from_utf8(diagnostics).expect("JSON");
@@ -1762,7 +1805,7 @@ mod tests {
     /// Six units of four groups: a header function each defines with calls, guards, places
     /// outside, references and hashes; a two-variant file's function; owners interned in other
     /// orders; more error lines than are kept.
-    fn units() -> Vec<Tu> {
+    pub(crate) fn units() -> Vec<Tu> {
         let sym = |s: &str, line| RawRefSymbol {
             symbol: format!("c:@{s}"),
             name: s.into(),
@@ -2573,6 +2616,17 @@ mod tests {
         }
     }
 
+    /// `n` units that show some of everything a result has, two of them of one file.
+    pub(crate) fn random_units(seed: u64, n: usize) -> Vec<Tu> {
+        let mut picks = Picks(seed);
+        (0..n)
+            .map(|i| match i % 4 {
+                1 => picks.unit(i, "m.cc"),
+                _ => picks.unit(i, &format!("u{i}.cc")),
+            })
+            .collect()
+    }
+
     /// `tu` as the cache gives it, stored in checkout `/co/a` and read in `/co/b`.
     fn stored(tu: &Tu) -> RawTu {
         let places =
@@ -2598,13 +2652,7 @@ mod tests {
         let blank = serde_json::to_value(Tu::default()).expect("json");
         let mut merged_away = 0;
         for seed in 0..24 {
-            let mut picks = Picks(seed);
-            let tus: Vec<Tu> = (0..UNITS)
-                .map(|i| {
-                    let file = ["m.cc".into(), format!("u{i}.cc")][usize::from(i % 4 != 1)].clone();
-                    picks.unit(i, &file)
-                })
-                .collect();
+            let tus = random_units(seed, UNITS);
             for tu in &tus {
                 let tu = serde_json::to_value(tu).expect("json");
                 let fields = tu.as_object().expect("a struct").clone().into_iter();

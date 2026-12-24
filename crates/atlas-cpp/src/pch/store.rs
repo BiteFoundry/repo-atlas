@@ -40,6 +40,31 @@ pub(super) struct Hit {
     pub(super) manifest: PathBuf,
 }
 
+/// What the store has where a PCH is looked for.
+#[allow(clippy::large_enum_variant)] // one lives at a time, on the stack
+pub(super) enum HitOutcome {
+    Hit(Hit),
+    /// no manifest, or no PCH where it names one
+    Missing,
+    Corrupt,
+    /// an input has other content now
+    StaleDep,
+    /// a new file would be read instead of an input
+    Shadowed,
+}
+
+impl HitOutcome {
+    /// Why a manifest that is there gives no PCH.
+    pub(super) fn invalid(&self) -> Option<&'static str> {
+        match self {
+            Self::Hit(_) | Self::Missing => None,
+            Self::Corrupt => Some("manifest_corrupt"),
+            Self::StaleDep => Some("manifest_stale_dep"),
+            Self::Shadowed => Some("manifest_shadowed"),
+        }
+    }
+}
+
 /// A pass's place in the store: its manifest's name, `<group>-<lookup>`, from its group, its
 /// kind, its text and the PCH it builds on.
 pub(super) struct Entry<'s> {
@@ -101,8 +126,8 @@ impl Store {
     }
 
     /// The stored PCH of `group`, built on no other, whose kind and text `fits`: the longest text
-    /// first.
-    pub(super) fn find(&self, group: &str, fits: impl Fn(char, &str) -> bool) -> Option<Hit> {
+    /// first; without one, why the first that fits is none.
+    pub(super) fn find(&self, group: &str, fits: impl Fn(char, &str) -> bool) -> HitOutcome {
         let names = self.names.get_or_init(|| {
             let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
             let names = entries.filter_map(|e| e.file_name().into_string().ok());
@@ -113,21 +138,38 @@ impl Store {
             .filter(|n| n.starts_with(&ours))
             .filter_map(|n| {
                 let path = self.dir.join(n);
-                let m = read_manifest(&path)?;
+                let m = read_manifest(&path).ok()?;
                 (m.parent.is_none() && fits(m.kind, &m.text)).then_some((m, path))
             })
             .collect();
         found.sort_by(|a, b| (b.0.text.len().cmp(&a.0.text.len())).then_with(|| a.1.cmp(&b.1)));
-        found.into_iter().find_map(|(m, path)| self.hit(m, path))
+        let mut first = HitOutcome::Missing;
+        for (m, path) in found {
+            match self.hit(m, path) {
+                hit @ HitOutcome::Hit(_) => return hit,
+                other if matches!(first, HitOutcome::Missing) => first = other,
+                _ => {}
+            }
+        }
+        first
     }
 
     /// `m`'s PCH when it is there, every input still has its content and no file shadows one.
-    fn hit(&self, m: Manifest, manifest: PathBuf) -> Option<Hit> {
-        let generation = unhex(&m.generation)?;
+    fn hit(&self, m: Manifest, manifest: PathBuf) -> HitOutcome {
+        let Some(generation) = unhex(&m.generation) else {
+            return HitOutcome::Corrupt;
+        };
         let path = self.pch_path(&generation);
-        let fresh = (m.deps.iter()).all(|(p, d)| file_hash(p).is_some_and(|h| hex(&h) == *d))
-            && !m.shadow_paths.iter().any(|p| p.is_file());
-        (fresh && path.exists()).then(|| Hit {
+        if !(m.deps.iter()).all(|(p, d)| file_hash(p).is_some_and(|h| hex(&h) == *d)) {
+            return HitOutcome::StaleDep;
+        }
+        if m.shadow_paths.iter().any(|p| p.is_file()) {
+            return HitOutcome::Shadowed;
+        }
+        if !path.exists() {
+            return HitOutcome::Missing;
+        }
+        HitOutcome::Hit(Hit {
             built: Built {
                 path,
                 dir: self.dir.clone(),
@@ -147,9 +189,12 @@ impl Entry<'_> {
         self.store.dir.join(format!("{}.json", self.name))
     }
 
-    pub(super) fn load(&self) -> Option<Hit> {
+    pub(super) fn load(&self) -> HitOutcome {
         let path = self.manifest();
-        self.store.hit(read_manifest(&path)?, path)
+        match read_manifest(&path) {
+            Ok(m) => self.store.hit(m, path),
+            Err(none) => none,
+        }
     }
 
     /// The PCH's main file: the text, written once beside the manifest.
@@ -200,8 +245,13 @@ impl Entry<'_> {
     }
 }
 
-fn read_manifest(path: &Path) -> Option<Manifest> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+#[allow(clippy::result_large_err)]
+fn read_manifest(path: &Path) -> Result<Manifest, HitOutcome> {
+    let bytes = fs::read(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => HitOutcome::Missing,
+        _ => HitOutcome::Corrupt,
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| HitOutcome::Corrupt)
 }
 
 /// Writes `path` through a file of its own beside it, renamed into place: a reader sees the old
