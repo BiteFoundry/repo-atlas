@@ -518,19 +518,18 @@ impl Engine<'_> {
         let _empty_wd = if !has_explicit_working_directory(&args) && has_relative_search_env(&args)
         {
             let env_cwd = std::env::current_dir().unwrap_or_else(|_| unit.dir.clone());
-            let shadowed = cwd_shadowed_forced_includes(unit, &args, &env_cwd, scope.symlinks_keep);
+            let shadowed = cwd_shadowed_forced_includes(unit, &args, &env_cwd, scope);
             if shadowed.is_empty() {
                 None
             } else {
-                let wd =
-                    match crate::vfs::EmptyWorkDir::create(relative_search_env_parent_depth(&args))
-                    {
-                        Ok(g) => g,
-                        Err(e) => {
-                            tu.failed = Some(format!("empty working directory failed: {e}"));
-                            return tu;
-                        }
-                    };
+                let wd = match crate::vfs::EmptyWorkDir::create(empty_work_dir_parent_depth(&args))
+                {
+                    Ok(g) => g,
+                    Err(e) => {
+                        tu.failed = Some(format!("empty working directory failed: {e}"));
+                        return tu;
+                    }
+                };
                 args.push("-working-directory".into());
                 args.push(wd.path().to_string_lossy().into_owned());
                 replay_relative_search_env(&mut args, &env_cwd, c, scope.symlinks_keep);

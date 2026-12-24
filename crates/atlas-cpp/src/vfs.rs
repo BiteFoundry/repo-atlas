@@ -159,10 +159,10 @@ impl EmptyWorkDir {
                 Err(e) => return Err(e),
             }
         };
-        let depth = parent_depth.clamp(1, 32);
+        let depth = parent_depth.max(1);
         let mut leaf = root.clone();
-        for i in 0..depth {
-            leaf.push(format!(".a{i}"));
+        for _ in 0..depth {
+            leaf.push("a");
             if let Err(e) = std::fs::create_dir(&leaf) {
                 let _ = std::fs::remove_dir_all(&root);
                 return Err(e);

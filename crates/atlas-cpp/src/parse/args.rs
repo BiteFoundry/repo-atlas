@@ -154,12 +154,17 @@ pub fn clang_args(unit: &Unit) -> Vec<String> {
 }
 
 pub(crate) fn clang_args_inner(unit: &Unit, force_cpp: bool) -> Vec<String> {
-    clang_args_keep(unit, force_cpp, false)
+    clang_args_keep(unit, force_cpp, false, None)
 }
 
-fn clang_args_keep(unit: &Unit, force_cpp: bool, symlinks_keep: bool) -> Vec<String> {
+fn clang_args_keep(
+    unit: &Unit,
+    force_cpp: bool,
+    symlinks_keep: bool,
+    overlay: Option<(&Path, &Path)>,
+) -> Vec<String> {
     let front = frontend_args(unit);
-    let mut fixed = absolute_paths(&front, &unit.dir, symlinks_keep);
+    let mut fixed = absolute_paths_with_overlay(&front, &unit.dir, symlinks_keep, overlay);
     fixed.push("-w".into());
     fixed.push("-fparse-all-comments".into());
     if is_c_source(&unit.file)
@@ -323,11 +328,61 @@ fn frontend_args(unit: &Unit) -> Vec<String> {
 /// Relative `-imacros` and forwarded `-include`/`-imacros` files that exist in `dir` are
 /// absolutized to `dir`; those resolved via search directories are left relative so Clang preserves
 /// its native search-directory order, target/sysroot discovery, and `#include_next` position.
+/// Whether `args` specify an effective frontend sysroot (`--sysroot` or `-isysroot`, direct or
+/// forwarded via `-Xclang`/`-Xpreprocessor`/`-Wp,`) so `-I=...` expands against sysroot (A41).
+fn has_effective_frontend_sysroot(args: &[String]) -> bool {
+    let is_sysroot_word = |w: &str| {
+        matches!(w, "--sysroot" | "-isysroot")
+            || w.starts_with("--sysroot=")
+            || (w.starts_with("-isysroot") && w.len() > "-isysroot".len())
+    };
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        match a {
+            "-Xclang" | "-Xpreprocessor" => {
+                if let Some(w) = it.next()
+                    && is_sysroot_word(w)
+                {
+                    return true;
+                }
+            }
+            _ if a.starts_with("-Wp,") => {
+                if a["-Wp,".len()..].split(',').any(is_sysroot_word) {
+                    return true;
+                }
+            }
+            _ if is_sysroot_word(a) => return true,
+            _ if TAKES_VALUE.contains(&a) || DIR_OPTS.contains(&a) || PATH_OPTS.contains(&a) => {
+                let _ = it.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<String> {
+    absolute_paths_with_overlay(args, dir, symlinks_keep, None)
+}
+
+fn absolute_paths_with_overlay(
+    args: &[String],
+    dir: &Path,
+    symlinks_keep: bool,
+    overlay: Option<(&Path, &Path)>,
+) -> Vec<String> {
+    let has_sysroot = has_effective_frontend_sysroot(args);
     let abs = |p: &str| absolute_in(dir, p, symlinks_keep);
+    let exists_file = |p: &str| {
+        let path = Path::new(p);
+        path.is_file()
+            || overlay
+                .is_some_and(|(root, ov)| crate::vfs::disk_path(root, Some(ov), path).is_file())
+    };
     let macros_file = |p: &str| {
         let first = abs(p);
-        Path::new(&first).is_file().then_some(first)
+        exists_file(&first).then_some(first)
     };
     let attached_path = |f: &str| {
         let (flag, p) = attached(f, &PATH_ATTACHED).filter(|_| !LINKER_B.contains(&f))?;
@@ -339,10 +394,10 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
         })
     };
     let forwarded = |word: &str, next: &mut Forwarded| {
-        // Clang expands leading `=` against sysroot for `-I` only (A41).
+        // Clang expands leading `=` against sysroot for `-I` only when a frontend sysroot applies (A41).
         let folder = |p: &str, allow_sysroot_eq: bool| match p {
             "" => String::new(),
-            p if allow_sysroot_eq && p.starts_with('=') => p.to_owned(),
+            p if allow_sysroot_eq && has_sysroot && p.starts_with('=') => p.to_owned(),
             p => abs(p),
         };
         let file = |p: &str| macros_file(p).unwrap_or_else(|| p.to_owned());
@@ -432,8 +487,9 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
         if !f.starts_with("-include-pch")
             && let Some((flag, p)) = attached(f, &DIR_OPTS)
         {
-            // A41: preserve sysroot-relative `-I=...` syntax verbatim.
-            let val = if flag == "-I" && p.starts_with('=') {
+            // A41: preserve sysroot-relative `-I=...` syntax only when a frontend sysroot applies;
+            // without a sysroot, Clang reads `=...` literally relative to the CDB directory.
+            let val = if flag == "-I" && has_sysroot && p.starts_with('=') {
                 p.to_owned()
             } else {
                 abs(p)
@@ -446,7 +502,7 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
             out.extend(it.next().cloned());
         } else if f == "-I" {
             out.extend(it.next().map(|p| {
-                if p.starts_with('=') {
+                if has_sysroot && p.starts_with('=') {
                     p.clone()
                 } else {
                     abs(p)
@@ -487,7 +543,11 @@ fn attached<'a>(arg: &'a str, flags: &[&'static str]) -> Option<(&'static str, &
 /// Stable clang arguments for `unit` under `scope` (shared by libclang, IR, PCH, and cache keys).
 /// Excludes transient `-ivfsoverlay` and `-working-directory` invocation tail flags.
 pub fn clang_args_for_scope(unit: &Unit, scope: &Scope) -> Vec<String> {
-    let mut args = clang_args_keep(unit, scope.force_cpp, scope.symlinks_keep);
+    let overlay = scope
+        .overlay
+        .as_deref()
+        .map(|ov| (scope.root.as_path(), ov));
+    let mut args = clang_args_keep(unit, scope.force_cpp, scope.symlinks_keep, overlay);
     // F3: the builtin headers of the clang that parses, unless the command names its own
     if !args
         .iter()
@@ -654,11 +714,17 @@ pub fn detect_resource_dir() -> Option<PathBuf> {
     .clone()
 }
 
-/// Rewrites repo-internal include flags to the canonical spelling used by `OverlayVfs::prepare`
-/// so Clang's string-matched `-ivfsoverlay` still matches Windows 8.3 short paths (`RUNNER~1`).
+/// Rewrites absolute repo-internal include flags to the canonical spelling used by
+/// `OverlayVfs::prepare` so Clang's string-matched `-ivfsoverlay` still matches Windows 8.3 short
+/// paths (`RUNNER~1`). Preserves relative forced-include operands and sysroot-relative `-I=...`
+/// operands verbatim (A42).
 fn normalize_overlay_include_args(args: &mut [String], scope: &Scope) {
     let rewrite = |raw: &str| -> Option<String> {
-        let norm = scope.normalize(Path::new(raw));
+        let p = Path::new(raw);
+        if !p.is_absolute() {
+            return None;
+        }
+        let norm = scope.normalize(p);
         crate::paths::relative_to(&scope.root, &norm)?;
         Some(norm.to_string_lossy().replace('\\', "/"))
     };
@@ -696,26 +762,27 @@ pub(crate) fn has_explicit_working_directory(args: &[String]) -> bool {
 }
 
 /// Process-CWD files that would shadow a unit's relative forced includes (`-include`/`-imacros`)
-/// when `env_cwd` differs from `unit.dir` and the header is absent from `unit.dir`.
+/// when `env_cwd` differs from `unit.dir` and the header is absent from `unit.dir` (including
+/// overlay files under `scope`; A42).
 pub(crate) fn cwd_shadowed_forced_includes(
     unit: &Unit,
     args: &[String],
     env_cwd: &Path,
-    symlinks_keep: bool,
+    scope: &Scope,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for (raw, _) in driver::forced_include_entries(args) {
         if Path::new(raw).is_absolute() {
             continue;
         }
-        let unit_path = absolute_in(&unit.dir, raw, symlinks_keep);
-        if Path::new(&unit_path).is_file() {
+        let unit_path = absolute_in(&unit.dir, raw, scope.symlinks_keep);
+        if scope.exists(Path::new(&unit_path)) {
             continue;
         }
-        let cwd_path = absolute_in(env_cwd, raw, symlinks_keep);
-        if Path::new(&cwd_path).is_file()
-            && crate::paths::normalize_path(Path::new(&cwd_path), symlinks_keep)
-                != crate::paths::normalize_path(Path::new(&unit_path), symlinks_keep)
+        let cwd_path = absolute_in(env_cwd, raw, scope.symlinks_keep);
+        if scope.exists(Path::new(&cwd_path))
+            && crate::paths::normalize_path(Path::new(&cwd_path), scope.symlinks_keep)
+                != crate::paths::normalize_path(Path::new(&unit_path), scope.symlinks_keep)
         {
             let p = PathBuf::from(cwd_path);
             if !out.contains(&p) {
@@ -771,7 +838,7 @@ pub fn clang_args_with_tail(unit: &Unit, scope: &Scope) -> Vec<String> {
     // forced include (and no relative env search var would be shifted), pass `-working-directory`.
     if !has_explicit_working_directory(&args)
         && !has_relative_search_env(&args)
-        && !cwd_shadowed_forced_includes(unit, &args, &env_cwd, scope.symlinks_keep).is_empty()
+        && !cwd_shadowed_forced_includes(unit, &args, &env_cwd, scope).is_empty()
     {
         args.push("-working-directory".into());
         args.push(absolute_in(
@@ -810,9 +877,10 @@ pub(crate) fn probe_vfs_cxx_tail(clang: &Clang, sample: &Unit, scope: &Scope) ->
     )
 }
 
-/// Maximum `..` parent-traversal depth across relative entries in header-search environment
-/// variables, plus one, so `EmptyWorkDir` keeps relative env paths inside its private empty root.
-pub(crate) fn relative_search_env_parent_depth(args: &[String]) -> usize {
+/// Maximum `..` parent-traversal depth across BOTH relative header-search environment entries AND
+/// relative forced-include operands, plus one, so `EmptyWorkDir` keeps every relative lookup
+/// strictly inside its private empty root (A45).
+pub(crate) fn empty_work_dir_parent_depth(args: &[String]) -> usize {
     let mut names: Vec<&str> = vec![
         "CPATH",
         "C_INCLUDE_PATH",
@@ -824,22 +892,30 @@ pub(crate) fn relative_search_env_parent_depth(args: &[String]) -> usize {
         names.extend(["INCLUDE", "EXTERNAL_INCLUDE"]);
         names.extend(args.iter().filter_map(|a| a.strip_prefix("/external:env:")));
     }
-    let mut max_parents = 0usize;
+    let parent_count = |p: &Path| {
+        p.components()
+            .filter(|c| matches!(c, Component::ParentDir))
+            .count()
+    };
+    let mut max_env_parents = 0usize;
     for name in names {
         let Some(list) = std::env::var_os(name).filter(|v| !v.is_empty()) else {
             continue;
         };
         for entry in std::env::split_paths(&list) {
             if entry.is_relative() {
-                let count = entry
-                    .components()
-                    .filter(|c| matches!(c, Component::ParentDir))
-                    .count();
-                max_parents = max_parents.max(count);
+                max_env_parents = max_env_parents.max(parent_count(&entry));
             }
         }
     }
-    max_parents + 1
+    let mut max_forced_parents = 0usize;
+    for (raw, _) in driver::forced_include_entries(args) {
+        let p = Path::new(raw);
+        if p.is_relative() {
+            max_forced_parents = max_forced_parents.max(parent_count(p));
+        }
+    }
+    max_env_parents + max_forced_parents + 1
 }
 
 /// Replays header-search environment variables containing relative entries at their exact native
@@ -900,15 +976,22 @@ pub(crate) fn replay_relative_search_env(
             ]);
         }
     }
-    #[cfg(windows)]
+    // A14 (Windows MSVC): `INCLUDE` / `EXTERNAL_INCLUDE` are suppressed by `-nostdinc` /
+    // `-nostdlibinc` and sit at the internal-system tier; `-Xpreprocessor -internal-isystem`
+    // places the full ordered list strictly ahead of the process's competing absolute entries.
+    if cfg!(windows)
+        && targets_msvc(args, true)
+        && !args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-nostdinc" | "-nostdlibinc"))
     {
         for name in ["INCLUDE", "EXTERNAL_INCLUDE"] {
             if let Some(dirs) = replay_entries(name) {
                 for d in dirs {
                     args.extend([
-                        "-Xclang".into(),
+                        "-Xpreprocessor".into(),
                         "-internal-isystem".into(),
-                        "-Xclang".into(),
+                        "-Xpreprocessor".into(),
                         d,
                     ]);
                 }
@@ -1167,9 +1250,28 @@ mod tests {
                 &["-include", "foo.h"],
                 vec!["-include".into(), "foo.h".into()],
             ),
-            // A41: sysroot-relative `-I=...` stays unabsolutized
-            (&["-I=/custom"], vec!["-I".into(), "=/custom".into()]),
-            (&["-I", "=/custom"], vec!["-I".into(), "=/custom".into()]),
+            // A41: sysroot-relative `-I=...` stays unabsolutized when a sysroot applies, and
+            // resolves against `dir` when no sysroot applies.
+            (
+                &["--sysroot=sr", "-I=/custom"],
+                vec![
+                    format!("--sysroot={}", at("sr")),
+                    "-I".into(),
+                    "=/custom".into(),
+                ],
+            ),
+            (
+                &["-Xclang", "-isysroot", "-Xclang", "sr", "-I", "=/custom"],
+                vec![
+                    "-Xclang".into(),
+                    "-isysroot".into(),
+                    "-Xclang".into(),
+                    at("sr"),
+                    "-I".into(),
+                    "=/custom".into(),
+                ],
+            ),
+            (&["-I=/custom"], vec!["-I".into(), at("=/custom")]),
             (
                 &["-include-pch", "a.pch"],
                 vec!["-include-pch".into(), at("a.pch")],
@@ -1216,7 +1318,10 @@ mod tests {
                 // one that a search folder may have, a macro, and the sysroot's
                 ("-Wp,-imacros,other.h", "-Wp,-imacros,other.h"),
                 ("-Wp,-include,other.h", "-Wp,-include,other.h"),
-                ("-Wp,-D,-Iinc,-I=inc", "-Wp,-D,-Iinc,-I=inc"),
+                (
+                    "--sysroot=sr -Wp,-D,-Iinc,-I=inc",
+                    "--sysroot=@sr -Wp,-D,-Iinc,-I=inc",
+                ),
                 (
                     "-Xclang -imacros -Xclang config.h",
                     "-Xclang -imacros -Xclang @config.h",
@@ -1454,12 +1559,27 @@ mod tests {
             ],
         );
         let parsed = clang_args(&u);
+        let scope_plain = Scope {
+            root: unit_dir.clone(),
+            ..Scope::default()
+        };
         assert_eq!(
-            cwd_shadowed_forced_includes(&u, &parsed, &poison_dir, false),
+            cwd_shadowed_forced_includes(&u, &parsed, &poison_dir, &scope_plain),
             vec![poison_dir.join("wrap.h"), poison_dir.join("sub/nested.h")]
         );
         // Same dir (`env_cwd == unit.dir`) has no shadow.
-        assert!(cwd_shadowed_forced_includes(&u, &parsed, &unit_dir, false).is_empty());
+        assert!(cwd_shadowed_forced_includes(&u, &parsed, &unit_dir, &scope_plain).is_empty());
+        // A45: empty_work_dir_parent_depth includes forced-include `..` traversal depth.
+        assert!(empty_work_dir_parent_depth(&args(&["-include", "../../choice.h"])) >= 3);
+        // A42: normalize_overlay_include_args skips relative `-include` and `-I=/custom`.
+        let mut ov_args = vec![
+            "-include".into(),
+            "config.h".into(),
+            "-I".into(),
+            "=/custom".into(),
+        ];
+        normalize_overlay_include_args(&mut ov_args, &scope_plain);
+        assert_eq!(ov_args, ["-include", "config.h", "-I", "=/custom"]);
         // Explicit `-working-directory` is recognized and not overwritten.
         assert!(has_explicit_working_directory(&args(&[
             "-working-directory",
