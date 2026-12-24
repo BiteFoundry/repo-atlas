@@ -1,16 +1,20 @@
-use super::{App, Probe, load, page_for};
+use super::{App, Probe, page_for};
 use std::borrow::Cow;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::http::{Request, Response, StatusCode, header};
 use tauri::{AppHandle, Manager};
 
 const OPEN_PAGE: &str = include_str!("open.html");
 
+/// What a page may load: its own inline parts and this app's address, nothing from the network.
+/// The same as in tauri.conf.json, which Tauri does not put on pages of the app's own protocol.
+const CSP: &str = "default-src 'none'; connect-src 'self' atlas:; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'self' blob:";
+
 fn html(body: Cow<'static, [u8]>) -> Response<Cow<'static, [u8]>> {
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_SECURITY_POLICY, CSP)
         .body(body)
         .expect("response")
 }
@@ -34,13 +38,21 @@ pub(super) fn serve(
     app: &App,
     req: Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
+    route(Some(handle), app, req)
+}
+
+/// [`serve`]; without a handle (in tests) no window is retitled and the app is not ended.
+fn route(
+    handle: Option<&AppHandle>,
+    app: &App,
+    req: Request<Vec<u8>>,
+) -> Response<Cow<'static, [u8]>> {
     let path = req.uri().path();
     let query = req.uri().query().unwrap_or("");
     match (req.method().as_str(), path, app.probe.as_ref()) {
         ("GET", "/", _) if query == "open" => open_page(app),
         ("GET", "/", _) => current_page(handle, app),
         ("POST", "/open", _) => open_file(app, req),
-        ("POST", "/open-path", _) => open_path(app, req.body()),
         ("GET", "/__mark", Some(_)) => {
             app.mark(&percent_decode(query));
             text(StatusCode::OK, "ok".into())
@@ -65,7 +77,7 @@ fn open_page(app: &App) -> Response<Cow<'static, [u8]>> {
     ))
 }
 
-fn current_page(handle: &AppHandle, app: &App) -> Response<Cow<'static, [u8]>> {
+fn current_page(handle: Option<&AppHandle>, app: &App) -> Response<Cow<'static, [u8]>> {
     let loading = app.shown.lock().expect("state").loading.take();
     if let Some(job) = loading {
         let _ = job.join();
@@ -73,7 +85,7 @@ fn current_page(handle: &AppHandle, app: &App) -> Response<Cow<'static, [u8]>> {
     let shown = app.shown.lock().expect("state");
     match &shown.page {
         Some(page) => {
-            if let Some(w) = handle.get_webview_window("main") {
+            if let Some(w) = handle.and_then(|h| h.get_webview_window("main")) {
                 let _ = w.set_title(&format!("{} - Repo Atlas", shown.name));
             }
             let page = page.clone();
@@ -113,19 +125,11 @@ fn open_file(app: &App, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     }
 }
 
-fn open_path(app: &App, body: &[u8]) -> Response<Cow<'static, [u8]>> {
-    // a path typed on the open page: opened as one given on the command line
-    let path = PathBuf::from(String::from_utf8_lossy(body).trim());
-    let dir = app.cache.get().cloned().flatten();
-    if load(app, &path, dir.as_deref()) {
-        text(StatusCode::OK, "ok".into())
-    } else {
-        let msg = app.shown.lock().expect("state").error.clone();
-        text(StatusCode::UNPROCESSABLE_ENTITY, msg.unwrap_or_default())
-    }
-}
-
-fn finish_probe(handle: &AppHandle, p: &Probe, body: &[u8]) -> Response<Cow<'static, [u8]>> {
+fn finish_probe(
+    handle: Option<&AppHandle>,
+    p: &Probe,
+    body: &[u8],
+) -> Response<Cow<'static, [u8]>> {
     let result: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let marks: serde_json::Map<String, serde_json::Value> = p
         .marks
@@ -136,7 +140,9 @@ fn finish_probe(handle: &AppHandle, p: &Probe, body: &[u8]) -> Response<Cow<'sta
         .collect();
     let out = serde_json::json!({ "marks": marks, "result": result });
     let _ = std::fs::write(&p.out, serde_json::to_string_pretty(&out).expect("json"));
-    handle.exit(0);
+    if let Some(h) = handle {
+        h.exit(0);
+    }
     text(StatusCode::OK, "ok".into())
 }
 
@@ -160,4 +166,82 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Shown;
+    use std::sync::{Mutex, OnceLock};
+
+    fn app(page: Option<&str>) -> App {
+        App {
+            shown: Mutex::new(Shown {
+                page: page.map(|p| Arc::new(p.as_bytes().to_vec())),
+                ..Shown::default()
+            }),
+            probe: None,
+            cache: OnceLock::new(),
+            writing: Mutex::default(),
+            recent: Arc::default(),
+            menu: OnceLock::new(),
+        }
+    }
+
+    fn ask(app: &App, method: &str, uri: &str, body: &[u8]) -> Response<Cow<'static, [u8]>> {
+        let req = Request::builder().method(method).uri(uri);
+        route(None, app, req.body(body.to_vec()).expect("request"))
+    }
+
+    #[test]
+    fn a_page_cannot_open_a_file_by_its_path() {
+        let app = app(None);
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/open.html");
+        let r = ask(&app, "POST", "/open-path", file.as_bytes());
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let shown = app.shown.lock().expect("state");
+        assert!(shown.page.is_none() && shown.error.is_none());
+        // the file picker's route is still there: it reads the body and finds no atlas in it
+        drop(shown);
+        let r = ask(&app, "POST", "/open", b"not json");
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn every_page_has_the_content_security_policy() {
+        for (page, uri) in [
+            (None, "/"),
+            (None, "/?open"),
+            (Some("<p>map</p>"), "/"),
+            (Some("<p>map</p>"), "/?open"),
+        ] {
+            let r = ask(&app(page), "GET", uri, b"");
+            assert_eq!(r.status(), StatusCode::OK);
+            let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .expect("text");
+            assert!(csp.starts_with("default-src 'none';"), "{uri}: {csp}");
+            assert!(csp.contains("worker-src 'self' blob:"), "{uri}: {csp}");
+        }
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("json");
+        assert_eq!(conf["app"]["security"]["csp"], CSP);
+    }
+
+    #[test]
+    fn the_open_page_has_no_path_field() {
+        for gone in [
+            "path-form",
+            "path-btn",
+            "/open-path",
+            "getElementById('path')",
+        ] {
+            assert!(!OPEN_PAGE.contains(gone), "{gone}");
+        }
+        // every element the page's script looks up is there, so it runs to its end
+        for part in OPEN_PAGE.split("getElementById('").skip(1) {
+            let id = part.split('\'').next().expect("id");
+            assert!(OPEN_PAGE.contains(&format!("id=\"{id}\"")), "{id}");
+        }
+    }
 }

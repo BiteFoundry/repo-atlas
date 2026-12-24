@@ -23,14 +23,14 @@ pub fn changes<'a>(b: &Snapshot<'a>, h: &Snapshot<'a>) -> FxIndexMap<&'a str, Ch
     status
 }
 
-/// Edges of `s` whose (from, to) pair `other` does not have, grouped by source in `s` order.
+/// Edges of `s` whose (from, to, kind) `other` does not have, grouped by source in `s` order.
 /// Lists are short, so each is compared with the other snapshot's list for the same source.
 fn edges_missing_from<'a>(s: &Snapshot<'a>, other: &Snapshot<'a>) -> Vec<(&'a str, &'a Edge)> {
     let mut out = Vec::new();
     for (&a, es) in &s.edges {
         let theirs = other.edges.get(a);
         for &e in es {
-            if theirs.is_none_or(|l| !l.iter().any(|x| x.to == e.to)) {
+            if theirs.is_none_or(|l| !l.iter().any(|x| x.to == e.to && x.kind == e.kind)) {
                 out.push((a, e));
             }
         }
@@ -144,4 +144,52 @@ pub(super) fn edge_changes(b: &Snapshot<'_>, h: &Snapshot<'_>) -> (Vec<String>, 
     }
     let edges_removed: Vec<String> = removed_by_source.into_values().flatten().collect();
     (edges_added, edges_removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    fn atlas(kind: &str) -> Atlas {
+        let f = |id: &str| {
+            json!({"id": id, "crate": "app", "name": id, "file": "src/a.rs", "line": 1,
+                   "code": "", "hash": "h"})
+        };
+        Atlas::from_value(json!({
+            "schema": atlas_model::SCHEMA, "repo": {"name": "t"},
+            "crates": [{"id": "app", "name": "app"}],
+            "base": {
+                "commit": {"sha": "abc"}, "functions": [f("f"), f("a"), f("b")], "commands": [],
+                "edges": [{"from": "f", "to": "a", "kind": kind},
+                          {"from": "f", "to": "b", "kind": "call"}],
+            },
+        }))
+        .expect("atlas")
+    }
+
+    #[test]
+    fn an_edge_of_another_kind_is_removed_and_added() {
+        let (base, head) = (atlas("call"), atlas("spawn"));
+        let (b, h) = (History::new(&base), History::new(&head));
+        let (b, h) = (b.snapshot(0), h.snapshot(0));
+        assert_eq!(
+            edge_changes(&b, &h),
+            (vec!["f>a:spawn".to_string()], vec!["f>a:call".to_string()])
+        );
+        assert_eq!(edge_changes(&b, &b), (vec![], vec![]));
+        let merged = Merged::new(&b, &h);
+        let marks: Vec<_> = (merged.view.snapshot.edges["f"].iter())
+            .map(|e| (e.to.as_str(), e.kind.as_str(), merged.edge_mark(e)))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("a", "spawn", Some("add")),
+                ("b", "call", None),
+                ("a", "call", Some("del")),
+            ]
+        );
+    }
 }
