@@ -1432,12 +1432,13 @@ impl Gate<'_> {
             let (before, after) = (command(before_bin)?, command(after_bin)?);
             let run_one = |is_after| {
                 let cmd = if is_after { &after } else { &before };
-                measure::run_once_hyperfine(
+                measure::run_once_hyperfine_with_metric(
                     self.wt,
                     &json,
                     cmd,
                     file,
                     self.control_bin_dir.as_deref(),
+                    metric,
                 )
             };
             benches.push(measure::measure_pairs(

@@ -319,6 +319,11 @@ fn matches_arm(row: &Value, r: &RsiRound, id: &Value) -> bool {
 }
 
 impl Batch {
+    /// How many candidates or strategies the batch tries.
+    pub fn arms(&self) -> usize {
+        self.assigned.len()
+    }
+
     fn hint(&self, i: usize) -> &'static str {
         if self.tournament {
             STRATEGIES[i % STRATEGIES.len()]
@@ -505,6 +510,9 @@ impl Batch {
         }
         self.save(main)?;
         while !active.is_empty() {
+            for (.., job) in &active {
+                r.tell(&job.id, job.attempt, |p, a| p.attempt_start(a));
+            }
             let results = std::thread::scope(|scope| {
                 let handles = active
                     .iter()
@@ -521,7 +529,7 @@ impl Batch {
                 let gate = arm(main, wt, state, *i);
                 let (b, evidence) = r.finish(&gate, base, job, &a)?;
                 if let Some(err) = b.error {
-                    r.fail(job, &evidence, a.ran_all_tests, err)?;
+                    r.fail(&gate, job, &evidence, a.ran_all_tests, err)?;
                     if job.attempt > r.cfg.target.max_attempts {
                         self.finalized.push(*i);
                     }

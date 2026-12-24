@@ -4,18 +4,22 @@
 
 use crate::beam;
 use crate::config::{self, Config};
-use crate::context::{Pack, pack, pack_with_memory};
+use crate::context::{Pack, pack_with_memory_with_coverage};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
 use crate::measure::{self, HOLDOUT_FAILED, Stage2Verdict, WorkloadBench};
 use crate::memory::{self, MemoryPolicy};
-use crate::triage::{self, Candidate, ScopeFilter, TriageScope, candidates, rsi_candidates};
+use crate::progress::{Attempt, ProgressWriter};
+use crate::triage::{
+    self, Candidate, ScopeFilter, TriageScope, candidates_with_coverage, rsi_candidates,
+};
 use crate::workspace::{self, Learning};
 use crate::{Mode, Queue, RunArgs, agent, cpp, ledger, load_atlas, report};
 use anyhow::{Context as _, Error};
-use atlas_engine::MetricsSidecar;
+use atlas_engine::{CoverageSidecar, MetricsSidecar};
 use atlas_model::Atlas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -184,6 +188,8 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
         NO_BENCH
     );
     let sidecar = a.queue.sidecar()?;
+    let coverage = a.queue.coverage_sidecar()?;
+    let (sidecar, coverage) = (sidecar.as_ref(), coverage.as_ref());
     let repo = std::path::absolute(&a.repo)?;
     // the harness's folder ignores itself, so the repository's own status stays clean
     let state = repo.join(".atlas-harness");
@@ -212,15 +218,9 @@ pub fn run(mut a: RunArgs) -> anyhow::Result<()> {
     gate.start_reports(&base, !a.resume && a.atlas.is_none())
         .map_err(Error::msg)?;
     gate.cpp = cpp::is_cpp(&base);
-    let queue = pending_candidates(&a, &base, sidecar.as_ref(), &earlier, &branch)?;
+    let queue = pending_candidates(&a, &base, sidecar, coverage, &earlier, &branch)?;
     let committed = run_queue(
-        &gate,
-        base,
-        &base_file,
-        &queue,
-        sidecar.as_ref(),
-        &branch,
-        &log_file,
+        &gate, base, &base_file, &queue, sidecar, coverage, &branch, &log_file,
     )?;
     println!(
         "{committed} of {} candidates committed on branch {branch} ({}); log: {}",
@@ -269,15 +269,17 @@ fn pending_candidates(
     a: &RunArgs,
     base: &Atlas,
     sidecar: Option<&MetricsSidecar>,
+    coverage: Option<&CoverageSidecar>,
     earlier: &[Value],
     branch: &str,
 ) -> anyhow::Result<Vec<Candidate>> {
-    let mut queue = candidates(
+    let mut queue = candidates_with_coverage(
         base,
         &a.queue,
         sidecar,
         &a.readonly_prefix,
         a.target.as_deref(),
+        coverage,
     )?;
     // a resumed run leaves out what it committed, what stage 3 ended and what used up its attempts
     let done: HashSet<&str> = (earlier.iter())
@@ -314,12 +316,14 @@ fn run_agent(gate: &Gate, agent_cmd: &str, on_stdin: bool, prompt: &str) -> anyh
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_queue(
     gate: &Gate,
     mut base: Atlas,
     base_file: &Path,
     queue: &[Candidate],
     sidecar: Option<&MetricsSidecar>,
+    coverage: Option<&CoverageSidecar>,
     branch: &str,
     log_file: &Path,
 ) -> anyhow::Result<usize> {
@@ -334,7 +338,9 @@ fn run_queue(
     let mut committed = 0;
     for cand in queue {
         // an earlier commit may have removed the function; its lines are read from the new atlas
-        let Some(pack) = pack(&base, gate.wt, cand, sidecar)? else {
+        let Some(pack) =
+            pack_with_memory_with_coverage(&base, gate.wt, cand, sidecar, None, "", &[], coverage)?
+        else {
             continue;
         };
         let before = if a.queue.mode == Mode::Perf {
@@ -478,7 +484,21 @@ fn cpp_language(cmd: &str) -> bool {
     false
 }
 
-pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
+pub fn run_rsi(a: RunArgs, cfg: Config) -> anyhow::Result<()> {
+    let progress = OnceCell::new();
+    let result = rsi_loop(a, cfg, &progress);
+    if let Some(p) = progress.get() {
+        p.run_end(result.as_ref().map_or("error", |reason| reason));
+    }
+    result.map(drop)
+}
+
+/// Runs the rounds and says why they ended. `progress` is filled in once the options are checked.
+fn rsi_loop(
+    mut a: RunArgs,
+    mut cfg: Config,
+    progress: &OnceCell<ProgressWriter>,
+) -> anyhow::Result<&'static str> {
     // The roles of all workloads, whichever of them this run selects.
     let roles: BTreeMap<_, _> = cfg
         .workloads
@@ -517,6 +537,25 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     let roles_file = state.join("workloads.json");
     let selected_file = state.join("workload-selection.json");
     let selected: BTreeSet<String> = a.workload.iter().cloned().collect();
+    let coverage = a.queue.coverage_sidecar()?;
+    let open_progress = || {
+        let Some(path) = &a.progress_jsonl else {
+            return Ok(());
+        };
+        let given = [
+            &a.config,
+            &a.control_bin,
+            &a.atlas,
+            &a.target_dir,
+            &a.queue.metrics,
+            &a.queue.coverage,
+        ];
+        let mut forbidden = vec![repo.clone(), corpus.clone(), memory_file.clone()];
+        forbidden.extend(given.into_iter().flatten().cloned());
+        let writer = ProgressWriter::open(path, &branch, a.resume, &forbidden)?;
+        progress.get_or_init(|| writer);
+        anyhow::Ok(())
+    };
     let control = if a.resume {
         anyhow::ensure!(
             wt.join(".git").is_file() && Gate::control_bin_exe(&state).is_file(),
@@ -565,8 +604,10 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
             pinned.extend(roles.clone());
             fs::write(&roles_file, serde_json::to_vec(&pinned)?)?;
         }
+        open_progress()?;
         state.join("control-bin")
     } else {
+        open_progress()?;
         add_worktree(&repo, &branch, &wt)?;
         let control = Gate::freeze_control_bin(&state, a.control_bin.as_deref());
         if !selected.is_empty() {
@@ -719,6 +760,8 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     }
     let profile = !cfg.profile.cpu_cmd.is_empty() || !cfg.profile.mem_cmd.is_empty();
     let metrics = state.join("metrics.json");
+    let progress = progress.get();
+    let mut stop = "max_rounds";
     let mut log = File::options().create(true).append(true).open(&log_file)?;
     for round in resume.start_round..=cfg.target.max_rounds {
         if profile {
@@ -755,12 +798,21 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
             rows,
             log: &mut log,
             learning: &learning,
+            coverage: coverage.as_ref(),
+            progress,
         };
+        let resumed = batch.is_some();
         if let Some(active) = batch.take() {
+            if let Some(p) = progress {
+                p.round_start(round, active.arms());
+            }
             active.resume(&mut current, &mut base, &mut slots)?;
             resume = ledger::resume_round_state(&current.rows, &branch, a.max_attempts);
         }
         let pending = current.candidates(&base, queue, std::mem::take(&mut resume))?;
+        if let Some(p) = progress.filter(|_| !resumed) {
+            p.round_start(round, pending.len());
+        }
         if cfg.target.beam_width > 1 {
             beam::run(&mut current, &mut base, &mut slots, pending)?;
         } else {
@@ -771,7 +823,11 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
             .iter()
             .filter(|r| r["run"] == branch && r["round"] == round && r["outcome"] == "commit")
             .count();
+        if let Some(p) = progress {
+            p.round_end(round, wins);
+        }
         if wins == 0 {
+            stop = "no_winner";
             break;
         }
         if round < cfg.target.max_rounds && profile {
@@ -793,11 +849,19 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
         log_file.display()
     );
     if cfg.gate.final_verify && committed > 0 {
-        final_verify(gate, &cfg, &corpus, &branch, &rows, &mut log)?;
+        if let Some(p) = progress {
+            p.final_verify_start();
+        }
+        let verified = final_verify(gate, &cfg, &corpus, &branch, &rows, &mut log);
+        if let Some(p) = progress {
+            p.final_verify_done(verified.as_ref().map_or(Some(false), |passed| *passed));
+        }
+        verified?;
     }
-    Ok(())
+    Ok(stop)
 }
 
+/// Whether the run's result was reproduced. None when there was nothing to check.
 fn final_verify(
     gate: Gate,
     cfg: &Config,
@@ -805,7 +869,7 @@ fn final_verify(
     branch: &str,
     rows: &[Value],
     log: &mut File,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<bool>> {
     let baseline = config::round0_bin(gate.state);
     let initial = gate.state.join("round0.head");
     anyhow::ensure!(
@@ -815,7 +879,7 @@ fn final_verify(
     let initial = fs::read_to_string(initial)?;
     let head = head_sha(&gate)?;
     if head == initial.trim() {
-        return Ok(());
+        return Ok(None);
     }
     let fp = config::verify_fingerprint(cfg, corpus);
     let latest = rows
@@ -872,15 +936,16 @@ fn final_verify(
     verify_summary(&row)
 }
 
-fn verify_summary(row: &Value) -> anyhow::Result<()> {
-    if row["reproduced"] == true {
+fn verify_summary(row: &Value) -> anyhow::Result<Option<bool>> {
+    let reproduced = row["reproduced"] == true;
+    if reproduced {
         println!("final_verify: reproduced");
     } else {
         let reason = row["reason"].as_str().unwrap_or_default();
         println!("final_verify: NOT reproduced ({reason})");
         anyhow::ensure!(row["failureKind"] == "threshold", "{reason}");
     }
-    Ok(())
+    Ok(Some(reproduced))
 }
 
 pub struct RsiRound<'a> {
@@ -894,9 +959,37 @@ pub struct RsiRound<'a> {
     pub rows: Vec<Value>,
     log: &'a mut File,
     learning: &'a Learning,
+    coverage: Option<&'a CoverageSidecar>,
+    progress: Option<&'a ProgressWriter>,
 }
 
 impl RsiRound<'_> {
+    /// Tells the progress of an attempt of the job `id`, which a beam or the main worktree has.
+    pub fn tell(&self, id: &Value, attempt: u32, event: impl FnOnce(&ProgressWriter, &Attempt)) {
+        if let Some(progress) = self.progress {
+            let beam = id["beam"].as_u64();
+            let attempt = Attempt {
+                round: self.round,
+                attempt,
+                slot: &beam.map_or("main".into(), |i| format!("b{i}")),
+                candidate: id["candidate"].as_str().unwrap_or_default(),
+            };
+            event(progress, &attempt);
+        }
+    }
+
+    /// Tells that an attempt ended as the row logged last says.
+    fn tell_done(&self, id: &Value, attempt: u32) {
+        if let Some(row) = self.rows.last() {
+            self.tell(id, attempt, |p, a| {
+                p.attempt_done(a, row, self.learning.roles());
+                if let Some(sha) = row["commit"].as_str() {
+                    p.candidate_promote(a, sha);
+                }
+            });
+        }
+    }
+
     pub fn scope(&self) -> TriageScope {
         let t = &self.cfg.target;
         triage::run_scope(&t.seed, t.seed_direction, t.seed_depth, &t.include_prefix)
@@ -915,7 +1008,7 @@ impl RsiRound<'_> {
         let mut skip = resume.completed_in_round;
         let mut pending = Vec::new();
         let pick = |queue: &Queue, skip: &HashSet<String>, id: Option<&str>| {
-            triage::rsi_candidates_scoped_with_memory(
+            triage::rsi_candidates_scoped_with_memory_with_coverage(
                 base,
                 queue,
                 target.objective,
@@ -929,6 +1022,7 @@ impl RsiRound<'_> {
                 &scope,
                 Some(&self.learning.memory),
                 None,
+                self.coverage,
             )
         };
         if let Some((id, attempt)) = resume.interrupted {
@@ -1184,8 +1278,9 @@ impl RsiRound<'_> {
             task.push_str("Avoid C/C++ undefined behavior (out-of-bounds access, uninitialized reads, strict aliasing violations, memory leaks) and keep public header/ABI compatibility with callers.\n");
         }
         let (sidecar, wt) = (self.sidecar.as_ref(), self.gate.wt);
-        triage::attach_briefs(base, std::slice::from_mut(&mut cand), sidecar, Some(wt))?;
-        let Some(pack) = pack_with_memory(
+        let briefs = std::slice::from_mut(&mut cand);
+        triage::attach_briefs_with_coverage(base, briefs, sidecar, Some(wt), self.coverage)?;
+        let Some(pack) = pack_with_memory_with_coverage(
             base,
             wt,
             &cand,
@@ -1193,6 +1288,7 @@ impl RsiRound<'_> {
             self.prev_sidecar.as_ref(),
             &history,
             self.learning.lessons(&r.id),
+            self.coverage,
         )?
         else {
             return Ok(None);
@@ -1222,8 +1318,10 @@ impl RsiRound<'_> {
         let mut out = PhaseAOutcome::default();
         let t = &mut out.stage_seconds;
         let cfg = self.cfg;
+        let stage = |name| self.tell(&job.id, job.attempt, |p, a| p.attempt_stage(a, name));
         out.error = (|| {
             if run_agent_flag {
+                stage("agent");
                 timed(&mut t.agent, 0, || {
                     let control = Gate::control_bin_exe(gate.run_state);
                     let (cmd, stdin) =
@@ -1238,6 +1336,7 @@ impl RsiRound<'_> {
                     .map_err(|e| e.to_string())
                 })?;
             }
+            stage("stage0");
             timed(&mut t.stage0, 0, || {
                 if gate.state != gate.run_state {
                     beam::verify_owned_detached_worktree(&gate.args.repo, gate.wt)
@@ -1252,9 +1351,11 @@ impl RsiRound<'_> {
                 out.changed_loc = gate.check_changed_loc(limit)?;
                 gate.check_build()
             })?;
+            stage("stage1");
             out.ran_all_tests = timed(&mut t.stage1, 1, || {
                 gate.stage1_rsi(base, &job.pack.tests, Some(&cfg.build))
             })?;
+            stage("stage2_build");
             let bin = timed(&mut t.stage2_build, 2, || {
                 if gate.cpp {
                     gate.verify_rsi_release(&cfg.build)
@@ -1262,6 +1363,7 @@ impl RsiRound<'_> {
                     gate.build_rsi_release(&cfg.build)
                 }
             })?;
+            stage("stage2_oracle");
             let oracle = timed(&mut t.stage2_oracle, 2, || {
                 gate.verify_rsi_stage2a_oracle(cfg, self.corpus, &bin)
             });
@@ -1276,8 +1378,8 @@ impl RsiRound<'_> {
         &self,
         gate: &Gate,
         base: &Atlas,
+        job: &Job,
         a: &PhaseAOutcome,
-        attempt: u32,
     ) -> PhaseBOutcome {
         let mut out = PhaseBOutcome {
             stage_seconds: a.stage_seconds.clone(),
@@ -1285,10 +1387,12 @@ impl RsiRound<'_> {
         };
         let t = &mut out.stage_seconds;
         let cfg = self.cfg;
+        let stage = |name| self.tell(&job.id, job.attempt, |p, a| p.attempt_stage(a, name));
         let result = (|| {
             if let Some(error) = &a.error {
                 return Err(error.clone());
             }
+            stage("stage2_bench");
             timed(&mut t.stage2_bench, 2, || {
                 let bench = gate.verify_rsi_stage2b_with_holdouts(
                     cfg,
@@ -1306,6 +1410,7 @@ impl RsiRound<'_> {
                     Stage2Verdict::Holdout => Err(HOLDOUT_FAILED.into()),
                 }
             })?;
+            stage("stage3");
             timed(&mut t.stage3, 3, || {
                 gate.run_extra_check(a.after_bin.as_deref())?;
                 let (head, violations) = gate.stage3(
@@ -1327,7 +1432,7 @@ impl RsiRound<'_> {
             (
                 stage,
                 reason,
-                stage == 3 && attempt < cfg.target.max_attempts,
+                stage == 3 && job.attempt < cfg.target.max_attempts,
             )
         });
         out
@@ -1340,7 +1445,7 @@ impl RsiRound<'_> {
         job: &Job,
         a: &PhaseAOutcome,
     ) -> anyhow::Result<(PhaseBOutcome, Evidence)> {
-        let b = self.run_phase_b(gate, base, a, job.attempt);
+        let b = self.run_phase_b(gate, base, job, a);
         let t = &b.stage_seconds;
         let evidence = Evidence {
             attempts_used: job.attempt,
@@ -1386,11 +1491,13 @@ impl RsiRound<'_> {
         writeln!(self.log, "{row}")?;
         self.learning.remember_new(std::slice::from_ref(&row))?;
         self.rows.push(row);
+        self.tell_done(id, e.attempts_used);
         Ok(())
     }
 
     pub fn fail(
         &mut self,
+        gate: &Gate,
         job: &mut Job,
         e: &Evidence,
         ran_all_tests: bool,
@@ -1401,6 +1508,13 @@ impl RsiRound<'_> {
             row["retryable"] = json!(true);
         }
         self.record(&job.id, e, row)?;
+        // Nothing is staged yet when the agent itself failed.
+        let kept = gate.staged_diff_shortstat().unwrap_or_default();
+        let kept = if kept.is_empty() {
+            kept
+        } else {
+            format!("Kept edits in worktree:\n{kept}\n\n")
+        };
         let mut hint = String::new();
         if stage == 2
             && reason != HOLDOUT_FAILED
@@ -1429,7 +1543,7 @@ impl RsiRound<'_> {
             }
         }
         job.feedback = format!(
-            "\n\n## The previous attempt failed\n\nYour changes are still in the folder. Fix this:\n\n{hint}{reason}\n"
+            "\n\n## The previous attempt failed\n\nYour changes are still in the folder. Fix this:\n\n{kept}{hint}{reason}\n"
         );
         job.attempt += 1;
         Ok(())
@@ -1448,10 +1562,11 @@ impl RsiRound<'_> {
                 job.resume_feedback(last);
             }
             while job.attempt <= self.cfg.target.max_attempts {
+                self.tell(&job.id, job.attempt, |p, a| p.attempt_start(a));
                 let a = self.run_phase_a(gate, base, &job, true);
                 let (b, e) = self.finish(gate, base, &job, &a)?;
                 if let Some(err) = b.error {
-                    self.fail(&mut job, &e, a.ran_all_tests, err)?;
+                    self.fail(gate, &mut job, &e, a.ran_all_tests, err)?;
                     continue;
                 }
                 let sha = commit_rsi(gate, &job.id, "")?;
@@ -1534,6 +1649,8 @@ mod tests {
                 ],
                 log: &mut log,
                 learning: &learning,
+                coverage: None,
+                progress: None,
             };
             let resume = ledger::RoundResume {
                 interrupted: Some(("a".into(), 1)),

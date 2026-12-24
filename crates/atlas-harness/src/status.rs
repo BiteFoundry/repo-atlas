@@ -1,6 +1,5 @@
 //! `atlas-harness status`: where a run stands, from the files it keeps. Nothing is written, and no
 //! holdout workload's name, number or error is shown.
-#![allow(dead_code)] // the command line calls it in another lane
 
 use crate::{ledger, progress, report};
 use anyhow::{Context, Result, ensure};
