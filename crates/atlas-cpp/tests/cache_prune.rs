@@ -749,7 +749,7 @@ fn a_deep_check_reads_the_ir_of_a_result() {
 fn a_miss_is_told_with_its_reason() {
     let root = header_project("ops-miss");
     build(&root);
-    let header = root.join("second/h.h");
+    let header = root.join("second").join("h.h");
     let missed = |reason: &str, detail: Option<&Path>| {
         let found = inspect(&root, false).unwrap();
         assert_eq!((found.hits, found.misses), (0, 1), "{reason}");
@@ -760,7 +760,7 @@ fn a_miss_is_told_with_its_reason() {
         );
         assert_eq!(sample.get("detail"), detail.map(|p| json!(p)).as_ref());
     };
-    let shadow = root.join("first/h.h");
+    let shadow = root.join("first").join("h.h");
     fs::write(&shadow, "").unwrap();
     missed("shadowed", Some(&shadow));
     fs::remove_file(&shadow).unwrap();

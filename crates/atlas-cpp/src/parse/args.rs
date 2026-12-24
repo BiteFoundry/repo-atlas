@@ -554,7 +554,7 @@ pub fn clang_args_for_scope(unit: &Unit, scope: &Scope) -> Vec<String> {
         .any(|a| a == "-resource-dir" || a.starts_with("-resource-dir="))
         && let Some(dir) = &scope.clang_resource_dir
     {
-        let resolved = if dir.is_absolute() {
+        let resolved = if dir.is_absolute() || dir.has_root() {
             dir.to_string_lossy().into_owned()
         } else {
             let env_cwd = std::env::current_dir().unwrap_or_else(|_| unit.dir.clone());
