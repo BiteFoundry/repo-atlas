@@ -264,9 +264,9 @@ pub fn impact(
         (&a.kind, &a.name, &a.via_handler).cmp(&(&b.kind, &b.name, &b.via_handler))
     });
 
-    out.tests = crate::tests_for(atlas, view, targets, coverage)
-        .tests
-        .into_iter()
+    let found = crate::tests_for(atlas, view, targets, coverage);
+    out.zero_tests_reason = found.zero_tests_reason;
+    out.tests = (found.tests.into_iter())
         .map(|t| ImpactTest {
             name: t.name,
             krate: t.krate,
@@ -377,6 +377,8 @@ fn risk(change: ChangeKind, r: &ImpactResult) -> RiskScore {
         ChangeKind::Move | ChangeKind::Rename => 10,
         ChangeKind::Body => 5,
     };
+    // a test only mapped to the file may not run the target
+    let untested = r.tests.iter().all(|t| t.source == "file_map");
     let capped = |n: usize, each: u32, cap: u32| (n as u32).saturating_mul(each).min(cap);
     let factors: Vec<RiskFactor> = [
         ("change_kind", 1, change_points),
@@ -405,7 +407,7 @@ fn risk(change: ChangeKind, r: &ImpactResult) -> RiskScore {
             1,
             u32::from(r.has_inferred_callers) * 10,
         ),
-        ("no_tests", 1, u32::from(r.tests.is_empty()) * 15),
+        ("no_tests", 1, u32::from(untested) * 15),
     ]
     .into_iter()
     .filter(|&(_, _, points)| points > 0)
