@@ -166,73 +166,160 @@ impl Profile {
 /// The files `parsed` read, starting from the source file and the `-include` and `-imacros`
 /// files of `args`, through each file's `#include` directives; and whether a directive named a
 /// file clang did not find.
-pub(super) fn includes(
-    parsed: &clang::TranslationUnit,
-    unit: &Unit,
-    args: &[String],
-    mut directives: HashMap<PathBuf, Vec<Option<PathBuf>>>,
-) -> (Vec<PathBuf>, bool) {
-    let mut roots = vec![unit.file.clone()];
-    let push_root = |roots: &mut Vec<PathBuf>, f: &str| {
-        if !f.is_empty() {
-            roots.push(absolute(&unit.dir, f).into());
-        }
-    };
-    let observe_forwarded = |roots: &mut Vec<PathBuf>, word: &str, expect_file: &mut bool| {
-        if std::mem::take(expect_file) {
-            push_root(roots, word);
-            return;
+/// Extracts forced-include (`-include`/`-imacros`) paths from `args`, returning `(path, forwarded)`.
+fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
+    const OTHER_VAL_OPTS: [&str; 14] = [
+        "-D",
+        "-U",
+        "-x",
+        "-target",
+        "-arch",
+        "-I",
+        "-isystem",
+        "-isystem-after",
+        "-iquote",
+        "-idirafter",
+        "-include-pch",
+        "-fmodule-map-file",
+        "--sysroot",
+        "-resource-dir",
+    ];
+    enum Expect {
+        None,
+        File,
+        Skip,
+    }
+    fn observe_forwarded<'a>(out: &mut Vec<(&'a str, bool)>, word: &'a str, expect: &mut Expect) {
+        const OTHER_VAL_OPTS: [&str; 14] = [
+            "-D",
+            "-U",
+            "-x",
+            "-target",
+            "-arch",
+            "-I",
+            "-isystem",
+            "-isystem-after",
+            "-iquote",
+            "-idirafter",
+            "-include-pch",
+            "-fmodule-map-file",
+            "--sysroot",
+            "-resource-dir",
+        ];
+        match std::mem::replace(expect, Expect::None) {
+            Expect::None => {}
+            Expect::File => {
+                if !word.is_empty() {
+                    out.push((word, true));
+                }
+                return;
+            }
+            Expect::Skip => return,
         }
         if matches!(word, "-include" | "-imacros") {
-            *expect_file = true;
+            *expect = Expect::File;
+        } else if OTHER_VAL_OPTS.contains(&word) {
+            *expect = Expect::Skip;
         } else if !word.starts_with("-include-pch")
             && let Some(rest) = word
                 .strip_prefix("-include")
                 .or_else(|| word.strip_prefix("-imacros"))
         {
-            push_root(roots, rest.strip_prefix('=').unwrap_or(rest));
+            let f = rest.strip_prefix('=').unwrap_or(rest);
+            if !f.is_empty() {
+                out.push((f, true));
+            }
         }
-    };
-    let (mut fe_file, mut pp_file) = (false, false);
+    }
+    let mut out = Vec::new();
+    let (mut fe, mut pp) = (Expect::None, Expect::None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-Xclang" => {
                 if let Some(word) = it.next() {
-                    observe_forwarded(&mut roots, word, &mut fe_file);
+                    observe_forwarded(&mut out, word, &mut fe);
                 }
             }
             "-Xpreprocessor" => {
                 if let Some(word) = it.next() {
-                    observe_forwarded(&mut roots, word, &mut pp_file);
+                    observe_forwarded(&mut out, word, &mut pp);
                 }
             }
             f if f.starts_with("-Wp,") => {
                 for word in f["-Wp,".len()..].split(',') {
-                    observe_forwarded(&mut roots, word, &mut pp_file);
+                    observe_forwarded(&mut out, word, &mut pp);
                 }
             }
             "-include" | "-imacros" => {
-                if let Some(f) = it.next() {
-                    push_root(&mut roots, f);
+                if let Some(f) = it.next()
+                    && !f.is_empty()
+                {
+                    out.push((f, false));
                 }
+            }
+            f if OTHER_VAL_OPTS.contains(&f) => {
+                let _ = it.next();
             }
             f if f.starts_with("-include-pch") => {}
             f => {
                 if let Some(rest) = f
                     .strip_prefix("-include")
                     .or_else(|| f.strip_prefix("-imacros"))
+                    && !rest.is_empty()
                 {
-                    push_root(&mut roots, rest);
+                    out.push((rest, false));
                 }
             }
         }
     }
+    out
+}
+
+/// Whether `args` forwards any `-include` or `-imacros` through `-Xclang`, `-Xpreprocessor`, or `-Wp,`.
+pub(crate) fn has_forwarded_forced_include(args: &[String]) -> bool {
+    forced_include_entries(args)
+        .into_iter()
+        .any(|(_, forwarded)| forwarded)
+}
+
+pub(super) fn includes(
+    parsed: &clang::TranslationUnit,
+    unit: &Unit,
+    args: &[String],
+    mut directives: HashMap<PathBuf, Vec<Option<PathBuf>>>,
+) -> (Vec<PathBuf>, bool) {
+    let resource_include = args.iter().enumerate().rev().find_map(|(i, a)| {
+        if a == "-resource-dir" {
+            args.get(i + 1).map(|d| Path::new(d).join("include"))
+        } else {
+            a.strip_prefix("-resource-dir=")
+                .map(|d| Path::new(d).join("include"))
+        }
+    });
+    let mut roots = vec![(unit.file.clone(), false)];
+    for (f, _) in forced_include_entries(args) {
+        roots.push((PathBuf::from(f), true));
+    }
     let mut seen = HashSet::new();
     let mut missing = false;
     let mut stack = Vec::new();
-    for r in roots {
-        match parsed.get_file(&r) {
+    for (r, is_forced) in roots {
+        let resolved = if r.is_absolute() {
+            r.clone()
+        } else {
+            absolute(&unit.dir, &r.to_string_lossy()).into()
+        };
+        let found = parsed.get_file(&resolved).or_else(|| {
+            if is_forced && r.is_relative() {
+                resource_include
+                    .as_deref()
+                    .and_then(|inc| parsed.get_file(inc.join(&r)))
+            } else {
+                None
+            }
+        });
+        match found {
             Some(f) => stack.push(f.get_path()),
             None => missing = true,
         }

@@ -149,7 +149,16 @@ pub(crate) fn clang_args_inner(unit: &Unit, force_cpp: bool) -> Vec<String> {
 }
 
 fn clang_args_keep(unit: &Unit, force_cpp: bool, symlinks_keep: bool) -> Vec<String> {
-    let mut fixed = absolute_paths(&frontend_args(unit), &unit.dir, symlinks_keep);
+    let front = frontend_args(unit);
+    let c_mode = is_c(&unit.file, &front)
+        && !(is_c_source(&unit.file)
+            && !has_explicit_lang(&front)
+            && (is_cpp_driver(&unit.args) || force_cpp));
+    let env_cwd = std::env::current_dir().unwrap_or_else(|_| unit.dir.clone());
+    let mut fixed =
+        absolute_paths_with(&front, &unit.dir, &env_cwd, c_mode, symlinks_keep, |name| {
+            std::env::var(name).ok()
+        });
     fixed.push("-w".into());
     fixed.push("-fparse-all-comments".into());
     if is_c_source(&unit.file)
@@ -307,43 +316,80 @@ fn frontend_args(unit: &Unit) -> Vec<String> {
     out
 }
 
-/// Search directories extracted from a unit's flags in Clang's lookup order.
+/// One header-search tier in Clang's driver->cc1 order: direct driver flags first, then
+/// `-Wp,`/`-Xpreprocessor`, then `-Xclang`.
+#[derive(Default)]
+struct TierDirs {
+    direct: Vec<String>,
+    preprocessor: Vec<String>,
+    frontend: Vec<String>,
+}
+
+impl TierDirs {
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.direct
+            .iter()
+            .chain(&self.preprocessor)
+            .chain(&self.frontend)
+            .map(String::as_str)
+    }
+}
+
+/// Search directories extracted from a unit's flags and environment in Clang's exact lookup order:
+/// `-iquote` (direct -> `-Wp,`/`-Xpreprocessor` -> `-Xclang`),
+/// `-I` (direct -> `-Wp,`/`-Xpreprocessor` -> `-Xclang`) -> `CPATH`,
+/// `-isystem` (direct -> `-Wp,`/`-Xpreprocessor` -> `-Xclang`) -> `C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH`,
+/// `-isystem-after`/`-idirafter` (direct -> `-Wp,`/`-Xpreprocessor` -> `-Xclang`).
 #[derive(Default)]
 struct ExplicitSearchDirs {
-    iquote: Vec<String>,
-    include: Vec<String>,
-    isystem: Vec<String>,
-    idirafter: Vec<String>,
+    iquote: TierDirs,
+    include: TierDirs,
+    cpath: Vec<String>,
+    isystem: TierDirs,
+    lang_env: Vec<String>,
+    after: TierDirs,
 }
 
 impl ExplicitSearchDirs {
-    fn push(&mut self, flag: &str, raw: &str, abs: &impl Fn(&str) -> String) {
+    fn push(&mut self, channel: u8, flag: &str, raw: &str, abs: &impl Fn(&str) -> String) {
         if raw.is_empty() || raw == "-" || raw.starts_with('=') {
             return;
         }
         let dir = abs(raw);
-        match flag {
-            "-iquote" => self.iquote.push(dir),
-            "-I" => self.include.push(dir),
-            "-isystem" | "-isystem-after" => self.isystem.push(dir),
-            "-idirafter" => self.idirafter.push(dir),
-            _ => {}
+        let tier = match flag {
+            "-iquote" => &mut self.iquote,
+            "-I" => &mut self.include,
+            "-isystem" => &mut self.isystem,
+            "-isystem-after" | "-idirafter" => &mut self.after,
+            _ => return,
+        };
+        match channel {
+            0 => tier.direct.push(dir),
+            1 => tier.preprocessor.push(dir),
+            _ => tier.frontend.push(dir),
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = &str> {
         self.iquote
             .iter()
-            .chain(&self.include)
-            .chain(&self.isystem)
-            .chain(&self.idirafter)
-            .map(String::as_str)
+            .chain(self.include.iter())
+            .chain(self.cpath.iter().map(String::as_str))
+            .chain(self.isystem.iter())
+            .chain(self.lang_env.iter().map(String::as_str))
+            .chain(self.after.iter())
     }
 }
 
-/// Collects explicit search directories (`-iquote`, `-I`, `-isystem`, `-isystem-after`,
-/// `-idirafter`) from both direct and forwarded (`-Xclang`, `-Xpreprocessor`, `-Wp,`) options.
-fn collect_search_dirs(args: &[String], abs: &impl Fn(&str) -> String) -> ExplicitSearchDirs {
+/// Collects explicit and environment search directories in Clang's effective lookup order.
+fn collect_search_dirs(
+    args: &[String],
+    abs: &impl Fn(&str) -> String,
+    env_cwd: &Path,
+    c_mode: bool,
+    symlinks_keep: bool,
+    get_env: &impl Fn(&str) -> Option<String>,
+) -> ExplicitSearchDirs {
     const SEARCH_FLAGS: [&str; 5] = ["-iquote", "-I", "-isystem-after", "-isystem", "-idirafter"];
     enum Pending {
         None,
@@ -351,31 +397,32 @@ fn collect_search_dirs(args: &[String], abs: &impl Fn(&str) -> String) -> Explic
         Skip,
     }
     let mut dirs = ExplicitSearchDirs::default();
-    let observe = |dirs: &mut ExplicitSearchDirs, word: &str, pending: &mut Pending| {
-        match std::mem::replace(pending, Pending::None) {
-            Pending::None => {}
-            Pending::Search(flag) => {
-                dirs.push(flag, word, abs);
+    let observe =
+        |dirs: &mut ExplicitSearchDirs, channel: u8, word: &str, pending: &mut Pending| {
+            match std::mem::replace(pending, Pending::None) {
+                Pending::None => {}
+                Pending::Search(flag) => {
+                    dirs.push(channel, flag, word, abs);
+                    return;
+                }
+                Pending::Skip => return,
+            }
+            if let Some(&flag) = SEARCH_FLAGS.iter().find(|&&f| f == word) {
+                *pending = Pending::Search(flag);
                 return;
             }
-            Pending::Skip => return,
-        }
-        if let Some(&flag) = SEARCH_FLAGS.iter().find(|&&f| f == word) {
-            *pending = Pending::Search(flag);
-            return;
-        }
-        if FORWARDED_FILE_OPTS.contains(&word)
-            || FORWARDED_PATH_OPTS.contains(&word)
-            || PATH_OPTS.contains(&word)
-            || TAKES_VALUE.contains(&word)
-        {
-            *pending = Pending::Skip;
-            return;
-        }
-        if let Some((flag, p)) = attached(word, &SEARCH_FLAGS) {
-            dirs.push(flag, p, abs);
-        }
-    };
+            if FORWARDED_FILE_OPTS.contains(&word)
+                || FORWARDED_PATH_OPTS.contains(&word)
+                || PATH_OPTS.contains(&word)
+                || TAKES_VALUE.contains(&word)
+            {
+                *pending = Pending::Skip;
+                return;
+            }
+            if let Some((flag, p)) = attached(word, &SEARCH_FLAGS) {
+                dirs.push(channel, flag, p, abs);
+            }
+        };
     let (mut to_frontend, mut to_preprocessor) = (Pending::None, Pending::None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -383,17 +430,17 @@ fn collect_search_dirs(args: &[String], abs: &impl Fn(&str) -> String) -> Explic
         match f {
             "-Xclang" => {
                 if let Some(word) = it.next() {
-                    observe(&mut dirs, word, &mut to_frontend);
+                    observe(&mut dirs, 2, word, &mut to_frontend);
                 }
             }
             "-Xpreprocessor" => {
                 if let Some(word) = it.next() {
-                    observe(&mut dirs, word, &mut to_preprocessor);
+                    observe(&mut dirs, 1, word, &mut to_preprocessor);
                 }
             }
             _ if f.starts_with("-Wp,") => {
                 for word in f["-Wp,".len()..].split(',') {
-                    observe(&mut dirs, word, &mut to_preprocessor);
+                    observe(&mut dirs, 1, word, &mut to_preprocessor);
                 }
             }
             _ if TAKES_VALUE.contains(&f) => {
@@ -401,7 +448,7 @@ fn collect_search_dirs(args: &[String], abs: &impl Fn(&str) -> String) -> Explic
             }
             _ if SEARCH_FLAGS.contains(&f) => {
                 if let Some(p) = it.next() {
-                    dirs.push(f, p, abs);
+                    dirs.push(0, f, p, abs);
                 }
             }
             _ if PATH_OPTS.contains(&f) || f == "-include" => {
@@ -409,21 +456,64 @@ fn collect_search_dirs(args: &[String], abs: &impl Fn(&str) -> String) -> Explic
             }
             _ => {
                 if let Some((flag, p)) = attached(f, &SEARCH_FLAGS) {
-                    dirs.push(flag, p, abs);
+                    dirs.push(0, flag, p, abs);
                 }
             }
         }
     }
+    let collect_env = |name: &str| -> Vec<String> {
+        let Some(list) = get_env(name).filter(|l| !l.is_empty()) else {
+            return Vec::new();
+        };
+        std::env::split_paths(&list)
+            .map(|d| {
+                let s = d.to_string_lossy();
+                if s.is_empty() {
+                    crate::paths::normalize_path(env_cwd, symlinks_keep)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    absolute_in(env_cwd, &s, symlinks_keep)
+                }
+            })
+            .collect()
+    };
+    let no_std_inc = args
+        .iter()
+        .any(|a| a == "-nostdinc" || a == "-nostdlibinc" || (!c_mode && a == "-nostdinc++"));
+    dirs.cpath = collect_env("CPATH");
+    dirs.lang_env = if no_std_inc {
+        Vec::new()
+    } else {
+        collect_env(if c_mode {
+            "C_INCLUDE_PATH"
+        } else {
+            "CPLUS_INCLUDE_PATH"
+        })
+    };
     dirs
 }
 
 /// `args` with the paths of their path options absolute against `dir`; the search folders as
 /// two arguments each. What goes past the driver (`-Xclang`, `-Xpreprocessor`, `-Wp,`) still does.
+#[cfg(test)]
 fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<String> {
+    absolute_paths_with(args, dir, dir, false, symlinks_keep, |_| None)
+}
+
+fn absolute_paths_with(
+    args: &[String],
+    dir: &Path,
+    env_cwd: &Path,
+    c_mode: bool,
+    symlinks_keep: bool,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let abs = |p: &str| absolute_in(dir, p, symlinks_keep);
-    let search_dirs = collect_search_dirs(args, &abs);
+    let search_dirs = collect_search_dirs(args, &abs, env_cwd, c_mode, symlinks_keep, &get_env);
     // clang looks for `-imacros` / forwarded `-include` in the command's folder first, then in
-    // the unit's explicit search folders (`-iquote`, `-I`, `-isystem`, `-idirafter`).
+    // search folders (direct -> forwarded -> env) in Clang's exact order. If still not found, an
+    // unrelated file of the same name in the CLI process's working directory must NOT shadow it.
     let macros_file = |p: &str| {
         if Path::new(p).is_absolute() {
             return Some(abs(p));
@@ -432,10 +522,16 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
         if Path::new(&first).is_file() {
             return Some(first);
         }
-        search_dirs
+        if let Some(found) = search_dirs
             .iter()
             .map(|d| absolute_in(Path::new(d), p, symlinks_keep))
             .find(|cand| Path::new(cand).is_file())
+        {
+            return Some(found);
+        }
+        // A14: prevent libclang from silently reading an unrelated file in the CLI/worker CWD.
+        let in_proc_cwd = absolute_in(env_cwd, p, symlinks_keep);
+        (in_proc_cwd != first && Path::new(&in_proc_cwd).is_file()).then_some(first)
     };
     let attached_path = |f: &str| {
         let (flag, p) = attached(f, &PATH_ATTACHED).filter(|_| !LINKER_B.contains(&f))?;
@@ -1246,6 +1342,57 @@ mod tests {
                 false,
             ),
             vec!["-Wp,-D,-Ifake", "-Wp,-imacros,only_fake.h"]
+        );
+        // A26: direct `-I` beats forwarded `-Wp,-I` / `-Xclang -I`; CPATH beats `-isystem`
+        for d in ["first", "second", "env_cpath", "poison_cwd"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("first/conflict.h"), "#error first\n").unwrap();
+        std::fs::write(root.join("second/conflict.h"), "#define OK 1\n").unwrap();
+        std::fs::write(root.join("env_cpath/cfg.h"), "#define ENV 1\n").unwrap();
+        std::fs::write(root.join("poison_cwd/missing.h"), "#error poison\n").unwrap();
+        assert_eq!(
+            absolute_paths_with(
+                &args(&["-Wp,-I,first", "-Isecond", "-Wp,-imacros,conflict.h"]),
+                &root,
+                &root,
+                true,
+                false,
+                |_| None,
+            ),
+            vec![
+                format!("-Wp,-I,{}", at("first")),
+                "-I".into(),
+                at("second"),
+                format!("-Wp,-imacros,{}", at2("second", "conflict.h")),
+            ]
+        );
+        assert_eq!(
+            absolute_paths_with(
+                &args(&["-isystem", "sys", "-Wp,-imacros,cfg.h"]),
+                &root,
+                &root,
+                true,
+                false,
+                |n| (n == "CPATH").then(|| "env_cpath".into()),
+            ),
+            vec![
+                "-isystem".into(),
+                at("sys"),
+                format!("-Wp,-imacros,{}", at2("env_cpath", "cfg.h")),
+            ]
+        );
+        // A14: unresolved header shadowed only in process CWD is pinned to unit.dir (nonexistent)
+        assert_eq!(
+            absolute_paths_with(
+                &args(&["-Wp,-imacros,missing.h"]),
+                &root,
+                &root.join("poison_cwd"),
+                true,
+                false,
+                |_| None,
+            ),
+            vec![format!("-Wp,-imacros,{}", at("missing.h"))]
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

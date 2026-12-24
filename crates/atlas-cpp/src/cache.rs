@@ -1267,8 +1267,15 @@ impl Session<'_> {
         put(&self.generic(&unit.dir.to_string_lossy()));
         // the arguments clang gets, without the overlay's temporary VFS file: the overlaid
         // content is in the hashes
-        for a in crate::parse::clang_args_for_scope(unit, self.scope) {
-            put(&self.generic(&a));
+        let clang_args = crate::parse::clang_args_for_scope(unit, self.scope);
+        for a in &clang_args {
+            put(&self.generic(a));
+        }
+        // A25: pre-v0.9.0 entries omitted forwarded `-Xclang`/`-Xpreprocessor`/`-Wp,`
+        // `-include`/`-imacros` files from `meta.deps`; distinguish only commands that use them
+        // so legacy entries cannot reuse without re-tracking forced-header dependencies.
+        if crate::parse::has_forwarded_forced_include(&clang_args) {
+            put("forwarded_forced_inc_v1");
         }
         // the header search environment clang reads besides its arguments
         for (name, value) in crate::pch::search_env(&unit.args) {
