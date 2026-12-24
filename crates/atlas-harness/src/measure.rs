@@ -4,7 +4,8 @@ use crate::config::WorkloadSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs, io};
 
 pub use crate::config::Objective as MeasureObjective;
@@ -332,7 +333,7 @@ pub(crate) fn clear_output(path: &Path) -> Result<(), String> {
     }
 }
 
-fn capture(wt: &Path, cmd: &mut Command, extra_path: Option<&Path>) -> Result<Vec<u8>, String> {
+fn output(wt: &Path, cmd: &mut Command, extra_path: Option<&Path>) -> Result<Output, String> {
     cmd.current_dir(wt);
     if let Some(dir) = extra_path {
         let path = env::var_os("PATH").unwrap_or_default();
@@ -342,9 +343,11 @@ fn capture(wt: &Path, cmd: &mut Command, extra_path: Option<&Path>) -> Result<Ve
             env::join_paths(paths).map_err(|e| format!("PATH: {e}"))?,
         );
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    cmd.output()
+        .map_err(|e| format!("{:?}: {e}", cmd.get_program()))
+}
+
+fn stdout_of(cmd: &Command, out: Output) -> Result<Vec<u8>, String> {
     if !out.status.success() {
         let stderr = std::str::from_utf8(&out.stderr).unwrap_or_default();
         return Err(format!("{:?}: {}\n{stderr}", cmd.get_program(), out.status));
@@ -430,7 +433,9 @@ pub fn run_oracle_capture_argv(
     if let Some(path) = &file {
         clear_output(path)?;
     }
-    let stdout = capture(wt, Command::new(&argv[0]).args(&argv[1..]), extra_path)?;
+    let mut cmd = Command::new(&argv[0]);
+    let out = output(wt, cmd.args(&argv[1..]), extra_path)?;
+    let stdout = stdout_of(&cmd, out)?;
     let Some(path) = file else { return Ok(stdout) };
     if !path.is_file() {
         return Err(format!("{} did not create {}", argv[0], path.display()));
@@ -477,6 +482,32 @@ pub fn parse_single_hyperfine(json: &str) -> Result<RunMetrics, String> {
     .validate()
 }
 
+/// Set once hyperfine refuses the instructions metric, so later runs of this process skip it.
+static HYPERFINE_INSTRUCTIONS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether hyperfine's stderr says that this host cannot count instructions.
+pub fn is_metric_unsupported_error(stderr: &str) -> bool {
+    let text = stderr.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    // The workload started, so its metrics were accepted.
+    if has(&["non-zero exit code", "terminated by signal", "timed out"]) {
+        return false;
+    }
+    has(&["perf_event_paranoid", "failed to open perf"])
+        || text.contains("instructions")
+            && has(&[
+                "unsupported",
+                "not supported",
+                "unknown",
+                "invalid",
+                "permission",
+                "perf_event",
+                "not available",
+                "not allowed",
+            ])
+}
+
+/// One run timed in wall clock, without asking for instructions.
 pub fn run_once_hyperfine(
     wt: &Path,
     scratch_json: &Path,
@@ -484,37 +515,90 @@ pub fn run_once_hyperfine(
     scratch_out: Option<&Path>,
     extra_path: Option<&Path>,
 ) -> Result<RunMetrics, String> {
+    run_once_hyperfine_with_metric(
+        wt,
+        scratch_json,
+        cmd,
+        scratch_out,
+        extra_path,
+        MeasureTimeMetric::Wall,
+    )
+}
+
+/// One run. Requested instructions are left out where the host cannot count them.
+pub fn run_once_hyperfine_with_metric(
+    wt: &Path,
+    scratch_json: &Path,
+    cmd: &str,
+    scratch_out: Option<&Path>,
+    extra_path: Option<&Path>,
+    requested: MeasureTimeMetric,
+) -> Result<RunMetrics, String> {
     let json = wt.join(scratch_json);
-    clear_output(&json)?;
-    if let Some(out) = scratch_out {
-        clear_output(&wt.join(out))?;
-    }
-    let metrics = if cfg!(windows) {
+    let run = |metrics: &str| {
+        clear_output(&json)?;
+        if let Some(out) = scratch_out {
+            clear_output(&wt.join(out))?;
+        }
+        let mut c = Command::new("hyperfine");
+        c.args([
+            "--runs",
+            "1",
+            "--shell=none",
+            "--metrics",
+            metrics,
+            "--export-json",
+        ])
+        .arg(scratch_json)
+        .arg(cmd);
+        let out = output(wt, &mut c, extra_path)?;
+        Ok::<_, String>((c, out))
+    };
+    let plain = if cfg!(windows) {
         "time_wall_clock"
     } else {
         "time_wall_clock,memory_peak_resident"
     };
-    let mut c = Command::new("hyperfine");
-    c.args([
-        "--runs",
-        "1",
-        "--shell=none",
-        "--metrics",
-        metrics,
-        "--export-json",
-    ])
-    .arg(scratch_json)
-    .arg(cmd);
-    capture(wt, &mut c, extra_path)?;
+    let probe = cfg!(unix)
+        && requested == MeasureTimeMetric::Instructions
+        && !HYPERFINE_INSTRUCTIONS_UNSUPPORTED.load(Ordering::Relaxed);
+    let (mut c, mut out) = run(if probe {
+        "instructions,time_wall_clock,memory_peak_resident"
+    } else {
+        plain
+    })?;
+    if probe
+        && !out.status.success()
+        && is_metric_unsupported_error(&String::from_utf8_lossy(&out.stderr))
+    {
+        HYPERFINE_INSTRUCTIONS_UNSUPPORTED.store(true, Ordering::Relaxed);
+        (c, out) = run(plain)?;
+    }
+    stdout_of(&c, out)?;
     regular_output(&json)?;
     let data = fs::read_to_string(&json).map_err(|e| format!("{}: {e}", json.display()))?;
     parse_single_hyperfine(&data)
 }
 
-/// Alternate execution order, keeping every stored pair in (before, after) order.
 pub fn measure_pairs<F>(
     name: &str,
     time_metric: MeasureTimeMetric,
+    ab_pairs: usize,
+    require_rss: bool,
+    run_one: F,
+) -> Result<WorkloadBench, String>
+where
+    F: FnMut(bool) -> Result<RunMetrics, String>,
+{
+    measure_pairs_with_lock(name, time_metric, None, ab_pairs, require_rss, run_one)
+}
+
+/// Alternate execution order, keeping every stored pair in (before, after) order. With a lock,
+/// that metric is the measured one and `requested_time` is only recorded.
+pub fn measure_pairs_with_lock<F>(
+    name: &str,
+    requested_time: MeasureTimeMetric,
+    lock_metric: Option<MeasureTimeMetric>,
     ab_pairs: usize,
     require_rss: bool,
     mut run_one: F,
@@ -535,7 +619,10 @@ where
             (first, second)
         });
     }
-    summarize_workload(name, time_metric, require_rss, &pairs)
+    match lock_metric {
+        None => summarize_workload(name, requested_time, require_rss, &pairs),
+        lock => summarize_workload_strict(name, requested_time, require_rss, &pairs, lock),
+    }
 }
 
 fn median(values: impl Iterator<Item = f64>) -> f64 {
@@ -550,6 +637,13 @@ fn medians(pairs: &[(f64, f64)]) -> (f64, f64, f64) {
         median(pairs.iter().map(|&(_, a)| a)),
         median(pairs.iter().map(|&(b, a)| (b - a) / b * 100.0)),
     )
+}
+
+/// The lowest and the highest gain of a single pair, in percent of its baseline.
+fn pct_bounds(pairs: &[(f64, f64)]) -> (Option<f64>, Option<f64>) {
+    let usable = pairs.iter().filter(|(b, _)| *b > 0.0 && b.is_finite());
+    let pct = usable.map(|&(b, a)| (b - a) / b * 100.0);
+    (pct.clone().reduce(f64::min), pct.reduce(f64::max))
 }
 
 // Rank raw differences. Scaling each by its own baseline can break ties.
@@ -604,11 +698,17 @@ pub fn summarize_workload_strict(
         ("wall", &wall, (before_wall, after_wall, wall_speedup_pct))
     };
     let (before_time, after_time, speedup_pct) = stats;
+    let (min_speedup_pct, max_speedup_pct) = pct_bounds(time);
     let (before_rss, after_rss, rss_reduction_pct, p_rss) = if rss.len() == pairs.len() {
         let (b, a, pct) = medians(&rss);
         (Some(b), Some(a), Some(pct), Some(paired_p(&rss)))
     } else {
         (None, None, None, None)
+    };
+    let (min_rss_reduction_pct, max_rss_reduction_pct) = if rss.len() == pairs.len() {
+        pct_bounds(&rss)
+    } else {
+        (None, None)
     };
     Ok(WorkloadBench {
         name: name.into(),
@@ -622,8 +722,8 @@ pub fn summarize_workload_strict(
         before_time,
         after_time,
         speedup_pct,
-        min_speedup_pct: None,
-        max_speedup_pct: None,
+        min_speedup_pct,
+        max_speedup_pct,
         p_time: paired_p(time),
         before_wall,
         after_wall,
@@ -631,8 +731,8 @@ pub fn summarize_workload_strict(
         before_rss,
         after_rss,
         rss_reduction_pct,
-        min_rss_reduction_pct: None,
-        max_rss_reduction_pct: None,
+        min_rss_reduction_pct,
+        max_rss_reduction_pct,
         p_rss,
     })
 }
@@ -1128,6 +1228,144 @@ fi
         assert_eq!(run("write json").unwrap().time_wall, 2.);
         assert!(run("skip").unwrap_err().contains("scratch.json"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_refused_metric_counts_as_unsupported() {
+        for stderr in [
+            "error: invalid value 'instructions' for '--metrics <METRICS>'",
+            "Error: metric INSTRUCTIONS is Not Supported on this platform",
+            "Error: cannot count instructions\n\nCaused by:\n    Permission denied (os error 13)",
+            "consider lowering /proc/sys/kernel/perf_event_paranoid",
+            "Failed to open perf counter",
+        ] {
+            assert!(is_metric_unsupported_error(stderr), "{stderr}");
+        }
+        for stderr in [
+            "",
+            "Error: Command terminated with non-zero exit code: 1",
+            "bench: invalid instructions in input\nError: Command terminated with non-zero exit code: 2",
+            "decoding instructions timed out: permission",
+            "error: invalid input file",
+            "wrote 12 instructions",
+        ] {
+            assert!(!is_metric_unsupported_error(stderr), "{stderr}");
+        }
+    }
+
+    // The only test that requests instructions here, because the refusal is kept for the process.
+    #[cfg(unix)]
+    #[test]
+    fn hyperfine_drops_instructions_only_when_the_host_refuses_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let refused = || HYPERFINE_INSTRUCTIONS_UNSUPPORTED.load(Ordering::Relaxed);
+        HYPERFINE_INSTRUCTIONS_UNSUPPORTED.store(false, Ordering::Relaxed);
+        let dir = temp("metric-probe");
+        let stub = dir.join("hyperfine");
+        fs::write(
+            &stub,
+            r#"#!/bin/sh
+test ! -e "$7" && test ! -e scratch.out || exit 9
+echo "$5" >> calls
+echo partial > "$7"
+echo partial > scratch.out
+case "$8:$5" in
+fail:*) echo "Error: Command terminated with non-zero exit code: 1" >&2; exit 1 ;;
+refuse:instructions,*) echo "Error: metric 'instructions' is not supported" >&2; exit 1 ;;
+*:instructions,*) counted='"instructions":{"value":7},' ;;
+esac
+echo '{"results":[{"measurements":[{'"$counted"'"time_wall_clock":{"value":2},"memory_peak_resident":{"value":3}}]}]}' > "$7"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |cmd, metric| {
+            let _ = fs::remove_file(dir.join("calls"));
+            let (json, out) = (Path::new("scratch.json"), Path::new("scratch.out"));
+            let result =
+                run_once_hyperfine_with_metric(&dir, json, cmd, Some(out), Some(&dir), metric);
+            let calls = fs::read_to_string(dir.join("calls")).unwrap();
+            (result, calls)
+        };
+        let probed = "instructions,time_wall_clock,memory_peak_resident\n";
+        let plain = "time_wall_clock,memory_peak_resident\n";
+
+        let (m, calls) = run("ok", Instructions);
+        assert_eq!(m.unwrap().instructions, Some(7.));
+        assert_eq!(calls, probed);
+        let (m, calls) = run("ok", Wall);
+        assert_eq!(m.unwrap().instructions, None);
+        assert_eq!(calls, plain);
+
+        let (m, calls) = run("fail", Instructions);
+        assert!(m.unwrap_err().contains("non-zero exit code"));
+        assert_eq!(calls, probed);
+        assert!(!refused());
+
+        let (m, calls) = run("refuse", Instructions);
+        let m = m.unwrap();
+        assert_eq!(
+            (m.time_wall, m.instructions, m.rss_bytes),
+            (2., None, Some(3.))
+        );
+        assert_eq!(calls, format!("{probed}{plain}"));
+        assert!(refused());
+        assert_eq!(run("refuse", Instructions).1, plain);
+        HYPERFINE_INSTRUCTIONS_UNSUPPORTED.store(false, Ordering::Relaxed);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_picks_the_metric_and_keeps_the_requested_one() {
+        let run = |lock, counted: bool| {
+            measure_pairs_with_lock("w", Instructions, lock, 2, true, |after| {
+                let mut m = if after {
+                    sample(3., 5., 50.)
+                } else {
+                    sample(4., 10., 100.)
+                };
+                m.instructions = m.instructions.filter(|_| counted);
+                Ok(m)
+            })
+        };
+        for (lock, counted, metric, speedup) in [
+            (None, true, "instructions", 50.),
+            (None, false, "wall", 25.),
+            (Some(Instructions), true, "instructions", 50.),
+            (Some(Wall), true, "wall", 25.),
+            (Some(Wall), false, "wall", 25.),
+        ] {
+            let w = run(lock, counted).unwrap();
+            assert_eq!((w.time_metric.as_str(), w.speedup_pct), (metric, speedup));
+            assert_eq!(w.requested_time_metric, "instructions");
+            assert_eq!(w.pairs, 2);
+        }
+        let err = run(Some(Instructions), false).unwrap_err();
+        assert!(err.contains("missing locked instructions"), "{err}");
+    }
+
+    #[test]
+    fn bounds_are_the_worst_and_the_best_pair_of_each_axis() {
+        let mut pairs = [
+            (sample(100., 100., 200.), sample(100., 90., 210.)),
+            (sample(100., 200., 100.), sample(100., 210., 75.)),
+            (sample(100., 100., 100.), sample(100., 80., 100.)),
+        ];
+        let bounds = |pairs: &[(RunMetrics, RunMetrics)], metric| {
+            let w = summarize_workload("b", metric, false, pairs).unwrap();
+            (
+                (w.min_speedup_pct, w.max_speedup_pct),
+                (w.min_rss_reduction_pct, w.max_rss_reduction_pct),
+            )
+        };
+        let rss = (Some(-5.), Some(25.));
+        let counted = bounds(&pairs, Instructions);
+        assert_eq!(counted, ((Some(-5.), Some(20.)), rss));
+        assert_eq!(bounds(&pairs, Wall), ((Some(0.), Some(0.)), rss));
+        pairs[1].1.rss_bytes = None;
+        assert_eq!(bounds(&pairs, Wall).1, (None, None));
+        assert_eq!(pct_bounds(&[(0., 1.), (f64::INFINITY, 1.)]), (None, None));
     }
 
     fn sample(wall: f64, instructions: f64, rss: f64) -> RunMetrics {

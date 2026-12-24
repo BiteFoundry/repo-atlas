@@ -1,8 +1,11 @@
 //! `atlas-harness report`: one run of `.atlas-harness/log.jsonl` as a Markdown summary and a table
 //! with a row for each candidate (per round and function hash for RSI).
 
+use crate::patch::PatchStats;
+use crate::workspace::retry::format_patch_stats;
 use anyhow::Context as _;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -42,6 +45,74 @@ fn by_role(row: &Value) -> impl Iterator<Item = (&'static str, &Value)> {
     train.chain(holdouts.map(|w| ("holdout", w)))
 }
 
+/// The best training measurement of a row.
+fn best(row: &Value, key: &str) -> Option<f64> {
+    workloads(row)
+        .filter_map(|w| w[key].as_f64())
+        .reduce(f64::max)
+}
+
+fn pct(value: Option<f64>) -> String {
+    value.map_or("-".into(), |p| format!("{p:+.2}%"))
+}
+
+/// The bounds that rows since v0.9.0 log beside a gain: `minSpeedupPct` for `speedupPct`.
+fn bounds(w: &Value, key: &str) -> Option<(f64, f64)> {
+    let (first, rest) = key.split_at(1);
+    let bound = |side| w[format!("{side}{}{rest}", first.to_uppercase())].as_f64();
+    bound("min").zip(bound("max"))
+}
+
+/// A measured gain, with its range over the pairs where the row has one.
+pub(crate) fn pct_range(w: &Value, key: &str) -> Option<String> {
+    let mut text = pct(Some(w[key].as_f64()?));
+    if let Some((min, max)) = bounds(w, key) {
+        let _ = write!(text, " ({min:+.2}..{max:+.2}%)");
+    }
+    Some(text)
+}
+
+const MEASURED: &str = "workload | role | metric (req) | speedup | wall | pTime | rssRed | pRss |";
+const MEASURED_RULE: &str = "---|---|---|---:|---:|---:|---:|---:|";
+
+/// The cells of the `MEASURED` columns.
+fn measured_cells(role: &str, w: &Value) -> String {
+    let gain = |k: &str| pct_range(w, k).unwrap_or("-".into());
+    let prob = |k: &str| w[k].as_f64().map_or("-".into(), |p| p.to_string());
+    let mut metric = w["timeMetric"].as_str().unwrap_or("-").to_owned();
+    if let Some(req) = w["requestedTimeMetric"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != metric)
+    {
+        let _ = write!(metric, " ({req})");
+    }
+    format!(
+        "{} | {role} | {metric} | {} | {} | {} | {} | {} |",
+        cell(w["name"].as_str().unwrap_or("-")),
+        gain("speedupPct"),
+        gain("wallSpeedupPct"),
+        prob("pTime"),
+        gain("rssReductionPct"),
+        prob("pRss")
+    )
+}
+
+/// The metric that all measurements share, or that they differ.
+fn time_metric<'a>(measured: impl Iterator<Item = &'a Value>) -> Option<&'a str> {
+    let measured: Vec<_> = measured.collect();
+    let mut metrics = measured.iter().filter_map(|w| w["timeMetric"].as_str());
+    let actual = metrics.next()?;
+    let fell_back =
+        |w: &Value| w["timeMetric"] == "wall" && w["requestedTimeMetric"] == "instructions";
+    Some(if metrics.any(|m| m != actual) {
+        "mixed"
+    } else if actual == "wall" && measured.iter().any(|w| fell_back(w)) {
+        "wall (requested instructions — fell back to wall)"
+    } else {
+        actual
+    })
+}
+
 fn workload_table<'a>(
     out: &mut String,
     rows: impl Iterator<Item = &'a Value>,
@@ -50,36 +121,54 @@ fn workload_table<'a>(
     let (column, divider) = if beam { (" beam |", "---:|") } else { ("", "") };
     writeln!(
         out,
-        "\n| round |{column} candidate | workload | role | metric (req) | speedup | wall | pTime | rssRed | pRss |\n\
-        |---:|{divider}---|---|---|---|---:|---:|---:|---:|---:|"
+        "\n| round |{column} candidate | {MEASURED}\n|---:|{divider}---|{MEASURED_RULE}"
     )?;
     for row in rows {
         for (role, w) in by_role(row) {
-            let pct = |k: &str| w[k].as_f64().map_or("-".into(), |p| format!("{p:+.2}%"));
-            let prob = |k: &str| w[k].as_f64().map_or("-".into(), |p| p.to_string());
-            let mut metric = w["timeMetric"].as_str().unwrap_or("-").to_owned();
-            if let Some(req) = w["requestedTimeMetric"]
-                .as_str()
-                .filter(|s| !s.is_empty() && *s != metric)
-            {
-                write!(metric, " ({req})")?;
-            }
             write!(out, "| {} ", row["round"])?;
             if beam {
                 write!(out, "| {} ", row["beam"])?;
             }
             writeln!(
                 out,
-                "| {} | {} | {role} | {metric} | {} | {} | {} | {} | {} |",
+                "| {} | {}",
                 cell(row["candidate"].as_str().unwrap_or("-")),
-                cell(w["name"].as_str().unwrap_or("-")),
-                pct("speedupPct"),
-                pct("wallSpeedupPct"),
-                prob("pTime"),
-                pct("rssReductionPct"),
-                prob("pRss")
+                measured_cells(role, w)
             )?;
         }
+    }
+    Ok(())
+}
+
+/// One line for each round of a run that logs the range of its pairs.
+fn round_summary(out: &mut String, candidates: &[(&str, Vec<&Value>)]) -> std::fmt::Result {
+    let mut rounds: BTreeMap<u64, Vec<&[&Value]>> = BTreeMap::new();
+    for (_, attempts) in candidates {
+        if let Some(round) = attempts[0]["round"].as_u64() {
+            rounds.entry(round).or_default().push(attempts);
+        }
+    }
+    out.push_str(
+        "\n## Round summary\n\n\
+        | round | candidates | committed | failed | pruned | best committed speedup | seconds |\n\
+        |---:|---:|---:|---:|---:|---:|---:|\n",
+    );
+    for (round, arms) in rounds {
+        let last = || arms.iter().map(|attempts| attempts[attempts.len() - 1]);
+        let count = |outcome| last().filter(|r| r["outcome"] == outcome).count();
+        let (committed, pruned) = (count("commit"), count("pruned"));
+        let commits = last().filter(|r| r["outcome"] == "commit");
+        let speedup = commits.filter_map(|r| best(r, "speedupPct"));
+        let seconds: f64 = (arms.iter().flat_map(|a| a.iter()))
+            .filter_map(|r| r["seconds"].as_f64())
+            .sum();
+        writeln!(
+            out,
+            "| {round} | {} | {committed} | {} | {pruned} | {} | {seconds:.1} |",
+            arms.len(),
+            arms.len() - committed - pruned,
+            pct(speedup.reduce(f64::max))
+        )?;
     }
     Ok(())
 }
@@ -143,18 +232,7 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
         )
     };
     let measured = || rows.iter().chain(verifies.last()).flat_map(workloads);
-    let mut metrics = measured().filter_map(|w| w["timeMetric"].as_str());
-    if let Some(actual) = metrics.next() {
-        let label = if metrics.any(|m| m != actual) {
-            "mixed"
-        } else if actual == "wall"
-            && measured()
-                .any(|w| w["timeMetric"] == "wall" && w["requestedTimeMetric"] == "instructions")
-        {
-            "wall (requested instructions — fell back to wall)"
-        } else {
-            actual
-        };
+    if let Some(label) = time_metric(measured()) {
         writeln!(heading, "- timeMetric: {label}")?;
     }
     let unit = if beam { "arm-seconds" } else { "seconds" };
@@ -194,18 +272,12 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
                 (reason.lines().next().unwrap_or_default().chars().take(60)).collect();
             format!("stage {stage}: {line}")
         };
-        let pct = |key: &str| {
-            let value = if rsi {
-                last["workloads"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|w| w[key].as_f64())
-                    .reduce(f64::max)
+        let gain = |key: &str| {
+            pct(if rsi {
+                best(last, key)
             } else {
                 last["bench"][key].as_f64()
-            };
-            value.map_or("-".into(), |p| format!("{p:+.2}%"))
+            })
         };
         let (rss, changes) = if rsi {
             write!(table, "| {} ", last["round"])?;
@@ -213,12 +285,12 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
                 write!(table, "| {} ", last["beam"])?;
             }
             (
-                pct("rssReductionPct"),
+                gain("rssReductionPct"),
                 cell(last["diffStat"].as_str().unwrap_or("-").trim()),
             )
         } else {
             (
-                pct("rssPct"),
+                gain("rssPct"),
                 last["violations"]
                     .as_array()
                     .map_or("-".into(), |v| v.len().to_string()),
@@ -234,10 +306,14 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
             attempts.len(),
             last["outcome"].as_str().unwrap_or_default(),
             cell(&result),
-            pct("speedupPct"),
+            gain("speedupPct"),
             rss,
             changes,
         )?;
+    }
+    let ranged = |(_, w): (&str, &Value)| bounds(w, "speedupPct").is_some();
+    if rsi && rows.iter().flat_map(by_role).any(ranged) {
+        round_summary(&mut table, &candidates)?;
     }
     let finals = candidates
         .iter()
@@ -290,54 +366,137 @@ pub fn latest(state: &Path, run: Option<&str>) -> anyhow::Result<std::path::Path
     dirs.into_iter().max().context("no matching run")
 }
 
+/// A value as text, `-` when there is none.
+fn plain(v: &Value) -> String {
+    match v {
+        Value::Null => "-".into(),
+        Value::String(s) => s.clone(),
+        Value::Array(all) if all.is_empty() => "none".into(),
+        Value::Array(all) => all.iter().map(plain).collect::<Vec<_>>().join(", "),
+        other => other.to_string(),
+    }
+}
+
+/// A reason on one line, cut at 200 characters. report.json has all of it.
+fn short(v: &Value) -> String {
+    let words: Vec<_> = v.as_str().unwrap_or("-").split_whitespace().collect();
+    let line = words.join(" ");
+    match line.char_indices().nth(200) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+fn baseline_line(summary: &Value) -> String {
+    let tests = &summary["tests"];
+    let mut line = format!("- baselineSummary: tests {}", plain(&tests["outcome"]));
+    if tests["pass"].is_number() {
+        let _ = write!(line, " ({} pass, {} fail)", tests["pass"], tests["fail"]);
+    }
+    if let Some(phases) = summary["durationsMs"].as_object() {
+        let ms: f64 = phases.values().filter_map(Value::as_f64).sum();
+        let _ = write!(line, " · {:.1} s", ms / 1000.0);
+    }
+    for w in workloads(summary) {
+        let _ = write!(line, " · {} ({})", plain(&w["name"]), plain(&w["metric"]));
+    }
+    line
+}
+
 pub fn markdown(data: &Value) -> String {
-    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let text = |key: &str| data[key].as_str().unwrap_or_default();
     let final_check = &data["finalVerify"];
     let result = match final_check["passed"].as_bool() {
-        Some(true) => "passed",
-        Some(false) => "failed",
-        None => "disabled",
+        Some(true) => "passed".into(),
+        Some(false) if final_check["reason"].is_string() => {
+            format!("failed ({})", short(&final_check["reason"]))
+        }
+        Some(false) => "failed".into(),
+        None if final_check["skipped"] == true => {
+            format!("skipped ({})", short(&final_check["reason"]))
+        }
+        None => "disabled".into(),
     };
     let mut md = format!(
-        "# RSI {}\n\nSnapshot `{}` · {} · sandbox {}\n\nFinal verification {result} {}\n\n",
-        text(&data["runId"]),
-        text(&data["snapshotId"]),
-        text(&data["stopReason"]),
-        text(&data["sandbox"]),
-        text(&final_check["reason"])
+        "# RSI {}\n\nSnapshot `{}` · {} · sandbox {}\n\nFinal verification {result}\n\n",
+        text("runId"),
+        text("snapshotId"),
+        text("stopReason"),
+        text("sandbox"),
     );
     if data["originalClientDrifted"] == true {
         md.push_str("**originalClientDrifted**\n\n");
     }
-    for row in data["rows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(std::iter::once(final_check))
-    {
-        if row["outcome"].is_string() {
-            let _ = writeln!(
-                md,
-                "- **{}** {} {} {}",
-                text(&row["outcome"]),
-                text(&row["candidate"]["id"]),
-                text(&row["snapshotId"]),
-                text(&row["reason"])
-            );
-        } else if row["workloads"].is_array() {
-            md.push_str("\n## Cumulative measurements\n");
-        }
+    // the baseline has an outcome too, but no candidate
+    let rows = || {
+        let all = data["rows"].as_array().into_iter().flatten();
+        all.filter(|r| r["outcome"].is_string())
+    };
+    let measured = rows().chain([final_check]).flat_map(by_role);
+    if let Some(label) = time_metric(measured.map(|(_, w)| w)) {
+        let _ = writeln!(md, "- timeMetric: {label}");
+    }
+    if data["baselineSummary"].is_object() {
+        md.push_str(&baseline_line(&data["baselineSummary"]));
+        md.push('\n');
+    }
+    if data["memory"].is_object() {
+        let fields = [
+            "enabled",
+            "retryMemory",
+            "loadedEntries",
+            "writtenEntries",
+            "demotedCandidates",
+        ]
+        .map(|key| format!("{key} {}", plain(&data["memory"][key])));
+        let _ = writeln!(md, "- memory: {}", fields.join(" · "));
+    }
+    let lead = |row: &Value| {
+        let id = crate::ledger::candidate_id(row).unwrap_or("-");
+        let (round, attempt) = (plain(&row["round"]), plain(&row["attempt"]));
+        format!("| {round} | {attempt} | {} |", cell(id))
+    };
+    if rows().next().is_some() {
+        md.push_str(
+            "\n| round | attempt | candidate | outcome | snapshot | speedup | rssReduction | diffStat | seconds | reason |\n\
+            |---:|---:|---|---|---|---:|---:|---|---:|---|\n",
+        );
+    }
+    for row in rows() {
+        let stats = serde_json::from_value::<PatchStats>(row["stats"].clone());
+        let seconds = row["elapsedSeconds"].as_f64();
+        let _ = writeln!(
+            md,
+            "{} {} | {} | {} | {} | {} | {} | {} |",
+            lead(row),
+            plain(&row["outcome"]),
+            plain(&row["snapshotId"]),
+            pct(best(row, "speedupPct")),
+            pct(best(row, "rssReductionPct")),
+            stats.map_or("-".into(), |s| format_patch_stats(&s)),
+            seconds.map_or("-".into(), |s| format!("{s:.1}")),
+            cell(&short(&row["reason"]))
+        );
+    }
+    if rows().flat_map(by_role).next().is_some() {
+        let _ = writeln!(
+            md,
+            "\n## Workload details\n\n| round | attempt | candidate | {MEASURED}\n|---:|---:|---|{MEASURED_RULE}"
+        );
+    }
+    for row in rows() {
         for (role, w) in by_role(row) {
-            let role = if role == "holdout" { " (holdout)" } else { "" };
-            let _ = writeln!(
-                md,
-                "  - {}{role} · {}% speedup ({}, p = {})",
-                text(&w["name"]),
-                w["speedupPct"],
-                text(&w["timeMetric"]),
-                w["pTime"]
-            );
+            let _ = writeln!(md, "{} {}", lead(row), measured_cells(role, w));
         }
+    }
+    if by_role(final_check).next().is_some() {
+        let _ = writeln!(
+            md,
+            "\n## Final verification\n\n| {MEASURED}\n|{MEASURED_RULE}"
+        );
+    }
+    for (role, w) in by_role(final_check) {
+        let _ = writeln!(md, "| {}", measured_cells(role, w));
     }
     md
 }
@@ -401,6 +560,7 @@ pub fn show(path: &Path, run: Option<&str>, format: crate::ReportFormat) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const LOG: &str = r#"{"run":"atlas-harness/1","candidate":"old","kind":"hub","mode":"struct","attempt":1,"outcome":"commit","commit":"0123456789abcdef","violations":[],"seconds":1.0}
 
@@ -539,5 +699,133 @@ not json
         )
         .unwrap();
         assert!(seq.contains("stageSeconds (seconds)") && !seq.contains("pruned"));
+    }
+
+    /// Two rounds of a v1 log, whose measurements have `extra` fields.
+    fn two_rounds(extra: &str) -> String {
+        let log = r#"{"run":"r","round":1,"candidate":"f","outcome":"fail","stage":2,"reason":"slow","seconds":1,"workloads":[{"name":"w","timeMetric":"wall","speedupPct":1}]}
+            {"run":"r","round":1,"candidate":"f","outcome":"commit","commit":"abc123456","seconds":2,"workloads":[{"name":"w","timeMetric":"wall","speedupPct":5,"wallSpeedupPct":5,"pTime":0.5,"rssReductionPct":2,"pRss":1EXTRA}]}
+            {"run":"r","round":2,"candidate":"g","outcome":"fail","stage":2,"reason":"slow","seconds":4,"workloads":[{"name":"w","timeMetric":"wall","speedupPct":-3}]}"#;
+        render(&log.replace("EXTRA", extra), None).unwrap()
+    }
+
+    const TWO_ROUNDS: &str = "# atlas-harness run r\n\n\
+        - mode: -\n\
+        - objective: -\n\
+        - rounds: 2\n\
+        - timeMetric: wall\n\
+        - candidates: 2 (1 committed, 1 failed)\n\
+        - failed at stage 0: 0, stage 1: 0, stage 2: 1, stage 3: 0\n\
+        - seconds: 7.0\n\n\
+        | round | candidate | kind | attempts | outcome | result | speedup | rssReduction | diffStat | seconds |\n\
+        |---:|---|---|---:|---|---|---:|---:|---|---:|\n\
+        | 1 | f |  | 2 | commit | abc1234 | +5.00% | +2.00% | - | 3.0 |\n\
+        | 2 | g |  | 1 | fail | stage 2: slow | -3.00% | - | - | 4.0 |\n\
+        \n## Workload details\n\n\
+        | round | candidate | workload | role | metric (req) | speedup | wall | pTime | rssRed | pRss |\n\
+        |---:|---|---|---|---|---:|---:|---:|---:|---:|\n\
+        | 1 | f | w | train | wall | +5.00% | +5.00% | 0.5 | +2.00% | 1 |\n\
+        | 2 | g | w | train | wall | -3.00% | - | - | - | - |\n";
+
+    #[test]
+    fn a_log_without_ranges_reads_as_before() {
+        assert_eq!(two_rounds(""), TWO_ROUNDS);
+        // one bound alone is no range
+        assert_eq!(two_rounds(r#","minSpeedupPct":3.1"#), TWO_ROUNDS);
+    }
+
+    #[test]
+    fn a_log_with_ranges_shows_them_and_sums_up_each_round() {
+        let extra = r#","minSpeedupPct":3.1,"maxSpeedupPct":6.8,"minRssReductionPct":-1,"maxRssReductionPct":4"#;
+        let summary = "\n## Round summary\n\n\
+            | round | candidates | committed | failed | pruned | best committed speedup | seconds |\n\
+            |---:|---:|---:|---:|---:|---:|---:|\n\
+            | 1 | 1 | 1 | 0 | 0 | +5.00% | 3.0 |\n\
+            | 2 | 1 | 0 | 1 | 0 | - | 4.0 |\n\
+            \n## Workload details\n";
+        let want = TWO_ROUNDS
+            .replace("\n## Workload details\n", summary)
+            .replace(
+                "wall | +5.00% | +5.00% | 0.5 | +2.00% |",
+                "wall | +5.00% (+3.10..+6.80%) | +5.00% | 0.5 | +2.00% (-1.00..+4.00%) |",
+            );
+        assert_eq!(two_rounds(extra), want);
+    }
+
+    #[test]
+    fn v2_markdown_has_a_table_of_candidates_and_of_every_measurement() {
+        let bench = |name: &str| {
+            json!({"name":name,"timeMetric":"wall","requestedTimeMetric":"instructions",
+                "speedupPct":5.0,"minSpeedupPct":3.1,"maxSpeedupPct":6.8,"wallSpeedupPct":5.0,
+                "pTime":0.03125,"rssReductionPct":-1.0,"pRss":1.0})
+        };
+        let data = json!({"runId":"r","snapshotId":"s1","stopReason":"max_rounds","sandbox":"none",
+            "originalClientDrifted":true,
+            "baselineSummary":{"durationsMs":{"index":1500,"build":2000},
+                "tests":{"outcome":"completed","pass":3,"fail":1},
+                "workloads":[{"name":"demo","metric":"wall"}]},
+            "memory":{"enabled":true,"retryMemory":false,"loadedEntries":4,"writtenEntries":2,
+                "demotedCandidates":["x","y"]},
+            "finalVerify":{"passed":true,"workloads":[bench("demo")],"holdouts":[bench("sealed")]},
+            "rows":[
+                {"outcome":"baseline","snapshotId":"s0"},
+                {"round":1,"attempt":1,"candidate":{"id":"a|b"},"outcome":"reject",
+                    "reason":"no Runtime win\ndemo: slow | flat"},
+                {"round":1,"attempt":2,"candidate":{"id":"a|b"},"outcome":"commit","snapshotId":"s1",
+                    "stats":{"files":2,"added":7,"deleted":3},"elapsedSeconds":12.34,
+                    "workloads":[bench("demo")],"holdouts":[bench("sealed")]}]});
+        let cells =
+            "wall (instructions) | +5.00% (+3.10..+6.80%) | +5.00% | 0.03125 | -1.00% | 1 |";
+        let want = format!(
+            "# RSI r\n\nSnapshot `s1` · max_rounds · sandbox none\n\nFinal verification passed\n\n\
+            **originalClientDrifted**\n\n\
+            - timeMetric: wall (requested instructions — fell back to wall)\n\
+            - baselineSummary: tests completed (3 pass, 1 fail) · 3.5 s · demo (wall)\n\
+            - memory: enabled true · retryMemory false · loadedEntries 4 · writtenEntries 2 · demotedCandidates x, y\n\n\
+            | round | attempt | candidate | outcome | snapshot | speedup | rssReduction | diffStat | seconds | reason |\n\
+            |---:|---:|---|---|---|---:|---:|---|---:|---|\n\
+            | - | - | - | baseline | s0 | - | - | - | - | - |\n\
+            | 1 | 1 | a\\|b | reject | - | - | - | - | - | no Runtime win demo: slow \\| flat |\n\
+            | 1 | 2 | a\\|b | commit | s1 | +5.00% | -1.00% | 2 files +7 -3 | 12.3 | - |\n\n\
+            ## Workload details\n\n\
+            | round | attempt | candidate | workload | role | metric (req) | speedup | wall | pTime | rssRed | pRss |\n\
+            |---:|---:|---|---|---|---|---:|---:|---:|---:|---:|\n\
+            | 1 | 2 | a\\|b | demo | train | {cells}\n\
+            | 1 | 2 | a\\|b | sealed | holdout | {cells}\n\n\
+            ## Final verification\n\n\
+            | workload | role | metric (req) | speedup | wall | pTime | rssRed | pRss |\n\
+            |---|---|---|---:|---:|---:|---:|---:|\n\
+            | demo | train | {cells}\n\
+            | sealed | holdout | {cells}\n"
+        );
+        assert_eq!(markdown(&data), want);
+    }
+
+    #[test]
+    fn v2_markdown_names_the_state_of_the_final_verification() {
+        for (check, want) in [
+            (json!({"passed":true}), "passed"),
+            (json!({"passed":false}), "failed"),
+            (
+                json!({"passed":false,"reason":"build\nbroke"}),
+                "failed (build broke)",
+            ),
+            (
+                json!({"passed":null,"skipped":true,"reason":"no_winner"}),
+                "skipped (no_winner)",
+            ),
+            (Value::Null, "disabled"),
+        ] {
+            let md = markdown(&json!({"runId":"r","finalVerify":check}));
+            assert!(
+                md.ends_with(&format!("\nFinal verification {want}\n\n")),
+                "{md}"
+            );
+            for absent in ["memory", "baselineSummary", "timeMetric", "|"] {
+                assert!(!md.contains(absent), "{absent}: {md}");
+            }
+        }
+        let long = "é".repeat(201);
+        assert_eq!(short(&json!(long)), format!("{}…", "é".repeat(200)));
     }
 }
