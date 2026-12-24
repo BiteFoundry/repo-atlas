@@ -405,8 +405,9 @@ impl SearchDirs {
     }
 
     /// For a quoted macro `#include F`, Clang searches the including file's parent directory first,
-    /// before `-I`/`-isystem` and default system include dirs. Add missing candidates in each
-    /// `computed_dir` for included files resolved from search dirs or default system dirs.
+    /// then explicit search dirs (`self.all`), then default compiler/system dirs. Add missing
+    /// candidates in `computed_dirs` (and in `self.all` for default system headers not under
+    /// `self.all`).
     pub(crate) fn shadows_for_computed<'a>(
         &self,
         files: impl IntoIterator<Item = &'a Path>,
@@ -428,26 +429,38 @@ impl SearchDirs {
                 }
             }
             if !matched {
-                // Default compiler/system header not under any explicit search dir (e.g. iso646.h):
-                // watch its filename and, when nested under an `include/` tree, that relative path.
+                // Default compiler/system header not under any explicit search dir (e.g. `iso646.h`,
+                // `.../ucrt/sys/stat.h`): watch filename, 2-component tail (`sys/stat.h`), and any
+                // suffix after an `include/` component across both `computed_dirs` and `self.all`.
                 let mut rels: Vec<PathBuf> = Vec::new();
+                let mut push_rel = |rel: PathBuf| {
+                    if !rel.as_os_str().is_empty() && !rels.contains(&rel) {
+                        rels.push(rel);
+                    }
+                };
                 if let Some(name) = file.file_name() {
-                    rels.push(PathBuf::from(name));
+                    push_rel(PathBuf::from(name));
                 }
                 let comps: Vec<_> = file.components().collect();
+                if comps.len() >= 2
+                    && matches!(comps[comps.len() - 2], std::path::Component::Normal(_))
+                {
+                    push_rel(comps[comps.len() - 2..].iter().collect());
+                }
                 if let Some(pos) = comps
                     .iter()
                     .rposition(|c| c.as_os_str().eq_ignore_ascii_case("include"))
                     && pos + 1 < comps.len()
                 {
-                    let rel: PathBuf = comps[pos + 1..].iter().collect();
-                    if !rels.contains(&rel) {
-                        rels.push(rel);
-                    }
+                    push_rel(comps[pos + 1..].iter().collect());
                 }
-                for rel in &rels {
-                    for inc_dir in computed_dirs {
-                        let cand = inc_dir.join(rel);
+                let dirs = computed_dirs
+                    .iter()
+                    .copied()
+                    .chain(self.all.iter().map(PathBuf::as_path));
+                for dir in dirs {
+                    for rel in &rels {
+                        let cand = dir.join(rel);
                         if !scope.exists(&cand) {
                             out.push(cand);
                         }

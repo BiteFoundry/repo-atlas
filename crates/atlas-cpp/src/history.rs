@@ -286,9 +286,44 @@ fn is_abs_str(p: &str) -> bool {
         || (p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
 }
 
-/// Resolves relative `rel` against `base` while preserving `..` past symlinks.
-fn resolve_rel(base: &str, rel: &str) -> String {
-    crate::parse::absolute_resolving_links(Path::new(base), rel).replace('\\', "/")
+/// Resolves relative `rel` against `base`. When `..` follows a symlink (so `absolute_resolving_links`
+/// leaves `..` uncollapsed), canonicalizes the deepest existing prefix on disk so links targeting
+/// inside the repository still map into the worktree (even when `root` itself lies under a symlink
+/// like `/var -> /private/var`) while links escaping outside stay intact.
+fn resolve_rel(base: &str, rel: &str, root: &str, canon_root: Option<&str>) -> String {
+    let resolved = crate::parse::absolute_resolving_links(Path::new(base), rel);
+    if resolved.split(['/', '\\']).any(|s| s == "..") {
+        let mut tail = Vec::new();
+        let mut cur = Path::new(&resolved);
+        loop {
+            if let Ok(real) = std::fs::canonicalize(cur) {
+                let mut full = real;
+                for part in tail.into_iter().rev() {
+                    full.push(part);
+                }
+                let full_s = full.to_string_lossy().replace('\\', "/");
+                let full_s = full_s.strip_prefix("//?/").unwrap_or(&full_s);
+                if let Some(cr) = canon_root {
+                    if full_s == cr {
+                        return root.to_owned();
+                    }
+                    if let Some(rest) = full_s.strip_prefix(cr).filter(|r| r.starts_with('/')) {
+                        return format!("{root}{rest}");
+                    }
+                }
+                return full_s.to_owned();
+            }
+            let Some(name) = cur.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    resolved.replace('\\', "/")
 }
 
 /// Options that take a path either as the next argument or directly attached.
@@ -332,6 +367,15 @@ fn remap_entries(
     tracked: &HashSet<String>,
 ) {
     let plain = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_owned();
+    let root_plain = plain(root);
+    let canon_root = std::fs::canonicalize(root).ok().map(|p| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        s.strip_prefix("//?/")
+            .unwrap_or(&s)
+            .trim_end_matches('/')
+            .to_owned()
+    });
+    let canon_root_ref = canon_root.as_deref().filter(|cr| *cr != root_plain);
     let keep_dirs: HashSet<String> = (entries.iter())
         .filter_map(|e| e["directory"].as_str())
         .filter(|d| {
@@ -346,7 +390,7 @@ fn remap_entries(
         .collect();
     let mut rules: Vec<(String, String)> =
         keep_dirs.iter().map(|d| (d.clone(), d.clone())).collect();
-    rules.push((plain(root), plain(wt_s)));
+    rules.push((root_plain.clone(), plain(wt_s)));
     // the first rule that fits is taken: the deepest folder's
     rules.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
     rules.dedup();
@@ -354,15 +398,16 @@ fn remap_entries(
     for e in entries.iter_mut() {
         let orig_dir = e["directory"].as_str().map(plain);
         let kept_dir = orig_dir.as_deref().filter(|d| keep_dirs.contains(*d));
+        let rel_ctx = kept_dir.map(|base| (base, root_plain.as_str(), canon_root_ref));
         if let Some(s) = e["directory"].as_str() {
             e["directory"] = map.apply_str(s).into();
         }
         for k in ["file", "output"] {
             if let Some(s) = e[k].as_str() {
-                let mapped = if let Some(base) = kept_dir
+                let mapped = if let Some((base, r, cr)) = rel_ctx
                     && !is_abs_str(s)
                 {
-                    let resolved = resolve_rel(base, s);
+                    let resolved = resolve_rel(base, s, r, cr);
                     let moved = map.apply_str(&resolved);
                     if moved != resolved {
                         moved
@@ -396,24 +441,24 @@ fn remap_entries(
             if let Some(s) = a.as_str() {
                 if expect_path {
                     expect_path = false;
-                    let mapped = if let Some(base) = kept_dir
+                    let mapped = if let Some((base, r, cr)) = rel_ctx
                         && !is_abs_str(s)
                     {
-                        let resolved = resolve_rel(base, s);
+                        let resolved = resolve_rel(base, s, r, cr);
                         let moved = map.apply_str(&resolved);
                         if moved != resolved {
                             moved
                         } else {
-                            map_argument(&map, s, kept_dir, idx)
+                            map_argument(&map, s, rel_ctx, idx)
                         }
                     } else {
-                        map_argument(&map, s, kept_dir, idx)
+                        map_argument(&map, s, rel_ctx, idx)
                     };
                     *a = mapped.into();
                 } else if PATH_OPTS.contains(&s) {
                     expect_path = true;
                 } else {
-                    *a = map_argument(&map, s, kept_dir, idx).into();
+                    *a = map_argument(&map, s, rel_ctx, idx).into();
                 }
             }
         }
@@ -421,9 +466,14 @@ fn remap_entries(
 }
 
 /// `arg` with the path it is, or has after its option or `=`, mapped: `/repo/a.cc`, `-I/repo/inc`,
-/// `-DDIR="/repo/data"`. When `kept_dir` is set, relative paths that escape the kept build folder
+/// `-DDIR="/repo/data"`. When `rel_ctx` is set, relative paths that escape the kept build folder
 /// into `root` are resolved against `kept_dir` before mapping.
-fn map_argument(map: &PathMap, arg: &str, kept_dir: Option<&str>, idx: usize) -> String {
+fn map_argument(
+    map: &PathMap,
+    arg: &str,
+    rel_ctx: Option<(&str, &str, Option<&str>)>,
+    idx: usize,
+) -> String {
     let joined = PATH_OPTS
         .iter()
         .chain(std::iter::once(&"@"))
@@ -444,23 +494,25 @@ fn map_argument(map: &PathMap, arg: &str, kept_dir: Option<&str>, idx: usize) ->
             return format!("{option}{mapped}{quote}");
         }
     }
-    if let Some(base) = kept_dir {
-        let rel_prefixes = EQ_PATH_OPTS
+    if let Some((base, r, cr)) = rel_ctx {
+        let matched_prefix = EQ_PATH_OPTS
             .iter()
             .filter_map(|o| arg.starts_with(o).then_some(o.len()))
-            .chain(joined);
-        for at in rel_prefixes {
+            .chain(joined)
+            .max();
+        if let Some(at) = matched_prefix {
             let (option, path) = arg.split_at(at);
             if !path.is_empty() && !is_abs_str(path) {
-                let resolved = resolve_rel(base, path);
+                let resolved = resolve_rel(base, path, r, cr);
                 let mapped = map.apply_str(&resolved);
                 if mapped != resolved {
                     return format!("{option}{mapped}");
                 }
             }
+            return arg.to_owned();
         }
         if idx > 0 && !arg.starts_with('-') && !is_abs_str(arg) {
-            let resolved = resolve_rel(base, arg);
+            let resolved = resolve_rel(base, arg, r, cr);
             let mapped = map.apply_str(&resolved);
             if mapped != resolved {
                 return mapped;
@@ -864,7 +916,9 @@ mod tests {
                     "-I",
                     "../inc2",
                     "--sysroot=../sdk",
+                    "--sysroot=../../../outside-sdk",
                     "-resource-dir=../res",
+                    "-resource-dir=../../../outside-res",
                     "-c",
                     "../src/a.c",
                 ]
@@ -890,7 +944,9 @@ mod tests {
                 "-I",
                 format!("{wt_s}/inc2"),
                 format!("--sysroot={wt_s}/sdk"),
+                "--sysroot=../../../outside-sdk",
                 format!("-resource-dir={wt_s}/res"),
+                "-resource-dir=../../../outside-res",
                 "-c",
                 format!("{wt_s}/src/a.c"),
             ])
@@ -899,17 +955,31 @@ mod tests {
         assert_eq!(entries[1]["file"], format!("{wt_s}/legacy/old.c"));
         #[cfg(unix)]
         {
-            // A `..` past a symlink (`../link/../include`) must not be collapsed into `wt`.
+            // External symlink (`../link/../include` -> `sdk/include`) stays intact;
+            // internal symlink (`../inlink/../include` -> `repo/vendor/include`) moves to `wt`.
             let sdk = base.join("sdk/sub");
             std::fs::create_dir_all(&sdk).expect("sdk");
-            std::os::unix::fs::symlink(&sdk, root.join("link")).expect("symlink");
+            std::os::unix::fs::symlink(&sdk, root.join("link")).expect("ext symlink");
+            let vendor_sub = root.join("vendor/sub");
+            std::fs::create_dir_all(&vendor_sub).expect("vendor");
+            std::os::unix::fs::symlink(&vendor_sub, root.join("inlink")).expect("int symlink");
             let mut linked = vec![serde_json::json!({
                 "directory": format!("{root_s}/build"),
                 "file": format!("{root_s}/src/a.c"),
-                "arguments": ["cc", "-I../link/../include", "-c", "../src/a.c"]
+                "arguments": [
+                    "cc",
+                    "-I../link/../include",
+                    "-I../inlink/../include",
+                    "-c",
+                    "../src/a.c"
+                ]
             })];
             remap_entries(&mut linked, &root_s, &wt_s, &tracked);
             assert_eq!(linked[0]["arguments"][1], "-I../link/../include");
+            assert_eq!(
+                linked[0]["arguments"][2],
+                format!("-I{wt_s}/vendor/include")
+            );
         }
         std::fs::remove_dir_all(&base).expect("rm");
 
