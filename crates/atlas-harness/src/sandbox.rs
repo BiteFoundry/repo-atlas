@@ -12,6 +12,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -90,6 +91,9 @@ pub struct Mount {
     pub source: PathBuf,
     pub target: PathBuf,
     pub writable: bool,
+    /// In a preview, the `local_key` of every path below the source that a slot gets. None is all.
+    #[serde(skip)]
+    pub only: Option<Arc<BTreeSet<String>>>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,6 +296,12 @@ pub struct ProtectedPath {
     real: PathBuf,
 }
 
+/// Whether the file is named as one that holds P4 credentials or settings.
+pub fn is_p4_credential(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| P4_CREDENTIALS.iter().any(|c| n.eq_ignore_ascii_case(c)))
+}
+
 fn real_path(path: &Path) -> PathBuf {
     config::normalized(path).unwrap_or_else(|_| path.to_owned())
 }
@@ -439,6 +449,44 @@ fn check_ro(
 ) -> Result<Vec<PathBuf>, SandboxError> {
     validate_ro(stage, paths, protected, allow_home_subpath)?;
     scan_ro(stage, paths, protected)
+}
+
+/// Checks a canonical `--corpus` folder, which the measurement stages bind. `analysis` is the folder
+/// analyzed. Only a folder strictly below the prepared copy may lie in the workspace.
+pub fn check_corpus(
+    execution: &Execution,
+    ctx: &ProtectedContext,
+    analysis: &Path,
+    corpus: &Path,
+) -> Result<(), SandboxError> {
+    let mut protected = protected_paths(execution, ctx);
+    protected.push(ProtectedPath {
+        rule: "original",
+        raw: analysis.into(),
+        real: real_path(analysis),
+    });
+    let real = real_path(corpus);
+    let prepared = ctx.prepared_dir.as_deref().map(real_path);
+    if prepared.is_some_and(|p| real != p && real.starts_with(p)) {
+        protected
+            .retain(|p| !matches!(p.rule, "original" | "prepared") || p.real.starts_with(&real));
+    }
+    check_ro(
+        &Stage::Measure,
+        &[corpus.to_owned()],
+        &protected,
+        true,
+    )
+    .map_err(|e| SandboxError {
+        reason: format!(
+            "--corpus overlaps protected {} path",
+            e.protected_rule.unwrap_or_default()
+        ),
+        fix: "Choose a corpus folder outside the workspace, the runs and HOME itself, without P4 files."
+            .into(),
+        ..e
+    })?;
+    Ok(())
 }
 
 // Keep paths out of the script. The trailing colon preserves a final empty PATH entry.
@@ -708,6 +756,7 @@ enum MountLayer<'a> {
         host_source: &'a Path,
         host_canonical: PathBuf,
         target: &'a Path,
+        only: Option<&'a BTreeSet<String>>,
     },
 }
 
@@ -732,6 +781,8 @@ struct MountTable<'a> {
 enum SandboxPathKind {
     HostBacked(PathBuf),
     VirtualDir,
+    /// Below a mount, on the host too, but not in what a slot gets.
+    NotCopied,
     Missing,
 }
 
@@ -751,6 +802,7 @@ impl<'a> MountTable<'a> {
                 host_source,
                 host_canonical,
                 target,
+                only: None,
             })
         };
         let mut layers = root
@@ -776,7 +828,11 @@ impl<'a> MountTable<'a> {
             layers.push(bind(p, p)?);
         }
         for m in &inv.mounts {
-            layers.push(bind(&m.source, &m.target)?);
+            let mut layer = bind(&m.source, &m.target)?;
+            if let Bind { only, .. } = &mut layer {
+                *only = m.only.as_deref();
+            }
+            layers.push(layer);
         }
         Ok(Self {
             layers,
@@ -791,9 +847,14 @@ impl<'a> MountTable<'a> {
                 MountLayer::Bind {
                     host_source,
                     target,
+                    only,
                     ..
                 } => {
                     if let Ok(rel) = path.strip_prefix(target) {
+                        let key = || crate::p4::local_key(&rel.to_string_lossy());
+                        if only.is_some_and(|only| !only.contains(&key())) {
+                            return SandboxPathKind::NotCopied;
+                        }
                         return SandboxPathKind::HostBacked(join_nonempty(host_source, rel));
                     }
                 }
@@ -872,7 +933,9 @@ fn resolve_in_sandbox(
                 }
             };
             let host = match table.lookup(&next) {
-                SandboxPathKind::Missing => return Ok(Unreachable(next)),
+                SandboxPathKind::Missing | SandboxPathKind::NotCopied => {
+                    return Ok(Unreachable(next));
+                }
                 SandboxPathKind::VirtualDir => {
                     cur = next;
                     continue;
@@ -933,7 +996,10 @@ fn resolve_in_sandbox(
 pub(crate) fn needs_auto_bind(execution: &Execution, inv: &Invocation, exe: &Path) -> Result<bool> {
     let root = build_root(execution, inv);
     let table = MountTable::new(&root, inv)?;
-    Ok(!matches!(table.lookup(exe), SandboxPathKind::HostBacked(_)))
+    Ok(!matches!(
+        table.lookup(exe),
+        SandboxPathKind::HostBacked(_) | SandboxPathKind::NotCopied
+    ))
 }
 
 pub(crate) fn preview_cwd_is_dir(execution: &Execution, inv: &Invocation) -> Result<bool> {
@@ -1374,6 +1440,7 @@ mod tests {
             source: s.into(),
             target: s.into(),
             writable,
+            only: None,
         };
         inv.mounts = vec![
             mount("/src", true),
@@ -1454,6 +1521,7 @@ mod tests {
                 source: self.0.join(source),
                 target: target.into(),
                 writable: false,
+                only: None,
             }
         }
 
@@ -1582,6 +1650,7 @@ mod tests {
             source: "/src".into(),
             target: "/src".into(),
             writable: true,
+            only: None,
         }];
         for (home, kind) in [("/home/u", "--dir"), ("/data/u", "--tmpfs")] {
             let root = Root {

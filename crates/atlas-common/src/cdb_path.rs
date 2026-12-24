@@ -267,7 +267,7 @@ fn read_response(path: &Path) -> Option<String> {
 /// it, as compilers do; libclang does not. A response file that is not there (CMake can name one
 /// that only the build writes) is left out.
 pub fn expand_response_files(args: Vec<String>, dir: &Path, syntax: Syntax) -> Vec<String> {
-    expand(args, dir, syntax, false).expect("permissive response expansion")
+    expand(args, dir, syntax, None).expect("permissive response expansion")
 }
 
 /// Expand all response files relative to the command directory, rejecting cycles.
@@ -276,10 +276,30 @@ pub fn expand_response_files_strict(
     dir: &Path,
     syntax: Syntax,
 ) -> io::Result<Vec<String>> {
-    expand(args, dir, syntax, true)
+    expand_response_files_strict_checked(args, dir, syntax, &mut |_| Ok(()))
 }
 
-fn expand(args: Vec<String>, dir: &Path, syntax: Syntax, strict: bool) -> io::Result<Vec<String>> {
+/// [`expand_response_files_strict`] that reads a response file, nested ones too, only after `check`
+/// accepted its canonical path.
+pub fn expand_response_files_strict_checked(
+    args: Vec<String>,
+    dir: &Path,
+    syntax: Syntax,
+    check: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Vec<String>> {
+    expand(args, dir, syntax, Some(check))
+}
+
+/// Accepts or refuses the canonical path of a response file.
+type Check<'a> = &'a mut dyn FnMut(&Path) -> io::Result<()>;
+
+fn expand(
+    args: Vec<String>,
+    dir: &Path,
+    syntax: Syntax,
+    mut check: Option<Check<'_>>,
+) -> io::Result<Vec<String>> {
+    let strict = check.is_some();
     let mut out = Vec::with_capacity(args.len());
     let mut stack = vec![args.into_iter()];
     let mut active = Vec::new();
@@ -296,17 +316,20 @@ fn expand(args: Vec<String>, dir: &Path, syntax: Syntax, strict: bool) -> io::Re
             out.push(arg);
             continue;
         };
-        let path = dir.join(name);
-        if strict {
+        let mut path = dir.join(name);
+        if let Some(check) = &mut check {
             let real = path
                 .canonicalize()
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+            check(&real)?;
             if active.contains(&real) {
                 return Err(io::Error::other(format!(
                     "response file cycle: {}",
                     path.display()
                 )));
             }
+            // Read what was checked, not what the name leads to by then.
+            path.clone_from(&real);
             active.push(real);
         } else if stack.len() > 8 {
             continue;
@@ -358,6 +381,32 @@ mod tests {
             expand_response_files(vec!["cl".into(), "@a".into()], &root, Syntax::Windows),
             ["cl"]
         );
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn checked_response_files_are_refused_before_they_are_read() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("atlas-rsp-check-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("in"))?;
+        std::fs::write(root.join("in/a"), "-DA @../in/b")?;
+        std::fs::write(root.join("in/b"), "@../secret")?;
+        // Not UTF-8: reading it would give another error.
+        std::fs::write(root.join("secret"), [0xff])?;
+        let allowed = root.join("in").canonicalize()?;
+        let mut seen = Vec::new();
+        let mut check = |p: &Path| {
+            seen.push(p.file_name().unwrap().to_owned());
+            if p.starts_with(&allowed) {
+                Ok(())
+            } else {
+                Err(io::Error::other("refused"))
+            }
+        };
+        let args = vec!["cc".into(), "@a".into()];
+        let dir = root.join("in");
+        let err = expand_response_files_strict_checked(args, &dir, Syntax::Gnu, &mut check);
+        assert_eq!(err.unwrap_err().to_string(), "refused");
+        assert_eq!(seen, ["a", "b", "secret"]);
         std::fs::remove_dir_all(root)
     }
 }
