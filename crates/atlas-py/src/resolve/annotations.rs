@@ -83,7 +83,7 @@ impl Index<'_> {
             return Value::Unknown;
         };
         let mut parts = name.split('.');
-        let root = self.global(&module.name, parts.next().unwrap_or_default());
+        let root = self.global(&module.key, parts.next().unwrap_or_default());
         parts.fold(root, |value, attr| {
             self.attribute(&value, attr, &HashMap::new())
         })

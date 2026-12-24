@@ -121,8 +121,10 @@ pub(super) fn key_before(before: &str) -> Option<&str> {
         })
         .unwrap_or_else(|| {
             let start = before
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .map_or(0, |i| i + 1);
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+                .map_or(0, |(i, c)| i + c.len_utf8());
             &before[start..]
         });
     (!key.is_empty()).then_some(key)

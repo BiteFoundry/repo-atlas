@@ -1,3 +1,4 @@
+use anyhow::Context;
 use atlas_common::config::Config;
 use atlas_model::{hash::body_hash, schema::Function};
 use std::{
@@ -46,8 +47,9 @@ impl Project {
         let canon_root = fs::canonicalize(root).ok();
         let mut modules = Vec::new();
         for mp in &mod_paths {
-            if let Some(m) = parse_go_mod(root, canon_root.as_deref(), mp) {
-                modules.push(m);
+            match parse_go_mod(root, canon_root.as_deref(), mp) {
+                Ok(m) => modules.push(m),
+                Err(err) => eprintln!("WARN: {} 건너뜀: {err}", rel_slash(root, mp)),
             }
         }
         // Sort longest dir first so nested go.mod wins over root go.mod.
@@ -72,10 +74,15 @@ impl Project {
         let mut dir_pkgs = HashMap::new();
 
         for (path, parsed) in go_paths.iter().zip(parsed) {
-            let Some((source, tree)) = parsed else {
-                continue;
-            };
             let rel = rel_slash(root, path);
+            // Warned here, not on the worker threads, so that the warnings come in path order.
+            let (source, tree) = match parsed {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("WARN: {rel} 건너뜀: {err}");
+                    continue;
+                }
+            };
             let dir = rel
                 .rsplit_once('/')
                 .map_or_else(String::new, |(d, _)| d.to_owned());
@@ -165,12 +172,12 @@ impl Project {
     }
 }
 
-fn parse_file(path: &Path, language: &Language) -> Option<(String, Tree)> {
-    let source = fs::read_to_string(path).ok()?;
+fn parse_file(path: &Path, language: &Language) -> anyhow::Result<(String, Tree)> {
+    let source = fs::read_to_string(path)?;
     let mut parser = Parser::new();
-    parser.set_language(language).ok()?;
-    let tree = parser.parse(&source, None)?;
-    Some((source, tree))
+    parser.set_language(language)?;
+    let tree = parser.parse(&source, None).context("파싱 실패")?;
+    Ok((source, tree))
 }
 
 fn strip_pkg_prefix<'a>(import_path: &'a str, prefix: &str) -> Option<&'a str> {
@@ -205,10 +212,20 @@ fn collect_files(
     go_paths: &mut Vec<PathBuf>,
     mod_paths: &mut Vec<PathBuf>,
 ) -> anyhow::Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("WARN: {} 건너뜀: {err}", dir.display());
+            return Ok(());
+        }
     };
-    let mut items: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    let mut items = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => items.push(entry.path()),
+            Err(err) => eprintln!("WARN: {} 항목 건너뜀: {err}", dir.display()),
+        }
+    }
     items.sort();
     for path in items {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -236,8 +253,8 @@ fn collect_files(
     Ok(())
 }
 
-fn parse_go_mod(root: &Path, canon_root: Option<&Path>, path: &Path) -> Option<GoModule> {
-    let content = fs::read_to_string(path).ok()?;
+fn parse_go_mod(root: &Path, canon_root: Option<&Path>, path: &Path) -> anyhow::Result<GoModule> {
+    let content = fs::read_to_string(path)?;
     let mod_dir = path
         .parent()
         .map(|p| rel_slash(root, p))
@@ -285,9 +302,9 @@ fn parse_go_mod(root: &Path, canon_root: Option<&Path>, path: &Path) -> Option<G
             }
         }
     }
-    Some(GoModule {
+    Ok(GoModule {
         dir: mod_dir,
-        path: mod_path?,
+        path: mod_path.context("module 지시문 없음")?,
         replaces,
     })
 }

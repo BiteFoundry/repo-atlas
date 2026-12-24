@@ -202,3 +202,44 @@ fn deeply_nested_input_builds() {
     let innermost = (1..40).fold("deep::a0".to_owned(), |id, i| format!("{id}.<locals>.a{i}"));
     assert_eq!(edges_from(&built, &innermost), ["deep::f"]);
 }
+
+#[test]
+fn files_sharing_a_stem_keep_their_own_symbols() {
+    let built = build_files(
+        "stems",
+        &[
+            ("package.json", r#"{"name": "stems", "main": "src/u.js"}"#),
+            (
+                "src/u.ts",
+                "function g() {}\nexport function f() { g(); }\n",
+            ),
+            (
+                "src/u.js",
+                "function h() {}\nexport function f() { h(); }\n",
+            ),
+            // Its stem is the full name of another file.
+            ("src/u.ts.js", "export function f() {}\n"),
+            (
+                "src/run.ts",
+                r#"import { f as bare } from "./u";
+import { f as js } from "./u.js";
+export function viaStem() { bare(); }
+export function viaJs() { js(); }
+"#,
+            ),
+        ],
+    );
+    for (id, file) in [
+        ("src/u.ts::f", "src/u.ts"),
+        ("src/u.js::f", "src/u.js"),
+        ("src/u.ts.js::f", "src/u.ts.js"),
+    ] {
+        assert_eq!(function(&built, id).file, file);
+    }
+    assert_eq!(edges_from(&built, "src/u.ts::f"), ["src/u.ts::g"]);
+    assert_eq!(edges_from(&built, "src/u.js::f"), ["src/u.js::h"]);
+    assert_eq!(edges_from(&built, "src/run::viaStem"), ["src/u.ts::f"]);
+    assert_eq!(edges_from(&built, "src/run::viaJs"), ["src/u.js::f"]);
+    let entries: Vec<_> = built.atlas.base.commands.iter().map(|c| &c.root).collect();
+    assert_eq!(entries, ["src/u.js::<module>"]);
+}

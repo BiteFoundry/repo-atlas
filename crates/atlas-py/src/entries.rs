@@ -6,12 +6,12 @@ use crate::{
 use atlas_model::schema::{Command, EdgeKind, Test};
 use ruff_python_ast::{self as ast, Expr, visitor::Visitor};
 
-pub(crate) fn pytest(id: &str, name: &str) -> Test {
+pub(crate) fn pytest(id: &str, package: &str, name: &str) -> Test {
     Test {
         id: Some(id.into()),
         name: name.into(),
         kind: Some("test".into()),
-        krate: Some(id.split(['.', ':']).next().unwrap_or(id).into()),
+        krate: Some(package.into()),
         framework: Some("pytest".into()),
         entry: Some(vec![id.into()]),
         deps: None,

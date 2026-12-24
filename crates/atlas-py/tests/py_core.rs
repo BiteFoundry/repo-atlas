@@ -497,3 +497,83 @@ fn route_commands_follow_declared_http_methods() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn files_sharing_a_module_name_keep_their_own_symbols() {
+    let dir = std::env::temp_dir().join(format!("atlas-py-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (path, source) in [
+        (
+            "foo.py",
+            "from os import path as dep\ndef one(): pass\nhook = one\ndef f(): hook(); dep(); print()\ndef test_f(): f()\n",
+        ),
+        (
+            "foo/__init__.py",
+            "def two(): pass\nhook = two\ndef f(): hook()\n",
+        ),
+        ("a.b.py", "def g(): pass\ndef dotted(): g()\n"),
+        ("a/b.py", "def g(): pass\n"),
+        (
+            "run.py",
+            "import foo\nfrom a.b import g\ndef run(): foo.f(); g()\nif __name__ == '__main__': run()\n",
+        ),
+    ] {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    let built = extract_at(dir.clone(), vec![]);
+    std::fs::remove_dir_all(dir).unwrap();
+    let report = atlas_model::validate(&serde_json::to_value(&built.atlas).unwrap());
+    assert!(report.ok(), "{report:#?}");
+
+    let base = &built.atlas.base;
+    let files: BTreeSet<_> = base
+        .functions
+        .iter()
+        .map(|f| (f.id.as_str(), f.file.as_str()))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("./a.b.py::dotted", "a.b.py"),
+            ("./a.b.py::g", "a.b.py"),
+            ("./foo.py::f", "foo.py"),
+            ("./foo.py::one", "foo.py"),
+            ("./foo.py::test_f", "foo.py"),
+            ("a.b::g", "a/b.py"),
+            ("foo::f", "foo/__init__.py"),
+            ("foo::two", "foo/__init__.py"),
+            ("run::<module>", "run.py"),
+            ("run::run", "run.py"),
+        ]
+        .into()
+    );
+    let edges: BTreeSet<_> = base
+        .edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            ("./a.b.py::dotted", "./a.b.py::g"),
+            ("./foo.py::f", "./foo.py::one"),
+            ("./foo.py::test_f", "./foo.py::f"),
+            ("foo::f", "foo::two"),
+            ("run::<module>", "run::run"),
+            ("run::run", "a.b::g"),
+            ("run::run", "foo::f"),
+        ]
+        .into()
+    );
+    let external: Vec<_> = built
+        .export
+        .external_calls
+        .iter()
+        .map(|c| (c.from_id.as_str(), c.module.as_str(), c.attr.as_str()))
+        .collect();
+    assert_eq!(external, [("./foo.py::f", "os", "path")]);
+    assert_eq!(built.export.functions["foo.f"], "foo::f");
+    assert_eq!(built.atlas.tests.unwrap()[0].krate.as_deref(), Some("foo"));
+}
