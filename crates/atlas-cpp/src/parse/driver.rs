@@ -288,6 +288,7 @@ pub(super) fn includes(
     unit: &Unit,
     args: &[String],
     mut directives: HashMap<PathBuf, Vec<Option<PathBuf>>>,
+    forced_includes: &[Option<PathBuf>],
 ) -> (Vec<PathBuf>, bool) {
     let resource_include = args.iter().enumerate().rev().find_map(|(i, a)| {
         if a == "-resource-dir" {
@@ -297,13 +298,23 @@ pub(super) fn includes(
                 .map(|d| Path::new(d).join("include"))
         }
     });
+    let mut seen = HashSet::new();
+    let mut missing = false;
+    let mut stack = Vec::new();
+    let mut resolved_forced: Vec<PathBuf> = Vec::new();
+    for entry in forced_includes {
+        match entry {
+            Some(path) => {
+                resolved_forced.push(path.clone());
+                stack.push(path.clone());
+            }
+            None => missing = true,
+        }
+    }
     let mut roots = vec![(unit.file.clone(), false)];
     for (f, _) in forced_include_entries(args) {
         roots.push((PathBuf::from(f), true));
     }
-    let mut seen = HashSet::new();
-    let mut missing = false;
-    let mut stack = Vec::new();
     for (r, is_forced) in roots {
         let resolved = if r.is_absolute() {
             r.clone()
@@ -321,6 +332,11 @@ pub(super) fn includes(
         });
         match found {
             Some(f) => stack.push(f.get_path()),
+            None if is_forced
+                && r.is_relative()
+                && resolved_forced
+                    .iter()
+                    .any(|p| p.ends_with(crate::paths::lexical(&r))) => {}
             None => missing = true,
         }
     }

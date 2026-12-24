@@ -555,34 +555,50 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
     assert_eq!(miss_rep["semantic"]["cleanUnits"], 0, "{miss_rep:#}");
     assert_eq!(miss_rep["semantic"]["errorUnits"], 2, "{miss_rep:#}");
 
-    // A26: Clang's effective search order: direct `-I` beats forwarded `-Wp,-I` / `-Xclang -I`,
-    // and CPATH beats `-isystem`.
+    // A26: Clang's effective search order:
+    // - direct `-I` beats forwarded `-Wp,-I` / `-Xclang -I`
+    // - `CPATH` beats `-Xclang -I` and `-isystem`
+    // - `-Ifirst -Isecond -isystem first` drops duplicate `first` from `-I` so `second` wins
+    // - `-resource-dir /sdk` beats `-idirafter first` AND beats a conflicting `poison_cwd` file (A14)
     w.write("repo/ord/first/conf.h", "#error wrong_first\n");
     w.write("repo/ord/second/conf.h", "#define OK 1\n");
     w.write("repo/ord/sys/envconf.h", "#error wrong_sys\n");
     w.write("rel_cpath/envconf.h", "#define ENV_OK 1\n");
+    w.write("rel_cpath/conf.h", "#define OK 1\n");
+    w.write("sdk/include/sdkconf.h", "#define SDK_OK 1\n");
+    w.write("repo/ord/first/sdkconf.h", "#error wrong_after\n");
+    w.write("poison_cwd/sdkconf.h", "#error wrong_cwd\n");
     w.write("repo/ord/a.c", "int fa(void) { return OK; }\n");
     w.write("repo/ord/b.c", "int fb(void) { return OK; }\n");
     w.write("repo/ord/c.c", "int fc(void) { return ENV_OK; }\n");
+    w.write("repo/ord/d.c", "int fd(void) { return OK; }\n");
+    w.write("repo/ord/e.c", "int fe(void) { return OK; }\n");
+    w.write("repo/ord/f.c", "int ff(void) { return SDK_OK; }\n");
+    w.write("repo/ord/g.c", "int fg(void) { return SDK_OK; }\n");
     let ord_dir = w.0.join("repo/ord");
+    let sdk_str = w.0.join("sdk").to_string_lossy().replace('\\', "/");
     let ord_cdb = json!([
         {"directory": &ord_dir, "file": "a.c", "command": "cc -Wp,-I,first -Isecond -Wp,-imacros,conf.h -c a.c"},
         {"directory": &ord_dir, "file": "b.c", "command": "cc -Xclang -I -Xclang first -Isecond -Xclang -imacros -Xclang conf.h -c b.c"},
-        {"directory": &ord_dir, "file": "c.c", "command": "cc -isystem sys -Wp,-imacros,envconf.h -c c.c"}
+        {"directory": &ord_dir, "file": "c.c", "command": "cc -isystem sys -Wp,-imacros,envconf.h -c c.c"},
+        {"directory": &ord_dir, "file": "d.c", "command": "cc -Xclang -Ifirst -Wp,-imacros,conf.h -c d.c"},
+        {"directory": &ord_dir, "file": "e.c", "command": "cc -Ifirst -Isecond -isystem first -Wp,-imacros,conf.h -c e.c"},
+        {"directory": &ord_dir, "file": "f.c", "command": format!("cc -resource-dir {sdk_str} -idirafter first -Wp,-imacros,sdkconf.h -c f.c")},
+        {"directory": &ord_dir, "file": "g.c", "command": format!("cc -resource-dir {sdk_str} -Wp,-imacros,sdkconf.h -c g.c")}
     ]);
     w.write("ord.json", ord_cdb.to_string());
     let ord_out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
-        .current_dir(&w.0)
-        .env("CPATH", "rel_cpath")
+        .current_dir(w.0.join("poison_cwd"))
+        .env("CPATH", w.0.join("rel_cpath"))
         .args([
             "cdb",
             "audit",
-            "ord.json",
+            w.0.join("ord.json").to_str().unwrap(),
             "--dir",
-            "repo",
+            w.0.join("repo").to_str().unwrap(),
             "--semantic",
             "--sample-by-config",
-            "3",
+            "7",
             "--format",
             "json",
         ])
@@ -595,8 +611,89 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
         String::from_utf8_lossy(&ord_out.stderr)
     );
     let ord_rep: Value = serde_json::from_slice(&ord_out.stdout).unwrap();
-    assert_eq!(ord_rep["semantic"]["cleanUnits"], 3, "{ord_rep:#}");
+    assert_eq!(ord_rep["semantic"]["cleanUnits"], 7, "{ord_rep:#}");
     assert_eq!(ord_rep["semantic"]["errorUnits"], 0, "{ord_rep:#}");
+
+    // A24: C_INCLUDE_PATH under -nostdinc / -nostdlibinc and CPLUS_INCLUDE_PATH under -nostdinc++
+    // all resolve forced headers cleanly and cache with 0 missing_include.
+    w.write("lang_env/lang_hdr.h", "#define LANG_OK 5\n");
+    w.write("repo/lang/c1.c", "int main(void) { return LANG_OK; }\n");
+    w.write("repo/lang/c2.c", "int c2(void) { return LANG_OK; }\n");
+    w.write("repo/lang/cpp1.cpp", "int cpp1() { return LANG_OK; }\n");
+    let lang_dir = w.0.join("repo/lang");
+    let lang_cdb = json!([
+        {"directory": &lang_dir, "file": "c1.c", "command": "cc -nostdinc -Wp,-include,lang_hdr.h -c c1.c"},
+        {"directory": &lang_dir, "file": "c2.c", "command": "cc -nostdlibinc -Wp,-include,lang_hdr.h -c c2.c"},
+        {"directory": &lang_dir, "file": "cpp1.cpp", "command": "c++ -nostdinc++ -Wp,-include,lang_hdr.h -c cpp1.cpp"}
+    ]);
+    w.write("lang.json", lang_cdb.to_string());
+    let lang_build = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .env("C_INCLUDE_PATH", "lang_env")
+        .env("CPLUS_INCLUDE_PATH", "lang_env")
+        .args([
+            "build",
+            "repo",
+            "--lang",
+            "cpp",
+            "--compile-commands",
+            "lang.json",
+            "--cache-dir",
+            "lang-cache",
+            "--out",
+            "lang-out.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        lang_build.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&lang_build.stdout),
+        String::from_utf8_lossy(&lang_build.stderr)
+    );
+    let lang_inspect = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .env("C_INCLUDE_PATH", "lang_env")
+        .env("CPLUS_INCLUDE_PATH", "lang_env")
+        .args([
+            "cache",
+            "inspect",
+            "repo",
+            "--compile-commands",
+            "lang.json",
+            "--cache-dir",
+            "lang-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lang_inspect.status.code(), Some(0));
+    let lang_hit: Value = serde_json::from_slice(&lang_inspect.stdout).unwrap();
+    assert_eq!(lang_hit["hits"], 3, "{lang_hit:#}");
+    w.write("lang_env/lang_hdr.h", "#define LANG_OK 6\n");
+    let lang_inspect_mod = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .env("C_INCLUDE_PATH", "lang_env")
+        .env("CPLUS_INCLUDE_PATH", "lang_env")
+        .args([
+            "cache",
+            "inspect",
+            "repo",
+            "--compile-commands",
+            "lang.json",
+            "--cache-dir",
+            "lang-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(lang_inspect_mod.status.code(), Some(0));
+    let lang_miss: Value = serde_json::from_slice(&lang_inspect_mod.stdout).unwrap();
+    assert_eq!(lang_miss["hits"], 0, "{lang_miss:#}");
+    assert_eq!(lang_miss["misses"], 3, "{lang_miss:#}");
 
     // A24 + A25: CPATH forced header AND already-absolute `-Wp,-include,<abs>` are cached cleanly
     // and invalidate when the forced header changes.
