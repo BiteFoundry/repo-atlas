@@ -20,6 +20,9 @@ pub(crate) const BASELINE_FAILED: &str = "baseline_measurement_failed";
 /// The most of an existing file's first line that is read to tell whose it is.
 const FIRST_LINE: u64 = 64 * 1024;
 const REASON_CHARS: usize = 1000;
+/// The most files and folders looked at for another name of an existing progress file.
+#[cfg(unix)]
+const MAX_ENTRIES: usize = 200_000;
 
 /// The detail to show of a failed S0 stage.
 pub(crate) fn s0_failure(stage: &str, detail: &str) -> String {
@@ -66,7 +69,8 @@ pub(crate) struct ProgressWriter {
 impl ProgressWriter {
     /// Opens `path` and writes `run_start`. The file must be new or, with `resume`, may be the
     /// progress of the same run, which goes on. It may not be, hold or lie in one of
-    /// `forbidden`: the source, the worktrees and what the harness itself reads and writes.
+    /// `forbidden`: the source, the worktrees and what the harness itself reads and writes. Nor may
+    /// it be a hard link of a file there, which Windows does not tell: see [`check_ledger`].
     pub(crate) fn open(
         path: &Path,
         run_id: &str,
@@ -82,7 +86,14 @@ impl ProgressWriter {
                     "overlaps {}",
                     other.display()
                 );
+                ensure!(
+                    !path.exists() || !config::same_file(path, &other)?,
+                    "is the same file as {}",
+                    other.display()
+                );
             }
+            #[cfg(unix)]
+            reject_hard_links(path, forbidden)?;
             let file = if resume && path.exists() {
                 reopen(path, run_id)?
             } else {
@@ -190,18 +201,75 @@ impl ProgressWriter {
     }
 }
 
+/// Refuses an existing file with a hard link in one of the `forbidden` folders. Links to a folder
+/// inside them are not followed.
+#[cfg(unix)]
+fn reject_hard_links(path: &Path, forbidden: &[PathBuf]) -> Result<()> {
+    use std::{collections::HashSet, fs, os::unix::fs::MetadataExt};
+    let id = |m: &fs::Metadata| (m.dev(), m.ino());
+    let own = match path.metadata() {
+        Ok(m) if m.is_file() && m.nlink() > 1 => id(&m),
+        // it has no other name, or is refused when it is opened
+        _ => return Ok(()),
+    };
+    let mut dirs: Vec<_> = forbidden.iter().filter(|p| p.is_dir()).cloned().collect();
+    // one of the folders may hold another
+    let mut seen = HashSet::new();
+    let mut left = MAX_ENTRIES;
+    while let Some(dir) = dirs.pop() {
+        let at = || dir.display().to_string();
+        if !seen.insert(id(&dir.metadata().with_context(at)?)) {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).with_context(at)? {
+            let entry = entry.with_context(at)?;
+            ensure!(
+                left > 0,
+                "has hard links, and too many files to tell whether one is in use: choose a new file"
+            );
+            left -= 1;
+            let meta = entry.metadata().with_context(at)?;
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            }
+            ensure!(
+                id(&meta) != own,
+                "is a hard link of {}",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Call before the log of a run is read or written: refuses one that is a progress file by another
+/// name, as what it tells of holdouts would be read there. The text tells also on Windows, where
+/// no safe code sees a hard link.
+pub(crate) fn check_ledger(log: &Path) -> Result<()> {
+    ensure!(
+        !log.is_file() || first_line(&File::open(log)?)?["schema"] != SCHEMA,
+        "{} is a {SCHEMA} file, not the log of a run",
+        log.display()
+    );
+    Ok(())
+}
+
+/// The first line of the file, null when it is no JSON or too long to be ours.
+fn first_line(file: &File) -> io::Result<Value> {
+    let mut first = Vec::new();
+    BufReader::new(file.take(FIRST_LINE + 1)).read_until(b'\n', &mut first)?;
+    // the rest of a longer line is not known to be ours
+    if first.len() as u64 > FIRST_LINE && !first.ends_with(b"\n") {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&first).unwrap_or_default())
+}
+
 /// The progress file of `run_id` at `path`, to append to.
 fn reopen(path: &Path, run_id: &str) -> Result<File> {
     ensure!(path.is_file(), "not a regular file");
     let mut file = OpenOptions::new().read(true).append(true).open(path)?;
-    let mut first = Vec::new();
-    BufReader::new((&file).take(FIRST_LINE + 1)).read_until(b'\n', &mut first)?;
-    // the rest of a longer line is not known to be ours
-    ensure!(
-        first.len() as u64 <= FIRST_LINE || first.ends_with(b"\n"),
-        "not a {SCHEMA} file"
-    );
-    let first: Value = serde_json::from_slice(&first).unwrap_or_default();
+    let first = first_line(&file)?;
     ensure!(first["schema"] == SCHEMA, "not a {SCHEMA} file");
     ensure!(first["runId"] == run_id, "the progress of another run");
     // a line cut short when the run was killed must not take the next one with it
@@ -390,6 +458,51 @@ mod tests {
             assert!(ProgressWriter::open(&path, "r", false, &forbidden).is_err());
         }
         ProgressWriter::open(&dir.join("p.jsonl"), "r", false, &forbidden).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn progress_is_no_hard_link_of_what_a_run_uses() {
+        let dir = fixture::temp("progress-links");
+        let path = dir.join("p.jsonl");
+        let forbidden = ["run", "run/private", "memory.jsonl", "gone"].map(|n| dir.join(n));
+        let open = || ProgressWriter::open(&path, "r", true, &forbidden);
+        fs::create_dir_all(dir.join("run/private/deep")).unwrap();
+        open().unwrap();
+        // a link that no run uses
+        fs::hard_link(&path, dir.join("mine.jsonl")).unwrap();
+        open().unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        for (name, told) in [
+            ("memory.jsonl", "is the same file as"),
+            ("run/private/log.jsonl", "is a hard link of"),
+            ("run/private/deep/any", "is a hard link of"),
+        ] {
+            let other = dir.join(name);
+            fs::hard_link(&path, &other).unwrap();
+            let e = format!("{:#}", open().unwrap_err());
+            assert!(e.contains(told) && e.contains(name), "{e}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), before);
+            fs::remove_file(other).unwrap();
+        }
+        open().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_ledger_is_no_progress_file() {
+        let dir = fixture::temp("progress-ledger");
+        let log = dir.join("log.jsonl");
+        check_ledger(&log).unwrap();
+        for own in ["", "{\"outcome\":\"baseline\"}\n", "cut sho"] {
+            fs::write(&log, own).unwrap();
+            check_ledger(&log).unwrap();
+        }
+        fs::remove_file(&log).unwrap();
+        ProgressWriter::open(&log, "r", false, &[]).unwrap();
+        let e = check_ledger(&log).unwrap_err().to_string();
+        assert!(e.contains("not the log of a run"), "{e}");
         fs::remove_dir_all(dir).unwrap();
     }
 }

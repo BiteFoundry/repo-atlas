@@ -329,6 +329,37 @@ fn progress_tells_of_a_run_but_not_of_its_holdouts() {
     }
 }
 
+/// The log of a run tells of its holdouts, so it may not be the progress file by another name.
+#[test]
+fn a_resumed_run_refuses_progress_that_is_a_file_of_its_own() {
+    let p = with_holdout();
+    let live = p.dir.join("live.jsonl");
+    run(&p, &["--index-only", "--progress-jsonl", "live.jsonl"]);
+    let before = read(&live);
+    let log = p.private().join("log.jsonl");
+    assert!(!log.exists());
+    let resume = ["--resume", "--progress-jsonl", "live.jsonl"];
+    fs::hard_link(&live, &log).unwrap();
+    // The text of the log tells on Windows too, and without the option.
+    for args in [&resume[..], &["--resume"]] {
+        failure(p.cmd("run", args), "not the log of a run");
+        assert_eq!(read(&live), before);
+    }
+    fs::remove_file(&log).unwrap();
+    if cfg!(unix) {
+        let other = p.private().join("other.jsonl");
+        fs::hard_link(&live, &other).unwrap();
+        failure(p.cmd("run", &resume), "is a hard link of");
+        assert_eq!(read(&live), before);
+        fs::remove_file(other).unwrap();
+    }
+    // A link that is no file of the run does not matter.
+    fs::hard_link(&live, p.dir.join("mine.jsonl")).unwrap();
+    success(p.cmd("run", &resume));
+    assert!(read(&live).starts_with(&before));
+    tell_no_holdout(&events(&live), &SECRETS);
+}
+
 /// A coverage sidecar with `rest`.
 fn coverage(p: &Project, file: &str, rest: &str) {
     let v = format!(r#"{{"schema":"repo-atlas-coverage/1",{rest}}}"#);
@@ -859,6 +890,18 @@ echo "{\"results\":[{\"measurements\":[{\"time_wall_clock\":{\"value\":$n}}]}]}"
         failure(git_run(&c, &sub, &["--progress-jsonl", &path]), "overlaps");
         assert!(!Path::new(&path).exists());
 
+        // A log that is the progress of an earlier run by another name.
+        let old = c.side.join("old.jsonl");
+        let line = "{\"schema\":\"atlas-harness-progress/1\",\"runId\":\"r\"}\n";
+        fs::write(&old, line).unwrap();
+        fs::hard_link(&old, c.state("log.jsonl")).unwrap();
+        for extra in [&[][..], &["--resume"], &["--progress-jsonl", "new.jsonl"]] {
+            failure(git_run(&c, &c.repo, extra), "not the log of a run");
+            assert_eq!(read(&old), line);
+        }
+        assert!(!c.side.join("new.jsonl").exists());
+        fs::remove_file(c.state("log.jsonl")).unwrap();
+
         let kept = read(c.side.join("cov.json"));
         fs::hard_link(c.side.join("cov.json"), c.side.join("cov.link")).unwrap();
         for memory in ["cov.json", "away/../cov.json", "cov.link"] {
@@ -911,6 +954,17 @@ echo "{\"results\":[{\"measurements\":[{\"time_wall_clock\":{\"value\":$n}}]}]}"
         refused("db.json");
         build(&format!("profile_bin = '{}'", at("profiled")));
         refused("profiled");
+        // Each of the three, also when no channel is left to the shared one.
+        let bins = ["shared", "cpu", "mem"];
+        let keys = ["profile_bin", "cpu_profile_bin", "mem_profile_bin"];
+        let lines = keys
+            .iter()
+            .zip(bins)
+            .map(|(k, bin)| format!("{k} = '{}'", at(bin)));
+        build(&lines.collect::<Vec<_>>().join("\n"));
+        for bin in bins {
+            refused(bin);
+        }
         // The folder of the second arm alone.
         fs::create_dir(c.side.join("build-beam-1-cmake")).unwrap();
         build("build_dir = '{target_dir}-cmake'");
