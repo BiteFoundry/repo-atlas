@@ -96,8 +96,9 @@ pub(crate) fn read_graph_base(path: &Path) -> Result<Atlas, Failure> {
 }
 
 /// The graph in `path`. Opens `path` once so pipes (including Windows named pipes) are never
-/// reopened. Seekable regular files reuse a validated `ABIN` cache when present, else stream via
-/// [`CallGraph::read`]; explicit `ABIN` files are validated as any other record file.
+/// reopened. Seekable regular JSON files stream directly into the interned [`CallGraph`] via
+/// [`CallGraph::read`] (avoiding both full-file hashing and full [`Atlas`] materialization);
+/// explicit `ABIN` files are validated and read from their `Graph` section.
 pub(crate) fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
     let unread = || format!("{} 읽기 실패", path.display());
     let mut file = File::open(path).with_context(unread)?;
@@ -110,13 +111,6 @@ pub(crate) fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
         return Ok(CallGraph::of(&atlas));
     }
     if file.rewind().is_ok() {
-        if let Some(kept) = binary::cache_path(path)
-            && kept.is_file()
-            && let Ok(source) = Source::of(&mut file, env!("CARGO_PKG_VERSION"))
-            && let Some(atlas) = binary::read_cached(&kept, &source, ReadSections::GRAPH)
-        {
-            return Ok(CallGraph::of(&atlas));
-        }
         if let Some(len) = file_len(path)
             && let Some(graph) = CallGraph::read(&mut file, len)
         {
