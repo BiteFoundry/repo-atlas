@@ -757,7 +757,6 @@ impl Drop for Permit<'_> {
 
 /// [`build_with`] for a build that parses no unit after it (`--pch-warm`): what the PCHs are there
 /// for.
-#[allow(dead_code)] // `build.rs`'s `pch_warm` calls it once Wave 2 reports PCHs
 pub(crate) fn build_with_stats(
     units: &[Unit],
     scope: &Scope,

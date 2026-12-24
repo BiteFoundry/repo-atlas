@@ -398,15 +398,38 @@ pub fn load_atlas(path: &Path) -> anyhow::Result<Atlas> {
     read_atlas(path, false)
 }
 
-/// The atlas in the file, read in pieces. With `skip_refs` its `refs` is absent.
+/// The atlas in the file, read in pieces (or directly from `ABIN` / its validated binary cache).
+/// With `skip_refs` its `refs` is absent.
 fn read_atlas(path: &Path, skip_refs: bool) -> anyhow::Result<Atlas> {
+    let sections = atlas_model::binary::ReadSections {
+        graph: true,
+        refs: !skip_refs,
+        code: true,
+    };
     // what is no regular file can be read only once
     if let Ok(meta) = std::fs::metadata(path)
         && meta.is_file()
-        && let Ok(mut file) = std::fs::File::open(path)
-        && let Some(atlas) = Atlas::from_reader(&mut file, meta.len() as usize, skip_refs)
     {
-        return Ok(atlas);
+        if atlas_model::binary::is_abin(path) {
+            let mut bin = atlas_model::binary::BinaryAtlas::open(path)
+                .with_context(|| path.display().to_string())?;
+            return bin
+                .read_atlas(sections)
+                .with_context(|| path.display().to_string());
+        }
+        if let Ok(mut file) = std::fs::File::open(path) {
+            if let Some(kept) = atlas_model::binary::cache_path(path)
+                && kept.is_file()
+                && let Ok(source) =
+                    atlas_model::binary::Source::of(&mut file, env!("CARGO_PKG_VERSION"))
+                && let Some(atlas) = atlas_model::binary::read_cached(&kept, &source, sections)
+            {
+                return Ok(atlas);
+            }
+            if let Some(atlas) = Atlas::from_reader(&mut file, meta.len() as usize, skip_refs) {
+                return Ok(atlas);
+            }
+        }
     }
     Atlas::from_json(&read(path)?).with_context(|| path.display().to_string())
 }
@@ -677,8 +700,33 @@ mod tests {
         atlas.refs = Some(Default::default());
         fs::write(&path, serde_json::to_string(&atlas).unwrap()).unwrap();
         assert_eq!(load_atlas(&path).unwrap(), atlas);
-        atlas.refs = None;
-        assert_eq!(read_atlas(&path, true).unwrap(), atlas);
+        let mut without_refs = atlas.clone();
+        without_refs.refs = None;
+        assert_eq!(read_atlas(&path, true).unwrap(), without_refs);
+
+        // Explicit ABIN file is read with and without refs
+        let abin_path = dir.join("atlas.abin");
+        let source = atlas_model::binary::Source::of(
+            &mut std::fs::File::open(&path).unwrap(),
+            env!("CARGO_PKG_VERSION"),
+        )
+        .unwrap();
+        let mut copy = atlas.clone();
+        let mut abin_bytes = Vec::new();
+        atlas_model::binary::write(&mut abin_bytes, &mut copy, &source, true).unwrap();
+        fs::write(&abin_path, &abin_bytes).unwrap();
+        assert_eq!(load_atlas(&abin_path).unwrap(), atlas);
+        assert_eq!(read_atlas(&abin_path, true).unwrap(), without_refs);
+
+        // Validated ABIN cache is used transparently for JSON inputs
+        if let Some(kept) = atlas_model::binary::cache_path(&path) {
+            let mut copy = atlas.clone();
+            atlas_model::binary::publish(&kept, &mut copy, &source).unwrap();
+            assert_eq!(load_atlas(&path).unwrap(), atlas);
+            assert_eq!(read_atlas(&path, true).unwrap(), without_refs);
+            let _ = fs::remove_file(&kept);
+        }
+
         fs::write(&path, "{\"schema\": 1.5}").unwrap();
         for skip_refs in [false, true] {
             let want = Atlas::from_json("{\"schema\": 1.5}").unwrap_err();

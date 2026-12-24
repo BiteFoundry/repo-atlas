@@ -86,12 +86,18 @@ pub(crate) struct UpdateArgs {
     /// C/C++: 매크로-격리 클러스터 PCH를 활성화해 대규모 C/C++ 콜드 인덱싱을 가속한다
     #[arg(long)]
     fast_pch: bool,
+    /// 함수 본문 `code`를 제거하고 비교한다. 기준 데이터가 `noCode: true`가 아니면 오류(종료 코드 2)
+    #[arg(long)]
+    no_code: bool,
+    /// C/C++: `#include`를 찾지 못했거나 파싱에 실패한 번역 단위의 결과도 캐시에 저장하고 다시 쓴다. build와 같음
+    #[arg(long)]
+    cache_errors: bool,
     /// C/C++: 색인에 쓸 메모리 상한 (예: 24G, 512MiB). build와 같음
     #[arg(long, value_name = "SIZE", value_parser = atlas_common::parse_byte_size)]
     max_rss: Option<u64>,
 }
 
-pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
+pub(crate) fn run(a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let start = std::time::Instant::now();
     let mut inputs = vec![
         a.base.clone(),
@@ -118,15 +124,20 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
         a.overwrite,
     )?;
     let mut staged = StagedSet::default();
-    let (base, mut head, report) = base_and_head(&mut a, &mut staged)?;
+    let (base, mut head, report, is_cpp) = base_and_head(&a, &mut staged)?;
     if let Some(list) = a.changed_files.as_ref().or(a.changed_files_json.as_ref()) {
         check_changed_files(list, &head, a.changed_files_json.is_some())?;
     }
     if base.no_code == Some(true) {
-        // compared as the base was stored, so an unchanged function is not a change
+        // compared as the base was stored, so an unchanged function is not a change;
+        // always runs after bridges so bridge functions merged after C++ indexing are stripped too
         crate::build::strip_code(&mut head);
     }
-    let checked = atlas_model::validate::validate_atlas(&head);
+    let checked = if is_cpp {
+        atlas_model::validate::validate_atlas_skip_body_hashes(&head)
+    } else {
+        atlas_model::validate::validate_atlas(&head)
+    };
     if !checked.ok() {
         eprint!("{}", crate::text_report(&checked));
         return Err(Failure::Data);
@@ -155,9 +166,9 @@ pub(crate) fn run(mut a: UpdateArgs, stdout: &mut impl Write) -> Result<(), Fail
 
 /// The base and the working tree indexed the way the base was, with its C/C++ report.
 fn base_and_head(
-    a: &mut UpdateArgs,
+    a: &UpdateArgs,
     staged: &mut StagedSet,
-) -> Result<(Atlas, Atlas, Option<atlas_cpp::BuildReport>), Failure> {
+) -> Result<(Atlas, Atlas, Option<atlas_cpp::BuildReport>, bool), Failure> {
     let repo = base_repo(&a.base)?;
     let lang = repo.lang();
     if lang == atlas_model::schema::Lang::Rust {
@@ -166,16 +177,22 @@ fn base_and_head(
             || a.report.is_some()
             || a.diagnostics_out.is_some()
             || a.base_report.is_some()
+            || a.cache_errors
             || a.max_rss.is_some()
         {
             return Err(Failure::Other(anyhow::anyhow!(
-                "--no-git, --no-cmake, --report, --diagnostics-out, --base-report, --max-rss는 C/C++ update 전용"
+                "--no-git, --no-cmake, --report, --diagnostics-out, --base-report, --cache-errors, --max-rss는 C/C++ update 전용"
             )));
         }
         let base = crate::read_checked(&a.base)?;
+        if a.no_code && base.no_code != Some(true) {
+            return Err(Failure::Other(anyhow::anyhow!(
+                "--no-code는 noCode: true인 기준 atlas에만 씀"
+            )));
+        }
         let head =
             crate::build::rust_snapshot_for_update(&a.repo, &base, a.config.as_deref(), a.no_ir)?;
-        Ok((base, head, None))
+        Ok((base, head, None, false))
     } else if lang.is_c_family() {
         let config = crate::load_config(&a.repo, a.config.as_deref())?;
         check_cdb(
@@ -193,11 +210,27 @@ fn base_and_head(
         let diagnostics = (a.diagnostics_out.as_deref())
             .map(|dest| staged.reserve(dest))
             .transpose()?;
-        let built = cpp_head(a, &repo, &config, diagnostics.as_deref())?;
+        let early_no_code = atlas_model::header::read_header_fields(&a.base)
+            .ok()
+            .and_then(|h| h.no_code)
+            == Some(true);
+        let applied_no_code = a.no_code || early_no_code;
+        let mut built = cpp_head(a, &repo, &config, diagnostics.as_deref(), applied_no_code)?;
         // read after the parse, so that the base and the parse do not hold memory at once
         let base = crate::read_checked(&a.base)?;
+        let base_no_code = base.no_code == Some(true);
+        if a.no_code && !base_no_code {
+            return Err(Failure::Other(anyhow::anyhow!(
+                "--no-code는 noCode: true인 기준 atlas에만 씀"
+            )));
+        }
+        if applied_no_code && !base_no_code {
+            // Early header hint disagreed with the validated base (e.g. duplicate keys):
+            // rebuild once with bodies preserved so unchanged functions match the base.
+            built = cpp_head(a, &repo, &config, diagnostics.as_deref(), false)?;
+        }
         check_units(&base, a.base_report.as_deref(), &built, &scope)?;
-        Ok((base, built.atlas, Some(built.report)))
+        Ok((base, built.atlas, Some(built.report), true))
     } else {
         Err(Failure::Other(anyhow::anyhow!(
             "update는 Rust와 C/C++ 데이터만 지원합니다"
@@ -205,47 +238,19 @@ fn base_and_head(
     }
 }
 
-/// The base data's `repo`, without reading the rest into memory: its language decides whether
-/// this command runs again with libclang found before the whole base is loaded. The fields before
-/// it are skipped, and the read stops at it.
+/// The base data's `repo`, without reading the rest into memory: handles both `ABIN` and JSON,
+/// stopping once `repo` is read.
 fn base_repo(path: &Path) -> anyhow::Result<atlas_model::schema::Repo> {
-    use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
-    /// What stops the read once `repo` is in its slot: an `Ok` would have serde_json read on to
-    /// the end and check it.
-    const FOUND: &str = "repo found";
-    struct RepoOnly<'s>(&'s mut Option<atlas_model::schema::Repo>);
-    impl<'de> Visitor<'de> for RepoOnly<'_> {
-        type Value = ();
-
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("atlas-data")
+    atlas_model::header::read_repo_only(path).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ) {
+            anyhow::Error::new(e).context(format!("{} 읽기 실패", path.display()))
+        } else {
+            anyhow::Error::new(e).context(format!("{} JSON 형식 오류", path.display()))
         }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "repo" {
-                    *self.0 = Some(map.next_value()?);
-                    return Err(de::Error::custom(FOUND));
-                }
-                map.next_value::<IgnoredAny>()?;
-            }
-            Ok(())
-        }
-    }
-    let file =
-        std::fs::File::open(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
-    let mut slot = None;
-    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
-    let read = serde_json::Deserializer::from_reader(reader).deserialize_map(RepoOnly(&mut slot));
-    match slot {
-        Some(repo) => Ok(repo),
-        None => {
-            let err = read
-                .err()
-                .unwrap_or_else(|| de::Error::missing_field("repo"));
-            Err(err).with_context(|| format!("{} JSON 형식 오류", path.display()))
-        }
-    }
+    })
 }
 
 fn changed_paths(text: &str, json: bool) -> anyhow::Result<Vec<String>> {
@@ -288,20 +293,21 @@ fn check_changed_files(list: &Path, head: &atlas_model::Atlas, json: bool) -> an
 
 /// The C/C++ working tree as one snapshot, through the parse cache.
 fn cpp_head(
-    a: &mut UpdateArgs,
+    a: &UpdateArgs,
     base: &atlas_model::schema::Repo,
     config: &atlas_common::config::Config,
     diagnostics_out: Option<&Path>,
+    no_code: bool,
 ) -> anyhow::Result<atlas_cpp::Built> {
     let worker = crate::cpp_build::spawn_worker()?;
-    let cache = match a.cache_dir.take() {
-        Some(d) => atlas_cpp::cache::Cache::open(&d)?,
+    let cache = match a.cache_dir.as_deref() {
+        Some(d) => atlas_cpp::cache::Cache::open(d)?,
         None => atlas_cpp::cache::Cache::open_default()?,
     };
     crate::cpp_snapshot(
         &atlas_cpp::Options {
             dir: a.repo.clone(),
-            compile_commands: a.compile_commands.take(),
+            compile_commands: a.compile_commands.clone(),
             jobs: a.jobs.map_or_else(
                 || std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
                 usize::from,
@@ -325,12 +331,14 @@ fn cpp_head(
             diagnostics_out,
             cache: Some(&cache),
             symlinks_keep: a.symlinks.as_deref().map(|s| s == "keep"),
-            include_roots: std::mem::take(&mut a.include_root),
-            path_map: std::mem::take(&mut a.path_map),
-            overlay: a.overlay.take(),
-            clang_resource_dir: a.clang_resource_dir.take(),
+            include_roots: a.include_root.clone(),
+            path_map: a.path_map.clone(),
+            overlay: a.overlay.clone(),
+            clang_resource_dir: a.clang_resource_dir.clone(),
             no_ir: a.no_ir,
+            no_code,
             fast_pch: a.fast_pch || config.cpp.as_ref().is_some_and(|c| c.fast_pch),
+            cache_errors: a.cache_errors,
             max_rss: a.max_rss,
             ..atlas_cpp::Extra::default()
         },

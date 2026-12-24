@@ -770,7 +770,6 @@ impl Cache {
     }
 
     /// SHA-256 digest of the cache salt (program + libclang version + ABI) for queue/SG01 binding.
-    #[allow(dead_code)]
     pub(crate) fn salt_hash(&self) -> [u8; 32] {
         Sha256::digest(self.salt.as_bytes()).into()
     }
@@ -840,7 +839,6 @@ impl Key {
 }
 
 /// Metadata summary returned by [`Session::probe_unit_meta`].
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnitMetaProbe {
     pub key_hash: [u8; 32],
@@ -849,7 +847,6 @@ pub(crate) struct UnitMetaProbe {
 }
 
 /// Result returned by [`parse_cached_with_plan`].
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub(crate) struct ParseRun {
     pub worker_peak_rss: Option<u64>,
@@ -1019,7 +1016,6 @@ impl Session<'_> {
 
     /// Probes the metadata frame of `unit` (using `skip_ir`) without reading or decompressing its
     /// payload. Returns the cache key hash, matched variant ID, and compressed payload size.
-    #[allow(dead_code)]
     pub(crate) fn probe_unit_meta(&self, unit: &Unit, skip_ir: bool) -> Option<UnitMetaProbe> {
         let key = self.key_for(unit, skip_ir)?;
         self.with_bufs(|bufs| {
@@ -1038,7 +1034,6 @@ impl Session<'_> {
 
     /// Verifies that `unit` has a matching cache variant whose payload frame decompresses and
     /// decodes cleanly via [`RawTu::decode`]. Returns the verified variant ID.
-    #[allow(dead_code)]
     pub(crate) fn verify_unit_payload(&self, unit: &Unit, skip_ir: bool) -> Option<[u8; 32]> {
         let key = self.key_for(unit, skip_ir)?;
         self.with_bufs(|bufs| {

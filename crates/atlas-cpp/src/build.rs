@@ -7,9 +7,9 @@ use crate::report::{CoverageScope, Diagnostics, current_peak_rss_bytes, phase};
 use crate::targets::unit_owners_of;
 use crate::worker::{Out, ReplyHead};
 use crate::{
-    BuildReport, Built, Extra, LibclangInfo, Options, PhaseTiming, ShardBy, Targets,
+    BuildReport, Built, Extra, LibclangInfo, Options, PchStats, PhaseTiming, ShardBy, Targets,
     UnitCostRecord, assemble, cache, compdb, parse, paths, pch, probe_libclang_then, queue,
-    tests_api, vfs,
+    shard_gather, tests_api, vfs,
 };
 use anyhow::{Context, bail};
 use atlas_common::source_input::SourceReader;
@@ -113,6 +113,34 @@ fn configure(
     }
     if extra.shard_queue.is_some() && extra.cache.is_none() {
         bail!("--shard-queue는 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)");
+    }
+    if extra.reclaim_claims && extra.shard_queue.is_none() {
+        bail!("--reclaim-claims는 --shard-queue와 함께만 씀");
+    }
+    if extra.shard_gather_out.is_some() {
+        if extra.shard.is_none() || extra.shard_by != ShardBy::Block {
+            bail!("--shard-gather-out은 --shard K/N --shard-by block과 함께만 씀");
+        }
+        if extra.cache.is_none() {
+            bail!("--shard-gather-out은 파싱 캐시(--cache-dir)가 필요함");
+        }
+    }
+    if !extra.merge_shards.is_empty() {
+        if extra.cache.is_none() {
+            bail!(
+                "--merge-shards는 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)"
+            );
+        }
+        if extra.shard.is_some() || extra.shard_queue.is_some() || extra.pch_warm {
+            bail!("--merge-shards는 --shard, --shard-queue, --pch-warm과 함께 쓸 수 없음");
+        }
+    }
+    if usize::from(extra.shard.is_some())
+        + usize::from(extra.shard_queue.is_some())
+        + usize::from(extra.pch_warm)
+        > 1
+    {
+        bail!("--shard, --shard-queue, --pch-warm은 함께 쓸 수 없음");
     }
     let cpp = config.cpp.clone().unwrap_or_default();
     let symlinks_keep = extra
@@ -337,9 +365,111 @@ impl Inputs {
         })
     }
 
+    /// Parses a contiguous `--shard-by block` shard, gathers its partial state into `gather_out`
+    /// (`SG01`), and fills `cache`. Returns an empty atlas.
+    pub(super) fn warm_gather(
+        mut self,
+        o: &Options,
+        (k, n): (usize, usize),
+        extra: &Extra,
+        cache: &cache::Cache,
+        gather_out: &Path,
+        mut timings: Vec<PhaseTiming>,
+    ) -> anyhow::Result<Built> {
+        let t = Instant::now();
+        let api = (self.api_dir.as_deref())
+            .map(compdb::SharedFileApi::read)
+            .transpose()
+            .map(Option::flatten);
+        let (targets, _) = self.targets(&o.repo.name, api.as_ref().map(Option::as_ref))?;
+        let api_ref = api.as_ref().ok().and_then(Option::as_ref);
+        let project = tests_api::Project::read_with(self.api_dir.as_deref(), api_ref, &self.scope);
+        drop(api);
+        self.scope.public = project.public_paths();
+        let unit_owners: Vec<Vec<usize>> = (self.units.iter())
+            .map(|(r, u)| unit_owners_of(&targets, &self.scope, r, u, &o.repo.name))
+            .collect();
+        let groups = groups_of(&unit_owners);
+        let multi_variant_files = multi_variant_files_of(&self.units);
+        let skip_ir = project.ir_skip_units(&targets, &unit_owners);
+        let (lo, hi) = cost::block_range(&self.units, &self.costs, k, n);
+        let plain: Vec<Unit> = self.units.iter().map(|(_, u)| u.clone()).collect();
+        let jobs = o.jobs.clamp(1, (hi - lo).max(1));
+        let mut session = cache.session(&self.scope, self.cmake_build.as_deref());
+        session.collect_coverage = self.collect_coverage;
+        session.cache_errors = self.cache_errors;
+        let coverage = self
+            .collect_coverage
+            .then(|| CoverageScope::of(&self.scope));
+        let gather = Gather::new(
+            unit_owners.clone(),
+            groups.clone(),
+            multi_variant_files.clone(),
+        )
+        .with_coverage(coverage)
+        .with_diagnostics(Some(Diagnostics::default()))
+        .with_file_api(project.file_api);
+        let (gathered, stamps, run) = shard_gather::gather_slice(
+            &mut session,
+            &self.scope,
+            (&plain, &skip_ir),
+            (jobs, o.worker, self.max_rss),
+            (lo, hi),
+            gather,
+        )?;
+        if let Some(path) = extra.diagnostics_out {
+            let lines = gathered
+                .diagnostics
+                .as_ref()
+                .map_or(&[][..], |d| d.lines.as_slice());
+            std::fs::write(path, lines)
+                .with_context(|| format!("진단 출력 {} 쓰기 실패", path.display()))?;
+        }
+        let mut report = gathered.report.clone();
+        let ctx = shard_gather::ShardContext {
+            cdb_context_hash: shard_gather::context_hash(
+                &unit_owners,
+                &groups,
+                &multi_variant_files,
+                project.file_api,
+                &skip_ir,
+                extra.no_code,
+                cache.salt_hash(),
+            ),
+            total_units: self.units.len(),
+            file_api: project.file_api,
+            has_coverage: self.collect_coverage,
+            has_diagnostics: true,
+        };
+        shard_gather::write_shard_gather(gather_out, &ctx, (lo, hi), stamps, gathered)?;
+        if let Some(path) = &self.cost_profile_out {
+            let slice = (lo..hi).map(|i| {
+                (
+                    &self.units[i],
+                    run.unit_timings.get(i).and_then(Option::as_ref),
+                )
+            });
+            costs_of(&self.scope, slice).write(path)?;
+        }
+        phase(&mut timings, "parse", t.elapsed());
+        let times = vec![("파싱", t.elapsed().as_secs_f64())];
+        report.translation_units = hi - lo;
+        report.compile_commands = self.cc.display().to_string();
+        report.skipped_units = self.skipped;
+        report.skipped_unit_files = self.skipped_unit_files;
+        report.jobs = jobs;
+        report.cache = Some(session.stats);
+        report.pch = run.pch_stats;
+        report.timings = timings;
+        report.peak_rss_bytes = current_peak_rss_bytes();
+        report.worker_peak_rss_bytes = run.worker_peak_rss;
+        report.libclang_path = self.libclang.path;
+        report.libclang_abi = Some(self.libclang.abi);
+        Ok(empty_built(o, report, times))
+    }
+
     /// Parses units into `cache` beside the other builds that share the work queue `dir`
     /// (`--shard-queue`), until none is left that no build has done or claimed. An empty atlas.
-    #[allow(dead_code)] // `build_with` calls it (Phase 1, Wave 2)
     pub(super) fn queue(
         mut self,
         o: &Options,
@@ -510,7 +640,7 @@ impl Inputs {
         let t = Instant::now();
         let units: Vec<Unit> = self.units.into_iter().map(|(_, u)| u).collect();
         // PCHs are kept beside the cache, but not of files an overlay changes (`parse_cached`)
-        if self.scope.overlay.is_none() {
+        let pch_stats = if self.scope.overlay.is_none() {
             let store = cache.pch_store();
             let opts = pch::BuildOpts {
                 permits: &pch::Permits::new(o.jobs),
@@ -519,8 +649,15 @@ impl Inputs {
                 active: None,
                 warm_only: true,
             };
-            pch::build_with(&units, &self.scope, &opts, &|_, _| {});
-        }
+            Some(pch::build_with_stats(
+                &units,
+                &self.scope,
+                &opts,
+                &|_, _| {},
+            ))
+        } else {
+            None
+        };
         phase(&mut timings, "pch", t.elapsed());
         let report = BuildReport {
             translation_units: units.len(),
@@ -528,6 +665,7 @@ impl Inputs {
             skipped_units: self.skipped,
             skipped_unit_files: self.skipped_unit_files,
             jobs: o.jobs.max(1),
+            pch: pch_stats,
             timings,
             peak_rss_bytes: current_peak_rss_bytes(),
             libclang_path: self.libclang.path,
@@ -634,6 +772,7 @@ impl Inputs {
             jobs,
             cache_stats,
             worker_rss,
+            pch_stats,
         } = self.parse(o, extra, (&targets, &project), &mut timings, t)?;
         times.push(("파싱", t.elapsed().as_secs_f64()));
 
@@ -686,6 +825,7 @@ impl Inputs {
         report.targets_note = targets_note;
         report.jobs = jobs;
         report.cache = cache_stats;
+        report.pch = pch_stats;
         phase(&mut timings, "assemble", t.elapsed());
         report.timings = timings;
         report.peak_rss_bytes = current_peak_rss_bytes();
@@ -725,17 +865,121 @@ impl Inputs {
             .map(|(r, u)| unit_owners_of(targets, scope, r, u, &o.repo.name))
             .collect();
         let groups = groups_of(&unit_owners);
-        let mut file_counts: HashMap<&str, usize> = HashMap::new();
-        for (r, _) in units {
-            *file_counts.entry(r.as_str()).or_default() += 1;
-        }
-        let multi_variant_files: HashSet<String> = file_counts
-            .into_iter()
-            .filter(|&(_, n)| n > 1)
-            .map(|(f, _)| f.to_string())
-            .collect();
+        let multi_variant_files = multi_variant_files_of(units);
         // the units only tests compile, parsed without IR (C-1)
         let skip_ir = project.ir_skip_units(targets, &unit_owners);
+        let mut session = extra
+            .cache
+            .map(|c| c.session(scope, cmake_build.as_deref()));
+        if let Some(s) = session.as_mut() {
+            s.collect_coverage = self.collect_coverage;
+            s.cache_errors = self.cache_errors;
+        }
+        let coverage = self.collect_coverage.then(|| CoverageScope::of(scope));
+        if !extra.merge_shards.is_empty() {
+            let cache = extra.cache.context(
+                "--merge-shards는 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)",
+            )?;
+            let shard_files = expand_shard_paths(&extra.merge_shards)?;
+            let ctx = shard_gather::ShardContext {
+                cdb_context_hash: shard_gather::context_hash(
+                    &unit_owners,
+                    &groups,
+                    &multi_variant_files,
+                    project.file_api,
+                    &skip_ir,
+                    extra.no_code,
+                    cache.salt_hash(),
+                ),
+                total_units: units.len(),
+                file_api: project.file_api,
+                has_coverage: self.collect_coverage,
+                has_diagnostics: extra.diagnostics_out.is_some(),
+            };
+            let shards = shard_files
+                .iter()
+                .map(|p| {
+                    shard_gather::read_and_validate_shard(p, ctx.cdb_context_hash, ctx.total_units)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let receiver_diag = extra.diagnostics_out.map(create_diagnostics).transpose()?;
+            let receiver = Gather::new(
+                unit_owners.clone(),
+                groups.clone(),
+                multi_variant_files.clone(),
+            )
+            .with_coverage(coverage.clone())
+            .with_diagnostics(receiver_diag)
+            .with_file_api(project.file_api);
+            let of = shard_gather::MergeUnits {
+                units: &plain,
+                skip_ir: &skip_ir,
+                jobs,
+            };
+            let mut pch_stats: Option<PchStats> = None;
+            let mut worker_rss: Option<u64> = None;
+            let mut regathered_timings: Vec<Option<UnitCostRecord>> = vec![None; units.len()];
+            let mut regather = |sess: &mut cache::Session<'_>, range: (usize, usize)| {
+                let slice_gather = Gather::new(
+                    unit_owners.clone(),
+                    groups.clone(),
+                    multi_variant_files.clone(),
+                )
+                .with_coverage(coverage.clone())
+                .with_diagnostics(extra.diagnostics_out.map(|_| Diagnostics::default()))
+                .with_file_api(project.file_api);
+                let slice_jobs = o.jobs.clamp(1, (range.1 - range.0).max(1));
+                let (g, _, run) = shard_gather::gather_slice(
+                    sess,
+                    scope,
+                    (&plain, &skip_ir),
+                    (slice_jobs, o.worker, self.max_rss),
+                    range,
+                    slice_gather,
+                )?;
+                worker_rss = worker_rss.max(run.worker_peak_rss);
+                if let Some(stats) = run.pch_stats {
+                    match &mut pch_stats {
+                        Some(existing) => existing.merge_from(stats),
+                        None => pch_stats = Some(stats),
+                    }
+                }
+                for (i, slot) in regathered_timings[range.0..range.1].iter_mut().enumerate() {
+                    let global = range.0 + i;
+                    if let Some(rec) = run.unit_timings.get(global).and_then(Clone::clone) {
+                        *slot = Some(rec);
+                    }
+                }
+                Ok(g)
+            };
+            let sess = session.as_mut().expect("checked above");
+            let mut gathered = shard_gather::merge_validated_shards(
+                receiver,
+                &ctx,
+                shards,
+                sess,
+                &of,
+                &mut regather,
+            )?;
+            if let Some(path) = &self.cost_profile_out {
+                let items =
+                    (units.iter().enumerate()).map(|(i, u)| (u, regathered_timings[i].as_ref()));
+                costs_of(scope, items).write(path)?;
+            }
+            if let (Some(out), Some(path)) = (gathered.diagnostics.take(), extra.diagnostics_out) {
+                out.finish(path)?;
+            }
+            let cache_stats = session.map(|s| s.stats);
+            drop(plain);
+            phase(timings, "gather", t.elapsed());
+            return Ok(Parsed {
+                gathered,
+                jobs,
+                cache_stats,
+                worker_rss,
+                pch_stats,
+            });
+        }
         // the results are gathered between the parses: "gather" is the time that took, and
         // "parse" the rest of this step. M3-D: a large build gathers runs of units on threads of
         // their own as they come, merged in order when the parses end; under `--max-rss` one run
@@ -745,14 +989,6 @@ impl Inputs {
         } else {
             1
         };
-        let mut session = extra
-            .cache
-            .map(|c| c.session(scope, cmake_build.as_deref()));
-        if let Some(s) = session.as_mut() {
-            s.collect_coverage = self.collect_coverage;
-            s.cache_errors = self.cache_errors;
-        }
-        let coverage = self.collect_coverage.then(|| CoverageScope::of(scope));
         let parse = |take: cache::Done<'_, cache::GatheredTu>| {
             let mut order = cache::InOrder::in_runs(runs, units.len(), take);
             order.collect_coverage = self.collect_coverage;
@@ -792,6 +1028,7 @@ impl Inputs {
             )?
         };
         let worker_rss = parse_run.worker_peak_rss;
+        let pch_stats = parse_run.pch_stats;
         if let Some(path) = &self.cost_profile_out {
             let record = |i: usize| parse_run.unit_timings.get(i).and_then(Option::as_ref);
             let units = units.iter().enumerate().map(|(i, u)| (u, record(i)));
@@ -809,6 +1046,7 @@ impl Inputs {
             jobs,
             cache_stats,
             worker_rss,
+            pch_stats,
         })
     }
 }
@@ -816,7 +1054,6 @@ impl Inputs {
 /// What a build would take, before it parses anything (`--estimate`): from the compile commands,
 /// the sources and `--cost-profile`, and from the parse cache when `extra` has one. Only that
 /// loads libclang.
-#[allow(dead_code)] // the crate's root exports it (Phase 1, Wave 2)
 pub fn estimate_cpp(o: &Options, extra: &Extra) -> anyhow::Result<EstimateReport> {
     Inputs::read(o, extra)?.estimate(o, extra.cache)
 }
@@ -850,7 +1087,8 @@ struct Filler<'a> {
 
 impl Filler<'_> {
     /// Parses the units `which` of all, those `force_miss` marks whatever the cache has of them.
-    /// The vectors of the result go by `which`.
+    /// Because `PchPlan` is passed over `self.all`, the vectors of [`cache::ParseRun`] are indexed
+    /// by global unit index in `self.all`.
     fn parse(
         &mut self,
         which: &[usize],
@@ -866,7 +1104,7 @@ impl Filler<'_> {
         let (mut waiting, mut next) = (BTreeMap::new(), 0);
         self.session.force_miss = force_miss;
         // the PCHs are planned over all the units, as an unsharded build or --pch-warm does
-        let run = cache::parse_cached_with_plan(
+        let mut run = cache::parse_cached_with_plan(
             Some(&mut self.session),
             self.scope,
             &plain,
@@ -898,6 +1136,12 @@ impl Filler<'_> {
         report.translation_units += plain.len();
         report.jobs = report.jobs.max(jobs);
         report.worker_peak_rss_bytes = report.worker_peak_rss_bytes.max(run.worker_peak_rss);
+        if let Some(stats) = run.pch_stats.take() {
+            match &mut report.pch {
+                Some(existing) => existing.merge_from(stats),
+                None => report.pch = Some(stats),
+            }
+        }
         let coverage = CoverageScope::of(self.scope);
         for h in heads.into_iter().flatten() {
             if collect_coverage {
@@ -918,8 +1162,8 @@ impl Filler<'_> {
                 &h.error_categories,
             );
         }
-        let record = |k: usize| run.unit_timings.get(k).cloned().flatten();
-        let parsed = which.iter().enumerate().map(|(k, &i)| (i, record(k)));
+        let record = |i: usize| run.unit_timings.get(i).cloned().flatten();
+        let parsed = which.iter().map(|&i| (i, record(i)));
         self.parsed.extend(parsed);
         Ok(run)
     }
@@ -935,10 +1179,11 @@ impl queue::Work for Filler<'_> {
     fn run(&mut self, units: &[usize]) -> anyhow::Result<Vec<bool>> {
         // the cache may list results of them that cannot be read
         let run = self.parse(units, Some(vec![true; units.len()]))?;
-        let has = |ids: &[Option<[u8; 32]>], k: usize| ids.get(k).is_some_and(Option::is_some);
-        Ok((units.iter().enumerate())
-            .map(|(k, &unit)| {
-                has(&run.stored_variants, k) || has(&run.hit_variants, k) || self.stored(unit)
+        let has = |ids: &[Option<[u8; 32]>], i: usize| ids.get(i).is_some_and(Option::is_some);
+        Ok(units
+            .iter()
+            .map(|&unit| {
+                has(&run.stored_variants, unit) || has(&run.hit_variants, unit) || self.stored(unit)
             })
             .collect())
     }
@@ -1043,11 +1288,64 @@ fn snapshot_of(extra: &Extra) -> Option<SnapshotMeta> {
     })
 }
 
+/// Relative file paths that appear in more than one compile command variant.
+fn multi_variant_files_of(units: &[(String, Unit)]) -> HashSet<String> {
+    let mut file_counts: HashMap<&str, usize> = HashMap::new();
+    for (r, _) in units {
+        *file_counts.entry(r.as_str()).or_default() += 1;
+    }
+    file_counts
+        .into_iter()
+        .filter(|&(_, n)| n > 1)
+        .map(|(f, _)| f.to_string())
+        .collect()
+}
+
+/// Expands `--merge-shards` arguments: regular files are kept as given, and directories yield their
+/// `.sg01` regular files in sorted order.
+fn expand_shard_paths(inputs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for path in inputs {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("--merge-shards {} 읽기 실패", path.display()))?;
+        if meta.is_dir() {
+            let mut dir_files = Vec::new();
+            for entry in std::fs::read_dir(path)
+                .with_context(|| format!("--merge-shards 폴더 {} 읽기 실패", path.display()))?
+            {
+                let entry = entry?;
+                let p = entry.path();
+                if entry.file_type()?.is_file()
+                    && p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("sg01"))
+                {
+                    dir_files.push(p);
+                }
+            }
+            dir_files.sort();
+            if dir_files.is_empty() {
+                bail!(
+                    "--merge-shards 폴더 {}에 .sg01 샤드 파일이 없음",
+                    path.display()
+                );
+            }
+            files.extend(dir_files);
+        } else {
+            files.push(path.clone());
+        }
+    }
+    if files.is_empty() {
+        bail!("--merge-shards에 샤드 파일이 없음");
+    }
+    Ok(files)
+}
+
 struct Parsed {
     gathered: Gather,
     jobs: usize,
     cache_stats: Option<cache::Stats>,
     worker_rss: Option<u64>,
+    pch_stats: Option<PchStats>,
 }
 
 /// `Atlas.fileHashes`: the digests of the files the build read that define its functions, the

@@ -156,7 +156,7 @@ pub(super) struct BuildArgs {
     #[arg(long, visible_alias = "report-out")]
     pub(super) report: Option<PathBuf>,
     /// WRITE: C/C++: 모든 번역 단위의 오류 진단을 한 줄에 하나씩 JSON으로 쓸 파일. 파싱하지 못한 단위는 severity가 failed. 히스토리 빌드에는 못 씀
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["data", "pch_warm", "commits", "last", "append"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["data", "pch_warm", "estimate", "commits", "last", "append"])]
     pub(super) diagnostics_out: Option<PathBuf>,
     /// 기존 출력 파일과 보고서 덮어쓰기
     #[arg(long)]
@@ -183,7 +183,7 @@ pub(super) struct BuildArgs {
     #[arg(long)]
     pub(super) statechart: Option<PathBuf>,
     /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
-    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard", "shard_by", "pch_warm", "cache_errors", "max_rss"])]
+    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard", "shard_by", "shard_queue", "reclaim_claims", "shard_gather_out", "merge_shards", "estimate", "pch_warm", "cost_profile", "cost_profile_out", "bin_cache", "no_bin_cache", "cache_errors", "max_rss"])]
     pub(super) data: Option<PathBuf>,
     /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 16까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -207,14 +207,41 @@ pub(super) struct BuildArgs {
     #[arg(long)]
     pub(super) no_code: bool,
     /// C/C++ 번역 단위 중 K번째 조각(기본 `i % N == K`, --shard-by)만 `--cache-dir`에 파싱·저장하고 종료한다
-    #[arg(long, value_name = "K/N")]
+    #[arg(long, value_name = "K/N", conflicts_with_all = ["shard_queue", "pch_warm", "estimate", "merge_shards"])]
     pub(super) shard: Option<String>,
-    /// --shard의 조각 나누기: mod(기본, `i % N == K`), group(같은 타깃들이 컴파일하는 번역 단위를 한 조각에. 큰 그룹부터 단위가 가장 적은 조각에, 한 조각 몫보다 큰 그룹은 잘라서)
-    #[arg(long, value_parser = ["mod", "group"], requires = "shard")]
+    /// --shard의 조각 나누기: mod(기본), group(타깃 그룹별), cost(비용 프로파일 LPT), block(비용 프로파일 연속 구간)
+    #[arg(long, value_parser = ["mod", "group", "cost", "block"], requires = "shard")]
     pub(super) shard_by: Option<String>,
+    /// C/C++: `--shard K/N --shard-by block`의 부분 병합 결과(SG01)를 쓸 파일 (`--merge-shards` 입력)
+    #[arg(long, value_name = "PATH", requires = "shard", conflicts_with_all = ["data", "shard_queue", "pch_warm", "estimate", "merge_shards", "commits", "last", "append"])]
+    pub(super) shard_gather_out: Option<PathBuf>,
+    /// C/C++: 공유 파일시스템 동적 작업 큐 폴더 (여러 워커가 `--cache-dir`를 공유하며 미완료 번역 단위를 가져감)
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["data", "shard", "pch_warm", "estimate", "merge_shards", "commits", "last", "append"])]
+    pub(super) shard_queue: Option<PathBuf>,
+    /// C/C++: `--shard-queue` 오프라인 복구 — 기존 워커 정지 후 미완료 claim과 미게시 lock을 정리하고 재실행
+    #[arg(long, requires = "shard_queue")]
+    pub(super) reclaim_claims: bool,
+    /// C/C++: `--shard-gather-out`으로 만든 SG01 파일이나 폴더를 병합해 최종 atlas-data를 만든다 (여러 번 가능)
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["data", "shard", "shard_queue", "pch_warm", "estimate", "commits", "last", "append"])]
+    pub(super) merge_shards: Vec<PathBuf>,
+    /// C/C++: 파싱 없이 번역 단위 수·예상 비용·(캐시 가능 시) 메타데이터 적중 추정만 출력하고 종료한다
+    #[arg(long, conflicts_with_all = ["data", "shard", "shard_queue", "pch_warm", "merge_shards", "diagnostics_out", "commits", "last", "append"])]
+    pub(super) estimate: bool,
     /// C/C++: 번역 단위는 파싱하지 않고 전체 빌드가 만들 영구 PCH만 `--cache-dir` 옆(<cache-dir>-pch)에 빌드·저장하고 종료한다. 같은 캐시의 --shard 빌드는 PCH를 전체 단위 기준으로 똑같이 계획하므로 이 PCH를 새로 빌드하지 않고 다시 쓴다
-    #[arg(long, conflicts_with = "shard")]
+    #[arg(long, conflicts_with_all = ["data", "shard", "shard_queue", "estimate", "merge_shards", "cost_profile_out", "commits", "last", "append"])]
     pub(super) pch_warm: bool,
+    /// C/C++: 이전 빌드의 TU별 비용 프로파일 JSON (`--shard-by cost|block`, `--shard-queue`, `--estimate`에서 사용, 여러 번 가능)
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["data", "commits", "last", "append"])]
+    pub(super) cost_profile: Vec<PathBuf>,
+    /// WRITE: C/C++: 이번 실행에서 실측·추정한 TU별 비용 프로파일 JSON을 쓸 파일
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["data", "pch_warm", "commits", "last", "append"])]
+    pub(super) cost_profile_out: Option<PathBuf>,
+    /// 빌드 완료 후 출력 atlas-data의 탐색 가능 바이너리 캐시(ABIN)를 사용자 캐시 폴더에 즉시 기록한다
+    #[arg(long, conflicts_with_all = ["no_bin_cache", "data", "shard", "shard_queue", "pch_warm", "estimate"])]
+    pub(super) bin_cache: bool,
+    /// 바이너리 캐시(ABIN)를 읽지도 쓰지도 않는다
+    #[arg(long, conflicts_with = "bin_cache")]
+    pub(super) no_bin_cache: bool,
     #[command(flatten)]
     pub(super) cpp: CppArgs,
 }

@@ -270,7 +270,6 @@ impl EstimateReport {
     }
 
     /// The report for people.
-    #[allow(dead_code)] // the CLI prints it (Phase 1, Wave 2)
     pub fn text(&self) -> String {
         let mut s = format!(
             "번역 단위 {} (건너뜀 {}), 추정 비용 {}\n",
