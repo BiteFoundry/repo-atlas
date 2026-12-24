@@ -76,9 +76,10 @@ repo-atlas build . --compile-commands compile_commands.json --cache-dir /shared/
 repo-atlas build . --no-code --out mycpp.json
 ```
 
-- `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함
+- `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함. `--semantic`(v0.9.0)은 나뉜 `-D`, 남은 따옴표, 언어와 표준의 어긋남 같은 함정을 설정마다 몇 개씩 파싱해 확인함
 - `cdb slice <atlas> --command <id|라벨>… --cdb <전체 CDB> --out <부분 CDB>`: 커맨드에서 닿는 함수의 번역 단위만 담은 CDB를 씀. `--depth <N>`은 핸들러에서 N홉까지, `--report <빌드 보고서>`는 닿은 헤더를 포함하는 번역 단위까지, `--include-files <목록 파일>`은 한 줄에 하나씩 적은 파일을 더함. `cdb units <폴더> --compile-commands <CDB>`는 `build`가 고를 번역 단위를 JSON 배열로 출력함
 - `build --diagnostics-out <파일>` / `update --diagnostics-out <파일>`: C/C++의 모든 번역 단위에서 나온 오류를 한 줄에 하나씩 JSON으로 씀. 보고서의 `errors`는 처음 20건만 담음
+- `build --progress-jsonl <파일>`(v0.9.0): 모든 언어의 단계와 파싱 진행을 JSONL로 씀. `--overwrite`를 주어도 진행 기록이 아닌 파일은 덮어쓰지 않음
 - `gate <atlas> --report <보고서> --prev-report <이전 보고서> --max-new-unit-errors 0 --max-new-failed-units 0`: 전부터 있던 C/C++ 오류는 두고, 새로 생긴 오류와 파싱 실패만 종료 코드 1로 막음
 - `migrate --atlas <옛 atlas> --report <그 빌드 보고서> --out <파일>`: 0.5.3 이하 C/C++ 데이터에 `update`와 하네스가 쓰는 `compileConfig.units`를 다시 색인하지 않고 채움. 옵션은 `docs/BUILD-GUIDE.md` 2.8
 - `atlas-harness prepare <폴더> --config <v2.toml> --out <사본>`: 저장소 밖을 가리키는 링크가 있는 소스를 `baseline = "prepared"`로 쓸 수 있는 사본으로 만듦. `docs/P4-RSI-GUIDE.md` 2.1
@@ -211,6 +212,8 @@ cargo build --release
 - `build <폴더> --lang cpp`, `--compile-commands <파일>`: C/C++ 저장소에서 만듦(`--lang`이 없으면 폴더를 보고 고름). `--jobs <N>`은 번역 단위를 나눠 파싱할 프로세스 수(기본 코어 수, 16까지). `atlas.toml`의 `[cpp]`에 `compile_commands`, `cmake_args`, `build_dir`, `exclude`. 히스토리 옵션(`--commits`, `--last`, `--append`)은 Rust와 같고 커밋마다 필요할 때만 configure함. 파싱 결과 캐시(`--cache-dir`, `--no-cache`)로 바뀌지 않은 번역 단위는 다시 파싱하지 않음. `diff`는 C/C++ 데이터에서 ctest 명령을 보임. `--scip`, feature 옵션은 받지 않음. `docs/BUILD-GUIDE.md` 2.8
 - `build --no-code`, `build --shard K/N`, `cdb generate|audit|slice|units`: 본문 없는 데이터, 캐시를 나눠 채우기, `compile_commands.json` 만들기, 점검, 자르기. 위 "C/C++ 저장소"
 - `cache prune [--dry-run] [--all] [--cache-dir <폴더>] [--format json]`: 더는 읽지 않는 C/C++ 파싱 캐시 항목(옛 형식, 실행 파일 해시가 든 v0.7 열쇠, 옛 추출 버전)과 PCH 매니페스트를 지움. `.pch`, 뒤 판이나 다른 libclang의 항목, 임시 파일, 캐시가 아닌 파일은 남김. `--all`은 `.pch`와 지금 쓰는 것까지 지우고, 캐시 파일이 아닌 것이 섞여 있으면 아무것도 지우지 않음
+- `cache stats|verify|inspect`(v0.9.0): 캐시를 고치지 않고 크기와 남은 PCH(`stats`), 깨진 항목(`verify [--deep]`, 있으면 종료 코드 1), 번역 단위마다 캐시가 맞지 않는 까닭(`inspect <폴더> --compile-commands <파일>`)을 보임
+- `ingest-coverage <atlas> --input <파일|폴더> [--format auto|json|llvm-cov|lcov] -o <coverage.json>`: 테스트 커버리지를 사이드카로 만듦. LCOV는 v0.9.0부터 읽음. 테스트가 없는 함수에는 MCP가 그 까닭(`zeroTestsReason`)을 답함
 - `ingest-profile <atlas> --input <파일>… -o <metrics.json>`: 프로파일을 지표 사이드카로 만듦. `perf script` 텍스트(RHEL 8의 perf 4.18 포함)와 Valgrind 3.16의 DHAT v1(`aps`)도 읽음. `--root <함수|커맨드>`는 그 함수 아래의 호출 사슬만 집계함(`folded`, `perf script`, `firefox`, `dhat`). `perf.data` 바이너리를 주거나 유효한 기록이 0건인 입력이 있으면 사이드카를 쓰지 않고 종료 코드 2
 - `update <기준 파일> <저장소> --out <delta.json>`: 기준 데이터와 지금 작업 트리의 차이만 담은 delta를 만듦. Rust와 C/C++ 데이터에서 되고(기준 데이터의 언어를 따름), `--no-ir`는 기준을 만든 `build`와 같은 값으로 줌. `mcp --delta`와 `diff-data --delta`가 읽음. 형식은 `docs/DATA-SCHEMA.md` 12장
 - `build --jobs <N>`: 히스토리(`--commits`, `--last`, `--append`)에서 커밋 N개를 동시에 색인함(기본 1). 커밋마다 따로 색인하므로 결과는 같고, rust-analyzer가 N개 떠서 메모리도 N배(uv에서 하나에 약 7GB). 히스토리용 임시 worktree는 대상 저장소의 target 폴더를 같이 써서 의존성의 빌드 스크립트와 proc-macro를 커밋마다 다시 빌드하지 않음
@@ -245,6 +248,7 @@ cargo build --release
 ./target/release/atlas-harness run ~/src/myrepo --mode struct --agent-cmd "my-agent --stdin"
 ./target/release/atlas-harness run ~/src/myrepo --mode struct --agent claude --resume   # 끊긴 실행을 이어서
 ./target/release/atlas-harness report ~/src/myrepo                                      # 마지막 실행의 결과 표
+./target/release/atlas-harness status ~/src/myrepo                                      # 실행이 어디까지 갔는지 (읽기만 함)
 ```
 
 - `triage <atlas.json> --mode struct|perf [--metrics <metrics.json>] [--limit <N>] [--exclude-prefix <경로>]…`: 고칠 후보 함수를 골라 JSON으로 냄. `struct`는 `god_function`, `hub`, `duplicate` 스멜과 hotspot 상위, `perf`는 프로파일 상위 함수(`--metrics`: `repo-atlas ingest-profile`이 만든 사이드카)와 `nested_loop`, `loop_hot_op`, `redundant_call` 스멜. `--limit` 기본 10. `--brief`는 후보마다 근거와 가설, 부수 효과, 테스트를 붙이고 `--format markdown`은 같은 내용을 문서로 냄
@@ -253,6 +257,8 @@ cargo build --release
 - `--resume`: `<저장소>/.atlas-harness/log.jsonl`의 마지막 실행을 그 worktree에서 이어 감. 이미 끝난 후보(커밋됨, 마지막 게이트인 전체 테스트와 그래프 비교에서 실패, 시도 횟수를 다 씀)는 건너뜀
 - `run`의 그 밖 옵션: `--max-attempts`(기본 3), `--target <함수 id>`, `--readonly-prefix`, `--test-cmd`, `--extra-check`. `--mode perf`는 `--bench-bin`(hyperfine), `--bench-cmd`, C/C++의 `--gbench`(google/benchmark) 중 하나로 고치기 전후를 재고, `--min-speedup-pct`(기본 5)만큼 빨라지지 않은 변경은 버림
 - `report <저장소|log.jsonl> [--run <branch>]`: 실행 기록에서 후보별 표(시도 수, 결과, 커밋이나 실패한 게이트, 속도 향상, 메모리, 걸린 시간)와 요약을 Markdown으로 냄. `--run`이 없으면 마지막 실행
+- `status <저장소|상태 폴더> [--run <ID>] [--format text|json]`(v0.9.0): 실행이 남긴 파일만 읽어 어디까지 갔는지 보임. `run --config <설정> --progress-jsonl <파일>`은 진행 이벤트를 JSONL로 씀. 둘 다 holdout은 드러내지 않음. `docs/P4-RSI-GUIDE.md` 4
+- `triage`와 `run`의 `--coverage <coverage.json>`(v0.9.0): `repo-atlas ingest-coverage`가 만든 사이드카의 테스트를 후보와 프롬프트에 씀
 
 ## 데스크톱 앱 (`desktop/`)
 
@@ -353,8 +359,8 @@ python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.js
 | `crates/atlas-py` | Python 추출 |
 | `crates/atlas-tcl` | Tcl 추출 |
 | `crates/atlas-ts` | TypeScript, JavaScript 추출 |
-| `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `diff-data`, `tui`, `pack`, `mcp`, `update`, `gate`, `cdb`, `ingest-coverage`, `ingest-profile`, `ingest-history` |
-| `crates/atlas-harness` | `atlas-harness` 실행 파일: 후보 큐(`triage`), worktree에서 에이전트를 돌리고 게이트를 통과한 변경만 커밋(`run`), 실행 결과 표(`report`) |
+| `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `diff-data`, `tui`, `pack`, `mcp`, `update`, `gate`, `cdb`, `cache`, `ingest-coverage`, `ingest-profile`, `ingest-history` |
+| `crates/atlas-harness` | `atlas-harness` 실행 파일: 후보 큐(`triage`), worktree에서 에이전트를 돌리고 게이트를 통과한 변경만 커밋(`run`), 실행 결과 표(`report`), 진행 상태(`status`) |
 | `crates/atlas-pack` | 오프라인 HTML 한 장 만들기(뷰어, 엔진, 데이터, 글꼴). `pack`과 데스크톱 앱이 같이 씀 |
 | `crates/atlas-tui` | 터미널 화면(ratatui). 키 입력별 화면 정답 파일은 `tests/screens/`, 다시 쓰기는 `UPDATE_SCREENS=1 cargo test -p atlas-tui` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
