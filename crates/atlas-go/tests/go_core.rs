@@ -341,3 +341,65 @@ fn interface_dispatch_excludes_incompatible_signatures() {
         assert_eq!(targets, [target]);
     }
 }
+
+#[test]
+fn warns_about_files_it_leaves_out() {
+    const DIR: &str = "ATLAS_GO_WARN_DIR";
+    // The warnings go to stderr, so this test runs itself again and reads them there.
+    if let Some(dir) = std::env::var_os(DIR) {
+        let built = build(&Options {
+            dir: dir.into(),
+            repo: fixture().atlas.repo,
+            commit: fixture().atlas.base.commit,
+            exclude: vec![],
+        })
+        .unwrap();
+        assert_eq!(built.files, 1);
+        return;
+    }
+    let warnings = |name: &str, files: &[(&str, &[u8])]| {
+        let dir = std::env::temp_dir().join(format!("atlas-go-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, source) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "warns_about_files_it_leaves_out", "--nocapture"])
+            .env(DIR, &dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("WARN"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let main: (&str, &[u8]) = ("main.go", b"package main\nfunc main() {}\n");
+    let found = warnings(
+        "warn",
+        &[
+            main,
+            ("b.go", b"package main // \xff\n"),
+            ("a.go", b"package main // \xff\n"),
+            ("go.mod", b"go 1.22\n"),
+            ("sub/go.mod", b"module sub // \xff\n"),
+        ],
+    );
+    assert_eq!(found.len(), 4, "{found:?}");
+    assert_eq!(found[0], "WARN: go.mod 건너뜀: module 지시문 없음");
+    for (line, file) in found[1..].iter().zip(["sub/go.mod", "a.go", "b.go"]) {
+        assert!(
+            line.starts_with(&format!("WARN: {file} 건너뜀: ")),
+            "{line}"
+        );
+        assert!(line.contains("UTF-8"), "{line}");
+    }
+    // Having no go.mod at all is normal.
+    assert_eq!(warnings("quiet", &[main]), Vec::<String>::new());
+}

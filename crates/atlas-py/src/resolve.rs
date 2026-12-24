@@ -201,9 +201,11 @@ pub(crate) fn extract(modules: &[Module]) -> Graph {
         ));
         let functions = &mut graph.export.functions;
         functions.insert(id.clone(), id.clone());
-        functions.insert(format!("{}.{qual}", module.name), id.clone());
+        functions.insert(format!("{}.{qual}", module.key), id.clone());
         if def.name.as_str().starts_with("test_") && !qual.contains('.') {
-            graph.tests.push(entries::pytest(id, def.name.as_str()));
+            graph
+                .tests
+                .push(entries::pytest(id, module.package(), def.name.as_str()));
         }
     }
     inference::walk(&mut index, modules, &mut graph, &mut inference, false);

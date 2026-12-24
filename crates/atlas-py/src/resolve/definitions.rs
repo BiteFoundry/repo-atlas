@@ -26,7 +26,7 @@ impl<'a> Visitor<'a> for Definitions<'a, '_> {
                 self.prefix = prefix;
             }
             Stmt::Import(_) | Stmt::ImportFrom(_) if self.prefix.is_empty() => {
-                self.index.imports.entry(&self.module.name).or_default().extend(self.module.imports(stmt));
+                self.index.imports.entry(&self.module.key).or_default().extend(self.module.imports(stmt));
             }
             Stmt::Assign(assign) if self.prefix.is_empty()
                 && assign.targets.iter().any(|target| matches!(target, Expr::Name(name) if name.id.as_str() == "__all__")) =>
@@ -36,7 +36,7 @@ impl<'a> Visitor<'a> for Definitions<'a, '_> {
                     Expr::Tuple(tuple) => Some(&tuple.elts),
                     _ => None,
                 }.and_then(|elts| elts.iter().map(literal).collect::<Option<Vec<_>>>()) {
-                    self.index.exports.insert(&self.module.name, names);
+                    self.index.exports.insert(&self.module.key, names);
                 }
             }
             _ => visitor::walk_stmt(self, stmt),
@@ -236,6 +236,7 @@ fn mro(
 pub(super) fn build(modules: &[Module]) -> Index<'_> {
     let mut index = Index::default();
     for module in modules {
+        index.modules.insert(&module.key);
         let mut prefix = Some(module.name.as_str());
         while let Some(name) = prefix {
             index.modules.insert(name);

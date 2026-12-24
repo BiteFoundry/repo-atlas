@@ -79,6 +79,8 @@ mod tests {
         assert_eq!(key_before(r#"Tool { name: "#), Some("name"));
         assert_eq!(key_before(r#"  "name": { "#), None);
         assert_eq!(key_before("f("), None);
+        assert_eq!(key_before("Tool { 필드: "), None);
+        assert_eq!(key_before("Tool { 필드name: "), Some("name"));
         let lines = ["    tool(", "", r#"        "x","#];
         assert_eq!(before(&lines, Pos { line: 2, col: 8 }), "    tool(");
         assert!(same_object(r#""x", "schema": { "a": "}" }, "#));

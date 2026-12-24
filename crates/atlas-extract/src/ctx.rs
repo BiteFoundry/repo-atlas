@@ -125,7 +125,11 @@ pub(super) fn path_at(line: &str, col: usize) -> Option<(&str, &str)> {
     let mut before = line.get(..col)?;
     while let Some(b) = before.trim_end().strip_suffix("::") {
         let b = b.trim_end();
-        let start = b.rfind(|c: char| !word(c)).map_or(0, |i| i + 1);
+        let start = b
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !word(*c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
         if start == b.len() {
             break;
         }
@@ -589,5 +593,18 @@ impl<'a> Ctx<'a> {
             .collect();
         guards.sort_by_key(|c| (c.range.start, std::cmp::Reverse(c.range.end)));
         (!guards.is_empty()).then(|| guards.into_iter().map(Guard::from_cond).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_at;
+
+    #[test]
+    fn path_at_splits_only_on_char_boundaries() {
+        let line = "모듈\u{301}::f";
+        assert_eq!(path_at(line, line.len() - 1), Some(("f", "f")));
+        let line = "。모듈::f";
+        assert_eq!(path_at(line, line.len() - 1), Some(("모듈", "f")));
     }
 }

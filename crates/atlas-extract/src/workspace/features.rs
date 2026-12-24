@@ -290,8 +290,11 @@ impl<'a> Resolver<'a> {
                     .entry(name)
                     .or_default()
                     .insert(feat.to_string());
-            } else if !self.by_name.contains_key(pkg) {
-                // Dependency alias syntax `dep/feat` pointing to a workspace dep.
+            } else if !self.by_name.contains_key(pkg)
+                || (pkg != name && edges.iter().any(|e| e.optional && e.alias() == pkg))
+            {
+                // Dependency alias syntax `dep/feat` pointing to a workspace dep, which may also
+                // be the name of a workspace package.
                 changed |= self.dependency_feature(name, edges, pkg, Some(feat), false);
             }
         }
@@ -317,6 +320,13 @@ impl<'a> Resolver<'a> {
                 }
                 if !weak {
                     changed |= self.enabled_opt.entry(name).or_default().insert(idx);
+                    // As in Cargo, `dep/feat` also turns on the feature `dep`, unless `dep:dep`
+                    // elsewhere kept Cargo from defining it.
+                    let own = self.by_name.get(name).and_then(|p| p.features.as_ref());
+                    if feature.is_some() && own.is_some_and(|fs| fs.contains_key(alias)) {
+                        let enabled = self.enabled.entry(name).or_default();
+                        changed |= enabled.insert(alias.to_string());
+                    }
                 }
             }
             if let Some(feat) = feature {
@@ -419,5 +429,176 @@ impl<'a> Resolver<'a> {
         }
 
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref};
+    use atlas_common::config::{Config, RepoConfig};
+    use atlas_model::schema::{BaseCommit, Repo};
+
+    /// `app` with an optional dependency on the workspace package `dep`.
+    fn workspace(app_features: &str, rename: &str) -> Workspace {
+        Workspace::from_metadata(&format!(
+            r#"{{
+                "workspace_root": "/w",
+                "packages": [
+                    {{
+                        "name": "app", "manifest_path": "/w/app/Cargo.toml", "description": null,
+                        "features": {app_features},
+                        "targets": [{{"name": "app", "kind": ["lib"], "src_path": "/w/app/src/lib.rs"}}],
+                        "dependencies": [{{"name": "dep", "rename": {rename}, "kind": null,
+                            "optional": true, "features": [], "uses_default_features": true}}]
+                    }},
+                    {{
+                        "name": "dep", "manifest_path": "/w/dep/Cargo.toml", "description": null,
+                        "features": {{"feat": []}},
+                        "targets": [{{"name": "dep", "kind": ["lib"], "src_path": "/w/dep/src/lib.rs"}}],
+                        "dependencies": []
+                    }}
+                ]
+            }}"#
+        ))
+        .expect("metadata")
+    }
+
+    /// The features of `app` and `dep` in the program of `app`, and whether it links `dep`.
+    fn resolve(ws: &Workspace, request: &str) -> (Vec<String>, Vec<String>, bool) {
+        let req = FeatureRequest {
+            features: vec![request.into()],
+            ..FeatureRequest::default()
+        };
+        let resolved = ws.resolve_features(&req, None, None).expect("resolved");
+        let app = resolved.per_program.iter().find(|p| p.root == "app");
+        let app = app.expect("app program");
+        let of = |name: &str| app.features[name].iter().cloned().collect();
+        (of("app"), of("dep"), app.linked.contains("dep"))
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn requested_dep_feature_activates_an_optional_workspace_dependency() {
+        let feat = names(&["feat"]);
+        let implicit = workspace(r#"{"dep": ["dep:dep"]}"#, "null");
+        assert_eq!(
+            resolve(&implicit, "dep/feat"),
+            (names(&["dep"]), feat.clone(), true)
+        );
+        // `dep:dep` in another feature hides the implicit one.
+        let hidden = workspace(r#"{"extra": ["dep:dep"]}"#, "null");
+        assert_eq!(
+            resolve(&hidden, "dep/feat"),
+            (Vec::new(), feat.clone(), true)
+        );
+        let renamed = workspace(r#"{"alias": ["dep:alias"]}"#, r#""alias""#);
+        assert_eq!(
+            resolve(&renamed, "alias/feat"),
+            (names(&["alias"]), feat.clone(), true)
+        );
+        // Under its package name a renamed dependency is not a dependency of `app`.
+        assert!(!resolve(&renamed, "dep/feat").2);
+        // The same entry inside a feature, strong and weak.
+        let strong = workspace(r#"{"dep": ["dep:dep"], "x": ["dep/feat"]}"#, "null");
+        assert_eq!(resolve(&strong, "x"), (names(&["dep", "x"]), feat, true));
+        let weak = workspace(r#"{"dep": ["dep:dep"], "x": ["dep?/feat"]}"#, "null");
+        assert_eq!(resolve(&weak, "x"), (names(&["x"]), Vec::new(), false));
+    }
+
+    #[test]
+    fn requested_dep_feature_keeps_gated_calls_and_config_sets_the_version() {
+        const APP: &str = "#[cfg(feature = \"dep\")]\npub fn caller() { dep::work(); }\n";
+        const DEP: &str = "#[cfg(feature = \"feat\")]\npub fn work() {}\n";
+        let (caller, work) = (
+            "rust-analyzer cargo app 0.1.0 caller().",
+            "rust-analyzer cargo dep 0.1.0 work().",
+        );
+        let pos = |line, col| Pos { line, col };
+        let doc = |path: &str, symbol: &str, end: u32, refs| Document {
+            path: path.into(),
+            defs: vec![Def {
+                symbol: symbol.into(),
+                at: pos(1, 7),
+                range: Range {
+                    start: pos(0, 0),
+                    end: pos(1, end),
+                },
+            }],
+            refs,
+            locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
+        };
+        let call = Ref {
+            symbol: work.into(),
+            at: pos(1, 23),
+        };
+        let index = Index {
+            documents: vec![
+                doc("app/src/lib.rs", caller, 32, vec![call]),
+                doc("dep/src/lib.rs", work, 16, Vec::new()),
+            ],
+            symbols: [caller, work]
+                .map(|s| {
+                    let info = Info {
+                        kind: Kind::Function,
+                        doc: None,
+                        sig: None,
+                    };
+                    (s.into(), info)
+                })
+                .into(),
+        };
+        let ws = workspace(r#"{"dep": ["dep:dep"]}"#, "null");
+        let build = |features: Vec<String>| {
+            let config = Config {
+                repo: RepoConfig {
+                    version: Some("1.2.3".into()),
+                    ..RepoConfig::default()
+                },
+                index: Some(IndexConfig {
+                    features,
+                    ..IndexConfig::default()
+                }),
+                ..Config::default()
+            };
+            let input = crate::Input {
+                index: &index,
+                workspace: &ws,
+                read: &|path| match path {
+                    "app/src/lib.rs" => Some(APP.into()),
+                    "dep/src/lib.rs" => Some(DEP.into()),
+                    _ => None,
+                },
+                repo: Repo {
+                    name: "w".into(),
+                    lang: None,
+                    badge: None,
+                    example: None,
+                    version: Some("0.0.1".into()),
+                    library: None,
+                },
+                commit: BaseCommit {
+                    sha: "test".into(),
+                    title: None,
+                    pr: None,
+                    merged_at: None,
+                },
+                config: &config,
+            };
+            crate::extract(&input).0
+        };
+        let edges = |atlas: &atlas_model::Atlas| atlas.base.edges.len();
+
+        let without = build(Vec::new());
+        assert_eq!((without.base.functions.len(), edges(&without)), (0, 0));
+        let with = build(names(&["dep/feat"]));
+        assert_eq!(with.base.functions.len(), 2);
+        assert_eq!(edges(&with), 1);
+        assert_eq!(with.repo.version.as_deref(), Some("1.2.3"));
     }
 }

@@ -62,7 +62,7 @@ impl Flow<'_, '_> {
                 .vars
                 .get(name.id.as_str())
                 .cloned()
-                .unwrap_or_else(|| self.index.global(&self.module.name, name.id.as_str())),
+                .unwrap_or_else(|| self.index.global(&self.module.key, name.id.as_str())),
             Expr::Attribute(attr) => self.property_result(self.attribute(attr)),
             Expr::Call(call) => self.call_value(call),
             Expr::Subscript(sub) => match self.value(&sub.value) {

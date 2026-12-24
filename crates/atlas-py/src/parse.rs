@@ -2,10 +2,13 @@ use anyhow::Context;
 use atlas_common::config::Config;
 use atlas_model::{hash::body_hash, schema::Function};
 use ruff_python_ast::{self as ast, Expr, Stmt};
-use std::{fmt::Display, fs, path::Path};
+use std::{collections::HashMap, fmt::Display, fs, path::Path};
 
 pub(crate) struct Module {
+    /// The dotted name an import uses.
     pub name: String,
+    /// What the ids and the index go by: `name`, unless another file has that name (`separate`).
+    pub key: String,
     pub file: String,
     pub source: String,
     pub ast: ast::ModModule,
@@ -73,10 +76,31 @@ pub(crate) fn discover(root: &Path, config: &Config) -> anyhow::Result<Vec<Modul
     let src_prefix = if src_layout { "src/" } else { "" };
     let modules = atlas_common::par::map(files.len(), |_| 1, |i| load(root, &files[i], src_prefix));
     // The warnings in path order, as one thread reading them would print them.
-    Ok(modules
+    let mut modules = modules
         .into_iter()
         .filter_map(|module| module.map_err(|warn| eprintln!("{warn}")).ok())
-        .collect())
+        .collect::<Vec<_>>();
+    separate(&mut modules);
+    Ok(modules)
+}
+
+/// Of the files with one dotted name, the one an import finds keeps it: never a path with a dot in
+/// it (`a.b.py`), and `foo/__init__.py` before `foo.py`. The others go by their path, whose slash
+/// no dotted name has.
+fn separate(modules: &mut [Module]) {
+    let rank = |m: &Module| (m.file.matches('.').count() == 1, m.is_package);
+    let mut owners: HashMap<String, usize> = HashMap::new();
+    for (i, module) in modules.iter().enumerate() {
+        let owner = owners.entry(module.name.clone()).or_insert(i);
+        if rank(module) >= rank(&modules[*owner]) {
+            *owner = i;
+        }
+    }
+    for (i, module) in modules.iter_mut().enumerate() {
+        if owners[&module.name] != i {
+            module.key = format!("./{}", module.file);
+        }
+    }
 }
 
 /// Read and parse one file; the error is the warning to print when it is left out.
@@ -100,6 +124,7 @@ fn load(root: &Path, file: &str, src_prefix: &str) -> Result<Module, String> {
         .map(|(offset, _)| offset + 1)
         .collect();
     Ok(Module {
+        key: name.clone(),
         name,
         file: file.to_owned(),
         source,
@@ -111,7 +136,7 @@ fn load(root: &Path, file: &str, src_prefix: &str) -> Result<Module, String> {
 
 impl Module {
     pub(crate) fn id(&self, qual: impl Display) -> String {
-        format!("{}::{qual}", self.name)
+        format!("{}::{qual}", self.key)
     }
 
     pub(crate) fn package(&self) -> &str {

@@ -227,5 +227,6 @@ pub(super) fn repo_of(input: &Input) -> Repo {
         repo.name = n.clone();
     }
     repo.badge = cfg.repo.badge.clone().or(repo.badge);
+    repo.version = cfg.repo.version.clone().or(repo.version);
     repo
 }

@@ -46,6 +46,11 @@ impl Project {
         let mut project = Self::default();
         let mut sources = Vec::new();
         let walked = project.walk(root, "", repo, None, config, &mut sources);
+        separate(&mut sources);
+        project.files = sources
+            .iter()
+            .map(|s| (s.file.clone(), s.id.clone()))
+            .collect();
         // The first file that fails in walk order wins, then a failure of the walk itself, which
         // stopped after every file it found.
         let modules = par::map(sources.len(), |i| sources[i].size, |i| sources[i].load());
@@ -139,7 +144,6 @@ impl Project {
                 let id = file.rsplit_once('.').unwrap().0.to_owned();
                 let package = package.unwrap_or(dir.split_once('/').map_or(repo, |(top, _)| top));
                 self.typescript |= EXTENSIONS[..4].contains(&extension(&file));
-                self.files.insert(file.clone(), id.clone());
                 sources.push(Source {
                     path: entry.path(),
                     id,
@@ -209,6 +213,26 @@ impl Project {
             }
         }
         self.probe(&format!("{}/{spec}", self.base))
+    }
+}
+
+/// Files that share a stem (`u.ts`, `u.js`) go by their full names. Such a name can be the stem of
+/// one more file (`u.ts.js`), so repeat until every id is its own.
+fn separate(sources: &mut [Source]) {
+    loop {
+        let mut shared: BTreeMap<String, usize> = BTreeMap::new();
+        for source in sources.iter() {
+            *shared.entry(source.id.clone()).or_default() += 1;
+        }
+        shared.retain(|_, count| *count > 1);
+        if shared.is_empty() {
+            return;
+        }
+        for source in sources.iter_mut() {
+            if shared.contains_key(&source.id) {
+                source.id.clone_from(&source.file);
+            }
+        }
     }
 }
 
