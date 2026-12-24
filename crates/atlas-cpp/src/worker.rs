@@ -1028,7 +1028,10 @@ pub(crate) struct Ran {
     pub(crate) hit_ids: Vec<Option<[u8; 32]>>,
     pub(crate) stored_ids: Vec<Option<[u8; 32]>>,
     pub(crate) pch: Option<PchStats>,
-    pub(crate) pch_active_groups: std::collections::BTreeSet<String>,
+    /// Per command-group ID: `(global unit indices, any_active)` for consistent multi-batch
+    /// `groups_total` / `groups_active` / `groups_singleton` aggregation.
+    pub(crate) pch_groups:
+        std::collections::BTreeMap<String, (std::collections::BTreeSet<usize>, bool)>,
 }
 
 impl Ran {
@@ -1224,6 +1227,29 @@ impl Ctx<'_> {
         (Cow::Borrowed(units), Some(active), at)
     }
 
+    /// Translates `pch.group_members()` indices from the slice returned by [`Self::pch_units`] into
+    /// global unit indices (using `pch_plan.to_plan` when present).
+    fn global_pch_groups(
+        &self,
+        pch: &pch::GroupPch<'_>,
+    ) -> std::collections::BTreeMap<String, (std::collections::BTreeSet<usize>, bool)> {
+        let store_present = self.store().is_some();
+        let to_global = |idx: usize| -> usize {
+            if store_present {
+                idx
+            } else {
+                let batch_idx = self.misses[idx];
+                self.pch_plan.map_or(batch_idx, |p| p.to_plan[batch_idx])
+            }
+        };
+        pch.group_members()
+            .into_iter()
+            .map(|(id, (members, active))| {
+                (id, (members.into_iter().map(to_global).collect(), active))
+            })
+            .collect()
+    }
+
     /// Units ready for a worker process, with their PCH.
     fn push(&self, lot: impl Iterator<Item = usize>, pch: Option<PchPatch>) {
         let size = |i: usize| std::fs::metadata(&self.units[i].file).map_or(0, |m| m.len());
@@ -1366,7 +1392,7 @@ fn run_here(c: &Ctx, mut out: Out, progress: &mut dyn FnMut(bool)) -> anyhow::Re
     }
     if !c.misses.is_empty() {
         ran.pch = Some(pch.stats(Some(ran.parsed)));
-        ran.pch_active_groups = pch.active_groups();
+        ran.pch_groups = c.global_pch_groups(&pch);
     }
     Ok(ran)
 }
@@ -1617,7 +1643,7 @@ fn run_workers(
         .unwrap_or_else(|e| std::panic::resume_unwind(e));
     ran.pch = pch.as_ref().map(|p| p.stats(Some(ran.parsed)));
     if let Some(p) = pch.as_ref() {
-        ran.pch_active_groups = p.active_groups();
+        ran.pch_groups = c.global_pch_groups(p);
     }
     for (i, id) in stored {
         ran.stored(i, id);

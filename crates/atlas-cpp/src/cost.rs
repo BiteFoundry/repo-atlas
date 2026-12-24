@@ -35,35 +35,54 @@ pub(crate) struct UnitCost {
 /// Dedicated checkout-root placeholder distinct from real relative paths like `./inc`.
 const ROOT_TOKEN: &str = "<ROOT>";
 
-/// Replaces checkout root `root` in normalized path/flag string `s` only at path boundaries so
-/// `-I/repo/inc` becomes `-I<ROOT>/inc` while `-I./inc` stays `-I./inc` and `/other/repo/inc` or
-/// `/repo2/inc` is untouched.
+/// Compiler option prefixes that may directly precede a path argument without a space or `=`.
+const PATH_PREFIXES: &[&str] = &[
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-imacros",
+    "-include",
+    "-F",
+    "-iframework",
+    "-isysroot",
+    "-L",
+    "-B",
+    "/I",
+    "/FI",
+    "/imsvc",
+    "/external:I",
+];
+
+/// Replaces checkout root `root` in normalized path/flag string `s` ONLY when `root` starts the
+/// argument or immediately follows `=` or a known path-taking compiler option prefix, and ends at
+/// the end of the string or `/`. Relative paths like `-I../src/include` or `-I./inc` are never
+/// rewritten.
 fn replace_root(s: &str, root: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    let unix_root = root.starts_with('/');
-    while let Some(pos) = rest.find(root) {
-        let before = &rest[..pos];
-        let after = &rest[pos + root.len()..];
-        let right_ok = after.is_empty() || after.starts_with('/');
-        let left_ok = before.is_empty()
-            || before.ends_with('=')
-            || ((!unix_root || !before.contains('/'))
-                && (before.starts_with('-')
-                    || before.starts_with("/I")
-                    || before.starts_with("/imsvc")));
-        if left_ok && right_ok {
-            out.push_str(before);
-            out.push_str(ROOT_TOKEN);
-            rest = after;
+    let replace_tail = |prefix: &str, tail: &str| -> Option<String> {
+        let rest = tail.strip_prefix(root)?;
+        if rest.is_empty() || rest.starts_with('/') {
+            Some(format!("{prefix}{ROOT_TOKEN}{rest}"))
         } else {
-            let advance = pos + root.len();
-            out.push_str(&rest[..advance]);
-            rest = after;
+            None
+        }
+    };
+    if let Some(out) = replace_tail("", s) {
+        return out;
+    }
+    if let Some(eq) = s.find('=')
+        && let Some(out) = replace_tail(&s[..=eq], &s[eq + 1..])
+    {
+        return out;
+    }
+    for &prefix in PATH_PREFIXES {
+        if let Some(tail) = s.strip_prefix(prefix)
+            && let Some(out) = replace_tail(prefix, tail)
+        {
+            return out;
         }
     }
-    out.push_str(rest);
-    out
+    s.to_string()
 }
 
 /// What names one variant of a unit in every checkout: the checkout's own path is left out.
@@ -372,6 +391,11 @@ mod tests {
             key(&relative),
             "-I/repo/inc must not collide with -I./inc"
         );
+        // A relative path whose segment matches the root name (`/src` vs `-I../src/include`)
+        // must stay identical across checkouts.
+        let rel_src_a = unit("/src", "a.cpp", &["clang++", "-I../src/include"]);
+        let rel_src_b = unit("/work/b", "a.cpp", &["clang++", "-I../src/include"]);
+        assert_eq!(key(&rel_src_a), key(&rel_src_b));
         assert_ne!(key(&here), key(&release));
     }
 

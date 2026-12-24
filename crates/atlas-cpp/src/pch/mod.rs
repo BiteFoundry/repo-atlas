@@ -69,7 +69,8 @@ struct Pass {
 struct Log {
     /// the groups of units of one command: all, those with an active unit, those of one unit
     groups: [usize; 3],
-    active_group_ids: BTreeSet<String>,
+    /// per deterministic command-group ID: `(unit indices in the passed `units` slice, any_active)`
+    group_members: BTreeMap<String, (Vec<usize>, bool)>,
     passes: Vec<Pass>,
     invalid: BTreeMap<&'static str, usize>,
 }
@@ -101,9 +102,9 @@ impl GroupPch<'_> {
     pub(crate) fn loaded_pp_mode(&self, i: usize) -> LoadedPpMode {
         parse_opts(self.pch(i), false).loaded_pp
     }
-    /// Identifiers of command groups that had at least one active unit in this parse batch.
-    pub(crate) fn active_groups(&self) -> BTreeSet<String> {
-        self.log.lock().unwrap().active_group_ids.clone()
+    /// Per command-group ID: `(unit indices in the slice passed to build_with, any_active)`.
+    pub(crate) fn group_members(&self) -> BTreeMap<String, (Vec<usize>, bool)> {
+        self.log.lock().unwrap().group_members.clone()
     }
 
     /// What the PCHs did for the `parsed` units of a parse that has ended; for none
@@ -826,16 +827,16 @@ pub(crate) fn build_with<'a>(
         groups.values().filter(|g| g.len() == 1).count(),
     ];
     for ((c_mode, cwd, args), indices) in &groups {
-        if any_active(indices) {
-            let mode = if *c_mode { "c" } else { "cxx" };
-            let cwd_s = cwd.map(|p| p.to_string_lossy()).unwrap_or_default();
-            let id = crate::records::hex16(
-                [mode, cwd_s.as_ref()]
-                    .into_iter()
-                    .chain(args.iter().map(String::as_str)),
-            );
-            log_init.active_group_ids.insert(id);
-        }
+        let mode = if *c_mode { "c" } else { "cxx" };
+        let cwd_s = cwd.map(|p| p.to_string_lossy()).unwrap_or_default();
+        let id = crate::records::hex16(
+            [mode, cwd_s.as_ref()]
+                .into_iter()
+                .chain(args.iter().map(String::as_str)),
+        );
+        log_init
+            .group_members
+            .insert(id, (indices.clone(), any_active(indices)));
     }
     let mut groups: Vec<_> = groups
         .into_iter()

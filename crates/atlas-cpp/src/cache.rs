@@ -854,7 +854,7 @@ pub(crate) struct ParseRun {
     pub hit_variants: Vec<Option<[u8; 32]>>,
     pub stored_variants: Vec<Option<[u8; 32]>>,
     pub pch_stats: Option<crate::PchStats>,
-    pub pch_active_groups: std::collections::BTreeSet<String>,
+    pub pch_groups: std::collections::BTreeMap<String, (std::collections::BTreeSet<usize>, bool)>,
 }
 
 impl Session<'_> {
@@ -1793,7 +1793,7 @@ fn parse_run(ran: crate::worker::Ran, plan: Option<PchPlan>) -> ParseRun {
         hit_variants: placed(ran.hit_ids, plan),
         stored_variants: placed(ran.stored_ids, plan),
         pch_stats: ran.pch,
-        pch_active_groups: ran.pch_active_groups,
+        pch_groups: ran.pch_groups,
     }
 }
 

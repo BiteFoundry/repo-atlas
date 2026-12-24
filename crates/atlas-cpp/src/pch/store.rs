@@ -141,7 +141,8 @@ impl Store {
             match read_manifest(&path) {
                 Ok(m) if m.parent.is_none() && fits(m.kind, &m.text) => found.push((m, path)),
                 Ok(_) => {}
-                Err(_) => saw_corrupt = true,
+                Err(HitOutcome::Corrupt) => saw_corrupt = true,
+                Err(_) => {}
             }
         }
         found.sort_by(|a, b| (b.0.text.len().cmp(&a.0.text.len())).then_with(|| a.1.cmp(&b.1)));

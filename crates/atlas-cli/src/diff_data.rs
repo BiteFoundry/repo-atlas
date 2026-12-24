@@ -115,7 +115,9 @@ pub(crate) fn run(
     };
     let (base, head) = match delta {
         Some(delta) => {
-            let base = if atlas_model::binary::is_abin(base) {
+            let base = if base.metadata().is_ok_and(|m| m.is_file())
+                && atlas_model::binary::is_abin(base)
+            {
                 ManuallyDrop::new(crate::read_checked(base)?)
             } else {
                 ManuallyDrop::new(read_graph_records(base)?)
