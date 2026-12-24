@@ -202,11 +202,32 @@ fn is_in_scope(path: &Path, scope: &Scope) -> bool {
         })
 }
 
+/// Absolutizes relative entries in a path-list environment variable against `base`, matching
+/// libclang's resolution against the process working directory.
+fn absolutize_env_list(value: &str, base: &Path) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let dirs: Vec<PathBuf> = std::env::split_paths(value)
+        .map(|d| if d.is_absolute() { d } else { base.join(d) })
+        .collect();
+    std::env::join_paths(dirs)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| value.to_owned())
+}
+
 /// The header search environment clang reads besides its arguments: the `*_INCLUDE_PATH`
 /// variables; on Windows `INCLUDE`, `EXTERNAL_INCLUDE` and the `/external:env:` ones; on macOS
 /// `SDKROOT` without `-isysroot`. Those set, in that order.
 pub(crate) fn search_env(args: &[String]) -> Vec<(String, String)> {
-    let get = |name: &str| std::env::var(name).ok();
+    let cwd = std::env::current_dir().ok();
+    let get = |name: &str| {
+        let val = std::env::var(name).ok()?;
+        Some(match &cwd {
+            Some(base) if name != "SDKROOT" => absolutize_env_list(&val, base),
+            _ => val,
+        })
+    };
     search_env_with(args, cfg!(windows), cfg!(target_os = "macos"), get)
 }
 
@@ -252,12 +273,24 @@ pub(crate) struct SearchDirs {
 }
 
 pub(crate) fn search_dirs(args: &[String], cwd: &Path, c_mode: bool) -> SearchDirs {
-    search_dirs_with(args, cwd, c_mode, |name| std::env::var(name).ok())
+    let env_cwd = std::env::current_dir().unwrap_or_else(|_| cwd.to_path_buf());
+    search_dirs_in(args, cwd, &env_cwd, c_mode, |name| std::env::var(name).ok())
 }
 
+#[cfg(test)]
 fn search_dirs_with(
     args: &[String],
     cwd: &Path,
+    c_mode: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> SearchDirs {
+    search_dirs_in(args, cwd, cwd, c_mode, get)
+}
+
+fn search_dirs_in(
+    args: &[String],
+    cwd: &Path,
+    env_cwd: &Path,
     c_mode: bool,
     get: impl Fn(&str) -> Option<String>,
 ) -> SearchDirs {
@@ -277,7 +310,7 @@ fn search_dirs_with(
             _ => None,
         };
         if let Some(list) = env.filter(|l| !l.is_empty()) {
-            all.extend(std::env::split_paths(&list).map(|d| cwd.join(d)));
+            all.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
         }
         match flag {
             "-iquote" => quote = all.len(),
@@ -286,6 +319,39 @@ fn search_dirs_with(
         }
     }
     SearchDirs { all, quote, user }
+}
+
+/// Whether `CPATH` or the language's `C*_INCLUDE_PATH` contains any relative directory entry.
+fn has_relative_env_path(c_mode: bool) -> bool {
+    let lang_var = if c_mode {
+        "C_INCLUDE_PATH"
+    } else {
+        "CPLUS_INCLUDE_PATH"
+    };
+    ["CPATH", lang_var].into_iter().any(|name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .is_some_and(|list| std::env::split_paths(&list).any(|d| d.is_relative()))
+    })
+}
+
+/// Result of scanning one file for shadowing header paths.
+pub(crate) struct FileShadows {
+    pub(crate) paths: Vec<PathBuf>,
+    /// True when the file contains a non-literal `#include` (e.g. `#include F`).
+    pub(crate) has_computed_include: bool,
+}
+
+fn is_computed_include(line: &str) -> bool {
+    let body = line.trim_start_matches('#').trim_start();
+    let Some(rest) = body.strip_prefix("include") else {
+        return false;
+    };
+    let rest = match rest.as_bytes().first() {
+        Some(b' ' | b'\t') => rest.trim_start(),
+        _ => return false,
+    };
+    !rest.is_empty() && !rest.starts_with('"') && !rest.starts_with('<')
 }
 
 impl SearchDirs {
@@ -313,12 +379,15 @@ impl SearchDirs {
 
     /// Where a new file would be read instead of `file` or instead of one it includes: the places
     /// searched before the one that has it, none of which has a file now.
-    pub(crate) fn shadows(&self, file: &Path, scope: &Scope) -> Vec<PathBuf> {
+    pub(crate) fn shadows_scan(&self, file: &Path, scope: &Scope) -> FileShadows {
         let text = fs::read(scope.resolve_disk_path(file)).unwrap_or_default();
         let mut out = Vec::new();
+        let mut has_computed_include = false;
         for line in cluster::directive_lines(&String::from_utf8_lossy(&text)) {
             if let Some((_, lit)) = prefix::include_literal(&line) {
                 out.extend((self.places(Some(file), &lit)).take_while(|p| !scope.exists(p)));
+            } else if is_computed_include(&line) {
+                has_computed_include = true;
             }
         }
         // a computed `#include` does not say in the text what it named
@@ -330,7 +399,61 @@ impl SearchDirs {
         }
         out.sort_unstable();
         out.dedup();
+        FileShadows {
+            paths: out,
+            has_computed_include,
+        }
+    }
+
+    /// For a quoted macro `#include F`, Clang searches the including file's parent directory first,
+    /// before `-I`/`-isystem`. Add missing candidates in each `computed_dir` for included files
+    /// resolved from search dirs.
+    pub(crate) fn shadows_for_computed<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a Path>,
+        computed_dirs: &BTreeSet<&Path>,
+        scope: &Scope,
+    ) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for file in files {
+            for dir in &self.all {
+                if let Some(rel) = crate::paths::relative_to(dir, file) {
+                    for inc_dir in computed_dirs {
+                        let cand = inc_dir.join(&rel);
+                        if !scope.exists(&cand) {
+                            out.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
         out
+    }
+
+    /// Combined shadow paths for a whole file set (e.g. a persistent PCH and its dependencies).
+    pub(crate) fn shadows_for_files<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a Path>,
+        scope: &Scope,
+    ) -> Vec<PathBuf> {
+        let files: Vec<&Path> = files.into_iter().collect();
+        let mut out = BTreeSet::new();
+        let mut computed_dirs = BTreeSet::new();
+        for &file in &files {
+            let scan = self.shadows_scan(file, scope);
+            out.extend(scan.paths);
+            if scan.has_computed_include
+                && let Some(parent) = file.parent()
+            {
+                computed_dirs.insert(parent);
+            }
+        }
+        if !computed_dirs.is_empty() {
+            out.extend(self.shadows_for_computed(files, &computed_dirs, scope));
+        }
+        out.into_iter().collect()
     }
 }
 
@@ -876,13 +999,22 @@ impl Group<'_> {
         let mut pch = self.finish_pch(built, kind)?;
         if let Some(entry) = entry {
             let dirs = search_dirs(self.args, self.cwd, self.c_mode);
-            let shadows: BTreeSet<_> = std::iter::once(&hpp)
-                .chain(pch.deps.iter())
-                .flat_map(|p| dirs.shadows(p, self.scope))
-                .collect();
-            entry.save(&mut pch, shadows.into_iter().collect());
+            let shadows = dirs.shadows_for_files(
+                std::iter::once(hpp.as_path()).chain(pch.deps.iter().map(PathBuf::as_path)),
+                self.scope,
+            );
+            entry.save(&mut pch, shadows);
         }
         Some(pch)
+    }
+
+    fn pch_build_cwd(&self) -> Cow<'_, Path> {
+        if has_relative_env_path(self.c_mode)
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            return Cow::Owned(cwd);
+        }
+        Cow::Borrowed(self.cwd)
     }
 
     fn compile_built(
@@ -893,6 +1025,11 @@ impl Group<'_> {
         extra: &[String],
         kind: Kind,
     ) -> Option<Built> {
+        if has_relative_env_path(self.c_mode) && has_relative_path_arg(self.args) {
+            // Driver invocation can keep `.current_dir(self.cwd)` for relative CLI args while
+            // overriding env vars absolutized against the process working directory.
+            return self.compile(lang, hpp, pch, extra, kind.allow_project);
+        }
         match (self.atlas_ext, self.worker) {
             (Some(_), Some(start)) => self.compile_via_worker(start, lang, hpp, pch, extra, kind),
             (Some(atlas), None) => self.compile_in_process(atlas, lang, hpp, pch, extra, kind),
@@ -930,10 +1067,27 @@ impl Group<'_> {
     ) -> Option<Built> {
         let compiler = self.compiler?;
         let depfile = pch.with_extension("d");
+        let env_overrides: Vec<(&str, String)> = std::env::current_dir()
+            .ok()
+            .map(|base| {
+                ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        let val = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+                        std::env::split_paths(&val)
+                            .any(|d| d.is_relative())
+                            .then(|| (name, absolutize_env_list(&val, &base)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let compile = |instantiate: bool| {
-            Command::new(compiler)
-                .current_dir(self.cwd)
-                .args(self.args)
+            let mut cmd = Command::new(compiler);
+            cmd.current_dir(self.cwd);
+            for (k, v) in &env_overrides {
+                cmd.env(k, v);
+            }
+            cmd.args(self.args)
                 .args(extra)
                 .args(instantiate.then_some(INSTANTIATE))
                 .args(["-MMD", "-MP", "-MF"])
@@ -1033,8 +1187,9 @@ impl Group<'_> {
     ) -> Option<Built> {
         let args = self.pch_compile_args(lang, hpp, pch, extra);
         let dir = hpp.parent()?;
+        let build_cwd = self.pch_build_cwd();
         let built = atlas
-            .build_pch(&args, self.cwd, kind.allow_project, dir)
+            .build_pch(&args, &build_cwd, kind.allow_project, dir)
             .ok()?;
         Some(Built {
             path: pch.to_path_buf(),
@@ -1057,8 +1212,9 @@ impl Group<'_> {
     ) -> Option<Built> {
         let args = self.pch_compile_args(lang, hpp, pch, extra);
         let dir = hpp.parent()?;
+        let build_cwd = self.pch_build_cwd();
         let (resource, deps) =
-            crate::worker::run_pch_build(start, &args, self.cwd, kind.allow_project, dir)?;
+            crate::worker::run_pch_build(start, &args, &build_cwd, kind.allow_project, dir)?;
         Some(Built {
             path: pch.to_path_buf(),
             dir: dir.to_path_buf(),

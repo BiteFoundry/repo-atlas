@@ -3176,6 +3176,13 @@ fn v061_full_plan_checks_what_a_slot_of_the_client_gets() {
             let v = p.plan(CHECK, true);
             assert_eq!(v["readiness"]["build"]["status"], "pass", "{sandbox}: {v}");
         }
+        // A copied regular file is not a working folder in either sandbox mode.
+        p.config = with(&tool, "shared/support/math.h");
+        let v = p.plan(CHECK, false);
+        assert_eq!(
+            v["readiness"]["build"]["code"], "cwd_missing",
+            "{sandbox}: {v}"
+        );
         // What only a run makes stays unchecked.
         p.config = with(&tool, "{build_dir}/sub");
         let status = &p.plan(CHECK, true)["readiness"]["build"]["status"];

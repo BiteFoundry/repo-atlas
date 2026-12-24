@@ -229,7 +229,14 @@ fn collect_files(
     items.sort();
     for path in items {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if path.is_dir() {
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                eprintln!("WARN: {} 건너뜀: {err}", path.display());
+                continue;
+            }
+        };
+        if meta.is_dir() {
             if IGNORED_DIRS.contains(&name) || name.starts_with('.') {
                 continue;
             }
@@ -238,7 +245,7 @@ fn collect_files(
                 continue;
             }
             collect_files(root, &path, config, go_paths, mod_paths)?;
-        } else if path.is_file() {
+        } else if meta.is_file() {
             let rel = rel_slash(root, &path);
             if config.excluded(&rel) {
                 continue;
@@ -267,8 +274,19 @@ fn parse_go_mod(root: &Path, canon_root: Option<&Path>, path: &Path) -> anyhow::
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("module ") {
-            mod_path = Some(rest.trim().trim_matches('"').to_owned());
+        if line == "module" || line.starts_with("module ") || line.starts_with("module\t") {
+            let rest = line["module".len()..].trim();
+            let parsed = if let Some(inner) = rest.strip_prefix('"') {
+                inner
+                    .strip_suffix('"')
+                    .filter(|s| !s.is_empty() && !s.contains('"'))
+            } else {
+                (!rest.is_empty() && rest.split_whitespace().count() == 1).then_some(rest)
+            };
+            let parsed = parsed.context("잘못된 module 지시문")?;
+            if mod_path.replace(parsed.to_owned()).is_some() {
+                anyhow::bail!("module 지시문이 중복됨");
+            }
         } else if line.starts_with("replace (") || line == "replace(" {
             in_replace = true;
         } else if in_replace && line == ")" {
@@ -438,4 +456,30 @@ pub(crate) fn packages(project: &Project) -> BTreeMap<String, Vec<usize>> {
         by_pkg.entry(f.pkg_id.clone()).or_default().push(idx);
     }
     by_pkg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_go_mod_rejects_duplicate_and_malformed_module_directives() {
+        let dir = std::env::temp_dir().join(format!("atlas-gomod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mod_file = dir.join("go.mod");
+        for bad in [
+            "module example.com/a\nmodule example.com/b\n",
+            "module\n",
+            "module example.com/a extra\n",
+            "module \"\"\n",
+        ] {
+            fs::write(&mod_file, bad).unwrap();
+            assert!(parse_go_mod(&dir, None, &mod_file).is_err(), "{bad:?}");
+        }
+        fs::write(&mod_file, "module \"example.com/ok\"\n").unwrap();
+        let ok = parse_go_mod(&dir, None, &mod_file).unwrap();
+        assert_eq!(ok.path, "example.com/ok");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

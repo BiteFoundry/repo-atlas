@@ -15,10 +15,18 @@ pub(crate) enum Start<'a> {
 
 pub(crate) type UnmatCache<'a> = FxHashMap<(Node, &'a str), Vec<u32>>;
 
+/// The tests in effect for `view`: the snapshot's own list when present, else `Atlas.tests`.
+fn effective_tests<'a>(atlas: &'a Atlas, view: &'a View<'_>) -> Vec<&'a Test> {
+    match &view.snapshot.tests {
+        Some(tests) => tests.values().copied().collect(),
+        None => atlas.tests.iter().flatten().collect(),
+    }
+}
+
 /// Reuse the entry index and one-step transitions across ranking and exact counts.
 pub struct StaticTestReach<'a> {
     graph: &'a Graph<'a>,
-    tests: &'a [Test],
+    tests: Vec<&'a Test>,
     contexts: FxHashMap<(usize, Node), Vec<Start<'a>>>,
     unmat_cache: UnmatCache<'a>,
 }
@@ -26,7 +34,7 @@ pub struct StaticTestReach<'a> {
 impl<'a> StaticTestReach<'a> {
     pub fn new(atlas: &'a Atlas, view: &'a View<'_>) -> Self {
         let graph = &view.graph;
-        let tests = atlas.tests.as_deref().unwrap_or_default();
+        let tests = effective_tests(atlas, view);
         let mut contexts = FxHashMap::default();
         let mut unmat_cache = UnmatCache::default();
         for (i, test) in tests.iter().enumerate() {
@@ -203,7 +211,7 @@ pub fn tests_for(
         .collect();
     let near = graph.nearest_states(&target_nodes);
     let mut tests: Vec<TestMatch> = Vec::new();
-    for t in atlas.tests.as_deref().unwrap_or_default() {
+    for t in effective_tests(atlas, view) {
         // an entry is searched from each context the test enters it in, or unconstrained
         let nearest = t
             .entry

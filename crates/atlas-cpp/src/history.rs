@@ -280,8 +280,47 @@ fn tracked_dirs(root: &Path) -> anyhow::Result<HashSet<String>> {
     Ok(dirs)
 }
 
+fn is_abs_str(p: &str) -> bool {
+    p.starts_with('/')
+        || p.starts_with('\\')
+        || (p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
+}
+
+fn lex_join(base: &str, rel: &str) -> String {
+    let joined = format!(
+        "{}/{}",
+        base.replace('\\', "/").trim_end_matches('/'),
+        rel.replace('\\', "/")
+    );
+    let (prefix, rest) = if let Some(rest) = joined.strip_prefix("//") {
+        ("//", rest)
+    } else if let Some(rest) = joined.strip_prefix('/') {
+        ("/", rest)
+    } else if joined.len() >= 3 && joined.as_bytes()[1] == b':' && joined.as_bytes()[2] == b'/' {
+        (&joined[..3], &joined[3..])
+    } else {
+        ("", joined.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if prefix.is_empty() {
+                    parts.push("..");
+                }
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("{prefix}{}", parts.join("/"))
+}
+
 /// The paths of `entries` under `root` moved under `wt_s`, but those under a command's folder that
-/// is not among `tracked`. A `command` becomes the `arguments` it splits into.
+/// actually exists in `root`, is not among `tracked`, and is not a folder of the historical `wt_s`
+/// checkout (an untracked build folder). A `command` becomes the `arguments` it splits into.
 fn remap_entries(
     entries: &mut [serde_json::Value],
     root: &str,
@@ -289,23 +328,47 @@ fn remap_entries(
     tracked: &HashSet<String>,
 ) {
     let plain = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_owned();
-    let mut rules: Vec<(String, String)> = (entries.iter())
+    let keep_dirs: HashSet<String> = (entries.iter())
         .filter_map(|e| e["directory"].as_str())
         .filter(|d| {
-            crate::paths::relative_to(Path::new(root), Path::new(d))
-                .is_some_and(|rel| !rel.is_empty() && !tracked.contains(&folded(&rel)))
+            crate::paths::relative_to(Path::new(root), Path::new(d)).is_some_and(|rel| {
+                !rel.is_empty()
+                    && !tracked.contains(&folded(&rel))
+                    && Path::new(root).join(&rel).is_dir()
+                    && !Path::new(wt_s).join(&rel).is_dir()
+            })
         })
-        .map(|d| (plain(d), plain(d)))
+        .map(plain)
         .collect();
+    let mut rules: Vec<(String, String)> =
+        keep_dirs.iter().map(|d| (d.clone(), d.clone())).collect();
     rules.push((plain(root), plain(wt_s)));
     // the first rule that fits is taken: the deepest folder's
     rules.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
     rules.dedup();
     let map = PathMap { rules };
     for e in entries.iter_mut() {
-        for k in ["directory", "file", "output"] {
+        let orig_dir = e["directory"].as_str().map(plain);
+        let kept_dir = orig_dir.as_deref().filter(|d| keep_dirs.contains(*d));
+        if let Some(s) = e["directory"].as_str() {
+            e["directory"] = map.apply_str(s).into();
+        }
+        for k in ["file", "output"] {
             if let Some(s) = e[k].as_str() {
-                e[k] = map.apply_str(s).into();
+                let mapped = if let Some(base) = kept_dir
+                    && !is_abs_str(s)
+                {
+                    let resolved = lex_join(base, s);
+                    let moved = map.apply_str(&resolved);
+                    if moved != resolved {
+                        moved
+                    } else {
+                        map.apply_str(s)
+                    }
+                } else {
+                    map.apply_str(s)
+                };
+                e[k] = mapped.into();
             }
         }
         if e["arguments"].is_null()
@@ -320,20 +383,68 @@ fn remap_entries(
         if let Some(entry) = e.as_object_mut() {
             entry.remove("command");
         }
-        for a in (e.get_mut("arguments").and_then(|a| a.as_array_mut()))
+        let mut expect_path = false;
+        for (idx, a) in (e.get_mut("arguments").and_then(|a| a.as_array_mut()))
             .into_iter()
             .flatten()
+            .enumerate()
         {
             if let Some(s) = a.as_str() {
-                *a = map_argument(&map, s).into();
+                if expect_path {
+                    expect_path = false;
+                    let mapped = if let Some(base) = kept_dir
+                        && !is_abs_str(s)
+                    {
+                        let resolved = lex_join(base, s);
+                        let moved = map.apply_str(&resolved);
+                        if moved != resolved {
+                            moved
+                        } else {
+                            map_argument(&map, s, kept_dir, idx)
+                        }
+                    } else {
+                        map_argument(&map, s, kept_dir, idx)
+                    };
+                    *a = mapped.into();
+                } else if SEPARATE_PATH_OPTS.contains(&s) {
+                    expect_path = true;
+                } else {
+                    *a = map_argument(&map, s, kept_dir, idx).into();
+                }
             }
         }
     }
 }
 
+const SEPARATE_PATH_OPTS: [&str; 22] = [
+    "-isystem-after",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-isysroot",
+    "-ivfsoverlay",
+    "-include-pch",
+    "-include",
+    "-imacros",
+    "-imsvc",
+    "/imsvc",
+    "/external:I",
+    "-I",
+    "/I",
+    "-F",
+    "/FI",
+    "-FI",
+    "-B",
+    "-L",
+    "-o",
+    "-MF",
+    "/Fo",
+];
+
 /// `arg` with the path it is, or has after its option or `=`, mapped: `/repo/a.cc`, `-I/repo/inc`,
-/// `-DDIR="/repo/data"`.
-fn map_argument(map: &PathMap, arg: &str) -> String {
+/// `-DDIR="/repo/data"`. When `kept_dir` is set, relative paths that escape the kept build folder
+/// into `root` are resolved against `kept_dir` before mapping.
+fn map_argument(map: &PathMap, arg: &str, kept_dir: Option<&str>, idx: usize) -> String {
     const JOINED: [&str; 23] = [
         "-isystem-after",
         "-isystem",
@@ -362,7 +473,7 @@ fn map_argument(map: &PathMap, arg: &str) -> String {
     let joined = (JOINED.iter()).filter_map(|o| arg.starts_with(o).then_some(o.len()));
     let value = ["=", "=\""].map(|eq| arg.find(eq).map(|at| at + eq.len()));
     for at in std::iter::once(0)
-        .chain(joined)
+        .chain(joined.clone())
         .chain(value.into_iter().flatten())
     {
         let (option, path) = arg.split_at(at);
@@ -374,6 +485,25 @@ fn map_argument(map: &PathMap, arg: &str) -> String {
         let mapped = map.apply_str(path);
         if mapped != path {
             return format!("{option}{mapped}{quote}");
+        }
+    }
+    if let Some(base) = kept_dir {
+        for at in joined {
+            let (option, path) = arg.split_at(at);
+            if !path.is_empty() && !is_abs_str(path) {
+                let resolved = lex_join(base, path);
+                let mapped = map.apply_str(&resolved);
+                if mapped != resolved {
+                    return format!("{option}{mapped}");
+                }
+            }
+        }
+        if idx > 0 && !arg.starts_with('-') && !is_abs_str(arg) {
+            let resolved = lex_join(base, arg);
+            let mapped = map.apply_str(&resolved);
+            if mapped != resolved {
+                return mapped;
+            }
         }
     }
     arg.to_owned()
@@ -751,14 +881,61 @@ mod tests {
 
     #[test]
     fn only_an_untracked_command_folder_stays() {
-        let entry = |dir: &str| {
-            let args = ["cc", &format!("-I{dir}/gen"), "-I/repo/src"];
-            serde_json::json!({"directory": dir, "file": "/repo/src/a.c", "arguments": args})
-        };
-        let got = moved(entry("/repo/build"), &["src"]);
-        assert_eq!(got["directory"], "/repo/build");
-        let args = serde_json::json!(["cc", "-I/repo/build/gen", "-I/WT/src"]);
-        assert_eq!(got["arguments"], args);
+        let base = std::env::temp_dir().join(format!("atlas-untracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(root.join("build")).expect("build");
+        std::fs::create_dir_all(wt.join("legacy")).expect("legacy");
+        let root_s = root.to_string_lossy().replace('\\', "/");
+        let wt_s = wt.to_string_lossy().replace('\\', "/");
+        let tracked: HashSet<String> = ["src"].into_iter().map(String::from).collect();
+        let mut entries = vec![
+            serde_json::json!({
+                "directory": format!("{root_s}/build"),
+                "file": "../src/a.c",
+                "output": "a.o",
+                "arguments": [
+                    "cc",
+                    format!("-I{root_s}/build/gen"),
+                    "-Igen",
+                    "-I../include",
+                    "-I",
+                    "../inc2",
+                    "-c",
+                    "../src/a.c",
+                ]
+            }),
+            // A folder deleted in HEAD (absent under root, present in wt) must move to wt.
+            serde_json::json!({
+                "directory": format!("{root_s}/legacy"),
+                "file": format!("{root_s}/legacy/old.c"),
+                "arguments": ["cc", "-c", format!("{root_s}/legacy/old.c")]
+            }),
+        ];
+        remap_entries(&mut entries, &root_s, &wt_s, &tracked);
+        assert_eq!(entries[0]["directory"], format!("{root_s}/build"));
+        assert_eq!(entries[0]["file"], format!("{wt_s}/src/a.c"));
+        assert_eq!(entries[0]["output"], "a.o");
+        assert_eq!(
+            entries[0]["arguments"],
+            serde_json::json!([
+                "cc",
+                format!("-I{root_s}/build/gen"),
+                "-Igen",
+                format!("-I{wt_s}/include"),
+                "-I",
+                format!("{wt_s}/inc2"),
+                "-c",
+                format!("{wt_s}/src/a.c"),
+            ])
+        );
+        assert_eq!(entries[1]["directory"], format!("{wt_s}/legacy"));
+        assert_eq!(entries[1]["file"], format!("{wt_s}/legacy/old.c"));
+        std::fs::remove_dir_all(&base).expect("rm");
+
+        // Unrelated sibling prefix and repo root itself still behave properly.
+        let entry = |dir: &str| serde_json::json!({"directory": dir, "file": "/repo/src/a.c", "arguments": ["cc", "-I/repo/src"]});
         assert_eq!(
             moved(entry("/repo2/build"), &[])["directory"],
             "/repo2/build"
