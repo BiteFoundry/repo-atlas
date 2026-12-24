@@ -2127,6 +2127,137 @@ fn profile_never_overwrites_its_atlas_or_inputs() {
     assert!(metrics(&merged).profile.contains_key("app::main"));
 }
 
+#[test]
+fn coverage_never_overwrites_its_atlas_or_inputs() {
+    let dir = scratch("protect-coverage");
+    let data = atlas(&dir);
+    let trace = "SF:src/cache.cpp\nDA:6,1\nend_of_record\n";
+    let tests = put(&dir, "tests.info", trace);
+    let listed = put(&dir, "per-test/a.info", trace);
+    let run = |out: &Path, tests: &[String], input: Option<&Path>| {
+        run_ingest_coverage(IngestCoverageArgs {
+            atlas: data.clone(),
+            tests: tests.to_vec(),
+            input: input.map(Into::into),
+            format: "auto".into(),
+            strip_prefix: Vec::new(),
+            out: out.into(),
+        })
+    };
+    let spec = [format!("t={}", tests.display())];
+    let folder = dir.join("per-test");
+    let dotted = dir.join("out").join("..").join("tests.info");
+    for (out, specs, input) in [
+        (&data, &spec[..], None),
+        (&tests, &spec[..], None),
+        (&dotted, &spec[..], None),
+        (&tests, &[], Some(tests.as_path())),
+        (&listed, &[], Some(folder.as_path())),
+        (&listed, &spec[..], Some(folder.as_path())),
+    ] {
+        let before = std::fs::read(out).ok();
+        assert!(failed(run(out, specs, input)).contains("--out"));
+        assert_eq!(std::fs::read(out).ok(), before);
+    }
+    done(run(&dir.join("coverage.json"), &spec, Some(&folder)));
+}
+
+/// `init` of `b.c` is not the `init` of `a.c`, run or not.
+#[test]
+fn an_lcov_function_is_only_looked_for_in_its_file() {
+    let dir = scratch("lcov-file");
+    let data = atlas_of(
+        &dir,
+        &[
+            ("app", "init", "a.c", 1, 9),
+            ("app", "other", "b.c", 1, 9),
+            ("app", "Pool::stop", "b.c", 20, 29),
+            ("app", "stop", "a.c", 20, 29),
+        ],
+    );
+    put(
+        &dir,
+        "atlas-data.json",
+        &serde_json::to_string(&data).unwrap(),
+    );
+    for count in [1, 0] {
+        let text = format!("SF:b.c\nFN:80,init\nFNDA:{count},init\nFNDA:1,stop\nend_of_record\n");
+        let trace = put(&dir, "t.info", &text);
+        let (_, sidecar) = coverage(&dir, &[], Some(trace), &[]);
+        assert_eq!(sidecar.symbols, ["app::Pool::stop"]);
+        assert_eq!(sidecar.measured_zero_symbols, strings(&[]));
+        assert_eq!(sidecar.observed_files, ["b.c"]);
+        assert_eq!(sidecar.unmapped_files, ["b.c"]);
+        let stats = sidecar.stats.expect("stats");
+        assert_eq!(stats.unmapped_records, count);
+    }
+}
+
+/// An export without regions still says which files a function is in and whether it ran.
+#[test]
+fn an_llvm_function_without_regions_keeps_its_name_and_files() {
+    let dir = scratch("llvm-regions");
+    atlas(&dir);
+    for more in [json!({}), json!({"regions": null}), json!({"regions": []})] {
+        let function = |name: &str, count: u64, files: &[&str]| {
+            let mut f = json!({"name": name, "count": count, "filenames": files});
+            f.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            f
+        };
+        let functions = json!([
+            function("helper", 2, &["lib/util/helper.c", "src/main.cpp"]),
+            function("Cache::get", 0, &["src/cache.cpp"]),
+        ]);
+        for doc in [
+            json!({"data": [{"functions": functions}]}),
+            json!({"functions": functions}),
+        ] {
+            let input = put(&dir, "export.json", &doc.to_string());
+            let (_, sidecar) = coverage(&dir, &[], Some(input), &[]);
+            assert_eq!(sidecar.symbols, ["app::helper"], "{doc}");
+            assert_eq!(sidecar.measured_zero_symbols, ["app::kv::Cache::get()"]);
+            let files = ["lib/util/helper.c", "src/cache.cpp", "src/main.cpp"];
+            assert_eq!(sidecar.observed_files, files);
+        }
+    }
+}
+
+/// The shares of `perf report` and of a JSON are rounded before they are read.
+#[test]
+fn shares_that_inputs_rounded_do_not_exceed_the_whole() {
+    let dir = scratch("mixed-overshoot");
+    let names = ["a", "b", "c", "d", "e", "f"];
+    atlas_of(&dir, &names.map(|name| ("app", name, "a.cpp", 1, 1)));
+    let external = put(&dir, "external.folded", "a;other::leaf 5\n");
+    let rows = names.map(|name| format!("16.67% 1 app x [.] {name}\n"));
+    let perf = put(&dir, "perf", &rows.concat());
+    let entry = |name: &str, pct: f64| json!({"function": name, "selfPct": pct});
+    let rounded = json!(names.map(|name| entry(name, 16.67)));
+    let rounded = put(&dir, "rounded.json", &rounded.to_string());
+    // each of a whole of its own
+    let threads = json!([entry("a", 100.0), entry("b", 100.0), entry("c", 40.0)]);
+    let threads = put(&dir, "threads.json", &threads.to_string());
+    for inputs in [
+        vec![&external, &perf],
+        vec![&perf],
+        vec![&rounded],
+        vec![&external, &rounded, &perf],
+        vec![&threads],
+        vec![&threads, &external],
+    ] {
+        let paths: Vec<&Path> = inputs.iter().map(|p| p.as_path()).collect();
+        done(run_ingest_profile(workloads(&dir, &paths)));
+        let m = metrics(&dir.join("out.json"));
+        let whole = |m: &ProfileMetric| m.self_pct + m.external_self_pct.unwrap_or(0.0);
+        let sum: f64 = m.profile.values().map(whole).sum();
+        assert!(sum <= 100.0_f64.next_up(), "{sum} {inputs:?}");
+        assert!(sum > 100.0 - 1e-9, "{sum} {inputs:?}");
+        assert!(m.profile.values().all(|m| m.self_pct >= 0.0));
+    }
+}
+
 /// An atlas of functions given as `(crate, name, file, first line, last line)`; the id is the crate
 /// and the name, with `#n` for the nth function that would repeat an id.
 fn atlas_of(dir: &Path, functions: &[(&str, &str, &str, u32, u32)]) -> Atlas {

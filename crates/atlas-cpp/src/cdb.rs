@@ -3,11 +3,13 @@
 use crate::compdb::{self, Syntax};
 use crate::parse::{self, Scope, Unit};
 use crate::vfs::PathMap;
+use crate::worker::ReplyHead;
 use anyhow::{Context, bail};
 use regex::Regex;
 use serde::Serialize;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -468,7 +470,7 @@ pub fn audit_with(opts: &AuditOptions) -> anyhow::Result<AuditReport> {
         };
         let file = dir.join(path_map.apply_path(&e.file));
         if let Some(s) = &opts.semantic {
-            check_entry(&e, &shown(&s.scope, &file), &mut found);
+            check_entry(&e, &dir, &shown(&s.scope, &file), &mut found);
         }
         *files
             .entry(crate::paths::normalize_path(&file, true))
@@ -592,6 +594,8 @@ const PATH_OPTIONS: [&str; 7] = [
     "-I",
     "-L",
 ];
+/// the same of an MSVC command
+const MSVC_PATH_OPTIONS: [&str; 6] = ["external:I", "imsvc", "FI", "I", "D", "U"];
 /// options other than [`VALUE_OPTIONS`] whose next word is their value
 const OTHER_VALUE_OPTIONS: [&str; 17] = [
     "--param",
@@ -629,11 +633,19 @@ fn non_source(file: &Path, args: &[String]) -> bool {
         && !matches!(explicit_lang(args), Some("c" | "c++"))
 }
 
-/// Whether a word of `arguments` still has the quotes a shell takes off. A macro's value may be a
-/// string or a character (`-DMSG="a b"`), whose first quote no `\` stands before.
-fn leftover_quotes(word: &str) -> bool {
-    let option = PATH_OPTIONS.iter().find_map(|o| word.strip_prefix(o));
-    let value = option.unwrap_or(word);
+/// Whether a word of `arguments`, of an MSVC command or not, still has the quotes a shell takes off.
+/// A macro's value may be a string or a character (`-DMSG="a b"`), whose first quote no `\` stands
+/// before, but its name is in none (`-D"NAME=1"`).
+fn leftover_quotes(word: &str, msvc: bool) -> bool {
+    let of_msvc = || {
+        let option = word.strip_prefix(['/', '-']).filter(|_| msvc)?;
+        (MSVC_PATH_OPTIONS.iter()).find_map(|o| option.strip_prefix(o))
+    };
+    let option = PATH_OPTIONS.iter().chain(&["-D", "-U"]);
+    let value = (option.into_iter())
+        .find_map(|o| word.strip_prefix(o))
+        .or_else(of_msvc)
+        .unwrap_or(word);
     let wrapped = |q: char| value.len() > 1 && value.starts_with(q) && value.ends_with(q);
     let escaped = (word.find('"')).is_some_and(|i| word[..i].ends_with('\\'));
     wrapped('"') || wrapped('\'') || escaped
@@ -655,39 +667,59 @@ fn open_quote(command: &str, syntax: Syntax) -> bool {
     quote.is_some()
 }
 
-/// The checks of a command as it is written.
-fn check_entry(e: &compdb::Entry, file: &str, found: &mut Findings) {
-    let split;
-    let words = if let Some(words) = &e.arguments {
-        for w in words.iter().filter(|w| leftover_quotes(w)) {
+/// The checks of a command run in `dir`: of its quotes as it is written, and of its macros and its
+/// file with what its response files say.
+fn check_entry(e: &compdb::Entry, dir: &Path, file: &str, found: &mut Findings) {
+    let (words, syntax) = if let Some(words) = &e.arguments {
+        let run = compdb::strip_wrappers(words.clone());
+        let msvc = compdb::is_msvc(&run);
+        for w in words.iter().filter(|w| leftover_quotes(w, msvc)) {
             found.add(IssueClass::ShellQuote, file, w.clone());
         }
-        words
+        let syntax = (run.first()).map_or(Syntax::Gnu, |c| compdb::compiler_syntax(c));
+        (run, syntax)
     } else {
         let command = e.command.as_deref().unwrap_or_default();
         let syntax = compdb::command_syntax(command);
-        split = match syntax {
+        let split = match syntax {
             Syntax::Gnu => compdb::split_command(command),
             Syntax::Windows => compdb::split_windows(command),
         };
         if open_quote(command, syntax) {
             found.add(IssueClass::ShellQuote, file, "닫히지 않은 따옴표".into());
         }
-        &split
+        (compdb::strip_wrappers(split), syntax)
     };
+    let mut words = compdb::expand_response_files(words, dir, syntax);
+    let msvc = compdb::is_msvc(&words);
     for (i, w) in words.iter().enumerate().skip(1) {
-        let value = match w.strip_prefix("-D") {
-            Some("") => words.get(i + 1).map_or("", String::as_str),
-            Some(value) => value,
+        let define = w.strip_prefix("-D").map(|v| ("-D", v));
+        // `/Data/a b.c` is a path
+        let slash = || {
+            let value = w.strip_prefix("/D").filter(|_| msvc)?;
+            let name = value.split('=').next()?;
+            (!name.contains('/')).then_some(("/D", value))
+        };
+        let (option, value) = match define.or_else(slash) {
+            Some((option, "")) => (option, words.get(i + 1).map_or("", String::as_str)),
+            Some(define) => define,
             None => continue,
         };
         // the parameters of a macro may have spaces, and one around the name is no part of it
-        let name = value.split(['=', '(']).next().unwrap_or_default().trim();
+        let ends = |c| matches!(c, '=' | '(') || (msvc && c == '#');
+        let name = value.split(ends).next().unwrap_or_default().trim();
         if name.contains(char::is_whitespace) {
-            found.add(IssueClass::WhitespaceMacro, file, format!("-D{value}"));
+            found.add(
+                IssueClass::WhitespaceMacro,
+                file,
+                format!("{option}{value}"),
+            );
         }
     }
-    if non_source(&e.file, words) {
+    if msvc {
+        words = compdb::msvc_to_clang(&words, &e.file);
+    }
+    if non_source(&e.file, &words) {
         let name = e.file.file_name().unwrap_or_default();
         let name = name.to_string_lossy().into_owned();
         found.add(IssueClass::NonSourceInput, file, name);
@@ -734,6 +766,29 @@ fn std_mismatch(file: &Path, args: &[String]) -> Option<String> {
     }
 }
 
+/// The folders `args` search for headers, that of a `-resource-dir` too, each with the words that
+/// name it.
+fn search_dirs(args: &[String]) -> Vec<(Range<usize>, String)> {
+    const SEARCH: [&str; 5] = ["-I", "-isystem", "-isystem-after", "-iquote", "-idirafter"];
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        let next = || args.get(i + 1).map(String::as_str);
+        let (words, dir) = if SEARCH.contains(&a.as_str()) {
+            (2, next().map(str::to_owned))
+        } else if a == "-resource-dir" {
+            (2, next().map(|d| format!("{d}/include")))
+        } else {
+            let dir = a.strip_prefix("-resource-dir=");
+            (1, dir.map(|d| format!("{d}/include")))
+        };
+        if let Some(dir) = dir {
+            let dir = dir.replace('\\', "/");
+            out.push((i..i + words, dir.trim_end_matches('/').to_owned()));
+        }
+    }
+    out
+}
+
 /// The folders in `args` with the builtin headers of GCC or of a clang other than `active`'s, and
 /// whether that is certain: not of a clang when `active` is not known.
 fn builtin_dirs(args: &[String], active: Option<&Path>) -> Vec<(String, bool)> {
@@ -741,32 +796,78 @@ fn builtin_dirs(args: &[String], active: Option<&Path>) -> Vec<(String, bool)> {
         LazyLock::new(|| Regex::new("/lib[^/]*/gcc/.+/include(-fixed)?$").expect("regex"));
     static CLANG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new("^(.*/lib[^/]*/clang/[^/]+)/include$").expect("regex"));
-    const SEARCH: [&str; 5] = ["-I", "-isystem", "-isystem-after", "-iquote", "-idirafter"];
     let mut out = Vec::new();
-    for (i, a) in args.iter().enumerate() {
-        let next = || args.get(i + 1).map(String::as_str);
-        let dir = if SEARCH.contains(&a.as_str()) {
-            next().map(str::to_owned)
-        } else if a == "-resource-dir" {
-            next().map(|d| format!("{d}/include"))
-        } else {
-            (a.strip_prefix("-resource-dir=")).map(|d| format!("{d}/include"))
-        };
-        let Some(dir) = dir.map(|d| d.replace('\\', "/")) else {
-            continue;
-        };
-        let dir = dir.trim_end_matches('/');
-        if GCC.is_match(dir) {
-            out.push((dir.to_owned(), true));
-        } else if let Some(of) = CLANG.captures(dir) {
+    for (_, dir) in search_dirs(args) {
+        if GCC.is_match(&dir) {
+            out.push((dir, true));
+        } else if let Some(of) = CLANG.captures(&dir) {
             let same =
                 |a: &Path| crate::paths::canonical(a) == crate::paths::canonical(of[1].as_ref());
             if !active.is_some_and(same) {
-                out.push((dir.to_owned(), active.is_some()));
+                out.push((dir, active.is_some()));
             }
         }
     }
     out
+}
+
+/// `unit` without `dirs` in its search path, the rest of its options as they are.
+fn without_dirs(unit: &Unit, scope: &Scope, dirs: &[(String, bool)]) -> Unit {
+    // the resource folder of the scope is no option of the command
+    let scope = Scope {
+        clang_resource_dir: None,
+        ..scope.clone()
+    };
+    let mut args = parse::clang_args_for_scope(unit, &scope);
+    for (words, dir) in search_dirs(&args).into_iter().rev() {
+        if dirs.iter().any(|(d, _)| *d == dir) {
+            args.drain(words);
+        }
+    }
+    args.splice(..0, unit.args.first().cloned());
+    Unit {
+        args,
+        ..unit.clone()
+    }
+}
+
+/// Whether `args`, as libclang gets them, name a path in the folder of the command: the search
+/// folders are absolute by now, but not every option's path, and not what goes to the frontend or
+/// the preprocessor past the driver (`-Xclang`, `-Wp,`).
+fn names_relative_path(args: &[String]) -> bool {
+    const PATHS: [&str; 8] = [
+        "-include-pch",
+        "-include",
+        "-imacros",
+        "-isystem-after",
+        "-isystem",
+        "-iquote",
+        "-idirafter",
+        "-I",
+    ];
+    let mut words: Vec<&str> = Vec::new();
+    for a in args {
+        match a.strip_prefix("-Wp,") {
+            Some(list) => words.extend(list.split(',')),
+            None if a == "-Xclang" || a == "-Xpreprocessor" => {}
+            None => words.push(a),
+        }
+    }
+    words.iter().enumerate().any(|(i, w)| {
+        let before = i.checked_sub(1).map_or("", |b| words[b]);
+        if PATHS.contains(&before) {
+            return !is_absolute(w);
+        }
+        if before == "-D" || w.starts_with("-D") || PATHS.contains(w) {
+            return false;
+        }
+        if let Some(path) = PATHS.iter().find_map(|o| w.strip_prefix(o)) {
+            return !is_absolute(path);
+        }
+        // of any other option, a value that reads as a path
+        let value = w.split_once('=').map_or(*w, |(_, v)| v);
+        !value.starts_with('-') && value.contains(['/', '\\']) && !is_absolute(value)
+    })
 }
 
 /// The units of each configuration, sorted, the configuration of the most units first.
@@ -775,19 +876,11 @@ fn config_groups(units: &[Unit], usable: &[usize], scope: &Scope) -> Vec<Vec<usi
     for &i in usable {
         let u = &units[i];
         let args = parse::clang_args_for_scope(u, scope);
-        // the search folders are absolute by now, other options may name a path in the folder
-        let relative = args.iter().any(|a| {
-            let value = a.split_once('=').map_or(a.as_str(), |(_, v)| v);
-            !a.starts_with("-D")
-                && !value.starts_with('-')
-                && value.contains('/')
-                && !is_absolute(value)
-        });
         let driver = u.args.first().map(|a| tool_name(a));
         let key = (
             driver,
             parse::is_c(&u.file, &args),
-            relative.then_some(&u.dir),
+            names_relative_path(&args).then_some(&u.dir),
             args,
         );
         groups.entry(key).or_default().push(i);
@@ -807,15 +900,15 @@ fn check_units(
     opts: &SemanticOptions,
     found: &mut Findings,
 ) -> anyhow::Result<SemanticReport> {
-    let mut scope = opts.scope.clone();
+    let scope = &opts.scope;
     let active = (scope.clang_resource_dir.clone()).or_else(parse::detect_resource_dir);
-    let names: Vec<String> = units.iter().map(|u| shown(&scope, &u.file)).collect();
+    let names: Vec<String> = units.iter().map(|u| shown(scope, &u.file)).collect();
     let mut builtin = Vec::new();
     let mut usable = Vec::new();
     for (i, (u, name)) in units.iter().zip(&names).enumerate() {
         // one with its quotes left is told as that
         let strays = stray_words(u).into_iter();
-        for (word, after_define) in strays.filter(|(w, _)| !leftover_quotes(w)) {
+        for (word, after_define) in strays.filter(|(w, _)| !leftover_quotes(w, false)) {
             let class = if after_define && !u.dir.join(&word).exists() {
                 IssueClass::WhitespaceMacro
             } else {
@@ -823,7 +916,7 @@ fn check_units(
             };
             found.add(class, name, word);
         }
-        let args = parse::clang_args_for_scope(u, &scope);
+        let args = parse::clang_args_for_scope(u, scope);
         let dirs = builtin_dirs(&args, active.as_deref());
         for (dir, _) in dirs.iter().filter(|(_, certain)| *certain) {
             found.add(IssueClass::ResourceHeaderCollision, name, dir.clone());
@@ -840,12 +933,16 @@ fn check_units(
         }
     }
 
-    let groups = config_groups(units, &usable, &scope);
+    let groups = config_groups(units, &usable, scope);
     let ranks = opts
         .sample_by_config
         .min(groups.first().map_or(0, Vec::len));
-    let mut picked: Vec<usize> = (0..ranks)
-        .flat_map(|rank| groups.iter().filter_map(move |g| g.get(rank).copied()))
+    // the first of each group, then the second of each
+    let mut picked: Vec<(usize, usize)> = (0..ranks)
+        .flat_map(|rank| {
+            let of = move |(g, units): (usize, &Vec<usize>)| Some((g, *units.get(rank)?));
+            groups.iter().enumerate().filter_map(of)
+        })
         .collect();
     picked.truncate(opts.max_samples.unwrap_or(usize::MAX));
     let mut report = SemanticReport {
@@ -854,42 +951,35 @@ fn check_units(
         sampled_units: picked.len(),
         ..SemanticReport::default()
     };
-    let sampled: Vec<Unit> = picked.iter().map(|&i| units[i].clone()).collect();
-    let Some(first) = sampled.first() else {
-        return Ok(report);
+    let sampled: Vec<Unit> = picked.iter().map(|&(_, i)| units[i].clone()).collect();
+    // as a build does, but for each configuration: one with no answer is parsed as one that needs
+    // it, and fails as that
+    let needs: Vec<bool> = if scope.clang_resource_dir.is_none() {
+        let mut firsts = HashMap::new();
+        for (k, &(g, _)) in picked.iter().enumerate() {
+            firsts.entry(g).or_insert(k);
+        }
+        let (of, probes): (Vec<usize>, Vec<Unit>) =
+            (firsts.into_iter().map(|(g, k)| (g, sampled[k].clone()))).unzip();
+        let answers = opts.resource_needs(&probes);
+        let answers: HashMap<_, _> = of.into_iter().zip(answers).collect();
+        (picked.iter())
+            .map(|(g, _)| answers[g].unwrap_or(true))
+            .collect()
+    } else {
+        vec![false; sampled.len()]
     };
-    // as a build does
-    if scope.clang_resource_dir.is_none() && parse::probe_needs_resource_dir(first, scope.force_cpp)
-    {
-        scope.clang_resource_dir = active;
-    }
-    let mut heads: Vec<_> = sampled.iter().map(|_| None).collect();
-    crate::worker::run(
-        &scope,
-        &sampled,
-        &vec![true; sampled.len()],
-        opts.jobs,
-        opts.worker,
-        None,
-        None,
-        None,
-        crate::worker::Out::Heads(&mut |k, head| heads[k] = Some(head)),
-        &mut |_| {},
-        None,
-    )?;
-    for (&i, head) in picked.iter().zip(heads) {
-        let head = head.context("파싱 결과가 모자람")?;
+    let heads = opts.parse(&sampled, &needs, active.as_deref())?;
+    let mut suspects = Vec::new();
+    for (k, (&(_, i), head)) in picked.iter().zip(heads).enumerate() {
         let name = &names[i];
-        let said: Vec<(&str, &str)> = (head.diagnostics.iter())
-            .map(|d| (d.file.as_str(), d.message.as_str()))
-            .chain(head.failed.as_deref().map(|f| ("", f)))
-            .collect();
+        let said = said(&head);
         for (class, text) in semantic_issues(&said) {
             found.confirm(class, name, text);
         }
-        if let Some(text) = builtin_trouble(&units[i], &scope, &builtin[i], &said) {
-            let detail = format!("{}: {text}", builtin[i][0].0);
-            found.confirm(IssueClass::ResourceHeaderCollision, name, &detail);
+        if !builtin[i].is_empty() {
+            let trouble = builtin_trouble(scope, &builtin[i], &said);
+            suspects.push((k, i, trouble));
         }
         match (&head.failed, head.error_count) {
             (Some(_), _) => report.failed_units += 1,
@@ -907,11 +997,117 @@ fn check_units(
             });
         }
     }
+    for (i, text) in opts.collisions(units, &builtin, suspects, &needs, active.as_deref())? {
+        let detail = format!("{}: {text}", builtin[i][0].0);
+        found.confirm(IssueClass::ResourceHeaderCollision, &names[i], &detail);
+    }
     Ok(report)
 }
 
+/// An error of a parse: the file it is in and what it says.
+type Said = (String, String);
+
+/// A sampled unit with builtin headers of another compiler in its search path: its place among the
+/// samples and among the units, and its errors that may come of them ([`builtin_trouble`]).
+type Suspect = (usize, usize, Vec<Said>);
+
+impl SemanticOptions<'_> {
+    /// Whether each unit finds no builtin headers ([`crate::worker::resource_needs`]).
+    fn resource_needs(&self, units: &[Unit]) -> Vec<Option<bool>> {
+        crate::worker::resource_needs(self.worker, self.jobs, units, self.scope.force_cpp)
+    }
+
+    /// Parses `units`, those that `needs` says so with the builtin headers in `resource`.
+    fn parse(
+        &self,
+        units: &[Unit],
+        needs: &[bool],
+        resource: Option<&Path>,
+    ) -> anyhow::Result<Vec<ReplyHead>> {
+        let mut heads: Vec<_> = units.iter().map(|_| None).collect();
+        for with in [false, true] {
+            let (at, units): (Vec<usize>, Vec<Unit>) = (units.iter().enumerate())
+                .filter(|(k, _)| needs[*k] == with)
+                .map(|(k, u)| (k, u.clone()))
+                .unzip();
+            if units.is_empty() {
+                continue;
+            }
+            let mut scope = self.scope.clone();
+            if with {
+                scope.clang_resource_dir = resource.map(Path::to_path_buf);
+            }
+            crate::worker::run(
+                &scope,
+                &units,
+                &vec![true; units.len()],
+                self.jobs,
+                self.worker,
+                None,
+                None,
+                None,
+                crate::worker::Out::Heads(&mut |k, head| heads[at[k]] = Some(head)),
+                &mut |_| {},
+                None,
+            )?;
+        }
+        (heads.into_iter())
+            .map(|head| head.context("파싱 결과가 모자람"))
+            .collect()
+    }
+
+    /// The suspects whose trouble goes when the folders `builtin` has of them, and nothing else, are
+    /// left out of their search path, each with what it was.
+    fn collisions(
+        &self,
+        units: &[Unit],
+        builtin: &[Vec<(String, bool)>],
+        suspects: Vec<Suspect>,
+        needs: &[bool],
+        resource: Option<&Path>,
+    ) -> anyhow::Result<Vec<(usize, String)>> {
+        let clean = |i: usize| without_dirs(&units[i], &self.scope, &builtin[i]);
+        let (told, silent): (Vec<_>, Vec<_>) =
+            (suspects.into_iter()).partition(|(_, _, trouble)| !trouble.is_empty());
+        let mut out = Vec::new();
+
+        let cleaned: Vec<Unit> = told.iter().map(|&(_, i, _)| clean(i)).collect();
+        let needs: Vec<bool> = told.iter().map(|&(k, _, _)| needs[k]).collect();
+        let heads = self.parse(&cleaned, &needs, resource)?;
+        for ((_, i, trouble), head) in told.into_iter().zip(heads) {
+            // a parse that failed as a whole says nothing of its headers
+            let still = said(&head);
+            let gone = |t: &Said| !still.contains(t);
+            if head.failed.is_none()
+                && let Some((_, text)) = trouble.into_iter().find(gone)
+            {
+                out.push((i, text));
+            }
+        }
+
+        // a unit that includes none of them says nothing: are they found at all?
+        let pairs: Vec<Unit> = (silent.iter())
+            .flat_map(|&(_, i, _)| [units[i].clone(), clean(i)])
+            .collect();
+        let answers = self.resource_needs(&pairs);
+        for (&(_, i, _), found) in silent.iter().zip(answers.chunks(2)) {
+            if found == [Some(true), Some(false)] {
+                out.push((i, "stddef.h, stdarg.h를 찾지 못함".into()));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn said(head: &ReplyHead) -> Vec<Said> {
+    (head.diagnostics.iter())
+        .map(|d| (d.file.clone(), d.message.clone()))
+        .chain(head.failed.iter().map(|f| (String::new(), f.clone())))
+        .collect()
+}
+
 /// The issues the errors of a parse (file and message) tell of, each with the first such message.
-fn semantic_issues<'s>(said: &[(&str, &'s str)]) -> Vec<(IssueClass, &'s str)> {
+fn semantic_issues(said: &[Said]) -> Vec<(IssueClass, &str)> {
     static STD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             "invalid argument '-std=[^']*' not allowed with|unknown type name '(class|namespace)'",
@@ -919,48 +1115,139 @@ fn semantic_issues<'s>(said: &[(&str, &'s str)]) -> Vec<(IssueClass, &'s str)> {
         .expect("regex")
     });
     static OPENMP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new("'omp\\.h' file not found|(?i:unsupported option.*openmp|openmp|#pragma omp)")
-            .expect("regex")
+        // clang writes OpenMP so; a name in the code may have it in any other case
+        Regex::new(
+            "'omp\\.h' file not found|unsupported (option|argument) .*[-/ ]f?openmp|#pragma omp\\b|\\bOpenMP (directive|clause|construct|region|loop|version|executable|target|offloading)",
+        )
+        .expect("regex")
     });
     let classes = [
         (IssueClass::LangStdMismatch, &STD),
         (IssueClass::OpenmpIssue, &OPENMP),
     ];
-    let first = |re: &Regex| said.iter().map(|(_, m)| *m).find(|m| re.is_match(m));
+    let first = |re: &Regex| {
+        let mut messages = said.iter().map(|(_, m)| m.as_str());
+        messages.find(|m| re.is_match(m))
+    };
     (classes.into_iter())
         .filter_map(|(class, re)| Some((class, first(re)?)))
         .collect()
 }
 
-/// How the parse of `unit` shows that the builtin headers in `dirs` are not those of the clang that
-/// parses: an error in or about them, or none are found with its options where they are without.
-fn builtin_trouble(
-    unit: &Unit,
-    scope: &Scope,
-    dirs: &[(String, bool)],
-    said: &[(&str, &str)],
-) -> Option<String> {
+/// The errors that the builtin headers in `dirs`, not those of the clang that parses, may be the
+/// cause of: those in or about such headers.
+fn builtin_trouble(scope: &Scope, dirs: &[(String, bool)], said: &[Said]) -> Vec<Said> {
     static BUILTIN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new("__builtin_|'(stddef|stdarg|stdint|limits|float|\\w*intrin)\\.h' file not found")
             .expect("regex")
     });
-    if dirs.is_empty() {
-        return None;
-    }
     let inside = |file: &str| {
         let dir_of = |(d, _): &(String, bool)| scope.normalize(Path::new(d));
         // a file in the repository is told relative to it
         let file = scope.root.join(file);
         dirs.iter().any(|d| file.starts_with(dir_of(d)))
     };
-    let error = said.iter().find(|(f, m)| inside(f) || BUILTIN.is_match(m));
-    if let Some((_, message)) = error {
-        return Some((*message).to_owned());
+    (said.iter())
+        .filter(|(f, m)| (!f.is_empty() && inside(f)) || BUILTIN.is_match(m))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("atlas-cdb-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, text) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        crate::paths::canonical(&dir)
     }
-    let plain = Unit {
-        args: unit.args.iter().take(1).cloned().collect(),
-        ..unit.clone()
-    };
-    let needs = |u: &Unit| parse::probe_needs_resource_dir(u, scope.force_cpp);
-    (needs(unit) && !needs(&plain)).then(|| "stddef.h, stdarg.h를 찾지 못함".into())
+
+    #[test]
+    fn openmp_is_told_by_its_diagnostics_not_by_a_name() {
+        let openmp = |m: &str| {
+            let said = [(String::new(), m.to_owned())];
+            let found = semantic_issues(&said);
+            found == [(IssueClass::OpenmpIssue, m)]
+        };
+        for m in [
+            "'omp.h' file not found",
+            "unsupported option '-fopenmp' for target 'x'",
+            "unsupported argument 'libx' to option '-fopenmp='",
+            "unexpected OpenMP clause 'private' in directive '#pragma omp barrier'",
+            "expected an OpenMP directive",
+            "statement after '#pragma omp for' must be a for loop",
+        ] {
+            assert!(openmp(m), "{m}");
+        }
+        for m in [
+            "use of undeclared identifier 'my_openmp_flag'",
+            "use of undeclared identifier 'openmp'",
+            "'openmp.h' file not found",
+            "unknown type name 'OpenMP'",
+        ] {
+            assert!(!openmp(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_path_in_the_commands_folder_is_told_by_its_option() {
+        for (args, relative) in [
+            (&["-imacros", "config.h"][..], true),
+            (&["-imacrosconfig.h"], true),
+            (&["-Xclang", "-include-pch", "-Xclang", "a.pch"], true),
+            (&["-Wp,-imacros,config.h"], true),
+            (&["-fmodule-map-file=sub\\m.map"], true),
+            (&["-imacros", "/x/config.h", "-I", "/x"], false),
+            (&["-imacros", "C:\\x\\config.h"], false),
+            (&["-DA=a/b", "-D", "B=a/b", "-std=c11", "-w"], false),
+            (&["-DF(a,b)=a/b", "-Wp,-DG=a/b"], false),
+        ] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(names_relative_path(&args), relative, "{args:?}");
+        }
+    }
+
+    /// Each configuration gets the builtin headers if its own probe asks for them.
+    #[test]
+    fn units_are_parsed_with_what_their_configuration_needs() {
+        let text = "#include <stddef.h>\n";
+        let dir = temp(
+            "needs",
+            &[("a.c", text), ("b.c", text), ("res/include/stddef.h", "")],
+        );
+        let unit = |name: &str| Unit {
+            file: dir.join(name),
+            dir: dir.clone(),
+            args: vec!["cc".into()],
+            outputs: Vec::new(),
+        };
+        let options = SemanticOptions {
+            scope: Scope {
+                root: dir.clone(),
+                clang_resource_dir: Some(dir.join("none")),
+                no_ir: true,
+                ..Scope::default()
+            },
+            sample_by_config: 1,
+            max_samples: None,
+            jobs: 1,
+            worker: None,
+        };
+        let units = [unit("a.c"), unit("b.c")];
+        for needs in [[false, true], [true, false], [true, true]] {
+            let heads = options
+                .parse(&units, &needs, Some(&dir.join("res")))
+                .unwrap();
+            let clean: Vec<bool> = heads.iter().map(|h| h.error_count == 0).collect();
+            assert_eq!(clean, needs);
+            assert_eq!((&*heads[0].file, &*heads[1].file), ("a.c", "b.c"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

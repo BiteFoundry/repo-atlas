@@ -103,11 +103,21 @@ pub(super) fn check_cdb(
         .cpp
         .as_ref()
         .and_then(|c| c.compile_commands.as_deref());
-    let cc = match explicit.or(configured.map(Path::new)) {
+    let explicit = explicit.or(configured.map(Path::new));
+    let cc = match explicit {
         // The explicit path as given was checked separately. History also looks under root.
         Some(path) => Some(root.join(path)),
         None => atlas_cpp::compdb::find(root, None)?,
     };
+    if explicit.is_none()
+        && let Some(dest) = (outputs.iter().flatten())
+            .find(|dest| atlas_cpp::compdb::is_searched(root, dest, same_file))
+    {
+        bail!(
+            "출력 {}은 컴파일 명령을 자동으로 찾는 자리라 쓰지 않음",
+            dest.display()
+        );
+    }
     if let Some(cc) = cc {
         for dest in outputs.iter().flatten() {
             protect(dest, &cc)?;

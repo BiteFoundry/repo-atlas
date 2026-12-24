@@ -4,8 +4,8 @@
 //! PCH's main file `<salt16>-<group>-<lookup>.h[pp]` stays beside it, where the PCH reads it from.
 use super::{Built, Path, PathBuf, Pch, fs};
 use crate::cache::{
-    Kind, create_tmp, file_hash, hex, is_hex, is_tmp, obsolete_salts, real_dir, refuse_links,
-    salt16, salted_kind, scan_files, split_salt, there,
+    Kind, create_tmp, file_hash, hex, is_hex, is_tmp, obsolete_salts, real_dir, refuse_irregular,
+    regular, salt16, salted_kind, scan_files, split_salt, there,
 };
 use crate::cache_ops::{CorruptEntry, ManifestCounts, PchStoreStats};
 use anyhow::Context;
@@ -127,7 +127,7 @@ impl Store {
     }
 
     /// The files of the store beside `cache_dir`, none without its folder; an error when one the
-    /// store names so is a symlink.
+    /// store names so is no regular file.
     fn listed(cache_dir: &Path) -> anyhow::Result<Vec<(PathBuf, Kind)>> {
         let (dir, mut files) = (Self::dir_of(cache_dir), Vec::new());
         if real_dir(&dir)? {
@@ -135,7 +135,7 @@ impl Store {
             let obsolete = obsolete_salts(cache_dir).with_context(failed)?;
             let kind = |name: &str| Self::file_kind(name, &obsolete);
             scan_files(&dir, &mut files, kind).with_context(failed)?;
-            refuse_links(&files, |name| kind(name) != Kind::Unknown)?;
+            refuse_irregular(&files, |name| kind(name) != Kind::Unknown)?;
             files.sort_by(|a, b| a.0.cmp(&b.0));
         }
         Ok(files)
@@ -143,6 +143,7 @@ impl Store {
 
     /// The manifest at `path`: none when it is damaged, an error when it cannot be read.
     fn read_manifest_result(path: &Path) -> io::Result<Option<Manifest>> {
+        regular(path)?;
         Ok(serde_json::from_slice(&fs::read(path)?).ok())
     }
 
@@ -210,7 +211,7 @@ impl Store {
                 Some(None) => reason = Some("badGeneration".into()),
                 Some(Some(generations)) => {
                     for g in generations {
-                        // a symlink was refused with the folder's files
+                        // one that is no regular file was refused with the folder's files
                         let pch = dir.join(format!("{g}.pch"));
                         let meta = there(fs::symlink_metadata(&pch)).with_context(failed)?;
                         if meta.is_some_and(|m| m.is_file()) {
