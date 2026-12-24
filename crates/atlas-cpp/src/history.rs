@@ -549,6 +549,15 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
 
 /// [`build_history`] taking `Range::Append`'s data instead of a copy of it.
 pub fn build_history_owned(h: HistoryOptions) -> anyhow::Result<Outcome> {
+    build_history_owned_with_progress(h, None)
+}
+
+/// [`build_history_owned`] with an optional live JSONL progress sink (`--progress-jsonl`).
+pub fn build_history_owned_with_progress(
+    h: HistoryOptions,
+    progress: Option<&crate::progress::ProgressSink>,
+) -> anyhow::Result<Outcome> {
+    let _ = progress;
     let (root, prev, shas) = match commits(&h.options, &h.range)? {
         Ok(found) => found,
         Err(done) => return Ok(done),

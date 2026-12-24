@@ -4,7 +4,7 @@ use crate::sidecar::{CoverageSidecar, CoverageTestEntry};
 use crate::{Graph, Node, View};
 use atlas_model::fx::FxHashMap;
 use atlas_model::schema::{Atlas, Test};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
@@ -186,13 +186,28 @@ pub struct TestMatch {
     pub entry: Option<String>,
 }
 
+/// Why a valid target function has zero covering tests (`tests: 0` 5-way taxonomy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZeroTestsReason {
+    None,
+    Unmapped,
+    NoCoverage,
+    OutOfScope,
+    MeasuredZero,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TestsForResult {
     pub tests: Vec<TestMatch>,
     pub static_count: usize,
     pub coverage_count: usize,
+    #[serde(default, skip_serializing_if = "crate::sidecar::is_zero_usize")]
+    pub file_map_count: usize,
     pub has_coverage_sidecar: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_tests_reason: Option<ZeroTestsReason>,
 }
 
 /// Finds tests reaching `targets` statically (via `Atlas.tests` entries + call graph) and/or via
@@ -290,7 +305,9 @@ pub fn tests_for(
         tests,
         static_count,
         coverage_count,
+        file_map_count: 0,
         has_coverage_sidecar: coverage.is_some(),
+        zero_tests_reason: None,
     }
 }
 

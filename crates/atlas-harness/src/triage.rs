@@ -98,6 +98,8 @@ pub struct CandidateBrief {
     pub confidence: Confidence,
     pub relevant_tests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_reason: Option<atlas_engine::ZeroTestsReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_benchmark: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub affected_commands: Vec<String>,
@@ -1204,6 +1206,7 @@ fn brief(
         relevant_tests: (tests.into_iter().map(|t| t.name))
             .take(BRIEF_ITEMS)
             .collect(),
+        tests_reason: None,
         suggested_benchmark: (commands.first())
             .map(|c| format!("command `{c}`, timed before and after")),
         affected_commands: commands.into_iter().take(BRIEF_ITEMS).collect(),

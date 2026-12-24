@@ -136,6 +136,8 @@ pub struct ImpactResult {
     pub tests: Vec<ImpactTest>,
     pub risk: RiskScore,
     pub has_inferred_callers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_tests_reason: Option<crate::ZeroTestsReason>,
 }
 
 /// One function's place in a reverse search from the targets.

@@ -233,6 +233,85 @@ pub fn selected_compile_units(
     Ok(units.into_iter().map(|(rel, _)| rel).collect())
 }
 
+/// Read-only inputs resolved from an explicit CDB and any pre-existing File API reply (never runs
+/// `cmake_configure`), matching a build's cache key scope and `skip_ir` vector.
+#[allow(dead_code)]
+pub(crate) struct InspectInputs {
+    pub units: Vec<(String, Unit)>,
+    pub scope: Scope,
+    pub skip_ir: Vec<bool>,
+    pub api_dir: Option<PathBuf>,
+}
+
+/// Resolves compile units, `Scope` (including libclang `clang_resource_dir` and `public` paths),
+/// and `skip_ir` strictly read-only without running CMake configure.
+#[allow(dead_code)]
+pub(crate) fn select_existing_for_inspect(
+    dir: &Path,
+    compile_commands: &Path,
+    config: &Config,
+    extra: &Extra,
+    repo_name: &str,
+) -> anyhow::Result<InspectInputs> {
+    let readonly_extra = Extra {
+        no_cmake: true,
+        symlinks_keep: extra.symlinks_keep,
+        include_roots: extra.include_roots.clone(),
+        path_map: extra.path_map.clone(),
+        clang_resource_dir: extra.clang_resource_dir.clone(),
+        no_ir: extra.no_ir,
+        fast_pch: extra.fast_pch,
+        cache_errors: extra.cache_errors,
+        ..Extra::default()
+    };
+    let (mut scope, _overlay_vfs, path_map, _cpp) = configure(dir, config, &readonly_extra)?;
+    let cc = compdb::find(&scope.root, Some(compile_commands))?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "compile_commands.json을 찾을 수 없음: {}",
+            compile_commands.display()
+        )
+    })?;
+    let (units, _) = read_units(&cc, &scope, &path_map, None, None)?;
+    let _ = probe(&mut scope, &units)?;
+    let api_dir = cc.parent().map(Path::to_path_buf);
+    let api = api_dir
+        .as_deref()
+        .map(compdb::SharedFileApi::read)
+        .transpose()
+        .map(Option::flatten);
+    let api_ref = api.as_ref().ok().and_then(Option::as_ref);
+    let folders = || {
+        Targets::from_folders(
+            &units.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
+            repo_name,
+        )
+    };
+    let targets = match api_ref.and_then(|a| a.targets(scope.symlinks_keep).ok()) {
+        Some(list) if !list.is_empty() => {
+            let t = Targets::from_cmake(list, &scope);
+            let outside = units
+                .iter()
+                .filter(|(r, _)| !t.by_file.contains_key(r))
+                .count();
+            if outside == 0 { t } else { folders() }
+        }
+        _ => folders(),
+    };
+    let project = tests_api::Project::read_with(api_dir.as_deref(), api_ref, &scope);
+    scope.public = project.public_paths();
+    let unit_owners: Vec<Vec<usize>> = units
+        .iter()
+        .map(|(r, u)| unit_owners_of(&targets, &scope, r, u, repo_name))
+        .collect();
+    let skip_ir = project.ir_skip_units(&targets, &unit_owners);
+    Ok(InspectInputs {
+        units,
+        scope,
+        skip_ir,
+        api_dir,
+    })
+}
+
 /// One load of libclang for what the units need of it.
 fn probe(scope: &mut Scope, units: &[(String, Unit)]) -> anyhow::Result<LibclangInfo> {
     let sample = (scope.vfs_overlay.is_some()).then(|| {
@@ -344,8 +423,10 @@ impl Inputs {
         (k, n, by): (usize, usize, ShardBy),
         cache: &cache::Cache,
         diagnostics_out: Option<&Path>,
+        progress: Option<&crate::progress::ProgressSink>,
         timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
+        let _ = progress;
         let (unit_owners, skip_ir) = self.owners(&o.repo.name)?;
         let of = |shard: Vec<usize>| (0..shard.len()).filter(|&i| shard[i] == k).collect();
         let units: Vec<usize> = match by {
@@ -474,8 +555,10 @@ impl Inputs {
         (dir, reclaim): (&Path, bool),
         cache: &cache::Cache,
         diagnostics_out: Option<&Path>,
+        progress: Option<&crate::progress::ProgressSink>,
         timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
+        let _ = progress;
         let (_, skip_ir) = self.owners(&o.repo.name)?;
         let weights = self.costs.weights(&self.units);
         let plan = self.queue_plan(cache, &skip_ir, &weights)?;
@@ -641,8 +724,10 @@ impl Inputs {
         self,
         o: &Options,
         cache: &cache::Cache,
+        progress: Option<&crate::progress::ProgressSink>,
         mut timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
+        let _ = progress;
         let t = Instant::now();
         let units: Vec<Unit> = self.units.into_iter().map(|(_, u)| u).collect();
         // PCHs are kept beside the cache, but not of files an overlay changes (`parse_cached`)

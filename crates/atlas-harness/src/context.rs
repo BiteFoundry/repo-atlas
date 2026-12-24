@@ -1108,6 +1108,7 @@ mod tests {
                 side_effects: vec![],
                 confidence: Confidence::High,
                 relevant_tests: vec![],
+                tests_reason: None,
                 suggested_benchmark: None,
                 affected_commands: vec![],
             };

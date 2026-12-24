@@ -1107,7 +1107,9 @@ pub(crate) fn run(
     max_rss: Option<u64>,
     out: Out,
     progress: &mut dyn FnMut(bool),
+    progress_sink: Option<&crate::progress::ProgressSink>,
 ) -> anyhow::Result<Ran> {
+    let _ = progress_sink;
     let jobs = jobs.clamp(1, units.len().max(1));
     let need_tu = matches!(out, Out::InOrder(_));
     let build = cached.and_then(|c| c.build());

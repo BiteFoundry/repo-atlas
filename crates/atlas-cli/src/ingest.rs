@@ -177,11 +177,16 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
         source: Some(sources.into_iter().collect::<Vec<_>>().join("+")),
         symbols: symbols.into_iter().map(String::from).collect(),
         tests: entries,
+        observed_files: Vec::new(),
+        unmapped_files: Vec::new(),
+        measured_zero_symbols: Vec::new(),
         stats: Some(CoverageIngestStats {
             total_records: stats.total_records,
             mapped_records: stats.mapped_records,
             unmapped_records: stats.unmapped_records,
+            ambiguous_records: 0,
             unmapped_sample: stats.unmapped_sample,
+            ambiguous_sample: Vec::new(),
         }),
     };
     let summary = json!({"source": sidecar.source, "tests": sidecar.tests.len(),
@@ -301,6 +306,7 @@ fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
     let share = |(id, w): (&str, Weights)| {
         let metric = ProfileMetric {
             self_pct: pct(w.own),
+            external_self_pct: None,
             total_pct: Some(pct(w.total)),
             samples: w.samples,
             ambiguous: false,
@@ -492,6 +498,7 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
                     id.clone(),
                     ProfileMetric {
                         self_pct: m.alloc_pct,
+                        external_self_pct: None,
                         total_pct: m.total_alloc_pct,
                         samples: m.blocks,
                         ambiguous: m.ambiguous,

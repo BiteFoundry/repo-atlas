@@ -21,6 +21,15 @@ pub struct CoverageSidecar {
     /// Per-test lists of indices into `symbols`.
     #[serde(default)]
     pub tests: Vec<CoverageTestEntry>,
+    /// Repo-relative files observed/instrumented in the ingested coverage inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_files: Vec<String>,
+    /// Repo-relative files that had unmapped or ambiguous records (subset of `observed_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmapped_files: Vec<String>,
+    /// Atlas function IDs observed with count == 0 and never executed by any test.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measured_zero_symbols: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<CoverageIngestStats>,
 }
@@ -35,6 +44,9 @@ pub struct CoverageTestEntry {
     pub kind: Option<String>,
     #[serde(default)]
     pub symbol_indices: Vec<u32>,
+    /// Repo-relative files associated with this test via coarse file mapping (`source: "file_map"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +55,12 @@ pub struct CoverageIngestStats {
     pub total_records: usize,
     pub mapped_records: usize,
     pub unmapped_records: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ambiguous_records: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmapped_sample: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_sample: Vec<String>,
 }
 
 impl CoverageSidecar {
@@ -121,6 +137,9 @@ pub struct ProfileMetric {
     /// Self CPU / time percentage (0.0..=100.0).
     #[serde(default)]
     pub self_pct: f64,
+    /// Unmapped external leaf CPU / time percentage attributed to this innermost in-repo caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_self_pct: Option<f64>,
     /// Total (inclusive) CPU / time percentage (0.0..=100.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_pct: Option<f64>,
@@ -169,7 +188,7 @@ pub struct HistoryFileMetric {
     pub owners: Vec<String>,
 }
 
-fn is_zero_usize(n: &usize) -> bool {
+pub(crate) fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
