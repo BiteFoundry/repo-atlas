@@ -2257,6 +2257,38 @@ fn the_temporary_file_never_replaces_another() {
     assert_eq!(names(), expected);
 }
 
+/// An output with the name the temporary file would get is published like any other.
+#[test]
+fn an_output_named_like_the_temporary_file_stays() {
+    let dir = scratch("temporary-name");
+    // the numbers go on, also for the tests beside this one: more than one try to meet the next
+    for round in 0..50 {
+        let name = |n: usize| dir.join(format!(".atlas-tmp.{}.{n}", std::process::id()));
+        let next = || {
+            let tmp = StagedSet::default().reserve(&dir.join("probe")).unwrap();
+            let number = tmp.extension().unwrap().to_str().unwrap();
+            number.parse::<usize>().unwrap() + 1
+        };
+        let text = format!("round {round}");
+        let out = name(next());
+        write_atomic(&out, text.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+
+        // nor is it the name of another output of the set
+        let (first, second) = (name(next() + 1), dir.join("second"));
+        let mut staged = StagedSet::default();
+        staged.bytes(&first, b"first").unwrap();
+        staged.bytes(&second, b"second").unwrap();
+        staged.commit().unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        for path in [out, first, second] {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+}
+
 /// An export without regions still says which files a function is in and whether it ran.
 #[test]
 fn an_llvm_function_without_regions_keeps_its_name_and_files() {

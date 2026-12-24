@@ -73,6 +73,11 @@ const NOISE: [&str; 12] = [
     "-ftime-trace",
 ];
 
+/// Options whose file, forwarded past the driver, may also be in a search folder.
+const FORWARDED_FILE_OPTS: [&str; 2] = ["-include", "-imacros"];
+/// Path options that only the frontend takes as two words.
+const FORWARDED_PATH_OPTS: [&str; 2] = ["-include-pch", "-fmodule-map-file"];
+
 pub(crate) fn is_cpp_driver(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--driver-mode=g++") {
         return true;
@@ -301,15 +306,85 @@ fn frontend_args(unit: &Unit) -> Vec<String> {
 }
 
 /// `args` with the paths of their path options absolute against `dir`; the search folders as
-/// two arguments each.
+/// two arguments each. What goes past the driver (`-Xclang`, `-Xpreprocessor`, `-Wp,`) still does.
 fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<String> {
     let abs = |p: &str| absolute_in(dir, p, symlinks_keep);
     // clang looks for it in the folder of the command, then in the search folders
     let macros_file = |p: &str| Some(abs(p)).filter(|p| Path::new(p).is_file());
+    let attached_path = |f: &str| {
+        let (flag, p) = attached(f, &PATH_ATTACHED).filter(|_| !LINKER_B.contains(&f))?;
+        // `-fmodule-file=` may have a name first: `name=path`
+        let named = p.split_once('=').filter(|_| flag == "-fmodule-file=");
+        Some(match named {
+            Some((name, p)) => format!("{flag}{name}={}", abs(p)),
+            None => format!("{flag}{}", abs(p)),
+        })
+    };
+    let forwarded = |word: &str, next: &mut Forwarded| {
+        // clang reads a first `=` as the sysroot or as part of the name
+        let folder = |p: &str| match p {
+            "" => String::new(),
+            p if p.starts_with('=') => p.to_owned(),
+            p => abs(p),
+        };
+        let file = |p: &str| macros_file(p).unwrap_or_else(|| p.to_owned());
+        match std::mem::take(next) {
+            Forwarded::Option => {}
+            Forwarded::File => return file(word),
+            Forwarded::Path => return folder(word),
+            Forwarded::Value => return word.to_owned(),
+        }
+        *next = if FORWARDED_FILE_OPTS.contains(&word) {
+            Forwarded::File
+        } else if DIR_OPTS.contains(&word)
+            || PATH_OPTS.contains(&word)
+            || FORWARDED_PATH_OPTS.contains(&word)
+        {
+            Forwarded::Path
+        } else if TAKES_VALUE.contains(&word) {
+            Forwarded::Value
+        } else {
+            Forwarded::Option
+        };
+        if *next != Forwarded::Option || word.starts_with("-include-pch") {
+            return word.to_owned();
+        }
+        if let Some((flag, p)) = attached(word, &FORWARDED_FILE_OPTS) {
+            let (eq, p) = p.strip_prefix('=').map_or(("", p), |p| ("=", p));
+            return format!("{flag}{eq}{}", file(p));
+        }
+        if let Some((flag, p)) = attached(word, &DIR_OPTS) {
+            return format!("{flag}{}", folder(p));
+        }
+        attached_path(word).unwrap_or_else(|| word.to_owned())
+    };
+    // an option and its value are forwarded one by one, in two lists
+    let (mut to_frontend, mut to_preprocessor) = (Forwarded::Option, Forwarded::Option);
     let mut out = Vec::with_capacity(args.len() + 2);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let f = a.as_str();
+        let list = match f {
+            "-Xclang" => Some(&mut to_frontend),
+            "-Xpreprocessor" => Some(&mut to_preprocessor),
+            _ => None,
+        };
+        if let Some(next) = list {
+            out.push(a.clone());
+            out.extend(it.next().map(|word| forwarded(word, next)));
+            continue;
+        }
+        if let Some(words) = f.strip_prefix("-Wp,") {
+            let words = words.split(',').map(|w| forwarded(w, &mut to_preprocessor));
+            let words: Vec<String> = words.collect();
+            // a folder with a comma in its name would be two words
+            if words.iter().any(|w| w.contains(',')) {
+                out.extend(words.into_iter().flat_map(|w| ["-Xpreprocessor".into(), w]));
+            } else {
+                out.push(format!("-Wp,{}", words.join(",")));
+            }
+            continue;
+        }
         if let Some(p) = f.strip_prefix("-imacros") {
             out.push("-imacros".into());
             let p = Some(p).filter(|p| !p.is_empty());
@@ -328,17 +403,7 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
             out.extend([flag.to_owned(), abs(p)]);
             continue;
         }
-        out.push(match attached(f, &PATH_ATTACHED) {
-            Some((flag, p)) if !LINKER_B.contains(&f) => {
-                // `-fmodule-file=` may have a name first: `name=path`
-                let named = p.split_once('=').filter(|_| flag == "-fmodule-file=");
-                match named {
-                    Some((name, p)) => format!("{flag}{name}={}", abs(p)),
-                    None => format!("{flag}{}", abs(p)),
-                }
-            }
-            _ => a.clone(),
-        });
+        out.push(attached_path(f).unwrap_or_else(|| a.clone()));
         if TAKES_VALUE.contains(&f) {
             out.extend(it.next().cloned());
         } else if DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) {
@@ -346,6 +411,18 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
         }
     }
     out
+}
+
+/// What the next word forwarded past the driver is.
+#[derive(Default, PartialEq)]
+enum Forwarded {
+    #[default]
+    Option,
+    /// a file looked for in the folder of the command, then in the search folders
+    File,
+    Path,
+    /// no path
+    Value,
 }
 
 /// The first of `flags` that `arg` starts with, and the value after it; none when `arg` is one of
@@ -388,7 +465,11 @@ pub(crate) fn needs_resource_dir(clang: &Clang, sample: &Unit, force_cpp: bool) 
     let mut args = Vec::with_capacity(raw.len());
     let mut it = raw.into_iter();
     while let Some(a) = it.next() {
-        if matches!(a.as_str(), "-include" | "-imacros" | "-include-pch") {
+        if matches!(a.as_str(), "-Xclang" | "-Xpreprocessor") {
+            // its value alone would be left without what it is the value of
+            args.push(a);
+            args.extend(it.next());
+        } else if matches!(a.as_str(), "-include" | "-imacros" | "-include-pch") {
             let _ = it.next();
         } else if !a.starts_with("-include") && !a.starts_with("-imacros") {
             args.push(a);
@@ -708,7 +789,7 @@ mod tests {
                 "-isysroot".into(),
                 at("sdk"),
                 "-Xclang".into(),
-                "-Irel".into(),
+                format!("-I{}", at("rel")),
             ]
         );
     }
@@ -757,6 +838,75 @@ mod tests {
             assert_eq!(absolute_paths(&args, &dir, false), want, "{args:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Past the driver too, each word still forwarded as it was.
+    #[test]
+    fn forwarded_paths_are_those_of_the_commands_folder() {
+        let root = crate::paths::canonical(&std::env::temp_dir())
+            .join(format!("atlas-args-forwarded-{}", std::process::id()));
+        for folder in ["plain", "with,comma"] {
+            let dir = root.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.h"), "").unwrap();
+            let at = |p: &str| dir.join(p).to_string_lossy().into_owned();
+            // `@` stands before a path of the folder
+            for (args, want) in [
+                ("-Wp,-imacros,config.h", "-Wp,-imacros,@config.h"),
+                ("-Wp,-include,config.h", "-Wp,-include,@config.h"),
+                ("-Wp,-imacrosconfig.h", "-Wp,-imacros@config.h"),
+                ("-Wp,-imacros=config.h", "-Wp,-imacros=@config.h"),
+                ("-Wp,-imacros -Wp,config.h", "-Wp,-imacros -Wp,@config.h"),
+                ("-Wp,-I,inc,-DA=b/c", "-Wp,-I,@inc,-DA=b/c"),
+                ("-Wp,-isystem,inc", "-Wp,-isystem,@inc"),
+                ("-Wp,-iquote,inc,-Iinc", "-Wp,-iquote,@inc,-I@inc"),
+                // one that a search folder may have, a macro, and the sysroot's
+                ("-Wp,-imacros,other.h", "-Wp,-imacros,other.h"),
+                ("-Wp,-include,other.h", "-Wp,-include,other.h"),
+                ("-Wp,-D,-Iinc,-I=inc", "-Wp,-D,-Iinc,-I=inc"),
+                (
+                    "-Xclang -imacros -Xclang config.h",
+                    "-Xclang -imacros -Xclang @config.h",
+                ),
+                (
+                    "-Xclang -include -Wp,-D,X -Xclang config.h",
+                    "-Xclang -include -Wp,-D,X -Xclang @config.h",
+                ),
+                (
+                    "-Xclang -include-pch -Xclang foo.pch",
+                    "-Xclang -include-pch -Xclang @foo.pch",
+                ),
+                (
+                    "-Xclang -fmodule-map-file=m.map -Xclang -fmodule-file=n=n.pcm",
+                    "-Xclang -fmodule-map-file=@m.map -Xclang -fmodule-file=n=@n.pcm",
+                ),
+                (
+                    "-Xclang -fmodule-map-file -Xclang m.map",
+                    "-Xclang -fmodule-map-file -Xclang @m.map",
+                ),
+                (
+                    "-Xpreprocessor -I -Xpreprocessor inc",
+                    "-Xpreprocessor -I -Xpreprocessor @inc",
+                ),
+            ] {
+                let args: Vec<String> = args.split(' ').map(String::from).collect();
+                let want = want.split(' ').flat_map(|w| {
+                    let whole = w.replace('@', &at(""));
+                    match w.strip_prefix("-Wp,") {
+                        Some(list) if whole.matches(',').count() > w.matches(',').count() => list
+                            .split(',')
+                            .flat_map(|w| ["-Xpreprocessor".into(), w.replace('@', &at(""))])
+                            .collect(),
+                        _ => vec![whole],
+                    }
+                });
+                let want: Vec<String> = want.collect();
+                let got = absolute_paths(&args, &dir, false);
+                assert_eq!(got, want);
+                assert_eq!(absolute_paths(&got, &dir, false), want);
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
