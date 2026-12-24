@@ -472,7 +472,66 @@ fn msvc_words_and_response_files_are_checked_too() {
     fs::remove_dir_all(&dir).expect("remove");
 }
 
-/// The same words in two folders are two configurations when they name a file in the folder.
+/// A path of a file written that still has its quotes, joined to its option.
+#[test]
+fn quotes_left_in_output_paths_are_found() {
+    let dir = tree("audit-outputs", &[("a.c", "int a;\n")]);
+    let report = semantic(
+        &dir,
+        &[
+            (
+                "a.c",
+                json!([
+                    "cl.exe",
+                    "/Fo\"obj dir/a.obj\"",
+                    "/Fd\"a b.pdb\"",
+                    "/Fe\"a b.exe\"",
+                    "/Fp\"a b.pch\"",
+                    "/c",
+                    "a.c"
+                ]),
+            ),
+            (
+                "a.c",
+                json!([
+                    "cc",
+                    "-o\"out dir/a.o\"",
+                    "-MD",
+                    "-MF\"out dir/a.d\"",
+                    "-MT\"a b.o\"",
+                    "-MQ\"a b.o\"",
+                    "-c",
+                    "a.c"
+                ]),
+            ),
+            ("a.c", json!(["cl.exe", "/Foobj dir/a.obj", "/c", "a.c"])),
+            ("a.c", json!(["cc", "-oout dir/a.o", "-c", "a.c"])),
+        ],
+        |_| {},
+    );
+    let words: Vec<String> = issues(&report, "shell_quote")
+        .into_iter()
+        .map(|(_, word)| word)
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "-MF\"out dir/a.d\"",
+            "-MQ\"a b.o\"",
+            "-MT\"a b.o\"",
+            "-o\"out dir/a.o\"",
+            "/Fd\"a b.pdb\"",
+            "/Fe\"a b.exe\"",
+            "/Fo\"obj dir/a.obj\"",
+            "/Fp\"a b.pch\"",
+        ],
+        "{report:#}"
+    );
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+/// The same words in two folders are two configurations when they name a file in the folder, and
+/// each is parsed with the file of its own.
 #[test]
 fn a_file_of_the_commands_folder_makes_a_configuration_of_its_own() {
     let dir = tree(
@@ -480,11 +539,20 @@ fn a_file_of_the_commands_folder_makes_a_configuration_of_its_own() {
         &[
             ("one/config.h", "#define N 1\n"),
             ("two/config.h", "#error two\n"),
+            ("one/module.modulemap", "module One {}\n"),
+            ("two/module.modulemap", "module Two {\n"),
             ("one/a.c", "int a = N;\n"),
             ("two/b.c", "int b;\n"),
         ],
     );
-    for (option, groups) in [("-imacros config.h", 2), ("-Dconfig=h", 1)] {
+    let modules = "-DN=1 -fmodules -fmodule-map-file=module.modulemap";
+    for (option, groups, error) in [
+        ("-imacros config.h", 2, Some("two/config.h:1: two")),
+        ("-imacrosconfig.h", 2, Some("two/config.h:1: two")),
+        ("-include config.h", 2, Some("two/config.h:1: two")),
+        (modules, 2, Some("two/module.modulemap:2: ")),
+        ("-DN=1 -Dconfig=h", 1, None),
+    ] {
         let commands = [("one", "a.c"), ("two", "b.c")]
             .map(|(d, f)| (f, json!(format!("cc {option} -c {f}")), dir.join(d)));
         let entries =
@@ -509,6 +577,20 @@ fn a_file_of_the_commands_folder_makes_a_configuration_of_its_own() {
         });
         let semantic = report.expect("audit").semantic.expect("semantic");
         assert_eq!(semantic.config_groups, groups, "{option}");
+        let errors = usize::from(error.is_some());
+        assert_eq!(
+            (semantic.clean_units, semantic.error_units),
+            (groups - errors, errors),
+            "{option}: {semantic:?}"
+        );
+        let told: Vec<_> = (semantic.sample.iter())
+            .map(|s| (s.file.as_str(), s.detail.as_str()))
+            .collect();
+        match (&told[..], error) {
+            ([], None) => {}
+            ([("two/b.c", detail)], Some(error)) if detail.starts_with(error) => {}
+            _ => panic!("{option}: {told:?}"),
+        }
     }
     fs::remove_dir_all(&dir).expect("remove");
 }
@@ -546,6 +628,68 @@ fn an_error_that_stays_without_the_folder_confirms_no_collision() {
         "bad.c",
         &format!("-nostdinc -isystem bad/{gcc} -isystem bad")
     ));
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+/// Not every error of a directive says OpenMP: its line does.
+#[test]
+fn an_error_in_an_openmp_directive_is_an_openmp_issue() {
+    let body = |pragma: &str, statement: &str| {
+        format!("void f(void) {{\n  int x = 0;\n{pragma}\n  {statement}\n}}\n")
+    };
+    let files = [
+        (
+            "threads.c",
+            body("#pragma omp parallel num_threads(0)", "{ x = 1; }"),
+            true,
+        ),
+        (
+            "shared.c",
+            body("#pragma omp parallel shared(x) private(x)", "{ x = 1; }"),
+            true,
+        ),
+        (
+            "lines.c",
+            body(
+                "  # pragma omp parallel \\\n    num_threads(0)",
+                "{ x = 1; }",
+            ),
+            true,
+        ),
+        // a name the code does not have, in the directive and after it, and another error
+        (
+            "name.c",
+            body(
+                "#pragma omp parallel num_threads(my_openmp_flag)",
+                "{ x = 1; }",
+            ),
+            false,
+        ),
+        (
+            "after.c",
+            body("#pragma omp parallel", "{ x = my_openmp_flag; }"),
+            false,
+        ),
+        (
+            "other.c",
+            body("#pragma omp parallel", "{ int *p = 1.5; }"),
+            false,
+        ),
+    ];
+    let texts: Vec<(&str, &str)> = files.iter().map(|(f, t, _)| (*f, &**t)).collect();
+    let dir = tree("audit-omp", &texts);
+    for (file, _, openmp) in &files {
+        let command = json!(["cc", "-fopenmp", "-c", file]);
+        let report = semantic(&dir, &[(file, command)], |_| {});
+        assert_eq!(report["semantic"]["errorUnits"], 1, "{report:#}");
+        let found = issues(&report, "openmp_issue");
+        assert_eq!(found.len(), usize::from(*openmp), "{report:#}");
+        if *openmp {
+            assert_eq!(found[0].0, *file);
+            assert!(!found[0].1.to_lowercase().contains("openmp"), "{found:?}");
+            assert!(confirmed(&report, "openmp_issue"));
+        }
+    }
     fs::remove_dir_all(&dir).expect("remove");
 }
 
