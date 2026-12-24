@@ -527,7 +527,7 @@ pub(crate) fn unattributed_cpu_pct(view: &View<'_>, sidecar: &MetricsSidecar, f:
         })
         .filter_map(|e| view.snapshot.functions.get(e.to.as_str()))
         .filter_map(|g| metric(&sidecar.profile, g))
-        .map(|c| c.total_pct.unwrap_or(c.self_pct))
+        .map(|c| c.total_pct.unwrap_or_else(|| cpu_share(c)))
         .sum();
     (total - cpu_share(p) - callee_sum).max(0.0)
 }
@@ -2099,6 +2099,23 @@ mod tests {
             "peakLivePct=20, allocPct=5, allocBytes=127, blocks=3, avgBytes=42, totalAllocPct=20.1"
         );
         assert_eq!(found[1].reason, "allocPct=10, allocBytes=0");
+    }
+
+    #[test]
+    fn a_callee_without_a_total_answers_for_its_external_leaves() {
+        let a = atlas(
+            &[("a", 1, "fn a() {}"), ("b", 2, "fn b() {}")],
+            &[("a", "b", 0)],
+            &[],
+            &["a"],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profile":{
+            "a":{"selfPct":5,"totalPct":50},"b":{"selfPct":10,"externalSelfPct":30}}}"#,
+        )
+        .unwrap();
+        let view = base_view(&a).unwrap();
+        assert_eq!(unattributed_cpu_pct(&view, &s, &a.base.functions[0]), 5.0);
     }
 
     #[test]

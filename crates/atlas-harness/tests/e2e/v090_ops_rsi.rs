@@ -5,7 +5,7 @@ use super::v057_rsi::{Project, failure, read, success, text, value};
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -34,11 +34,56 @@ fn harness(dir: &Path, args: &[&str]) -> String {
 }
 /// The status of the last run, and the page for people.
 fn status(dir: &Path, path: &str) -> (Value, String) {
-    let v = harness(dir, &["status", path, "--format", "json"]);
+    status_without(dir, path, &SECRETS)
+}
+fn status_without(dir: &Path, path: &str, secrets: &[&str]) -> (Value, String) {
+    let json = harness(dir, &["status", path, "--format", "json"]);
     let page = harness(dir, &["status", path]);
-    hides(&v, &SECRETS);
-    hides(&page, &SECRETS);
-    (serde_json::from_str(&v).unwrap(), page)
+    let v: Value = serde_json::from_str(&json).unwrap();
+    for mut shown in [json, page.clone()] {
+        // A time or a hash may have the digits of a secret.
+        for id in ["runId", "snapshotId"].iter().filter_map(|k| v[k].as_str()) {
+            shown = shown.replace(id, "");
+        }
+        hides(&shown, secrets);
+    }
+    (v, page)
+}
+/// Checks each field of the events: only known ones, and no secret in what they say.
+#[track_caller]
+fn tell_no_holdout(events: &[Value], secrets: &[&str]) {
+    const TOLD: [&str; 16] = [
+        "attempt",
+        "candidate",
+        "candidates",
+        "error",
+        "event",
+        "ok",
+        "outcome",
+        "passed",
+        "promoted",
+        "reason",
+        "resume",
+        "round",
+        "schema",
+        "stage",
+        "stopReason",
+        "version",
+    ];
+    let words: Vec<_> = (secrets.iter().copied())
+        .filter(|s| s.contains(char::is_alphabetic))
+        .collect();
+    for (key, v) in events.iter().flat_map(|e| e.as_object().unwrap()) {
+        match key.as_str() {
+            "ts" | "elapsedMs" | "wallMs" => assert!(v.is_u64(), "{key}: {v}"),
+            // These have a time or a hash in them, so any digits.
+            "runId" | "slot" | "snapshotId" => hides(v.as_str().unwrap(), &words),
+            _ => {
+                assert!(TOLD.contains(&key.as_str()), "{key}: {v}");
+                hides(&v.to_string(), secrets);
+            }
+        }
+    }
 }
 #[track_caller]
 fn hides(text: &str, secrets: &[&str]) {
@@ -72,6 +117,18 @@ fn status_follows_a_run_from_s0_to_its_report() {
     // The baseline has a change already, so the holdout can break while it is measured.
     let source = p.dir.join("src/product/core/a.cc");
     fs::write(&source, read(&source) + " // gain").unwrap();
+    // A run that is not in stages has no s0-progress.json, and still tells which it finished.
+    p.env = vec![("BUILD", "fail".into())];
+    failure(p.cmd("run", &[]), "exit");
+    assert!(!p.private().join("s0-progress.json").exists());
+    let (v, _) = status(&p.dir, "state");
+    assert_eq!(
+        (&v["state"], &v["failedPhase"]),
+        (&json!("failed_s0"), &json!("build"))
+    );
+    let done = json!(["collect_s0", "generate_cdb", "index"]);
+    assert_eq!(v["completedStages"], done, "{v}");
+
     p.env = vec![("HOLDOUT", "crash".into())];
     success(p.cmd("run", &["--build-only"]));
     let (v, page) = status(&p.dir, "state");
@@ -209,20 +266,22 @@ fn progress_tells_of_a_run_but_not_of_its_holdouts() {
     );
     assert_eq!(read(p.dir.join("notes.txt")), "mine\n");
     assert_eq!(read(&live), after);
-    failure(
-        p.cmd("run", &["--resume", "--progress-jsonl", "src/live.jsonl"]),
-        "overlaps",
-    );
+    for path in [
+        "src/live.jsonl",
+        "state/live.jsonl",
+        "state/runs/live.jsonl",
+    ] {
+        let args = ["--resume", "--progress-jsonl", path];
+        failure(p.cmd("run", &args), "overlaps");
+        assert!(!p.dir.join(path).exists());
+    }
 
     p.env = vec![("HOLDOUT", "crash".into())];
     run(&p, &["--progress-jsonl", "crash.jsonl"]);
     for (file, reason) in [("slow", "holdout_regression"), ("crash", "holdout_failed")] {
         let file = p.dir.join(file).with_extension("jsonl");
-        hides(
-            &read(&file),
-            &["secretcase", "987654", "987", "broke", "exit"],
-        );
         let all = events(&file);
+        tell_no_holdout(&all, &["secretcase", "987", "broke", "exit"]);
         let done = of(&all, "attempt_done");
         assert_eq!(done.len(), 2);
         assert!(done.iter().all(|e| e["reason"] == reason), "{done:?}");
@@ -330,11 +389,34 @@ fn a_run_holds_on_to_its_coverage_sidecar() {
     }
 }
 
+#[test]
+fn a_run_writes_nothing_to_its_coverage_sidecar() {
+    let mut p = Project::indexed();
+    coverage(&p, "cov.json", r#""observedFiles":["core/a.cc"]"#);
+    p.set("rsi", "coverage = \"cov.json\"");
+    let before = read(p.dir.join("cov.json"));
+    let mut names = vec!["cov.json", "src/../cov.json"];
+    if cfg!(unix) {
+        fs::hard_link(p.dir.join("cov.json"), p.dir.join("cov.link")).unwrap();
+        names.push("cov.link");
+    }
+    for name in names {
+        let v = p.plan(&["--external-links-out", name]);
+        let last = v["diagnostics"].as_array().unwrap().last().cloned();
+        assert_eq!(last.unwrap()["field"], "--external-links-out", "{name}");
+        let v = p.plan(&["--memory", name]);
+        assert_eq!(v["diagnostics"][0]["field"], "--memory", "{name}: {v}");
+        failure(p.cmd("run", &["--memory", name]), "is the coverage sidecar");
+        assert_eq!(read(p.dir.join(name)), before, "{name}");
+    }
+    assert!(!p.dir.join("state").exists());
+}
+
 #[cfg(unix)]
 mod unix {
     use super::super::workspace::{Case, LIB, Op};
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     /// The first change of a file wins nothing, a second one on top of it does.
     const TWO_STEPS: &str = "f=$(grep -l '// gain' product/core/*.cc)
@@ -348,18 +430,21 @@ grep -q '// half' $f || { sed 's|// gain|// half|' $f > {tmp} && cat {tmp} > $f;
         fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    /// The prompts of the agent, one for each attempt.
+    fn prompt_files(p: &Project) -> impl Iterator<Item = PathBuf> {
+        let file = |dir: &Path, n| dir.join(format!("prompt-{n}.txt"));
+        let dir = p.dir.clone();
+        (1..)
+            .map(move |n| file(&dir, n))
+            .take_while(|f| f.is_file())
+    }
+    /// The prompts of the agent, one for each call.
     fn prompts(p: &Project) -> Vec<String> {
-        let all = read(p.dir.join("prompts.log"));
-        let heads: Vec<_> = all
-            .match_indices("Previous attempt")
-            .map(|(i, _)| i)
-            .collect();
-        assert!(heads.len() < 2, "{all}");
-        heads.first().map_or_else(
-            || vec![all.clone()],
-            |&i| vec![all[..i].into(), all[i..].into()],
-        )
+        prompt_files(p).map(read).collect()
+    }
+    fn forget_prompts(p: &Project) {
+        for file in prompt_files(p).collect::<Vec<_>>() {
+            fs::remove_file(file).unwrap();
+        }
     }
 
     #[test]
@@ -393,7 +478,6 @@ grep -q '// half' $f || { sed 's|// gain|// half|' $f > {tmp} && cat {tmp} > $f;
         hides(second, &["You start clean", "secretcase"]);
 
         // What was lost to a crash is not carried over to the resumed run.
-        fs::remove_file(p.dir.join("prompts.log")).unwrap();
         let never = "f=$(grep -l '// gain' product/core/*.cc); sed 's|// gain|// half|' $f > T && cat T > $f; rm T";
         let tmp = p.dir.join("edit.tmp").display().to_string();
         p.env = vec![("AGENT_SH", never.replace('T', &tmp))];
@@ -407,14 +491,14 @@ grep -q '// half' $f || { sed 's|// gain|// half|' $f > {tmp} && cat {tmp} > $f;
         fs::write(&log, first).unwrap();
         set_json(&p.private().join("budget.json"), "stopReason", Value::Null);
         set_json(&p.private().join("budget.json"), "round", json!(1));
-        fs::remove_file(p.dir.join("prompts.log")).unwrap();
+        forget_prompts(&p);
         success(p.cmd("run", &["--resume"]));
-        let all = read(p.dir.join("prompts.log"));
+        let [again] = &prompts(&p)[..] else { panic!() };
         assert!(
-            all.contains("You start clean from the parent snapshot"),
-            "{all}"
+            again.contains("You start clean from the parent snapshot"),
+            "{again}"
         );
-        hides(&all, &["kept in workspace"]);
+        hides(again, &["kept in workspace"]);
         assert_eq!(p.log().len(), 3);
     }
 
@@ -436,7 +520,16 @@ grep -q '// half' $f || { sed 's|// gain|// half|' $f > {tmp} && cat {tmp} > $f;
         );
         p.env.clear();
         run(&p, &[]);
-        for rows in [slow, p.log()] {
+        let hung = p.log();
+        for row in &hung[1..] {
+            assert!(
+                row["reason"].as_str().unwrap().contains("timed out"),
+                "{row}"
+            );
+            assert_eq!(row["tainted"], true, "{row}");
+        }
+        assert!(slow[1..].iter().all(|row| row["tainted"] == false));
+        for rows in [slow, hung] {
             assert_eq!(rows.len(), 3, "{rows:?}");
             // Had the first change been kept, there would be two.
             let source = |row: &Value| row["identity"]["sourceSha256"].clone();
@@ -444,14 +537,69 @@ grep -q '// half' $f || { sed 's|// gain|// half|' $f > {tmp} && cat {tmp} > $f;
             assert!(source(&rows[1]).is_string());
             assert_eq!(rows[2]["outcome"], "reject");
         }
-        let all = read(p.dir.join("prompts.log"));
+        // Two attempts of each run.
+        let all = prompts(&p);
+        assert_eq!(all.len(), 4);
+        for (i, prompt) in all.iter().enumerate() {
+            let clean = prompt.contains("You start clean from the parent snapshot");
+            assert_eq!(clean, i % 2 == 1, "{prompt}");
+            hides(prompt, &["kept in workspace", "secretcase", "987654"]);
+        }
+    }
+
+    #[test]
+    fn kept_edits_count_toward_the_limit_of_the_next_attempt() {
+        let mut p = Project::new();
+        p.set("rsi", "max_attempts = 2");
+        p.set("gate.complexity", "max_changed_loc = 3");
+        // Each attempt changes the last line of one file: two lines. The second one takes back what
+        // the tool adds to the file of the first.
+        let steps = "a=product/core/a.cc; b=product/core/other.cc
+if grep -q '// half' $a; then
+  sed 's| // gain||' $a > T; cat T > $a
+  sed '$ s|$| // gain|' $b > T; cat T > $b
+else
+  sed 's|// gain|// half|' $a > T; cat T > $a
+fi
+rm T";
+        let tmp = p.dir.join("edit.tmp").display().to_string();
+        p.env = vec![("AGENT_SH", steps.replace('T', &tmp))];
+        run(&p, &[]);
+        let log = p.log();
+        assert_eq!(log.len(), 3, "{log:?}");
+        let first = &log[1];
         assert_eq!(
-            all.matches("You start clean from the parent snapshot")
-                .count(),
-            2,
-            "{all}"
+            first["stats"],
+            json!({"files": 1, "added": 1, "deleted": 1})
         );
-        hides(&all, &["kept in workspace", "secretcase", "987654"]);
+        assert!(
+            first["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("no Runtime win")
+        );
+        assert_eq!(log[2]["outcome"], "reject");
+        let reason = log[2]["reason"].as_str().unwrap();
+        assert!(reason.contains("max_changed_loc exceeded"), "{reason}");
+        let second = &prompts(&p)[1];
+        assert!(second.contains("Kept edits:\n1 file +1 -1"), "{second}");
+    }
+
+    #[test]
+    fn a_run_reads_its_coverage_sidecar_once() {
+        let mut p = with_holdout();
+        let hot = r#""symbols":["core::hot0"],"tests":[{"id":"suite","symbolIndices":[0]}]"#;
+        coverage(&p, "cov.json", hot);
+        p.set("rsi", "coverage = \"cov.json\"");
+        let (key, steps) = two_steps(&p);
+        let file = p.dir.join("cov.json");
+        p.env = vec![(key, format!("{steps}\necho gone > '{}'", file.display()))];
+        run(&p, &[]);
+        assert_eq!(read(&file), "gone\n");
+        assert_eq!(p.log()[2]["outcome"], "commit", "{:?}", p.log());
+        let all = prompts(&p);
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|prompt| prompt.contains("suite")), "{all:?}");
     }
 
     /// A hyperfine that times the program by the number in it. HF says what it knows of instructions:
@@ -544,11 +692,31 @@ echo "{\"results\":[{\"measurements\":[{\"time_wall_clock\":{\"value\":$n}$instr
         }
     }
 
-    /// Version 1: the first change wins nothing. The second is faster, but not with the holdout input.
-    #[test]
-    fn a_git_run_keeps_its_edits_and_its_secrets() {
-        let step = |mark: &str| vec![Op::Write("src/lib.rs", format!("{LIB}// {mark}\n"))];
-        let c = Case::new("v090-git", &[step("half"), step("fast"), step("fast")]);
+    const GIT_CONFIG: &str = r#"version = 1
+[target]
+objective = "runtime"
+max_rounds = 1
+candidates_per_round = 1
+max_attempts = 2
+coverage = "cov.json"
+[build]
+build_cmd = 'release "{target_dir}/demo"'
+release_bin = "{target_dir}/demo"
+test_cmd = "true"
+[gate]
+ab_pairs = 6
+final_verify = true
+[[workloads]]
+name = "train"
+cmd = "work {bin}"
+oracle = "stdout-equal"
+"#;
+
+    /// A version 1 project whose agent marks the source with one of `marks` in each attempt. Only
+    /// "fast" makes it faster.
+    fn git_case(name: &str, marks: &[&str]) -> Case {
+        let step = |mark: &&str| vec![Op::Write("src/lib.rs", format!("{LIB}// {mark}\n"))];
+        let c = Case::new(name, &marks.iter().map(step).collect::<Vec<_>>());
         let mut atlas = value(c.side.join("base.json"));
         for f in atlas["base"]["functions"].as_array_mut().unwrap() {
             f["hash"] = json!(atlas_model::hash::body_hash(f["code"].as_str().unwrap()));
@@ -572,58 +740,126 @@ echo "{\"results\":[{\"measurements\":[{\"time_wall_clock\":{\"value\":$n}}]}]}"
             script(&c.side.join(name), body);
         }
         fs::copy(c.side.join("base.json"), c.side.join("head.json")).unwrap();
-        let config = r#"version = 1
-[target]
-objective = "runtime"
-max_rounds = 1
-candidates_per_round = 1
-max_attempts = 2
-coverage = "cov.json"
-[build]
-build_cmd = 'release "{target_dir}/demo"'
-release_bin = "{target_dir}/demo"
-test_cmd = "true"
-[gate]
-ab_pairs = 6
-final_verify = true
-[[workloads]]
-name = "train"
-cmd = "work {bin}"
-oracle = "stdout-equal"
-"#;
-        let sealed = "[[workloads]]\nname = \"sealed\"\ncmd = \"work private-input {bin}\"\noracle = \"stdout-equal\"\nholdout = true\n";
+        fs::write(c.side.join("rsi.toml"), GIT_CONFIG).unwrap();
         fs::write(
             c.side.join("cov.json"),
             r#"{"schema":"repo-atlas-coverage/1","symbols":["demo::double"],"tests":[{"id":"suite","symbolIndices":[0]}]}"#,
         )
         .unwrap();
+        c
+    }
+    fn git_run(c: &Case, repo: &Path, extra: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_atlas-harness"));
+        cmd.current_dir(&c.side).arg("run").arg(repo);
+        cmd.args(["--config", "rsi.toml", "--target", "demo::double"]);
+        cmd.args(["--agent-cmd", &c.command("agent")]);
+        cmd.arg("--atlas").arg(c.side.join("base.json"));
+        cmd.arg("--control-bin")
+            .arg(super::super::p4_rsi::control());
+        cmd.args(["--atlas-cmd", &c.command("build")]);
+        cmd.arg("--target-dir").arg(c.side.join("build"));
+        let path = std::env::var("PATH").unwrap();
+        cmd.env("PATH", format!("{}:{path}", c.side.display()));
+        cmd.env_remove("CARGO_TARGET_DIR").args(extra);
+        cmd.output().unwrap()
+    }
+    fn drop_case(c: Case) {
+        fs::remove_dir_all(c.repo.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_git_run_keeps_its_progress_and_memory_out_of_its_files() {
+        let c = git_case("v090-guard", &[]);
+        let at = |file: &str| c.side.join(file).display().to_string();
+        // The state folder and its runs lie elsewhere.
+        for dir in ["away", "far"] {
+            fs::create_dir(c.side.join(dir)).unwrap();
+        }
+        symlink(c.side.join("away"), c.repo.join(".atlas-harness")).unwrap();
+        symlink(c.side.join("far"), c.side.join("away/runs")).unwrap();
+        let private = c.state("log.jsonl").display().to_string();
+        for path in [
+            private,
+            at("away/log.jsonl"),
+            at("away/live.jsonl"),
+            at("far/live.jsonl"),
+            at("build-beam-0/live.jsonl"),
+        ] {
+            failure(
+                git_run(&c, &c.repo, &["--progress-jsonl", &path]),
+                "overlaps",
+            );
+            assert!(!Path::new(&path).exists(), "{path}");
+        }
+        // The run of a folder of the repository.
+        let path = c.repo.join("live.jsonl").display().to_string();
+        let sub = c.repo.join("src");
+        failure(git_run(&c, &sub, &["--progress-jsonl", &path]), "overlaps");
+        assert!(!Path::new(&path).exists());
+
+        let kept = read(c.side.join("cov.json"));
+        fs::hard_link(c.side.join("cov.json"), c.side.join("cov.link")).unwrap();
+        for memory in ["cov.json", "away/../cov.json", "cov.link"] {
+            let refused = "is the coverage sidecar";
+            failure(git_run(&c, &c.repo, &["--memory", memory]), refused);
+            let given = ["--coverage", "cov.link", "--memory", memory];
+            failure(git_run(&c, &c.repo, &given), refused);
+            assert_eq!(read(c.side.join("cov.json")), kept);
+        }
+        drop_case(c);
+    }
+
+    #[test]
+    fn a_test_that_is_only_mapped_to_the_file_is_listed_but_not_selected() {
+        for (name, tests, runs) in [
+            (
+                "v090-mapped",
+                r#""tests":[{"id":"suite","mappedFiles":["src/lib.rs"]}]"#,
+                false,
+            ),
+            (
+                "v090-ran",
+                r#""symbols":["demo::double"],"tests":[{"id":"suite","symbolIndices":[0]}]"#,
+                true,
+            ),
+        ] {
+            let c = git_case(name, &["half", "fast"]);
+            // No test of the atlas reaches the function, and no command replaces the selection.
+            for file in ["base.json", "head.json"] {
+                set_json(&c.side.join(file), "tests", json!([]));
+            }
+            let config = GIT_CONFIG.replace("test_cmd = \"true\"\n", "");
+            fs::write(c.side.join("rsi.toml"), config).unwrap();
+            let sidecar = format!(r#"{{"schema":"repo-atlas-coverage/1",{tests}}}"#);
+            fs::write(c.side.join("cov.json"), sidecar).unwrap();
+            let log = c.side.join("cargo.log");
+            script(
+                &c.side.join("cargo"),
+                &format!("echo \"$*\" >> '{}'", log.display()),
+            );
+            success(git_run(&c, &c.repo, &[]));
+            let rows = c.log();
+            assert_eq!(rows[0]["selectedTests"], u32::from(runs), "{rows:?}");
+            assert_eq!(rows[1]["outcome"], "commit", "{rows:?}");
+            let prompt = c.prompt(1);
+            assert!(prompt.contains("- suite ("), "{prompt}");
+            assert_eq!(prompt.contains("[file_map]"), !runs, "{prompt}");
+            let ran = read(&log);
+            assert_eq!(ran.contains("suite"), runs, "{ran}");
+            assert!(ran.contains("test --workspace"), "{ran}");
+            drop_case(c);
+        }
+    }
+
+    /// Version 1: the first change wins nothing. The second is faster, but not with the holdout input.
+    #[test]
+    fn a_git_run_keeps_its_edits_and_its_secrets() {
+        let c = git_case("v090-git", &["half", "fast", "fast"]);
         let file = c.side.join("rsi.toml");
-        let run = |extra: &[&str]| -> Output {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_atlas-harness"));
-            cmd.current_dir(&c.side)
-                .arg("run")
-                .arg(&c.repo)
-                .arg("--config")
-                .arg(&file);
-            cmd.args([
-                "--agent-cmd",
-                &c.command("agent"),
-                "--target",
-                "demo::double",
-            ]);
-            cmd.arg("--atlas").arg(c.side.join("base.json"));
-            cmd.arg("--control-bin")
-                .arg(super::super::p4_rsi::control());
-            cmd.args(["--atlas-cmd", &c.command("build")]);
-            cmd.arg("--target-dir")
-                .arg(c.side.join("build"))
-                .args(extra);
-            let path = std::env::var("PATH").unwrap();
-            cmd.env("PATH", format!("{}:{path}", c.side.display()));
-            cmd.env_remove("CARGO_TARGET_DIR").output().unwrap()
-        };
+        let run = |extra: &[&str]| git_run(&c, &c.repo, extra);
+        let sealed = "[[workloads]]\nname = \"sealed\"\ncmd = \"work private-input {bin}\"\noracle = \"stdout-equal\"\nholdout = true\n";
         let secrets = ["sealed", "private-input", "9876", "-9776"];
-        fs::write(&file, format!("{config}{sealed}")).unwrap();
+        fs::write(&file, format!("{GIT_CONFIG}{sealed}")).unwrap();
         let told = ["--progress-jsonl", "live.jsonl"];
         success(run(&told));
         let rows = c.log();
@@ -643,8 +879,8 @@ oracle = "stdout-equal"
         hides(&second, &secrets);
 
         let live = c.side.join("live.jsonl");
-        hides(&read(&live), &secrets);
         let all = events(&live);
+        tell_no_holdout(&all, &secrets);
         let kinds: Vec<_> = (names(&all).into_iter())
             .filter(|n| *n != "attempt_stage")
             .collect();
@@ -672,7 +908,7 @@ oracle = "stdout-equal"
 
         // Without the holdout the same change is one. A run is named by its second.
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        fs::write(&file, config).unwrap();
+        fs::write(&file, GIT_CONFIG).unwrap();
         success(run(&["--progress-jsonl", "won.jsonl"]));
         let all = events(&c.side.join("won.jsonl"));
         let head = c.log().iter().find(|r| r["outcome"] == "commit").unwrap()["commit"].clone();
@@ -693,6 +929,23 @@ oracle = "stdout-equal"
         );
         let latest = read(c.state("runs/latest-rsi"));
         assert_eq!(v["runId"], latest.trim(), "{v}");
+        // One more round, whose agent fails: the run ends with the verification it had.
+        fs::write(
+            &file,
+            GIT_CONFIG.replace("max_rounds = 1", "max_rounds = 2"),
+        )
+        .unwrap();
+        success(run(&["--resume"]));
+        let rows = c.log();
+        let of_run: Vec<_> = rows.iter().filter(|r| r["run"] == latest.trim()).collect();
+        let outcomes: Vec<_> = (of_run.iter())
+            .map(|r| r["outcome"].as_str().unwrap())
+            .collect();
+        assert_eq!(outcomes, ["commit", "verify", "fail", "fail", "verify"]);
+        assert_eq!(of_run[1]["toCommit"], of_run[4]["toCommit"]);
+        let (v, _) = status(&c.side, c.repo.to_str().unwrap());
+        assert_eq!(v["state"], "completed", "{v}");
+        assert_eq!(v["finalVerifyPassed"], true);
         let beam = c
             .state("runs")
             .join(latest.trim().trim_start_matches("atlas-harness/"))
@@ -701,14 +954,8 @@ oracle = "stdout-equal"
         let batch = json!({"round": 1, "tournament": true, "assigned": [1, 2], "finalized": [0],
             "passed": [{"beam": 1, "holdout": [{"name": "sealed", "speedupPct": -9776}]}]});
         fs::write(beam.join("batch.json"), batch.to_string()).unwrap();
-        for format in ["json", "text"] {
-            let page = harness(
-                &c.side,
-                &["status", c.repo.to_str().unwrap(), "--format", format],
-            );
-            hides(&page, &secrets);
-        }
-        let (v, page) = status(&c.side, c.repo.to_str().unwrap());
+        let (v, page) = status_without(&c.side, c.repo.to_str().unwrap(), &secrets);
+        assert_eq!(v["state"], "in_progress_rsi", "{v}");
         assert_eq!(
             (&v["batch"]["assignedCount"], &v["batch"]["passedCount"]),
             (&json!(2), &json!(1))
@@ -717,6 +964,6 @@ oracle = "stdout-equal"
             page.contains("batch: round 1, 2 assigned, 1 passed, 1 finalized"),
             "{page}"
         );
-        fs::remove_dir_all(c.repo.parent().unwrap()).unwrap();
+        drop_case(c);
     }
 }

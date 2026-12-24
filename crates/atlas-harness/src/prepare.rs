@@ -759,10 +759,12 @@ fn prepared_config(
     }
     let file = std::path::absolute(&opts.config)?;
     let dir = file.parent().context("missing config folder")?;
-    for path in [&mut cfg.cpp.cache_dir, &mut cfg.cpp.base_report]
-        .into_iter()
-        .flatten()
-    {
+    let paths = [
+        &mut cfg.cpp.cache_dir,
+        &mut cfg.cpp.base_report,
+        &mut cfg.rsi.coverage,
+    ];
+    for path in paths.into_iter().flatten() {
         *path = lex_norm(&dir.join(&*path));
     }
     Ok(cfg)
@@ -1064,6 +1066,7 @@ mod tests {
                 "version = 2\n[vcs]\nbaseline = 'prepared'\n[workspace]\nstate_root = '{}'\n\
                  source_subdir = 'product'\neditable = ['src']\n[cpp]\ncache_dir = 'cache'\n\
                  cdb_cmd = ['make-cdb']\npath_map = ['{}/product/gen={{gen_dir}}']\n\
+                 [rsi]\ncoverage = 'side/../cov.json'\n\
                  [output]\ndirectory = '{{state}}/out'\n[execution.stage.build]\nnetwork = true\n",
                 text(&tmp.join("state")),
                 text(&tmp.join("ws")),
@@ -1095,12 +1098,15 @@ mod tests {
             .to_string(),
         );
         opts.compile_commands = Some(cdb.clone());
-        opts.config_out = Some(tmp.join("prepared.toml"));
+        // in another folder than the configuration it is made from
+        let config_out = tmp.join("made/prepared.toml");
+        fs::create_dir(tmp.join("made"))?;
+        opts.config_out = Some(config_out.clone());
         opts.dry_run = true;
         let plan = run(&opts)?;
         assert_eq!((plan.files, plan.errors.len()), (3, 0));
         assert!(plan.render(PrepareFormat::Text)?.starts_with("plan "));
-        assert!(!tmp.join("out").exists() && !tmp.join("prepared.toml").exists());
+        assert!(!tmp.join("out").exists() && !config_out.exists());
 
         opts.dry_run = false;
         let report = run(&opts)?;
@@ -1125,8 +1131,9 @@ mod tests {
             );
         }
 
-        let made: ConfigV2 = toml::from_str(&fs::read_to_string(tmp.join("prepared.toml"))?)?;
+        let made: ConfigV2 = toml::from_str(&fs::read_to_string(&config_out)?)?;
         assert_eq!(made.vcs.baseline, Baseline::Prepared);
+        assert_eq!(made.rsi.coverage, Some(tmp.join("cov.json")));
         assert!(made.cpp.cdb_cmd.is_none());
         assert_eq!(made.cpp.cache_dir, Some(tmp.join("cache")));
         assert_eq!(

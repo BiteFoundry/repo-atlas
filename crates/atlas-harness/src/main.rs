@@ -266,8 +266,15 @@ impl Queue {
 }
 
 pub(crate) fn load_coverage(path: &Path) -> anyhow::Result<CoverageSidecar> {
-    let sidecar = CoverageSidecar::from_json(&read(path)?).map_err(anyhow::Error::msg);
-    sidecar.with_context(|| path.display().to_string())
+    Ok(load_coverage_with_digest(path)?.0)
+}
+
+/// The sidecar and the SHA-256 of the bytes it was read from.
+pub(crate) fn load_coverage_with_digest(path: &Path) -> anyhow::Result<(CoverageSidecar, String)> {
+    let text = read(path)?;
+    let sidecar = CoverageSidecar::from_json(&text).map_err(anyhow::Error::msg);
+    let sidecar = sidecar.with_context(|| path.display().to_string())?;
+    Ok((sidecar, workspace::sha(text.as_bytes())))
 }
 
 const DEFAULT_ATLAS_CMD: &str = "repo-atlas build .";

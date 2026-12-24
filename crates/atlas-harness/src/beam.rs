@@ -153,10 +153,15 @@ pub(crate) fn lex_norm(path: &Path) -> PathBuf {
     out
 }
 
+/// The build folder of an arm, next to that of the main worktree.
+pub(crate) fn arm_target(main: &Path, i: usize) -> PathBuf {
+    PathBuf::from(format!("{}-beam-{i}", main.display()))
+}
+
 fn arm<'a>(main: &'a Gate, wt: &'a Path, state: &'a Path, i: usize) -> Gate<'a> {
     let dir = main.target_dir.as_ref().map_or_else(
         || main.wt.parent().unwrap().join(format!("target-beam-{i}")),
-        |p| PathBuf::from(format!("{}-beam-{i}", p.display())),
+        |p| arm_target(p, i),
     );
     Gate {
         wt,
@@ -611,7 +616,11 @@ impl Batch {
             } else {
                 let id = self.assigned.iter().find(|id| id["beam"] == i).unwrap();
                 let cand = restore(base, main.wt, id)?;
-                let job = r.job(base, cand, e.attempts_used, "")?;
+                let mut job = r.job(base, cand, e.attempts_used, "")?;
+                if let Some(job) = &mut job {
+                    // its progress is still that of the arm
+                    job.id["beam"] = json!(i);
+                }
                 if git(main.wt, &["cherry-pick", "--no-commit", &p.sha]).is_err() {
                     Some(format!("cherry-pick conflict with beam {w}"))
                 } else if let Some(job) = job {
