@@ -31,7 +31,7 @@ const DIR_OPTS: [&str; 6] = [
     "-include",
 ];
 /// Other path options, given apart or attached; their path made absolute.
-const PATH_OPTS: [&str; 7] = [
+const PATH_OPTS: [&str; 8] = [
     "--sysroot",
     "-resource-dir",
     "-isysroot",
@@ -39,14 +39,16 @@ const PATH_OPTS: [&str; 7] = [
     "-working-directory",
     "-B",
     "-F",
+    "--gcc-toolchain",
 ];
-const PATH_ATTACHED: [&str; 10] = [
+const PATH_ATTACHED: [&str; 11] = [
     "--sysroot=",
     "-resource-dir=",
     "-fmodule-map-file=",
     "-fmodule-file=",
     "-fprebuilt-module-path=",
     "-working-directory=",
+    "--gcc-toolchain=",
     "-isysroot",
     "-ivfsoverlay",
     "-B",
@@ -337,21 +339,24 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
         })
     };
     let forwarded = |word: &str, next: &mut Forwarded| {
-        // clang reads a first `=` as the sysroot or as part of the name
-        let folder = |p: &str| match p {
+        // Clang expands leading `=` against sysroot for `-I` only (A41).
+        let folder = |p: &str, allow_sysroot_eq: bool| match p {
             "" => String::new(),
-            p if p.starts_with('=') => p.to_owned(),
+            p if allow_sysroot_eq && p.starts_with('=') => p.to_owned(),
             p => abs(p),
         };
         let file = |p: &str| macros_file(p).unwrap_or_else(|| p.to_owned());
         match std::mem::take(next) {
             Forwarded::Option => {}
             Forwarded::File => return file(word),
-            Forwarded::Path => return folder(word),
+            Forwarded::IncludeDir => return folder(word, true),
+            Forwarded::Path => return folder(word, false),
             Forwarded::Value => return word.to_owned(),
         }
         *next = if FORWARDED_FILE_OPTS.contains(&word) {
             Forwarded::File
+        } else if word == "-I" {
+            Forwarded::IncludeDir
         } else if DIR_OPTS.contains(&word)
             || PATH_OPTS.contains(&word)
             || FORWARDED_PATH_OPTS.contains(&word)
@@ -370,7 +375,7 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
             return format!("{flag}{eq}{}", file(p));
         }
         if let Some((flag, p)) = attached(word, &DIR_OPTS) {
-            return format!("{flag}{}", folder(p));
+            return format!("{flag}{}", folder(p, flag == "-I"));
         }
         attached_path(word).unwrap_or_else(|| word.to_owned())
     };
@@ -413,15 +418,40 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
             out.extend(it.next().map(|p| abs(p)));
             continue;
         }
+        // A42: direct `-include` resolves in `dir` first and otherwise via search directories,
+        // matching `-imacros` and forwarded `-include`.
+        if !f.starts_with("-include-pch")
+            && let Some(p) = f.strip_prefix("-include")
+        {
+            out.push("-include".into());
+            let p = Some(p).filter(|p| !p.is_empty());
+            let p = p.or_else(|| it.next().map(String::as_str));
+            out.extend(p.map(|p| macros_file(p).unwrap_or_else(|| p.to_owned())));
+            continue;
+        }
         if !f.starts_with("-include-pch")
             && let Some((flag, p)) = attached(f, &DIR_OPTS)
         {
-            out.extend([flag.to_owned(), abs(p)]);
+            // A41: preserve sysroot-relative `-I=...` syntax verbatim.
+            let val = if flag == "-I" && p.starts_with('=') {
+                p.to_owned()
+            } else {
+                abs(p)
+            };
+            out.extend([flag.to_owned(), val]);
             continue;
         }
         out.push(attached_path(f).unwrap_or_else(|| a.clone()));
         if TAKES_VALUE.contains(&f) {
             out.extend(it.next().cloned());
+        } else if f == "-I" {
+            out.extend(it.next().map(|p| {
+                if p.starts_with('=') {
+                    p.clone()
+                } else {
+                    abs(p)
+                }
+            }));
         } else if DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) {
             out.extend(it.next().map(|p| abs(p)));
         }
@@ -436,6 +466,8 @@ enum Forwarded {
     Option,
     /// a file looked for in the folder of the command, then in the search folders
     File,
+    /// `-I` search folder (supports `=` sysroot prefix)
+    IncludeDir,
     Path,
     /// no path
     Value,
@@ -778,163 +810,70 @@ pub(crate) fn probe_vfs_cxx_tail(clang: &Clang, sample: &Unit, scope: &Scope) ->
     )
 }
 
-/// Rewrites any search-directory or `-resource-dir` operand in `args` (direct or forwarded) that
-/// resolves to `env_cwd` (or whose `include/` subdir is `env_cwd`) to the VFS alias, and preserves
-/// `CPATH` / `C_INCLUDE_PATH` / `CPLUS_INCLUDE_PATH` ordering when one of their entries resolves
-/// to `env_cwd` while `CwdGuardVfs` hides shadowed CWD files (A14, A33).
-pub(crate) fn apply_cwd_alias(
+/// Maximum `..` parent-traversal depth across relative entries in header-search environment
+/// variables, plus one, so `EmptyWorkDir` keeps relative env paths inside its private empty root.
+pub(crate) fn relative_search_env_parent_depth(args: &[String]) -> usize {
+    let mut names: Vec<&str> = vec![
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH",
+    ];
+    if cfg!(windows) {
+        names.extend(["INCLUDE", "EXTERNAL_INCLUDE"]);
+        names.extend(args.iter().filter_map(|a| a.strip_prefix("/external:env:")));
+    }
+    let mut max_parents = 0usize;
+    for name in names {
+        let Some(list) = std::env::var_os(name).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        for entry in std::env::split_paths(&list) {
+            if entry.is_relative() {
+                let count = entry
+                    .components()
+                    .filter(|c| matches!(c, Component::ParentDir))
+                    .count();
+                max_parents = max_parents.max(count);
+            }
+        }
+    }
+    max_parents + 1
+}
+
+/// Replays header-search environment variables containing relative entries at their exact native
+/// Clang preprocessor search positions after `-working-directory <EmptyWorkDir>` isolates
+/// `<command line>` forced-header CWD lookups (A14, A33, A37).
+pub(crate) fn replay_relative_search_env(
     args: &mut Vec<String>,
     env_cwd: &Path,
-    alias: &Path,
-    alias_res_dir: &Path,
     c_mode: bool,
     symlinks_keep: bool,
 ) {
-    const SEARCH_FLAGS: [&str; 9] = [
-        "-iquote",
-        "-I",
-        "-isystem-after",
-        "-isystem",
-        "-idirafter",
-        "-internal-isystem",
-        "-internal-externc-isystem",
-        "-c-isystem",
-        "-cxx-isystem",
-    ];
-    let cwd_norm = crate::paths::normalize_path(env_cwd, symlinks_keep);
-    let alias_str = alias.to_string_lossy().into_owned();
-    let alias_res_str = alias_res_dir.to_string_lossy().into_owned();
-    let maybe_alias = |raw: &str| -> Option<String> {
-        if raw.is_empty() || raw == "-" || raw.starts_with('=') {
-            return None;
-        }
-        let abs = absolute_in(env_cwd, raw, symlinks_keep);
-        (crate::paths::normalize_path(Path::new(&abs), symlinks_keep) == cwd_norm)
-            .then(|| alias_str.clone())
-    };
-    let maybe_alias_res = |raw: &str| -> Option<String> {
-        if raw.is_empty() {
-            return None;
-        }
-        let abs = absolute_in(env_cwd, raw, symlinks_keep);
-        let inc = Path::new(&abs).join("include");
-        (crate::paths::normalize_path(&inc, symlinks_keep) == cwd_norm)
-            .then(|| alias_res_str.clone())
-    };
-    enum Expect {
-        None,
-        Dir,
-        Skip,
-    }
-    let rewrite_fwd = |word: &str, expect: &mut Expect| -> String {
-        match std::mem::replace(expect, Expect::None) {
-            Expect::Dir => return maybe_alias(word).unwrap_or_else(|| word.to_owned()),
-            Expect::Skip => return word.to_owned(),
-            Expect::None => {}
-        }
-        if SEARCH_FLAGS.contains(&word) {
-            *expect = Expect::Dir;
-            return word.to_owned();
-        }
-        if TAKES_VALUE.contains(&word)
-            || PATH_OPTS.contains(&word)
-            || FORWARDED_FILE_OPTS.contains(&word)
-            || FORWARDED_PATH_OPTS.contains(&word)
-        {
-            *expect = Expect::Skip;
-            return word.to_owned();
-        }
-        if let Some((flag, rest)) = attached(word, &SEARCH_FLAGS)
-            && let Some(rep) = maybe_alias(rest)
-        {
-            return format!("{flag}{rep}");
-        }
-        word.to_owned()
-    };
-    let (mut fe, mut pp) = (Expect::None, Expect::None);
-    let mut out = Vec::with_capacity(args.len() + 8);
-    let mut it = std::mem::take(args).into_iter();
-    while let Some(a) = it.next() {
-        let f = a.as_str();
-        match f {
-            "-Xclang" => {
-                out.push(a);
-                if let Some(w) = it.next() {
-                    out.push(rewrite_fwd(&w, &mut fe));
-                }
-            }
-            "-Xpreprocessor" => {
-                out.push(a);
-                if let Some(w) = it.next() {
-                    out.push(rewrite_fwd(&w, &mut pp));
-                }
-            }
-            _ if f.starts_with("-Wp,") => {
-                let words: Vec<String> = f["-Wp,".len()..]
-                    .split(',')
-                    .map(|w| rewrite_fwd(w, &mut pp))
-                    .collect();
-                if words.iter().any(|w| w.contains(',')) {
-                    out.extend(words.into_iter().flat_map(|w| ["-Xpreprocessor".into(), w]));
-                } else {
-                    out.push(format!("-Wp,{}", words.join(",")));
-                }
-            }
-            "-resource-dir" => {
-                out.push(a);
-                if let Some(d) = it.next() {
-                    out.push(maybe_alias_res(&d).unwrap_or(d));
-                }
-            }
-            _ if SEARCH_FLAGS.contains(&f) => {
-                out.push(a);
-                if let Some(d) = it.next() {
-                    out.push(maybe_alias(&d).unwrap_or(d));
-                }
-            }
-            _ if TAKES_VALUE.contains(&f) || DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) => {
-                out.push(a);
-                out.extend(it.next());
-            }
-            _ => {
-                if let Some(rest) = f.strip_prefix("-resource-dir=")
-                    && let Some(rep) = maybe_alias_res(rest)
-                {
-                    out.push(format!("-resource-dir={rep}"));
-                } else if let Some((flag, rest)) = attached(f, &SEARCH_FLAGS)
-                    && let Some(rep) = maybe_alias(rest)
-                {
-                    out.push(format!("{flag}{rep}"));
-                } else {
-                    out.push(a);
-                }
-            }
-        }
-    }
-    let env_entries = |name: &str| -> Option<Vec<String>> {
-        let val = std::env::var(name).ok().filter(|v| !v.is_empty())?;
-        let mut has_cwd = false;
+    let replay_entries = |name: &str| -> Option<Vec<String>> {
+        let val = std::env::var_os(name).filter(|v| !v.is_empty())?;
+        let mut has_rel = false;
         let mapped: Vec<String> = std::env::split_paths(&val)
             .map(|d| {
-                let s = d.to_string_lossy();
-                let abs = if s.is_empty() {
+                if d.as_os_str().is_empty() {
+                    has_rel = true;
                     env_cwd.to_string_lossy().into_owned()
+                } else if d.is_relative() {
+                    has_rel = true;
+                    absolute_in(env_cwd, &d.to_string_lossy(), symlinks_keep)
                 } else {
-                    absolute_in(env_cwd, &s, symlinks_keep)
-                };
-                if crate::paths::normalize_path(Path::new(&abs), symlinks_keep) == cwd_norm {
-                    has_cwd = true;
-                    alias_str.clone()
-                } else {
-                    abs
+                    d.to_string_lossy().into_owned()
                 }
             })
             .collect();
-        has_cwd.then_some(mapped)
+        has_rel.then_some(mapped)
     };
-    if let Some(cpath_dirs) = env_entries("CPATH") {
+    // `-Xpreprocessor -I` sits strictly after `-I` and earlier `-Wp,-I`, and strictly before
+    // `CPATH` and `-Xclang -I`.
+    if let Some(cpath_dirs) = replay_entries("CPATH") {
         for d in cpath_dirs {
-            out.extend([
+            args.extend([
                 "-Xpreprocessor".into(),
                 "-I".into(),
                 "-Xpreprocessor".into(),
@@ -942,24 +881,43 @@ pub(crate) fn apply_cwd_alias(
             ]);
         }
     }
-    // A14: `-Xclang -isystem` sits strictly after all earlier explicit `-isystem` / `-Xclang -isystem`
-    // flags and strictly BEFORE the process's competing `C_INCLUDE_PATH` / `CPLUS_INCLUDE_PATH`
-    // (staying active even under `-nostdinc`/`-nostdlibinc`/`-nostdinc++`), so `.:/other` keeps
-    // `env_cwd` ahead of `/other`.
-    let lang_var = if c_mode {
-        "C_INCLUDE_PATH"
+    // A14: `-Xpreprocessor -c-isystem` / `-cxx-isystem` sits strictly after `-isystem`,
+    // `-Xclang -isystem`, and earlier `-Wp,-c-isystem`/`-cxx-isystem`, and strictly before the
+    // process's competing `C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH` and `-Xclang -c-isystem`, while
+    // staying active under `-nostdinc`/`-nostdlibinc`/`-nostdinc++`.
+    let (lang_var, lang_flag) = if c_mode {
+        ("C_INCLUDE_PATH", "-c-isystem")
     } else {
-        "CPLUS_INCLUDE_PATH"
+        ("CPLUS_INCLUDE_PATH", "-cxx-isystem")
     };
-    if let Some(lang_dirs) = env_entries(lang_var) {
+    if let Some(lang_dirs) = replay_entries(lang_var) {
         for d in lang_dirs {
-            out.extend(["-Xclang".into(), "-isystem".into(), "-Xclang".into(), d]);
+            args.extend([
+                "-Xpreprocessor".into(),
+                lang_flag.into(),
+                "-Xpreprocessor".into(),
+                d,
+            ]);
         }
     }
-    *args = out;
+    #[cfg(windows)]
+    {
+        for name in ["INCLUDE", "EXTERNAL_INCLUDE"] {
+            if let Some(dirs) = replay_entries(name) {
+                for d in dirs {
+                    args.extend([
+                        "-Xclang".into(),
+                        "-internal-isystem".into(),
+                        "-Xclang".into(),
+                        d,
+                    ]);
+                }
+            }
+        }
+    }
 }
 
-pub(crate) fn probe_vfs_cxx_tail_with(
+fn probe_vfs_cxx_tail_with(
     index: &Index,
     sample: &Unit,
     base_args: &[String],
@@ -1192,12 +1150,26 @@ mod tests {
                 &["-imacrosconfig.h"],
                 vec!["-imacros".into(), at("config.h")],
             ),
-            // one that a search folder may have
+            // one that a search folder may have (A42: direct `-include` matches `-imacros`)
             (
                 &["-imacros", "other.h"],
                 vec!["-imacros".into(), "other.h".into()],
             ),
-            (&["-include", "foo.h"], vec!["-include".into(), at("foo.h")]),
+            (
+                &["-include", "config.h"],
+                vec!["-include".into(), at("config.h")],
+            ),
+            (
+                &["-includeconfig.h"],
+                vec!["-include".into(), at("config.h")],
+            ),
+            (
+                &["-include", "foo.h"],
+                vec!["-include".into(), "foo.h".into()],
+            ),
+            // A41: sysroot-relative `-I=...` stays unabsolutized
+            (&["-I=/custom"], vec!["-I".into(), "=/custom".into()]),
+            (&["-I", "=/custom"], vec!["-I".into(), "=/custom".into()]),
             (
                 &["-include-pch", "a.pch"],
                 vec!["-include-pch".into(), at("a.pch")],

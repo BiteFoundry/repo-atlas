@@ -1271,14 +1271,17 @@ impl Session<'_> {
         for a in &clang_args {
             put(&self.generic(a));
         }
-        // A25: pre-v0.9.0 entries omitted forwarded `-Xclang`/`-Xpreprocessor`/`-Wp,`
-        // `-include`/`-imacros` files from `meta.deps` and could read process-CWD shadows for
-        // relative forced includes; distinguish only affected commands so ordinary commands keep
-        // legacy AC28 cache keys untouched.
-        if crate::parse::has_forwarded_forced_include(&clang_args)
+        // A25/A43: version TU cache keys when search/shadow semantics differ from v0.8.0
+        // (forwarded/relative forced includes, `-resource-dir`, `--sysroot`, `-isysroot`,
+        // forwarded search flags, `-I=`, `-isystem-after`, deduplicated or implicit-overlapping
+        // search dirs), keeping ordinary v0.8.0 AC28 cache keys untouched.
+        let c_mode = crate::parse::is_c(&unit.file, &clang_args);
+        let search_dirs = crate::pch::search_dirs(&clang_args, &unit.dir, c_mode);
+        if search_dirs.uses_v2_search()
+            || crate::parse::has_forwarded_forced_include(&clang_args)
             || crate::parse::has_relative_forced_include(&clang_args)
         {
-            put("forwarded_forced_inc_v1");
+            put("search_shadow_v2");
         }
         // the header search environment clang reads besides its arguments
         for (name, value) in crate::pch::search_env(&unit.args) {
@@ -4058,6 +4061,26 @@ mod tests {
         // Forwarded `-Wp,-include,<abs>` cannot collide with a legacy pre-v0.9.0 cache entry.
         let actual = sess.key_for(&unit, true).expect("fwd key");
         assert_ne!(actual.hash, legacy_hash(&unit));
+        // A43: `-resource-dir` with direct absolute `-include` also gets a distinct key so legacy
+        // v0.8.0 entries that omitted resource-dir shadow tracking cannot cause stale hits.
+        let res_unit = Unit {
+            file: plain.file.clone(),
+            dir: dir.clone(),
+            args: vec![
+                "cc".into(),
+                "-include".into(),
+                hdr.to_string_lossy().into_owned(),
+                "-resource-dir".into(),
+                dir.join("sdk").to_string_lossy().into_owned(),
+                "-idirafter".into(),
+                dir.join("fallback").to_string_lossy().into_owned(),
+                "-c".into(),
+                "a.c".into(),
+            ],
+            outputs: Vec::new(),
+        };
+        let res_key = sess.key_for(&res_unit, true).expect("res key");
+        assert_ne!(res_key.hash, legacy_hash(&res_unit));
         std::fs::remove_dir_all(&dir).expect("rm");
     }
 }

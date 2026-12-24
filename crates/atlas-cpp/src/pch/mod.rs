@@ -438,8 +438,21 @@ pub(crate) struct SearchDirs {
     quote: usize,
     /// where the `-I` and `CPATH` folders after those end
     user: usize,
-    /// where `-isystem-after`/`-idirafter` begin (host default system dirs sit here)
-    after: usize,
+    /// index in `all` where `-resource-dir/include` sits (or would sit); implicit host dirs that
+    /// precede resource headers (Darwin `/usr/local/include`, Musl `/usr/...`) belong here
+    res_pos: usize,
+    /// index in `all` where driver-generated system includes end (strictly before `-Xclang`
+    /// internal system dirs and `-idirafter`); implicit host dirs that follow resource headers
+    /// (Linux glibc `/usr/...`, Darwin `/usr/include`) belong here
+    implicit_sys_pos: usize,
+    /// implicit host system directories before `-resource-dir/include` (when no explicit driver
+    /// sysroot was passed and `-nostdinc`/`-nostdlibinc` is absent)
+    implicit_before_res: Vec<PathBuf>,
+    /// implicit host system directories after `-resource-dir/include`
+    implicit_after_res: Vec<PathBuf>,
+    /// true when v0.9.0 search/shadow semantics differ from v0.8.0 (used to version affected TU
+    /// cache keys and persistent PCH groups without invalidating ordinary v0.8.0 caches; A43)
+    uses_v2_search: bool,
 }
 
 pub(crate) fn search_dirs(args: &[String], cwd: &Path, c_mode: bool) -> SearchDirs {
@@ -457,6 +470,183 @@ fn search_dirs_with(
     search_dirs_in(args, cwd, cwd, c_mode, get)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AbiOverride {
+    M32,
+    M64,
+    Mx32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolchainKind {
+    LinuxGlibc,
+    LinuxMusl,
+    LinuxAndroid,
+    Darwin,
+    FreeBsd,
+    WasmWasi,
+    WasmBare,
+    Other,
+}
+
+fn classify_target(
+    triple: Option<&str>,
+    abi: Option<AbiOverride>,
+) -> (ToolchainKind, Option<&'static str>) {
+    let raw_arch = match triple {
+        Some(t) => t.split('-').next().unwrap_or_default(),
+        None => std::env::consts::ARCH,
+    };
+    let eff_arch = match (raw_arch, abi) {
+        ("x86_64" | "amd64", Some(AbiOverride::M32)) => "i386",
+        ("i386" | "i486" | "i586" | "i686" | "x86", Some(AbiOverride::M64)) => "x86_64",
+        ("powerpc64", Some(AbiOverride::M32)) => "powerpc",
+        ("powerpc64le", Some(AbiOverride::M32)) => "powerpcle",
+        ("riscv64", Some(AbiOverride::M32)) => "riscv32",
+        ("sparc64", Some(AbiOverride::M32)) => "sparc",
+        ("mips64el", Some(AbiOverride::M32)) => "mipsel",
+        ("mips64", Some(AbiOverride::M32)) => "mips",
+        (a, _) => a,
+    };
+    let has = |pred: fn(&str) -> bool| triple.is_some_and(|t| t.split('-').any(pred));
+    let kind = if has(|p| {
+        p == "apple"
+            || p.starts_with("darwin")
+            || p.starts_with("macosx")
+            || p.starts_with("macos")
+            || p.starts_with("ios")
+            || p.starts_with("tvos")
+            || p.starts_with("watchos")
+            || p.starts_with("xros")
+            || p.starts_with("visionos")
+    }) || (triple.is_none() && cfg!(target_os = "macos"))
+    {
+        ToolchainKind::Darwin
+    } else if has(|p| p == "linux") || (triple.is_none() && cfg!(target_os = "linux")) {
+        if has(|p| p.starts_with("android")) {
+            ToolchainKind::LinuxAndroid
+        } else if has(|p| p.starts_with("musl")) {
+            ToolchainKind::LinuxMusl
+        } else {
+            ToolchainKind::LinuxGlibc
+        }
+    } else if has(|p| p.starts_with("freebsd")) || (triple.is_none() && cfg!(target_os = "freebsd"))
+    {
+        ToolchainKind::FreeBsd
+    } else if matches!(eff_arch, "wasm32" | "wasm64") {
+        if has(|p| p.starts_with("wasi")) {
+            ToolchainKind::WasmWasi
+        } else {
+            ToolchainKind::WasmBare
+        }
+    } else {
+        ToolchainKind::Other
+    };
+    let multiarch = match kind {
+        ToolchainKind::LinuxGlibc | ToolchainKind::LinuxMusl => {
+            let is_x32 = abi == Some(AbiOverride::Mx32) || has(|p| p.ends_with("x32"));
+            let has_hf = has(|p| p.ends_with("hf"));
+            let has_eabi = has(|p| p.contains("eabi"));
+            match eff_arch {
+                "aarch64" | "arm64" => Some("aarch64-linux-gnu"),
+                "x86_64" | "amd64" if is_x32 => Some("x86_64-linux-gnux32"),
+                "x86_64" | "amd64" => Some("x86_64-linux-gnu"),
+                "i386" | "i486" | "i586" | "i686" | "x86" => Some("i386-linux-gnu"),
+                a if a.starts_with("arm") || a.starts_with("thumb") => {
+                    if has_hf || (triple.is_none() && !has_eabi) {
+                        Some("arm-linux-gnueabihf")
+                    } else {
+                        Some("arm-linux-gnueabi")
+                    }
+                }
+                "riscv64" => Some("riscv64-linux-gnu"),
+                "riscv32" => Some("riscv32-linux-gnu"),
+                "powerpc64le" => Some("powerpc64le-linux-gnu"),
+                "powerpc64" => Some("powerpc64-linux-gnu"),
+                "powerpc" => Some("powerpc-linux-gnu"),
+                "powerpcle" => Some("powerpcle-linux-gnu"),
+                "s390x" => Some("s390x-linux-gnu"),
+                "loongarch64" => Some("loongarch64-linux-gnu"),
+                "mips64el" => Some("mips64el-linux-gnuabi64"),
+                "mipsel" => Some("mipsel-linux-gnu"),
+                "mips" => Some("mips-linux-gnu"),
+                "sparc64" => Some("sparc64-linux-gnu"),
+                "sparc" => Some("sparc-linux-gnu"),
+                _ => None,
+            }
+        }
+        ToolchainKind::WasmWasi => Some(if eff_arch == "wasm64" {
+            "wasm64-wasi"
+        } else {
+            "wasm32-wasi"
+        }),
+        _ => None,
+    };
+    (kind, multiarch)
+}
+
+/// Returns `(before_resource_dir, after_resource_dir)` system directories under `sr` matching
+/// Clang 18's target toolchain ordering (A34, A44).
+fn sysroot_system_dirs(
+    kind: ToolchainKind,
+    multiarch: Option<&str>,
+    sr: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    match kind {
+        ToolchainKind::LinuxGlibc => {
+            let mut after = vec![sr.join("usr").join("local").join("include")];
+            let usr_inc = sr.join("usr").join("include");
+            if let Some(ma) = multiarch {
+                after.push(usr_inc.join(ma));
+            }
+            after.push(sr.join("include"));
+            after.push(usr_inc);
+            (Vec::new(), after)
+        }
+        ToolchainKind::LinuxMusl => {
+            // Clang `Linux::AddClangSystemIncludeArgs` places resource-dir/include AFTER usr/include
+            // on musl targets so musl's own stddef/stdarg/limits supersede Clang builtins (A44).
+            let mut before = vec![sr.join("usr").join("local").join("include")];
+            let usr_inc = sr.join("usr").join("include");
+            if let Some(ma) = multiarch {
+                before.push(usr_inc.join(ma));
+            }
+            before.push(sr.join("include"));
+            before.push(usr_inc);
+            (before, Vec::new())
+        }
+        ToolchainKind::LinuxAndroid => (
+            Vec::new(),
+            vec![
+                sr.join("usr").join("local").join("include"),
+                sr.join("include"),
+                sr.join("usr").join("include"),
+            ],
+        ),
+        ToolchainKind::Darwin => (
+            vec![sr.join("usr").join("local").join("include")],
+            vec![sr.join("usr").join("include")],
+        ),
+        ToolchainKind::FreeBsd => (Vec::new(), vec![sr.join("usr").join("include")]),
+        ToolchainKind::WasmWasi => {
+            let inc = sr.join("include");
+            let mut after = Vec::new();
+            if let Some(ma) = multiarch {
+                after.push(inc.join(ma));
+            }
+            after.push(inc);
+            (Vec::new(), after)
+        }
+        ToolchainKind::WasmBare => (Vec::new(), vec![sr.join("include")]),
+        ToolchainKind::Other => (Vec::new(), Vec::new()),
+    }
+}
+
+enum RawInc {
+    Path(PathBuf),
+    SysrootRel(String),
+}
+
 fn search_dirs_in(
     args: &[String],
     cwd: &Path,
@@ -468,7 +658,6 @@ fn search_dirs_in(
         "-D",
         "-U",
         "-x",
-        "-target",
         "-arch",
         "-include",
         "-imacros",
@@ -477,6 +666,7 @@ fn search_dirs_in(
         "-mllvm",
         "-Xassembler",
         "-Xlinker",
+        "-working-directory",
     ];
     const FWD_SKIP: [&str; 8] = [
         "-D",
@@ -502,17 +692,16 @@ fn search_dirs_in(
     let mut iquote = Vec::new();
     let mut iquote_pp = Vec::new();
     let mut iquote_fe = Vec::new();
-    let mut inc = Vec::new();
-    let mut inc_pp = Vec::new();
-    let mut inc_fe = Vec::new();
+    let mut inc: Vec<RawInc> = Vec::new();
+    let mut inc_pp: Vec<RawInc> = Vec::new();
+    let mut inc_fe: Vec<RawInc> = Vec::new();
     let mut isys = Vec::new();
     let mut isys_pp = Vec::new();
     let mut isys_fe = Vec::new();
-    let mut lang_fwd = Vec::new();
-    let mut internal_isys = Vec::new();
-    let mut sysafter = Vec::new();
-    let mut sysafter_pp = Vec::new();
-    let mut sysafter_fe = Vec::new();
+    let mut lang_pp = Vec::new();
+    let mut lang_fe = Vec::new();
+    let mut internal_pp = Vec::new();
+    let mut internal_fe = Vec::new();
     let mut after = Vec::new();
     let mut after_pp = Vec::new();
     let mut after_fe = Vec::new();
@@ -520,8 +709,11 @@ fn search_dirs_in(
     let mut sysroot: Option<PathBuf> = None;
     let mut isysroot: Option<PathBuf> = None;
     let mut target_triple: Option<String> = None;
+    let mut abi_override: Option<AbiOverride> = None;
     let mut no_std_inc = false;
     let mut no_builtin_inc = false;
+    let mut uses_v2_search = false;
+    let mut fwd_uses_v2 = false;
 
     enum Pending {
         None,
@@ -532,36 +724,51 @@ fn search_dirs_in(
     let push_fwd = |flag: &str,
                     raw: &str,
                     is_fe: bool,
+                    uses_v2: &mut bool,
                     iquote_pp: &mut Vec<PathBuf>,
                     iquote_fe: &mut Vec<PathBuf>,
-                    inc_pp: &mut Vec<PathBuf>,
-                    inc_fe: &mut Vec<PathBuf>,
+                    inc_pp: &mut Vec<RawInc>,
+                    inc_fe: &mut Vec<RawInc>,
                     isys_pp: &mut Vec<PathBuf>,
                     isys_fe: &mut Vec<PathBuf>,
-                    lang_fwd: &mut Vec<PathBuf>,
-                    internal_isys: &mut Vec<PathBuf>,
-                    sysafter_pp: &mut Vec<PathBuf>,
-                    sysafter_fe: &mut Vec<PathBuf>,
+                    lang_pp: &mut Vec<PathBuf>,
+                    lang_fe: &mut Vec<PathBuf>,
+                    internal_pp: &mut Vec<PathBuf>,
+                    internal_fe: &mut Vec<PathBuf>,
                     after_pp: &mut Vec<PathBuf>,
                     after_fe: &mut Vec<PathBuf>| {
-        if raw.is_empty() || raw == "-" || raw.starts_with('=') {
+        if raw.is_empty() || raw == "-" {
+            return;
+        }
+        *uses_v2 = true;
+        if flag == "-I" {
+            let entry = if let Some(rest) = raw.strip_prefix('=') {
+                RawInc::SysrootRel(rest.to_owned())
+            } else {
+                RawInc::Path(cwd.join(raw))
+            };
+            if is_fe {
+                inc_fe.push(entry);
+            } else {
+                inc_pp.push(entry);
+            }
             return;
         }
         let p = cwd.join(raw);
         match flag {
             "-iquote" if is_fe => iquote_fe.push(p),
             "-iquote" => iquote_pp.push(p),
-            "-I" if is_fe => inc_fe.push(p),
-            "-I" => inc_pp.push(p),
             "-isystem" if is_fe => isys_fe.push(p),
             "-isystem" => isys_pp.push(p),
-            "-c-isystem" if c_mode => lang_fwd.push(p),
-            "-cxx-isystem" if !c_mode => lang_fwd.push(p),
-            "-internal-isystem" | "-internal-externc-isystem" => internal_isys.push(p),
-            "-isystem-after" if is_fe => sysafter_fe.push(p),
-            "-isystem-after" => sysafter_pp.push(p),
+            "-c-isystem" if c_mode && is_fe => lang_fe.push(p),
+            "-c-isystem" if c_mode => lang_pp.push(p),
+            "-cxx-isystem" if !c_mode && is_fe => lang_fe.push(p),
+            "-cxx-isystem" if !c_mode => lang_pp.push(p),
+            "-internal-isystem" | "-internal-externc-isystem" if is_fe => internal_fe.push(p),
+            "-internal-isystem" | "-internal-externc-isystem" => internal_pp.push(p),
             "-idirafter" if is_fe => after_fe.push(p),
             "-idirafter" => after_pp.push(p),
+            // `-isystem-after` is rejected in cc1 and ignored in Clang C/C++ driver mode (A39).
             _ => {}
         }
     };
@@ -574,16 +781,17 @@ fn search_dirs_in(
                     flag,
                     word,
                     is_fe,
+                    &mut fwd_uses_v2,
                     &mut iquote_pp,
                     &mut iquote_fe,
                     &mut inc_pp,
                     &mut inc_fe,
                     &mut isys_pp,
                     &mut isys_fe,
-                    &mut lang_fwd,
-                    &mut internal_isys,
-                    &mut sysafter_pp,
-                    &mut sysafter_fe,
+                    &mut lang_pp,
+                    &mut lang_fe,
+                    &mut internal_pp,
+                    &mut internal_fe,
                     &mut after_pp,
                     &mut after_fe,
                 );
@@ -608,16 +816,17 @@ fn search_dirs_in(
                     flag,
                     rest,
                     is_fe,
+                    &mut fwd_uses_v2,
                     &mut iquote_pp,
                     &mut iquote_fe,
                     &mut inc_pp,
                     &mut inc_fe,
                     &mut isys_pp,
                     &mut isys_fe,
-                    &mut lang_fwd,
-                    &mut internal_isys,
-                    &mut sysafter_pp,
-                    &mut sysafter_fe,
+                    &mut lang_pp,
+                    &mut lang_fe,
+                    &mut internal_pp,
+                    &mut internal_fe,
                     &mut after_pp,
                     &mut after_fe,
                 );
@@ -651,6 +860,9 @@ fn search_dirs_in(
             }
             "-nostdlibinc" => no_std_inc = true,
             "-nobuiltininc" => no_builtin_inc = true,
+            "-m32" => abi_override = Some(AbiOverride::M32),
+            "-m64" => abi_override = Some(AbiOverride::M64),
+            "-mx32" => abi_override = Some(AbiOverride::Mx32),
             "-target" => {
                 if let Some(t) = it.next()
                     && !t.is_empty()
@@ -663,6 +875,7 @@ fn search_dirs_in(
                     && !d.is_empty()
                 {
                     resource_dir = Some(cwd.join(d));
+                    uses_v2_search = true;
                 }
             }
             "--sysroot" => {
@@ -670,6 +883,7 @@ fn search_dirs_in(
                     && !d.is_empty()
                 {
                     sysroot = Some(cwd.join(d));
+                    uses_v2_search = true;
                 }
             }
             "-isysroot" => {
@@ -677,7 +891,17 @@ fn search_dirs_in(
                     && !d.is_empty()
                 {
                     isysroot = Some(cwd.join(d));
+                    uses_v2_search = true;
                 }
+            }
+            // A39: `-isystem-after` is ignored by Clang in C/C++ driver mode; consume its value
+            // without adding an active search dir or letting it deduplicate `-I`.
+            "-isystem-after" => {
+                let _ = it.next();
+                uses_v2_search = true;
+            }
+            _ if f.starts_with("-isystem-after") => {
+                uses_v2_search = true;
             }
             _ if DIRECT_SKIP.contains(&f) => {
                 let _ = it.next();
@@ -687,26 +911,37 @@ fn search_dirs_in(
                     target_triple = Some(t.to_ascii_lowercase());
                 } else if let Some(d) = f.strip_prefix("-resource-dir=").filter(|d| !d.is_empty()) {
                     resource_dir = Some(cwd.join(d));
+                    uses_v2_search = true;
                 } else if let Some(d) = f.strip_prefix("--sysroot=").filter(|d| !d.is_empty()) {
                     sysroot = Some(cwd.join(d));
+                    uses_v2_search = true;
                 } else if let Some(d) = f.strip_prefix("-isysroot").filter(|d| !d.is_empty()) {
                     isysroot = Some(cwd.join(d));
+                    uses_v2_search = true;
                 } else {
-                    for flag in SEARCH {
+                    for flag in ["-iquote", "-I", "-isystem", "-idirafter"] {
                         if let Some(val) = option_value(f, flag) {
                             let dir = if val.is_empty() {
                                 it.next().map(String::as_str)
                             } else {
                                 Some(val)
                             };
-                            if let Some(d) = dir {
-                                let p = cwd.join(d);
+                            if let Some(d) = dir
+                                && !d.is_empty()
+                                && d != "-"
+                            {
                                 match flag {
-                                    "-iquote" => iquote.push(p),
-                                    "-I" => inc.push(p),
-                                    "-isystem" => isys.push(p),
-                                    "-isystem-after" => sysafter.push(p),
-                                    "-idirafter" => after.push(p),
+                                    "-iquote" => iquote.push(cwd.join(d)),
+                                    "-I" => {
+                                        if let Some(rest) = d.strip_prefix('=') {
+                                            inc.push(RawInc::SysrootRel(rest.to_owned()));
+                                            uses_v2_search = true;
+                                        } else {
+                                            inc.push(RawInc::Path(cwd.join(d)));
+                                        }
+                                    }
+                                    "-isystem" => isys.push(cwd.join(d)),
+                                    "-idirafter" => after.push(cwd.join(d)),
                                     _ => {}
                                 }
                             }
@@ -717,107 +952,154 @@ fn search_dirs_in(
             }
         }
     }
-    let mut system_before_after = Vec::new();
-    system_before_after.extend(isys);
-    system_before_after.extend(isys_pp);
-    system_before_after.extend(isys_fe);
+
+    drop(observe_fwd);
+    uses_v2_search |= fwd_uses_v2;
+    let (kind, multiarch) = classify_target(target_triple.as_deref(), abi_override);
+    // A34: Linux uses `--sysroot` exclusively for default system directories (`-isysroot` alone
+    // does not redirect Linux system headers); Darwin uses `-isysroot` over `--sysroot`.
+    let driver_sysroot = match kind {
+        ToolchainKind::Darwin => isysroot.as_deref().or(sysroot.as_deref()),
+        _ => sysroot.as_deref(),
+    };
+    // A41: `-I=...` expands against Clang's effective frontend sysroot (`-isysroot` else `--sysroot`)
+    // on both Linux and Darwin.
+    let frontend_sysroot = isysroot.as_deref().or(sysroot.as_deref());
+    let expand_inc = |raws: Vec<RawInc>, out: &mut Vec<PathBuf>| {
+        for r in raws {
+            match r {
+                RawInc::Path(p) => out.push(p),
+                RawInc::SysrootRel(rest) => {
+                    if let Some(sr) = frontend_sysroot {
+                        out.push(sr.join(rest.trim_start_matches(['/', '\\'])));
+                    }
+                }
+            }
+        }
+    };
+
+    // Driver-generated system dirs (explicit sysroot vs implicit `/` host sysroot).
+    let (explicit_before_res, explicit_after_res, implicit_before_res, implicit_after_res) =
+        if no_std_inc {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        } else if let Some(sr) = driver_sysroot {
+            let (b, a) = sysroot_system_dirs(kind, multiarch, sr);
+            (b, a, Vec::new(), Vec::new())
+        } else if matches!(
+            kind,
+            ToolchainKind::LinuxGlibc
+                | ToolchainKind::LinuxMusl
+                | ToolchainKind::LinuxAndroid
+                | ToolchainKind::Darwin
+                | ToolchainKind::FreeBsd
+        ) {
+            let (b, a) = sysroot_system_dirs(kind, multiarch, Path::new("/"));
+            (Vec::new(), Vec::new(), b, a)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
+    // Exact Clang 18 System + After channel order (A35, A44):
+    // isys -> isys_pp -> isys_fe -> lang_pp -> C*_INCLUDE_PATH -> lang_fe -> internal_pp
+    // -> explicit_before_res -> [res_pos] -> resource-dir/include -> explicit_after_res
+    // -> [implicit_sys_pos] -> internal_fe -> after -> after_pp -> after_fe.
+    let mut sys_seen = std::collections::HashSet::new();
+    let mut system_dedup = Vec::new();
+    let mut push_sys = |dirs: Vec<PathBuf>, out: &mut Vec<PathBuf>, uses_v2: &mut bool| {
+        for d in dirs {
+            let key = crate::paths::normalize_path(&d, false);
+            if sys_seen.insert(key) {
+                out.push(d);
+            } else {
+                *uses_v2 = true;
+            }
+        }
+    };
+    push_sys(isys, &mut system_dedup, &mut uses_v2_search);
+    push_sys(isys_pp, &mut system_dedup, &mut uses_v2_search);
+    push_sys(isys_fe, &mut system_dedup, &mut uses_v2_search);
+    push_sys(lang_pp, &mut system_dedup, &mut uses_v2_search);
     let lang_env = if c_mode {
         get("C_INCLUDE_PATH")
     } else {
         get("CPLUS_INCLUDE_PATH")
     };
     if let Some(list) = lang_env.filter(|l| !l.is_empty()) {
-        system_before_after.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
+        let env_dirs: Vec<PathBuf> = std::env::split_paths(&list)
+            .map(|d| env_cwd.join(d))
+            .collect();
+        push_sys(env_dirs, &mut system_dedup, &mut uses_v2_search);
     }
-    system_before_after.extend(lang_fwd);
+    push_sys(lang_fe, &mut system_dedup, &mut uses_v2_search);
+    push_sys(internal_pp, &mut system_dedup, &mut uses_v2_search);
+    push_sys(explicit_before_res, &mut system_dedup, &mut uses_v2_search);
+    let res_rel = system_dedup.len();
     if !no_builtin_inc && let Some(res) = resource_dir {
-        system_before_after.push(res.join("include"));
+        push_sys(
+            vec![res.join("include")],
+            &mut system_dedup,
+            &mut uses_v2_search,
+        );
     }
-    system_before_after.extend(internal_isys);
-    // A34: Linux uses `--sysroot` (while Darwin/macOS uses `-isysroot`), and multiarch subdirs
-    // follow the effective target triple (or host Linux arch) even before the dir exists on disk.
-    let darwin_target = target_triple
-        .as_deref()
-        .map_or(cfg!(target_os = "macos"), |t| {
-            t.split('-')
-                .any(|p| p.starts_with("darwin") || p == "macos")
-        });
-    let linux_multiarch: Option<&str> = match target_triple.as_deref() {
-        Some(t) if t.split('-').any(|p| p == "linux") => {
-            let arch = t.split('-').next().unwrap_or_default();
-            match arch {
-                "aarch64" | "arm64" => Some("aarch64-linux-gnu"),
-                "x86_64" | "amd64" => Some("x86_64-linux-gnu"),
-                "arm" | "armv7" | "armv7l" => Some("arm-linux-gnueabihf"),
-                "riscv64" => Some("riscv64-linux-gnu"),
-                "i386" | "i686" => Some("i386-linux-gnu"),
-                _ => None,
-            }
-        }
-        Some(_) => None,
-        None if cfg!(target_os = "linux") => match std::env::consts::ARCH {
-            "aarch64" => Some("aarch64-linux-gnu"),
-            "x86_64" => Some("x86_64-linux-gnu"),
-            "arm" => Some("arm-linux-gnueabihf"),
-            "riscv64" => Some("riscv64-linux-gnu"),
-            "x86" => Some("i386-linux-gnu"),
-            _ => None,
-        },
-        None => None,
-    };
-    let active_sysroot = if darwin_target {
-        isysroot.or(sysroot)
-    } else {
-        sysroot.or(isysroot)
-    };
-    if !no_std_inc && let Some(sr) = active_sysroot {
-        system_before_after.push(sr.join("usr").join("local").join("include"));
-        let usr_inc = sr.join("usr").join("include");
-        if let Some(ma) = linux_multiarch {
-            system_before_after.push(usr_inc.join(ma));
-        }
-        system_before_after.push(usr_inc);
+    push_sys(explicit_after_res, &mut system_dedup, &mut uses_v2_search);
+    let implicit_sys_rel = system_dedup.len();
+    push_sys(internal_fe, &mut system_dedup, &mut uses_v2_search);
+
+    let mut after_dedup = Vec::new();
+    push_sys(after, &mut after_dedup, &mut uses_v2_search);
+    push_sys(after_pp, &mut after_dedup, &mut uses_v2_search);
+    push_sys(after_fe, &mut after_dedup, &mut uses_v2_search);
+
+    // Match Clang's `InitHeaderSearch::RemoveDuplicates` (A36, A39):
+    // - Quoted dirs are deduplicated within Quoted (keep first), never removed by Angled/System.
+    // - System + After are deduplicated together (keep first) above.
+    // - Angled dirs are deduplicated within Angled (keep first) AND removed if they appear in
+    //   any active System, After, or implicit host system directory (e.g. `-I/usr/include`).
+    let mut system_keys = sys_seen;
+    for d in implicit_before_res.iter().chain(&implicit_after_res) {
+        system_keys.insert(crate::paths::normalize_path(d, false));
     }
-    let mut after_all = Vec::new();
-    after_all.extend(sysafter);
-    after_all.extend(sysafter_pp);
-    after_all.extend(sysafter_fe);
-    after_all.extend(after);
-    after_all.extend(after_pp);
-    after_all.extend(after_fe);
-    // Match Clang's `InitHeaderSearch::RemoveDuplicates`: angled dirs duplicated in a system tier
-    // are removed from the angled tier so shadow ordering matches Clang's effective precedence.
-    let system_keys: std::collections::HashSet<PathBuf> = system_before_after
-        .iter()
-        .chain(&after_all)
-        .map(|d| crate::paths::normalize_path(d, false))
-        .collect();
     let mut all = Vec::new();
-    all.extend(iquote);
-    all.extend(iquote_pp);
-    all.extend(iquote_fe);
+    let mut quoted_seen = std::collections::HashSet::new();
+    for d in iquote.into_iter().chain(iquote_pp).chain(iquote_fe) {
+        let key = crate::paths::normalize_path(&d, false);
+        if quoted_seen.insert(key) {
+            all.push(d);
+        } else {
+            uses_v2_search = true;
+        }
+    }
     let quote = all.len();
     let mut angled = Vec::new();
-    angled.extend(inc);
-    angled.extend(inc_pp);
+    expand_inc(inc, &mut angled);
+    expand_inc(inc_pp, &mut angled);
     if let Some(list) = get("CPATH").filter(|l| !l.is_empty()) {
         angled.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
     }
-    angled.extend(inc_fe);
+    expand_inc(inc_fe, &mut angled);
+    let mut angled_seen = std::collections::HashSet::new();
     for d in angled {
-        if !system_keys.contains(&crate::paths::normalize_path(&d, false)) {
+        let key = crate::paths::normalize_path(&d, false);
+        if system_keys.contains(&key) || !angled_seen.insert(key) {
+            uses_v2_search = true;
+        } else {
             all.push(d);
         }
     }
     let user = all.len();
-    all.extend(system_before_after);
-    let after_idx = all.len();
-    all.extend(after_all);
+    let res_pos = user + res_rel;
+    let implicit_sys_pos = user + implicit_sys_rel;
+    all.extend(system_dedup);
+    all.extend(after_dedup);
     SearchDirs {
         all,
         quote,
         user,
-        after: after_idx,
+        res_pos,
+        implicit_sys_pos,
+        implicit_before_res,
+        implicit_after_res,
+        uses_v2_search,
     }
 }
 
@@ -838,12 +1120,30 @@ fn has_relative_env_path(c_mode: bool) -> bool {
 /// Result of scanning one file for shadowing header paths.
 pub(crate) struct FileShadows {
     pub(crate) paths: Vec<PathBuf>,
-    /// True when the file contains a non-literal `#include` (e.g. `#include F`).
+    /// True when the file contains a non-literal `#include` or `#include_next` (e.g. `#include F`).
     pub(crate) has_computed_include: bool,
 }
 
+fn include_next_literal(line: &str) -> Option<(bool, String)> {
+    let rest = prefix::directive(line)?.strip_prefix("include_next")?;
+    let arg = match rest.as_bytes().first() {
+        Some(b' ' | b'\t' | b'"' | b'<') => rest.trim_ascii_start(),
+        _ => return None,
+    };
+    let quoted = arg.starts_with('"');
+    let close = if quoted { '"' } else { '>' };
+    (arg.starts_with(['"', '<']) && arg[1..].find(close)? + 2 == arg.len())
+        .then(|| (quoted, arg.to_owned()))
+}
+
 fn is_computed_include(line: &str) -> bool {
-    let Some(rest) = prefix::directive(line).and_then(|d| d.strip_prefix("include")) else {
+    let Some(dir) = prefix::directive(line) else {
+        return false;
+    };
+    let Some(rest) = dir
+        .strip_prefix("include_next")
+        .or_else(|| dir.strip_prefix("include"))
+    else {
         return false;
     };
     let rest = match rest.as_bytes().first() {
@@ -853,9 +1153,50 @@ fn is_computed_include(line: &str) -> bool {
     !rest.is_empty() && !rest.starts_with(['"', '<'])
 }
 
+/// Extracts `(is_next, quoted, literal)` tuples from `__has_include(...)` and
+/// `__has_include_next(...)` expressions in a preprocessor directive line (A40).
+fn has_include_literals(line: &str) -> Vec<(bool, bool, String)> {
+    let Some(dir) = prefix::directive(line) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut s = dir;
+    while let Some(pos) = s.find("__has_include") {
+        let after_prefix = &s[pos + "__has_include".len()..];
+        let (is_next, rest) = if let Some(r) = after_prefix.strip_prefix("_next") {
+            (true, r)
+        } else {
+            (false, after_prefix)
+        };
+        let rest = rest.trim_ascii_start();
+        if let Some(inner) = rest.strip_prefix('(') {
+            let inner = inner.trim_ascii_start();
+            let quoted = inner.starts_with('"');
+            if inner.starts_with(['"', '<']) {
+                let close = if quoted { '"' } else { '>' };
+                if let Some(end) = inner[1..].find(close) {
+                    let lit = &inner[..end + 2];
+                    let tail = inner[end + 2..].trim_ascii_start();
+                    if let Some(after_close) = tail.strip_prefix(')') {
+                        out.push((is_next, quoted, lit.to_owned()));
+                        s = after_close;
+                        continue;
+                    }
+                }
+            }
+        }
+        s = after_prefix;
+    }
+    out
+}
+
 impl SearchDirs {
     pub(crate) fn all(&self) -> &[PathBuf] {
         &self.all
+    }
+
+    pub(crate) fn uses_v2_search(&self) -> bool {
+        self.uses_v2_search
     }
 
     /// The folders an include spelled `lit` searches from a file in no project folder (a PCH's).
@@ -876,6 +1217,98 @@ impl SearchDirs {
             .map(|d| d.join(&lit[1..lit.len() - 1]))
     }
 
+    /// Walks `self.all[start..]` interleaved with implicit host system directories at `res_pos`
+    /// and `implicit_sys_pos`, collecting missing `dir/rel` shadow candidates until the first
+    /// directory that actually supplies `rel`.
+    fn collect_missing_from(&self, start: usize, rel: &str, scope: &Scope, out: &mut Vec<PathBuf>) {
+        if start < self.res_pos {
+            for dir in &self.all[start..self.res_pos] {
+                let p = dir.join(rel);
+                if scope.exists(&p) {
+                    return;
+                }
+                out.push(p);
+            }
+        }
+        if start <= self.res_pos
+            && self
+                .implicit_before_res
+                .iter()
+                .any(|d| scope.exists(&d.join(rel)))
+        {
+            return;
+        }
+        let seg2_start = start.max(self.res_pos);
+        if seg2_start < self.implicit_sys_pos {
+            for dir in &self.all[seg2_start..self.implicit_sys_pos] {
+                let p = dir.join(rel);
+                if scope.exists(&p) {
+                    return;
+                }
+                out.push(p);
+            }
+        }
+        if start <= self.implicit_sys_pos
+            && self
+                .implicit_after_res
+                .iter()
+                .any(|d| scope.exists(&d.join(rel)))
+        {
+            return;
+        }
+        let seg3_start = start.max(self.implicit_sys_pos);
+        for dir in &self.all[seg3_start..] {
+            let p = dir.join(rel);
+            if scope.exists(&p) {
+                return;
+            }
+            out.push(p);
+        }
+    }
+
+    fn collect_missing_include(
+        &self,
+        from: &Path,
+        quoted: bool,
+        rel: &str,
+        scope: &Scope,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if quoted && let Some(own) = from.parent() {
+            let own_p = own.join(rel);
+            if scope.exists(&own_p) {
+                return;
+            }
+            out.push(own_p);
+        }
+        let start = if quoted { 0 } else { self.quote };
+        self.collect_missing_from(start, rel, scope, out);
+    }
+
+    fn next_start_for(&self, file: &Path, scope: &Scope, quoted: bool) -> usize {
+        let norm_file = scope.normalize(file);
+        for (i, dir) in self.all.iter().enumerate() {
+            if crate::paths::relative_to(dir, file).is_some()
+                || crate::paths::relative_to(&scope.normalize(dir), &norm_file).is_some()
+            {
+                return i + 1;
+            }
+        }
+        if self.implicit_before_res.iter().any(|d| {
+            crate::paths::relative_to(d, file).is_some()
+                || crate::paths::relative_to(&scope.normalize(d), &norm_file).is_some()
+        }) {
+            return self.res_pos;
+        }
+        if self.implicit_after_res.iter().any(|d| {
+            crate::paths::relative_to(d, file).is_some()
+                || crate::paths::relative_to(&scope.normalize(d), &norm_file).is_some()
+        }) {
+            return self.implicit_sys_pos;
+        }
+        if quoted { 0 } else { self.quote }
+    }
+
     /// Where a new file would be read instead of `file` or instead of one it includes: the places
     /// searched before the one that has it, none of which has a file now.
     pub(crate) fn shadows_scan(&self, file: &Path, scope: &Scope) -> FileShadows {
@@ -883,18 +1316,37 @@ impl SearchDirs {
         let mut out = Vec::new();
         let mut has_computed_include = false;
         for line in cluster::directive_lines(&String::from_utf8_lossy(&text)) {
-            if let Some((_, lit)) = prefix::include_literal(&line) {
-                out.extend((self.places(Some(file), &lit)).take_while(|p| !scope.exists(p)));
+            if let Some((quoted, lit)) = prefix::include_literal(&line) {
+                let rel = &lit[1..lit.len() - 1];
+                self.collect_missing_include(file, quoted, rel, scope, &mut out);
+            } else if let Some((quoted, lit)) = include_next_literal(&line) {
+                let rel = &lit[1..lit.len() - 1];
+                let start = self.next_start_for(file, scope, quoted);
+                self.collect_missing_from(start, rel, scope, &mut out);
             } else if is_computed_include(&line) {
                 has_computed_include = true;
+            } else {
+                for (is_next, quoted, lit) in has_include_literals(&line) {
+                    let rel = &lit[1..lit.len() - 1];
+                    if is_next {
+                        let start = self.next_start_for(file, scope, quoted);
+                        self.collect_missing_from(start, rel, scope, &mut out);
+                    } else {
+                        self.collect_missing_include(file, quoted, rel, scope, &mut out);
+                    }
+                }
             }
         }
-        // a computed `#include` does not say in the text what it named
-        for (i, dir) in self.all.iter().enumerate() {
-            if let Some(rel) = crate::paths::relative_to(dir, file) {
-                let before = self.all[..i].iter().map(|d| d.join(&rel));
-                out.extend(before.filter(|p| !scope.exists(p)));
-            }
+        // a computed `#include` does not say in the text what it named (match first effective dir
+        // only so a directory duplicated across `-iquote` and `-I` does not falsely watch between).
+        if let Some((i, rel)) = self
+            .all
+            .iter()
+            .enumerate()
+            .find_map(|(i, dir)| Some((i, crate::paths::relative_to(dir, file)?)))
+        {
+            let before = self.all[..i].iter().map(|d| d.join(&rel));
+            out.extend(before.filter(|p| !scope.exists(p)));
         }
         out.sort_unstable();
         out.dedup();
@@ -974,62 +1426,40 @@ impl SearchDirs {
     }
 
     /// Missing higher-priority search-directory candidates capable of superseding each relative
-    /// forced include (`-include`/`-imacros` direct or forwarded), accounting for `#include_next`
-    /// chains without falsely watching lower-priority directories (A29, A36).
+    /// forced include's initial `<command line>` lookup (A29, A36). Transitive `#include_next`
+    /// and `__has_include_next` lookups from the included file are tracked with their actual
+    /// operand and starting position by [`Self::shadows_scan`] (A40).
     pub(crate) fn shadows_for_forced(
         &self,
         args: &[String],
         includes: &[PathBuf],
         scope: &Scope,
     ) -> Vec<PathBuf> {
-        let has_include_next = |file: &Path| {
-            let text = fs::read(scope.resolve_disk_path(file)).unwrap_or_default();
-            cluster::directive_lines(&String::from_utf8_lossy(&text))
-                .into_iter()
-                .any(|line| {
-                    prefix::directive(&line)
-                        .and_then(|d| d.strip_prefix("include_next"))
-                        .is_some_and(|rest| {
-                            rest.is_empty()
-                                || matches!(rest.as_bytes()[0], b' ' | b'\t' | b'"' | b'<')
-                        })
-                })
+        let norm_includes: Vec<PathBuf> = includes.iter().map(|p| scope.normalize(p)).collect();
+        let in_includes = |p: &Path| {
+            let norm = scope.normalize(p);
+            norm_includes.contains(&norm)
         };
-        let norm_includes: Vec<(&Path, PathBuf)> = includes
-            .iter()
-            .map(|p| (p.as_path(), scope.normalize(p)))
-            .collect();
         let mut out = Vec::new();
         for (raw, _) in crate::parse::forced_include_entries(args) {
             let rel = Path::new(raw);
             if !rel.is_relative() {
                 continue;
             }
-            // Find every search directory whose `dir/rel` actually participated in `includes`
-            // (a single entry normally, or multiple entries along an `#include_next` chain).
-            let mut matched: Vec<(usize, &Path)> = Vec::new();
-            for (i, dir) in self.all.iter().enumerate() {
-                let cand_norm = scope.normalize(&dir.join(rel));
-                if let Some((orig, _)) = norm_includes.iter().find(|(_, n)| *n == cand_norm) {
-                    matched.push((i, orig));
-                }
-            }
-            let watch_limit = match matched.last() {
-                Some(&(last_i, last_file)) => {
-                    if has_include_next(last_file) {
-                        // `#include_next` chained beyond `last_i` into a host/system dir outside
-                        // `self.all`: watch dirs before `-idirafter` (or past `last_i` if already
-                        // in the `-idirafter` tier).
-                        self.after.max(last_i)
-                    } else {
-                        last_i
-                    }
-                }
-                None => {
-                    // Resolved in a host/default system directory not listed in `self.all`:
-                    // only directories before `-idirafter` can supersede it.
-                    self.after
-                }
+            let watch_limit = if let Some(first_i) =
+                self.all.iter().position(|dir| in_includes(&dir.join(rel)))
+            {
+                first_i
+            } else if self
+                .implicit_before_res
+                .iter()
+                .any(|dir| in_includes(&dir.join(rel)))
+            {
+                self.res_pos
+            } else {
+                // Resolved in an implicit host/default system dir (e.g. `/usr/include` or SDK):
+                // only directories ahead of `implicit_sys_pos` can supersede it.
+                self.implicit_sys_pos
             };
             for dir in &self.all[..watch_limit] {
                 let cand = dir.join(rel);
