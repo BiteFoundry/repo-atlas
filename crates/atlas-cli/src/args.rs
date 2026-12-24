@@ -183,7 +183,7 @@ pub(super) struct BuildArgs {
     #[arg(long)]
     pub(super) statechart: Option<PathBuf>,
     /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
-    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard", "shard_by", "shard_queue", "reclaim_claims", "shard_gather_out", "merge_shards", "estimate", "pch_warm", "cost_profile", "cost_profile_out", "bin_cache", "no_bin_cache", "cache_errors", "max_rss"])]
+    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache", "no_code", "shard", "shard_by", "shard_queue", "reclaim_claims", "shard_gather_out", "merge_shards", "estimate", "pch_warm", "cost_profile", "cost_profile_out", "cache_errors", "max_rss"])]
     pub(super) data: Option<PathBuf>,
     /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 16까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -237,7 +237,7 @@ pub(super) struct BuildArgs {
     #[arg(long, value_name = "PATH", conflicts_with_all = ["data", "pch_warm", "commits", "last", "append"])]
     pub(super) cost_profile_out: Option<PathBuf>,
     /// 빌드 완료 후 출력 atlas-data의 탐색 가능 바이너리 캐시(ABIN)를 사용자 캐시 폴더에 즉시 기록한다
-    #[arg(long, conflicts_with_all = ["no_bin_cache", "data", "shard", "shard_queue", "pch_warm", "estimate"])]
+    #[arg(long, conflicts_with_all = ["no_bin_cache", "shard", "shard_queue", "pch_warm", "estimate"])]
     pub(super) bin_cache: bool,
     /// 바이너리 캐시(ABIN)를 읽지도 쓰지도 않는다
     #[arg(long, conflicts_with = "bin_cache")]

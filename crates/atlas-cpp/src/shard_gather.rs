@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"SG01";
 const FORMAT_VERSION: u32 = 1;
@@ -30,6 +30,10 @@ const PIECE: usize = 64 * 1024 * 1024;
 /// What a build's shards share, and what each has to hold.
 pub(crate) struct ShardContext {
     pub cdb_context_hash: [u8; 32],
+    /// Normalized checkout root (and optional CMake build dir) that produced absolute paths in
+    /// diagnostics/errors; a shard from another checkout is regathered from the cross-checkout
+    /// `.r28` cache so diagnostic paths match a single build byte-for-byte.
+    pub source_root: String,
     pub total_units: usize,
     pub file_api: bool,
     pub has_coverage: bool,
@@ -45,9 +49,10 @@ pub(crate) struct UnitStamp {
     pub variant_id: Option<[u8; 32]>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Header {
     cdb_context_hash: [u8; 32],
+    source_root: String,
     range: (usize, usize),
     has_coverage: bool,
     has_diagnostics: bool,
@@ -140,6 +145,7 @@ pub(crate) fn write_shard_gather(
 ) -> anyhow::Result<()> {
     let header = Header {
         cdb_context_hash: ctx.cdb_context_hash,
+        source_root: ctx.source_root.clone(),
         range,
         has_coverage: ctx.has_coverage,
         has_diagnostics: ctx.has_diagnostics,
@@ -222,12 +228,26 @@ fn check_header(h: &Header, context: [u8; 32], total: usize) -> anyhow::Result<(
     Ok(())
 }
 
+/// Verifies that every owner index inside `tu` stays within its owner table (shared between
+/// `SG01` shard validation and `.r28` queue payload verification).
+pub(crate) fn check_tu_owners(tu: &Tu) -> bool {
+    let cli_n = tu.cli.owners.len();
+    let ind_n = tu.indirect.owners.len();
+    tu.cli.calls.iter().all(|c| (c.func as usize) < cli_n)
+        && tu.indirect.calls.iter().all(|c| (c.owner as usize) < ind_n)
+        && tu.indirect.sites.iter().all(|s| (s.owner as usize) < ind_n)
+}
+
 /// Checks the indices [`Gather::merge_from`] follows.
 fn check_indexes((lo, hi): (usize, usize), d: &ShardGatherDisk) -> anyhow::Result<()> {
     let n = hi - lo;
     ensure!(
         d.tus.len() == n && d.unit_bad_slice.len() == n,
         "번역 단위 수가 범위 {lo}..{hi}와 다름"
+    );
+    ensure!(
+        d.tus.iter().all(check_tu_owners),
+        "번역 단위의 호출자 인덱스가 범위 밖"
     );
     let within = |u: usize| (lo..hi).contains(&u);
     for m in &d.merged {
@@ -271,11 +291,20 @@ fn check_indexes((lo, hi): (usize, usize), d: &ShardGatherDisk) -> anyhow::Resul
     Ok(())
 }
 
+impl Header {
+    /// Whether this shard holds what `ctx` asks for (including matching checkout root so absolute
+    /// diagnostic paths match a single build).
+    fn holds(&self, ctx: &ShardContext) -> bool {
+        self.source_root == ctx.source_root
+            && (self.has_coverage || !ctx.has_coverage)
+            && (self.has_diagnostics || !ctx.has_diagnostics)
+    }
+}
+
 impl ValidatedShard {
     /// Whether it holds what `ctx` asks for.
     fn holds(&self, ctx: &ShardContext) -> bool {
-        (self.header.has_coverage || !ctx.has_coverage)
-            && (self.header.has_diagnostics || !ctx.has_diagnostics)
+        self.header.holds(ctx)
     }
 
     /// The run of units, for [`Gather::merge_from`], without a coverage `ctx` does not ask for.
@@ -354,6 +383,73 @@ pub(crate) fn merge_validated_shards<'s>(
     Ok(receiver)
 }
 
+/// Streaming variant of [`merge_validated_shards`] for on-disk shard files: validates every file up
+/// front one at a time (retaining only its tiny header), checks overlap and cache freshness, and
+/// then loads and merges each fresh shard donor one by one so peak RSS stays bounded at one donor
+/// plus the receiver.
+pub(crate) fn merge_shard_files<'s>(
+    receiver: Gather,
+    ctx: &ShardContext,
+    paths: &[PathBuf],
+    session: &mut Session<'s>,
+    of: &MergeUnits,
+    regather: &mut Regather<'_, 's>,
+) -> anyhow::Result<Gather> {
+    let mut meta: Vec<(PathBuf, Header)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let validated = read_and_validate_shard(path, ctx.cdb_context_hash, ctx.total_units)?;
+        if validated.header.range.0 < validated.header.range.1 {
+            meta.push((path.clone(), validated.header));
+        }
+    }
+    meta.sort_by_key(|(_, h)| h.range);
+    for pair in meta.windows(2) {
+        let (a, b) = (pair[0].1.range, pair[1].1.range);
+        if b.0 < a.1 {
+            bail!("샤드 {}..{}와 {}..{}가 겹침", a.0, a.1, b.0, b.1);
+        }
+    }
+    let mut stamps: Vec<Option<&UnitStamp>> = vec![None; ctx.total_units];
+    for (_, h) in meta.iter().filter(|(_, h)| h.holds(ctx)) {
+        for stamp in &h.unit_stamps {
+            stamps[stamp.global_idx] = Some(stamp);
+        }
+    }
+    let current = |i: usize, unit: &Unit| {
+        let Some((stamp, id)) = stamps[i].and_then(|s| Some((s, s.variant_id?))) else {
+            return false;
+        };
+        let now = session.probe_unit_meta(unit, of.skip_ir.get(i) == Some(&true));
+        now.is_some_and(|p| (p.key_hash, p.variant_id) == (stamp.cache_key_hash, id))
+    };
+    let mut fresh = vec![false; ctx.total_units];
+    cache::lookup_units(of.units, of.jobs, current, |i, yes| fresh[i] = yes);
+
+    let mut receiver = receiver.with_file_api(ctx.file_api);
+    let mut merged = 0;
+    for (path, expected_header) in meta {
+        let (lo, hi) = expected_header.range;
+        if !fresh[lo..hi].iter().all(|&f| f) {
+            continue;
+        }
+        if merged < lo {
+            receiver.merge_from(regather(session, (merged, lo))?);
+        }
+        let shard = read_and_validate_shard(&path, ctx.cdb_context_hash, ctx.total_units)?;
+        ensure!(
+            shard.header == expected_header,
+            "샤드 {}가 병합 중 변경됨",
+            path.display()
+        );
+        receiver.merge_from(shard.into_donor(ctx));
+        merged = hi;
+    }
+    if merged < ctx.total_units {
+        receiver.merge_from(regather(session, (merged, ctx.total_units))?);
+    }
+    Ok(receiver)
+}
+
 /// Shards of a project written and merged without a build's options, for `tests/shard_gather.rs`
 /// (reexported by `cache`).
 pub mod probe {
@@ -400,6 +496,7 @@ pub mod probe {
             let none = HashSet::new();
             ShardContext {
                 cdb_context_hash: context_hash(&owners, &groups, &none, true, &[], false, salt),
+                source_root: crate::paths::normalize(&self.scope.root.to_string_lossy()),
                 total_units: self.units.len(),
                 file_api: true,
                 has_coverage: self.coverage,
@@ -477,6 +574,7 @@ mod tests {
     fn context(total_units: usize, file_api: bool) -> ShardContext {
         ShardContext {
             cdb_context_hash: CONTEXT,
+            source_root: "/co/b".into(),
             total_units,
             file_api,
             has_coverage: true,
@@ -555,6 +653,7 @@ mod tests {
             let mut disk = g.into_disk();
             let mut header = Header {
                 cdb_context_hash: CONTEXT,
+                source_root: "/co/b".into(),
                 range: (1, 5),
                 has_coverage: false,
                 has_diagnostics: true,
@@ -565,7 +664,7 @@ mod tests {
             read_and_validate_shard(&path, CONTEXT, 6).map(drop)
         };
         read(|_, _| {}).expect("whole");
-        let spoiled: [(&str, Spoil); 17] = [
+        let spoiled: [(&str, Spoil); 20] = [
             ("context", |h, _| h.cdb_context_hash[0] = 0),
             ("range reversed", |h, _| h.range = (5, 1)),
             ("range past the units", |h, _| h.range = (1, 7)),
@@ -573,6 +672,47 @@ mod tests {
             ("stamps out of order", |h, _| h.unit_stamps.swap(0, 1)),
             ("a unit less", |_, d| d.tus.truncate(3)),
             ("a unit's state less", |_, d| d.unit_bad_slice.truncate(3)),
+            ("cli call func out of bounds", |_, d| {
+                let func = d.tus[0].cli.owners.len() as u32;
+                d.tus[0].cli.calls.push(crate::cli::WordCall {
+                    func,
+                    callee: "f".into(),
+                    arg: 0,
+                    word: crate::cli::Word::Argv,
+                    branch: None,
+                });
+            }),
+            ("indirect call owner out of bounds", |_, d| {
+                let owner = d.tus[0].indirect.owners.len() as u32;
+                d.tus[0].indirect.calls.push(crate::indirect::CallFact {
+                    owner,
+                    usr: "u".into(),
+                    dynamic: false,
+                    fwd: false,
+                    actuals: Vec::new(),
+                    in_lambda: false,
+                    obj: None,
+                    obj_t: None,
+                });
+            }),
+            ("indirect site owner out of bounds", |_, d| {
+                let owner = d.tus[0].indirect.owners.len() as u32;
+                let site: crate::indirect::Site = serde_json::from_value(serde_json::json!({
+                    "owner": owner,
+                    "at": {"line": 1, "col": 1},
+                    "kind": "Dyn",
+                    "from": [],
+                    "moved": [],
+                    "lambda": false,
+                    "inline_timer": false,
+                    "elem": null,
+                    "name": null,
+                    "callback": false,
+                    "what": ""
+                }))
+                .unwrap();
+                d.tus[0].indirect.sites.push(site);
+            }),
             ("no units", |_, d| d.merged[0].units.clear()),
             ("a unit before", |_, d| d.merged[0].units[0] = 0),
             ("a call's unit", |_, d| {

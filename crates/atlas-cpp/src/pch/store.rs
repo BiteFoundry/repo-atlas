@@ -134,16 +134,22 @@ impl Store {
             names.filter(|n| n.ends_with(".json")).collect()
         });
         let ours = format!("{group}-");
-        let mut found: Vec<(Manifest, PathBuf)> = (names.iter())
-            .filter(|n| n.starts_with(&ours))
-            .filter_map(|n| {
-                let path = self.dir.join(n);
-                let m = read_manifest(&path).ok()?;
-                (m.parent.is_none() && fits(m.kind, &m.text)).then_some((m, path))
-            })
-            .collect();
+        let mut found: Vec<(Manifest, PathBuf)> = Vec::new();
+        let mut saw_corrupt = false;
+        for n in names.iter().filter(|n| n.starts_with(&ours)) {
+            let path = self.dir.join(n);
+            match read_manifest(&path) {
+                Ok(m) if m.parent.is_none() && fits(m.kind, &m.text) => found.push((m, path)),
+                Ok(_) => {}
+                Err(_) => saw_corrupt = true,
+            }
+        }
         found.sort_by(|a, b| (b.0.text.len().cmp(&a.0.text.len())).then_with(|| a.1.cmp(&b.1)));
-        let mut first = HitOutcome::Missing;
+        let mut first = if saw_corrupt {
+            HitOutcome::Corrupt
+        } else {
+            HitOutcome::Missing
+        };
         for (m, path) in found {
             match self.hit(m, path) {
                 hit @ HitOutcome::Hit(_) => return hit,

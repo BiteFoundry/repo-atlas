@@ -72,6 +72,44 @@ impl BuildArgs {
                 }
             }
         }
+        if let Some(qdir) = &self.shard_queue {
+            inputs.extend([
+                qdir.clone(),
+                qdir.join("plan.json"),
+                qdir.join("plan.lock"),
+                qdir.join("plan.tmp"),
+                qdir.join("claims"),
+            ]);
+            let claims_dir = qdir.join("claims");
+            if claims_dir.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&claims_dir)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e == "claim") {
+                        inputs.push(path);
+                    }
+                }
+            }
+            for (_, dest) in [
+                ("--report", self.report.as_deref().filter(|_| report)),
+                ("--diagnostics-out", self.diagnostics_out.as_deref()),
+                ("--cost-profile-out", self.cost_profile_out.as_deref()),
+                ("--shard-gather-out", self.shard_gather_out.as_deref()),
+            ] {
+                if let Some(dest) = dest
+                    && dest
+                        .parent()
+                        .is_some_and(|parent| same_file(parent, &claims_dir))
+                {
+                    anyhow::bail!(
+                        "출력 {}이 --shard-queue claims 폴더 {} 안과 겹침",
+                        dest.display(),
+                        claims_dir.display()
+                    );
+                }
+            }
+        }
         if let Some(dir) = &self.dir {
             inputs.push(
                 self.config
@@ -126,6 +164,8 @@ pub(super) fn run_build(mut args: BuildArgs, stdout: &mut impl Write) -> Result<
             sc,
             args.out.as_deref(),
             args.report.as_deref(),
+            !args.no_bin_cache,
+            args.bin_cache,
             stdout,
         );
     }
@@ -277,6 +317,7 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
                 statechart.as_deref(),
                 report.as_deref(),
                 !no_bin_cache,
+                bin_cache,
                 &out,
                 stdout,
             );
@@ -293,12 +334,21 @@ pub(super) fn up_to_date(
     statechart: Option<&Path>,
     report: Option<&Path>,
     use_bin_cache: bool,
+    bin_cache: bool,
     out: &Path,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let from = append.context("--append")?;
     if let Some(sc) = statechart {
-        return chart_onto(&from, sc, Some(out), report, stdout);
+        return chart_onto(
+            &from,
+            sc,
+            Some(out),
+            report,
+            use_bin_cache,
+            bin_cache,
+            stdout,
+        );
     }
     let mut s = format!(
         "{}: 새 커밋 없음. 마지막 커밋 {last}이 {}와 같아 데이터를 그대로 둠\n",
@@ -307,13 +357,28 @@ pub(super) fn up_to_date(
     );
     if !same_file(&from, out) {
         // Rust history skips validation when there is no new commit.
-        read_checked_with_cache(&from, use_bin_cache)?;
+        let mut atlas = read_checked_with_cache(&from, use_bin_cache)?;
         let mut staged = StagedSet::default();
+        let mut written_source = None;
         staged.write(out, |w| {
-            std::io::copy(&mut std::fs::File::open(&from)?, w).map(|_| ())
+            let mut hw = atlas_model::binary::HashingWriter::new(w);
+            std::io::copy(&mut std::fs::File::open(&from)?, &mut hw)?;
+            let (_, src) = hw.into_source(env!("CARGO_PKG_VERSION"));
+            written_source = Some(src);
+            Ok(())
         })?;
         staged.commit()?;
+        if bin_cache && let Some(src) = &written_source {
+            publish_bin_cache(out, &mut atlas, src);
+        }
         s.push_str(&format!("{}에 그대로 복사함\n", out.display()));
+    } else if bin_cache {
+        let mut atlas = read_checked_with_cache(&from, use_bin_cache)?;
+        if let Ok(mut f) = std::fs::File::open(out)
+            && let Ok(src) = atlas_model::binary::Source::of(&mut f, env!("CARGO_PKG_VERSION"))
+        {
+            publish_bin_cache(out, &mut atlas, &src);
+        }
     }
     stdout.write_all(s.as_bytes()).context("출력 실패")?;
     Ok(())
@@ -340,7 +405,7 @@ fn write_rust(
         || validate_atlas(&built.atlas),
         || staged.atlas(&out, &built.atlas),
     );
-    written?;
+    let written_source = written?;
     if let Some(path) = report {
         write_rust_report(&built, chart_report.as_ref(), &path, &mut staged)?;
     }
@@ -351,7 +416,7 @@ fn write_rust(
     }
     staged.finish(&checked, s, stdout)?;
     if bin_cache {
-        publish_bin_cache(&out, &mut built.atlas);
+        publish_bin_cache(&out, &mut built.atlas, &written_source);
     }
     Ok(())
 }

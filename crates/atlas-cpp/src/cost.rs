@@ -32,6 +32,40 @@ pub(crate) struct UnitCost {
     pub heuristic_cost: u64,
 }
 
+/// Dedicated checkout-root placeholder distinct from real relative paths like `./inc`.
+const ROOT_TOKEN: &str = "<ROOT>";
+
+/// Replaces checkout root `root` in normalized path/flag string `s` only at path boundaries so
+/// `-I/repo/inc` becomes `-I<ROOT>/inc` while `-I./inc` stays `-I./inc` and `/other/repo/inc` or
+/// `/repo2/inc` is untouched.
+fn replace_root(s: &str, root: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let unix_root = root.starts_with('/');
+    while let Some(pos) = rest.find(root) {
+        let before = &rest[..pos];
+        let after = &rest[pos + root.len()..];
+        let right_ok = after.is_empty() || after.starts_with('/');
+        let left_ok = before.is_empty()
+            || before.ends_with('=')
+            || ((!unix_root || !before.contains('/'))
+                && (before.starts_with('-')
+                    || before.starts_with("/I")
+                    || before.starts_with("/imsvc")));
+        if left_ok && right_ok {
+            out.push_str(before);
+            out.push_str(ROOT_TOKEN);
+            rest = after;
+        } else {
+            let advance = pos + root.len();
+            out.push_str(&rest[..advance]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What names one variant of a unit in every checkout: the checkout's own path is left out.
 struct UnitId {
     dir: String,
@@ -45,7 +79,7 @@ impl UnitId {
             .map(|r| r.trim_end_matches('/'))
             .filter(|r| !r.is_empty());
         let generic = |s: &str| match root {
-            Some(root) => s.replace(root, "."),
+            Some(root) => replace_root(s, root),
             None => s.to_string(),
         };
         Self {
@@ -328,10 +362,16 @@ mod tests {
         let debug = ["clang++", "-IROOT/inc", "-DD"];
         let here = unit("/home/a/repo", "src/a.cpp", &debug);
         let there = unit("/mnt/b", "src/a.cpp", &debug);
+        let relative = unit("/home/a/repo", "src/a.cpp", &["clang++", "-I./inc", "-DD"]);
         let release = unit("/mnt/b", "src/a.cpp", &["clang++", "-IROOT/inc"]);
         let key = |(rel, u): &(String, Unit)| unit_key(rel, u);
         assert_eq!(key(&here), key(&there));
-        assert!(key(&here).starts_with("src/a.cpp\0./build\0"));
+        assert!(key(&here).starts_with("src/a.cpp\0<ROOT>/build\0"));
+        assert_ne!(
+            key(&here),
+            key(&relative),
+            "-I/repo/inc must not collide with -I./inc"
+        );
         assert_ne!(key(&here), key(&release));
     }
 

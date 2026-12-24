@@ -1028,6 +1028,7 @@ pub(crate) struct Ran {
     pub(crate) hit_ids: Vec<Option<[u8; 32]>>,
     pub(crate) stored_ids: Vec<Option<[u8; 32]>>,
     pub(crate) pch: Option<PchStats>,
+    pub(crate) pch_active_groups: std::collections::BTreeSet<String>,
 }
 
 impl Ran {
@@ -1363,7 +1364,10 @@ fn run_here(c: &Ctx, mut out: Out, progress: &mut dyn FnMut(bool)) -> anyhow::Re
         progress(false);
         out.put(i, Reply::Tu(Box::new(tu)));
     }
-    ran.pch = (!c.misses.is_empty()).then(|| pch.stats(Some(ran.parsed)));
+    if !c.misses.is_empty() {
+        ran.pch = Some(pch.stats(Some(ran.parsed)));
+        ran.pch_active_groups = pch.active_groups();
+    }
     Ok(ran)
 }
 
@@ -1612,6 +1616,9 @@ fn run_workers(
         .transpose()
         .unwrap_or_else(|e| std::panic::resume_unwind(e));
     ran.pch = pch.as_ref().map(|p| p.stats(Some(ran.parsed)));
+    if let Some(p) = pch.as_ref() {
+        ran.pch_active_groups = p.active_groups();
+    }
     for (i, id) in stored {
         ran.stored(i, id);
     }

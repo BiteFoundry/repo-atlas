@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{Context, bail};
 use atlas_common::source_input::SourceReader;
 use atlas_model::schema::{Atlas, Base, SnapshotMeta};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -117,13 +117,10 @@ fn configure(
     if extra.reclaim_claims && extra.shard_queue.is_none() {
         bail!("--reclaim-claims는 --shard-queue와 함께만 씀");
     }
-    if extra.shard_gather_out.is_some() {
-        if extra.shard.is_none() || extra.shard_by != ShardBy::Block {
-            bail!("--shard-gather-out은 --shard K/N --shard-by block과 함께만 씀");
-        }
-        if extra.cache.is_none() {
-            bail!("--shard-gather-out은 파싱 캐시(--cache-dir)가 필요함");
-        }
+    if extra.shard_gather_out.is_some()
+        && (extra.shard.is_none() || extra.shard_by != ShardBy::Block)
+    {
+        bail!("--shard-gather-out은 --shard K/N --shard-by block과 함께만 씀");
     }
     if !extra.merge_shards.is_empty() {
         if extra.cache.is_none() {
@@ -436,6 +433,7 @@ impl Inputs {
                 extra.no_code,
                 cache.salt_hash(),
             ),
+            source_root: shard_source_root(&self.scope, self.cmake_build.as_deref()),
             total_units: self.units.len(),
             file_api: project.file_api,
             has_coverage: self.collect_coverage,
@@ -479,11 +477,12 @@ impl Inputs {
         timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
         let (_, skip_ir) = self.owners(&o.repo.name)?;
-        if reclaim {
-            queue::reclaim(dir)?;
-        }
         let weights = self.costs.weights(&self.units);
-        let order = queue::join(dir, self.queue_plan(cache, &skip_ir, &weights)?)?;
+        let plan = self.queue_plan(cache, &skip_ir, &weights)?;
+        if reclaim {
+            queue::reclaim(dir, &plan)?;
+        }
+        let order = queue::join(dir, plan)?;
         let mean = weights.iter().sum::<u64>() / weights.len().max(1) as u64;
         self.fill(o, cache, skip_ir, diagnostics_out, timings, |filler| {
             let drained = queue::drain(dir, &order, |u| weights[u] > mean, filler)?;
@@ -514,7 +513,13 @@ impl Inputs {
             vfs_cxx_tail: Vec::new(),
             ..self.scope.clone()
         };
-        let options = serde_json::to_string(&(scope, skip_ir, self.cache_errors))?;
+        let mut search_env = BTreeMap::new();
+        for (_, unit) in &self.units {
+            for (k, v) in pch::search_env(&unit.args) {
+                search_env.insert(k, v);
+            }
+        }
+        let options = serde_json::to_string(&(scope, skip_ir, self.cache_errors, search_env))?;
         Ok(queue::Plan {
             schema: queue::SCHEMA.into(),
             cdb_hash: hex16(keys.iter().map(String::as_str)),
@@ -556,6 +561,7 @@ impl Inputs {
                 jobs: 1,
                 ..Default::default()
             },
+            active_pch_groups: BTreeSet::new(),
             parsed: Vec::new(),
         };
         work(&mut filler)?;
@@ -891,17 +897,12 @@ impl Inputs {
                     extra.no_code,
                     cache.salt_hash(),
                 ),
+                source_root: shard_source_root(scope, cmake_build.as_deref()),
                 total_units: units.len(),
                 file_api: project.file_api,
                 has_coverage: self.collect_coverage,
                 has_diagnostics: extra.diagnostics_out.is_some(),
             };
-            let shards = shard_files
-                .iter()
-                .map(|p| {
-                    shard_gather::read_and_validate_shard(p, ctx.cdb_context_hash, ctx.total_units)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
             let receiver_diag = extra.diagnostics_out.map(create_diagnostics).transpose()?;
             let receiver = Gather::new(
                 unit_owners.clone(),
@@ -917,6 +918,7 @@ impl Inputs {
                 jobs,
             };
             let mut pch_stats: Option<PchStats> = None;
+            let mut active_pch_groups: BTreeSet<String> = BTreeSet::new();
             let mut worker_rss: Option<u64> = None;
             let mut regathered_timings: Vec<Option<UnitCostRecord>> = vec![None; units.len()];
             let mut regather = |sess: &mut cache::Session<'_>, range: (usize, usize)| {
@@ -938,10 +940,14 @@ impl Inputs {
                     slice_gather,
                 )?;
                 worker_rss = worker_rss.max(run.worker_peak_rss);
+                active_pch_groups.extend(run.pch_active_groups);
                 if let Some(stats) = run.pch_stats {
                     match &mut pch_stats {
                         Some(existing) => existing.merge_from(stats),
                         None => pch_stats = Some(stats),
+                    }
+                    if let Some(p) = pch_stats.as_mut() {
+                        p.groups_active = active_pch_groups.len();
                     }
                 }
                 for (i, slot) in regathered_timings[range.0..range.1].iter_mut().enumerate() {
@@ -953,10 +959,10 @@ impl Inputs {
                 Ok(g)
             };
             let sess = session.as_mut().expect("checked above");
-            let mut gathered = shard_gather::merge_validated_shards(
+            let mut gathered = shard_gather::merge_shard_files(
                 receiver,
                 &ctx,
-                shards,
+                &shard_files,
                 sess,
                 &of,
                 &mut regather,
@@ -1081,6 +1087,8 @@ struct Filler<'a> {
     session: cache::Session<'a>,
     diagnostics: Option<Diagnostics>,
     report: BuildReport,
+    /// distinct command-group IDs that were active in at least one batch
+    active_pch_groups: BTreeSet<String>,
     /// the units parsed so far, by their place in `all`
     parsed: Vec<(usize, Option<UnitCostRecord>)>,
 }
@@ -1136,10 +1144,14 @@ impl Filler<'_> {
         report.translation_units += plain.len();
         report.jobs = report.jobs.max(jobs);
         report.worker_peak_rss_bytes = report.worker_peak_rss_bytes.max(run.worker_peak_rss);
+        self.active_pch_groups.extend(run.pch_active_groups.clone());
         if let Some(stats) = run.pch_stats.take() {
             match &mut report.pch {
                 Some(existing) => existing.merge_from(stats),
                 None => report.pch = Some(stats),
+            }
+            if let Some(p) = report.pch.as_mut() {
+                p.groups_active = self.active_pch_groups.len();
             }
         }
         let coverage = CoverageScope::of(self.scope);
@@ -1286,6 +1298,16 @@ fn snapshot_of(extra: &Extra) -> Option<SnapshotMeta> {
         label: extra.snapshot_label.clone(),
         tool_version: Some(env!("CARGO_PKG_VERSION").into()),
     })
+}
+
+/// Normalized checkout root and optional CMake build folder recorded in `SG01` headers so a
+/// shard produced in another checkout is regathered from the cross-checkout `.r28` cache.
+fn shard_source_root(scope: &Scope, cmake_build: Option<&Path>) -> String {
+    let root = paths::normalize(&scope.root.to_string_lossy());
+    let build = cmake_build
+        .map(|b| paths::normalize(&scope.normalize(b).to_string_lossy()))
+        .unwrap_or_default();
+    format!("{root}\0{build}")
 }
 
 /// Relative file paths that appear in more than one compile command variant.

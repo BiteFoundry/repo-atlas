@@ -346,8 +346,6 @@ pub struct Extra<'a> {
     pub shard_gather_out: Option<PathBuf>,
     /// Merge pre-gathered `SG01` shard files or directories (`--merge-shards`).
     pub merge_shards: Vec<PathBuf>,
-    /// Pre-merge resource & time estimation without compiling (`--estimate`).
-    pub estimate: bool,
 }
 
 /// Per-TU measured timing collected during parse/cache execution (global TU index side-channel).

@@ -347,7 +347,6 @@ fn run_estimate(
     let extra = atlas_cpp::Extra {
         cost_profiles: args.cost_profile,
         cost_profile_out,
-        estimate: true,
         ..cpp_extra(args.cpp, cache.as_ref(), None)
     };
     let est = atlas_cpp::estimate_cpp(&options, &extra)?;
@@ -454,6 +453,7 @@ fn index_cpp(
                         statechart,
                         report,
                         use_bin_cache,
+                        bin_cache,
                         &out,
                         stdout,
                     );
@@ -498,7 +498,7 @@ fn write_cpp(
         || validate_atlas_skip_body_hashes(&built.atlas),
         || staged.atlas(out, &built.atlas),
     );
-    written?;
+    let written_source = written?;
     laps.lap("validate_write");
     if let Some(path) = report {
         write_cpp_report(path, &built.report, chart_report.as_ref(), &mut staged)?;
@@ -510,7 +510,7 @@ fn write_cpp(
     }
     staged.finish(&checked, s, stdout)?;
     if bin_cache {
-        publish_bin_cache(out, &mut built.atlas);
+        publish_bin_cache(out, &mut built.atlas, &written_source);
     }
     Ok(())
 }
