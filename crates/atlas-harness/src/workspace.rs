@@ -77,6 +77,10 @@ pub struct FsWorkspace {
     pub config: ConfigV2,
     /// What earlier runs learned. None with --no-memory.
     pub memory_file: Option<PathBuf>,
+    /// What [rsi].coverage names and the digest of its bytes, read once: the file may change while
+    /// the run goes on.
+    #[serde(skip)]
+    pub coverage: Option<(CoverageSidecar, String)>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -537,6 +541,7 @@ pub(crate) fn run_plan(
                 atlas.as_deref(),
                 cost_profile.as_deref(),
                 memory_path.as_deref(),
+                cfg.rsi.coverage.as_deref(),
             ];
             match export_links(
                 &cfg,
@@ -1049,14 +1054,7 @@ fn export_links(
     }
     for input in inputs.iter().flatten() {
         ensure!(dest != config::normalized(input)?, "export overlaps input");
-        #[cfg(unix)]
-        if let (Ok(a), Ok(b)) = (out.metadata(), input.metadata()) {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                (a.dev(), a.ino()) != (b.dev(), b.ino()),
-                "export aliases input"
-            );
-        }
+        ensure!(!config::same_file(out, input)?, "export aliases input");
     }
     let tmp = gate::Pending::new(out);
     let mut f = std::io::BufWriter::new(fs::File::create_new(&tmp.path)?);
@@ -2715,7 +2713,7 @@ impl FsWorkspace {
             corpus_sha256: tree_hash(corpus)?,
             workload_roles: config::workload_roles(&cfg.workloads),
             validator_digests: hashes,
-            coverage_sidecar_sha256: self.coverage_digest()?,
+            coverage_sidecar_sha256: self.coverage.as_ref().map(|(_, sha)| sha.clone()),
         })?)
     }
     /// The digest of the settings that S0 depends on, and the seed scope. That picks candidates
@@ -2744,17 +2742,10 @@ impl FsWorkspace {
             });
         }
         // The configuration above has the path. Without a sidecar nothing here differs from v0.8.0.
-        if let (Some(hash), Some(list)) = (self.coverage_digest()?, settings.as_array_mut()) {
+        if let (Some((_, hash)), Some(list)) = (&self.coverage, settings.as_array_mut()) {
             list.push(json!({"coverageSidecarSha256": hash}));
         }
         Ok((sha(&serde_json::to_vec(&settings)?), scope))
-    }
-    fn coverage_digest(&self) -> Result<Option<String>> {
-        self.config.rsi.coverage.as_deref().map(digest).transpose()
-    }
-    fn coverage_sidecar(&self) -> Result<Option<CoverageSidecar>> {
-        let file = self.config.rsi.coverage.as_deref();
-        file.map(crate::load_coverage).transpose()
     }
     /// The digests of a supplied CDB: the file, and what it maps to with its response files.
     fn input_cdb(&self) -> Result<Option<[String; 2]>> {
@@ -3359,8 +3350,7 @@ impl Round<'_> {
         let root = parent.join("src").join(&cfg.workspace.source_subdir);
         let mut briefed = c.clone();
         let briefs = std::slice::from_mut(&mut briefed);
-        let coverage = self.fs.coverage_sidecar()?;
-        let coverage = coverage.as_ref();
+        let coverage = self.fs.coverage.as_ref().map(|(sidecar, _)| sidecar);
         triage::attach_briefs_with_coverage(
             &base,
             briefs,
@@ -3615,11 +3605,11 @@ impl Round<'_> {
     }
     // Build in parallel, then measure one pair at a time to avoid competing benchmarks.
     // `reapply` puts an earlier pass on the current parent instead of calling the agent.
-    // A job with a carry-over starts from what its last attempt left. Returned with the passes: what
-    // this attempt leaves for the next one.
+    // Each job has its arm of the group. One with a carry-over starts from what its last attempt
+    // left. Returned with the passes: what this attempt leaves for the next one.
     fn batch(
         &self,
-        jobs: &[Candidate],
+        jobs: &[(usize, Candidate)],
         attempt: u32,
         reapply: Option<&Pass>,
         carried: &[Option<CarryOver>],
@@ -3633,8 +3623,8 @@ impl Round<'_> {
             tell(self.progress, self.round, s, &c.id, event);
         };
         let carry = |i: usize| carried.get(i).and_then(Option::as_ref);
-        for (i, c) in jobs.iter().enumerate() {
-            let id = format!("slot-{i}-{seq}");
+        for (i, (arm, c)) in jobs.iter().enumerate() {
+            let id = format!("slot-{arm}-{seq}");
             let s = match carry(i) {
                 Some(last) => (self.fs).prepare_candidate_from(&last.frozen_src, &id, attempt)?,
                 None => self.fs.prepare_candidate(self.parent, &id, attempt)?,
@@ -3652,17 +3642,17 @@ impl Round<'_> {
                 .into_iter()
                 .zip(jobs)
                 .enumerate()
-                .map(|(i, (s, c))| {
+                .map(|(i, (s, (arm, c)))| {
                     scope.spawn(move || {
                         let start = Instant::now();
                         let mut discarded = vec![];
                         let result = self.prepare(&s, c, patch, carry(i), &mut discarded);
-                        (s, c, discarded, result, start.elapsed())
+                        (s, *arm, c, discarded, result, start.elapsed())
                     })
                 })
                 .collect::<Vec<_>>();
-            for (arm_index, thread) in threads.into_iter().enumerate() {
-                let (mut s, c, discarded, prepared, preparing) = thread
+            for thread in threads {
+                let (mut s, arm_index, c, discarded, prepared, preparing) = thread
                     .join()
                     .map_err(|_| Error::msg("beam worker panicked"))?;
                 let mut row = json!({
@@ -3748,6 +3738,24 @@ impl Round<'_> {
         self.learning.remember_new(&rejected)?;
         Ok((passes, kept))
     }
+}
+/// The candidates of a group that `attempt` has still to try. Each has its arm, its place in the
+/// whole group: a resumed run tries fewer of them, and the next attempt finds its edits by the arm.
+fn pending_arms(
+    group: &[Candidate],
+    rows: &[Value],
+    round: u32,
+    attempt: u32,
+) -> Vec<(usize, Candidate)> {
+    let tried = |c: &Candidate| {
+        rows.iter().any(|v| {
+            v["round"] == round
+                && v["candidate"]["id"] == c.id
+                && (v["outcome"] == "commit" || v["attempt"] == attempt)
+        })
+    };
+    let arms = group.iter().cloned().enumerate();
+    arms.filter(|(_, c)| !tried(c)).collect()
 }
 fn disjoint(slots: &[Slot]) -> Result<()> {
     let mut paths = Vec::new();
@@ -3911,7 +3919,7 @@ impl FsWorkspace {
         if let Some(map) = chosen {
             sidecar = sidecar.map(|s| map.metrics(s));
         }
-        let mut coverage = self.coverage_sidecar()?;
+        let mut coverage = self.coverage.as_ref().map(|(sidecar, _)| sidecar.clone());
         if let Some(map) = chosen {
             coverage = coverage.map(|c| map.coverage(c));
         }
@@ -3984,14 +3992,7 @@ impl FsWorkspace {
             }
             for group in candidates.chunks(r.beam_width) {
                 for attempt in 1..=r.max_attempts {
-                    let mut jobs = group.to_vec();
-                    jobs.retain(|c| {
-                        !rows.iter().any(|v| {
-                            v["round"] == round
-                                && v["candidate"]["id"] == c.id
-                                && (v["outcome"] == "commit" || v["attempt"] == attempt)
-                        })
-                    });
+                    let mut jobs = pending_arms(group, &rows, round, attempt);
                     if jobs.is_empty() {
                         continue;
                     }
@@ -4000,7 +4001,8 @@ impl FsWorkspace {
                     }
                     let tournament = group.len() == 1;
                     if tournament {
-                        jobs.resize(r.beam_width, jobs[0].clone());
+                        let c = &group[0];
+                        jobs = (0..r.beam_width).map(|arm| (arm, c.clone())).collect();
                     }
                     let ctx = Round {
                         clock,
@@ -4014,8 +4016,8 @@ impl FsWorkspace {
                         progress,
                     };
                     let parent = current.snapshot_id.clone();
-                    let carried: Vec<_> = (jobs.iter().enumerate())
-                        .map(|(i, c)| kept.take_for_attempt(&parent, round, &c.id, i, attempt))
+                    let carried: Vec<_> = (jobs.iter())
+                        .map(|(arm, c)| kept.take_for_attempt(&parent, round, &c.id, *arm, attempt))
                         .collect();
                     let (passes, missed) = ctx.batch(&jobs, attempt, None, &carried)?;
                     for carry in missed {
@@ -4055,8 +4057,9 @@ impl FsWorkspace {
                                 round,
                                 progress,
                             };
-                            let job = std::slice::from_ref(&next.candidate);
-                            if let Some(pass) = ctx.batch(job, attempt, Some(&next), &[])?.0.pop() {
+                            let job = [(0, next.candidate.clone())];
+                            if let Some(pass) = ctx.batch(&job, attempt, Some(&next), &[])?.0.pop()
+                            {
                                 if expired() {
                                     return Ok("max_wall_seconds");
                                 }
@@ -4263,9 +4266,8 @@ fn run_isolated(
     if let Some(file) = &a.queue.coverage {
         config.rsi.coverage = Some(std::path::absolute(file)?);
     }
-    if let Some(file) = &config.rsi.coverage {
-        crate::load_coverage(file)?;
-    }
+    let coverage = config.rsi.coverage.as_deref();
+    let coverage = coverage.map(crate::load_coverage_with_digest).transpose()?;
     config::select_train_workloads(&mut config.workloads, &a.workload)?;
     measure::check_rss_platform(cfg!(windows), config.rsi.objective, &config.workloads)
         .map_err(Error::msg)?;
@@ -4357,6 +4359,7 @@ fn run_isolated(
         config,
         original_root,
         memory_file,
+        coverage,
     };
     let p = ws.private();
     for dir in [
@@ -4385,7 +4388,7 @@ fn run_isolated(
     // current.json says that S0 is finished, whatever s0-progress.json has.
     let finished = a.resume && p.join("current.json").is_file();
     if let Some(file) = &a.progress_jsonl {
-        let forbidden = ws.own_paths(&a, &[&runs, &output, &corpus, &memory_path, &control.bin]);
+        let forbidden = ws.own_paths(&a, &[&state, &output, &corpus, &memory_path, &control.bin]);
         let writer = ProgressWriter::open(file, ws.id(), a.resume, &forbidden)?;
         progress.get_or_init(|| writer);
     }
@@ -4715,6 +4718,7 @@ mod tests {
             run_dir,
             config,
             memory_file: None,
+            coverage: None,
         };
         let s = ws.s0();
         fs::create_dir_all(s.src().join("product/core"))?;
@@ -4747,6 +4751,48 @@ mod tests {
             meta_sha256: String::new(),
         };
         Ok((ws, m, parent))
+    }
+
+    #[test]
+    fn a_resumed_group_keeps_the_arms_of_its_candidates() -> Result<()> {
+        let candidate = |id: &str| -> Result<Candidate> {
+            Ok(serde_json::from_value(
+                json!({"id":id,"kind":"profile","file":"f","line":1,
+                "score":1.0,"reason":"","commands":0,"tests":0}),
+            )?)
+        };
+        let group = [candidate("A")?, candidate("B")?];
+        let row = |id: &str, outcome: &str| json!({"round":1,"attempt":1,"candidate":{"id":id},"outcome":outcome});
+        let arms = |rows: &[Value], attempt| -> Vec<(usize, String)> {
+            let arms = pending_arms(&group, rows, 1, attempt).into_iter();
+            arms.map(|(arm, c)| (arm, c.id)).collect()
+        };
+        let [a, b] = [(0, "A".to_owned()), (1, "B".to_owned())];
+        // Interrupted once A was tried: B alone has its first attempt, then both their second.
+        let rows = [row("A", "reject")];
+        assert_eq!(arms(&rows, 1), std::slice::from_ref(&b));
+        assert_eq!(arms(&rows, 2), [a, b.clone()]);
+        assert_eq!(arms(&[row("A", "commit")], 2), std::slice::from_ref(&b));
+
+        let mut kept = CarryOverMap::default();
+        for (arm_index, c) in pending_arms(&group, &rows, 1, 1) {
+            kept.insert(CarryOver {
+                parent_id: "p".into(),
+                round: 1,
+                candidate_id: c.id,
+                arm_index,
+                attempt: 1,
+                frozen_src: PathBuf::new(),
+                diff_stat: String::new(),
+                workloads: vec![],
+            });
+        }
+        let taken: Vec<_> = pending_arms(&group, &rows, 1, 2)
+            .iter()
+            .map(|(arm, c)| kept.take_for_attempt("p", 1, &c.id, *arm, 2).is_some())
+            .collect();
+        assert_eq!(taken, [false, true]);
+        Ok(())
     }
 
     #[test]

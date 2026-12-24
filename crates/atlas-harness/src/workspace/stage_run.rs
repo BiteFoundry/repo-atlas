@@ -583,6 +583,7 @@ mod tests {
                 run_dir: run_dir.clone(),
                 config,
                 memory_file: None,
+                coverage: None,
             };
             let (s, p) = (ws.s0(), ws.private());
             for dir in [
@@ -749,6 +750,36 @@ mod tests {
         run.ws.config.gate.ab_pairs += 1;
         let e = run.verify(&progress).unwrap_err().to_string();
         assert!(e.contains("s0_config_sha256"), "{e}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_coverage_sidecar_counts_as_it_was_read() -> Result<()> {
+        let mut run = Run::new("stage-coverage")?;
+        run.ws.config.workloads.clear();
+        let file = run.ws.run_dir.join("cov.json");
+        let text = r#"{"schema":"repo-atlas-coverage/1","observedFiles":["core/a.c"]}"#;
+        fs::write(&file, text)?;
+        run.ws.config.rsi.coverage = Some(file.clone());
+        run.ws.coverage = Some(crate::load_coverage_with_digest(&file)?);
+        let digests = || -> Result<[Value; 3]> {
+            let m: Manifest = load(&run.ws.private().join("baseline.json"))?;
+            let full = (run.ws).fingerprint(&run.args, &m, &run.control, &run.corpus)?;
+            let d = stage_digests(&run.ws, &run.inputs(), S0Stage::CollectS0)?;
+            Ok([
+                full["coverageSidecarSha256"].clone(),
+                full["s0ConfigSha256"].clone(),
+                json!(d["s0_config_sha256"]),
+            ])
+        };
+        let read = digests()?;
+        assert_eq!(read[0], sha(text.as_bytes()));
+        assert_eq!(read[1], read[2]);
+        // The run goes on with what it read, whatever becomes of the file.
+        fs::write(&file, "{}")?;
+        assert_eq!(digests()?, read);
+        fs::remove_file(&file)?;
+        assert_eq!(digests()?, read);
         Ok(())
     }
 

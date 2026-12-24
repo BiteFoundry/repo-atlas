@@ -1095,6 +1095,16 @@ pub(crate) fn normalized(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Whether both paths name one file, also through links. On Unix hard links count too.
+pub(crate) fn same_file(a: &Path, b: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        return Ok((a.dev(), a.ino()) == (b.dev(), b.ino()));
+    }
+    Ok(normalized(a)? == normalized(b)?)
+}
+
 impl ConfigV2 {
     pub fn diagnostics(&self, original: &Path) -> Result<Vec<ConfigDiagnostic>> {
         let mut errors = Vec::new();

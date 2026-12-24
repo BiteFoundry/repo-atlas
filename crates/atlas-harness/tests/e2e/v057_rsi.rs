@@ -75,6 +75,17 @@ fn main() {
             let mut prompt = String::new();
             std::io::stdin().read_to_string(&mut prompt).unwrap();
             log("prompts.log", &prompt);
+            // each call's own file, also when arms run at once
+            let mut n = 1;
+            let mut file = loop {
+                let path = fixture(&format!("prompt-{n}.txt"));
+                match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                    Ok(file) => break file,
+                    Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
+                }
+                n += 1;
+            };
+            file.write_all(prompt.as_bytes()).unwrap();
             println!("agent says hello");
             eprintln!("agent warns");
             if env::var("AGENT").is_ok_and(|v| v == "fail") {
