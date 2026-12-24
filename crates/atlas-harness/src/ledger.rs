@@ -1,6 +1,7 @@
 //! RSI experiment history from the harness log, in append order.
 
-use crate::measure;
+use crate::workspace::retry::CarryOver;
+use crate::{measure, report};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -125,19 +126,39 @@ pub fn project_v2_rows_for_learning(
     seen.map(project).collect()
 }
 
-/// The section of a v2 prompt about the failed attempts on a candidate. Unlike a v1 worktree, a
-/// new v2 slot holds none of their edits.
-pub fn v2_retry_feedback(
+/// One measured workload on one line. The caller passes training workloads only.
+fn measurement(w: &Value) -> String {
+    let mut out = format!(
+        "{} ({})",
+        w["name"].as_str().unwrap_or("-"),
+        w["timeMetric"].as_str().unwrap_or("-")
+    );
+    for (label, key, p) in [
+        ("speedup", "speedupPct", "pTime"),
+        ("rssReduction", "rssReductionPct", "pRss"),
+    ] {
+        if let Some(pct) = report::pct_range(w, key) {
+            write!(out, " {label} {pct}").unwrap();
+            if let Some(value) = w[p].as_f64() {
+                write!(out, " {p}={value}").unwrap();
+            }
+        }
+    }
+    out
+}
+
+/// The newest three failed attempts on a candidate among projected rows, one item each.
+fn failed_attempts(
     rows: &[Value],
-    workload_roles: &BTreeMap<String, String>,
     run: &str,
     candidate: &str,
+    keep: impl Fn(&Value) -> bool,
 ) -> String {
-    let rows = project_v2_rows_for_learning(rows, workload_roles);
     let failed = rows.iter().rev().filter(|r| {
         r["run"] == run
             && candidate_id(r) == Some(candidate)
             && matches!(r["outcome"].as_str(), Some("reject" | "fail"))
+            && keep(r)
     });
     let mut out = String::new();
     for row in failed.take(3) {
@@ -149,13 +170,70 @@ pub fn v2_retry_feedback(
             .collect();
         let (round, attempt) = (&row["round"], &row["attempt"]);
         writeln!(out, "- round {round} attempt {attempt}: {}", reason.trim()).unwrap();
+        let train = row["workloads"].as_array().into_iter().flatten();
+        let train: Vec<_> = train.map(measurement).collect();
+        if !train.is_empty() {
+            writeln!(out, "  train measurements: {}", train.join("; ")).unwrap();
+        }
     }
+    out
+}
+
+/// The section of a v2 prompt about the failed attempts on a candidate. Unlike a v1 worktree, a
+/// new v2 slot holds none of their edits.
+pub fn v2_retry_feedback(
+    rows: &[Value],
+    workload_roles: &BTreeMap<String, String>,
+    run: &str,
+    candidate: &str,
+) -> String {
+    let rows = project_v2_rows_for_learning(rows, workload_roles);
+    let out = failed_attempts(&rows, run, candidate, |_| true);
     if out.is_empty() {
         return out;
     }
     format!(
         "\n\n## Failed attempts on this candidate\n\nYou start clean from the parent snapshot: the edits of these attempts are not in the folder. Newest first:\n\n{out}"
     )
+}
+
+/// The section of a v2 prompt for an attempt whose slot starts with the edits of `carry`.
+#[allow(dead_code)]
+pub fn v2_cumulative_retry_feedback(
+    carry: &CarryOver,
+    rows: &[Value],
+    workload_roles: &BTreeMap<String, String>,
+    run: &str,
+    candidate: &str,
+) -> String {
+    let mut out = format!(
+        "\n\n## Previous attempt kept in workspace\n\nYour edits from attempt {} are already in the workspace (static call-graph context and line numbers above refer to the parent snapshot); unit tests have not run on this kept edit yet; they run after the benchmark gate passes.\n",
+        carry.attempt
+    );
+    if !carry.diff_stat.is_empty() {
+        write!(out, "\nKept edits:\n{}\n", carry.diff_stat).unwrap();
+    }
+    let train = |w: &&measure::WorkloadBench| is_train(workload_roles, &w.name);
+    let train: Vec<_> = carry.workloads.iter().filter(train).collect();
+    if !train.is_empty() {
+        out.push_str("\nTrain measurements:\n");
+        for w in train {
+            writeln!(out, "- {}", measurement(&json!(w))).unwrap();
+        }
+    }
+    out.push_str(
+        "\nBuild a second optimization step on top of these edits, or revert them and try a different approach.\n",
+    );
+    let rows = project_v2_rows_for_learning(rows, workload_roles);
+    let kept = (u64::from(carry.round), u64::from(carry.attempt));
+    let earlier = failed_attempts(&rows, run, candidate, |r| {
+        let at = r["round"].as_u64().zip(r["attempt"].as_u64());
+        at.is_some_and(|at| at < kept)
+    });
+    if !earlier.is_empty() {
+        write!(out, "\nEarlier attempts, newest first:\n\n{earlier}").unwrap();
+    }
+    out
 }
 
 pub fn last_run_for_kind(rows: &[Value], rsi: bool) -> Option<&str> {
@@ -405,6 +483,76 @@ mod tests {
         );
         assert_eq!(v2_retry_feedback(&rows, &roles(), "r", "other"), "");
         assert_eq!(v2_retry_feedback(&rows, &roles(), "s", "c"), "");
+    }
+
+    #[test]
+    fn retry_feedback_shows_training_measurements_and_never_a_holdout() {
+        let bench = |name: &str, pct: f64| -> measure::WorkloadBench {
+            serde_json::from_value(json!({"name":name,"timeMetric":"wall","pairs":6,
+                "beforeTime":1.0,"afterTime":1.0,"speedupPct":pct,"minSpeedupPct":pct - 1.0,
+                "maxSpeedupPct":pct + 1.0,"pTime":0.5,"beforeWall":1.0,"afterWall":1.0,
+                "wallSpeedupPct":pct,"beforeRss":1.0,"afterRss":1.0,"rssReductionPct":0.25,
+                "pRss":0.75}))
+            .unwrap()
+        };
+        let mixed = [bench("demo", 1.5), bench("hidden", -77.25)];
+        let row = |round: u32, attempt: u32, reason: &str| {
+            json!({"run":"r","round":round,"attempt":attempt,"candidate":{"id":"c"},
+                "identity":{"candidateId":"x"},"outcome":"reject","reason":reason,
+                "workloads":mixed,"holdouts":[{"name":"hidden","error":"secret crash 77.25"}]})
+        };
+        let rows = [
+            row(1, 1, "hidden: wall regressed by 77.25%, limit 2%"),
+            row(2, 1, "holdout check failed: hidden: secret crash 77.25"),
+            row(2, 2, "kept attempt"),
+            row(2, 3, "later attempt"),
+        ];
+        let line =
+            "demo (wall) speedup +1.50% (+0.50..+2.50%) pTime=0.5 rssReduction +0.25% pRss=0.75\n";
+        let clean = v2_retry_feedback(&rows, &roles(), "r", "c");
+        assert!(clean.contains(&format!("\n  train measurements: {line}")));
+        assert!(clean.contains("You start clean from the parent snapshot"));
+
+        let mut carry = CarryOver {
+            parent_id: "p".into(),
+            round: 2,
+            candidate_id: "c".into(),
+            arm_index: 0,
+            attempt: 2,
+            slot_name: "slot-0".into(),
+            frozen_src: "src".into(),
+            diff_stat: "1 file +3 -1".into(),
+            workloads: mixed.to_vec(),
+            reason: "hidden: secret crash 77.25".into(),
+        };
+        let kept = v2_cumulative_retry_feedback(&carry, &rows, &roles(), "r", "c");
+        for part in [
+            "## Previous attempt kept in workspace\n",
+            "Your edits from attempt 2 are already in the workspace",
+            "unit tests have not run on this kept edit yet",
+            "\nKept edits:\n1 file +3 -1\n",
+            &format!("\nTrain measurements:\n- {line}"),
+            "or revert them and try a different approach",
+            "- round 2 attempt 1: holdout_regression\n",
+            "- round 1 attempt 1: holdout_failed\n",
+        ] {
+            assert!(kept.contains(part), "{part}: {kept}");
+        }
+        for absent in ["start clean", "kept attempt", "later attempt"] {
+            assert!(!kept.contains(absent), "{absent}: {kept}");
+        }
+        for text in [&clean, &kept] {
+            for secret in ["hidden", "77.25", "78.25", "76.25", "secret"] {
+                assert!(!text.contains(secret), "{secret}: {text}");
+            }
+        }
+
+        carry.diff_stat.clear();
+        carry.workloads.remove(0);
+        let bare = v2_cumulative_retry_feedback(&carry, &[], &roles(), "r", "c");
+        for absent in ["Kept edits", "Train measurements", "Earlier attempts"] {
+            assert!(!bare.contains(absent), "{absent}: {bare}");
+        }
     }
 
     #[test]
