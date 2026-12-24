@@ -3739,23 +3739,36 @@ impl Round<'_> {
         Ok((passes, kept))
     }
 }
-/// The candidates of a group that `attempt` has still to try. Each has its arm, its place in the
-/// whole group: a resumed run tries fewer of them, and the next attempt finds its edits by the arm.
+/// The arms of a group that `attempt` has still to try, each with its candidate. One candidate alone
+/// has all `beam_width` arms, else an arm is the place in the whole group: a resumed run tries fewer
+/// of them, and the next attempt finds its edits by the arm.
 fn pending_arms(
     group: &[Candidate],
+    beam_width: usize,
     rows: &[Value],
     round: u32,
     attempt: u32,
 ) -> Vec<(usize, Candidate)> {
-    let tried = |c: &Candidate| {
+    let tournament = group.len() == 1;
+    let width = if tournament { beam_width } else { group.len() };
+    let tried = |arm: usize, c: &Candidate| {
+        // Only the arms of a tournament share a candidate. A reapplied pass has another's slot.
+        let same_arm = |v: &Value| !tournament || slot_arm(v).is_none_or(|a| a == arm);
         rows.iter().any(|v| {
             v["round"] == round
                 && v["candidate"]["id"] == c.id
-                && (v["outcome"] == "commit" || v["attempt"] == attempt)
+                && (v["outcome"] == "commit" || v["attempt"] == attempt && same_arm(v))
         })
     };
-    let arms = group.iter().cloned().enumerate();
-    arms.filter(|(_, c)| !tried(c)).collect()
+    let arms = group.iter().cycle().take(width).enumerate();
+    arms.filter(|(arm, c)| !tried(*arm, c))
+        .map(|(arm, c)| (arm, c.clone()))
+        .collect()
+}
+/// The arm in the name of a log row's slot, `slot-<arm>-<time>`.
+fn slot_arm(row: &Value) -> Option<usize> {
+    let name = row["slot"].as_str()?.strip_prefix("slot-")?;
+    name.split('-').next()?.parse().ok()
 }
 fn disjoint(slots: &[Slot]) -> Result<()> {
     let mut paths = Vec::new();
@@ -3992,17 +4005,12 @@ impl FsWorkspace {
             }
             for group in candidates.chunks(r.beam_width) {
                 for attempt in 1..=r.max_attempts {
-                    let mut jobs = pending_arms(group, &rows, round, attempt);
+                    let jobs = pending_arms(group, r.beam_width, &rows, round, attempt);
                     if jobs.is_empty() {
                         continue;
                     }
                     if expired() {
                         return Ok("max_wall_seconds");
-                    }
-                    let tournament = group.len() == 1;
-                    if tournament {
-                        let c = &group[0];
-                        jobs = (0..r.beam_width).map(|arm| (arm, c.clone())).collect();
                     }
                     let ctx = Round {
                         clock,
@@ -4041,7 +4049,8 @@ impl FsWorkspace {
                     tell(progress, round, &best.slot, &best.candidate.id, |p, a| {
                         p.candidate_promote(a, &current.snapshot_id);
                     });
-                    if !tournament {
+                    // One candidate alone: only the best of its arms is wanted.
+                    if group.len() > 1 {
                         for next in passes {
                             if expired() {
                                 return Ok("max_wall_seconds");
@@ -4388,7 +4397,15 @@ fn run_isolated(
     // current.json says that S0 is finished, whatever s0-progress.json has.
     let finished = a.resume && p.join("current.json").is_file();
     if let Some(file) = &a.progress_jsonl {
-        let forbidden = ws.own_paths(&a, &[&state, &output, &corpus, &memory_path, &control.bin]);
+        let forbidden: [&Path; 6] = [
+            &state,
+            &output,
+            &corpus,
+            &memory_path,
+            &control.bin,
+            &p.join("log.jsonl"),
+        ];
+        let forbidden = ws.own_paths(&a, &forbidden);
         let writer = ProgressWriter::open(file, ws.id(), a.resume, &forbidden)?;
         progress.get_or_init(|| writer);
     }
@@ -4764,7 +4781,7 @@ mod tests {
         let group = [candidate("A")?, candidate("B")?];
         let row = |id: &str, outcome: &str| json!({"round":1,"attempt":1,"candidate":{"id":id},"outcome":outcome});
         let arms = |rows: &[Value], attempt| -> Vec<(usize, String)> {
-            let arms = pending_arms(&group, rows, 1, attempt).into_iter();
+            let arms = pending_arms(&group, 2, rows, 1, attempt).into_iter();
             arms.map(|(arm, c)| (arm, c.id)).collect()
         };
         let [a, b] = [(0, "A".to_owned()), (1, "B".to_owned())];
@@ -4775,7 +4792,7 @@ mod tests {
         assert_eq!(arms(&[row("A", "commit")], 2), std::slice::from_ref(&b));
 
         let mut kept = CarryOverMap::default();
-        for (arm_index, c) in pending_arms(&group, &rows, 1, 1) {
+        for (arm_index, c) in pending_arms(&group, 2, &rows, 1, 1) {
             kept.insert(CarryOver {
                 parent_id: "p".into(),
                 round: 1,
@@ -4787,11 +4804,37 @@ mod tests {
                 workloads: vec![],
             });
         }
-        let taken: Vec<_> = pending_arms(&group, &rows, 1, 2)
+        let taken: Vec<_> = pending_arms(&group, 2, &rows, 1, 2)
             .iter()
             .map(|(arm, c)| kept.take_for_attempt("p", 1, &c.id, *arm, 2).is_some())
             .collect();
         assert_eq!(taken, [false, true]);
+
+        // A pass reapplied in the first slot is still the attempt of its own candidate.
+        let mut stacked = row("B", "reject");
+        stacked["slot"] = json!("slot-0-9");
+        stacked["stack"] = json!(true);
+        assert_eq!(arms(&[row("A", "commit"), stacked], 1), []);
+
+        // One candidate alone has all the arms, told apart by their slots.
+        let one = |rows: &[Value], attempt| -> Vec<usize> {
+            let arms = pending_arms(&group[..1], 3, rows, 1, attempt).into_iter();
+            arms.map(|(arm, _)| arm).collect()
+        };
+        let in_slot = |slot: &str, outcome| {
+            let mut v = row("A", outcome);
+            v["slot"] = json!(slot);
+            v
+        };
+        let rows = [
+            in_slot("slot-0-17", "reject"),
+            in_slot("slot-2-17", "reject"),
+        ];
+        assert_eq!(one(&[], 1), [0, 1, 2]);
+        assert_eq!(one(&rows[..1], 1), [1, 2]);
+        assert_eq!(one(&rows, 1), [1]);
+        assert_eq!(one(&rows, 2), [0, 1, 2]);
+        assert!(one(&[in_slot("slot-1-17", "commit")], 1).is_empty());
         Ok(())
     }
 

@@ -3,11 +3,9 @@
 //! on a small Git repository for version 1.
 use super::v057_rsi::{Project, failure, read, success, text, value};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
+use std::{fs, path::Path, process::Command};
+#[cfg(unix)]
+use std::{path::PathBuf, process::Output};
 
 /// The holdout of `with_holdout`, and what it measures when it is slow.
 const SECRETS: [&str; 2] = ["secretcase", "987654"];
@@ -85,8 +83,26 @@ fn tell_no_holdout(events: &[Value], secrets: &[&str]) {
         }
     }
 }
+/// The text without the names of slots, `slot-<arm>-<time>`, whose time may have any digits.
+fn without_slots(text: &str) -> String {
+    let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let mut parts = text.split("slot-");
+    let mut out = parts.next().unwrap().to_owned();
+    for part in parts {
+        let arm = digits(part);
+        let time = part[arm..].strip_prefix('-').map_or(0, digits);
+        out += "slot-";
+        out += if arm > 0 && time > 0 {
+            &part[arm + 1 + time..]
+        } else {
+            part
+        };
+    }
+    out
+}
 #[track_caller]
 fn hides(text: &str, secrets: &[&str]) {
+    let text = without_slots(text);
     for secret in secrets {
         assert!(!text.contains(secret), "{secret}: {text}");
     }
@@ -109,6 +125,16 @@ fn set_json(file: &Path, key: &str, v: Value) {
     let mut all = value(file);
     all[key] = v;
     fs::write(file, all.to_string()).unwrap();
+}
+
+#[test]
+fn only_the_name_of_a_slot_may_have_the_digits_of_a_secret() {
+    let slot = "Arm slot-0-1798765400987654321.\nslot-12-987654 ran";
+    assert_eq!(without_slots(slot), "Arm slot-.\nslot- ran");
+    hides(slot, &SECRETS);
+    for told in ["slot-0-1 took 987654", "slot-987654", "slot-x-987654"] {
+        assert!(without_slots(told).contains("987654"), "{told}");
+    }
 }
 
 #[test]
@@ -395,9 +421,12 @@ fn a_run_writes_nothing_to_its_coverage_sidecar() {
     coverage(&p, "cov.json", r#""observedFiles":["core/a.cc"]"#);
     p.set("rsi", "coverage = \"cov.json\"");
     let before = read(p.dir.join("cov.json"));
+    fs::hard_link(p.dir.join("cov.json"), p.dir.join("cov.link")).unwrap();
+    // Without unsafe code only Unix tells that two names are one file. The text tells everywhere.
+    failure(p.cmd("run", &["--memory", "cov.link"]), "sidecar");
+    assert_eq!(read(p.dir.join("cov.json")), before);
     let mut names = vec!["cov.json", "src/../cov.json"];
     if cfg!(unix) {
-        fs::hard_link(p.dir.join("cov.json"), p.dir.join("cov.link")).unwrap();
         names.push("cov.link");
     }
     for name in names {
@@ -410,6 +439,39 @@ fn a_run_writes_nothing_to_its_coverage_sidecar() {
         assert_eq!(read(p.dir.join(name)), before, "{name}");
     }
     assert!(!p.dir.join("state").exists());
+}
+
+#[test]
+fn a_resumed_tournament_runs_the_arms_it_had_not_finished() {
+    let mut p = Project::new();
+    p.set("rsi", "beam_width = 2\nmax_attempts = 1");
+    p.env = vec![("AGENT", "fail".into())];
+    run(&p, &[]);
+    let slot = |row: &Value, arm: &str| row["slot"].as_str().unwrap().starts_with(arm);
+    let log = p.log();
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert!(
+        slot(&log[1], "slot-0-") && slot(&log[2], "slot-1-"),
+        "{log:?}"
+    );
+
+    // As if killed before the second arm was logged.
+    let file = p.private().join("log.jsonl");
+    let first: String = (read(&file).lines().take(2))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&file, first).unwrap();
+    set_json(&p.private().join("budget.json"), "stopReason", Value::Null);
+    set_json(&p.private().join("budget.json"), "round", json!(1));
+    p.env.clear();
+    success(p.cmd("run", &["--resume"]));
+    let resumed = p.log();
+    assert_eq!(resumed.len(), 3, "{resumed:?}");
+    assert_eq!(resumed[1], log[1]);
+    assert!(slot(&resumed[2], "slot-1-"), "{resumed:?}");
+    assert_eq!(resumed[2]["outcome"], "commit", "{resumed:?}");
+    let budget = value(p.private().join("budget.json"));
+    assert_ne!(budget["stopReason"], "no_winner");
 }
 
 #[cfg(unix)]
@@ -806,6 +868,58 @@ echo "{\"results\":[{\"measurements\":[{\"time_wall_clock\":{\"value\":$n}}]}]}"
             failure(git_run(&c, &c.repo, &given), refused);
             assert_eq!(read(c.side.join("cov.json")), kept);
         }
+        drop_case(c);
+    }
+
+    #[test]
+    fn a_link_to_a_file_still_to_be_made_does_not_hide_the_log() {
+        for name in ["log.jsonl", "runs/latest-rsi"] {
+            let c = git_case("v090-dangling", &[]);
+            let live = c.side.join("live.jsonl");
+            fs::create_dir_all(c.state("runs")).unwrap();
+            symlink(c.state("hop"), c.state(name)).unwrap();
+            symlink("../../side/live.jsonl", c.state("hop")).unwrap();
+            let args = ["--progress-jsonl", live.to_str().unwrap()];
+            failure(git_run(&c, &c.repo, &args), "overlaps");
+            assert!(!live.exists(), "{name}");
+            drop_case(c);
+        }
+    }
+
+    #[test]
+    fn a_git_run_keeps_its_progress_out_of_its_builds() {
+        let c = git_case("v090-builds", &[]);
+        let at = |file: &str| c.side.join(file).display().to_string();
+        let build = |line: &str| {
+            let config = GIT_CONFIG.replace("[build]\n", &format!("[build]\n{line}\n"));
+            let config = config.replace("max_rounds = 1", "max_rounds = 1\nbeam_width = 2");
+            fs::write(c.side.join("rsi.toml"), config).unwrap();
+        };
+        let refused = |file: &str| {
+            let path = at(file);
+            failure(
+                git_run(&c, &c.repo, &["--progress-jsonl", &path]),
+                "overlaps",
+            );
+            assert!(!Path::new(&path).exists(), "{path}");
+        };
+        fs::create_dir(c.side.join("cmake")).unwrap();
+        build(&format!("build_dir = '{}'", at("cmake")));
+        refused("cmake/live.jsonl");
+        refused("cmake/compile_commands.json");
+        build(&format!("compile_commands = '{}'", at("db.json")));
+        refused("db.json");
+        build(&format!("profile_bin = '{}'", at("profiled")));
+        refused("profiled");
+        // The folder of the second arm alone.
+        fs::create_dir(c.side.join("build-beam-1-cmake")).unwrap();
+        build("build_dir = '{target_dir}-cmake'");
+        refused("build-beam-1-cmake/live.jsonl");
+        refused("build-beam-1-cmake/compile_commands.json");
+        let bin = "release_bin = \"{target_dir}/demo\"";
+        let config = GIT_CONFIG.replace(bin, &format!("release_bin = '{}'", at("demo.out")));
+        fs::write(c.side.join("rsi.toml"), config).unwrap();
+        refused("demo.out");
         drop_case(c);
     }
 
