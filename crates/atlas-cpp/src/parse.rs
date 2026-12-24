@@ -21,7 +21,7 @@ pub use args::*;
 pub(crate) use conds::{guards_at, intersect_guards, join_guards, settle_guards};
 pub(crate) use decls::{is_container, is_function, origin, visit_decls};
 pub(crate) use dependent::{class_of, is_class, member_base, member_name};
-pub(crate) use driver::driver;
+pub(crate) use driver::{driver, has_forwarded_forced_include};
 pub use facts::*;
 pub(crate) use templates::peel_type_param_name;
 

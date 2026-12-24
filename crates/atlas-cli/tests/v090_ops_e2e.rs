@@ -522,6 +522,161 @@ fn cdb_audit_forwarded_headers_ignore_process_cwd_shadow() {
 }
 
 #[test]
+fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
+    let w = Workspace::new("v090-forced-hdr-order");
+    // A14: unresolved forced headers MUST NOT read an unrelated config.h in the CLI CWD
+    w.write("poison_cwd/config.h", "#define N 7\n");
+    w.write("repo/miss/a.c", "int fa(void) { return N; }\n");
+    w.write("repo/miss/b.c", "int fb(void) { return N; }\n");
+    let miss_dir = w.0.join("repo/miss");
+    let miss_cdb = json!([
+        {"directory": &miss_dir, "file": "a.c", "command": "cc -Iinc -Wp,-imacros,config.h -c a.c"},
+        {"directory": &miss_dir, "file": "b.c", "command": "cc -Iinc -Xclang -include -Xclang config.h -c b.c"}
+    ]);
+    w.write("miss.json", miss_cdb.to_string());
+    let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(w.0.join("poison_cwd"))
+        .args([
+            "cdb",
+            "audit",
+            w.0.join("miss.json").to_str().unwrap(),
+            "--dir",
+            w.0.join("repo").to_str().unwrap(),
+            "--semantic",
+            "--sample-by-config",
+            "2",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let miss_rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(miss_rep["semantic"]["cleanUnits"], 0, "{miss_rep:#}");
+    assert_eq!(miss_rep["semantic"]["errorUnits"], 2, "{miss_rep:#}");
+
+    // A26: Clang's effective search order: direct `-I` beats forwarded `-Wp,-I` / `-Xclang -I`,
+    // and CPATH beats `-isystem`.
+    w.write("repo/ord/first/conf.h", "#error wrong_first\n");
+    w.write("repo/ord/second/conf.h", "#define OK 1\n");
+    w.write("repo/ord/sys/envconf.h", "#error wrong_sys\n");
+    w.write("rel_cpath/envconf.h", "#define ENV_OK 1\n");
+    w.write("repo/ord/a.c", "int fa(void) { return OK; }\n");
+    w.write("repo/ord/b.c", "int fb(void) { return OK; }\n");
+    w.write("repo/ord/c.c", "int fc(void) { return ENV_OK; }\n");
+    let ord_dir = w.0.join("repo/ord");
+    let ord_cdb = json!([
+        {"directory": &ord_dir, "file": "a.c", "command": "cc -Wp,-I,first -Isecond -Wp,-imacros,conf.h -c a.c"},
+        {"directory": &ord_dir, "file": "b.c", "command": "cc -Xclang -I -Xclang first -Isecond -Xclang -imacros -Xclang conf.h -c b.c"},
+        {"directory": &ord_dir, "file": "c.c", "command": "cc -isystem sys -Wp,-imacros,envconf.h -c c.c"}
+    ]);
+    w.write("ord.json", ord_cdb.to_string());
+    let ord_out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .env("CPATH", "rel_cpath")
+        .args([
+            "cdb",
+            "audit",
+            "ord.json",
+            "--dir",
+            "repo",
+            "--semantic",
+            "--sample-by-config",
+            "3",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ord_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ord_out.stderr)
+    );
+    let ord_rep: Value = serde_json::from_slice(&ord_out.stdout).unwrap();
+    assert_eq!(ord_rep["semantic"]["cleanUnits"], 3, "{ord_rep:#}");
+    assert_eq!(ord_rep["semantic"]["errorUnits"], 0, "{ord_rep:#}");
+
+    // A24 + A25: CPATH forced header AND already-absolute `-Wp,-include,<abs>` are cached cleanly
+    // and invalidate when the forced header changes.
+    w.write("abs_hdr/forced.h", "#define ABS_N 3\n");
+    w.write(
+        "repo/env/main.c",
+        "int main(void) { return ENV_OK + ABS_N; }\n",
+    );
+    let env_dir = w.0.join("repo/env");
+    let abs_hdr = w.0.join("abs_hdr/forced.h");
+    let abs_str = abs_hdr.to_string_lossy().replace('\\', "/");
+    let env_cdb = json!([
+        {
+            "directory": &env_dir,
+            "file": "main.c",
+            "command": format!("cc -Wp,-include,envconf.h -Wp,-include,{abs_str} -c main.c")
+        }
+    ]);
+    w.write("env.json", env_cdb.to_string());
+    let build = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .env("CPATH", "rel_cpath")
+        .args([
+            "build",
+            "repo",
+            "--lang",
+            "cpp",
+            "--compile-commands",
+            "env.json",
+            "--cache-dir",
+            "env-cache",
+            "--out",
+            "env-out.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let inspect_env = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+            .current_dir(&w.0)
+            .env("CPATH", "rel_cpath")
+            .args([
+                "cache",
+                "inspect",
+                "repo",
+                "--compile-commands",
+                "env.json",
+                "--cache-dir",
+                "env-cache",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let hit = inspect_env();
+    assert_eq!(hit["hits"], 1, "{hit:#}");
+    // Modifying the CPATH-resolved forced header invalidates the cache
+    w.write("rel_cpath/envconf.h", "#define ENV_OK 2\n");
+    let mod1 = inspect_env();
+    assert_eq!(mod1["hits"], 0, "{mod1:#}");
+    assert_eq!(mod1["missReasons"], json!({"depModified": 1}), "{mod1:#}");
+    // Restore envconf.h -> hits again, then modify already-absolute `-Wp,-include,<abs>` -> depModified
+    w.write("rel_cpath/envconf.h", "#define ENV_OK 1\n");
+    assert_eq!(inspect_env()["hits"], 1);
+    w.write("abs_hdr/forced.h", "#define ABS_N 4\n");
+    let mod2 = inspect_env();
+    assert_eq!(mod2["hits"], 0, "{mod2:#}");
+    assert_eq!(mod2["missReasons"], json!({"depModified": 1}), "{mod2:#}");
+}
+
+#[test]
 fn relative_resource_dir_and_cpath_stay_process_relative() {
     let w = Workspace::new("v090-rel-res-cpath");
     w.write(
