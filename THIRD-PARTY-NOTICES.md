@@ -31,7 +31,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 
 - R: repo-atlas, 210개
 - D: repo-atlas-desktop, 355개
-- W: pack HTML의 WebAssembly 엔진 (viewer/dist/atlas.wasm, engine.js), 33개
+- W: pack HTML의 WebAssembly 엔진 (viewer/dist/atlas.wasm, engine.js), 34개
 
 라이선스별 crate 수:
 
@@ -265,7 +265,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | R D | https://github.com/Amanieu/parking_lot |
 | log | 0.4.35 | MIT OR Apache-2.0 | R D | https://github.com/rust-lang/log |
 | lru | 0.18.5 | MIT | R | https://github.com/jeromefroe/lru-rs.git |
-| lz4_flex | 0.14.2 | MIT | R | https://github.com/pseitz/lz4_flex |
+| lz4_flex | 0.14.2 | MIT | R W | https://github.com/pseitz/lz4_flex |
 | markup5ever | 0.39.0 | MIT OR Apache-2.0 | D | https://github.com/servo/html5ever |
 | markup5ever | 0.40.0 | MIT OR Apache-2.0 | D | https://github.com/servo/html5ever |
 | memchr | 2.8.3 | Unlicense OR MIT | R D W | https://github.com/BurntSushi/memchr |

@@ -2,6 +2,40 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.7.0 (2026-12-24)
+
+대규모 상용 C/C++ 분산 인덱싱(불변 비용 프로파일·결정적 `--shard-by cost|block`·공유 FS 동적 큐 `--shard-queue`·`SG01` 분산 부분 병합·`--estimate`·PCH 실효성 리포트)과 대형 아틀라스 고속 질의(`ABIN` v1 무손실 섹션 시크 바이너리 캐시·스키마 검증 선택 스트리밍·MCP 대형 인덱스 최적화)를 일괄 도입한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 그대로 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-metrics/1`, `repo-atlas-coverage/1` **유지**
+- **신규 선택 보고서 필드**: C/C++ `build --report` JSON에 선택 필드 `pch` (`PchStats`: 그룹·빌드·적중·소비 TU·재시도·실패 사유·`inefficient` 판정) 추가 — 미사용 시 생략(`skip_serializing_if = "Option::is_none"`)
+- **신규 선택 아티팩트 형식**:
+  - 비용 프로파일(`repo-atlas-cost/1`): `--cost-profile-out` / `--cost-profile`
+  - 동적 큐 계획(`repo-atlas-queue/1`): `--shard-queue <DIR>/plan.json`
+  - 분산 부분 수집(`SG01` v1): `--shard-gather-out <FILE>` / `--merge-shards <FILE...>` (`postcard` + `lz4_flex`, `cdb_context_hash` 및 내부 인덱스 전수 검증)
+  - 바이너리 아틀라스 캐시(`ABIN` v1, 매직 `ABIN\x01\x00`): `$XDG_CACHE_HOME/repo-atlas/atlas-bin/<sha256>.abin` 자동 캐시 및 `--bin-cache`/`--no-bin-cache` 제어
+- **파싱 캐시**: `repo-atlas-cpp-cache/28` (`.r28` / `AC28`) **유지** (`v0.6.1` 캐시와 100% 호환)
+- **묶은 형식(`packed`)**: 판 **4 유지**(`atlas-model` 변경에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.7.0`**로 동기화
+
+### 주요 변경 사항
+
+- **비용 기반 결정적 샤딩·공유 FS 동적 워크 큐·사전 추정 (`crates/atlas-cpp/src/{cost,queue,build}.rs`, `crates/atlas-cli/src/{args,run_build,cpp_build}.rs`)**:
+  - 다중 변형 안전 키(`rel\0dir\0args_hash`) 기반 불변 비용 프로파일(`--cost-profile`, `--cost-profile-out`, `<ROOT>` 경로 정규화) 추가. `--shard-by cost`(LPT)와 `--shard-by block`(Painter's Partition)은 실시간 캐시나 현재 디스크 소스 변경에 흔들리지 않고 결정적으로 배정 경계를 고정
+  - 공유 FS 동적 큐 `--shard-queue <DIR>`(명시적 `--cache-dir` 필수) 추가: `plan.lock` double-check 단일 게시, `claims/<idx>.claim` 독점 선점 + `.r28` `RawTu::decode()` payload 재검증 단일 진실원, 오프라인 중단 복구용 `--reclaim-claims` 지원
+  - `repo-atlas build --estimate` 추가: 출력 파일 예약·강제 `libclang` 초기화 전에 CDB 선택 TU 수, 전역 `skip_ir`, 휴리스틱 비용 분포, 선택적 `.r28` 메타 적중 추정(`cacheProbe: "probed" | "unprobed"`)을 즉시 산출
+- **분산 샤드 부분 병합(`SG01`), `--report` 캐시 이중 디코드 제거 및 PCH 실효성 리포트 (`crates/atlas-cpp/src/{shard_gather,cache,worker,gather,merge,report,pch/*}.rs`)**:
+  - `--shard K/N --shard-by block --shard-gather-out <FILE>` → `--merge-shards <FILE...>`로 분산 샤드의 로컬 `Gather` 상태를 `SG01`로 저장·스트리밍 병합하며, `atlas-data.json`과 `--diagnostics-out` JSONL이 단일 빌드와 바이트 단위로 일치. `cdb_context_hash`·구간 비중첩·내부 인덱스 전수 검증 및 stale 헤더/요구 누락 구간 자동 재수집 지원
+  - `--report` 커버리지 수집 시 캐시 적중 TU의 이중 디코드를 제거하고, 전역 TU별 파싱 시간·적중/저장 `variant_id`를 모든 경로(IPC·인프로세스·PCH 재시도)에서 회수
+  - 영구 PCH `Store::hit` 판정을 `Hit`/`Missing`/`Corrupt`/`StaleDep`/`Shadowed`로 분기하고, `answer_pch_build` 오류 원인을 `PchFailReason`으로 보존하며, 다중 배치 통합 `BuildReport.pch`(`PchStats`) 및 `--pch-warm` 단독 그룹 스킵 지원
+- **`ABIN` v1 바이너리 캐시, 스키마 검증 선택 스트리밍 및 MCP·`update`·`harness` 고속화 (`crates/atlas-model/src/{binary,header,schema,callgraph,validate/file}.rs`, `crates/atlas-cli/src/{format,cdb,ingest,gate,update,mcp/*}.rs`, `crates/atlas-harness/src/{main,ratchet,export}.rs`)**:
+  - `atlas-model` 선택 피처 `binary`(`lz4_flex`, `atlas-wasm` 미포함)로 `Header`/`Graph`/`Refs`/`Code`(`CODE_CHUNK=256`) 4-섹션 무손실 `ABIN` v1 형식 구현. 원본 JSON 전체 SHA-256·길이·버전·섹션 해시 검증으로 동일 `mtime`/`len` 교체와 심볼릭 링크 재지정을 안전하게 무효화하고, `gate`·`cdb slice`·`ingest`는 `Header+Graph`만 로드(126.4 MiB 합성 C++ 아틀라스 기준 `ABIN` 3.3 MiB, `gate` 1.98× 단축·RSS 46% 절감)
+  - `read_graph`(`diff-data` 경로)는 JSON 파일에 대해 저메모리 스트리밍 `CallGraph::read`를 유지하고 명시적 `.abin` 입력만 섹션 로드하며, 단일 오픈으로 Windows named pipe 포함 파이프 입력을 안전하게 처리
+  - 공용 헤더 리더(`atlas_model::header`)와 스키마 검증 `SkipRefIndex`/`SkipTestDelta` visitor + RAII Drop 가드 도입. `update`의 `.abin` 입력 및 `--no-code` 조기 상속·불일치 거부·중복 키 힌트 복구, `atlas-harness`의 `.abin` 전체 검증 및 stage-first 아틀라스 내보내기(`StagedTemp`) 적용
+  - MCP `reload`의 내용 해시 기반 변경 감지 및 `ABIN` 가속, `atlas_graph_diff` 256MiB 상한 제거(`compare_graphs` 통합), `atlas_trace` 세션 `OnceCell` 인덱스(`by_symbol`/`by_name`/`overriders_by_base`) 추가
+
 ## v0.6.1 (2026-12-24)
 
 `v0.6.0` 전수 도그푸딩·버그 헌팅 및 독립 Codex 검수에서 확정된 **24건(`MUST FIX` High 8건 + Medium 16건)**과 최종 diff 검수 보강 사항을 일괄 수정한 안정화·보안·정확도 패치 릴리스. 신규 외부 크레이트 없이 `#![forbid(unsafe_code)]`와 기존 스키마 호환성을 그대로 유지한다.
