@@ -272,6 +272,23 @@ pub fn evaluate_output(out: &RunOutput, format: TestFormat, report: &Path) -> Re
     if out.timed_out {
         return fail_if_output("test runner timed out".into());
     }
+    if format == TestFormat::ExitCode {
+        let Some(code) = out.exit_code else {
+            return fail_if_output("unexpected test runner exit None".into());
+        };
+        return Ok(Completed(TestReport {
+            tests: vec![TestCase {
+                suite: String::new(),
+                classname: String::new(),
+                name: "exit-code".into(),
+                status: if code == 0 {
+                    TestStatus::Pass
+                } else {
+                    TestStatus::Fail
+                },
+            }],
+        }));
+    }
     if !report.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return fail(format!("missing or irregular report {}", report.display()));
     }
@@ -302,12 +319,24 @@ pub fn run(
     invocation: &Invocation,
     report: &Path,
 ) -> Result<TestOutcome> {
+    run_detailed(execution, ctx, invocation, report).map(|(_, outcome)| outcome)
+}
+
+/// `run` and the exit code of the runner. None when a signal or the timeout ended it.
+pub fn run_detailed(
+    execution: &Execution,
+    ctx: &sandbox::ProtectedContext,
+    invocation: &Invocation,
+    report: &Path,
+) -> Result<(Option<i32>, TestOutcome)> {
     let format = execution
         .test_format
         .ok_or_else(|| anyhow::anyhow!("missing execution.test_format"))?;
-    crate::measure::clear_output(report).map_err(anyhow::Error::msg)?;
+    if format != TestFormat::ExitCode {
+        crate::measure::clear_output(report).map_err(anyhow::Error::msg)?;
+    }
     let out = sandbox::run_with_context(execution, ctx, invocation)?;
-    evaluate_output(&out, format, report)
+    Ok((out.exit_code, evaluate_output(&out, format, report)?))
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -573,6 +602,74 @@ set_tests_properties(slow PROPERTIES TIMEOUT 0.2)
         ] {
             fs::write(&path, body).unwrap();
             assert_eq!(eval(false), format!("{prefix} {tail}"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_exit_code_is_one_named_test() {
+        let missing = Path::new("no-report");
+        let eval = |exit_code, timed_out| {
+            let out = RunOutput {
+                exit_code,
+                timed_out,
+                stdout: vec![],
+                stderr: vec![],
+            };
+            evaluate_output(&out, TestFormat::ExitCode, missing).unwrap()
+        };
+        let completed = |code| match eval(Some(code), false) {
+            TestOutcome::Completed(report) => report,
+            TestOutcome::RunnerError(e) => panic!("{e}"),
+        };
+        let (pass, fail) = (completed(0), completed(3));
+        assert_eq!(pass.index().unwrap()[&("", "", "exit-code")], Pass);
+        assert_eq!(fail.index().unwrap()[&("", "", "exit-code")], Fail);
+        for (code, timed_out) in [(None, false), (None, true), (Some(0), true)] {
+            assert!(matches!(eval(code, timed_out), TestOutcome::RunnerError(_)));
+        }
+        compare(&pass, &pass, &pass).unwrap();
+        compare(&fail, &fail, &fail).unwrap();
+        compare(&fail, &fail, &pass).unwrap();
+        assert!(compare(&pass, &pass, &fail).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_detailed_returns_the_exit_code() {
+        let dir = temp("test-detailed");
+        let report = dir.join("results");
+        let mut execution = Execution {
+            sandbox: crate::config::Sandbox::Custom,
+            sandbox_cmd: Some(crate::config::CmdSpec::Args(
+                ["/bin/sh", "-c"].map(String::from).into(),
+            )),
+            command_timeout_seconds: 60,
+            ..Default::default()
+        };
+        let ctx = sandbox::ProtectedContext {
+            original: dir.join("original"),
+            prepared_dir: None,
+            runs_dir: dir.join("runs"),
+            extra_private: None,
+            memory_file: None,
+        };
+        let invocation = Invocation {
+            cwd: dir.clone(),
+            argv: vec!["exit 3".into()],
+            env: Default::default(),
+            stage: sandbox::Stage::Test,
+            mounts: vec![],
+            stdin: vec![],
+        };
+        for (format, kept) in [(TestFormat::ExitCode, true), (TestFormat::Json, false)] {
+            execution.test_format = Some(format);
+            fs::write(&report, r#"{"tests":[{"name":"t","status":"fail"}]}"#).unwrap();
+            let (code, outcome) = run_detailed(&execution, &ctx, &invocation, &report).unwrap();
+            assert_eq!(code, Some(3));
+            assert_eq!(matches!(outcome, TestOutcome::Completed(_)), kept);
+            // A named report from before the run is removed, one of exit-code is not looked at.
+            assert_eq!(report.exists(), kept);
         }
         fs::remove_dir_all(dir).unwrap();
     }
