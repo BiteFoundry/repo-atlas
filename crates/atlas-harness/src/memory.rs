@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write as _};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 pub const MEMORY_FILE: &str = "rsi-memory.jsonl";
@@ -184,36 +184,61 @@ pub fn load(path: &Path) -> Result<Vec<MemoryEntry>> {
     Ok(parse(&text))
 }
 
-/// Adds the entries whose key the file does not have, and returns how many. The lock ends with
-/// the file handle, also when the process dies.
-pub fn append(path: &Path, entries: &[MemoryEntry]) -> Result<usize> {
+/// The memory for appending. The lock ends with the file handle, also when the process dies.
+fn open_locked(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut file = File::options()
+    let file = File::options()
         .read(true)
         .append(true)
         .create(true)
         .open(path)
         .with_context(|| path.display().to_string())?;
     file.lock()?;
+    Ok(file)
+}
+
+/// `cut` tells that the last line has no end, as a crash leaves it.
+fn write_entries<'a>(
+    mut file: File,
+    cut: bool,
+    entries: impl IntoIterator<Item = &'a MemoryEntry>,
+) -> Result<()> {
+    let mut out = String::from(if cut { "\n" } else { "" });
+    for e in entries {
+        writeln!(out, "{}", serde_json::to_string(e)?)?;
+    }
+    file.write_all(out.as_bytes())?;
+    Ok(file.sync_data()?)
+}
+
+/// Adds the entries whose key the file does not have, and returns how many.
+pub fn append(path: &Path, entries: &[MemoryEntry]) -> Result<usize> {
+    let mut file = open_locked(path)?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let mut seen: HashSet<_> = parse(&text).iter().map(MemoryEntry::key).collect();
-    let mut out = String::new();
-    if !text.is_empty() && !text.ends_with('\n') {
-        out.push('\n');
-    }
-    let mut added = 0;
-    for e in entries.iter().filter(|e| seen.insert(e.key())) {
-        writeln!(out, "{}", serde_json::to_string(e)?)?;
-        added += 1;
-    }
+    let new: Vec<_> = entries.iter().filter(|e| seen.insert(e.key())).collect();
+    let added = new.len();
     if added > 0 {
-        file.write_all(out.as_bytes())?;
-        file.sync_data()?;
+        write_entries(file, !text.is_empty() && !text.ends_with('\n'), new)?;
     }
     Ok(added)
+}
+
+/// Adds entries that the file cannot have yet, so only its last byte is read.
+pub fn append_new(path: &Path, entries: &[MemoryEntry]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut file = open_locked(path)?;
+    let mut last = *b"\n";
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    write_entries(file, last != *b"\n", entries)
 }
 
 /// `--memory`, else the default file in `dir`: the v2 state root or the v1 `.atlas-harness`.
@@ -292,9 +317,12 @@ fn reject_overlap(memory: &Path, what: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Call before the baseline is collected: the memory must be no part of any v2 source.
-pub fn check_v2_path(memory: &Path, source: &Path, cfg: &ConfigV2) -> Result<()> {
-    reject_overlap(memory, "the source", source)?;
+/// Call before the baseline is collected: the memory must be no part of any v2 source. `sources` are
+/// the path on the command line, which a prepared copy leaves out, and the root that is analyzed.
+pub fn check_v2_path(memory: &Path, sources: &[&Path], cfg: &ConfigV2) -> Result<()> {
+    for source in sources {
+        reject_overlap(memory, "the source", source)?;
+    }
     if let Some(dir) = &cfg.vcs.prepared_dir {
         reject_overlap(memory, "vcs.prepared_dir", dir)?;
     }
@@ -306,7 +334,10 @@ pub fn check_v2_path(memory: &Path, source: &Path, cfg: &ConfigV2) -> Result<()>
             &ws.static_generated_inputs,
         ),
     ] {
-        for path in paths {
+        for (path, source) in paths
+            .iter()
+            .flat_map(|p| sources.iter().map(move |s| (p, s)))
+        {
             reject_overlap(memory, what, &source.join(path))?;
         }
     }
@@ -392,6 +423,11 @@ mod tests {
         fs::write(&path, format!("{whole}{{\"run\":\"t")).unwrap();
         assert_eq!(append(&path, &[entry("t", 1, "a", true)]).unwrap(), 1);
         assert_eq!(load(&path).unwrap().len(), 9);
+        let whole = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{whole}{{\"run\":\"t")).unwrap();
+        append_new(&path, &[entry("t", 2, "a", true)]).unwrap();
+        append_new(&path, &[entry("t", 3, "a", true)]).unwrap();
+        assert_eq!(load(&path).unwrap().len(), 11);
 
         let held = File::open(&path).unwrap();
         held.lock().unwrap();
@@ -406,7 +442,7 @@ mod tests {
             assert!(writers.iter().all(|w| !w.is_finished()));
             held.unlock().unwrap();
         });
-        assert_eq!(load(&path).unwrap().len(), 13);
+        assert_eq!(load(&path).unwrap().len(), 15);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -542,15 +578,18 @@ mod tests {
         cfg.workspace.external_inputs = vec!["../ext".into()];
         cfg.workspace.static_generated_inputs = vec!["../generated".into()];
         let default = resolve_path(None, &dir.join("state")).unwrap();
-        check_v2_path(&default, &source, &cfg).unwrap();
+        let cli = dir.join("cli");
+        let sources = [cli.as_path(), source.as_path()];
+        check_v2_path(&default, &sources, &cfg).unwrap();
         for bad in [
+            "cli",
             "client",
             "prepared",
             "ext",
             "generated",
             "state/../client/a",
         ] {
-            let err = check_v2_path(&dir.join(bad).join("m.jsonl"), &source, &cfg);
+            let err = check_v2_path(&dir.join(bad).join("m.jsonl"), &sources, &cfg);
             assert!(err.unwrap_err().to_string().contains("overlaps"), "{bad}");
         }
         fs::remove_dir_all(dir).unwrap();

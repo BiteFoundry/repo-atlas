@@ -71,6 +71,19 @@ fn s0_runs_stage_by_stage_and_goes_on_to_round_1() {
         assert_eq!(p.log().len(), 1);
         before = elapsed(before);
     }
+    // A finished S0 answers for itself.
+    fs::write(&progress, r#"{"testExitCode": 9}"#).unwrap();
+    for _ in 0..2 {
+        let v = summary(p.cmd("run", &["--test-only", "--resume"]));
+        assert_eq!(
+            (&v["testExitCode"], &v["verdict"]),
+            (&json!(0), &json!("pass"))
+        );
+        assert_eq!(v["completedStages"].as_array().unwrap().len(), 6);
+        assert!(v["durationsMs"]["measure_baseline"].is_number(), "{v}");
+        assert_eq!(v["elapsedSeconds"], before);
+        let _ = fs::remove_file(&progress);
+    }
     success(p.cmd("run", &["--resume"]));
     assert_eq!(chain(&p), json!(["s0", "s1"]));
     assert_eq!(p.control("build").len(), 1);
@@ -84,12 +97,41 @@ fn s0_runs_stage_by_stage_and_goes_on_to_round_1() {
 }
 
 #[test]
+fn tests_may_write_into_the_build_folder() {
+    let mut p = Project::new();
+    let config = p.config.clone();
+    p.config = config.replace(TEST, &TEST.replace("]", ", \"{build_dir}/test.log\"]"));
+    assert_ne!(p.config, config);
+    p.env.push(("TEST", "fail".into()));
+    failure(p.cmd("run", &["--test-only"]), "exit");
+    p.env.clear();
+    let v = summary(p.cmd("run", &["--test-only", "--resume"]));
+    assert_eq!(v["verdict"], "pass");
+    let log = p.private().join("snapshots/s0/build/test.log");
+    let written = read(&log);
+    fs::write(&log, "changed").unwrap();
+    failure(
+        p.cmd("run", &["--benchmark-only", "--resume"]),
+        "build_dir_tree_sha256",
+    );
+    fs::write(&log, written).unwrap();
+    success(p.cmd("run", &["--benchmark-only", "--resume"]));
+    assert_eq!(p.control("build").len(), 1);
+}
+
+#[test]
 fn a_partial_s0_survives_a_failed_stage_but_no_changed_file() {
     let mut p = Project::new();
     p.env.push(("BUILD", "fail".into()));
-    failure(p.cmd("run", &["--build-only"]), "exit");
+    let source = |p: &Project| p.private().join("snapshots/s0/src/product/core/a.cc");
+    for args in [&["--build-only"][..], &["--build-only", "--resume"]] {
+        failure(p.cmd("run", args), "exit");
+        let source = source(&p);
+        assert!(source.metadata().unwrap().permissions().readonly());
+        let folder = source.parent().unwrap().metadata().unwrap();
+        assert!(cfg!(windows) || folder.permissions().readonly());
+    }
     let work = p.private().join("snapshots/s0");
-    failure(p.cmd("run", &["--build-only", "--resume"]), "exit");
     let failed = value(p.private().join("baseline-summary.json"));
     assert_eq!(failed["failedPhase"], "build");
     #[cfg(unix)]
@@ -130,6 +172,14 @@ fn an_atlas_of_other_sources_is_refused_or_reused_in_part() {
         assert!(text(&out).contains(line), "{line}: {}", text(&out));
     }
     assert!(!out.status.success() && p.control("build").is_empty());
+    assert_eq!(text(&out).matches("--atlas compared with S0").count(), 1);
+    // The mode helps an atlas that fails before it is compared, too.
+    let mut old = value(p.dir.join("atlas.json"));
+    old["compileConfig"]["units"] = json!([]);
+    fs::write(p.dir.join("old.json"), old.to_string()).unwrap();
+    let out = p.cmd("run", &["--atlas", "old.json"]);
+    assert!(text(&out).contains("compileConfig.units is missing"));
+    failure(out, "hint: --atlas-mode partial");
 
     let partial = ["--atlas", "atlas.json", "--atlas-mode", "partial"];
     success(p.cmd("run", &partial));
@@ -154,6 +204,19 @@ fn an_atlas_of_other_sources_is_refused_or_reused_in_part() {
             .success()
     );
     success(p.cmd("run", &[&partial[..], &["--resume"]].concat()));
+
+    // What the cache had makes no difference to the index.
+    let s0 = || {
+        let work = p.private().join("snapshots/s0");
+        ["base.json", "coverage.json"].map(|name| value(work.join(name)))
+    };
+    let reused = s0();
+    p.reset();
+    fs::remove_dir_all(p.dir.join("cache")).unwrap();
+    success(p.cmd("run", &["--baseline-only"]));
+    let cache = &value(p.private().join("work-host/s0/build-report.json"))["cache"];
+    assert_eq!((&cache["hits"], &cache["parsed"]), (&json!(0), &json!(2)));
+    assert_eq!(reused, s0());
 }
 
 #[test]
@@ -201,6 +264,34 @@ fn candidates_of_a_moved_atlas_are_found_in_s0() {
             .status
             .success()
     );
+}
+
+#[test]
+fn a_profile_ranks_the_functions_of_an_atlas_with_other_ids() {
+    let mut p = Project::indexed();
+    let other = read(p.dir.join("atlas.json")).replace("\"core::", "\"external::");
+    assert!(other.contains("\"external::hot1\""));
+    fs::write(p.dir.join("other.json"), other).unwrap();
+    // Without the profile, the loops of a.cc come first.
+    fs::write(p.dir.join("known"), "main;hot1 90\n").unwrap();
+    let cmd = p.tool("profile known {profile_out}");
+    p.set("profile", &format!("cpu_cmd = [{cmd}]"));
+    let args = ["--atlas", "other.json", "--atlas-mode", "candidates-only"];
+    success(p.cmd("run", &args));
+    let private = p.private();
+    let metrics = value(private.join("metrics-1.json"));
+    assert!(metrics["profile"]["core::hot1"].is_object(), "{metrics}");
+    let picked = value(private.join("round-1.json"));
+    assert_eq!(
+        (&picked[0]["id"], &picked[0]["kind"], &picked[0]["file"]),
+        (
+            &json!("core::hot1"),
+            &json!("profile"),
+            &json!("core/other.cc")
+        ),
+        "{picked}"
+    );
+    assert_eq!(chain(&p), json!(["s0", "s1"]));
 }
 
 #[cfg(unix)]
@@ -262,7 +353,7 @@ fn an_exit_code_is_the_whole_test_report() {
 
     let line = config.lines().find(|l| l.starts_with("test = ")).unwrap();
     p.config = config
-        .replace(line, "test = [\"sh\", \"-c\", \"exit 3\"]")
+        .replace(line, &format!("test = {}", p.tool("exit 3")))
         .replace("test_format = \"json\"", "test_format = \"exit-code\"");
     fs::remove_dir_all(p.dir.join("export")).unwrap();
     let v = summary(p.cmd("run", &["--test-only"]));
@@ -342,6 +433,52 @@ fn later_runs_learn_from_failures_but_never_of_a_holdout() {
 }
 
 #[test]
+fn a_plan_keeps_out_of_the_original_and_its_own_inputs() {
+    let mut p = Project::indexed();
+    // The original on the command line is not the copy that is analyzed.
+    let copy = p.dir.join("copy/product/core");
+    fs::create_dir_all(&copy).unwrap();
+    for name in ["a.cc", "other.cc"] {
+        fs::copy(p.dir.join("src/product/core").join(name), copy.join(name)).unwrap();
+    }
+    let config = p.config.clone();
+    let line = config.lines().find(|l| l.starts_with("prepared_dir"));
+    p.config = config.replace(line.unwrap(), "prepared_dir = \"copy\"");
+    p.plan(&[]);
+    for dir in ["src", "copy"] {
+        let args = ["--memory", &format!("{dir}/mem.jsonl")];
+        let v = p.plan(&args);
+        assert_eq!(v["diagnostics"][0]["field"], "--memory", "{dir}: {v}");
+        failure(p.cmd("run", &args), "overlaps the source");
+    }
+
+    let unit = json!({"parseMs": 1, "heuristicCost": 1});
+    let costs = json!({"schema": "repo-atlas-cost/1", "units": {"a": unit}});
+    fs::write(p.dir.join("cost.json"), costs.to_string()).unwrap();
+    fs::write(p.dir.join("lessons.jsonl"), "").unwrap();
+    for (flag, file) in [
+        ("--atlas", "atlas.json"),
+        ("--cost-profile", "cost.json"),
+        ("--memory", "lessons.jsonl"),
+    ] {
+        let before = read(p.dir.join(file));
+        let mut outs = vec![file.to_owned(), format!("copy/../{file}")];
+        let link = format!("{file}.link");
+        if fs::hard_link(p.dir.join(file), p.dir.join(&link)).is_ok() && cfg!(unix) {
+            outs.push(link);
+        }
+        for out in outs {
+            let v = p.plan(&[flag, file, "--external-links-out", &out]);
+            let last = v["diagnostics"].as_array().unwrap().last().cloned();
+            assert_eq!(last.unwrap()["field"], "--external-links-out", "{out}: {v}");
+            assert_eq!(read(p.dir.join(&out)), before, "{out}");
+        }
+    }
+    success(p.cmd("plan", &["--external-links-out", "links.jsonl"]));
+    assert_eq!(read(p.dir.join("links.jsonl")), "");
+}
+
+#[test]
 fn one_workload_is_planned_and_measured() {
     let mut p = with_holdout();
     let all = p.config[p.config.find("[[workloads]]").unwrap()..].to_owned();
@@ -404,11 +541,13 @@ fn a_brief_is_added_to_triage_on_request() {
 #[test]
 fn a_profile_is_cut_at_its_roots_or_at_the_seeds() {
     let mut p = Project::new();
-    fs::write(p.dir.join("known"), "main;hot0 90\n").unwrap();
+    let known = p.dir.join("known");
+    fs::write(&known, "main;hot0 90\n").unwrap();
     let cmd = p.tool("profile known {profile_out}");
     p.set("profile", &format!("cpu_cmd = [{cmd}]"));
     let config = p.config.clone();
     let mut ingest = |table: &str, line: &str, control: &str| {
+        let _ = fs::remove_file(p.dir.join("control.log"));
         p.config = config.clone();
         p.set(table, line);
         p.env = vec![("CONTROL", control.into())];
@@ -421,24 +560,23 @@ fn a_profile_is_cut_at_its_roots_or_at_the_seeds() {
         ingest("profile", roots, "one-root").0,
         "0.8.0+ for several profile.roots",
     );
+    let seed = r#"seed = ["core::hot0"]"#;
     for (table, line, control, args) in [
         ("profile", roots, "", "--root main --root hot0"),
-        (
-            "rsi",
-            r#"seed = ["core::hot0"]"#,
-            "",
-            "--root-if-stacks core::hot0",
-        ),
-        (
-            "rsi",
-            r#"seed = ["core::hot0"]"#,
-            "one-root",
-            "--root core::hot0",
-        ),
+        ("profile", r#"root = "hot0""#, "one-root", "--root hot0"),
+        ("rsi", seed, "", "--root-if-stacks core::hot0"),
     ] {
         let (out, last) = ingest(table, line, control);
         success(out);
         assert!(last.contains(args), "{args}: {last}");
+    }
+    // An older control binary refuses a root for a profile without stacks, so a seed is no root.
+    fs::write(&known, r#"[{"id": "core::hot0", "selfPct": 90.0}]"#).unwrap();
+    for control in ["one-root", ""] {
+        let (out, last) = ingest("rsi", seed, control);
+        success(out);
+        assert!(!last.is_empty() && !last.contains("--root "), "{last}");
+        assert_eq!(last.contains("--root-if-stacks"), control.is_empty());
     }
 }
 

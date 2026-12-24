@@ -928,6 +928,7 @@ impl RsiRound<'_> {
                 self.gate.wt,
                 &scope,
                 Some(&self.learning.memory),
+                None,
             )
         };
         if let Some((id, attempt)) = resume.interrupted {

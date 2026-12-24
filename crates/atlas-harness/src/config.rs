@@ -274,6 +274,11 @@ pub(crate) fn workload_roles<W: WorkloadSpec>(workloads: &[W]) -> BTreeMap<Strin
     workloads.iter().map(role).collect()
 }
 
+/// Whether a run with these `--workload` names measures the workload.
+fn is_selected<W: WorkloadSpec>(w: &W, names: &[String]) -> bool {
+    w.holdout() || names.is_empty() || names.iter().any(|n| n == w.name())
+}
+
 /// Keeps the named training workloads. Every holdout stays, as the gate still needs it.
 pub(crate) fn select_train_workloads<W: WorkloadSpec>(
     workloads: &mut Vec<W>,
@@ -284,8 +289,7 @@ pub(crate) fn select_train_workloads<W: WorkloadSpec>(
         let found = found.with_context(|| format!("unknown workload {name:?}"))?;
         ensure!(!found.holdout(), "workload {name:?} is a holdout");
     }
-    let named = |w: &W| names.is_empty() || names.iter().any(|n| n == w.name());
-    workloads.retain(|w| w.holdout() || named(w));
+    workloads.retain(|w| is_selected(w, names));
     ensure!(
         workloads.iter().any(|w| !w.holdout()),
         "at least one non-holdout workload is required"
@@ -412,6 +416,7 @@ pub fn load_config(
         );
     }
     let mut cfg: Config = toml::from_str(&text).with_context(|| path.display().to_string())?;
+    let selected = cli.as_ref().map_or(&[][..], |c| &c.args.workload);
     if let Some(cli) = cli {
         cli.apply(&mut cfg);
     }
@@ -496,7 +501,7 @@ pub fn load_config(
             && (cmds.iter().any(|s| needs_corpus(s))
                 || channel_profile_build_cmd(build, cpu).is_some_and(needs_corpus))
     };
-    if cfg.workloads.iter().any(|w| needs_corpus(&w.cmd))
+    if (cfg.workloads.iter()).any(|w| is_selected(w, selected) && needs_corpus(&w.cmd))
         || [
             &build.build_cmd,
             &build.test_cmd,

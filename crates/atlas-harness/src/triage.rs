@@ -4,6 +4,7 @@ use crate::{
     Mode, Queue,
     config::{Objective, Scope},
     macro_plan,
+    workspace::adopt::ParentMap,
 };
 use atlas_engine::{
     Engine, HotspotOptions, HotspotSort, HotspotsResult, MetricsSidecar, Node, Reached, RefsIndex,
@@ -644,11 +645,12 @@ pub fn rsi_candidates_scoped(
 ) -> anyhow::Result<Vec<Candidate>> {
     rsi_candidates_scoped_with_memory(
         atlas, queue, objective, sidecar, readonly, exhausted, skip_ids, target, scope, root,
-        filter, None,
+        filter, None, None,
     )
 }
 
-/// Scores in the full graph with optional cross-run memory hints applied before the limit.
+/// Scores in the full graph with optional cross-run memory hints applied before the limit. With
+/// `parent`, a cluster has only functions and types that the parent has too.
 #[allow(clippy::too_many_arguments)]
 pub fn rsi_candidates_scoped_with_memory(
     atlas: &Atlas,
@@ -663,6 +665,7 @@ pub fn rsi_candidates_scoped_with_memory(
     root: &Path,
     filter: &TriageScope,
     memory: Option<&crate::memory::MemoryView>,
+    parent: Option<&ParentMap<'_>>,
 ) -> anyhow::Result<Vec<Candidate>> {
     let view = base_view(atlas)?;
     let filter = ScopeFilter::of_view(&view, filter, || false)?.expect("no time budget");
@@ -691,13 +694,16 @@ pub fn rsi_candidates_scoped_with_memory(
     let mut macros = Vec::new();
     if with_macros {
         if let Some(s) = sidecar {
-            macros = macro_plan::discover(atlas, &view, root, s, objective, &loops, &excluded);
+            let member = |f: &Function| parent.is_none_or(|p| p.has(&f.id));
+            macros =
+                macro_plan::discover(atlas, &view, root, s, objective, &loops, &excluded, member);
             macros.retain(|c| {
-                resolve_candidate(atlas, c).is_some_and(|r| {
-                    filter.candidate(&r)
-                        && !exhausted.contains(&(r.id, r.fn_hash))
-                        && !skip_ids.contains(&c.id)
-                })
+                parent.is_none_or(|p| p.candidate(c.clone()).is_some())
+                    && resolve_candidate(atlas, c).is_some_and(|r| {
+                        filter.candidate(&r)
+                            && !exhausted.contains(&(r.id, r.fn_hash))
+                            && !skip_ids.contains(&c.id)
+                    })
             });
             macros = macro_plan::select_with_memory(atlas, &view, macros, queue.limit, memory);
         }
@@ -1936,6 +1942,7 @@ mod tests {
             Objective::Runtime,
             &[],
             |_| false,
+            |_| true,
         );
         // Sum self (14) and zero-self unexplained share (11 for a; b already has self_pct > 0).
         assert_eq!(
@@ -2316,6 +2323,7 @@ mod tests {
                 Path::new("."),
                 &TriageScope::default(),
                 memory,
+                None,
             );
             found.unwrap().into_iter().map(|c| c.id).collect()
         };

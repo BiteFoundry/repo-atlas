@@ -24,7 +24,7 @@ use anyhow::{Context, Error, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use stage_run::{S0Progress, S0Stage, StageClock, StageInputs, StageStop};
+use stage_run::{Clock, S0Progress, S0Stage, StageInputs, StageStop};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -454,7 +454,7 @@ pub(crate) fn run_plan(
                 .push((p4::slash(&string(root)), "<CLIENT_ROOT>".into()));
         }
         if let Some(file) = &memory_path {
-            memory::check_v2_path(file, root, cfg)
+            memory::check_v2_path(file, &[path, root], cfg)
                 .map_err(|_| invalid("--memory", "choose a file outside the sources"))?;
         }
         let atlas = atlas.as_deref().map(|p| {
@@ -520,11 +520,19 @@ pub(crate) fn run_plan(
         if let (Some(out), Some(root), Some(scan)) =
             (external_links_out, root, links.filter(|l| l.completed))
         {
+            let inputs = [
+                Some(file),
+                cfg.cpp.compile_commands.as_deref(),
+                cfg.vcs.prepared_manifest.as_deref(),
+                atlas.as_deref(),
+                cost_profile.as_deref(),
+                memory_path.as_deref(),
+            ];
             match export_links(
                 &cfg,
                 root,
                 path,
-                file,
+                &inputs,
                 &out,
                 &scan.all_items,
                 display.as_mut(),
@@ -998,7 +1006,7 @@ fn export_links(
     cfg: &ConfigV2,
     root: &Path,
     original: &Path,
-    file: &Path,
+    inputs: &[Option<&Path>],
     out: &Path,
     items: &[baseline::LinkIssue],
     mut redactor: Option<&mut Redactor>,
@@ -1029,14 +1037,7 @@ fn export_links(
             );
         }
     }
-    for input in [
-        Some(file),
-        cfg.cpp.compile_commands.as_deref(),
-        cfg.vcs.prepared_manifest.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for input in inputs.iter().flatten() {
         ensure!(dest != config::normalized(input)?, "export overlaps input");
         #[cfg(unix)]
         if let (Ok(a), Ok(b)) = (out.metadata(), input.metadata()) {
@@ -1496,6 +1497,16 @@ impl TreeData {
         }
         Ok(t)
     }
+    /// Makes the files read-only too. Their executable bits stay.
+    fn seal(&self, root: &Path) -> Result<()> {
+        for file in self.files.keys() {
+            let path = root.join(file);
+            let mut perm = path.metadata()?.permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(path, perm)?;
+        }
+        self.seal_dirs(root)
+    }
     fn seal_dirs(&self, root: &Path) -> Result<()> {
         #[cfg(unix)]
         for (name, (kind, _)) in self.shape.iter().rev() {
@@ -1636,8 +1647,9 @@ impl FsWorkspace {
         let src = slot.work.join("src");
         let mut edited = TreeData::read(&src)?;
         if self.config.workspace.new_files == NewFilesPolicy::Discard {
-            *discarded = stage_run::discard_new_files(&src, &base.shape, &edited.shape)?;
-            if !discarded.is_empty() {
+            let removed =
+                stage_run::discard_new_files(&src, &base.shape, &edited.shape, discarded)?;
+            if removed {
                 edited = TreeData::read(&src)?;
             }
         }
@@ -2199,7 +2211,8 @@ impl FsWorkspace {
             if cfg.atlas_mode == AtlasMode::Strict
                 && !(cpp::base_units(&atlas).is_empty() && report.is_some())
             {
-                self.check_base(&atlas)?;
+                self.check_base(&atlas)
+                    .map_err(|e| anyhow::anyhow!("{e:#}\n{}", adopt::MODE_HINT))?;
             }
             let used = adopt::decide_atlas_use(cfg.atlas_mode, &diff)?;
             summary["indexSkipped"] = json!(used == AtlasUse::Adopt);
@@ -2491,24 +2504,6 @@ fn tuple(dir: &Path) -> Result<Value> {
     }
     Ok(v)
 }
-fn program(name: &Path) -> Result<PathBuf> {
-    if name.is_file() {
-        return Ok(name.canonicalize()?);
-    }
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .flat_map(|d| {
-            [
-                d.join(name),
-                d.join(format!(
-                    "{}{}",
-                    name.display(),
-                    std::env::consts::EXE_SUFFIX
-                )),
-            ]
-        })
-        .find(|p| p.is_file())
-        .with_context(|| format!("program not found {}", name.display()))
-}
 impl FsWorkspace {
     fn append(&self, v: &Value) -> Result<()> {
         let mut f = fs::OpenOptions::new()
@@ -2545,20 +2540,7 @@ impl FsWorkspace {
             ),
         ]);
         let mut validator = |key: String, stage: Stage, cmd: &CmdSpec| -> Result<()> {
-            let inv = invoke(self, stage, cmd, &v)?;
-            let exe = Path::new(inv.argv.first().context("empty validator")?);
-            let file = inv.cwd.join(exe);
-            let file = if file.is_file() {
-                file
-            } else if let Some(path) = cfg.execution.env.get("PATH") {
-                std::env::split_paths(path)
-                    .map(|d| d.join(exe))
-                    .find(|p| p.is_file())
-                    .context("validator missing on execution PATH")?
-            } else {
-                program(exe)?
-            };
-            hashes.insert(key, digest(&file)?);
+            hashes.insert(key, self.program_digest(stage, cmd, &v)?);
             Ok(())
         };
         validator(
@@ -2585,12 +2567,7 @@ impl FsWorkspace {
                 )?;
             }
         }
-        let mut roles = BTreeMap::new();
         for w in &cfg.workloads {
-            roles.insert(
-                w.name.clone(),
-                if w.holdout { "holdout" } else { "train" }.into(),
-            );
             if w.oracle == OracleV2::Custom {
                 let version = measure::verify_custom_comparator_version(&s.src(), w, |cmd| {
                     execute(self, &invoke(self, Stage::Compare, cmd, &v)?)
@@ -2598,28 +2575,9 @@ impl FsWorkspace {
                 hashes.insert(format!("comparatorVersion.{}", w.name), version);
             }
         }
-        if let Some(cdb) = &cfg.cpp.compile_commands
-            && cfg.cpp.cdb_cmd.is_none()
-        {
-            hashes.insert("inputCdb".into(), digest(cdb)?);
-            hashes.insert(
-                "inputCdbAndRsp".into(),
-                cdb_remap::mapped_digest(
-                    cfg,
-                    &RemapPaths {
-                        original_root: self.original_root.clone(),
-                        workspace: s.src(),
-                        gen_dir: s.work.join("gen"),
-                        input: cdb.clone(),
-                        cdb_dir: s.cdb(),
-                        response_roots: cdb_remap::static_response_roots(
-                            cfg,
-                            &self.original_root,
-                            cdb,
-                        ),
-                    },
-                )?,
-            );
+        if let Some([cdb, with_rsp]) = self.input_cdb()? {
+            hashes.insert("inputCdb".into(), cdb);
+            hashes.insert("inputCdbAndRsp".into(), with_rsp);
         }
         for (key, file) in [
             ("atlas", a.atlas.as_deref()),
@@ -2632,35 +2590,12 @@ impl FsWorkspace {
         }
         if let (None, Some(cmd)) = (&a.atlas, &cfg.cpp.index_cmd) {
             let v = self.index_vars(&s, &m.snapshot_id);
-            let inv = invoke(self, Stage::Index, cmd, &v)?;
-            let exe = Path::new(&inv.argv[0]);
-            let file = if exe.components().count() > 1 {
-                executable(cfg, &inv.cwd.join(exe))
-            } else {
-                executable(cfg, exe)
-            };
-            let file = file.context("cpp.index_cmd executable not found")?;
-            hashes.insert("index_cmd".into(), digest(&file)?);
+            hashes.insert(
+                "index_cmd".into(),
+                self.program_digest(Stage::Index, cmd, &v)?,
+            );
         }
-        let mut settings = json!([
-            cfg,
-            self.original_root,
-            a.queue.exclude_prefix,
-            a.atlas,
-            a.queue.metrics,
-            corpus
-        ]);
-        // The seed scope picks candidates only, so it belongs to the agent settings.
-        let mut scope = serde_json::Map::new();
-        if let Some(rsi) = settings[0]["rsi"].as_object_mut() {
-            rsi.retain(|k, v| {
-                let agent = k.starts_with("seed") || k == "include_prefix";
-                if agent {
-                    scope.insert(k.clone(), v.take());
-                }
-                !agent
-            });
-        }
+        let (s0_config, scope) = self.s0_config(a, corpus)?;
         let mut agent = vec![
             json!(a.target),
             json!(a.agent_cmd),
@@ -2673,15 +2608,75 @@ impl FsWorkspace {
         Ok(serde_json::to_value(RunFingerprint {
             s0_snapshot_id: baseline::s0_snapshot_id(m)?,
             baseline_json_sha256: digest(&self.private().join("baseline.json"))?,
-            s0_config_sha256: sha(&serde_json::to_vec(&settings)?),
+            s0_config_sha256: s0_config,
             agent_config_sha256: (a.stage.stop().is_none())
                 .then(|| sha(json!(agent).to_string().as_bytes())),
             cdb_and_rsp_sha256: tree_hash(&s.cdb())?,
             generated_inputs_sha256: tree_hash(&s.work.join("gen"))?,
             corpus_sha256: tree_hash(corpus)?,
-            workload_roles: roles,
+            workload_roles: config::workload_roles(&cfg.workloads),
             validator_digests: hashes,
         })?)
+    }
+    /// The digest of the settings that S0 depends on, and the seed scope. That picks candidates
+    /// only, so it belongs to the agent settings.
+    fn s0_config(
+        &self,
+        a: &RunArgs,
+        corpus: &Path,
+    ) -> Result<(String, serde_json::Map<String, Value>)> {
+        let mut settings = json!([
+            self.config,
+            self.original_root,
+            a.queue.exclude_prefix,
+            a.atlas,
+            a.queue.metrics,
+            corpus
+        ]);
+        let mut scope = serde_json::Map::new();
+        if let Some(rsi) = settings[0]["rsi"].as_object_mut() {
+            rsi.retain(|k, v| {
+                let agent = k.starts_with("seed") || k == "include_prefix";
+                if agent {
+                    scope.insert(k.clone(), v.take());
+                }
+                !agent
+            });
+        }
+        Ok((sha(&serde_json::to_vec(&settings)?), scope))
+    }
+    /// The digests of a supplied CDB: the file, and what it maps to with its response files.
+    fn input_cdb(&self) -> Result<Option<[String; 2]>> {
+        let (cfg, s) = (&self.config, self.s0());
+        let Some(cdb) = &cfg.cpp.compile_commands else {
+            return Ok(None);
+        };
+        if cfg.cpp.cdb_cmd.is_some() {
+            return Ok(None);
+        }
+        let paths = RemapPaths {
+            original_root: self.original_root.clone(),
+            workspace: s.src(),
+            gen_dir: s.work.join("gen"),
+            input: cdb.clone(),
+            cdb_dir: s.cdb(),
+            response_roots: cdb_remap::static_response_roots(cfg, &self.original_root, cdb),
+        };
+        Ok(Some([digest(cdb)?, cdb_remap::mapped_digest(cfg, &paths)?]))
+    }
+    /// The digest of the program that a stage command runs. A bare name is looked up on PATH only.
+    fn program_digest(&self, stage: Stage, cmd: &CmdSpec, v: &Vars) -> Result<String> {
+        let inv = invoke(self, stage, cmd, v)?;
+        let exe = Path::new(inv.argv.first().context("empty command")?);
+        let file = if exe.components().count() > 1 {
+            let path = inv.cwd.join(exe);
+            path.is_file()
+                .then(|| path.clone())
+                .or_else(|| executable(&self.config, &path))
+        } else {
+            executable(&self.config, exe)
+        };
+        digest(&file.with_context(|| format!("program not found {}", exe.display()))?)
     }
     /// The build report that belongs to --atlas.
     fn supplied_report<'a>(&'a self, a: &'a RunArgs) -> Option<&'a Path> {
@@ -2710,14 +2705,14 @@ impl FsWorkspace {
         if let Some(next) = S0Stage::ALL.get(done.len()) {
             stage_run::cleanup_failed_stage_artifacts(self, *next)?;
         }
-        // The first command of a run opens its folders again when it fails.
+        // The finished stages are read-only again, whatever opened them since.
         let s = self.s0();
         for (stage, dir) in [
             (S0Stage::CollectS0, s.src()),
             (S0Stage::GenerateCdb, s.work.join("gen")),
         ] {
             if done.contains(&stage) {
-                TreeData::read(&dir)?.seal_dirs(&dir)?;
+                TreeData::read(&dir)?.seal(&dir)?;
             }
         }
         Ok(progress)
@@ -2728,7 +2723,7 @@ impl FsWorkspace {
         &self,
         inputs: &StageInputs,
         client: Option<&P4Client>,
-        clock: &StageClock,
+        clock: &Clock,
         progress: &mut S0Progress,
     ) -> Result<()> {
         let a = inputs.args;
@@ -2771,8 +2766,11 @@ impl FsWorkspace {
             save(&summary_file, &summary)?;
             if record {
                 if result.is_ok() {
-                    let digests = stage_run::stage_digests(self, inputs, stage)?;
+                    let done = &progress.completed_stages;
+                    let digests = stage_run::stage_digests(self, inputs, stage, done)?;
                     progress.complete(stage, digests, ms);
+                } else if stage == S0Stage::Tests {
+                    progress.tests_failed(self)?;
                 }
                 progress.elapsed_seconds = clock.elapsed();
                 stage_run::save_progress(self, progress)?;
@@ -2795,14 +2793,7 @@ impl FsWorkspace {
             S0Stage::CollectS0 => {
                 let m = baseline::collect(&self.config, client, &s.src())?;
                 save(&p.join("baseline.json"), &m)?;
-                let tree = TreeData::read(&s.src())?;
-                for file in tree.files.keys() {
-                    let path = s.src().join(file);
-                    let mut perm = path.metadata()?.permissions();
-                    perm.set_readonly(true);
-                    fs::set_permissions(path, perm)?;
-                }
-                tree.seal_dirs(&s.src())?;
+                TreeData::read(&s.src())?.seal(&s.src())?;
                 s.init()
             }
             S0Stage::GenerateCdb => self.generate(&s).map(drop),
@@ -2816,6 +2807,7 @@ impl FsWorkspace {
             S0Stage::Tests => {
                 let (code, outcome) = self.tests(&s)?;
                 progress.test_exit_code = code;
+                summary["testExitCode"] = json!(code);
                 summary["tests"] = match &outcome {
                     TestOutcome::Completed(t) => {
                         use test_runner::TestStatus::{Fail, Pass};
@@ -2843,7 +2835,7 @@ impl FsWorkspace {
     }
     /// Makes a measured S0 the current snapshot. current.json comes last: without it, a resumed run
     /// does all of this again.
-    fn finish_s0(&self, inputs: &StageInputs, clock: &StageClock) -> Result<()> {
+    fn finish_s0(&self, inputs: &StageInputs, clock: &Clock) -> Result<()> {
         let (s, p, a) = (self.s0(), self.private(), inputs.args);
         let m: Manifest = load(&p.join("baseline.json"))?;
         let meta = s.work.join("meta.json");
@@ -2880,8 +2872,14 @@ impl FsWorkspace {
             Err(e) => Err(e.into()),
         }
     }
+    /// The new snapshot and its log row.
     // The chain is durable before appending the ledger. Resume can replay the last record.
-    pub fn promote(&self, parent: &Current, s: &Slot, id: &CandidateIdentity) -> Result<Current> {
+    pub fn promote(
+        &self,
+        parent: &Current,
+        s: &Slot,
+        id: &CandidateIdentity,
+    ) -> Result<(Current, Value)> {
         let mut chain = parent.chain.clone();
         let name = format!("s{}", chain.len());
         let dir = self.private().join("snapshots").join(&name);
@@ -2973,7 +2971,7 @@ impl FsWorkspace {
         fs::rename(tmp, dir)?;
         save(&self.private().join("current.json"), &current)?;
         self.append(&row)?;
-        Ok(current)
+        Ok((current, row))
     }
     fn resume(&self, fingerprint: &Value, transition: bool) -> Result<Current> {
         let p = self.private();
@@ -3072,12 +3070,20 @@ impl Learning {
     /// Adds the finished arms among the log's rows to the memory, which takes each of them once.
     pub(crate) fn remember(&self, rows: &[Value]) -> Result<()> {
         if let Some(file) = &self.file {
-            let entries = rows
-                .iter()
-                .filter_map(|r| MemoryEntry::from_row(r, &self.roles));
-            memory::append(file, &entries.collect::<Vec<_>>())?;
+            memory::append(file, &self.entries(rows))?;
         }
         Ok(())
+    }
+    /// Adds rows that this process has just logged, without reading the memory again.
+    fn remember_new(&self, rows: &[Value]) -> Result<()> {
+        if let Some(file) = &self.file {
+            memory::append_new(file, &self.entries(rows))?;
+        }
+        Ok(())
+    }
+    fn entries(&self, rows: &[Value]) -> Vec<MemoryEntry> {
+        let entry = |r| MemoryEntry::from_row(r, &self.roles);
+        rows.iter().filter_map(entry).collect()
     }
     pub(crate) fn lessons(&self, candidate: &str) -> &[String] {
         let hint = self.memory.hint_for(candidate);
@@ -3408,6 +3414,7 @@ impl Round<'_> {
         }
         disjoint(&slots)?;
         let mut passes = Vec::new();
+        let mut rejected = Vec::new();
         std::thread::scope(|scope| -> Result<()> {
             let threads = slots
                 .into_iter()
@@ -3476,6 +3483,7 @@ impl Round<'_> {
                         row["outcome"] = json!("reject");
                         row["reason"] = json!(reason);
                         self.fs.append(&row)?;
+                        rejected.push(row);
                     }
                 }
                 self.clock.save(self.fs, self.round)?;
@@ -3483,7 +3491,7 @@ impl Round<'_> {
             Ok(())
         })?;
         passes.sort_by(|a, b| b.score.total_cmp(&a.score));
-        self.learning.remember(&self.fs.log_rows()?)?;
+        self.learning.remember_new(&rejected)?;
         Ok(passes)
     }
 }
@@ -3517,50 +3525,24 @@ fn disjoint(slots: &[Slot]) -> Result<()> {
     Ok(())
 }
 
-struct Clock {
-    start: Instant,
-    previous: u64,
-}
-impl Clock {
-    fn elapsed(&self) -> u64 {
-        self.previous + self.start.elapsed().as_secs()
-    }
-    fn check(&self, fs: &FsWorkspace) -> Result<()> {
-        ensure!(
-            self.elapsed() < fs.config.rsi.max_wall_seconds,
-            "max_wall_seconds"
-        );
-        Ok(())
-    }
-    fn save(&self, ws: &FsWorkspace, round: u32) -> Result<()> {
-        save(
-            &ws.private().join("budget.json"),
-            &json!({"elapsedSeconds":self.elapsed(),"round":round}),
-        )
-    }
-}
 impl FsWorkspace {
     /// The root options of ingest-profile: the profile's own roots, else the seeds that candidates
-    /// are reached from.
+    /// are reached from. A control binary from before v0.8.0 would refuse a profile without call
+    /// stacks for a seed, so it gets none.
     fn profile_roots(&self) -> Result<Vec<String>> {
         let (explicit, rsi) = (self.config.profile.effective_roots(), &self.config.rsi);
+        let control = self.control();
+        gate::check_multi_root(&control, &explicit)?;
         let callees = !matches!(rsi.seed_direction, Some(d) if d != triage::SeedDirection::Callees);
-        let seeds = if callees { rsi.seed.as_slice() } else { &[] };
-        let (flag, roots) = match explicit.as_slice() {
-            [] if seeds.is_empty() => return Ok(vec![]),
-            [_] => ("--root", explicit.as_slice()),
-            roots => {
-                let several = gate::Gate::control_bin_supports_multi_root(&self.control())?;
-                match (roots, several) {
-                    ([], true) => ("--root-if-stacks", seeds),
-                    ([], false) if seeds.len() == 1 => ("--root", seeds),
-                    ([], false) => return Ok(vec![]),
-                    (_, true) => ("--root", roots),
-                    (_, false) => {
-                        bail!("upgrade --control-bin to 0.8.0+ for several profile.roots")
-                    }
-                }
-            }
+        let (flag, roots) = if !explicit.is_empty() {
+            ("--root", explicit.as_slice())
+        } else if callees
+            && !rsi.seed.is_empty()
+            && gate::Gate::control_bin_supports_multi_root(&control)?
+        {
+            ("--root-if-stacks", rsi.seed.as_slice())
+        } else {
+            return Ok(vec![]);
         };
         let args = roots.iter().flat_map(|r| [flag.to_owned(), r.clone()]);
         Ok(args.collect())
@@ -3596,6 +3578,10 @@ impl FsWorkspace {
             .exclude_prefix
             .extend(excluded.into_iter().map(str::to_owned));
         let profile = &self.config.profile;
+        let mut roots = vec![];
+        if !(profile.cpu_cmd.is_empty() && profile.mem_cmd.is_empty()) {
+            roots = self.profile_roots()?;
+        }
         let mut merge = false;
         let out = self.private().join(format!("metrics-{round}.json"));
         for (label, cmds) in [("cpu", &profile.cpu_cmd), ("mem", &profile.mem_cmd)] {
@@ -3635,7 +3621,7 @@ impl FsWorkspace {
             ingest
                 .arg("--strip-prefix")
                 .arg(p.join("src").join(&self.config.workspace.source_subdir));
-            ingest.args(self.profile_roots()?);
+            ingest.args(&roots);
             if merge {
                 ingest.arg("--merge").arg(&out);
             }
@@ -3659,6 +3645,11 @@ impl FsWorkspace {
         let supplied = self.s0().work.join(TRIAGE_ATLAS);
         let supplied = (a.target.is_none() && supplied.is_file()).then_some(supplied);
         let supplied = supplied.as_deref().map(load_atlas).transpose()?;
+        let to_parent = (supplied.as_ref()).map(|s| adopt::ParentMap::new(s, &atlas));
+        let mut sidecar = queue.sidecar()?;
+        if let Some(map) = &to_parent {
+            sidecar = sidecar.map(|s| map.metrics(s));
+        }
         let limit = queue.limit;
         if supplied.is_some() {
             queue.limit = usize::MAX;
@@ -3667,7 +3658,7 @@ impl FsWorkspace {
             supplied.as_ref().unwrap_or(&atlas),
             &queue,
             r.objective,
-            queue.sidecar()?.as_ref(),
+            sidecar.as_ref(),
             &[],
             &Default::default(),
             &Default::default(),
@@ -3676,10 +3667,10 @@ impl FsWorkspace {
             &p.join("src").join(&self.config.workspace.source_subdir),
             &triage::run_scope(&r.seed, r.seed_direction, r.seed_depth, &r.include_prefix),
             Some(&learning.memory),
+            to_parent.as_ref(),
         )?;
-        if let Some(supplied) = &supplied {
-            let raw = Default::default();
-            found = adopt::map_triage_candidates_to_parent(supplied, &atlas, found, &raw);
+        if let Some(map) = &to_parent {
+            found = found.into_iter().filter_map(|c| map.candidate(c)).collect();
             // The memory knows the ids of the parent.
             found.sort_by_key(|c| learning.memory.is_demoted(&c.id));
             found.truncate(limit);
@@ -3761,8 +3752,9 @@ impl FsWorkspace {
                     if expired() {
                         return Ok("max_wall_seconds");
                     }
-                    *current = self.promote(current, &best.slot, &best.identity)?;
-                    learning.remember(&self.log_rows()?)?;
+                    let row;
+                    (*current, row) = self.promote(current, &best.slot, &best.identity)?;
+                    learning.remember_new(&[row])?;
                     won = true;
                     if !tournament {
                         for next in passes {
@@ -3786,8 +3778,10 @@ impl FsWorkspace {
                                 if expired() {
                                     return Ok("max_wall_seconds");
                                 }
-                                *current = self.promote(current, &pass.slot, &pass.identity)?;
-                                learning.remember(&self.log_rows()?)?;
+                                let row;
+                                (*current, row) =
+                                    self.promote(current, &pass.slot, &pass.identity)?;
+                                learning.remember_new(&[row])?;
                             }
                         }
                     }
@@ -3979,7 +3973,7 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
     };
     let memory_path = memory_file(&config, &a.memory)?;
     if policy.enabled {
-        memory::check_v2_path(&memory_path, &original_root, &config)?;
+        memory::check_v2_path(&memory_path, &[&a.repo, &original_root], &config)?;
     }
     let memory_file = policy.enabled.then(|| memory_path.clone());
     let protected = protected_context(
@@ -4092,8 +4086,8 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
     }
     let workloads = &ws.config.workloads;
     let learning = Learning::open(&p, policy, memory_path, a.resume, workloads)?;
-    let mut previous = 0;
-    if finished {
+    let mut progress = S0Progress::default();
+    let clock = if finished {
         let m = load(&p.join("baseline.json"))?;
         let mut budget: Value = load(&p.join("budget.json"))?;
         let measured = [StageStop::BaselineOnly, StageStop::BenchmarkOnly]
@@ -4109,53 +4103,47 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
             budget["round"] = json!(1);
             save(&p.join("budget.json"), &budget)?;
         }
-        previous = budget["elapsedSeconds"]
+        let elapsed = budget["elapsedSeconds"]
             .as_u64()
             .context("invalid budget")?;
-    }
-    if !finished || partial.is_some() {
-        let mut progress = if finished {
-            stage_run::load_progress(&ws)?
-                .context("S0 is finished, resume without a flag for one of its stages")?
-        } else if a.resume {
-            ws.resume_s0(&inputs)?
-        } else {
-            S0Progress::default()
-        };
-        let clock = StageClock::from_elapsed(progress.elapsed_seconds, start);
-        if !finished {
-            let mut run = || {
-                if !a.resume {
-                    ws.create(&control)?;
-                }
-                ws.run_s0(&inputs, client.as_ref(), &clock, &mut progress)?;
-                if partial.is_none() {
-                    ws.finish_s0(&inputs, &clock)?;
-                }
-                Ok(())
-            };
-            if let Err(e) = run() {
-                // A resumed run keeps the finished stages sealed.
-                if !a.resume {
-                    let _ = unseal_tree(&ws.run_dir);
-                }
-                return Err(e);
+        if partial.is_some() {
+            progress = S0Progress::finished(&ws, elapsed)?;
+        }
+        Clock::from_elapsed(elapsed, start)
+    } else {
+        if a.resume {
+            progress = ws.resume_s0(&inputs)?;
+        }
+        let clock = Clock::from_elapsed(progress.elapsed_seconds, start);
+        let mut run = || {
+            if !a.resume {
+                ws.create(&control)?;
             }
-            // Not the total just saved, which has the time since `start`.
-            previous = clock.prior();
+            ws.run_s0(&inputs, client.as_ref(), &clock, &mut progress)?;
+            if partial.is_none() {
+                ws.finish_s0(&inputs, &clock)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            // Finished stages that a resumed run can use stay sealed.
+            if progress.completed_stages.is_empty() {
+                let _ = unseal_tree(&ws.run_dir);
+            }
+            return Err(e);
         }
-        if let Some(stop) = partial {
-            let tests = (stop == StageStop::TestOnly)
-                .then(|| load(&ws.s0().work.join("tests.json")))
-                .transpose()?;
-            let summary = stage_run::partial_summary(&ws, stop, &progress, tests.as_ref());
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-            return Ok(());
-        }
+        clock
+    };
+    if let Some(stop) = partial {
+        let tests = (stop == StageStop::TestOnly)
+            .then(|| load(&ws.s0().work.join("tests.json")))
+            .transpose()?;
+        let summary = stage_run::partial_summary(&ws, stop, &progress, tests.as_ref());
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
     }
     let mut current = load(&p.join("current.json"))?;
     let budget: Value = load(&p.join("budget.json"))?;
-    let clock = Clock { start, previous };
     let m = load(&p.join("baseline.json"))?;
     let reason = if let Some(stop) = stop {
         stage_run::stage_stop_reason(stop).to_owned()
@@ -4481,6 +4469,24 @@ mod tests {
     }
 
     #[test]
+    fn a_new_empty_folder_is_discarded_and_the_edit_kept() -> Result<()> {
+        let (mut ws, m, parent) = setup("discard-folder")?;
+        let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
+        let src = s.work.join("src");
+        fs::write(src.join("product/core/f.cpp"), "new")?;
+        fs::create_dir(src.join("probe"))?;
+        let err = ws.collect_and_freeze(&parent, &s, &m).unwrap_err();
+        assert!(err.to_string().contains("created_dir: probe"), "{err}");
+        ws.config.workspace.new_files = NewFilesPolicy::Discard;
+        let mut discarded = vec![];
+        let frozen = ws.freeze(&parent, &s, &m, false, &mut discarded)?;
+        assert_eq!(frozen.changed_files, ["core/f.cpp"]);
+        assert!(discarded.is_empty() && !s.src().join("probe").exists());
+        remove_tree(&ws.run_dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn beam_rejects_contained_host_and_work_paths() -> Result<()> {
         let (ws, _, _) = setup("beam-paths")?;
         let mut slots = [ws.slot("slot-0", 1)?, ws.slot("slot-1", 1)?];
@@ -4582,7 +4588,7 @@ mod tests {
             &s.attempt().join("row.json"),
             &json!({"snapshotId":id.candidate_id,"parentId":"S0"}),
         )?;
-        let promoted = ws.promote(&parent, &s, &id)?;
+        let (promoted, _) = ws.promote(&parent, &s, &id)?;
         assert_eq!(promoted.chain, ["s0", "s1"]);
         let saved_cdb = crate::read(&ws.snapshot(&promoted).join("cdb/compile_commands.json"))?;
         assert!(!saved_cdb.contains("slot-0"));

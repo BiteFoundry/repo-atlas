@@ -26,6 +26,8 @@ pub fn shares(s: &MetricsSidecar, f: &Function) -> (f64, f64) {
     (cpu, mem)
 }
 
+/// `excluded` is asked for each file, `member` whether a function may be in a cluster.
+#[allow(clippy::too_many_arguments)]
 pub fn discover(
     atlas: &Atlas,
     view: &View<'_>,
@@ -34,11 +36,12 @@ pub fn discover(
     objective: Objective,
     smells: &[SmellItem],
     excluded: impl Fn(&str) -> bool,
+    member: impl Fn(&Function) -> bool,
 ) -> Vec<Candidate> {
     let functions = &view.snapshot.functions;
     let mut scores = BTreeMap::new();
     for (&id, &f) in functions {
-        if !excluded(&f.file) {
+        if !excluded(&f.file) && member(f) {
             let (cpu, mem) = shares(sidecar, f);
             let cpu = if cpu > 0.0 {
                 cpu
