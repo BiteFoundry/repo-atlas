@@ -554,6 +554,8 @@ pub fn is_metric_unsupported_error(stderr: &str) -> bool {
         let count = ["counting instructions", "counter", "counters", "perf"];
         let perf = [
             "perf_event_paranoid",
+            "kernel.perf_event_paranoid",
+            "/proc/sys/kernel/perf_event_paranoid",
             "perf_event_open",
             "failed to open perf event",
             "failed to open perf_event",
@@ -563,7 +565,7 @@ pub fn is_metric_unsupported_error(stderr: &str) -> bool {
         // The word alone may be the name of a file.
         let instructions = has_word(line, "instructions");
         let metric = instructions && (counter || has_words(line, &metric));
-        has(line, &perf)
+        has_words(line, &perf)
             || has_words(line, &denied)
                 && (counter || metric || instructions && has_words(line, &count))
             || has(line, &refused) && (has_word(line, "--metrics") || metric)
@@ -1306,6 +1308,7 @@ fi
             "hardware counter: EPERM",
             "perf_event: EACCES",
             "perf_event_paranoid",
+            "kernel.perf_event_paranoid = 2",
             "PMU: Permission denied (os error 13)",
             "cannot open the counter 'instructions': Permission denied (os error 13)",
             "Error: performance counters: Operation not permitted (os error 1)",
@@ -1335,6 +1338,8 @@ fi
             "cannot open 'instructions': Permission denied",
             "bench: cannot open instructions: Permission denied (os error 13)",
             "bench: invalid instructions in pmu.json",
+            "bench: failed to open perf_events.json: Permission denied (os error 13)",
+            "bench: cannot open perf_event_open.txt: Permission denied",
         ] {
             assert!(!is_metric_unsupported_error(stderr), "{stderr}");
         }
