@@ -49,12 +49,6 @@ label.pick { display: inline-flex; align-items: center; justify-content: center;
 label.pick:hover { opacity: .88; }
 input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .drop { margin-top: 16px; padding: 16px 14px; border: 1px dashed var(--line-strong); background: var(--bg); text-align: center; color: var(--muted); font: 12.5px var(--f-mono); }
-form.path { display: flex; margin-top: 14px; border: 1px solid var(--line-strong); background: var(--bg); }
-form.path:focus-within { border-color: var(--fg); }
-form.path input { flex: 1; min-width: 0; padding: 8px 10px; border: 0; background: transparent; font: 12.5px var(--f-mono); }
-form.path input:focus-visible { outline: none; }
-form.path button { padding: 0 14px; border: 0; border-left: 1px solid var(--line); background: var(--panel); font: 600 12px var(--f-mono); cursor: pointer; white-space: nowrap; }
-form.path button:hover { background: var(--inv-bg); color: var(--inv-fg); }
 #status { margin: 16px 0 0; color: var(--fg); font: 12.5px/1.5 var(--f-mono); }
 #status:empty { display: none; }
 #status.bad { color: var(--bad); background: var(--bad-soft); border: 1px solid var(--bad); padding: 10px 12px; white-space: pre-wrap; }
@@ -83,7 +77,6 @@ a.back { display: inline-block; margin-top: 16px; color: var(--fg); font: 500 12
       <label class="pick"><span id="pick-lb">파일 열기</span><input type="file" id="file" accept=".json,.html,application/json,text/html"></label>
     </div>
     <div class="drop" id="drop">파일을 이 창에 끌어다 놓아도 됩니다</div>
-    <form class="path" id="path-form"><input id="path" type="text" placeholder="또는 파일 경로" aria-label="파일 경로" autocomplete="off" spellcheck="false"><button type="submit" id="path-btn">경로로 열기</button></form>
     <p id="status" role="status"><!--STATUS--></p>
     <!--BACK-->
   </div>
@@ -99,8 +92,6 @@ const syncLang = () => {
     : '커맨드에서 함수까지의 호출 지도를 봅니다. <code>repo-atlas build</code>가 만든 <code>atlas-data.json</code>이나 <code>repo-atlas pack</code>이 만든 HTML 파일을 여세요.';
   document.getElementById('pick-lb').textContent = en ? 'Open file' : '파일 열기';
   document.getElementById('drop').textContent = en ? 'Or drop a file anywhere in this window' : '파일을 이 창에 끌어다 놓아도 됩니다';
-  document.getElementById('path').placeholder = en ? 'Or enter a file path' : '또는 파일 경로';
-  document.getElementById('path-btn').textContent = en ? 'Open path' : '경로로 열기';
 };
 syncLang();
 langBtn.addEventListener('click', () => {
@@ -135,11 +126,6 @@ document.getElementById('file').addEventListener('change', async e => {
   if (!f) return;
   // a file chosen here comes without its path, so it is not among the recent files
   await open(f.name, '/open', { method: 'POST', headers: { 'x-file-name': encodeURIComponent(f.name) }, body: await f.arrayBuffer() });
-});
-document.getElementById('path-form').addEventListener('submit', e => {
-  e.preventDefault();
-  const p = document.getElementById('path').value.trim();
-  if (p) open(p, '/open-path', { method: 'POST', body: p });
 });
 </script>
 </body>

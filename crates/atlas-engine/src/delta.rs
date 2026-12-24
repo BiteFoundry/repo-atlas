@@ -44,7 +44,8 @@ pub struct AtlasDelta {
     /// Whole replacement of `Atlas.refs` when it changed from base (empty clears `base.refs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<RefIndex>,
-    /// Whole replacement of `Atlas.tests` when it changed from base (empty clears `base.tests`).
+    /// Whole replacement of the tests (`Atlas.tests`, else those of the last snapshot) when they
+    /// changed from base. Applied, they are `Atlas.tests` alone; empty clears both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests: Option<Vec<Test>>,
     /// Whole replacement of `Atlas.fileHashes` when it changed from base (empty clears it).
@@ -95,6 +96,11 @@ fn tip_base(atlas: &Atlas) -> Cow<'_, Base> {
     })
 }
 
+/// The tests an atlas lists: its own, or without them those of its last snapshot `tip`.
+fn tests_of<'a>(atlas: &'a Atlas, tip: &'a Base) -> Option<&'a Vec<Test>> {
+    atlas.tests.as_ref().or(tip.tests.as_ref())
+}
+
 /// The patch that turns `base` into `head`, both at their last commit: the functions that are
 /// new or differ, the ids that are gone, the whole outgoing edge list of each kept function whose
 /// edges differ, and the crates, commands, refs, tests and file hashes when they differ.
@@ -137,7 +143,8 @@ pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> Atlas
         } else {
             None
         },
-        tests: (base.tests != head.tests).then(|| head.tests.clone().unwrap_or_default()),
+        tests: (tests_of(base, b) != tests_of(head, h))
+            .then(|| tests_of(head, h).cloned().unwrap_or_default()),
         file_hashes: (base.file_hashes != head.file_hashes)
             .then(|| head.file_hashes.clone().unwrap_or_default()),
     }
@@ -198,6 +205,8 @@ pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
     }
     if let Some(ts) = &delta.tests {
         out.tests = (!ts.is_empty()).then(|| ts.clone());
+        // the snapshot's own list is the base's: left there, it would be read before this one
+        out.base.tests = None;
     }
     if let Some(hashes) = &delta.file_hashes {
         out.file_hashes = (!hashes.is_empty()).then(|| hashes.clone());
@@ -510,6 +519,63 @@ mod tests {
         assert_eq!(d_clear.tests, Some(vec![]));
         assert_eq!(applied(&base, &d_clear).tests, None);
     }
+
+    #[test]
+    fn tests_of_the_snapshot_alone_roundtrip_through_delta() {
+        use crate::{SmellOptions, View, compute_static_metrics, smells, tests_for};
+        // what the tests make of an atlas: those that reach c, and the smells (unreached code)
+        let seen = |a: &Atlas| {
+            let h = History::new(a);
+            let view = View::new(h.snapshot(h.len() - 1));
+            let names: Vec<String> = (tests_for(a, &view, &["c"], None).tests.into_iter())
+                .map(|t| t.name)
+                .collect();
+            let metrics = compute_static_metrics(a, &view);
+            let smells = smells(a, &view, &metrics, None, &SmellOptions::default());
+            (names, smells)
+        };
+        let through = |base: &Atlas, head: &Atlas| {
+            let text = serde_json::to_string(&compute_delta(base, head, None)).unwrap();
+            let d: AtlasDelta = serde_json::from_str(&text).unwrap();
+            (d.tests.clone(), applied(base, &d))
+        };
+        let mut base = base();
+        base.base.commands.clear();
+        base.base.tests = Some(vec![test("t_f", "f")]);
+        let (tests, out) = through(&base, &base);
+        assert_eq!((tests, &out), (None, &base));
+
+        // only the snapshot's list changes: d is reached now and f is not
+        let mut head = base.clone();
+        head.base.tests = Some(vec![test("t_d", "d")]);
+        let (tests, out) = through(&base, &head);
+        assert_eq!(tests, head.base.tests);
+        assert_eq!((&out.tests, &out.base.tests), (&head.base.tests, &None));
+        // the same head with its list at the top gives the same patch and the same answers
+        let mut top = head.clone();
+        top.tests = top.base.tests.take();
+        assert_eq!(through(&base, &top), (tests, out.clone()));
+        assert_eq!(seen(&out), seen(&top));
+        assert_eq!(seen(&out).0, ["t_d"]);
+        assert_eq!(seen(&out).1, seen(&head).1);
+        assert_ne!(seen(&out).1, seen(&base).1);
+
+        // a base with both lists is not left with its old one under the new
+        let mut both = base.clone();
+        both.tests.clone_from(&both.base.tests);
+        assert_eq!(through(&both, &head).1, out);
+
+        // no tests in head: neither list is left
+        let mut bare = base.clone();
+        bare.base.tests = None;
+        for from in [&base, &both] {
+            let (tests, out) = through(from, &bare);
+            assert_eq!(tests, Some(vec![]));
+            assert_eq!(out, bare);
+            assert_eq!(seen(&out), seen(&bare));
+        }
+    }
+
     /// `base()` and one later commit `def`: `c` changed, `e` added, called by `d`.
     fn with_commit() -> Atlas {
         let mut a = base();

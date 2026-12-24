@@ -616,7 +616,12 @@ fn edges_only(graph: &Numbered<'_, '_>) -> EdgeDiff {
                 head = &head[1..];
                 let of_base = &p.base.edges[e.index as usize];
                 let of_head = &p.head.edges[g.index as usize];
-                let same = p.same(of_base.via, of_head.via) && p.same(of_base.ctx, of_head.ctx);
+                let sites = match (of_base.sites, of_head.sites) {
+                    (Some(b), Some(h)) => p.base.sites(b).eq(p.head.sites(h)),
+                    (b, h) => b.is_none() && h.is_none(),
+                };
+                let same =
+                    sites && p.same(of_base.via, of_head.via) && p.same(of_base.ctx, of_head.ctx);
                 if e.conf != g.conf || !same {
                     diff.metadata_changed += 1;
                 }
@@ -633,7 +638,7 @@ fn edges_only(graph: &Numbered<'_, '_>) -> EdgeDiff {
 
 /// `head` against `base`. Functions are matched by `renames`, then by (symbol or id, file, crate),
 /// then by (symbol, file); several records of one key (build variants) pair in line order. An edge is its (from, to, kind);
-/// a change of `conf`, `via` or `ctx` alone is only counted. `semanticOnly` lists the functions with
+/// a change of `conf`, `via`, `ctx` or `sites` alone is only counted. `semanticOnly` lists the functions with
 /// the same body hash whose direct (not inferred) edges in or out changed.
 ///
 /// `hasSemHash` says whether some matched pair has `semHash` on both sides (C/C++ atlases of
@@ -867,6 +872,34 @@ mod tests {
             &GraphDiffOptions::default(),
         );
         assert_eq!(same["functions"]["semanticOnly"], json!([]));
+    }
+
+    #[test]
+    fn a_moved_call_site_is_a_metadata_change() {
+        let base = atlas(&BODIES, &[("f", "a", false), ("f", "b", false)], &["f"]);
+        let changed = |change: &dyn Fn(&mut Atlas)| {
+            let mut head = base.clone();
+            change(&mut head);
+            let d = graph_diff(&base, &head, &GraphDiffOptions::default());
+            assert_eq!(d["edges"], json!({"added": [], "removed": []}));
+            assert_eq!(d["functions"]["semanticOnly"], json!([]));
+            d["edgeMetadataChanged"].clone()
+        };
+        assert_eq!(changed(&|_| {}), 0);
+        let site = |a: &mut Atlas| a.base.edges[0].sites.as_mut().expect("sites")[0].clone();
+        assert_eq!(
+            changed(&|a| a.base.edges[0].sites.as_mut().expect("sites")[0].line = 4),
+            1
+        );
+        // one more call of the same function, and sites not recorded at all
+        assert_eq!(
+            changed(&|a| {
+                let again = site(a);
+                a.base.edges[0].sites.as_mut().expect("sites").push(again);
+            }),
+            1
+        );
+        assert_eq!(changed(&|a| a.base.edges[0].sites = None), 1);
     }
 
     #[test]

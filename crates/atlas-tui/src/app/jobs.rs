@@ -43,6 +43,15 @@ pub struct Helpers<'a> {
     pub verdicts_started: Arc<AtomicBool>,
 }
 
+impl<'a> Cur<'a> {
+    fn view(&self) -> &View<'a> {
+        match self {
+            Cur::Plain(v) => v,
+            Cur::Compare { merged, .. } => &merged.view,
+        }
+    }
+}
+
 /// Work for the worker thread (see [`crate::worker`]).
 pub enum Job<'a> {
     Compute(Request<'a>),
@@ -76,10 +85,7 @@ pub fn compute_until<'a>(
     if stop() {
         return None;
     }
-    let view = match &cur {
-        Cur::Plain(v) => v,
-        Cur::Compare { merged, .. } => &merged.view,
-    };
+    let view = cur.view();
     let stats = view.reach_counts();
     if stop() {
         return None;
@@ -270,7 +276,8 @@ impl<'a> App<'a> {
     }
 
     /// Puts a computed comparison on screen, unless a newer one was asked for since. Returns
-    /// whether it did.
+    /// whether the screen has to be drawn again: a snapshot without commands is not shown, and the
+    /// status line says so.
     ///
     /// The command and the function stay as before. A cursor the user moved while the comparison
     /// was being made (in the command list, the tree, the function panel or the impact pane) stays
@@ -283,6 +290,15 @@ impl<'a> App<'a> {
             return false;
         }
         self.pending = None;
+        // every pane needs a command: a commit without any keeps the comparison on screen
+        if ready.cur.view().snapshot.commands.is_empty() {
+            self.marks = None;
+            if let Some(w) = &self.worker {
+                let _ = w.send(Job::Free(ready.cur));
+            }
+            self.status = Some("커맨드가 없는 커밋이라 화면을 바꾸지 않음".into());
+            return true;
+        }
         let now = self.marks();
         let was = self.marks.take().unwrap_or_else(|| now.clone());
         let keep_list = now.list.filter(|_| was.list != now.list);
@@ -497,5 +513,75 @@ impl<'a> App<'a> {
             let h = head.max(1);
             self.set_range(true, base.min(h - 1), h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atlas_model::Atlas;
+    use pretty_assertions::assert_eq;
+    use serde_json::{Value, json};
+
+    /// Three commits with 12, 0 and 12 commands.
+    fn history() -> Atlas {
+        let commands: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({"id": format!("bin:c{i}"), "group": "bin", "verb": "RUN",
+                       "label": format!("c{i}"), "root": "f"})
+            })
+            .collect();
+        let ids: Vec<&Value> = commands.iter().map(|c| &c["id"]).collect();
+        Atlas::from_value(json!({
+            "schema": atlas_model::SCHEMA, "repo": {"name": "t"},
+            "crates": [{"id": "app", "name": "app"}],
+            "base": {
+                "commit": {"sha": "s0"},
+                "functions": [{"id": "f", "crate": "app", "name": "f", "file": "src/a.rs",
+                               "line": 1, "code": "fn f() {}", "hash": "h"}],
+                "edges": [], "commands": commands,
+            },
+            "commits": [
+                {"sha": "s1", "title": "drop", "delta": {"commands": {"removed": ids}}},
+                {"sha": "s2", "title": "back", "delta": {"commands": {"added": commands}}},
+            ],
+        }))
+        .expect("atlas")
+    }
+
+    #[test]
+    fn a_commit_without_commands_keeps_the_view_and_says_so() {
+        let atlas = history();
+        let mut app = App::new(&atlas).expect("app");
+        let before = crate::screen(&mut app, 140, 40);
+        // made at once, against the commit before it and alone
+        app.choose_commit(1);
+        let status = app.status.take().expect("status");
+        assert!(status.contains("커맨드가 없는 커밋"), "{status}");
+        assert_eq!((app.diff_on, app.base, app.head), (true, 1, 2));
+        assert_eq!(app.view().snapshot.commands.len(), 12);
+        assert!(app.pending.is_none() && app.marks.is_none());
+        assert_eq!(crate::screen(&mut app, 140, 40), before);
+        app.set_range(false, 1, 1);
+        assert!(app.status.take().is_some());
+
+        // made by the worker: the result is freed there and the status line is drawn again
+        let (tx, jobs) = std::sync::mpsc::channel();
+        app.worker = Some(tx);
+        app.choose_commit(1);
+        let Ok(Job::Compute(req)) = jobs.try_recv() else {
+            panic!("no request");
+        };
+        assert!(app.apply(compute(&app.engine, req)));
+        assert!(matches!(jobs.try_recv(), Ok(Job::Free(_))));
+        assert!(app.status.is_some() && app.pending.is_none());
+        app.worker = None;
+
+        // the other commits still open
+        app.choose_commit(0);
+        assert_eq!((app.diff_on, app.head), (false, 0));
+        app.choose_commit(2);
+        assert_eq!((app.diff_on, app.base, app.head), (true, 1, 2));
+        assert_eq!(app.view().snapshot.commands.len(), 12);
     }
 }
