@@ -173,17 +173,59 @@ pub(super) fn includes(
     mut directives: HashMap<PathBuf, Vec<Option<PathBuf>>>,
 ) -> (Vec<PathBuf>, bool) {
     let mut roots = vec![unit.file.clone()];
+    let push_root = |roots: &mut Vec<PathBuf>, f: &str| {
+        if !f.is_empty() {
+            roots.push(absolute(&unit.dir, f).into());
+        }
+    };
+    let observe_forwarded = |roots: &mut Vec<PathBuf>, word: &str, expect_file: &mut bool| {
+        if std::mem::take(expect_file) {
+            push_root(roots, word);
+            return;
+        }
+        if matches!(word, "-include" | "-imacros") {
+            *expect_file = true;
+        } else if !word.starts_with("-include-pch")
+            && let Some(rest) = word
+                .strip_prefix("-include")
+                .or_else(|| word.strip_prefix("-imacros"))
+        {
+            push_root(roots, rest.strip_prefix('=').unwrap_or(rest));
+        }
+    };
+    let (mut fe_file, mut pp_file) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let file = match a.as_str() {
-            "-include" | "-imacros" => it.next().map(String::as_str),
-            _ if a.starts_with("-include-pch") => None,
-            _ => a
-                .strip_prefix("-include")
-                .or_else(|| a.strip_prefix("-imacros")),
-        };
-        if let Some(f) = file {
-            roots.push(absolute(&unit.dir, f).into());
+        match a.as_str() {
+            "-Xclang" => {
+                if let Some(word) = it.next() {
+                    observe_forwarded(&mut roots, word, &mut fe_file);
+                }
+            }
+            "-Xpreprocessor" => {
+                if let Some(word) = it.next() {
+                    observe_forwarded(&mut roots, word, &mut pp_file);
+                }
+            }
+            f if f.starts_with("-Wp,") => {
+                for word in f["-Wp,".len()..].split(',') {
+                    observe_forwarded(&mut roots, word, &mut pp_file);
+                }
+            }
+            "-include" | "-imacros" => {
+                if let Some(f) = it.next() {
+                    push_root(&mut roots, f);
+                }
+            }
+            f if f.starts_with("-include-pch") => {}
+            f => {
+                if let Some(rest) = f
+                    .strip_prefix("-include")
+                    .or_else(|| f.strip_prefix("-imacros"))
+                {
+                    push_root(&mut roots, rest);
+                }
+            }
         }
     }
     let mut seen = HashSet::new();
