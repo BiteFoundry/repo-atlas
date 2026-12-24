@@ -2,6 +2,43 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.9.0 (2026-12-25)
+
+대규모 C/C++ 색인·운영 진단 도구(`cache stats|verify|inspect`, `cdb audit --semantic --sample-by-config`, `build --progress-jsonl`, `atlas-harness status`, 외부 커버리지·`tests: 0` 5종 분해)와 RSI 진단·리포트 고도화(외부 리프 호출자 `externalSelfPct` 승격·DHAT churn 분리, v1/v2 누적 2단계 retry, `instructions` 프로브/폴백, A/B `min..max` 범위 및 v2 리포트 표)를 통합한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1`, `ABIN` v1 **유지**
+- **신규 선택 사이드카 필드 (`deny_unknown_fields` 유지, 비어 있을 때 직렬화 생략)**:
+  - `repo-atlas-coverage/1`: `observedFiles`, `unmappedFiles`(`unmappedFiles ⊆ observedFiles`), `measuredZeroSymbols`, `tests[].mappedFiles`, `stats.{ambiguousRecords, ambiguousSample}` 추가
+  - `repo-atlas-metrics/1`: `ProfileMetric.externalSelfPct` 추가
+  - `v0.9.0`은 구버전 사이드카를 모두 읽고, 신규 필드가 비어 있는 파일은 `v0.8.x`도 읽을 수 있다. 신규 필드가 채워진 파일은 `v0.9.0+` 리더가 필요하다.
+- **신규 진행·상태 스키마**: `repo-atlas-progress/1`(`repo-atlas build --progress-jsonl`), `atlas-harness-progress/1`(`atlas-harness run --progress-jsonl`), `atlas-harness-status/1`(`atlas-harness status --format json`) 추가
+- **파싱 캐시 (`EXTRACT_VERSION = 1`, `repo-atlas-cpp-cache/28` / `AC28` 유지)**:
+  - `v0.8.0`에서 만든 기존 `.r28` TU/PCH 캐시는 재사용된다(포워드 `-Xpreprocessor`/`-Xclang` 강제 인클루드·전처리기 환경 변수·새도잉 감시 확장 대상 TU는 `search_shadow_v2` / `forwarded_forced_inc_v1` 키 태그로 정확하게 분리 무효화).
+- **묶은 형식(`packed`)**: 판 **4 유지**(`v0.9.0` 버전 동기화에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.9.0`**으로 동기화
+
+### 주요 변경 사항
+
+- **읽기 전용 C++ 캐시 진단 (`repo-atlas cache stats | verify | inspect`, `crates/atlas-cpp/src/{cache,cache_ops,pch/store,parse/*}.rs`, `crates/atlas-cli/src/cache_cmd.rs`)**:
+  - `cache stats`·`cache verify [--deep]`(완전 오프라인·`libclang` 미로드, 고아 `.pch` 통계, 절대 오프셋 프레임·LZ4/postcard `StoredIr` 무결성 검증, 손상 exit `1` vs I/O·심볼릭 링크·권한 오류 exit `2` 분리) 및 `cache inspect`(기존 CDB·File API 읽기 전용 로드, `Hit`/`DepModified`/`Shadowed`/`ErrorCachedExcluded` 등 미스 원인 및 구 salt 요약) 추가
+  - Clang 18 헤더 검색 순서(`-iquote`, `-I`, `-isystem`, `-resource-dir`, 타깃 sysroot, `-idirafter`, `CPATH`/`C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH`/`INCLUDE`), `-include`/`-imacros` 강제 인클루드, 에페메랄 격리 작업 디렉터리(`EmptyWorkDir`), `#include_next` 및 `#if`/`#elif` `__has_include` 섀도잉 감시 정밀화
+- **컴파일 DB 정적·의미 감사 (`repo-atlas cdb audit --semantic --sample-by-config`, `crates/atlas-cpp/src/cdb.rs`, `crates/atlas-cli/src/cdb.rs`)**:
+  - 기존 `cdb audit` JSON 출력과 exit `0` 호환을 유지하면서 `--semantic`, `--sample-by-config <N>`, `--max-samples <N>`으로 컴파일 설정 그룹별 아웃오브프로세스 크래시 격리 시험 파싱 추가
+  - 6대 CDB 함정(`whitespace_macro`, `shell_quote`, `non_source_input`, `lang_std_mismatch`, `resource_header_collision`, `openmp_issue`)을 정밀 분류하며 정상 `-DMSG="a b"`, `-x c++ a.c -std=gnu++17`, 오류 없는 `-fopenmp` 오탐 제거
+- **실시간 진행 JSONL & 읽기 전용 하네스 상태 조회 (`crates/atlas-cpp/src/{progress,build,worker,pch/mod,shard_gather,history}.rs`, `crates/atlas-cli/src/{run_build,cpp_build,script_build,output_guard}.rs`, `crates/atlas-harness/src/{progress,status}.rs`)**:
+  - `repo-atlas build --progress-jsonl <PATH>`로 모든 언어·`--shard`·`--shard-queue`·`--pch-warm`·히스토리 빌드의 단계·파싱·PCH·종료 이벤트를 실시간 JSONL로 기록(기존 stderr 불변, 기존 비-progress 원본/0바이트 파일 및 외부 입력 경로 덮어쓰기 차단)
+  - `atlas-harness run --progress-jsonl <PATH>`(신규 파일 보호·`--resume` `runId` 검증·holdout 비노출)와 완전 읽기 전용 `atlas-harness status <PATH> [--run <ID>] [--format text|json]`(`completed`/`partial_s0`/`failed_s0`/`in_progress_s0`/`in_progress_rsi`/`in_progress_legacy`, `finalizing` 단계 및 `unrecordedSlots` 표기) 추가
+- **외부 커버리지(`lcov`·`file_map`) & `tests: 0` 5종 분해 (`crates/atlas-engine/src/{sidecar,tests_for,impact}.rs`, `crates/atlas-cli/src/{ingest,mcp/tools/impact}.rs`, `crates/atlas-harness/src/{triage,context,workspace/adopt}.rs`)**:
+  - `ingest-coverage --format lcov`(`TN:`/`SF:`/`FNDA:`/`DA:`)와 Generic JSON 파일 매핑(`mappedFiles`, `source: "file_map"`) 추가. `file_map`은 목록·집계에 표시하되 실행 게이트(`Pack.tests`), `impact`의 `no_tests`(+15점) 해제, `Confidence::High` 승격에서 엄격히 분리
+  - 테스트 0건 사유를 `measured_zero`/`out_of_scope`/`unmapped`/`no_coverage`/`none` 5종(`ZeroTestsReason`)으로 결정적 분해해 `tests_for`·`impact`·MCP·`triage`에 연결하고, `atlas-harness` `--coverage`·`rsi.coverage` 지문·`plan --redact`·`ParentMap::coverage` 연동
+- **외부 리프 호출자 귀속·DHAT churn 분리·누적 2단계 retry·`instructions` 프로브·리포트 고도화 (`crates/atlas-cli/src/ingest.rs`, `crates/atlas-harness/src/{triage,macro_plan,context,measure,ledger,ratchet,workspace,workspace/retry,report}.rs`)**:
+  - `folded`/`perf-script`의 `Unmapped` 리프를 최초 매핑 호출자의 `externalSelfPct`로 승격(`Ambiguous` 비승격, 조상 `totalPct` 보존, 합계 `<= 100%`)하고 `triage`/`macro_plan`/`context`에 연동; DHAT `peak_live_pct == 0 && alloc_pct > 0` 순수 churn 함수를 별도 티어·시드 구제 및 `ProfileDiff` 표시로 분리
+  - v1 재시도 프롬프트에 `staged_diff_shortstat()` 첨부, v2에서 train 미달·holdout 통과(Stage 2b) 시 직전 변경 위에서 시작하는 누적 2단계 retry(`CarryOver`) 구현(holdout 비노출, 실패·승격·`--resume` 시 깨끗이 재시작)
+  - Unix 기본 `hyperfine --metrics instructions` 실행 시 명시적 미지원 stderr에 한해 1회 `wall` 폴백(`Some(Instructions)` 잠금 후에는 strict 유지), A/B 페어별 `minSpeedupPct`/`maxSpeedupPct`/`minRssReductionPct`/`maxRssReductionPct` 산출, v1 라운드 요약 및 v2 후보·워크로드·최종 검증·메모리 요약 Markdown 리포트 보강
+
 ## v0.8.0 (2026-12-24)
 
 RSI 후보 지능·단계별 S0 실행·교차 실행 장기 학습 메모리·워크로드별 목표 세분화(Phase 2)와 대형 C/C++ 현장 피드백 5건(F1–F5: 버전 독립 캐시 키·`cache prune`, `--atlas` 부분 캐시 재사용/`candidates-only`, 새 파일 기각 사유/`new_files = "discard"`, `ingest-profile` 한정자 매칭·모호 집계, `test_format = "exit-code"`)을 통합한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
