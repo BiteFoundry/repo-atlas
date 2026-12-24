@@ -1,9 +1,9 @@
 //! Profile-guided clusters of connected functions, structural smells and shared data.
 use crate::config::Objective;
-use crate::triage::{Candidate, metric};
+use crate::triage::{Candidate, cpu_share, metric};
 use atlas_engine::{
-    MetricsSidecar, Reached, SmellItem, SmellKind, View, build_refs_index, extract_signature,
-    tests_for,
+    CoverageSidecar, MetricsSidecar, Reached, SmellItem, SmellKind, View, build_refs_index,
+    extract_signature, tests_for,
 };
 use atlas_model::{
     Atlas,
@@ -20,10 +20,25 @@ pub fn shares(s: &MetricsSidecar, f: &Function) -> (f64, f64) {
     let cpu = if s.profile_source.as_deref() == Some("dhat") {
         0.0
     } else {
-        metric(&s.profile, f).map_or(0.0, |p| p.self_pct)
+        metric(&s.profile, f).map_or(0.0, cpu_share)
     };
     let mem = metric(&s.memory, f).map_or(0.0, |m| m.peak_live_pct.unwrap_or(m.alloc_pct));
     (cpu, mem)
+}
+
+/// The share of all allocations of a function that has nothing live at the peak.
+pub fn churn_alloc_share(s: &MetricsSidecar, f: &Function) -> f64 {
+    metric(&s.memory, f)
+        .filter(|m| m.peak_live_pct == Some(0.0))
+        .map_or(0.0, |m| m.alloc_pct)
+}
+
+/// The memory share that finds clusters: at the peak, or the churn of a function without one.
+fn mem_seed_share(s: &MetricsSidecar, f: &Function) -> f64 {
+    match churn_alloc_share(s, f) {
+        churn if churn > 0.0 => churn,
+        _ => shares(s, f).1,
+    }
 }
 
 /// `excluded` is asked for each file, `member` whether a function may be in a cluster.
@@ -39,7 +54,13 @@ pub fn discover(
     member: impl Fn(&Function) -> bool,
 ) -> Vec<Candidate> {
     let functions = &view.snapshot.functions;
-    let mut scores = BTreeMap::new();
+    let by_objective = |cpu: f64, mem: f64| match objective {
+        Objective::Runtime => cpu,
+        Objective::Memory => mem,
+        Objective::Pareto => cpu.max(mem),
+    };
+    // `scores` finds and orders the members, `parts` (CPU, memory, churn) scores their cluster
+    let (mut scores, mut parts) = (BTreeMap::new(), BTreeMap::new());
     for (&id, &f) in functions {
         if !excluded(&f.file) && member(f) {
             let (cpu, mem) = shares(sidecar, f);
@@ -48,14 +69,8 @@ pub fn discover(
             } else {
                 crate::triage::unattributed_cpu_pct(view, sidecar, f)
             };
-            scores.insert(
-                id,
-                match objective {
-                    Objective::Runtime => cpu,
-                    Objective::Memory => mem,
-                    Objective::Pareto => cpu.max(mem),
-                },
-            );
+            scores.insert(id, by_objective(cpu, mem_seed_share(sidecar, f)));
+            parts.insert(id, (cpu, mem, churn_alloc_share(sidecar, f)));
         }
     }
     let hottest = |a: &&str, b: &&str| scores[b].total_cmp(&scores[a]).then(a.cmp(b));
@@ -84,7 +99,11 @@ pub fn discover(
                    mut ids: Vec<&str>,
                    type_def: Option<(String, u32)>| {
         ids.truncate(MAX_MEMBERS);
-        let score = ids.iter().map(|id| scores[id]).sum();
+        // churn counts only where no member has memory at the peak
+        let live = ids.iter().any(|id| parts[id].1 > 0.0);
+        let score = (ids.iter().map(|id| parts[id]))
+            .map(|(cpu, mem, churn)| by_objective(cpu, if live { mem } else { churn }))
+            .sum();
         if pattern != "struct" && (ids.len() < 2 || score < COMBINED) {
             return;
         }
@@ -327,12 +346,25 @@ pub fn rust_definitions(atlas: &Atlas, root: &Path) -> BTreeMap<String, (String,
 
 /// Rank only surviving candidates. Compute full reach counts for the chosen clusters.
 /// A `demoted` cluster, which failed in earlier runs, comes last and so displaces no other.
+#[allow(dead_code)] // the queue calls the variant below; this signature stays for other callers
 pub fn select_with_memory(
+    atlas: &Atlas,
+    view: &View<'_>,
+    raw: Vec<Candidate>,
+    limit: usize,
+    demoted: impl Fn(&Candidate) -> bool,
+) -> Vec<Candidate> {
+    select_with_memory_with_coverage(atlas, view, raw, limit, demoted, None)
+}
+
+/// [`select_with_memory`] whose test counts include what a coverage sidecar has.
+pub fn select_with_memory_with_coverage(
     atlas: &Atlas,
     view: &View<'_>,
     mut raw: Vec<Candidate>,
     limit: usize,
     demoted: impl Fn(&Candidate) -> bool,
+    coverage: Option<&CoverageSidecar>,
 ) -> Vec<Candidate> {
     let reached = |c: &Candidate| {
         c.members
@@ -367,7 +399,7 @@ pub fn select_with_memory(
             .map(|k| &k.command.id)
             .collect::<BTreeSet<_>>()
             .len();
-        c.tests = tests_for(atlas, view, &ids, None).tests.len();
+        c.tests = tests_for(atlas, view, &ids, coverage).tests.len();
         selected.push(c);
     }
     selected
@@ -492,6 +524,37 @@ mod tests {
         assert_eq!(pick(&s, Objective::Memory)[0].score, 6.0);
         s.memory.get_mut("b").unwrap().alloc_pct = 2.99;
         assert!(pick(&s, Objective::Memory).is_empty());
+    }
+
+    #[test]
+    fn a_chain_of_pure_churn_scores_by_its_allocations() {
+        let a = atlas(
+            &[("a", 1, "fn a() {}"), ("b", 2, "fn b() {}")],
+            &[("a", "b", 0)],
+            &[],
+            &["a"],
+        );
+        let mut s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","memory":{
+            "a":{"peakLivePct":0,"allocPct":3},"b":{"peakLivePct":0,"allocPct":3}}}"#,
+        )
+        .unwrap();
+        for objective in [Objective::Memory, Objective::Pareto] {
+            let found = plan(&a, &s, objective, Path::new("."));
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                (found[0].id.as_str(), found[0].score),
+                ("macro:chain:a", 6.0)
+            );
+            assert_eq!(found[0].members, ["a", "b"]);
+        }
+        assert!(plan(&a, &s, Objective::Runtime, Path::new(".")).is_empty());
+        // shares of the peak and of all allocations do not add up
+        s.memory.get_mut("b").unwrap().peak_live_pct = Some(5.5);
+        assert_eq!(
+            plan(&a, &s, Objective::Memory, Path::new("."))[0].score,
+            5.5
+        );
     }
 
     #[test]

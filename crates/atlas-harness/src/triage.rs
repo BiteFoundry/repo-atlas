@@ -7,9 +7,10 @@ use crate::{
     workspace::adopt::ParentMap,
 };
 use atlas_engine::{
-    Engine, HotspotOptions, HotspotSort, HotspotsResult, MetricsSidecar, Node, Reached, RefsIndex,
-    SmellItem, SmellKind, SmellOptions, SmellsResult, StaticMetricsIndex, StaticTestReach, View,
-    build_refs_index, compute_static_metrics, static_test_count_for, tests_for,
+    CoverageSidecar, Engine, HotspotOptions, HotspotSort, HotspotsResult, MetricsSidecar, Node,
+    ProfileMetric, Reached, RefsIndex, SmellItem, SmellKind, SmellOptions, SmellsResult,
+    StaticMetricsIndex, StaticTestReach, TestMatch, View, build_refs_index, compute_static_metrics,
+    static_test_count_for, tests_for,
 };
 use atlas_model::{Atlas, History, fx::FxHashSet, schema::Function};
 use serde::{Deserialize, Serialize};
@@ -432,11 +433,20 @@ pub fn candidates(
     readonly: &[String],
     target: Option<&str>,
 ) -> anyhow::Result<Vec<Candidate>> {
+    candidates_with_coverage(atlas, queue, sidecar, readonly, target, None)
+}
+
+/// [`candidates`] whose test counts include what a coverage sidecar has.
+pub fn candidates_with_coverage(
+    atlas: &Atlas,
+    queue: &Queue,
+    sidecar: Option<&MetricsSidecar>,
+    readonly: &[String],
+    target: Option<&str>,
+    coverage: Option<&CoverageSidecar>,
+) -> anyhow::Result<Vec<Candidate>> {
     let scope = &TriageScope::with_default_depth();
-    let result = match target {
-        None => pick_scoped(atlas, queue, sidecar, readonly, scope),
-        Some(_) => ranked_candidates(atlas, queue, sidecar, readonly, scope, target),
-    }?;
+    let result = ranked_candidates(atlas, queue, sidecar, readonly, scope, target, coverage)?;
     match result {
         TriageOutcome::Complete(out) => Ok(out),
         TriageOutcome::TimedOut(t) => anyhow::bail!("{}", t.reason),
@@ -450,6 +460,7 @@ fn select_target(
     excluded: impl Fn(&str) -> bool,
     filter: &ScopeFilter<'_>,
     target: Option<&str>,
+    coverage: Option<&CoverageSidecar>,
 ) -> anyhow::Result<Vec<Candidate>> {
     if let Some(id) = target {
         out.retain(|c| c.id == id);
@@ -475,6 +486,7 @@ fn select_target(
                 "target".into(),
                 0.0,
                 "explicit target".into(),
+                coverage,
             ));
         }
     }
@@ -485,8 +497,14 @@ pub(super) fn metric<'a, T>(map: &'a BTreeMap<String, T>, f: &Function) -> Optio
     map.get(&f.id).or_else(|| map.get(f.symbol.as_deref()?))
 }
 
+/// The CPU share a function answers for: its own, and that of the external leaves it calls.
+pub(crate) fn cpu_share(p: &ProfileMetric) -> f64 {
+    p.self_pct + p.external_self_pct.unwrap_or(0.0)
+}
+
 /// Unexplained inclusive share hints at external or unmapped calls for ranking.
-/// Overlapping callee costs and incomplete edges prevent a mathematical lower bound.
+/// Overlapping callee costs and incomplete edges prevent a mathematical lower bound. The external
+/// share already counts for the function.
 pub(crate) fn unattributed_cpu_pct(view: &View<'_>, sidecar: &MetricsSidecar, f: &Function) -> f64 {
     if sidecar.profile_source.as_deref() == Some("dhat") {
         return 0.0;
@@ -511,7 +529,7 @@ pub(crate) fn unattributed_cpu_pct(view: &View<'_>, sidecar: &MetricsSidecar, f:
         .filter_map(|g| metric(&sidecar.profile, g))
         .map(|c| c.total_pct.unwrap_or(c.self_pct))
         .sum();
-    (total - p.self_pct - callee_sum).max(0.0)
+    (total - cpu_share(p) - callee_sum).max(0.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,6 +687,30 @@ pub fn rsi_candidates_scoped_with_memory(
     memory: Option<&crate::memory::MemoryView>,
     parent: Option<&ParentMap<'_>>,
 ) -> anyhow::Result<Vec<Candidate>> {
+    rsi_candidates_scoped_with_memory_with_coverage(
+        atlas, queue, objective, sidecar, readonly, exhausted, skip_ids, target, scope, root,
+        filter, memory, parent, None,
+    )
+}
+
+/// [`rsi_candidates_scoped_with_memory`] whose test counts include what a coverage sidecar has.
+#[allow(clippy::too_many_arguments)]
+pub fn rsi_candidates_scoped_with_memory_with_coverage(
+    atlas: &Atlas,
+    queue: &Queue,
+    objective: Objective,
+    sidecar: Option<&MetricsSidecar>,
+    readonly: &[String],
+    exhausted: &HashSet<(String, String)>,
+    skip_ids: &HashSet<String>,
+    target: Option<&str>,
+    scope: Scope,
+    root: &Path,
+    filter: &TriageScope,
+    memory: Option<&crate::memory::MemoryView>,
+    parent: Option<&ParentMap<'_>>,
+    coverage: Option<&CoverageSidecar>,
+) -> anyhow::Result<Vec<Candidate>> {
     let view = base_view(atlas)?;
     let filter = ScopeFilter::of_view(&view, filter, || false)?.expect("no time budget");
     let excluded = excluder(queue, readonly);
@@ -715,9 +757,15 @@ pub fn rsi_candidates_scoped_with_memory(
                             && !skip_ids.contains(&c.id)
                     })
             });
-            macros = macro_plan::select_with_memory(atlas, &view, macros, queue.limit, |c| {
-                demoted(&c.id, &c.members)
-            });
+            let last = |c: &Candidate| demoted(&c.id, &c.members);
+            macros = macro_plan::select_with_memory_with_coverage(
+                atlas,
+                &view,
+                macros,
+                queue.limit,
+                last,
+                coverage,
+            );
         }
         if scope == Scope::Macro {
             return Ok(macros);
@@ -731,7 +779,8 @@ pub fn rsi_candidates_scoped_with_memory(
 
     let rank = |memory: bool| {
         let mut rows = Vec::new();
-        let mut unattributed_rows = Vec::new();
+        // behind every one of `rows`: unattributed CPU, or memory that is all freed by the peak
+        let mut secondary_rows = Vec::new();
         if let Some(s) = sidecar {
             for &f in view.snapshot.functions.values() {
                 let id = f.id.as_str();
@@ -742,6 +791,14 @@ pub fn rsi_candidates_scoped_with_memory(
                     let Some(m) = metric(&s.memory, f) else {
                         continue;
                     };
+                    // only on the way to an allocation
+                    if m.alloc_bytes == 0
+                        && m.peak_live_bytes.unwrap_or(0) == 0
+                        && m.alloc_pct <= 0.0
+                        && m.peak_live_pct.unwrap_or(0.0) <= 0.0
+                    {
+                        continue;
+                    }
                     let peak = m
                         .peak_live_pct
                         .map_or(String::new(), |p| format!("peakLivePct={p}, "));
@@ -755,13 +812,20 @@ pub fn rsi_candidates_scoped_with_memory(
                     if let Some(t) = m.total_alloc_pct.filter(|&t| t > m.alloc_pct + 1.0) {
                         reason.push_str(&format!(", totalAllocPct={t:.1}"));
                     }
-                    let score = composite(m.peak_live_pct.unwrap_or(m.alloc_pct), kinds);
-                    rows.push((f, "memory", score, m.alloc_pct, reason));
+                    let live = m.peak_live_pct.filter(|&p| p > 0.0);
+                    let score = composite(live.unwrap_or(m.alloc_pct), kinds);
+                    let tier = if live.is_none() && m.peak_live_pct.is_some() {
+                        &mut secondary_rows
+                    } else {
+                        &mut rows
+                    };
+                    tier.push((f, "memory", score, m.alloc_pct, reason));
                 } else if s.profile_source.as_deref() != Some("dhat")
                     && let Some(p) = metric(&s.profile, f)
                 {
                     let unattr = unattributed_cpu_pct(&view, s, f);
-                    if p.self_pct <= 0.0 && unattr <= 0.0 {
+                    let share = cpu_share(p);
+                    if share <= 0.0 && unattr <= 0.0 {
                         continue;
                     }
                     let depth = index.by_id[id].loop_depth;
@@ -773,11 +837,11 @@ pub fn rsi_candidates_scoped_with_memory(
                             ", totalPct={total:.1}, unattributedPct={unattr:.1}"
                         ));
                     }
-                    if p.self_pct > 0.0 {
-                        rows.push((f, "profile", composite(p.self_pct, kinds), 0.0, reason));
+                    if share > 0.0 {
+                        rows.push((f, "profile", composite(share, kinds), 0.0, reason));
                     } else {
                         let score = composite(unattr, kinds);
-                        unattributed_rows.push((f, "profile", score, 0.0, reason));
+                        secondary_rows.push((f, "profile", score, 0.0, reason));
                     }
                 }
             }
@@ -789,7 +853,7 @@ pub fn rsi_candidates_scoped_with_memory(
                 smell_rows.push((f, i.kind.as_str(), i.score, 0.0, i.reason.clone()));
             }
         }
-        for group in [&mut rows, &mut unattributed_rows] {
+        for group in [&mut rows, &mut secondary_rows] {
             group.sort_by(|a, b| {
                 let fan_in = |f: &Function| index.by_id[f.id.as_str()].fan_in;
                 // two equal peaks: the larger share of all allocations first
@@ -798,12 +862,12 @@ pub fn rsi_candidates_scoped_with_memory(
                 })
             });
         }
-        for group in [&mut rows, &mut unattributed_rows, &mut smell_rows] {
+        for group in [&mut rows, &mut secondary_rows, &mut smell_rows] {
             group.retain(|(f, ..)| eligible(f));
             // Rank by cached reach before computing kinship and test paths for the selected IDs.
             group.sort_by_key(|(f, ..)| view.reached(&f.id) != Some(Reached::Command));
         }
-        rows.extend(unattributed_rows);
+        rows.extend(secondary_rows);
         (rows.into_iter(), smell_rows.into_iter())
     };
     let tiers = match objective {
@@ -827,11 +891,12 @@ pub fn rsi_candidates_scoped_with_memory(
     };
     let mut ranked: Vec<_> = in_turn(tiers, |(f, ..)| f.id.as_str()).collect();
     ranked.sort_by_cached_key(|(f, ..)| demoted(&f.id, &[]));
-    let micro = (ranked.into_iter())
-        .take(queue.limit)
-        .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason));
+    let micro = (ranked.into_iter().take(queue.limit)).map(|(f, kind, score, _, reason)| {
+        candidate(atlas, &view, f, kind.into(), score, reason, coverage)
+    });
     if macros.is_empty() {
-        return select_target(atlas, &view, micro.collect(), excluded, &filter, target);
+        let found = micro.collect();
+        return select_target(atlas, &view, found, excluded, &filter, target, coverage);
     }
     let mut micro = micro;
     let mut macros = macros.into_iter();
@@ -861,15 +926,14 @@ fn candidate(
     kind: String,
     score: f64,
     reason: String,
+    coverage: Option<&CoverageSidecar>,
 ) -> Candidate {
-    with_counts(
-        f,
-        kind,
-        score,
-        reason,
-        view.command_count_for(&f.id),
-        static_test_count_for(atlas, view, &f.id),
-    )
+    let tests = match coverage {
+        None => static_test_count_for(atlas, view, &f.id),
+        Some(_) => tests_for(atlas, view, &[&f.id], coverage).tests.len(),
+    };
+    let commands = view.command_count_for(&f.id);
+    with_counts(f, kind, score, reason, commands, tests)
 }
 
 fn with_counts(
@@ -903,7 +967,19 @@ pub fn pick_scoped(
     readonly: &[String],
     scope: &TriageScope,
 ) -> anyhow::Result<TriageOutcome> {
-    ranked_candidates(atlas, queue, sidecar, readonly, scope, None)
+    pick_scoped_with_coverage(atlas, queue, sidecar, readonly, scope, None)
+}
+
+/// [`pick_scoped`] whose test counts include what a coverage sidecar has.
+pub fn pick_scoped_with_coverage(
+    atlas: &Atlas,
+    queue: &Queue,
+    sidecar: Option<&MetricsSidecar>,
+    readonly: &[String],
+    scope: &TriageScope,
+    coverage: Option<&CoverageSidecar>,
+) -> anyhow::Result<TriageOutcome> {
+    ranked_candidates(atlas, queue, sidecar, readonly, scope, None, coverage)
 }
 
 fn ranked_candidates(
@@ -913,6 +989,7 @@ fn ranked_candidates(
     readonly: &[String],
     scope: &TriageScope,
     target: Option<&str>,
+    coverage: Option<&CoverageSidecar>,
 ) -> anyhow::Result<TriageOutcome> {
     let start = Instant::now();
     let expired = || {
@@ -985,9 +1062,9 @@ fn ranked_candidates(
         let m = r.metrics;
         let row = |kind, score, reason| Some((r.id, m.fan_in, kind, score, reason));
         match (mode, &r.profile) {
-            (Mode::Perf, Some(p)) if p.self_pct > 0.0 => {
+            (Mode::Perf, Some(p)) if cpu_share(p) > 0.0 => {
                 let reason = format!("selfPct={}, loopDepth={}", p.self_pct, m.loop_depth);
-                row("profile", composite(p.self_pct, smells.get(r.id)), reason)
+                row("profile", composite(cpu_share(p), smells.get(r.id)), reason)
             }
             (Mode::Perf, _) => None,
             (Mode::Struct, _) => {
@@ -1041,7 +1118,13 @@ fn ranked_candidates(
     let Some(commands) = view.command_counts_while(&nodes, || !expired()) else {
         return timeout(scanned, scored);
     };
-    let Some(counts) = tests.counts_while(&nodes, || !expired()) else {
+    let counts = match coverage {
+        None => tests.counts_while(&nodes, || !expired()),
+        Some(_) => (out.iter())
+            .map(|r| (!expired()).then(|| tests_for(atlas, view, &[&r.2.id], coverage).tests.len()))
+            .collect(),
+    };
+    let Some(counts) = counts else {
         return timeout(scanned, scored);
     };
     let winners = out
@@ -1054,7 +1137,8 @@ fn ranked_candidates(
     if expired() {
         return timeout(scanned, scored);
     }
-    select_target(atlas, view, winners, excluded, &filter, target).map(TriageOutcome::Complete)
+    select_target(atlas, view, winners, excluded, &filter, target, coverage)
+        .map(TriageOutcome::Complete)
 }
 
 /// The longest list in a brief.
@@ -1069,6 +1153,17 @@ pub fn attach_briefs(
     sidecar: Option<&MetricsSidecar>,
     root: Option<&Path>,
 ) -> anyhow::Result<()> {
+    attach_briefs_with_coverage(atlas, candidates, sidecar, root, None)
+}
+
+/// [`attach_briefs`] with the tests a coverage sidecar has.
+pub fn attach_briefs_with_coverage(
+    atlas: &Atlas,
+    candidates: &mut [Candidate],
+    sidecar: Option<&MetricsSidecar>,
+    root: Option<&Path>,
+    coverage: Option<&CoverageSidecar>,
+) -> anyhow::Result<()> {
     let view = base_view(atlas)?;
     let index = compute_static_metrics(atlas, &view);
     let options = SmellOptions::default();
@@ -1076,7 +1171,9 @@ pub fn attach_briefs(
     let refs = build_refs_index(atlas);
     for c in candidates {
         if let Some(r) = resolve_candidate(atlas, c) {
-            let mut brief = brief(atlas, &view, &index, &smells, &refs, sidecar, c, &r);
+            let mut brief = brief(
+                atlas, &view, &index, &smells, &refs, sidecar, coverage, c, &r,
+            );
             if let Some(root) = root {
                 let def = r
                     .type_def
@@ -1112,6 +1209,7 @@ fn brief(
     smells: &[SmellItem],
     refs: &RefsIndex,
     sidecar: Option<&MetricsSidecar>,
+    coverage: Option<&CoverageSidecar>,
     c: &Candidate,
     r: &ResolvedCandidate,
 ) -> CandidateBrief {
@@ -1187,12 +1285,14 @@ fn brief(
         }
     }
 
-    let tests = tests_for(atlas, view, &ids, None).tests;
+    let found = tests_for(atlas, view, &ids, coverage);
+    let tests = found.tests;
     let commands: BTreeSet<_> = (ids.iter().flat_map(|id| view.kinship(id)))
         .map(|k| k.command.id.clone())
         .collect();
     let confidence = match (measured, !tests.is_empty()) {
-        (true, true) => Confidence::High,
+        // a test only mapped to the file may not run the function
+        (true, true) if tests.iter().any(|t| !t.is_file_map()) => Confidence::High,
         (false, false) => Confidence::Low,
         // read off the text alone
         (false, true) if c.kind == SmellKind::RedundantCall.as_str() => Confidence::Low,
@@ -1203,14 +1303,19 @@ fn brief(
         hypothesis: hypothesis(&c.kind).into(),
         side_effects: side_effects.into_iter().take(BRIEF_ITEMS).collect(),
         confidence,
-        relevant_tests: (tests.into_iter().map(|t| t.name))
-            .take(BRIEF_ITEMS)
+        relevant_tests: (tests.iter().take(BRIEF_ITEMS))
+            .map(|t| format!("{}{}", t.name, file_map_mark(t)))
             .collect(),
-        tests_reason: None,
+        tests_reason: found.zero_tests_reason,
         suggested_benchmark: (commands.first())
             .map(|c| format!("command `{c}`, timed before and after")),
         affected_commands: commands.into_iter().take(BRIEF_ITEMS).collect(),
     }
+}
+
+/// What follows the name of a test that is only mapped to the file.
+pub(crate) fn file_map_mark(t: &TestMatch) -> &'static str {
+    if t.is_file_map() { " [file_map]" } else { "" }
 }
 
 fn hypothesis(kind: &str) -> &'static str {
@@ -1260,6 +1365,10 @@ pub fn brief_markdown(brief: &CandidateBrief) -> String {
     ] {
         if !items.is_empty() {
             let _ = writeln!(out, "- {label}:\n  - {}", items.join("\n  - "));
+        } else if label == "tests"
+            && let Some(reason) = brief.tests_reason
+        {
+            let _ = writeln!(out, "- tests: 0 (reason: {})", reason.as_str());
         }
     }
     if let Some(benchmark) = &brief.suggested_benchmark {
@@ -1990,6 +2099,116 @@ mod tests {
             "peakLivePct=20, allocPct=5, allocBytes=127, blocks=3, avgBytes=42, totalAllocPct=20.1"
         );
         assert_eq!(found[1].reason, "allocPct=10, allocBytes=0");
+    }
+
+    #[test]
+    fn external_leaves_count_for_their_caller_once() {
+        let a = atlas(
+            &[("a", 1, "fn a() {}"), ("b", 2, "fn b() {}")],
+            &[("a", "b", 0)],
+            &[],
+            &["a"],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profile":{
+            "a":{"externalSelfPct":20,"totalPct":50},"b":{"selfPct":10,"totalPct":10}}}"#,
+        )
+        .unwrap();
+        let view = base_view(&a).unwrap();
+        assert_eq!(unattributed_cpu_pct(&view, &s, &a.base.functions[0]), 20.0);
+        for found in [
+            ranked(&a, &s, Objective::Runtime, 9),
+            triage(&a, Mode::Perf, Some(&s), 9).unwrap(),
+        ] {
+            let rows: Vec<_> = found.iter().map(|c| (c.id.as_str(), c.score)).collect();
+            assert_eq!(rows, [("a", 20.0), ("b", 10.0)]);
+            assert!(found[0].reason.starts_with("selfPct=0, loopDepth=0"));
+        }
+    }
+
+    #[test]
+    fn memory_freed_by_the_peak_ranks_behind_what_is_live() {
+        let a = atlas(
+            &[
+                ("path", 1, "fn path() {}"),
+                ("churn", 2, "fn churn() {}"),
+                ("more_churn", 3, "fn more_churn() {}"),
+                ("live", 4, "fn live() {}"),
+                ("no_peak", 5, "fn no_peak() {}"),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","memory":{
+            "path":{"allocPct":0,"peakLivePct":0,"peakLiveBytes":0,"totalAllocPct":90},
+            "churn":{"allocPct":30,"peakLivePct":0,"allocBytes":300},
+            "more_churn":{"allocPct":60,"peakLivePct":0,"allocBytes":600},
+            "live":{"allocPct":1,"peakLivePct":1,"allocBytes":10},"no_peak":{"allocPct":4}}}"#,
+        )
+        .unwrap();
+        let found = ranked(&a, &s, Objective::Memory, 9);
+        let rows: Vec<_> = found.iter().map(|c| (c.id.as_str(), c.score)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("no_peak", 4.0),
+                ("live", 1.0),
+                ("more_churn", 60.0),
+                ("churn", 30.0)
+            ]
+        );
+        assert_eq!(
+            found[2].reason,
+            "peakLivePct=0, allocPct=60, allocBytes=600"
+        );
+    }
+
+    #[test]
+    fn a_coverage_sidecar_counts_in_tests_and_a_mapped_file_gives_no_high_confidence() {
+        let (mut a, s) = paired();
+        a.tests = None;
+        let mut q = crate::fixture::run_args(&[]).queue;
+        q.mode = Mode::Perf;
+        let run = |rest: &str| {
+            let cov = CoverageSidecar::from_json(&format!(
+                r#"{{"schema":"repo-atlas-coverage/1",{rest}}}"#
+            ))
+            .unwrap();
+            let mut found = candidates_with_coverage(&a, &q, Some(&s), &[], None, Some(&cov));
+            let found = found.as_mut().unwrap();
+            for scope in [Scope::Micro, Scope::Macro] {
+                let rsi = rsi_candidates_scoped_with_memory_with_coverage(
+                    &a,
+                    &q,
+                    Objective::Runtime,
+                    Some(&s),
+                    &[],
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    None,
+                    scope,
+                    Path::new("."),
+                    &TriageScope::default(),
+                    None,
+                    None,
+                    Some(&cov),
+                );
+                assert_eq!(rsi.unwrap()[0].tests, found[0].tests);
+            }
+            attach_briefs_with_coverage(&a, found, Some(&s), None, Some(&cov)).unwrap();
+            (found[0].tests, found[0].brief.clone().unwrap())
+        };
+        let (tests, brief) = run(r#""tests":[{"id":"suite","mappedFiles":["src/lib.rs"]}]"#);
+        assert_eq!((tests, brief.confidence), (1, Confidence::Medium));
+        assert_eq!(brief.relevant_tests, ["suite [file_map]"]);
+        assert_eq!(brief.tests_reason, None);
+        let (tests, brief) = run(r#""symbols":["a"],"tests":[{"id":"ran","symbolIndices":[0]}]"#);
+        assert_eq!((tests, brief.confidence), (1, Confidence::High));
+        let (tests, brief) = run(r#""observedFiles":["other.rs"]"#);
+        assert_eq!((tests, brief.confidence), (0, Confidence::Medium));
+        assert!(brief_markdown(&brief).contains("- tests: 0 (reason: out_of_scope)\n"));
     }
 
     #[test]

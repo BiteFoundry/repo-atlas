@@ -1,8 +1,8 @@
 //! `impact` (C6) and `tests_for` (C7) over small hand-made graphs.
 
 use atlas_engine::{
-    ChangeKind, CoverageSidecar, Engine, ImpactOptions, ImpactResult, TestsForResult, impact,
-    tests_for,
+    ChangeKind, CoverageSidecar, Engine, ImpactOptions, ImpactResult, TestsForResult,
+    ZeroTestsReason, impact, tests_for,
 };
 use atlas_model::Atlas;
 use atlas_model::schema::Confidence;
@@ -417,7 +417,12 @@ fn tests_for_static_matches() {
         (Some("k"), Some("gtest"))
     );
 
-    assert_eq!(run_tests(&a, &["g"], None), TestsForResult::default());
+    // `no_entry` may be the test of anything
+    let unmapped = TestsForResult {
+        zero_tests_reason: Some(ZeroTestsReason::Unmapped),
+        ..TestsForResult::default()
+    };
+    assert_eq!(run_tests(&a, &["g"], None), unmapped);
     assert_eq!(run_tests(&a, &[], None), TestsForResult::default());
     // several targets: the distance to the nearest
     let r = run_tests(&a, &["f", "mid"], None);
@@ -522,4 +527,111 @@ fn coverage_sidecar_rejects_bad_documents() {
     );
     let empty = CoverageSidecar::from_json(r#"{"schema": "repo-atlas-coverage/1"}"#).unwrap();
     assert!(empty.index_by_symbol().is_empty());
+}
+
+fn cov(rest: Value) -> CoverageSidecar {
+    let mut doc = json!({"schema": "repo-atlas-coverage/1"});
+    for (k, v) in rest.as_object().unwrap() {
+        doc[k] = v.clone();
+    }
+    CoverageSidecar::from_json(&doc.to_string()).unwrap()
+}
+
+#[test]
+fn zero_tests_reasons_without_a_sidecar() {
+    use ZeroTestsReason::{NoCoverage, None as Unknown, OutOfScope, Unmapped};
+    let lone = |rest: Value| atlas(vec![], &["g", "idle"], vec![], rest);
+    let reason = |a: &Atlas| {
+        let found = run_tests(a, &["g"], None).zero_tests_reason;
+        let of_impact = run(a, &["g"], &ImpactOptions::default()).zero_tests_reason;
+        assert_eq!(found, of_impact);
+        found
+    };
+    let mut a = lone(json!({}));
+    assert_eq!(reason(&a), Some(Unknown));
+    // what is no function of the atlas has no reason
+    assert_eq!(run_tests(&a, &["gone"], None).zero_tests_reason, None);
+    a.base.functions[0].indirect_calls = Some(0);
+    assert_eq!(reason(&a), Some(Unknown));
+    a.base.functions[0].indirect_calls = Some(1);
+    assert_eq!(reason(&a), Some(NoCoverage));
+
+    let test = |more: Value| {
+        let mut t = json!({"name": "t", "entry": ["idle"]});
+        for (k, v) in more.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        lone(json!({"tests": [t]}))
+    };
+    assert_eq!(reason(&test(json!({}))), Some(NoCoverage));
+    assert_eq!(reason(&test(json!({"unresolved": []}))), Some(NoCoverage));
+    for gap in [
+        json!({"entry": []}),
+        json!({"entry": ["idle", "gone"]}),
+        json!({"unresolved": ["dyn call"]}),
+    ] {
+        let mut a = test(gap);
+        assert_eq!(reason(&a), Some(Unmapped));
+        // packages with tests, without and then with that of `g`
+        for (name, want) in [("other", OutOfScope), ("k", Unmapped)] {
+            let packages = json!([{"name": name, "dir": "d"}]);
+            a.base.test_coverage = Some(serde_json::from_value(packages).unwrap());
+            assert_eq!(reason(&a), Some(want));
+        }
+    }
+}
+
+#[test]
+fn zero_tests_reasons_with_a_sidecar() {
+    use ZeroTestsReason::{MeasuredZero, NoCoverage, None as Unknown, OutOfScope, Unmapped};
+    let a = tested();
+    let reason = |rest: Value| run_tests(&a, &["g"], Some(&cov(rest))).zero_tests_reason;
+    for zero in ["g", "usr:g"] {
+        let doc = json!({"measuredZeroSymbols": [zero], "observedFiles": ["src/f.rs"]});
+        assert_eq!(reason(doc), Some(MeasuredZero));
+    }
+    let doc = json!({"observedFiles": ["src/f.rs"], "unmappedFiles": ["src/f.rs"]});
+    assert_eq!(reason(doc), Some(OutOfScope));
+    let both = ["src/f.rs", "src/g.rs"];
+    let doc = json!({"observedFiles": both, "unmappedFiles": ["src/g.rs"]});
+    assert_eq!(reason(doc), Some(Unmapped));
+    // the unmapped records of another file say nothing about this one
+    let stats = json!({"totalRecords": 9, "mappedRecords": 0, "unmappedRecords": 9});
+    let doc = json!({"observedFiles": both, "unmappedFiles": ["src/f.rs"], "stats": stats});
+    assert_eq!(reason(doc), Some(NoCoverage));
+    assert_eq!(reason(json!({"tests": [{"id": "t"}]})), Some(NoCoverage));
+    assert_eq!(reason(json!({})), Some(Unknown));
+}
+
+#[test]
+fn a_test_mapped_to_the_file_is_listed_last_and_keeps_the_no_tests_penalty() {
+    let a = tested();
+    let files = ["src/f.rs", "src/g.rs"];
+    let sidecar = cov(json!({"symbols": ["f"], "observedFiles": files, "tests": [
+        {"id": "a_suite", "kind": "ctest", "mappedFiles": files},
+        {"id": "z_ran", "symbolIndices": [0], "mappedFiles": files},
+        {"id": "far", "mappedFiles": ["src/f.rs"]},
+        {"id": "other", "mappedFiles": ["src/idle.rs"]},
+    ]}));
+    let r = run_tests(&a, &["f"], Some(&sidecar));
+    assert_eq!(
+        rows(&r)[2..],
+        [
+            ("far", "static", Some(3), Some("test_far")),
+            ("z_ran", "coverage", None, None),
+            ("a_suite", "file_map", None, None),
+        ]
+    );
+    assert_eq!(
+        (r.static_count, r.coverage_count, r.file_map_count),
+        (3, 1, 1)
+    );
+    let r = run_tests(&a, &["g"], Some(&sidecar));
+    assert_eq!((r.tests.len(), r.file_map_count), (2, 2));
+    assert_eq!(r.zero_tests_reason, None);
+    let engine = Engine::new(&a).unwrap();
+    let view = engine.view(0);
+    let r = impact(&a, &view, &["g"], &ImpactOptions::default(), Some(&sidecar));
+    assert_eq!((r.tests.len(), r.zero_tests_reason), (2, None));
+    assert_eq!(factors(&r), [("change_kind", 1, 5), ("no_tests", 1, 15)]);
 }

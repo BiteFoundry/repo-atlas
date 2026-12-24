@@ -3,7 +3,7 @@
 use crate::sidecar::{CoverageSidecar, CoverageTestEntry};
 use crate::{Graph, Node, View};
 use atlas_model::fx::FxHashMap;
-use atlas_model::schema::{Atlas, Test};
+use atlas_model::schema::{Atlas, Function, Test};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -178,12 +178,19 @@ pub struct TestMatch {
     pub krate: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub framework: Option<String>,
-    /// `"static"`, `"coverage"`, or `"static+coverage"`.
+    /// `"static"`, `"coverage"`, `"static+coverage"`, or `"file_map"`: the test is only known to
+    /// belong to a target's file, not to run the target.
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distance: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+}
+
+impl TestMatch {
+    pub fn is_file_map(&self) -> bool {
+        self.source == "file_map"
+    }
 }
 
 /// Why a valid target function has zero covering tests (`tests: 0` 5-way taxonomy).
@@ -195,6 +202,78 @@ pub enum ZeroTestsReason {
     NoCoverage,
     OutOfScope,
     MeasuredZero,
+}
+
+impl ZeroTestsReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Unmapped => "unmapped",
+            Self::NoCoverage => "no_coverage",
+            Self::OutOfScope => "out_of_scope",
+            Self::MeasuredZero => "measured_zero",
+        }
+    }
+}
+
+/// The first reason that holds for `targets`, which no test reaches.
+fn zero_tests_reason(
+    atlas: &Atlas,
+    view: &View<'_>,
+    targets: &[&Function],
+    coverage: Option<&CoverageSidecar>,
+) -> ZeroTestsReason {
+    let in_files = |files: &[String]| targets.iter().any(|f| files.contains(&f.file));
+    if let Some(cov) = coverage {
+        let zero = |key: &String| cov.measured_zero_symbols.contains(key);
+        if (targets.iter()).any(|f| zero(&f.id) || f.symbol.as_ref().is_some_and(zero)) {
+            return ZeroTestsReason::MeasuredZero;
+        }
+    }
+    let observed = coverage.map_or(&[][..], |c| &c.observed_files);
+    let out_of_scope = if observed.is_empty() {
+        (view.snapshot.test_coverage).is_some_and(|packages| {
+            !targets
+                .iter()
+                .any(|f| packages.iter().any(|p| p.name == f.krate))
+        })
+    } else {
+        !in_files(observed)
+    };
+    if out_of_scope {
+        return ZeroTestsReason::OutOfScope;
+    }
+    if let Some(cov) = coverage {
+        return if in_files(&cov.unmapped_files) {
+            ZeroTestsReason::Unmapped
+        } else if !observed.is_empty() || !cov.tests.is_empty() {
+            // observed files that got here hold a target
+            ZeroTestsReason::NoCoverage
+        } else {
+            ZeroTestsReason::None
+        };
+    }
+    let tests = effective_tests(atlas, view);
+    let unmapped = |t: &&Test| {
+        let entry = t.entry.as_deref().unwrap_or_default();
+        entry.is_empty()
+            || entry.iter().any(|id| view.graph.node(id).is_none())
+            || t.unresolved.as_ref().is_some_and(|u| !u.is_empty())
+    };
+    if tests.iter().any(unmapped) {
+        return ZeroTestsReason::Unmapped;
+    }
+    let gaps = |f: &&Function| {
+        [f.indirect_calls, f.unresolved_calls, f.unindexed_calls]
+            .iter()
+            .any(|n| n.is_some_and(|n| n > 0))
+            || f.partial == Some(true)
+    };
+    if !tests.is_empty() || targets.iter().any(gaps) {
+        ZeroTestsReason::NoCoverage
+    } else {
+        ZeroTestsReason::None
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -211,7 +290,8 @@ pub struct TestsForResult {
 }
 
 /// Finds tests reaching `targets` statically (via `Atlas.tests` entries + call graph) and/or via
-/// an optional `repo-atlas-coverage/1` sidecar: nearest first, then by name.
+/// an optional `repo-atlas-coverage/1` sidecar: nearest first, then by name, with the tests that are
+/// only mapped to a target's file last.
 pub fn tests_for(
     atlas: &Atlas,
     view: &View<'_>,
@@ -280,6 +360,9 @@ pub fn tests_for(
         }
     }
     let coverage_count = covering.len();
+    let target_fns: Vec<&Function> = (targets.iter())
+        .filter_map(|&id| snap.functions.get(id).copied())
+        .collect();
     for (name, t) in covering {
         let mut is_static = false;
         for m in tests[..static_count].iter_mut().filter(|m| m.name == name) {
@@ -297,17 +380,35 @@ pub fn tests_for(
             });
         }
     }
-    tests.sort_by(|a, b| {
-        (a.distance.unwrap_or(usize::MAX), &a.name)
-            .cmp(&(b.distance.unwrap_or(usize::MAX), &b.name))
-    });
+    let mut by_file: BTreeMap<&str, &CoverageTestEntry> = BTreeMap::new();
+    for t in coverage.iter().flat_map(|cov| &cov.tests) {
+        let name = t.name.as_deref().unwrap_or(&t.id);
+        if target_fns.iter().any(|f| t.mapped_files.contains(&f.file))
+            && !tests.iter().any(|m| m.name == name)
+        {
+            by_file.entry(name).or_insert(t);
+        }
+    }
+    let file_map_count = by_file.len();
+    tests.extend(by_file.into_iter().map(|(name, t)| TestMatch {
+        name: name.into(),
+        krate: None,
+        framework: t.kind.clone(),
+        source: "file_map".into(),
+        distance: None,
+        entry: None,
+    }));
+    let rank = |t: &TestMatch| (t.distance.unwrap_or(usize::MAX), t.is_file_map());
+    tests.sort_by(|a, b| (rank(a), &a.name).cmp(&(rank(b), &b.name)));
+    let zero_tests_reason = (tests.is_empty() && !target_fns.is_empty())
+        .then(|| zero_tests_reason(atlas, view, &target_fns, coverage));
     TestsForResult {
         tests,
         static_count,
         coverage_count,
-        file_map_count: 0,
+        file_map_count,
         has_coverage_sidecar: coverage.is_some(),
-        zero_tests_reason: None,
+        zero_tests_reason,
     }
 }
 

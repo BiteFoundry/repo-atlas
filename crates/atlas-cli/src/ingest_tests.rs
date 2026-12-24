@@ -382,6 +382,135 @@ fn coverage_from_generic_json_files_and_a_folder_of_tests() {
 }
 
 #[test]
+fn coverage_from_lcov_counts_functions_else_the_lines_in_their_spans() {
+    let dir = scratch("lcov");
+    atlas(&dir);
+    // `put(int)` never ran, `ghost` is not in the atlas; the lines of a file with calls say nothing
+    let trace = "\
+TN:
+SF:/build/ws/src/store.cpp
+FN:10,kv::Store::get(std::string const&) const
+FN:22,30,kv::Store::put(int)
+FNDA:3,kv::Store::get(std::string const&) const
+FNDA:0,kv::Store::put(int)
+FNDA:1,ghost
+DA:33,5
+end_of_record
+SF:/build/ws/src/cache.cpp
+DA:6,0
+DA:7,0,c2hlY2tzdW0
+end_of_record
+SF:/build/ws/src/main.cpp
+DA:3,2
+SF:/build/ws/lib/util/helper.c
+DA:1,4
+end_of_record
+SF:/usr/include/vector
+DA:1,4
+end_of_record
+";
+    let trace = put(&dir, "per-test/a.info", trace);
+    let (_, sidecar) = coverage(&dir, &[], Some(trace), &["/build/ws"]);
+    assert_eq!(sidecar.source.as_deref(), Some("lcov"));
+    let get = "app::kv::Store::get(const std::string &)";
+    assert_eq!(sidecar.symbols, [get, "app::main"]);
+    assert_eq!(sidecar.tests, [test_entry("a", None, None, &[0, 1])]);
+    let zero = ["app::kv::Cache::get()", "app::kv::Store::put(int)"];
+    assert_eq!(sidecar.measured_zero_symbols, zero);
+    let files = [
+        "lib/util/helper.c",
+        "src/cache.cpp",
+        "src/main.cpp",
+        "src/store.cpp",
+    ];
+    assert_eq!(sidecar.observed_files, files);
+    assert_eq!(sidecar.unmapped_files, ["src/store.cpp"]);
+    let stats = sidecar.stats.expect("stats");
+    assert_eq!((stats.total_records, stats.mapped_records), (3, 2));
+    assert_eq!(stats.unmapped_sample, ["/build/ws/src/store.cpp:0 ghost"]);
+
+    // a function that another input ran is not measured as zero
+    let second = "TN:second\nSF:src/cache.cpp\nDA:6,1\nend_of_record\n";
+    put(&dir, "per-test/b.lcov", second);
+    put(&dir, "per-test/c.json", r#"{"files": ["src/main.cpp"]}"#);
+    let folder = Some(dir.join("per-test"));
+    let (_, sidecar) = coverage(&dir, &[], folder, &["/build/ws"]);
+    assert_eq!(sidecar.source.as_deref(), Some("json+lcov"));
+    let ids: Vec<_> = sidecar.tests.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["a", "c", "second"]);
+    assert_eq!(sidecar.measured_zero_symbols, zero[1..]);
+    // told by its first lines
+    let spec = format!("t={}", put(&dir, "trace.txt", &second[10..]).display());
+    let (_, sidecar) = coverage(&dir, &[spec], None, &[]);
+    assert_eq!(sidecar.symbols, zero[..1]);
+    assert_eq!(sidecar.tests, [test_entry("t", None, None, &[0])]);
+}
+
+#[test]
+fn coverage_maps_files_without_naming_functions_and_keeps_unmapped_files_observed() {
+    let dir = scratch("coverage-files");
+    atlas(&dir);
+    let doc = json!({"tests": [{"id": "t", "files": [".\\src\\cache.cpp", "gone.cpp"], "functions": [
+        "app::main", {"file": "src/store.cpp", "function": "Store::put"}, "Store::put"]}]});
+    let input = put(&dir, "suite.json", &doc.to_string());
+    let (_, sidecar) = coverage(&dir, &[], Some(input), &[]);
+    let want = CoverageTestEntry {
+        mapped_files: strings(&["src/cache.cpp"]),
+        ..test_entry("t", None, None, &[0])
+    };
+    assert_eq!(
+        (&sidecar.symbols[..], sidecar.tests),
+        (&strings(&["app::main"])[..], vec![want])
+    );
+    let files = ["src/cache.cpp", "src/main.cpp", "src/store.cpp"];
+    assert_eq!(sidecar.observed_files, files);
+    assert_eq!(sidecar.unmapped_files, ["src/store.cpp"]);
+    let stats = sidecar.stats.expect("stats");
+    assert_eq!((stats.unmapped_records, stats.ambiguous_records), (2, 2));
+    assert_eq!(
+        stats.ambiguous_sample,
+        ["src/store.cpp:0 Store::put", "Store::put"]
+    );
+}
+
+/// The files of the functions of an `llvm-cov export` without a file list are in scope, whatever
+/// the other inputs observed.
+#[test]
+fn coverage_of_llvm_functions_and_generic_files_explains_functions_without_tests() {
+    use atlas_engine::ZeroTestsReason::{MeasuredZero, NoCoverage, OutOfScope};
+    let dir = scratch("coverage-combined");
+    let data = Atlas::from_json(&std::fs::read_to_string(atlas(&dir)).unwrap()).unwrap();
+    let function = |count: u64, file: &str, line: u32| {
+        json!({"name": "_Z1fv", "count": count, "filenames": [file],
+               "regions": [[line, 1, line, 9, count, 0, 0, 0]]})
+    };
+    let export = json!({"data": [{"files": [], "functions": [
+        function(3, "/ws/src/store.cpp", 11), function(0, "/ws/src/main.cpp", 3)]}]});
+    let unit = put(&dir, "unit.json", &export.to_string());
+    let suite = put(&dir, "suite.json", r#"{"files": ["src/cache.cpp"]}"#);
+    let specs = [("unit", unit), ("suite", suite)].map(|(id, p)| format!("{id}={}", p.display()));
+    let (_, sidecar) = coverage(&dir, &specs, None, &["/ws"]);
+    let files = ["src/cache.cpp", "src/main.cpp", "src/store.cpp"];
+    assert_eq!(sidecar.observed_files, files);
+    let engine = atlas_engine::Engine::new(&data).unwrap();
+    let view = engine.view(0);
+    for (id, tests, reason) in [
+        ("app::kv::Store::get(const std::string &)", 1, None),
+        ("app::kv::Store::put(int)", 0, Some(NoCoverage)),
+        ("app::kv::Cache::get()", 1, None),
+        ("app::main", 0, Some(MeasuredZero)),
+        ("app::helper", 0, Some(OutOfScope)),
+    ] {
+        let r = atlas_engine::tests_for(&data, &view, &[id], Some(&sidecar));
+        assert_eq!(
+            (r.tests.len(), r.zero_tests_reason),
+            (tests, reason),
+            "{id}"
+        );
+    }
+}
+
+#[test]
 fn coverage_refuses_missing_inputs_bad_specs_and_formats() {
     let dir = scratch("coverage-errors");
     atlas(&dir);
@@ -395,7 +524,11 @@ fn coverage_refuses_missing_inputs_bad_specs_and_formats() {
     };
     assert!(failed(run_ingest_coverage(args(&[], "auto", None))).contains("--test"));
     assert!(failed(run_ingest_coverage(args(&["no-equals"], "auto", None))).contains("no-equals"));
-    assert!(failed(run_ingest_coverage(args(&["t=x.json"], "lcov", None))).contains("lcov"));
+    assert!(failed(run_ingest_coverage(args(&["t=x.json"], "xml", None))).contains("xml"));
+    let empty = put(&dir, "empty.info", "TN:\n");
+    assert!(failed(run_ingest_coverage(args(&[], "auto", Some(empty)))).contains("SF"));
+    let nothing = put(&dir, "nothing.json", "{}");
+    assert!(failed(run_ingest_coverage(args(&[], "auto", Some(nothing)))).contains("files"));
     let generic = put(&dir, "generic.json", r#"{"functions": ["app::main"]}"#);
     let error = failed(run_ingest_coverage(args(&[], "llvm-cov", Some(generic))));
     assert!(error.contains("llvm-cov"), "{error}");
@@ -469,7 +602,13 @@ svc::main;svc::run;core::fmt::write 20
     let out = dir.join("metrics.json");
     let (summary, sidecar) = profile(&dir, &put(&dir, "perf.folded", folded), None, &out);
     let want = BTreeMap::from([
-        ("svc::run".to_string(), pm(0.0, Some(100.0), None, false)),
+        (
+            "svc::run".to_string(),
+            ProfileMetric {
+                external_self_pct: Some(20.0),
+                ..pm(0.0, Some(100.0), None, false)
+            },
+        ),
         (
             "svc::store::MemStore::get".to_string(),
             pm(50.0, Some(50.0), Some(50), false),
@@ -2250,6 +2389,66 @@ fn stack_shares_divide_once_and_keep_unmatched_samples_in_the_whole() {
     assert_eq!(m.profile["svc::run"].total_pct, Some(100.0));
     assert_eq!(self_sum(&m), 25.0);
     assert_eq!(ambiguous(&m.profile_stats), (1, strings(&["get"])));
+}
+
+#[test]
+fn an_external_leaf_counts_for_its_nearest_caller_unless_a_frame_is_ambiguous() {
+    let dir = scratch("external-leaf");
+    rust_atlas(&dir);
+    // two methods are named `get`
+    let folded = "\
+svc::run;svc::walk;ext::mid;ext::leaf 40
+svc::run;get;ext::leaf 20
+svc::run;get 10
+svc::run;svc::walk 30
+";
+    let one = put(&dir, "one.folded", folded);
+    done(ingest(&dir, &one, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    let external = |pct: f64, m: ProfileMetric| ProfileMetric {
+        external_self_pct: Some(pct),
+        ..m
+    };
+    let run = pm(0.0, Some(100.0), None, false);
+    assert_eq!(m.profile["svc::run"], run);
+    let walk = pm(30.0, Some(70.0), Some(30), false);
+    assert_eq!(m.profile["svc::walk"], external(40.0, walk));
+
+    // averaged like the other shares
+    let two = put(&dir, "two.folded", "svc::run;svc::walk 1\n");
+    done(run_ingest_profile(workloads(&dir, &[&one, &two])));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile["svc::run"], run);
+    let walk = pm(65.0, Some(85.0), Some(31), false);
+    assert_eq!(m.profile["svc::walk"], external(20.0, walk));
+}
+
+#[test]
+fn own_and_external_shares_together_do_not_exceed_the_whole() {
+    let dir = scratch("external-overshoot");
+    let names: Vec<String> = (0..27).map(|i| format!("f{i:02}::run")).collect();
+    let functions: Vec<_> = (names.iter())
+        .map(|name| ("app", name.as_str(), "a.cpp", 1, 1))
+        .collect();
+    atlas_of(&dir, &functions);
+    let folded = |a: usize, b: usize| -> String {
+        let row = |(i, name): (usize, &String)| {
+            format!("{name};other::leaf {}\n{name} {}\n", i * a + 3, i * b + 1)
+        };
+        names.iter().enumerate().map(row).collect()
+    };
+    let inputs: Vec<PathBuf> = (0..6)
+        .map(|n| put(&dir, &format!("{n}.folded"), &folded(7 + n, 11 * n + 1)))
+        .collect();
+    let inputs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
+    for n in 1..=inputs.len() {
+        done(run_ingest_profile(workloads(&dir, &inputs[..n])));
+        let m = metrics(&dir.join("out.json"));
+        let whole = |m: &ProfileMetric| m.self_pct + m.external_self_pct.unwrap_or(0.0);
+        let sum: f64 = m.profile.values().map(whole).sum();
+        assert!(sum <= 100.0_f64.next_up(), "{sum}");
+        assert!((sum - 100.0).abs() < 1e-12, "{sum}");
+    }
 }
 
 /// Added up plainly, a hundred weights of 0.1 and fifty of them round apart: 100.00000000000016%.
