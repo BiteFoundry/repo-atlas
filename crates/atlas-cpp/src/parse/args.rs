@@ -958,19 +958,20 @@ pub(crate) fn probe_vfs_cxx_tail_with(
                 .collect::<Vec<_>>(),
         )
     };
-    if probe(&base_clean).as_deref() != Some(&[]) {
-        return Vec::new();
-    }
-    let missing = |errors: Vec<String>| {
+    let missing = |errors: &[String]| {
         errors
             .iter()
             .any(|e| e.contains("'cstddef' file not found"))
     };
-    if !probe(&vfs_clean).is_some_and(missing) {
+    if probe(&base_clean).is_none_or(|e| missing(&e)) {
         return Vec::new();
     }
-    let works =
-        |tail: &[String]| probe(&[vfs_clean.as_slice(), tail].concat()).as_deref() == Some(&[]);
+    if !probe(&vfs_clean).is_some_and(|e| missing(&e)) {
+        return Vec::new();
+    }
+    let works = |tail: &[String]| {
+        probe(&[vfs_clean.as_slice(), tail].concat()).is_some_and(|e| !missing(&e))
+    };
     let search = driver("clang++")
         .and_then(|driver| {
             Command::new(driver)

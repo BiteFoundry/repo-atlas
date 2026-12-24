@@ -983,7 +983,7 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
             ("repo/sub/d.c", "int fd(void) { return EXTC_OK; }\n"),
             (
                 "repo/sub/e.cpp",
-                "#include <cstddef>\nstd::size_t fe() { return FROM_REAL; }\n",
+                "#include <ciso646>\nint fe() { return FROM_REAL; }\n",
             ),
         ],
     );
