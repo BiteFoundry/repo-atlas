@@ -462,30 +462,289 @@ fn search_dirs_in(
     c_mode: bool,
     get: impl Fn(&str) -> Option<String>,
 ) -> SearchDirs {
-    let (mut all, mut quote, mut user) = (Vec::new(), 0, 0);
-    for flag in SEARCH {
-        for (i, arg) in args.iter().enumerate() {
-            let dir = match option_value(arg, flag) {
-                Some("") => args.get(i + 1).map(String::as_str),
-                value => value,
-            };
-            all.extend(dir.map(|d| cwd.join(d)));
+    const DIRECT_SKIP: [&str; 12] = [
+        "-D",
+        "-U",
+        "-x",
+        "-target",
+        "-arch",
+        "-include",
+        "-imacros",
+        "-include-pch",
+        "-fmodule-map-file",
+        "-mllvm",
+        "-Xassembler",
+        "-Xlinker",
+    ];
+    const FWD_SKIP: [&str; 8] = [
+        "-D",
+        "-U",
+        "-x",
+        "-target",
+        "-include",
+        "-imacros",
+        "-include-pch",
+        "-fmodule-map-file",
+    ];
+    const FWD_SEARCH: [&str; 9] = [
+        "-iquote",
+        "-I",
+        "-isystem-after",
+        "-isystem",
+        "-idirafter",
+        "-internal-isystem",
+        "-internal-externc-isystem",
+        "-c-isystem",
+        "-cxx-isystem",
+    ];
+    let mut iquote = Vec::new();
+    let mut iquote_fwd = Vec::new();
+    let mut inc = Vec::new();
+    let mut inc_pp = Vec::new();
+    let mut inc_fe = Vec::new();
+    let mut isys = Vec::new();
+    let mut isys_fwd = Vec::new();
+    let mut lang_fwd = Vec::new();
+    let mut internal_isys = Vec::new();
+    let mut sysafter = Vec::new();
+    let mut sysafter_fwd = Vec::new();
+    let mut after = Vec::new();
+    let mut after_fwd = Vec::new();
+    let mut resource_dir: Option<PathBuf> = None;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut isysroot: Option<PathBuf> = None;
+    let mut no_std_inc = false;
+    let mut no_builtin_inc = false;
+
+    enum Pending {
+        None,
+        Flag(&'static str),
+        Skip,
+    }
+    let push_fwd = |flag: &str,
+                    raw: &str,
+                    is_fe: bool,
+                    iquote_fwd: &mut Vec<PathBuf>,
+                    inc_pp: &mut Vec<PathBuf>,
+                    inc_fe: &mut Vec<PathBuf>,
+                    isys_fwd: &mut Vec<PathBuf>,
+                    lang_fwd: &mut Vec<PathBuf>,
+                    internal_isys: &mut Vec<PathBuf>,
+                    sysafter_fwd: &mut Vec<PathBuf>,
+                    after_fwd: &mut Vec<PathBuf>| {
+        if raw.is_empty() || raw == "-" || raw.starts_with('=') {
+            return;
         }
-        let env = match flag {
-            "-I" => get("CPATH"),
-            "-isystem" if c_mode => get("C_INCLUDE_PATH"),
-            "-isystem" => get("CPLUS_INCLUDE_PATH"),
-            _ => None,
-        };
-        if let Some(list) = env.filter(|l| !l.is_empty()) {
-            all.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
-        }
+        let p = cwd.join(raw);
         match flag {
-            "-iquote" => quote = all.len(),
-            "-I" => user = all.len(),
+            "-iquote" => iquote_fwd.push(p),
+            "-I" if is_fe => inc_fe.push(p),
+            "-I" => inc_pp.push(p),
+            "-isystem" => isys_fwd.push(p),
+            "-c-isystem" if c_mode => lang_fwd.push(p),
+            "-cxx-isystem" if !c_mode => lang_fwd.push(p),
+            "-internal-isystem" | "-internal-externc-isystem" => internal_isys.push(p),
+            "-isystem-after" => sysafter_fwd.push(p),
+            "-idirafter" => after_fwd.push(p),
             _ => {}
         }
+    };
+    let mut observe_fwd = |word: &str,
+                           is_fe: bool,
+                           state: &mut Pending,
+                           no_std_inc: &mut bool,
+                           no_builtin_inc: &mut bool| {
+        match std::mem::replace(state, Pending::None) {
+            Pending::Flag(flag) => {
+                push_fwd(
+                    flag,
+                    word,
+                    is_fe,
+                    &mut iquote_fwd,
+                    &mut inc_pp,
+                    &mut inc_fe,
+                    &mut isys_fwd,
+                    &mut lang_fwd,
+                    &mut internal_isys,
+                    &mut sysafter_fwd,
+                    &mut after_fwd,
+                );
+                return;
+            }
+            Pending::Skip => return,
+            Pending::None => {}
+        }
+        if word == "-nobuiltininc" {
+            *no_builtin_inc = true;
+            return;
+        }
+        if word == "-nostdsysteminc" {
+            *no_std_inc = true;
+            return;
+        }
+        if let Some(&flag) = FWD_SEARCH.iter().find(|&&f| f == word) {
+            *state = Pending::Flag(flag);
+            return;
+        }
+        if FWD_SKIP.contains(&word) {
+            *state = Pending::Skip;
+            return;
+        }
+        for &flag in &FWD_SEARCH {
+            if let Some(rest) = option_value(word, flag)
+                && !rest.is_empty()
+            {
+                push_fwd(
+                    flag,
+                    rest,
+                    is_fe,
+                    &mut iquote_fwd,
+                    &mut inc_pp,
+                    &mut inc_fe,
+                    &mut isys_fwd,
+                    &mut lang_fwd,
+                    &mut internal_isys,
+                    &mut sysafter_fwd,
+                    &mut after_fwd,
+                );
+                break;
+            }
+        }
+    };
+    let (mut fe, mut pp) = (Pending::None, Pending::None);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let f = arg.as_str();
+        match f {
+            "-Xclang" => {
+                if let Some(w) = it.next() {
+                    observe_fwd(w, true, &mut fe, &mut no_std_inc, &mut no_builtin_inc);
+                }
+            }
+            "-Xpreprocessor" => {
+                if let Some(w) = it.next() {
+                    observe_fwd(w, false, &mut pp, &mut no_std_inc, &mut no_builtin_inc);
+                }
+            }
+            _ if f.starts_with("-Wp,") => {
+                for w in f["-Wp,".len()..].split(',') {
+                    observe_fwd(w, false, &mut pp, &mut no_std_inc, &mut no_builtin_inc);
+                }
+            }
+            "-nostdinc" => {
+                no_std_inc = true;
+                no_builtin_inc = true;
+            }
+            "-nostdlibinc" => no_std_inc = true,
+            "-nobuiltininc" => no_builtin_inc = true,
+            "-resource-dir" => {
+                if let Some(d) = it.next()
+                    && !d.is_empty()
+                {
+                    resource_dir = Some(cwd.join(d));
+                }
+            }
+            "--sysroot" => {
+                if let Some(d) = it.next()
+                    && !d.is_empty()
+                {
+                    sysroot = Some(cwd.join(d));
+                }
+            }
+            "-isysroot" => {
+                if let Some(d) = it.next()
+                    && !d.is_empty()
+                {
+                    isysroot = Some(cwd.join(d));
+                }
+            }
+            _ if DIRECT_SKIP.contains(&f) => {
+                let _ = it.next();
+            }
+            _ => {
+                if let Some(d) = f.strip_prefix("-resource-dir=").filter(|d| !d.is_empty()) {
+                    resource_dir = Some(cwd.join(d));
+                } else if let Some(d) = f.strip_prefix("--sysroot=").filter(|d| !d.is_empty()) {
+                    sysroot = Some(cwd.join(d));
+                } else if let Some(d) = f.strip_prefix("-isysroot").filter(|d| !d.is_empty()) {
+                    isysroot = Some(cwd.join(d));
+                } else {
+                    for flag in SEARCH {
+                        if let Some(val) = option_value(f, flag) {
+                            let dir = if val.is_empty() {
+                                it.next().map(String::as_str)
+                            } else {
+                                Some(val)
+                            };
+                            if let Some(d) = dir {
+                                let p = cwd.join(d);
+                                match flag {
+                                    "-iquote" => iquote.push(p),
+                                    "-I" => inc.push(p),
+                                    "-isystem" => isys.push(p),
+                                    "-isystem-after" => sysafter.push(p),
+                                    "-idirafter" => after.push(p),
+                                    _ => {}
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
+    let mut all = Vec::new();
+    all.extend(iquote);
+    all.extend(iquote_fwd);
+    let quote = all.len();
+    all.extend(inc);
+    all.extend(inc_pp);
+    if let Some(list) = get("CPATH").filter(|l| !l.is_empty()) {
+        all.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
+    }
+    all.extend(inc_fe);
+    let user = all.len();
+    all.extend(isys);
+    all.extend(isys_fwd);
+    let lang_env = if c_mode {
+        get("C_INCLUDE_PATH")
+    } else {
+        get("CPLUS_INCLUDE_PATH")
+    };
+    if let Some(list) = lang_env.filter(|l| !l.is_empty()) {
+        all.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
+    }
+    all.extend(lang_fwd);
+    if !no_builtin_inc && let Some(res) = resource_dir {
+        all.push(res.join("include"));
+    }
+    all.extend(internal_isys);
+    if !no_std_inc && let Some(sr) = isysroot.or(sysroot) {
+        all.push(sr.join("usr").join("local").join("include"));
+        let usr_inc = sr.join("usr").join("include");
+        #[cfg(target_os = "linux")]
+        {
+            let multiarch = match std::env::consts::ARCH {
+                "aarch64" => Some("aarch64-linux-gnu"),
+                "x86_64" => Some("x86_64-linux-gnu"),
+                "arm" => Some("arm-linux-gnueabihf"),
+                "riscv64" => Some("riscv64-linux-gnu"),
+                _ => None,
+            };
+            if let Some(ma) = multiarch {
+                let ma_dir = usr_inc.join(ma);
+                if ma_dir.is_dir() {
+                    all.push(ma_dir);
+                }
+            }
+        }
+        all.push(usr_inc);
+    }
+    all.extend(sysafter);
+    all.extend(sysafter_fwd);
+    all.extend(after);
+    all.extend(after_fwd);
     SearchDirs { all, quote, user }
 }
 
@@ -632,6 +891,26 @@ impl SearchDirs {
                         if !scope.exists(&cand) {
                             out.push(cand);
                         }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Missing higher-priority search-directory candidates for relative forced includes
+    /// (`-include`/`-imacros` direct or forwarded), shared by TU and persistent PCH caches (A29).
+    pub(crate) fn shadows_for_forced(&self, args: &[String], scope: &Scope) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for (raw, _) in crate::parse::forced_include_entries(args) {
+            let rel = Path::new(raw);
+            if rel.is_relative() {
+                for dir in &self.all {
+                    let cand = dir.join(rel);
+                    if !scope.exists(&cand) {
+                        out.push(cand);
                     }
                 }
             }
@@ -1344,10 +1623,13 @@ impl Group<'_> {
         let mut pch = self.finish_pch(built, kind)?;
         if let Some(entry) = entry {
             let dirs = search_dirs(self.args, self.cwd, self.c_mode);
-            let shadows = dirs.shadows_for_files(
+            let mut shadows = dirs.shadows_for_files(
                 std::iter::once(hpp.as_path()).chain(pch.deps.iter().map(PathBuf::as_path)),
                 self.scope,
             );
+            shadows.extend(dirs.shadows_for_forced(self.args, self.scope));
+            shadows.sort_unstable();
+            shadows.dedup();
             entry.save(&mut pch, shadows);
         }
         Ok((pch, Outcome::Compiled))

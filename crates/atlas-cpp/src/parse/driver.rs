@@ -169,7 +169,7 @@ impl Profile {
 /// file clang did not find.
 /// Extracts forced-include (`-include`/`-imacros`) paths from `args`, returning `(path, forwarded)`.
 pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
-    const OTHER_VAL_OPTS: [&str; 14] = [
+    const OTHER_VAL_OPTS: [&str; 18] = [
         "-D",
         "-U",
         "-x",
@@ -184,6 +184,10 @@ pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
         "-fmodule-map-file",
         "--sysroot",
         "-resource-dir",
+        "-internal-isystem",
+        "-internal-externc-isystem",
+        "-c-isystem",
+        "-cxx-isystem",
     ];
     enum Expect {
         None,
@@ -191,7 +195,7 @@ pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
         Skip,
     }
     fn observe_forwarded<'a>(out: &mut Vec<(&'a str, bool)>, word: &'a str, expect: &mut Expect) {
-        const OTHER_VAL_OPTS: [&str; 14] = [
+        const OTHER_VAL_OPTS: [&str; 18] = [
             "-D",
             "-U",
             "-x",
@@ -206,6 +210,10 @@ pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
             "-fmodule-map-file",
             "--sysroot",
             "-resource-dir",
+            "-internal-isystem",
+            "-internal-externc-isystem",
+            "-c-isystem",
+            "-cxx-isystem",
         ];
         match std::mem::replace(expect, Expect::None) {
             Expect::None => {}
@@ -291,73 +299,6 @@ pub(crate) fn has_relative_forced_include(args: &[String]) -> bool {
         .any(|(f, _)| Path::new(f).is_relative())
 }
 
-/// Forwarded (`-Xclang`/`-Xpreprocessor`/`-Wp,`) header search directories in `args`, for cache
-/// shadow-path invalidation on relative forced includes.
-pub(crate) fn forwarded_search_dirs(args: &[String]) -> Vec<PathBuf> {
-    const SEARCH: [&str; 5] = ["-iquote", "-I", "-isystem-after", "-isystem", "-idirafter"];
-    const SKIP_VAL: [&str; 7] = [
-        "-D",
-        "-U",
-        "-x",
-        "-include",
-        "-imacros",
-        "-include-pch",
-        "-fmodule-map-file",
-    ];
-    enum State {
-        None,
-        Dir,
-        Skip,
-    }
-    fn step(out: &mut Vec<PathBuf>, word: &str, state: &mut State) {
-        match std::mem::replace(state, State::None) {
-            State::None => {}
-            State::Dir => {
-                if !word.is_empty() && word != "-" && !word.starts_with('=') {
-                    out.push(PathBuf::from(word));
-                }
-                return;
-            }
-            State::Skip => return,
-        }
-        if SEARCH.contains(&word) {
-            *state = State::Dir;
-        } else if SKIP_VAL.contains(&word) {
-            *state = State::Skip;
-        } else if let Some(rest) = SEARCH.iter().find_map(|f| word.strip_prefix(f))
-            && !rest.is_empty()
-            && rest != "-"
-            && !rest.starts_with('=')
-        {
-            out.push(PathBuf::from(rest));
-        }
-    }
-    let mut out = Vec::new();
-    let (mut fe, mut pp) = (State::None, State::None);
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-Xclang" => {
-                if let Some(w) = it.next() {
-                    step(&mut out, w, &mut fe);
-                }
-            }
-            "-Xpreprocessor" => {
-                if let Some(w) = it.next() {
-                    step(&mut out, w, &mut pp);
-                }
-            }
-            f if f.starts_with("-Wp,") => {
-                for w in f["-Wp,".len()..].split(',') {
-                    step(&mut out, w, &mut pp);
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 pub(super) fn includes(
     parsed: &clang::TranslationUnit,
     unit: &Unit,
@@ -388,18 +329,38 @@ pub(super) fn includes(
     }
     let forced_entries = forced_include_entries(args);
     let forced_count = forced_entries.len();
-    let mut roots = vec![(unit.file.clone(), false)];
-    for (f, _) in forced_entries {
-        roots.push((PathBuf::from(f), true));
+    // Always walk the primary source file first.
+    match parsed.get_file(&unit.file) {
+        Some(f) => stack.push(f.get_path()),
+        None => missing = true,
     }
-    for (r, is_forced) in roots {
+    // A32: prefer the actual `<command line>` inclusion directives recorded by libclang; only
+    // perform `parsed.get_file` fallback for forced roots not already covered by `resolved_forced`
+    // (avoiding falsely pulling unselected `-resource-dir` headers into `tu.includes`).
+    for (f, _) in forced_entries {
+        let r = PathBuf::from(f);
+        let lex_r = crate::paths::lexical(&r);
+        let covered = if r.is_relative() {
+            resolved_forced.iter().any(|p| p.ends_with(&lex_r))
+                || (!forced_includes.is_empty()
+                    && resolved_forced.len() >= forced_count
+                    && !missing)
+        } else {
+            let norm_r = crate::paths::normalize_path(&r, false);
+            resolved_forced
+                .iter()
+                .any(|p| crate::paths::normalize_path(p, false) == norm_r)
+        };
+        if covered {
+            continue;
+        }
         let resolved = if r.is_absolute() {
             r.clone()
         } else {
             absolute(&unit.dir, &r.to_string_lossy()).into()
         };
         let found = parsed.get_file(&resolved).or_else(|| {
-            if is_forced && r.is_relative() {
+            if forced_includes.is_empty() && r.is_relative() {
                 resource_include
                     .as_deref()
                     .and_then(|inc| parsed.get_file(inc.join(&r)))
@@ -409,14 +370,6 @@ pub(super) fn includes(
         });
         match found {
             Some(f) => stack.push(f.get_path()),
-            None if is_forced
-                && r.is_relative()
-                && (resolved_forced
-                    .iter()
-                    .any(|p| p.ends_with(crate::paths::lexical(&r)))
-                    || (!forced_includes.is_empty()
-                        && resolved_forced.len() >= forced_count
-                        && !missing)) => {}
             None => missing = true,
         }
     }

@@ -1617,23 +1617,9 @@ impl Session<'_> {
         }
         // Relative forced includes (`-include`/`-imacros`) stay relative to preserve Clang's
         // search-directory position for `#include_next`; record nonexistent search-dir candidates
-        // (direct, env, and forwarded `-Wp,`/`-Xpreprocessor`/`-Xclang`) so creating a shadowing
-        // header invalidates the cached entry.
-        let rel_forced: Vec<&Path> = crate::parse::forced_include_entries(args)
-            .into_iter()
-            .map(|(raw, _)| Path::new(raw))
-            .filter(|p| p.is_relative())
-            .collect();
-        if !rel_forced.is_empty() {
-            let fwd_dirs = crate::parse::forwarded_search_dirs(args);
-            for rel in rel_forced {
-                for dir in dirs.all().iter().chain(&fwd_dirs) {
-                    let cand = dir.join(rel);
-                    if !self.scope.exists(&cand) {
-                        all.push(self.generic(&cand.to_string_lossy()).into_owned());
-                    }
-                }
-            }
+        // across direct, env, forwarded, resource-dir, internal-isystem, and sysroot tiers (A29).
+        for cand in dirs.shadows_for_forced(args, self.scope) {
+            all.push(self.generic(&cand.to_string_lossy()).into_owned());
         }
         if !computed_dirs.is_empty() {
             let extra = dirs.shadows_for_computed(

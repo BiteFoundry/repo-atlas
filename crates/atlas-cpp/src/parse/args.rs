@@ -78,7 +78,14 @@ const NOISE: [&str; 12] = [
 /// Options whose file, forwarded past the driver, may also be in a search folder.
 const FORWARDED_FILE_OPTS: [&str; 2] = ["-include", "-imacros"];
 /// Path options that only the frontend takes as two words.
-const FORWARDED_PATH_OPTS: [&str; 2] = ["-include-pch", "-fmodule-map-file"];
+const FORWARDED_PATH_OPTS: [&str; 6] = [
+    "-include-pch",
+    "-fmodule-map-file",
+    "-internal-isystem",
+    "-internal-externc-isystem",
+    "-c-isystem",
+    "-cxx-isystem",
+];
 
 pub(crate) fn is_cpp_driver(args: &[String]) -> bool {
     if args.iter().any(|a| a == "--driver-mode=g++") {
@@ -474,22 +481,95 @@ pub fn probe_needs_resource_dir(sample: &Unit, force_cpp: bool) -> bool {
     Clang::new().map_or(true, |clang| needs_resource_dir(&clang, sample, force_cpp))
 }
 
-/// [`probe_needs_resource_dir`] with libclang loaded.
-pub(crate) fn needs_resource_dir(clang: &Clang, sample: &Unit, force_cpp: bool) -> bool {
-    let raw = clang_args_inner(sample, force_cpp);
-    let mut args = Vec::with_capacity(raw.len());
-    let mut it = raw.into_iter();
+/// Strips direct and forwarded (`-Xclang`, `-Xpreprocessor`, `-Wp,`) forced-include options
+/// (`-include`, `-imacros`, `-include-pch`) and their operands so resource and VFS-C++ probes
+/// cannot be poisoned by process-CWD headers or unrelated forced files (A30).
+pub(crate) fn strip_forced_includes(args: &[String]) -> Vec<String> {
+    enum Expect {
+        None,
+        DropOperand,
+        KeepOperand,
+    }
+    fn is_forced_flag(w: &str) -> bool {
+        matches!(w, "-include" | "-imacros" | "-include-pch")
+    }
+    fn is_attached_forced(w: &str) -> bool {
+        (w.starts_with("-include") || w.starts_with("-imacros"))
+            && !is_forced_flag(w)
+            && !w.starts_with("-include-pch")
+            || w.starts_with("-include-pch=")
+    }
+    fn keep_word(word: &str, expect: &mut Expect) -> bool {
+        match std::mem::replace(expect, Expect::None) {
+            Expect::DropOperand => return false,
+            Expect::KeepOperand => return true,
+            Expect::None => {}
+        }
+        if is_forced_flag(word) {
+            *expect = Expect::DropOperand;
+            return false;
+        }
+        if is_attached_forced(word) {
+            return false;
+        }
+        if TAKES_VALUE.contains(&word)
+            || DIR_OPTS.contains(&word)
+            || PATH_OPTS.contains(&word)
+            || FORWARDED_PATH_OPTS.contains(&word)
+        {
+            *expect = Expect::KeepOperand;
+        }
+        true
+    }
+    let mut out = Vec::with_capacity(args.len());
+    let (mut fe, mut pp) = (Expect::None, Expect::None);
+    let mut it = args.iter();
     while let Some(a) = it.next() {
-        if matches!(a.as_str(), "-Xclang" | "-Xpreprocessor") {
-            // its value alone would be left without what it is the value of
-            args.push(a);
-            args.extend(it.next());
-        } else if matches!(a.as_str(), "-include" | "-imacros" | "-include-pch") {
-            let _ = it.next();
-        } else if !a.starts_with("-include") && !a.starts_with("-imacros") {
-            args.push(a);
+        let f = a.as_str();
+        match f {
+            "-Xclang" => {
+                if let Some(word) = it.next()
+                    && keep_word(word, &mut fe)
+                {
+                    out.push(a.clone());
+                    out.push(word.clone());
+                }
+            }
+            "-Xpreprocessor" => {
+                if let Some(word) = it.next()
+                    && keep_word(word, &mut pp)
+                {
+                    out.push(a.clone());
+                    out.push(word.clone());
+                }
+            }
+            _ if f.starts_with("-Wp,") => {
+                let kept: Vec<&str> = f["-Wp,".len()..]
+                    .split(',')
+                    .filter(|w| keep_word(w, &mut pp))
+                    .collect();
+                if !kept.is_empty() {
+                    out.push(format!("-Wp,{}", kept.join(",")));
+                }
+            }
+            _ if is_forced_flag(f) => {
+                let _ = it.next();
+            }
+            _ if is_attached_forced(f) => {}
+            _ => {
+                out.push(a.clone());
+                if TAKES_VALUE.contains(&f) || DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) {
+                    out.extend(it.next().cloned());
+                }
+            }
         }
     }
+    out
+}
+
+/// [`probe_needs_resource_dir`] with libclang loaded.
+pub(crate) fn needs_resource_dir(clang: &Clang, sample: &Unit, force_cpp: bool) -> bool {
+    let args = strip_forced_includes(&clang_args_inner(sample, force_cpp));
     let ext = sample
         .file
         .extension()
@@ -698,12 +778,169 @@ pub(crate) fn probe_vfs_cxx_tail(clang: &Clang, sample: &Unit, scope: &Scope) ->
     )
 }
 
+/// Rewrites any search-directory operand in `args` (direct or forwarded) that resolves to
+/// `env_cwd` to `alias`, and preserves `CPATH` / `C_INCLUDE_PATH` / `CPLUS_INCLUDE_PATH` ordering
+/// when one of their entries resolves to `env_cwd` while `CwdGuardVfs` hides shadowed CWD files.
+pub(crate) fn apply_cwd_alias(
+    args: &mut Vec<String>,
+    env_cwd: &Path,
+    alias: &Path,
+    c_mode: bool,
+    symlinks_keep: bool,
+) {
+    const SEARCH_FLAGS: [&str; 9] = [
+        "-iquote",
+        "-I",
+        "-isystem-after",
+        "-isystem",
+        "-idirafter",
+        "-internal-isystem",
+        "-internal-externc-isystem",
+        "-c-isystem",
+        "-cxx-isystem",
+    ];
+    let cwd_norm = crate::paths::normalize_path(env_cwd, symlinks_keep);
+    let alias_str = alias.to_string_lossy().into_owned();
+    let maybe_alias = |raw: &str| -> Option<String> {
+        if raw.is_empty() || raw == "-" || raw.starts_with('=') {
+            return None;
+        }
+        let abs = absolute_in(env_cwd, raw, symlinks_keep);
+        (crate::paths::normalize_path(Path::new(&abs), symlinks_keep) == cwd_norm)
+            .then(|| alias_str.clone())
+    };
+    enum Expect {
+        None,
+        Dir,
+        Skip,
+    }
+    let rewrite_fwd = |word: &str, expect: &mut Expect| -> String {
+        match std::mem::replace(expect, Expect::None) {
+            Expect::Dir => return maybe_alias(word).unwrap_or_else(|| word.to_owned()),
+            Expect::Skip => return word.to_owned(),
+            Expect::None => {}
+        }
+        if SEARCH_FLAGS.contains(&word) {
+            *expect = Expect::Dir;
+            return word.to_owned();
+        }
+        if TAKES_VALUE.contains(&word)
+            || PATH_OPTS.contains(&word)
+            || FORWARDED_FILE_OPTS.contains(&word)
+            || FORWARDED_PATH_OPTS.contains(&word)
+        {
+            *expect = Expect::Skip;
+            return word.to_owned();
+        }
+        if let Some((flag, rest)) = attached(word, &SEARCH_FLAGS)
+            && let Some(rep) = maybe_alias(rest)
+        {
+            return format!("{flag}{rep}");
+        }
+        word.to_owned()
+    };
+    let (mut fe, mut pp) = (Expect::None, Expect::None);
+    let mut out = Vec::with_capacity(args.len() + 8);
+    let mut it = std::mem::take(args).into_iter();
+    while let Some(a) = it.next() {
+        let f = a.as_str();
+        match f {
+            "-Xclang" => {
+                out.push(a);
+                if let Some(w) = it.next() {
+                    out.push(rewrite_fwd(&w, &mut fe));
+                }
+            }
+            "-Xpreprocessor" => {
+                out.push(a);
+                if let Some(w) = it.next() {
+                    out.push(rewrite_fwd(&w, &mut pp));
+                }
+            }
+            _ if f.starts_with("-Wp,") => {
+                let words: Vec<String> = f["-Wp,".len()..]
+                    .split(',')
+                    .map(|w| rewrite_fwd(w, &mut pp))
+                    .collect();
+                if words.iter().any(|w| w.contains(',')) {
+                    out.extend(words.into_iter().flat_map(|w| ["-Xpreprocessor".into(), w]));
+                } else {
+                    out.push(format!("-Wp,{}", words.join(",")));
+                }
+            }
+            _ if SEARCH_FLAGS.contains(&f) => {
+                out.push(a);
+                if let Some(d) = it.next() {
+                    out.push(maybe_alias(&d).unwrap_or(d));
+                }
+            }
+            _ if TAKES_VALUE.contains(&f) || DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) => {
+                out.push(a);
+                out.extend(it.next());
+            }
+            _ => {
+                if let Some((flag, rest)) = attached(f, &SEARCH_FLAGS)
+                    && let Some(rep) = maybe_alias(rest)
+                {
+                    out.push(format!("{flag}{rep}"));
+                } else {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    let env_entries = |name: &str| -> Option<Vec<String>> {
+        let val = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+        let mut has_cwd = false;
+        let mapped: Vec<String> = std::env::split_paths(&val)
+            .map(|d| {
+                let s = d.to_string_lossy();
+                let abs = if s.is_empty() {
+                    env_cwd.to_string_lossy().into_owned()
+                } else {
+                    absolute_in(env_cwd, &s, symlinks_keep)
+                };
+                if crate::paths::normalize_path(Path::new(&abs), symlinks_keep) == cwd_norm {
+                    has_cwd = true;
+                    alias_str.clone()
+                } else {
+                    abs
+                }
+            })
+            .collect();
+        has_cwd.then_some(mapped)
+    };
+    if let Some(cpath_dirs) = env_entries("CPATH") {
+        for d in cpath_dirs {
+            out.extend([
+                "-Xpreprocessor".into(),
+                "-I".into(),
+                "-Xpreprocessor".into(),
+                d,
+            ]);
+        }
+    }
+    let (lang_var, lang_flag) = if c_mode {
+        ("C_INCLUDE_PATH", "-c-isystem")
+    } else {
+        ("CPLUS_INCLUDE_PATH", "-cxx-isystem")
+    };
+    if let Some(lang_dirs) = env_entries(lang_var) {
+        for d in lang_dirs {
+            out.extend(["-Xclang".into(), lang_flag.into(), "-Xclang".into(), d]);
+        }
+    }
+    *args = out;
+}
+
 pub(crate) fn probe_vfs_cxx_tail_with(
     index: &Index,
     sample: &Unit,
     base_args: &[String],
     vfs_args: &[String],
 ) -> Vec<String> {
+    let base_clean = strip_forced_includes(base_args);
+    let vfs_clean = strip_forced_includes(vfs_args);
     let file = sample.dir.join("atlas-vfs-probe.cpp");
     let probe = |args: &[String]| {
         let unsaved = clang::Unsaved::new(&file, "#include <cstddef>\n");
@@ -721,7 +958,7 @@ pub(crate) fn probe_vfs_cxx_tail_with(
                 .collect::<Vec<_>>(),
         )
     };
-    if probe(base_args).as_deref() != Some(&[]) {
+    if probe(&base_clean).as_deref() != Some(&[]) {
         return Vec::new();
     }
     let missing = |errors: Vec<String>| {
@@ -729,10 +966,11 @@ pub(crate) fn probe_vfs_cxx_tail_with(
             .iter()
             .any(|e| e.contains("'cstddef' file not found"))
     };
-    if !probe(vfs_args).is_some_and(missing) {
+    if !probe(&vfs_clean).is_some_and(missing) {
         return Vec::new();
     }
-    let works = |tail: &[String]| probe(&[vfs_args, tail].concat()).as_deref() == Some(&[]);
+    let works =
+        |tail: &[String]| probe(&[vfs_clean.as_slice(), tail].concat()).as_deref() == Some(&[]);
     let search = driver("clang++")
         .and_then(|driver| {
             Command::new(driver)
@@ -1235,6 +1473,58 @@ mod tests {
             "-D",
             "-working-directory"
         ])));
+        // A26: relative forwarded `-internal-isystem` / `-internal-externc-isystem` absolutize
+        // against `unit.dir` while forced header names remain relative.
+        assert_eq!(
+            absolute_paths(
+                &args(&[
+                    "-Xclang",
+                    "-internal-isystem",
+                    "-Xclang",
+                    "inc",
+                    "-Xclang",
+                    "-internal-externc-isystem",
+                    "-Xclang",
+                    "sdk/include",
+                    "-Wp,-imacros,wrap.h",
+                ]),
+                &unit_dir,
+                false,
+            ),
+            vec![
+                "-Xclang".into(),
+                "-internal-isystem".into(),
+                "-Xclang".into(),
+                at("inc"),
+                "-Xclang".into(),
+                "-internal-externc-isystem".into(),
+                "-Xclang".into(),
+                at("sdk/include"),
+                "-Wp,-imacros,wrap.h".into(),
+            ]
+        );
+        // A30: strip_forced_includes removes direct AND forwarded forced-include options while
+        // preserving unrelated forwarded macros and flags.
+        assert_eq!(
+            strip_forced_includes(&args(&[
+                "-I",
+                "inc",
+                "-include",
+                "a.h",
+                "-Wp,-D,FOO=1,-include,b.h,-imacros=c.h",
+                "-Wp,-include,only.h",
+                "-Xclang",
+                "-include",
+                "-Xclang",
+                "d.h",
+                "-Xpreprocessor",
+                "-imacros",
+                "-Xpreprocessor",
+                "e.h",
+                "-Wp,-D,-include",
+            ])),
+            vec!["-I", "inc", "-Wp,-D,FOO=1", "-Wp,-D,-include",]
+        );
         // A23: relative `scope.clang_resource_dir` is absolutized in `clang_args_for_scope`.
         let scope = Scope {
             root: unit_dir.clone(),
