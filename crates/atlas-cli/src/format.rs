@@ -132,11 +132,16 @@ impl BrowserPages {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let written = options.open(&path).and_then(|file| {
-            let mut w = BufWriter::with_capacity(64 * 1024, file);
-            write(&mut w).and_then(|()| w.flush())
-        });
-        written.with_context(|| format!("{} 쓰기 실패", path.display()))?;
+        let file = options
+            .open(&path)
+            .with_context(|| format!("{} 쓰기 실패", path.display()))?;
+        let mut w = BufWriter::with_capacity(64 * 1024, file);
+        let written = write(&mut w).and_then(|()| w.flush());
+        drop(w);
+        if let Err(err) = written {
+            let _ = std::fs::remove_file(&path);
+            return Err(err).with_context(|| format!("{} 쓰기 실패", path.display()));
+        }
         Ok(path)
     }
 
@@ -183,6 +188,8 @@ fn browser_command(browser: Option<&str>, link: &Path) -> Command {
     cmd
 }
 
+const SESSION_PREFIX: &str = "repo-atlas-tui-";
+
 /// A new folder in the user's cache, else in the temporary folder.
 fn session_dir() -> anyhow::Result<PathBuf> {
     let var = |name| std::env::var_os(name).map(PathBuf::from);
@@ -192,24 +199,47 @@ fn session_dir() -> anyhow::Result<PathBuf> {
         var("LOCALAPPDATA").filter(|_| cfg!(windows)),
     ];
     for cache in caches.into_iter().flatten().filter(|p| p.is_absolute()) {
-        let parent = cache.join("repo-atlas").join("tui-open");
-        if let Ok(dir) = private_dir(&parent, "") {
+        let app = cache.join("repo-atlas");
+        let parent = app.join("tui-open");
+        if symlink_or_non_dir(&app) || symlink_or_non_dir(&parent) {
+            continue;
+        }
+        if let Ok(dir) = private_dir(&parent, SESSION_PREFIX) {
             sweep(&parent, &dir, STALE);
             return Ok(dir);
         }
     }
     let temp = std::env::temp_dir();
-    private_dir(&temp, "repo-atlas-tui-").with_context(|| format!("{} 쓰기 실패", temp.display()))
+    let dir = private_dir(&temp, SESSION_PREFIX)
+        .with_context(|| format!("{} 쓰기 실패", temp.display()))?;
+    sweep(&temp, &dir, STALE);
+    Ok(dir)
+}
+
+fn symlink_or_non_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink() || !m.is_dir())
 }
 
 /// Makes a folder in `parent` that was not there before, not even as a link, for this user alone.
 fn private_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    // explorer.exe takes only `\` separators, which `absolute` writes
+    let parent = std::path::absolute(parent)?;
+    if symlink_or_non_dir(&parent) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a directory",
+        ));
+    }
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    // explorer.exe takes only `\` separators, which `absolute` writes
-    let parent = std::path::absolute(parent)?;
     builder.recursive(true).create(&parent)?;
+    if symlink_or_non_dir(&parent) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a directory",
+        ));
+    }
     builder.recursive(false);
     let mut n = 0;
     loop {
@@ -224,13 +254,57 @@ fn private_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
 /// How long after its last open a folder is kept: another `tui` or a browser may still use it.
 const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 
+fn is_session_name(name: &std::ffi::OsStr) -> bool {
+    let Some(rest) = name.to_str().and_then(|s| s.strip_prefix(SESSION_PREFIX)) else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Removes the folders of earlier runs from `parent`, except `current`.
 fn sweep(parent: &Path, current: &Path, age: Duration) {
+    if symlink_or_non_dir(parent) {
+        return;
+    }
+    #[cfg(unix)]
+    let owner = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(current).ok().map(|m| m.uid())
+    };
     for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
-        let old = |m: std::fs::Metadata| m.modified().ok()?.elapsed().ok();
-        let stale = entry.metadata().ok().filter(|m| m.is_dir()).and_then(old);
-        if stale.is_some_and(|t| t >= age) && entry.path() != current {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if !is_session_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        if path == current {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if owner.is_some_and(|uid| meta.uid() != uid) {
+                continue;
+            }
+        }
+        if meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|t| t >= age)
+        {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
@@ -620,7 +694,7 @@ mod browser_tests {
 
     fn pages(parent: &Path) -> BrowserPages {
         BrowserPages {
-            dir: private_dir(parent, "").unwrap(),
+            dir: private_dir(parent, SESSION_PREFIX).unwrap(),
             opened: 0,
             handed_off: false,
         }
@@ -700,14 +774,18 @@ mod browser_tests {
     #[test]
     fn sweep_removes_only_stale_folders_of_other_runs() {
         let root = scratch("sweep");
-        let (old, current) = (root.join("old"), root.join("current"));
-        fs::create_dir(&old).unwrap();
-        fs::create_dir(&current).unwrap();
+        let old = root.join("repo-atlas-tui-1-0");
+        let foreign = root.join("other-dir");
+        let current = root.join("repo-atlas-tui-2-0");
+        for d in [&old, &foreign, &current] {
+            fs::create_dir(d).unwrap();
+        }
         fs::write(old.join("page.html"), "").unwrap();
+        fs::write(foreign.join("keep.txt"), "keep").unwrap();
         sweep(&root, &current, STALE);
-        assert!(old.exists());
+        assert!(old.exists() && foreign.exists());
         sweep(&root, &current, Duration::ZERO);
-        assert!(!old.exists() && current.exists());
+        assert!(!old.exists() && foreign.exists() && current.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -719,7 +797,20 @@ mod browser_tests {
         assert!(pages.write("page.html", |w| w.write_all(b"ours")).is_err());
         let kept = fs::read_to_string(pages.dir.join("page.html")).unwrap();
         assert_eq!(kept, "theirs");
-        drop(pages);
+        // Write failure after creating a new file removes the partial file even if handed_off.
+        let mut p2 = pages;
+        p2.handed_off = true;
+        assert!(
+            p2.write("open-1.html", |w| {
+                w.write_all(b"partial")?;
+                Err(std::io::Error::other("disk full"))
+            })
+            .is_err()
+        );
+        assert!(!p2.dir.join("open-1.html").exists());
+        assert!(p2.dir.join("page.html").exists());
+        p2.handed_off = false;
+        drop(p2);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -734,7 +825,7 @@ mod browser_tests {
         // a link where the first folder would go
         let parent = root.join("parent");
         fs::create_dir(&parent).unwrap();
-        let planted = parent.join(format!("{}-0", std::process::id()));
+        let planted = parent.join(format!("{SESSION_PREFIX}{}-0", std::process::id()));
         symlink(&root, &planted).unwrap();
         let pages = pages(&parent);
         assert_ne!(pages.dir, planted);

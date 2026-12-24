@@ -33,10 +33,19 @@ pub struct RemapPaths {
 pub fn static_response_roots(cfg: &ConfigV2, original_root: &Path, input: &Path) -> Vec<PathBuf> {
     let ws = &cfg.workspace;
     let declared = ws.external_inputs.iter().chain(&ws.static_generated_inputs);
+    let input_dir = std::path::absolute(input)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_owned))
+        .or_else(|| {
+            input
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_owned)
+        });
     declared
         .map(|p| original_root.join(p))
         .chain([original_root.into()])
-        .chain(input.parent().map(Path::to_owned))
+        .chain(input_dir)
         .collect()
 }
 
@@ -243,7 +252,14 @@ impl Responses {
         let roots = paths.response_roots.iter();
         Ok(Self {
             roots: roots
-                .map(|p| real_path(&std::path::absolute(p)?))
+                .map(|p| {
+                    let p = if p.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        p.as_path()
+                    };
+                    real_path(&std::path::absolute(p)?)
+                })
                 .collect::<Result<_>>()?,
             protected: sandbox::protected_paths(execution, &ProtectedContext::default()),
         })
@@ -1172,6 +1188,26 @@ mod tests {
         next.skipped_unit_files.clear();
         next.unit_coverage[0].status = "failed".into();
         assert!(check(&next).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bare_relative_cdb_filename_resolves_static_response_roots() -> Result<()> {
+        let mut p = fixture("bare-cdb")?;
+        let mut cfg = ConfigV2::default();
+        cfg.workspace.editable = vec!["src".into()];
+        let roots =
+            static_response_roots(&cfg, &p.original_root, Path::new("compile_commands.json"));
+        assert!(roots.iter().all(|r| !r.as_os_str().is_empty()));
+        p.response_roots = roots;
+        // Also ensure an empty path passed directly to Responses::new does not fail.
+        p.response_roots.push(PathBuf::new());
+        let entry = json!([{"directory": ".", "file": "a.cc",
+            "arguments": ["cc", "-c", "a.cc"]}]);
+        fs::write(&p.input, entry.to_string())?;
+        let digest = remap(&cfg, &p)?;
+        assert_eq!(digest.len(), 64);
+        fs::remove_dir_all(p.input.parent().unwrap())?;
         Ok(())
     }
 }

@@ -411,7 +411,11 @@ fn scan_ro(
             .flatten();
         let names = [Some(path.as_path()), target.as_deref()].map(|p| p.and_then(Path::file_name));
         let named = |name: &str| names.iter().flatten().any(|n| *n == name);
-        if P4_CREDENTIALS.into_iter().any(named) {
+        if [Some(path.as_path()), target.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(is_p4_credential)
+        {
             return Err(SandboxError::protected(stage, &path, "p4_credential"));
         }
         if let Some(target) = &target {
@@ -2446,5 +2450,23 @@ mod tests {
         assert_eq!(error.protected_rule, Some("p4_credential"));
         assert_eq!(error.stage, "agent");
         Ok(())
+    }
+
+    #[test]
+    fn check_corpus_blocks_uppercase_p4_credentials() {
+        let dir = std::env::temp_dir().join(format!("atlas-corpus-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let original = dir.join("orig");
+        let corpus = dir.join("corpus");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&corpus).unwrap();
+        fs::write(corpus.join(".P4TICKETS"), "ticket").unwrap();
+        let ctx = ProtectedContext {
+            original: original.clone(),
+            ..Default::default()
+        };
+        let err = check_corpus(&Execution::default(), &ctx, &original, &corpus).unwrap_err();
+        assert_eq!(err.protected_rule, Some("p4_credential"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

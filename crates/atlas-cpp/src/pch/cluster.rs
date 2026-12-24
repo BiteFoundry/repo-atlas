@@ -282,6 +282,35 @@ fn scan_file(path: &Path, is_unit: bool, scope: &Scope) -> Option<FileScan> {
     Some(scan_directives(&src, is_unit, &guard))
 }
 
+/// Effective macro definitions left active after applying `-D` and `-U` in command-line order.
+fn cmd_defined_macros(args: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (define, val) = if arg == "-D" {
+            (true, it.next().map(String::as_str))
+        } else if arg == "-U" {
+            (false, it.next().map(String::as_str))
+        } else if let Some(v) = arg.strip_prefix("-D") {
+            (true, Some(v))
+        } else if let Some(v) = arg.strip_prefix("-U") {
+            (false, Some(v))
+        } else {
+            continue;
+        };
+        if let Some(name) = val.and_then(|s| s.split('=').next())
+            && !name.is_empty()
+        {
+            if define {
+                out.insert(name.to_owned());
+            } else {
+                out.remove(name);
+            }
+        }
+    }
+    out
+}
+
 /// The macros the options `flags` (`-D`, `-U`) of `args` name.
 fn cmd_macros(args: &[String], flags: &[&str]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -864,7 +893,7 @@ pub(super) fn select_clusters(
     if g.eligible_tus.len() < MIN_CLUSTER_UNITS {
         return Vec::new();
     }
-    let macros = build_macro_index(&g, &cmd_defs, cmd_macros(args, &["-D"]));
+    let macros = build_macro_index(&g, &cmd_defs, cmd_defined_macros(args));
     let structural: BTreeSet<PathBuf> = g
         .all_headers
         .iter()
@@ -930,4 +959,30 @@ fn root_text(
         .map(|sp| format!("#include {sp}\n"))
         .collect();
     (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_defined_macros_applies_d_and_u_in_order() {
+        let args: Vec<String> = [
+            "-DINT_MAX=9",
+            "-UINT_MAX",
+            "-UOTHER",
+            "-DOTHER=1",
+            "-D",
+            "A",
+            "-U",
+            "A",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let defs = cmd_defined_macros(&args);
+        assert!(!defs.contains("INT_MAX"));
+        assert!(!defs.contains("A"));
+        assert!(defs.contains("OTHER"));
+    }
 }

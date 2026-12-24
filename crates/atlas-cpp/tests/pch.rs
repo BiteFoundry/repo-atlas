@@ -1169,3 +1169,59 @@ fn excluding_an_include_root_parses_its_units_again() {
     assert_eq!(build(""), (1, true));
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// A macro-expanded quoted include (`#include F`) searches the including file's own folder first:
+/// adding a shadowing header beside the includer must invalidate both TU and persistent PCH caches.
+#[test]
+fn macro_quoted_include_shadow_invalidates_tu_and_pch_caches() {
+    let which = |callee: &str| {
+        format!(
+            "#pragma once\ninline void {callee}() {{}}\ninline void which() {{ {callee}(); }}\n"
+        )
+    };
+    let unit = |name: &str, extra: &str| {
+        format!("{extra}#include \"wrap.h\"\nint {name}() {{ which(); return 0; }}\n")
+    };
+    let dir = project(
+        "macro-shadow",
+        &[
+            ("late/which.h", which("from_late")),
+            (
+                "inc/wrap.h",
+                "#pragma once\n#define F \"which.h\"\n#include F\n".into(),
+            ),
+            ("a.cc", unit("a", "")),
+            ("b.cc", unit("b", "")),
+        ],
+    );
+    let build = |cache: &str| {
+        let cache = Cache::open(&dir.join(cache)).unwrap();
+        let extra = Extra {
+            cache: Some(&cache),
+            ..Extra::default()
+        };
+        let flags = ["-Ilate", "-Iinc"];
+        build_flat(
+            &dir,
+            (&["a.cc", "b.cc"], &flags),
+            &Config::default(),
+            &extra,
+        )
+    };
+    let hits = |b: &atlas_cpp::Built| b.report.cache.as_ref().unwrap().hits;
+    for cache in ["units", "pchs"] {
+        assert!(calls(&build(cache), "::which", "::from_late"));
+        assert_eq!(hits(&build(cache)), 2);
+    }
+    fs::write(dir.join("inc/which.h"), which("from_inc")).unwrap();
+    let units = build("units");
+    assert_eq!(hits(&units), 0);
+    assert!(calls(&units, "::which", "::from_inc"));
+    for n in ["a", "b"] {
+        fs::write(dir.join(format!("{n}.cc")), unit(n, "// edited\n")).unwrap();
+    }
+    let pchs = build("pchs");
+    assert!(calls(&pchs, "::which", "::from_inc"));
+    assert!(!calls(&pchs, "::which", "::from_late"));
+    fs::remove_dir_all(dir).unwrap();
+}

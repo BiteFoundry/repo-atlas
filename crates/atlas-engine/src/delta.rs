@@ -96,9 +96,9 @@ fn tip_base(atlas: &Atlas) -> Cow<'_, Base> {
     })
 }
 
-/// The tests an atlas lists: its own, or without them those of its last snapshot `tip`.
+/// The tests an atlas lists: its last snapshot's own list when present, else `Atlas.tests`.
 fn tests_of<'a>(atlas: &'a Atlas, tip: &'a Base) -> Option<&'a Vec<Test>> {
-    atlas.tests.as_ref().or(tip.tests.as_ref())
+    tip.tests.as_ref().or(atlas.tests.as_ref())
 }
 
 /// The patch that turns `base` into `head`, both at their last commit: the functions that are
@@ -544,6 +544,14 @@ mod tests {
         base.base.tests = Some(vec![test("t_f", "f")]);
         let (tests, out) = through(&base, &base);
         assert_eq!((tests, &out), (None, &base));
+        // Same effective test list moved from base.tests to top-level tests: delta omits tests,
+        // and applying it preserves lookup results in tests_for and smells.
+        let mut moved_top = base.clone();
+        moved_top.tests = moved_top.base.tests.take();
+        let (tests, out) = through(&base, &moved_top);
+        assert_eq!(tests, None);
+        assert_eq!(seen(&out), seen(&moved_top));
+        assert_eq!(seen(&out).0, ["t_f"]);
 
         // only the snapshot's list changes: d is reached now and f is not
         let mut head = base.clone();

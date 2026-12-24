@@ -46,7 +46,7 @@ impl Project {
         let mut project = Self::default();
         let mut sources = Vec::new();
         let walked = project.walk(root, "", repo, None, config, &mut sources);
-        separate(&mut sources);
+        separate(&mut sources)?;
         project.files = sources
             .iter()
             .map(|s| (s.file.clone(), s.id.clone()))
@@ -218,7 +218,7 @@ impl Project {
 
 /// Files that share a stem (`u.ts`, `u.js`) go by their full names. Such a name can be the stem of
 /// one more file (`u.ts.js`), so repeat until every id is its own.
-fn separate(sources: &mut [Source]) {
+fn separate(sources: &mut [Source]) -> anyhow::Result<()> {
     loop {
         let mut shared: BTreeMap<String, usize> = BTreeMap::new();
         for source in sources.iter() {
@@ -226,12 +226,18 @@ fn separate(sources: &mut [Source]) {
         }
         shared.retain(|_, count| *count > 1);
         if shared.is_empty() {
-            return;
+            return Ok(());
         }
+        let mut changed = false;
         for source in sources.iter_mut() {
-            if shared.contains_key(&source.id) {
+            if shared.contains_key(&source.id) && source.id != source.file {
                 source.id.clone_from(&source.file);
+                changed = true;
             }
+        }
+        if !changed {
+            let dup = shared.keys().next().expect("non-empty shared map");
+            anyhow::bail!("중복된 파일 경로로 모듈을 구분할 수 없음: {dup}");
         }
     }
 }
@@ -318,8 +324,35 @@ impl Module {
 fn extension(file: &str) -> &str {
     file.rsplit_once('.').map_or("", |(_, ext)| ext)
 }
+
 fn property<'a>(n: &'a Node, key: &str) -> &'a Node {
     items(&n["properties"])
         .find(|p| name(&p["key"]) == key)
         .map_or(&crate::ast::NULL, |p| &p["value"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separate_rejects_duplicate_lossy_paths_without_looping() {
+        let mut sources = vec![
+            Source {
+                path: PathBuf::from("a"),
+                id: "u\u{fffd}".into(),
+                file: "u\u{fffd}.ts".into(),
+                package: "pkg".into(),
+                size: 1,
+            },
+            Source {
+                path: PathBuf::from("b"),
+                id: "u\u{fffd}".into(),
+                file: "u\u{fffd}.ts".into(),
+                package: "pkg".into(),
+                size: 1,
+            },
+        ];
+        assert!(separate(&mut sources).is_err());
+    }
 }

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::hash::BuildHasher;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -63,9 +63,9 @@ type Digest16 = [u8; 16];
 /// Content hashes by path; none when the file cannot be read.
 type PathHashes = FxHashMap<PathBuf, Option<Digest16>>;
 
-/// [`crate::pch::SearchDirs::shadows`] of files, with placeholders, by the hash of the search
-/// folders.
-type Shadows = FxHashMap<(u64, PathBuf), Arc<[String]>>;
+/// [`crate::pch::SearchDirs::shadows_scan`] of files, with placeholders and whether a file uses a
+/// computed `#include`, by the hash of the search folders.
+type Shadows = FxHashMap<(u64, PathBuf), (Arc<[String]>, bool)>;
 
 /// The same in shards: threads hashing other files do not wait on each other.
 struct Hashes(Box<[RwLock<PathHashes>; 16]>);
@@ -688,13 +688,26 @@ fn new_temp_parent() -> io::Result<PathBuf> {
 }
 
 /// Makes `dir`, which only the user can read or enter on Unix. Unless `reuse`, one that is there is
-/// an error.
+/// an error. A symlink at `dir` is never reused or re-permissioned.
 fn private_dir(dir: &Path, reuse: bool) -> io::Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink() || !m.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cache parent is not a private directory",
+        ));
+    }
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(reuse);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cache parent is not a private directory",
+        ));
+    }
     #[cfg(unix)]
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     Ok(())
@@ -1129,6 +1142,7 @@ impl Session<'_> {
     ) -> Vec<String> {
         let searched = FxBuild::default().hash_one(dirs);
         let mut all = Vec::new();
+        let mut computed_dirs: BTreeSet<&Path> = BTreeSet::new();
         for file in std::iter::once(&unit.file).chain(includes) {
             let key = (searched, file.clone());
             // the lock is let go of here: a miss takes it to write
@@ -1136,15 +1150,34 @@ impl Session<'_> {
                 let shadows = self.shadows.read().unwrap_or_else(PoisonError::into_inner);
                 shadows.get(&key).cloned()
             };
-            let found = known.unwrap_or_else(|| {
-                let found: Arc<[String]> = (dirs.shadows(file, self.scope).iter())
+            let (found, has_computed) = known.unwrap_or_else(|| {
+                let scan = dirs.shadows_scan(file, self.scope);
+                let found: Arc<[String]> = (scan.paths.iter())
                     .map(|p| self.generic(&p.to_string_lossy()).into_owned())
                     .collect();
+                let entry = (found, scan.has_computed_include);
                 let mut shadows = self.shadows.write().unwrap_or_else(PoisonError::into_inner);
-                shadows.insert(key, found.clone());
-                found
+                shadows.insert(key, entry.clone());
+                entry
             });
             all.extend_from_slice(&found);
+            if has_computed && let Some(parent) = file.parent() {
+                computed_dirs.insert(parent);
+            }
+        }
+        if !computed_dirs.is_empty() {
+            let extra = dirs.shadows_for_computed(
+                std::iter::once(&unit.file)
+                    .chain(includes)
+                    .map(PathBuf::as_path),
+                &computed_dirs,
+                self.scope,
+            );
+            all.extend(
+                extra
+                    .iter()
+                    .map(|p| self.generic(&p.to_string_lossy()).into_owned()),
+            );
         }
         all.sort_unstable();
         all.dedup();
@@ -2354,13 +2387,27 @@ mod tests {
         );
         assert_ne!(one, two);
         #[cfg(unix)]
-        for dir in [&own, &one] {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir)
-                .expect("metadata")
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            for dir in [&own, &one] {
+                let mode = std::fs::metadata(dir)
+                    .expect("metadata")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+            }
+            // A symlink at `repo-atlas` is rejected and its target permissions stay untouched.
+            let target = base.join("shared-target");
+            std::fs::create_dir_all(&target).expect("target");
+            std::fs::set_permissions(&target, PermissionsExt::from_mode(0o755)).expect("chmod");
+            let link = base.join("linked-repo-atlas");
+            symlink(&target, &link).expect("symlink");
+            assert!(private_dir(&link, true).is_err());
+            let target_mode = std::fs::metadata(&target)
+                .expect("meta")
                 .permissions()
                 .mode();
-            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+            assert_eq!(target_mode & 0o777, 0o755);
         }
         for dir in [base, one, two] {
             std::fs::remove_dir_all(dir).expect("rm");

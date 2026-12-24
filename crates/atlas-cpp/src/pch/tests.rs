@@ -1179,6 +1179,12 @@ fn search_folders_come_in_the_order_clang_reads_them() {
         let found = dirs.places(None, "<which.h>").find(|p| p.is_file());
         assert_eq!(found, Some(root.join(dir).join("which.h")));
     }
+    // Relative CPATH resolves against the process working directory, not the unit's CDB directory.
+    let proc_cwd = root.join("proc_cwd");
+    let split = search_dirs_in(&["-Iinc".into()], &root, &proc_cwd, false, |name| {
+        (name == "CPATH").then(|| "envinc".into())
+    });
+    assert_eq!(split.all, [root.join("inc"), proc_cwd.join("envinc")]);
     fs::remove_dir_all(root).unwrap();
 }
 

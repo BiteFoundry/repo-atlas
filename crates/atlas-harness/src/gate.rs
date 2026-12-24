@@ -201,7 +201,13 @@ impl Bench {
             before: before.value,
             after: after.value,
             speedup_pct: (before.value - after.value) / before.value * 100.0,
-            rss_pct: rss.map(|(b, a)| (a - b) / b * 100.0),
+            rss_pct: rss.map(|(b, a)| {
+                if positive(b) && positive(a) {
+                    (a - b) / b * 100.0
+                } else {
+                    f64::NAN
+                }
+            }),
             p_value: None,
         }
     }
@@ -260,10 +266,17 @@ pub fn parse_hyperfine(json: &str) -> Result<[Sample; 2], String> {
         value: median(i, metric).unwrap_or_default(),
         rss: median(i, "memory_peak_resident"),
     });
-    match samples.iter().find(|s| !positive(s.value)) {
-        Some(s) => Err(format!("hyperfine JSON: {metric} median {}", s.value)),
-        None => Ok(samples),
+    for s in &samples {
+        if !positive(s.value) {
+            return Err(format!("hyperfine JSON: {metric} median {}", s.value));
+        }
+        if let Some(rss) = s.rss
+            && !positive(rss)
+        {
+            return Err(format!("hyperfine JSON: memory_peak_resident median {rss}"));
+        }
     }
+    Ok(samples)
 }
 
 fn positive(v: f64) -> bool {
@@ -2672,10 +2685,19 @@ mod tests {
                 .contains("0.00% faster")
         );
         assert!(verdict(10.0, 5.0, Some((0.0, 0.0)), Some(1.0)).is_err());
+        // Non-positive after RSS (200 -> 0) must not pass as -100% reduction.
+        assert!(verdict(100.0, 80.0, Some((200.0, 0.0)), Some(1.0)).is_err());
+        assert!(verdict(100.0, 80.0, Some((200.0, -5.0)), Some(1.0)).is_err());
         // Less memory is no growth.
         assert_eq!(verdict(10.0, 5.0, Some((200.0, 100.0)), Some(1.0)), Ok(()));
         let negative = WINDOWS.replace("0.49", "-0.49");
         assert!(parse_hyperfine(&negative).unwrap_err().contains("-0.49"));
+        let zero_rss = LINUX.replace("3000", "0");
+        assert!(
+            parse_hyperfine(&zero_rss)
+                .unwrap_err()
+                .contains("memory_peak_resident")
+        );
     }
 
     #[test]

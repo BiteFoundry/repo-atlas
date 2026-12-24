@@ -6,6 +6,8 @@ use super::{Built, Path, PathBuf, Pch, fs};
 use crate::cache::{create_tmp, file_hash, hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Write};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
@@ -155,7 +157,7 @@ impl Entry<'_> {
         let path = self.store.dir.join(format!("{}.{ext}", self.name));
         if !path.exists() {
             fs::create_dir_all(&self.store.dir).ok()?;
-            write_new(&path, |tmp| fs::write(tmp, &self.text))?;
+            write_new(&path, |f| f.write_all(self.text.as_bytes()))?;
         }
         Some(path)
     }
@@ -174,7 +176,10 @@ impl Entry<'_> {
         // the same generation has the same content: one there is rewritten only when it is not
         // whole (its size differs)
         if size(&path) != size(&pch.path) {
-            write_new(&path, |tmp| fs::copy(&pch.path, tmp).map(drop))?;
+            write_new(&path, |f| {
+                let mut src = File::open(&pch.path)?;
+                io::copy(&mut src, f).map(drop)
+            })?;
         }
         let m = Manifest {
             kind: self.kind,
@@ -187,7 +192,7 @@ impl Entry<'_> {
         };
         let manifest = self.manifest();
         let json = serde_json::to_vec(&m).ok()?;
-        write_new(&manifest, |tmp| fs::write(tmp, json))?;
+        write_new(&manifest, |f| f.write_all(&json))?;
         pch.generation_id = Some(generation);
         pch.parent_generation_id = self.parent;
         pch.manifest = Some(manifest);
@@ -201,7 +206,7 @@ fn read_manifest(path: &Path) -> Option<Manifest> {
 
 /// Writes `path` through a file of its own beside it, renamed into place: a reader sees the old
 /// file or the new one, whole.
-fn write_new(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Option<()> {
+fn write_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Option<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     write_new_from(&NEXT, path, write)
 }
@@ -209,11 +214,13 @@ fn write_new(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> O
 fn write_new_from(
     next: &AtomicU64,
     path: &Path,
-    write: impl FnOnce(&Path) -> std::io::Result<()>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Option<()> {
-    // reserved, then closed for `write` to fill
-    let (tmp, _) = create_tmp(path, next).ok()?;
-    let done = write(&tmp).and_then(|()| fs::rename(&tmp, path));
+    let (tmp, mut file) = create_tmp(path, next).ok()?;
+    let done = write(&mut file).and_then(|()| {
+        drop(file);
+        fs::rename(&tmp, path)
+    });
     if done.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -251,7 +258,7 @@ mod tests {
         let next = AtomicU64::new(3);
         let theirs = path.with_extension(format!("tmp.{}.3", std::process::id()));
         fs::write(&theirs, "theirs").unwrap();
-        write_new_from(&next, &path, |tmp| fs::write(tmp, "ours")).unwrap();
+        write_new_from(&next, &path, |f| f.write_all(b"ours")).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"ours");
         // a write that fails takes its own file away only
         let failed = write_new_from(&next, &path, |_| Err(std::io::ErrorKind::Other.into()));

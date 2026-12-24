@@ -562,7 +562,7 @@ fn check_execution(
             && cfg.execution.sandbox == Sandbox::Bwrap
             && sandbox["status"] == "pass"
     });
-    let copied = slot_paths(cfg, full, v);
+    let copied = slot_paths(cfg, root, full, v);
     // Whether a slot gets this path of the root, links resolved. Paths outside the root are not copied.
     let in_slot = |path: &Path| {
         let (Some(copied), Some(root)) = (&copied, root) else {
@@ -572,7 +572,18 @@ fn check_execution(
         let real = real.unwrap_or_else(|_| crate::beam::lex_norm(path));
         real.strip_prefix(root).map_or_else(
             |_| real.exists(),
-            |rel| copied.contains(&p4::local_key(&string(rel))),
+            |rel| copied.entries.contains(&p4::local_key(&string(rel))),
+        )
+    };
+    let dir_in_slot = |path: &Path| {
+        let (Some(copied), Some(root)) = (&copied, root) else {
+            return !path.is_file();
+        };
+        let real = path.canonicalize();
+        let real = real.unwrap_or_else(|_| crate::beam::lex_norm(path));
+        real.strip_prefix(root).map_or_else(
+            |_| real.is_dir(),
+            |rel| !real.is_file() && copied.dirs.contains(&p4::local_key(&string(rel))),
         )
     };
     let cmd = |stage: Stage, args: &[String], cwd: Option<&str>, empty: &str| {
@@ -590,14 +601,17 @@ fn check_execution(
             )
         };
         if let Some(root) = preview_root {
-            let inv = preview(cfg, root, copied.as_ref(), stage, exe, cwd);
+            let only = copied.as_ref().map(|c| &c.entries);
+            let inv = preview(cfg, root, only, stage, exe, cwd);
             let known_cwd = !has_run_time_path(&inv.cwd.to_string_lossy());
             let cwd_is_dir = sandbox::preview_cwd_is_dir(&cfg.execution, &inv);
             if known_cwd
                 && let (Some(copied), Ok(false)) = (&copied, &cwd_is_dir)
-                // A folder that only restored files have is not on the disk.
+                // A folder that only restored files have is not on the disk; a copied regular file is not a directory.
                 && !inv.cwd.strip_prefix(&inv.mounts[0].target).is_ok_and(|rel| {
-                    copied.contains(&p4::local_key(&string(&crate::beam::lex_norm(rel))))
+                    let norm = crate::beam::lex_norm(rel);
+                    !root.join(&norm).is_file()
+                        && copied.dirs.contains(&p4::local_key(&string(&norm)))
                 })
             {
                 return missing_cwd(evidence);
@@ -634,7 +648,7 @@ fn check_execution(
         let static_folder = folder
             .as_ref()
             .filter(|p| !p.to_string_lossy().contains('{'));
-        if static_folder.is_some_and(|p| !in_slot(p)) {
+        if static_folder.is_some_and(|p| !dir_in_slot(p)) {
             return missing_cwd(evidence);
         }
         let resolved = if relative {
@@ -854,17 +868,48 @@ fn preview(
     inv
 }
 
+struct SlotPaths {
+    entries: Arc<BTreeSet<String>>,
+    dirs: BTreeSet<String>,
+}
+
 /// The `local_key` of every file and link that a full plan found for the slot of a P4 client, and of
 /// the folders above them. None when the whole root is copied or the inspection did not finish.
-fn slot_paths(cfg: &ConfigV2, full: bool, plan: &Value) -> Option<Arc<BTreeSet<String>>> {
+fn slot_paths(cfg: &ConfigV2, root: Option<&Path>, full: bool, plan: &Value) -> Option<SlotPaths> {
+    if !(full && cfg.vcs.baseline == config::Baseline::Have) {
+        return None;
+    }
     let baseline = &plan["baseline"];
-    let files = baseline["files"].as_array()?.iter();
-    let files = files.filter_map(|f| f["workspaceRel"].as_str());
-    let links = baseline["symlinks"].as_object()?.keys();
-    let paths = files.chain(links.map(String::as_str));
-    let keys = paths.flat_map(|p| Path::new(p).ancestors());
-    let keys = keys.map(|p| p4::local_key(&string(p))).collect();
-    (full && cfg.vcs.baseline == config::Baseline::Have).then(|| Arc::new(keys))
+    let files: Vec<&str> = baseline["files"]
+        .as_array()?
+        .iter()
+        .filter_map(|f| f["workspaceRel"].as_str())
+        .collect();
+    let links: Vec<&str> = baseline["symlinks"]
+        .as_object()?
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let paths = files.iter().chain(&links).copied();
+    let entries = paths
+        .clone()
+        .flat_map(|p| Path::new(p).ancestors())
+        .map(|p| p4::local_key(&string(p)))
+        .collect();
+    let dir_links = links
+        .iter()
+        .copied()
+        .filter(|l| root.is_some_and(|r| r.join(l).is_dir()))
+        .map(Path::new);
+    let dirs = paths
+        .flat_map(|p| Path::new(p).ancestors().skip(1))
+        .chain(dir_links)
+        .map(|p| p4::local_key(&string(p)))
+        .collect();
+    Some(SlotPaths {
+        entries: Arc::new(entries),
+        dirs,
+    })
 }
 
 /// Whether `invoke` or the measurement fills in part of the path.
