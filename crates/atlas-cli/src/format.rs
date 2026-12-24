@@ -417,16 +417,16 @@ pub(crate) fn load_validated_result(
         return Ok(if report.ok() { Ok(atlas) } else { Err(report) });
     }
     let mut file = File::open(path).with_context(unread)?;
+    let source = |file: &mut File| Source::of(file, env!("CARGO_PKG_VERSION"));
+    let cache = if regular && use_bin_cache {
+        match binary::cache_path(path) {
+            Some(kept) => Some((kept, source(&mut file).with_context(unread)?)),
+            None => None,
+        }
+    } else {
+        None
+    };
     if regular {
-        let source = |file: &mut File| Source::of(file, env!("CARGO_PKG_VERSION"));
-        let cache = if use_bin_cache {
-            match binary::cache_path(path) {
-                Some(kept) => Some((kept, source(&mut file).with_context(unread)?)),
-                None => None,
-            }
-        } else {
-            None
-        };
         if let Some((kept, made_from)) = &cache
             && let Some(atlas) = binary::read_cached(kept, made_from, sections)
         {
@@ -455,7 +455,13 @@ pub(crate) fn load_validated_result(
     if !report.ok() {
         return Ok(Err(report));
     }
-    Ok(Ok(Atlas::from_value(data).context("데이터 읽기")?))
+    let mut atlas = Atlas::from_value(data).context("데이터 읽기")?;
+    if let Some((kept, made_from)) = &cache
+        && source(&mut file).is_ok_and(|now| now == *made_from)
+    {
+        let _ = binary::publish(kept, &mut atlas, made_from);
+    }
+    Ok(Ok(atlas))
 }
 
 /// The errors of `report` in one line.
@@ -929,6 +935,19 @@ mod load_tests {
                 .unwrap()
                 .is_err()
         );
+        std::fs::remove_file(&kept).unwrap();
+
+        // non-canonical formatting (2-space pretty JSON) takes the Value fallback and still caches
+        let atlas =
+            Atlas::from_json(include_str!("../../../fixtures/strata/atlas-data.json")).unwrap();
+        let pretty = serde_json::to_string_pretty(&atlas).unwrap();
+        std::fs::write(&path, pretty).unwrap();
+        assert!(!kept.exists());
+        assert!(load(ReadSections::ALL, true) == atlas && kept.exists());
+        let graph = load(ReadSections::GRAPH, true);
+        assert!(graph.base.functions.iter().all(|f| f.code.is_empty()));
+        assert!(graph.base.edges == atlas.base.edges);
+
         std::fs::remove_file(kept).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
