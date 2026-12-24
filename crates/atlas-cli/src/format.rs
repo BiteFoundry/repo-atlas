@@ -6,8 +6,11 @@ use atlas_model::validate::{read_validated, validate_atlas};
 use atlas_model::{Atlas, CallGraph, Report, json, validate};
 use atlas_pack as pack;
 use serde_json::Value;
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Exit codes: 0 ok, 1 the data has errors, 2 usage or I/O problem.
 pub(crate) enum Failure {
@@ -84,61 +87,152 @@ pub(super) fn read_graph_pair(base: &Path, head: &Path) -> anyhow::Result<(CallG
     Ok((first?, second?))
 }
 
-/// Packs `file` with the embedded viewer into the temporary folder, once per run of `tui`.
-fn pack_for_browser(file: &Path) -> anyhow::Result<PathBuf> {
-    let data = read_json(file)?;
-    let viewer = pack::Viewer::embedded();
-    let built = pack::pack(&viewer, &data, pack::Encoding::Packed)?;
-    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("atlas");
-    let out = std::env::temp_dir().join(format!("repo-atlas-{stem}-{}.html", std::process::id()));
-    built
-        .page
-        .write_file(&out)
-        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
-    Ok(out)
+/// The pages one run of `tui` opens in the browser, in a folder of its own only the user can read.
+/// The browser may still be reading them when `tui` ends, so a folder it was sent to stays until a
+/// later run removes it ([`sweep`]).
+struct BrowserPages {
+    dir: PathBuf,
+    opened: u32,
+    handed_off: bool,
 }
 
-/// Opens `page` at `#hash` in the browser. Some systems drop the part after `#` of a file
-/// address they hand to the browser, so the browser gets a small page beside it that moves on to
-/// the address with the hash; each open gets its own (`n`), so a browser slow to read one still
-/// finds the state it was sent. `BROWSER` picks the browser; otherwise the system's opener.
-fn open_page(page: &Path, hash: &str, n: u32) -> anyhow::Result<PathBuf> {
-    let name = page
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("파일 이름")?;
-    let link = page.with_extension(format!("open{n}.html"));
-    let target = serde_json::to_string(&format!("{name}#{hash}")).context("주소")?;
-    let html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>Repo Atlas</title><script>location.replace({target})</script>\n"
-    );
-    std::fs::write(&link, html).with_context(|| format!("{} 쓰기 실패", link.display()))?;
-    let browser = std::env::var("BROWSER").ok().and_then(|b| {
-        b.split(':')
-            .next()
-            .map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>())
-    });
-    let mut cmd = match browser.as_deref() {
-        Some([prog, args @ ..]) => {
-            let mut c = std::process::Command::new(prog);
+impl Drop for BrowserPages {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+impl BrowserPages {
+    /// Packs `file` with the embedded viewer into the folder `new_dir` makes.
+    fn pack(
+        file: &Path,
+        new_dir: impl FnOnce() -> anyhow::Result<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let data = read_json(file)?;
+        let viewer = pack::Viewer::embedded();
+        let built = pack::pack(&viewer, &data, pack::Encoding::Packed)?;
+        let pages = Self {
+            dir: new_dir()?,
+            opened: 0,
+            handed_off: false,
+        };
+        pages.write("page.html", |w| built.page.write_to(w))?;
+        Ok(pages)
+    }
+
+    fn write(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+    ) -> anyhow::Result<PathBuf> {
+        let path = self.dir.join(name);
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&path).and_then(|file| {
+            let mut w = BufWriter::with_capacity(64 * 1024, file);
+            write(&mut w).and_then(|()| w.flush())
+        });
+        written.with_context(|| format!("{} 쓰기 실패", path.display()))?;
+        Ok(path)
+    }
+
+    /// Opens the page at `#hash` in the browser. Some systems drop the part after `#` of a file
+    /// address they hand to the browser, so the browser gets a small page beside it that moves on
+    /// to the address with the hash; each open gets its own, so a browser slow to read one still
+    /// finds the state it was sent. `browser` is `BROWSER`'s value.
+    fn open(&mut self, hash: &str, browser: Option<&str>) -> anyhow::Result<PathBuf> {
+        self.opened += 1;
+        let target = serde_json::to_string(&format!("page.html#{hash}")).context("주소")?;
+        let html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>Repo Atlas</title><script>location.replace({target})</script>\n"
+        );
+        let name = format!("open-{}.html", self.opened);
+        let link = self.write(&name, |w| w.write_all(html.as_bytes()))?;
+        if let Err(e) = browser_command(browser, &link).spawn() {
+            let _ = std::fs::remove_file(&link);
+            return Err(e).context("브라우저 실행");
+        }
+        self.handed_off = true;
+        Ok(link)
+    }
+}
+
+/// Opens `link` with the browser `BROWSER` picks, otherwise the system's opener. No shell reads
+/// the path.
+fn browser_command(browser: Option<&str>, link: &Path) -> Command {
+    let browser = browser.and_then(|b| b.split(':').next());
+    let words: Vec<&str> = browser.unwrap_or_default().split_whitespace().collect();
+    let mut cmd = match words.as_slice() {
+        [prog, args @ ..] => {
+            let mut c = Command::new(prog);
             c.args(args);
             c
         }
-        _ if cfg!(target_os = "macos") => std::process::Command::new("open"),
-        _ if cfg!(windows) => {
-            let mut c = std::process::Command::new("cmd");
-            c.args(["/C", "start", ""]);
-            c
-        }
-        _ => std::process::Command::new("xdg-open"),
+        _ if cfg!(target_os = "macos") => Command::new("open"),
+        _ if cfg!(windows) => Command::new("explorer.exe"),
+        _ => Command::new("xdg-open"),
     };
-    cmd.arg(&link)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("브라우저 실행")?;
-    Ok(link)
+    cmd.arg(link)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// A new folder in the user's cache, else in the temporary folder.
+fn session_dir() -> anyhow::Result<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let caches = [
+        var("XDG_CACHE_HOME"),
+        var("HOME").map(|home| home.join(".cache")),
+        var("LOCALAPPDATA").filter(|_| cfg!(windows)),
+    ];
+    for cache in caches.into_iter().flatten().filter(|p| p.is_absolute()) {
+        let parent = cache.join("repo-atlas").join("tui-open");
+        if let Ok(dir) = private_dir(&parent, "") {
+            sweep(&parent, &dir, STALE);
+            return Ok(dir);
+        }
+    }
+    let temp = std::env::temp_dir();
+    private_dir(&temp, "repo-atlas-tui-").with_context(|| format!("{} 쓰기 실패", temp.display()))
+}
+
+/// Makes a folder in `parent` that was not there before, not even as a link, for this user alone.
+fn private_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    // explorer.exe takes only `\` separators, which `absolute` writes
+    let parent = std::path::absolute(parent)?;
+    builder.recursive(true).create(&parent)?;
+    builder.recursive(false);
+    let mut n = 0;
+    loop {
+        let dir = parent.join(format!("{prefix}{}-{n}", std::process::id()));
+        match builder.create(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            made => return made.map(|()| dir),
+        }
+    }
+}
+
+/// How long after its last open a folder is kept: another `tui` or a browser may still use it.
+const STALE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Removes the folders of earlier runs from `parent`, except `current`.
+fn sweep(parent: &Path, current: &Path, age: Duration) {
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let old = |m: std::fs::Metadata| m.modified().ok()?.elapsed().ok();
+        let stale = entry.metadata().ok().filter(|m| m.is_dir()).and_then(old);
+        if stale.is_some_and(|t| t >= age) && entry.path() != current {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// The records in `path` and their report, checked while neither the text nor a `Value` of it is
@@ -352,19 +446,15 @@ pub(super) fn run_diff(
 /// `repo-atlas tui`: the terminal viewer; links open the packed page in the browser.
 pub(super) fn run_tui(file: &Path) -> Result<(), Failure> {
     let atlas = read_checked(file)?;
-    let mut page: Option<PathBuf> = None;
-    let mut opened = 0;
+    let browser = std::env::var("BROWSER").ok();
+    let mut pages: Option<BrowserPages> = None;
     let mut open = |hash: &str| -> Result<String, String> {
-        let p = match &page {
-            Some(p) => p.clone(),
-            None => {
-                let p = pack_for_browser(file).map_err(|e| format!("{e:#}"))?;
-                page = Some(p.clone());
-                p
-            }
-        };
-        opened += 1;
-        let link = open_page(&p, hash, opened).map_err(|e| format!("{e:#}"))?;
+        // a run idle for longer than `STALE` may have lost its folder to another one's sweep
+        if !(pages.as_ref()).is_some_and(|p| p.dir.join("page.html").exists()) {
+            pages = Some(BrowserPages::pack(file, session_dir).map_err(|e| format!("{e:#}"))?);
+        }
+        let pages = pages.as_mut().expect("packed above");
+        let link = (pages.open(hash, browser.as_deref())).map_err(|e| format!("{e:#}"))?;
         Ok(format!("브라우저로 엶: {}", link.display()))
     };
     atlas_tui::run(&atlas, &mut open).context("터미널")?;
@@ -514,4 +604,151 @@ fn large_build_output_requires_a_full_match_before_using_typed_validation() {
     assert_eq!(len, serde_json::to_vec(&atlas).unwrap().len());
     assert_eq!(report, validate_atlas(&atlas));
     assert!(check_build_output(text.trim_end(), &atlas).is_none());
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use std::fs;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("atlas-tui-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pages(parent: &Path) -> BrowserPages {
+        BrowserPages {
+            dir: private_dir(parent, "").unwrap(),
+            opened: 0,
+            handed_off: false,
+        }
+    }
+
+    #[test]
+    fn page_names_do_not_come_from_the_data_file() {
+        let root = scratch("names");
+        let data = root.join("x&calc&.json");
+        fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/strata/atlas-data.json"
+            ),
+            &data,
+        )
+        .unwrap();
+        let pages = BrowserPages::pack(&data, || Ok(private_dir(&root, "")?)).unwrap();
+        let names: Vec<_> = (fs::read_dir(&pages.dir).unwrap())
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["page.html"]);
+        assert!(!pages.dir.to_string_lossy().contains("calc"));
+        let dir = pages.dir.clone();
+        drop(pages);
+        assert!(!dir.exists(), "never sent to a browser");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opener_gets_the_whole_path_as_one_argument_without_a_shell() {
+        let link = Path::new("some dir")
+            .join("한글 #1 & calc")
+            .join("open-1.html");
+        for browser in [None, Some(""), Some("firefox --new-window:other")] {
+            let cmd = browser_command(browser, &link);
+            let program = cmd.get_program().to_str().unwrap();
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(*args.last().unwrap(), link.as_os_str());
+            assert!(!program.contains("cmd"), "{program}");
+            if browser.is_some_and(|b| !b.is_empty()) {
+                assert_eq!(
+                    (program, args[0].to_str()),
+                    ("firefox", Some("--new-window"))
+                );
+            } else {
+                assert_eq!(args.len(), 1);
+                assert!(!cfg!(windows) || program == "explorer.exe", "{program}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_pages_a_browser_was_sent_outlive_the_run() {
+        let root = scratch("lifetime 한글 #1");
+        // a program that starts and ends without reading the page
+        let runs = format!("{} --list", std::env::current_exe().unwrap().display());
+        let runs = if cfg!(windows) { "where.exe" } else { &runs };
+        let mut sent = pages(&root);
+        let link = sent.open("f=a", Some(runs)).unwrap();
+        assert_eq!(link, sent.dir.join("open-1.html"));
+        assert!(fs::read_to_string(&link).unwrap().contains("page.html#f=a"));
+        // a failed open takes back only its own page
+        assert!(sent.open("f=b", Some("atlas-no-such-browser")).is_err());
+        assert!(!sent.dir.join("open-2.html").exists());
+        drop(sent);
+        assert!(link.exists());
+
+        let mut failed = pages(&root);
+        assert!(failed.open("f=a", Some("atlas-no-such-browser")).is_err());
+        let dir = failed.dir.clone();
+        drop(failed);
+        assert!(!dir.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sweep_removes_only_stale_folders_of_other_runs() {
+        let root = scratch("sweep");
+        let (old, current) = (root.join("old"), root.join("current"));
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&current).unwrap();
+        fs::write(old.join("page.html"), "").unwrap();
+        sweep(&root, &current, STALE);
+        assert!(old.exists());
+        sweep(&root, &current, Duration::ZERO);
+        assert!(!old.exists() && current.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pages_never_replace_an_existing_file() {
+        let root = scratch("exclusive");
+        let pages = pages(&root);
+        fs::write(pages.dir.join("page.html"), "theirs").unwrap();
+        assert!(pages.write("page.html", |w| w.write_all(b"ours")).is_err());
+        let kept = fs::read_to_string(pages.dir.join("page.html")).unwrap();
+        assert_eq!(kept, "theirs");
+        drop(pages);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pages_are_private_and_never_written_through_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = scratch("private");
+        let victim = root.join("victim");
+        fs::write(&victim, "theirs").unwrap();
+        // a link where the first folder would go
+        let parent = root.join("parent");
+        fs::create_dir(&parent).unwrap();
+        let planted = parent.join(format!("{}-0", std::process::id()));
+        symlink(&root, &planted).unwrap();
+        let pages = pages(&parent);
+        assert_ne!(pages.dir, planted);
+        assert_eq!(mode(&pages.dir), 0o700);
+        let page = pages.write("page.html", |w| w.write_all(b"ours")).unwrap();
+        assert_eq!(mode(&page), 0o600);
+        symlink(&victim, pages.dir.join("open-1.html")).unwrap();
+        assert!(
+            pages
+                .write("open-1.html", |w| w.write_all(b"ours"))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "theirs");
+        drop(pages);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
