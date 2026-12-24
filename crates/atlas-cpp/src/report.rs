@@ -4,7 +4,7 @@ use anyhow::Context;
 use atlas_model::fx::FxHashMap;
 use atlas_model::fx::FxIndexMap;
 use indexmap::IndexMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -33,7 +33,7 @@ pub struct IrSkipped {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitCoverage {
     pub unit: String,
     pub includes: Vec<IncludePath>,
@@ -53,6 +53,12 @@ impl PartialEq<str> for IncludePath {
 impl Serialize for IncludePath {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for IncludePath {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(|s| Self(s.into()))
     }
 }
 
@@ -229,6 +235,14 @@ impl Diagnostics {
         self.write();
     }
 
+    /// Those of units gathered in another process, their finished `lines`.
+    pub(super) fn from_bytes(lines: Vec<u8>) -> Self {
+        Self {
+            lines,
+            ..Self::default()
+        }
+    }
+
     /// The lines of the units after these.
     pub(super) fn append(&mut self, mut next: Self) {
         self.lines.append(&mut next.lines);
@@ -255,6 +269,44 @@ impl Diagnostics {
     }
 }
 
+/// What a gather counts in [`BuildReport`] (`gather::merge_report`), as a shard's file keeps it.
+#[derive(Serialize, Deserialize)]
+pub(super) struct ShardReport {
+    pub(super) unit_coverage: Vec<UnitCoverage>,
+    failed_units: Vec<String>,
+    units_with_errors: usize,
+    errors: Vec<String>,
+    error_categories: parse::ErrorCategories,
+    refs_op_unknown: usize,
+}
+
+impl From<BuildReport> for ShardReport {
+    fn from(r: BuildReport) -> Self {
+        Self {
+            unit_coverage: r.unit_coverage,
+            failed_units: r.failed_units,
+            units_with_errors: r.units_with_errors,
+            errors: r.errors,
+            error_categories: r.error_categories,
+            refs_op_unknown: r.refs_op_unknown,
+        }
+    }
+}
+
+impl From<ShardReport> for BuildReport {
+    fn from(r: ShardReport) -> Self {
+        Self {
+            unit_coverage: r.unit_coverage,
+            failed_units: r.failed_units,
+            units_with_errors: r.units_with_errors,
+            errors: r.errors,
+            error_categories: r.error_categories,
+            refs_op_unknown: r.refs_op_unknown,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PchKindStats {
@@ -266,27 +318,35 @@ pub struct PchKindStats {
     pub total_bytes: u64,
 }
 
+/// One PCH planned for units of the same command, but one not compiled as too few units needed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PchGroupStat {
     pub group_id: String,
+    /// `prefix`, `cluster`, `chained_cluster` or `system`
     pub kind: String,
+    /// units it was planned for
     pub unit_count: usize,
+    /// units whose kept parse read it, itself or under a chained one
     pub consumed_tus: usize,
     pub build_wall_ms: u64,
     pub pch_bytes: u64,
+    /// `store_hit`, `compiled` or `failed`
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    /// compiled now, for one unit or none, or for more parses again without it than with it
     pub inefficient: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PchStats {
+    /// groups of units with the same command: all, those with a unit to parse, those of one unit
     pub groups_total: usize,
     pub groups_active: usize,
     pub groups_singleton: usize,
+    /// of `groups`, the PCHs there, those that failed, and those there that no unit's parse read
     pub groups_succeeded: usize,
     pub groups_failed: usize,
     pub groups_unused: usize,
@@ -671,6 +731,32 @@ fn backend(r: &BuildReport, bundled: impl FnOnce() -> Option<std::path::PathBuf>
     s
 }
 
+/// What the PCHs did, in a line, and in another what did not pay off.
+fn pch_text(p: &PchStats) -> String {
+    let kinds = [&p.prefix, &p.cluster, &p.chained_cluster, &p.system];
+    let sum = |of: fn(&PchKindStats) -> usize| kinds.iter().map(|k| of(k)).sum::<usize>();
+    let wall: u64 = kinds.iter().map(|k| k.compile_wall_ms).sum();
+    let mut s = format!(
+        "PCH: 재사용 {}, 새로 컴파일 {} ({:.1}초), 실패 {}, PCH로 파싱한 번역 단위 {}/{}\n",
+        sum(|k| k.store_hits),
+        sum(|k| k.compiled),
+        wall as f64 / 1000.0,
+        p.groups_failed,
+        p.units_with_pch,
+        p.units_with_pch + p.units_without_pch
+    );
+    let inefficient = p.groups.iter().filter(|g| g.inefficient).count();
+    if inefficient + p.groups_unused > 0 || !p.fallback_reasons.is_empty() {
+        let why = p.fallback_reasons.iter().map(|(k, n)| format!("{k} {n}"));
+        s.push_str(&format!(
+            "PCH 효과 낮음 {inefficient}, 쓰이지 않음 {} [{}]\n",
+            p.groups_unused,
+            why.collect::<Vec<_>>().join(", ")
+        ));
+    }
+    s
+}
+
 /// The report as lines for people.
 pub fn text(b: &Built) -> String {
     let r = &b.report;
@@ -775,6 +861,9 @@ pub fn text(b: &Built) -> String {
             c.hits, c.parsed, c.stored, c.not_stored
         ));
     }
+    if let Some(p) = &r.pch {
+        s.push_str(&pch_text(p));
+    }
     let times: Vec<String> = b
         .times
         .iter()
@@ -787,7 +876,10 @@ pub fn text(b: &Built) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildReport, CoverageScope, UnitCoverage, backend};
+    use super::{
+        BuildReport, CoverageScope, PchGroupStat, PchKindStats, PchStats, UnitCoverage, backend,
+        pch_text,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -846,6 +938,33 @@ mod tests {
         want.sort_unstable();
         let got: Vec<&str> = got.includes.iter().map(|p| &*p.0).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_pch_summary_is_a_line_and_another_when_one_did_not_pay_off() {
+        let mut p = PchStats {
+            prefix: PchKindStats {
+                store_hits: 2,
+                ..Default::default()
+            },
+            system: PchKindStats {
+                compiled: 1,
+                compile_wall_ms: 1500,
+                ..Default::default()
+            },
+            units_with_pch: 7,
+            units_without_pch: 3,
+            ..Default::default()
+        };
+        let line = "PCH: 재사용 2, 새로 컴파일 1 (1.5초), 실패 0, PCH로 파싱한 번역 단위 7/10\n";
+        assert_eq!(pch_text(&p), line);
+        p.groups = vec![PchGroupStat {
+            inefficient: true,
+            ..Default::default()
+        }];
+        p.fallback_reasons = [("consumer_errors".to_string(), 4)].into();
+        let second = "PCH 효과 낮음 1, 쓰이지 않음 0 [consumer_errors 4]\n";
+        assert_eq!(pch_text(&p), format!("{line}{second}"));
     }
 
     #[test]

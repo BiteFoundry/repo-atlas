@@ -1250,3 +1250,152 @@ fn a_header_after_an_include_not_found_leaves_the_cluster_when_it_tests_an_open_
         both
     );
 }
+
+/// What a build of `units` that parses none did ([`build_with_stats`]), and the units given a PCH.
+fn warm_stats(units: &[Unit], scope: &Scope, store: &Store) -> (PchStats, usize) {
+    let opts = BuildOpts {
+        permits: &Permits::new(2),
+        store: Some(store),
+        worker: None,
+        active: None,
+        warm_only: true,
+    };
+    let served = AtomicUsize::new(0);
+    let stats = build_with_stats(units, scope, &opts, &|lot, pch| {
+        served.fetch_add(pch.map_or(0, |_| lot.len()), Ordering::Relaxed);
+    });
+    (stats, served.into_inner())
+}
+
+#[test]
+fn a_warming_build_tells_its_pchs_by_kind_and_calls_none_inefficient() {
+    let (scope, units) = composite("stats-warm");
+    let store = Store::new(&scope.root.join("cache"), "test");
+    let kinds = |s: &PchStats, of: fn(&crate::PchKindStats) -> usize| {
+        [&s.prefix, &s.cluster, &s.chained_cluster, &s.system].map(of)
+    };
+    let (cold, served) = warm_stats(&units, &scope, &store);
+    assert_eq!(kinds(&cold, |k| k.compiled), [1, 0, 2, 2], "{cold:?}");
+    assert_eq!((cold.groups_total, cold.groups_active), (1, 1));
+    assert_eq!((cold.groups_succeeded, cold.groups_failed), (5, 0));
+    assert_eq!((cold.units_with_pch, cold.units_without_pch), (served, 0));
+    assert_eq!(served, units.len());
+    assert_eq!(cold.groups_unused, 0);
+    assert!(
+        cold.groups
+            .iter()
+            .all(|g| !g.inefficient && g.pch_bytes > 0)
+    );
+    assert!(cold.fallback_reasons.is_empty(), "{cold:?}");
+    let (warm, _) = warm_stats(&units, &scope, &store);
+    assert_eq!(kinds(&warm, |k| k.store_hits), [1, 0, 2, 2], "{warm:?}");
+    assert_eq!(kinds(&warm, |k| k.compiled), [0; 4]);
+    // the prefix's input changes, and the clusters on it are looked for on another
+    fs::write(scope.root.join("inc/pre.h"), "#pragma once\nint pre2;\n").unwrap();
+    let (changed, _) = warm_stats(&units, &scope, &store);
+    assert_eq!(changed.manifests_invalidated, 1, "{changed:?}");
+    assert_eq!(changed.fallback_reasons["manifest_stale_dep"], 1);
+    // a unit alone takes a stored PCH where it is parsed, and is not looked up to warm the store
+    let alone = stored_build(&units[6..7], &scope, &store);
+    assert_eq!(alone.len(), 1);
+    let (one, served) = warm_stats(&units[6..7], &scope, &store);
+    assert_eq!((one.groups_singleton, served, one.groups.len()), (1, 0, 0));
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn a_parsing_build_tells_which_pchs_paid_off() {
+    let (scope, units) = composite("stats-use");
+    let store = Store::new(&scope.root.join("cache"), "test");
+    let got = Mutex::new(Vec::new());
+    let permits = Permits::new(2);
+    let opts = |active| BuildOpts {
+        permits: &permits,
+        store: Some(&store),
+        worker: None,
+        active,
+        warm_only: false,
+    };
+    let built = build_with(&units, &scope, &opts(None), &|lot, pch| {
+        got.lock().unwrap().push((lot.to_vec(), pch));
+    });
+    // the units of the first cluster parse with their PCH; one of the second does, and two are
+    // parsed again without it; no other parse ends
+    for (lot, pch) in got.into_inner().unwrap() {
+        let pch = pch.as_deref();
+        for i in lot {
+            match i {
+                0..=3 => consumed(pch),
+                4 => retried(pch, true, true),
+                5 => retried(pch, false, false),
+                _ => {}
+            }
+        }
+    }
+    let s = built.stats(Some(6));
+    assert_eq!((s.units_with_pch, s.units_without_pch), (4, 2), "{s:?}");
+    assert_eq!((s.retries_failed, s.retries_speculative), (1, 1));
+    assert_eq!(s.fallback_reasons["consumer_failed"], 1);
+    assert_eq!(s.fallback_reasons["consumer_errors"], 1);
+    let used = |kind: &str| -> Vec<(usize, bool)> {
+        let of_kind = s.groups.iter().filter(|g| g.kind == kind);
+        let mut all: Vec<_> = of_kind.map(|g| (g.consumed_tus, g.inefficient)).collect();
+        all.sort_unstable();
+        all
+    };
+    // the prefix is read under both
+    assert_eq!(used("prefix"), [(4, false)]);
+    assert_eq!(used("chained_cluster"), [(1, true), (3, false)]);
+    assert_eq!(used("system"), [(0, true); 2]);
+    assert_eq!(s.groups_unused, 2);
+    drop(built);
+    // one unit to parse: what the store has is taken, the rest not compiled
+    fs::remove_dir_all(scope.root.join("cache-pch")).unwrap();
+    let one: Vec<bool> = (0..units.len()).map(|i| i == 0).collect();
+    let s = build_with(&units, &scope, &opts(Some(&one)), &|_, _| {}).stats(Some(1));
+    assert!(
+        s.prefix.skipped_low_active == 1 && s.groups.is_empty(),
+        "{s:?}"
+    );
+    assert!(s.fallback_reasons["low_active"] > 0);
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn a_pch_that_does_not_compile_tells_what_the_compiler_said() {
+    let text = |i: usize| format!("#include \"bad.h\"\nint u{i};\n");
+    let files = file_set(&[
+        ("inc/bad.h", "#pragma once\n#error no such luck\n".into()),
+        ("a.cc", text(0)),
+        ("b.cc", text(1)),
+    ]);
+    let tus = ["a.cc", "b.cc"].map(String::from);
+    let (scope, units) = fixture("stats-failed", &files, &tus, &["clang++", "-I", "inc"]);
+    let store = Store::new(&scope.root.join("cache"), "test");
+    let (s, served) = warm_stats(&units, &scope, &store);
+    assert_eq!((served, s.groups_succeeded), (0, 0), "{s:?}");
+    assert_eq!(s.prefix.compile_failed, 1);
+    assert_eq!(s.fallback_reasons["compile_failed"], s.groups_failed);
+    let why = s.groups[0].fallback_reason.as_deref().unwrap();
+    assert!(!why.is_empty(), "{s:?}");
+    fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn a_manifest_that_gives_no_pch_says_why() {
+    let (scope, units) = composite("outcomes");
+    let store = Store::new(&scope.root.join("cache"), "test");
+    let built = stored_build(&units, &scope, &store);
+    let manifest = built[0].1.manifest.clone().unwrap();
+    let whole = fs::read_to_string(&manifest).unwrap();
+    let reasons = || warm_stats(&units, &scope, &store).0.fallback_reasons;
+    assert!(reasons().is_empty());
+    fs::write(&manifest, &whole[..whole.len() / 2]).unwrap();
+    assert_eq!(reasons(), BTreeMap::from([("manifest_corrupt".into(), 1)]));
+    let mut shadowed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    shadowed["shadow_paths"] = serde_json::json!([units[0].file]);
+    fs::write(&manifest, shadowed.to_string()).unwrap();
+    assert_eq!(reasons(), BTreeMap::from([("manifest_shadowed".into(), 1)]));
+    fs::remove_dir_all(&scope.root).unwrap();
+}
