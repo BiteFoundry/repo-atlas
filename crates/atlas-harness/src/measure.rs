@@ -44,6 +44,15 @@ pub enum MeasureTimeMetric {
     Wall,
 }
 
+impl MeasureTimeMetric {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Instructions => "instructions",
+            Self::Wall => "wall",
+        }
+    }
+}
+
 pub struct ParetoThresholds {
     pub min_speedup_pct: f64,
     pub min_rss_reduction_pct: f64,
@@ -508,6 +517,7 @@ pub fn is_metric_unsupported_error(stderr: &str) -> bool {
 }
 
 /// One run timed in wall clock, without asking for instructions.
+#[cfg(all(test, unix))]
 pub fn run_once_hyperfine(
     wt: &Path,
     scratch_json: &Path,
@@ -713,11 +723,7 @@ pub fn summarize_workload_strict(
     Ok(WorkloadBench {
         name: name.into(),
         time_metric: metric.into(),
-        requested_time_metric: match requested_time {
-            MeasureTimeMetric::Instructions => "instructions",
-            MeasureTimeMetric::Wall => "wall",
-        }
-        .into(),
+        requested_time_metric: requested_time.name().into(),
         pairs: pairs.len(),
         before_time,
         after_time,
@@ -798,7 +804,6 @@ pub struct MeasuredWorkloads {
     /// A failure names training workloads only, or is a fixed holdout code.
     pub verdict: Result<(), String>,
     /// True only when train failed its gate while holdout independently passed and train is non-empty.
-    #[allow(dead_code)]
     pub carry_over_eligible: bool,
 }
 

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Preserved previous attempt state for a clean non-holdout Stage 2b benchmark miss.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CarryOver {
     pub parent_id: String,
@@ -13,19 +12,15 @@ pub(crate) struct CarryOver {
     pub candidate_id: String,
     pub arm_index: usize,
     pub attempt: u32,
-    pub slot_name: String,
     pub frozen_src: PathBuf,
     pub diff_stat: String,
     pub workloads: Vec<WorkloadBench>,
-    pub reason: String,
 }
 
 /// The carry-overs of a run by (parent id, round, candidate id, arm index).
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub(crate) struct CarryOverMap(HashMap<(String, u32, String, usize), CarryOver>);
 
-#[allow(dead_code)]
 impl CarryOverMap {
     /// Keeps only the newest attempt of an arm and returns the one it replaces.
     pub fn insert(&mut self, carry: CarryOver) -> Option<CarryOver> {
@@ -57,10 +52,6 @@ impl CarryOverMap {
     pub fn clear_for_parent(&mut self, parent_id: &str) {
         self.0.retain(|(parent, ..), _| parent != parent_id);
     }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
 }
 
 pub(crate) fn format_patch_stats(stats: &crate::patch::PatchStats) -> String {
@@ -82,11 +73,9 @@ mod tests {
             candidate_id: "c".into(),
             arm_index,
             attempt,
-            slot_name: format!("slot-{arm_index}"),
             frozen_src: PathBuf::new(),
             diff_stat: String::new(),
             workloads: vec![],
-            reason: String::new(),
         }
     }
 
@@ -109,7 +98,7 @@ mod tests {
         }
         for arm in [1, 0] {
             let taken = map.take_for_attempt("p", 1, "c", arm, 2).unwrap();
-            assert_eq!(taken.slot_name, format!("slot-{arm}"));
+            assert_eq!(taken.arm_index, arm);
             assert!(map.take_for_attempt("p", 1, "c", arm, 2).is_none());
         }
     }
@@ -124,9 +113,6 @@ mod tests {
         map.clear_for_parent("p");
         assert!(map.take_for_attempt("p", 1, "c", 0, 3).is_none());
         assert!(map.take_for_attempt("q", 1, "c", 0, 2).is_some());
-        map.insert(carry("q", 0, 1));
-        map.clear();
-        assert!(map.take_for_attempt("q", 1, "c", 0, 2).is_none());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::{
     triage::{Candidate, metric},
 };
 use anyhow::{Result, ensure};
-use atlas_engine::MetricsSidecar;
+use atlas_engine::{CoverageSidecar, MetricsSidecar};
 use atlas_model::{Atlas, schema::Function};
 use serde::Serialize;
 use std::{
@@ -456,6 +456,21 @@ impl<'a> ParentMap<'a> {
             memory: self.project(&s.memory),
             ..s
         }
+    }
+    /// Gives the parent's coverage to the counterparts, as [`Self::metrics`] does. The tests name
+    /// their symbols by position, so one without a counterpart is blanked, not removed.
+    pub(crate) fn coverage(&self, mut s: CoverageSidecar) -> CoverageSidecar {
+        let mut own: BTreeMap<&str, &str> = (self.parent.base.functions.iter())
+            .map(|f| (f.id.as_str(), ""))
+            .collect();
+        own.extend(self.functions.iter().map(|(id, f)| (f.id.as_str(), *id)));
+        for id in s.symbols.iter_mut().chain(&mut s.measured_zero_symbols) {
+            if let Some(triage) = own.get(id.as_str()) {
+                *id = (*triage).to_owned();
+            }
+        }
+        s.measured_zero_symbols.retain(|id| !id.is_empty());
+        s
     }
     fn project<T: Clone>(&self, of: &BTreeMap<String, T>) -> BTreeMap<String, T> {
         let functions = &self.parent.base.functions;

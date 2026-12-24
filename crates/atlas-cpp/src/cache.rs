@@ -1069,7 +1069,7 @@ pub(crate) struct UnitInspectOutcome {
     pub payload_bytes: u64,
 }
 
-/// Result returned by [`parse_cached_with_plan`].
+/// Result returned by [`parse_cached_with_plan_with_progress`].
 #[derive(Debug, Default)]
 pub(crate) struct ParseRun {
     pub worker_peak_rss: Option<u64>,
@@ -2010,12 +2010,8 @@ pub(crate) fn parse_cached(
     .map(|r| r.worker_peak_rss)
 }
 
-/// The results of `units` handed to `out` (`worker::run`): those `session` has, each read
-/// when its turn comes, and the others parsed and stored meanwhile; without a session, all parsed.
-/// Gives the largest peak memory the worker processes told of (Linux), in bytes, along with
-/// per-unit timings, hit/stored variant IDs, and PCH telemetry. A unit `skip_ir` marks parses
-/// without IR, and is stored so. The PCHs are planned over `plan`'s units, else over `units`, and
-/// the [`ParseRun`]'s lists are by a unit's place there; `max_rss` is `--max-rss` in bytes.
+/// [`parse_cached_with_plan_with_progress`] without a progress sink.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_cached_with_plan(
     session: Option<&mut Session>,
@@ -2033,6 +2029,12 @@ pub(crate) fn parse_cached_with_plan(
     )
 }
 
+/// The results of `units` handed to `out` (`worker::run`): those `session` has, each read
+/// when its turn comes, and the others parsed and stored meanwhile; without a session, all parsed.
+/// Gives the largest peak memory the worker processes told of (Linux), in bytes, along with
+/// per-unit timings, hit/stored variant IDs, and PCH telemetry. A unit `skip_ir` marks parses
+/// without IR, and is stored so. The PCHs are planned over `plan`'s units, else over `units`, and
+/// the [`ParseRun`]'s lists are by a unit's place there; `max_rss` is `--max-rss` in bytes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_cached_with_plan_with_progress(
     session: Option<&mut Session>,

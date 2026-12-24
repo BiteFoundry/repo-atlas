@@ -1,7 +1,6 @@
 //! Live JSONL progress of `atlas-harness run --progress-jsonl`. Each event writes the fields it
 //! names and no others: whoever reads the file may be an agent, which must not learn the names,
 //! numbers or errors of holdout workloads.
-#![allow(dead_code)] // the run loop opens it in another lane
 
 use crate::{config, ledger};
 use anyhow::{Context, Result, ensure};

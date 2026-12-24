@@ -22,5 +22,7 @@ mod rsi_phase4;
 mod v057_rsi;
 #[path = "e2e/v080_phase2.rs"]
 mod v080_phase2;
+#[path = "e2e/v090_ops_rsi.rs"]
+mod v090_ops_rsi;
 #[path = "e2e/workspace.rs"]
 mod workspace;
