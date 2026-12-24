@@ -31,20 +31,22 @@ const DIR_OPTS: [&str; 6] = [
     "-include",
 ];
 /// Other path options, given apart or attached; their path made absolute.
-const PATH_OPTS: [&str; 6] = [
+const PATH_OPTS: [&str; 7] = [
     "--sysroot",
     "-resource-dir",
     "-isysroot",
     "-ivfsoverlay",
+    "-working-directory",
     "-B",
     "-F",
 ];
-const PATH_ATTACHED: [&str; 9] = [
+const PATH_ATTACHED: [&str; 10] = [
     "--sysroot=",
     "-resource-dir=",
     "-fmodule-map-file=",
     "-fmodule-file=",
     "-fprebuilt-module-path=",
+    "-working-directory=",
     "-isysroot",
     "-ivfsoverlay",
     "-B",
@@ -459,10 +461,28 @@ pub fn probe_needs_resource_dir(sample: &Unit, force_cpp: bool) -> bool {
     Clang::new().map_or(true, |clang| needs_resource_dir(&clang, sample, force_cpp))
 }
 
+/// Passes `-working-directory <dir>` so libclang resolves unresolved relative filenames
+/// (such as forwarded `-Wp,-imacros,config.h` / `-Xclang -imacros`) against the command's
+/// compilation directory rather than the CLI/worker process working directory.
+fn push_working_dir(args: &mut Vec<String>, dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    if args
+        .iter()
+        .any(|a| a == "-working-directory" || a.starts_with("-working-directory="))
+    {
+        return;
+    }
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    args.push("-working-directory".into());
+    args.push(abs.to_string_lossy().into_owned());
+}
+
 /// [`probe_needs_resource_dir`] with libclang loaded.
 pub(crate) fn needs_resource_dir(clang: &Clang, sample: &Unit, force_cpp: bool) -> bool {
     let raw = clang_args_inner(sample, force_cpp);
-    let mut args = Vec::with_capacity(raw.len());
+    let mut args = Vec::with_capacity(raw.len() + 2);
     let mut it = raw.into_iter();
     while let Some(a) = it.next() {
         if matches!(a.as_str(), "-Xclang" | "-Xpreprocessor") {
@@ -475,6 +495,7 @@ pub(crate) fn needs_resource_dir(clang: &Clang, sample: &Unit, force_cpp: bool) 
             args.push(a);
         }
     }
+    push_working_dir(&mut args, &sample.dir);
     let ext = sample
         .file
         .extension()
@@ -557,6 +578,12 @@ fn normalize_overlay_include_args(args: &mut [String], scope: &Scope) {
 /// Clang arguments including transient tail flags (such as `-ivfsoverlay`) for actual invocation.
 pub fn clang_args_with_tail(unit: &Unit, scope: &Scope) -> Vec<String> {
     let mut args = clang_args_for_scope(unit, scope);
+    let work_dir = if scope.vfs_overlay.is_some() {
+        scope.normalize(&unit.dir)
+    } else {
+        unit.dir.clone()
+    };
+    push_working_dir(&mut args, &work_dir);
     if let Some(vfs) = &scope.vfs_overlay {
         normalize_overlay_include_args(&mut args, scope);
         args.push("-ivfsoverlay".into());
@@ -604,7 +631,9 @@ pub(crate) fn probe_vfs_cxx_tail(clang: &Clang, sample: &Unit, scope: &Scope) ->
                 .collect::<Vec<_>>(),
         )
     };
-    if probe(&clang_args_for_scope(sample, scope)).as_deref() != Some(&[]) {
+    let mut base_args = clang_args_for_scope(sample, scope);
+    push_working_dir(&mut base_args, &sample.dir);
+    if probe(&base_args).as_deref() != Some(&[]) {
         return Vec::new();
     }
     let args = clang_args_with_tail(sample, scope);

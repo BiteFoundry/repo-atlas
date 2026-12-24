@@ -740,18 +740,23 @@ fn an_error_of_the_statement_after_an_openmp_directive_is_an_openmp_issue() {
             Some("variable must be of integer or"),
         ),
         (
+            "multiline_loop.c",
+            body("#pragma omp parallel for\n  for (\n    float i = 0; i < 9; i++) {}"),
+            Some("variable must be of integer or"),
+        ),
+        (
             "undeclared.c",
             body("#pragma omp parallel\n  undeclared_var = 1;"),
             None,
         ),
         (
             "undeclared_loop.c",
-            body("#pragma omp parallel for\n  for (int i = 0; i < my_openmp_flag; i++) {}"),
+            body("#pragma omp parallel for\n  for (int i = 0; i < x; i++) { x = my_openmp_flag; }"),
             None,
         ),
         (
             "ordinary.c",
-            body("#pragma omp atomic\n  x += (int *)1.5;"),
+            "int take1(int);\n".to_owned() + &body("#pragma omp atomic\n  x += take1();"),
             None,
         ),
         // a statement further on
@@ -775,6 +780,15 @@ fn an_error_of_the_statement_after_an_openmp_directive_is_an_openmp_issue() {
             assert!(confirmed(&report, "openmp_issue"));
         }
     }
+    // Missing header whose name starts with `omp ` is not an OpenMP diagnostic (A22).
+    fs::write(dir.join("helpers.c"), "#include \"omp helpers.h\"\n").expect("write");
+    let report = semantic(
+        &dir,
+        &[("helpers.c", json!(["cc", "-c", "helpers.c"]))],
+        |_| {},
+    );
+    assert_eq!(report["semantic"]["errorUnits"], 1, "{report:#}");
+    assert_eq!(issues(&report, "openmp_issue"), [], "{report:#}");
     fs::remove_dir_all(&dir).expect("remove");
 }
 
@@ -805,7 +819,10 @@ fn standards_builtin_headers_and_openmp_are_checked_by_a_parse() {
         ("a.c", json!(["gcc", "-std=c++17", "-c", "a.c"])),
         ("b.cpp", json!(["g++", "-std=c11", "-c", "b.cpp"])),
         ("class.h", json!(["gcc", "-c", "class.h"])),
-        ("omp.c", json!(["gcc", "-fopenmp", "-c", "omp.c"])),
+        (
+            "omp.c",
+            json!(["gcc", "-nostdinc", "-fopenmp", "-c", "omp.c"]),
+        ),
         ("gcc.c", json!(["gcc", "-isystem", gcc, "-c", "gcc.c"])),
         (
             "other.c",

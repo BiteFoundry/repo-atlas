@@ -211,7 +211,7 @@ fn reject_sidecar(mut file: &File, path: &Path) -> Result<()> {
         .next();
     if let Some(Ok(Head { schema })) = head {
         ensure!(
-            !schema.starts_with("repo-atlas"),
+            !schema.starts_with("repo-atlas") && schema != crate::progress::SCHEMA,
             "--memory {} is a {schema} sidecar, not a memory",
             path.display()
         );
@@ -700,6 +700,7 @@ mod tests {
             r#"{"schema":"repo-atlas-coverage/1","symbols":[]}"#,
             "{\n  \"symbols\": [],\n  \"schema\": \"repo-atlas-coverage/1\"\n}\n",
             r#"{"schema":"repo-atlas-metrics/1"}"#,
+            r#"{"schema":"atlas-harness-progress/1","runId":"r1","event":"run_start"}"#,
         ] {
             fs::write(&coverage, text).unwrap();
             fs::hard_link(&coverage, &memory).unwrap();

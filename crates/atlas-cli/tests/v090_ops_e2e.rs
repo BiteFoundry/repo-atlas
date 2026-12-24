@@ -422,6 +422,50 @@ fn cdb_audit_finds_traps_only_when_asked_and_only_where_they_are() {
     w.cli(&[&base[..], &["1"]].concat(), 2);
 }
 
+#[test]
+fn cdb_audit_forwarded_headers_ignore_process_cwd_shadow() {
+    let w = Workspace::new("v090-audit-cwd-shadow");
+    w.write("poison_cwd/config.h", "#error from_process_cwd\n");
+    w.write("repo/build/inc/config.h", "#define N 7\n");
+    w.write("repo/build/a.c", "int a = N;\n");
+    w.write("repo/build/b.c", "int b = N;\n");
+    w.write("repo/build/c.c", "int c = N;\n");
+    w.write("repo/build/d.c", "int d = N;\n");
+    let build_dir = w.0.join("repo/build");
+    let entries = json!([
+        {"directory": &build_dir, "file": "a.c", "command": "cc -Wp,-I,inc -Wp,-imacros,config.h -c a.c"},
+        {"directory": &build_dir, "file": "b.c", "command": "cc -Xclang -Iinc -Xclang -imacros -Xclang config.h -c b.c"},
+        {"directory": &build_dir, "file": "c.c", "command": "cc -Wp,-I,inc -Wp,-include,config.h -c c.c"},
+        {"directory": &build_dir, "file": "d.c", "command": "cc -Xclang -Iinc -Xclang -include -Xclang config.h -c d.c"}
+    ]);
+    w.write("cdb.json", entries.to_string());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(w.0.join("poison_cwd"))
+        .args([
+            "cdb",
+            "audit",
+            w.0.join("cdb.json").to_str().unwrap(),
+            "--dir",
+            w.0.join("repo").to_str().unwrap(),
+            "--semantic",
+            "--sample-by-config",
+            "4",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["semantic"]["units"], 4, "{report:#}");
+    assert_eq!(report["semantic"]["sampledUnits"], 4, "{report:#}");
+    assert_eq!(report["semantic"]["cleanUnits"], 4, "{report:#}");
+    assert_eq!(report["semantic"]["errorUnits"], 0, "{report:#}");
+}
+
 /// [`log_events`] of a build that succeeded.
 fn events(w: &Workspace, file: &str, lang: &str) -> Vec<Value> {
     let events = log_events(w, file, lang);
@@ -794,6 +838,7 @@ fn build_progress_is_never_a_shard_of_the_folder_merged() {
     }
     let mut merge = build_c("cdb.json", &["--cache-dir", "cache", "--out", "o.json"]);
     merge.extend(["--merge-shards", "shards", "--progress-jsonl"]);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut places = vec!["shards/progress.sg01", "shards/../shards/p.SG01"];
     #[cfg(unix)]
     {

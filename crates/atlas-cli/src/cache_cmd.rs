@@ -51,7 +51,7 @@ pub enum CacheCommand {
         deep: bool,
     },
     /// READ: 같은 옵션의 build가 번역 단위마다 캐시를 쓸 수 있는지, 없으면 왜인지 보인다. 파싱도 CMake configure도 하지 않는다
-    Inspect(InspectArgs),
+    Inspect(Box<InspectArgs>),
 }
 
 #[derive(Debug, Args)]

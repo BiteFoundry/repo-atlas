@@ -1150,7 +1150,7 @@ fn semantic_issues(said: &[Said]) -> Vec<(IssueClass, &str)> {
     static OPENMP: LazyLock<Regex> = LazyLock::new(|| {
         // clang writes OpenMP so; a name in the code may have it in any other case
         Regex::new(
-            "'omp\\.h' file not found|unsupported (option|argument) .*[-/ ]f?openmp|#pragma omp\\b|'omp [a-z]|\\bOpenMP (directive|clause|construct|region|loop|version|executable|target|offloading|for loop|simd region|structured block)|\\bthe statement for 'atomic\\b|\\bmust have explicitly specified data sharing attributes\\b",
+            "'omp\\.h' file not found|unsupported (option|argument) .*[-/ ]f?openmp|#pragma omp\\b|'omp (parallel|for|simd|sections|section|single|master|masked|critical|barrier|taskwait|taskgroup|atomic|flush|ordered|task|taskloop|target|teams|distribute|cancel|cancellation|declare|threadprivate|loop|scope|depobj|scan|tile|unroll|nothing|error|assume|metadirective|requires|allocate|dispatch)[a-z ]*' (directive|construct|region|clause|cannot|is not|must|may)|\\bOpenMP (directive|clause|construct|region|loop|version|executable|target|offloading|for loop|simd region|structured block)|\\bthe statement for 'atomic\\b|\\bmust have explicitly specified data sharing attributes\\b",
         )
         .expect("regex")
     });
@@ -1203,7 +1203,39 @@ fn of_openmp_directive(scope: &Scope, d: &parse::DiagRecord, sources: &mut Sourc
         let ended = (lines[..at].iter()).rposition(|l| !l.trim_end().ends_with('\\'));
         DIRECTIVE.is_match(&lines[ended.map_or(0, |i| i + 1)])
     };
-    directive(at) || STATEMENT.is_match(&d.message) && code_before(lines, at).is_some_and(directive)
+    directive(at)
+        || STATEMENT.is_match(&d.message)
+            && enclosing_for_header(lines, at)
+                .and_then(|header| code_before(lines, header))
+                .is_some_and(directive)
+}
+
+/// Whether `line` starts a `for` loop header (`for (...)` or multiline `for\n(`).
+fn is_for_start(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.strip_prefix("for").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == '(')
+    })
+}
+
+/// Finds the `for` header line enclosing `at` (either `at` itself or an earlier line of a
+/// multiline `for (...)` header with no intervening block/directive boundary).
+fn enclosing_for_header(lines: &[String], at: usize) -> Option<usize> {
+    if is_for_start(&lines[at]) {
+        return Some(at);
+    }
+    let mut cur = at;
+    for _ in 0..32 {
+        cur = code_before(lines, cur)?;
+        let line = lines[cur].trim();
+        if line.starts_with('#') || line.contains('{') || line.contains('}') {
+            return None;
+        }
+        if is_for_start(line) {
+            return Some(cur);
+        }
+    }
+    None
 }
 
 /// The last line before `at` that is neither blank nor a comment.
