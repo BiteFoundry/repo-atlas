@@ -16,6 +16,7 @@
 //! Commits go one after another (not `--jobs` at a time like Rust's): with the cache a commit
 //! after the first parses few units, and those use the `--jobs` parsing processes.
 use crate::cache::{Cache, Stats};
+use crate::progress::ProgressSink;
 use crate::{BuildReport, Built, Extra, Options, compdb};
 use anyhow::{Context, bail};
 use atlas_common::cdb_path::{PathMap, Syntax, command_syntax, split_command, split_windows};
@@ -544,7 +545,8 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
         Range::Append { data, .. } => Some(Atlas::clone(data)),
         _ => None,
     };
-    build_commits(&h.options, h.cache, &root, prev.as_deref(), &shas, data)
+    let found = (&*root, prev.as_deref(), &*shas);
+    build_commits(&h.options, h.cache, found, data, None)
 }
 
 /// [`build_history`] taking `Range::Append`'s data instead of a copy of it.
@@ -555,9 +557,8 @@ pub fn build_history_owned(h: HistoryOptions) -> anyhow::Result<Outcome> {
 /// [`build_history_owned`] with an optional live JSONL progress sink (`--progress-jsonl`).
 pub fn build_history_owned_with_progress(
     h: HistoryOptions,
-    progress: Option<&crate::progress::ProgressSink>,
+    progress: Option<&ProgressSink>,
 ) -> anyhow::Result<Outcome> {
-    let _ = progress;
     let (root, prev, shas) = match commits(&h.options, &h.range)? {
         Ok(found) => found,
         Err(done) => return Ok(done),
@@ -566,7 +567,8 @@ pub fn build_history_owned_with_progress(
         Range::Append { data, .. } => Some(*data),
         _ => None,
     };
-    build_commits(&h.options, h.cache, &root, prev.as_deref(), &shas, data)
+    let found = (&*root, prev.as_deref(), &*shas);
+    build_commits(&h.options, h.cache, found, data, progress)
 }
 
 /// The repository folder, the commit before the first one built and the commits to build; Err:
@@ -644,10 +646,9 @@ fn after_data(
 fn build_commits(
     o: &Options,
     cache: Option<&Cache>,
-    root: &Path,
-    prev: Option<&str>,
-    shas: &[String],
+    (root, prev, shas): (&Path, Option<&str>, &[String]),
     data: Option<Atlas>,
+    progress: Option<&ProgressSink>,
 ) -> anyhow::Result<Outcome> {
     let cpp = o.config.cpp.clone().unwrap_or_default();
     let given = o
@@ -689,7 +690,8 @@ fn build_commits(
         if i > 0 {
             git(wt.path(), &["checkout", "--quiet", "--detach", sha])?;
         }
-        let (commit, how, b) = plan.build_commit(&checkout, o, cache, sha, &mut times)?;
+        let (commit, how, b) =
+            plan.build_commit(&checkout, o, (cache, progress), sha, &mut times)?;
         let seconds = t.elapsed().as_secs_f64();
         let stats = b.report.cache.clone();
         eprintln!(
@@ -703,6 +705,9 @@ fn build_commits(
                 .unwrap_or_default(),
             commit.title.as_deref().unwrap_or("")
         );
+        if let Some(p) = progress {
+            p.commit_progress(i + 1, total, &commit.sha);
+        }
         notes.push(StepNote {
             sha: commit.sha.clone(),
             commands: how,
@@ -740,7 +745,7 @@ impl Plan {
         &self,
         checkout: &Path,
         o: &Options,
-        cache: Option<&Cache>,
+        (cache, progress): (Option<&Cache>, Option<&ProgressSink>),
         sha: &str,
         times: &mut Vec<(&'static str, f64)>,
     ) -> anyhow::Result<(BaseCommit, Commands, Built)> {
@@ -764,6 +769,7 @@ impl Plan {
             &Extra {
                 cache,
                 cmake_build,
+                progress,
                 ..Extra::default()
             },
         )

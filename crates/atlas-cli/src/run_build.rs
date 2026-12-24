@@ -1,6 +1,7 @@
 use super::{args::*, build, chart, cpp_build, format::*, script_build};
 use crate::output_guard::{StagedSet, preflight_many, same_file};
 use anyhow::Context;
+use atlas_cpp::progress::{ProgressSink, Span};
 use atlas_model::validate::validate_atlas;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -96,6 +97,7 @@ impl BuildArgs {
                 ("--diagnostics-out", self.diagnostics_out.as_deref()),
                 ("--cost-profile-out", self.cost_profile_out.as_deref()),
                 ("--shard-gather-out", self.shard_gather_out.as_deref()),
+                ("--progress-jsonl", self.progress_jsonl.as_deref()),
             ] {
                 if let Some(dest) = dest
                     && dest
@@ -133,12 +135,35 @@ impl BuildArgs {
                 ("--diagnostics-out", self.diagnostics_out.as_deref()),
                 ("--cost-profile-out", self.cost_profile_out.as_deref()),
                 ("--shard-gather-out", self.shard_gather_out.as_deref()),
+                ("--progress-jsonl", self.progress_jsonl.as_deref()),
             ],
             self.append.as_deref().or(self.data.as_deref()),
             &inputs,
             self.overwrite,
         )
     }
+}
+
+/// Runs `work` with the file of `--progress-jsonl`, whose last line says how it ended. Called once
+/// every check of the options has passed, in the process that builds.
+pub(super) fn with_progress(
+    path: Option<&Path>,
+    overwrite: bool,
+    lang: &str,
+    work: impl FnOnce(Option<&ProgressSink>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let sink = path
+        .map(|path| ProgressSink::open(path, overwrite, lang))
+        .transpose()?;
+    let result = work(sink.as_ref());
+    if let Some(sink) = &sink {
+        match &result {
+            Ok(()) => sink.done(),
+            Err(Failure::Data) => sink.error("데이터 검증 실패"),
+            Err(Failure::Other(e)) => sink.error(&format!("{e:#}")),
+        }
+    }
+    result
 }
 
 /// `repo-atlas build`: index the repository, validate and publish data and report.
@@ -277,6 +302,8 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
         bin_cache,
         no_bin_cache,
         cpp,
+        progress_jsonl,
+        overwrite,
         ..
     } = args;
     let no_ir = cpp.no_ir;
@@ -290,7 +317,7 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
             "--no-cache는 C/C++ 빌드(--lang cpp)에만 씀"
         )));
     }
-    let outcome = build::run(&build::Options {
+    let options = build::Options {
         dir,
         scip,
         name,
@@ -306,11 +333,17 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
             .then(|| build::Features::new(&features, all_features, no_default_features)),
         no_ir,
         cache_dir,
-    })?;
-    let built = match outcome {
-        build::Outcome::Built(b) => b,
-        build::Outcome::UpToDate { last } => {
-            return up_to_date(
+    };
+    with_progress(progress_jsonl.as_deref(), overwrite, "rust", |progress| {
+        let extract = Span::start(progress, "extract");
+        let outcome = build::run(&options)?;
+        extract.end();
+        let write = Span::start(progress, "write");
+        match outcome {
+            build::Outcome::Built(built) => {
+                write_rust(built, statechart, no_code, bin_cache, out, report, stdout)?;
+            }
+            build::Outcome::UpToDate { last } => up_to_date(
                 append,
                 to.as_deref(),
                 last,
@@ -320,10 +353,11 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
                 bin_cache,
                 &out,
                 stdout,
-            );
+            )?,
         }
-    };
-    write_rust(built, statechart, no_code, bin_cache, out, report, stdout)
+        write.end();
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -449,4 +483,53 @@ fn write_rust_report(
     }
     .context("보고서 직렬화")?;
     staged.bytes(path, (r + "\n").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    #[test]
+    fn progress_overlaps_no_input_or_output() {
+        let dir = std::env::temp_dir().join(format!("atlas-progress-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("queue/claims")).unwrap();
+        let check = |progress: &str, options: &[&str]| {
+            let path = |n: &str| dir.join(n).to_str().unwrap().to_owned();
+            let mut cli = vec!["repo-atlas".to_owned(), "build".into(), path("")];
+            cli.extend(["--overwrite".into(), "--out".into(), path("out.json")]);
+            cli.extend(["--progress-jsonl".into(), path(progress)]);
+            for pair in options.chunks(2) {
+                let raw = pair[0] == "--shard";
+                let value = if raw { pair[1].into() } else { path(pair[1]) };
+                cli.extend([pair[0].into(), value]);
+            }
+            let crate::Command::Build(args) = crate::Cli::try_parse_from(cli).unwrap().command
+            else {
+                panic!("build");
+            };
+            args.check_outputs(true, true)
+        };
+        check("p.jsonl", &["--shard-queue", "queue"]).unwrap();
+        for (progress, options) in [
+            ("out.json", &[][..]),
+            ("atlas.toml", &[]),
+            ("x", &["--config", "x"]),
+            ("x", &["--report", "x"]),
+            ("x", &["--diagnostics-out", "x"]),
+            ("x", &["--cost-profile", "x"]),
+            ("x", &["--cost-profile-out", "x"]),
+            ("x", &["--shard-gather-out", "x", "--shard", "0/2"]),
+            ("x", &["--compile-commands", "x"]),
+            ("x", &["--append", "x"]),
+            ("x", &["--scip", "x"]),
+            ("x", &["--merge-shards", "x"]),
+            ("queue/plan.json", &["--shard-queue", "queue"]),
+            ("queue/claims/p.jsonl", &["--shard-queue", "queue"]),
+        ] {
+            assert!(check(progress, options).is_err(), "{progress} {options:?}");
+            assert!(!dir.join(progress).exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

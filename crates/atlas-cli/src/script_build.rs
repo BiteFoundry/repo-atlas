@@ -1,6 +1,8 @@
 use super::{
     BuildArgs, Failure, Lang, build, head_commit, load_config, merge, output_guard::StagedSet,
+    run_build::with_progress,
 };
+use atlas_cpp::progress::{ProgressSink, Span};
 use atlas_model::schema::{Base, Command};
 use atlas_model::validate::validate_atlas;
 use std::collections::HashSet;
@@ -15,14 +17,36 @@ pub(super) fn build_script_lang(
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let config = load_config(dir, args.config.as_deref())?;
+    let language = match lang {
+        Lang::Tcl => "tcl",
+        Lang::Ts => "typescript",
+        Lang::Go => "go",
+        _ => "python",
+    };
+    let (progress, overwrite) = (args.progress_jsonl.clone(), args.overwrite);
+    with_progress(progress.as_deref(), overwrite, language, |progress| {
+        index_script(lang, language, dir, args, config, progress, stdout)
+    })
+}
+
+fn index_script(
+    lang: Lang,
+    language: &str,
+    dir: &Path,
+    args: BuildArgs,
+    config: atlas_common::config::Config,
+    progress: Option<&ProgressSink>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let extract = Span::start(progress, "extract");
     let (configured, policy) = (config.commands(), config.policy());
     let (couplings, ui) = (config.couplings(), config.ui());
     let out = args.output().to_owned();
-    let (display, language) = match lang {
-        Lang::Tcl => ("Tcl", "tcl"),
-        Lang::Ts => ("TS/JS", "typescript"),
-        Lang::Go => ("Go", "go"),
-        _ => ("Python", "python"),
+    let display = match lang {
+        Lang::Tcl => "Tcl",
+        Lang::Ts => "TS/JS",
+        Lang::Go => "Go",
+        _ => "Python",
     };
     let name = args
         .name
@@ -94,6 +118,8 @@ pub(super) fn build_script_lang(
     };
     let missing = add_commands(&mut atlas.base, configured);
     (atlas.policy, atlas.couplings, atlas.ui) = (policy, couplings, ui);
+    extract.end();
+    let write = Span::start(progress, "write");
     write_script(
         atlas,
         files,
@@ -103,7 +129,9 @@ pub(super) fn build_script_lang(
         &missing,
         &out,
         stdout,
-    )
+    )?;
+    write.end();
+    Ok(())
 }
 
 /// Adds atlas.toml's commands after the ones found, whose ids win. Gives those whose root function
@@ -221,5 +249,71 @@ fn script_build_applies_the_common_config_sections() {
         atlas.ui.unwrap().start.unwrap().command.as_deref(),
         Some("mine")
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn script_build_writes_its_progress_and_replaces_no_source() {
+    use clap::Parser;
+    let dir = std::env::temp_dir().join(format!("atlas-script-progress-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("app.py"), "def f():\n    pass\n").unwrap();
+    std::fs::write(dir.join("__init__.py"), "").unwrap();
+    let build = |progress: &str, overwrite: bool, out: &str| {
+        let paths = [out, progress].map(|n| dir.join(n).to_str().unwrap().to_owned());
+        let mut cli = vec!["repo-atlas", "build", dir.to_str().unwrap()];
+        cli.extend(["--lang", "py", "--out", &paths[0]]);
+        cli.extend(["--progress-jsonl", &paths[1]]);
+        cli.extend(overwrite.then_some("--overwrite"));
+        let super::Command::Build(args) = super::Cli::try_parse_from(cli).unwrap().command else {
+            panic!("build");
+        };
+        super::run_build::run_build(args, &mut Vec::new())
+    };
+    let events = || {
+        let text = std::fs::read_to_string(dir.join("p.jsonl")).unwrap();
+        let line = |l| serde_json::from_str::<serde_json::Value>(l).unwrap();
+        text.lines().map(line).collect::<Vec<_>>()
+    };
+    for overwrite in [false, true] {
+        for name in ["__init__.py", "app.py"] {
+            let before = std::fs::read(dir.join(name)).unwrap();
+            assert!(matches!(
+                build(name, overwrite, "out.json"),
+                Err(Failure::Other(_))
+            ));
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), before, "{name}");
+            assert!(!dir.join("out.json").exists());
+        }
+    }
+    assert!(build("p.jsonl", false, "out.json").is_ok());
+    let got = events();
+    let shown: Vec<_> = (got.iter())
+        .map(|v| (v["event"].as_str().unwrap(), v["phase"].as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("build_start", None),
+            ("phase_start", Some("extract")),
+            ("phase_end", Some("extract")),
+            ("phase_start", Some("write")),
+            ("phase_end", Some("write")),
+            ("done", None)
+        ]
+    );
+    assert_eq!(got[0]["schema"], atlas_cpp::progress::SCHEMA);
+    assert_eq!(got[0]["lang"], "python");
+    assert!(got[2]["wallMs"].is_u64());
+    assert!(build("p.jsonl", false, "out2.json").is_err(), "exists");
+    assert!(build("p.jsonl", true, "out.json").is_ok());
+    assert_eq!(events().len(), got.len(), "started again");
+    // a build that fails says so last
+    assert!(build("p.jsonl", true, "none/out.json").is_err());
+    let got = events();
+    let last = got.last().unwrap();
+    assert_eq!(last["event"], "error");
+    assert!(last["message"].is_string());
     std::fs::remove_dir_all(dir).unwrap();
 }

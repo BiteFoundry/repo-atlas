@@ -2,6 +2,7 @@ use crate::assembly::AssemblyInput;
 use crate::cost::{self, CostProfile, EstimateReport};
 use crate::gather::{self, Gather, count_failures_fields};
 use crate::parse::{Scope, Unit};
+use crate::progress::ProgressSink;
 use crate::records::hex16;
 use crate::report::{CoverageScope, Diagnostics, current_peak_rss_bytes, phase};
 use crate::targets::unit_owners_of;
@@ -312,6 +313,35 @@ pub(crate) fn select_existing_for_inspect(
     })
 }
 
+fn phase_start(progress: Option<&ProgressSink>, name: &str) {
+    if let Some(p) = progress {
+        p.phase_start(name);
+    }
+}
+
+/// [`phase`], told to `progress` too.
+fn phase_end(
+    timings: &mut Vec<PhaseTiming>,
+    progress: Option<&ProgressSink>,
+    name: &str,
+    wall: std::time::Duration,
+) {
+    phase(timings, name, wall);
+    last_phase_ended(timings, progress);
+}
+
+/// Tells `progress` of the phase timed last: "compdb" is timed around [`Inputs::select`].
+fn last_phase_ended(timings: &[PhaseTiming], progress: Option<&ProgressSink>) {
+    if let (Some(p), Some(timing)) = (progress, timings.last()) {
+        p.phase_end(timing);
+    }
+}
+
+// Builds parse with a progress sink; the parse without one is left to the tests in cache.rs.
+const _: () = {
+    let _ = cache::parse_cached_with_plan;
+};
+
 /// One load of libclang for what the units need of it.
 fn probe(scope: &mut Scope, units: &[(String, Unit)]) -> anyhow::Result<LibclangInfo> {
     let sample = (scope.vfs_overlay.is_some()).then(|| {
@@ -336,6 +366,7 @@ fn probe(scope: &mut Scope, units: &[(String, Unit)]) -> anyhow::Result<Libclang
 
 impl Inputs {
     pub(super) fn select(o: &Options, extra: &Extra) -> anyhow::Result<Self> {
+        phase_start(extra.progress, "compdb");
         let mut inputs = Self::read(o, extra)?;
         inputs.libclang = probe(&mut inputs.scope, &inputs.units)?;
         Ok(inputs)
@@ -426,7 +457,7 @@ impl Inputs {
         progress: Option<&crate::progress::ProgressSink>,
         timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
-        let _ = progress;
+        last_phase_ended(&timings, progress);
         let (unit_owners, skip_ir) = self.owners(&o.repo.name)?;
         let of = |shard: Vec<usize>| (0..shard.len()).filter(|&i| shard[i] == k).collect();
         let units: Vec<usize> = match by {
@@ -438,7 +469,8 @@ impl Inputs {
                 (lo..hi).collect()
             }
         };
-        self.fill(o, cache, skip_ir, diagnostics_out, timings, |filler| {
+        let outs = (diagnostics_out, progress);
+        self.fill(o, cache, skip_ir, outs, timings, |filler| {
             filler.parse(&units, None).map(drop)
         })
     }
@@ -454,6 +486,8 @@ impl Inputs {
         gather_out: &Path,
         mut timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
+        last_phase_ended(&timings, extra.progress);
+        phase_start(extra.progress, "parse");
         let t = Instant::now();
         let api = (self.api_dir.as_deref())
             .map(compdb::SharedFileApi::read)
@@ -487,13 +521,14 @@ impl Inputs {
         .with_coverage(coverage)
         .with_diagnostics(Some(Diagnostics::default()))
         .with_file_api(project.file_api);
-        let (gathered, stamps, run) = shard_gather::gather_slice(
+        let (gathered, stamps, run) = shard_gather::gather_slice_with_progress(
             &mut session,
             &self.scope,
             (&plain, &skip_ir),
             (jobs, o.worker, self.max_rss),
             (lo, hi),
             gather,
+            extra.progress,
         )?;
         if let Some(path) = extra.diagnostics_out {
             let lines = gathered
@@ -530,7 +565,7 @@ impl Inputs {
             });
             costs_of(&self.scope, slice).write(path)?;
         }
-        phase(&mut timings, "parse", t.elapsed());
+        phase_end(&mut timings, extra.progress, "parse", t.elapsed());
         let times = vec![("파싱", t.elapsed().as_secs_f64())];
         report.translation_units = hi - lo;
         report.compile_commands = self.cc.display().to_string();
@@ -558,7 +593,7 @@ impl Inputs {
         progress: Option<&crate::progress::ProgressSink>,
         timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
-        let _ = progress;
+        last_phase_ended(&timings, progress);
         let (_, skip_ir) = self.owners(&o.repo.name)?;
         let weights = self.costs.weights(&self.units);
         let plan = self.queue_plan(cache, &skip_ir, &weights)?;
@@ -567,7 +602,8 @@ impl Inputs {
         }
         let order = queue::join(dir, plan)?;
         let mean = weights.iter().sum::<u64>() / weights.len().max(1) as u64;
-        self.fill(o, cache, skip_ir, diagnostics_out, timings, |filler| {
+        let outs = (diagnostics_out, progress);
+        self.fill(o, cache, skip_ir, outs, timings, |filler| {
             let drained = queue::drain(dir, &order, |u| weights[u] > mean, filler)?;
             eprintln!(
                 "[cpp] --shard-queue: 완료 {}, 이미 캐시에 있음 {}, 다른 빌드가 맡음 {}, 저장 안 됨 {}",
@@ -620,10 +656,11 @@ impl Inputs {
         o: &Options,
         cache: &cache::Cache,
         skip_ir: Vec<bool>,
-        diagnostics_out: Option<&Path>,
+        (diagnostics_out, progress): (Option<&Path>, Option<&ProgressSink>),
         mut timings: Vec<PhaseTiming>,
         work: impl FnOnce(&mut Filler) -> anyhow::Result<()>,
     ) -> anyhow::Result<Built> {
+        phase_start(progress, "parse");
         let t = Instant::now();
         let all: Vec<Unit> = self.units.iter().map(|(_, u)| u.clone()).collect();
         let mut session = cache.session(&self.scope, self.cmake_build.as_deref());
@@ -635,6 +672,7 @@ impl Inputs {
             all: &all,
             skip_ir: &skip_ir,
             max_rss: self.max_rss,
+            progress,
             session,
             diagnostics: diagnostics_out.map(create_diagnostics).transpose()?,
             report: BuildReport {
@@ -658,7 +696,7 @@ impl Inputs {
         if let (Some(out), Some(path)) = (diagnostics, diagnostics_out) {
             out.finish(path)?;
         }
-        phase(&mut timings, "parse", t.elapsed());
+        phase_end(&mut timings, progress, "parse", t.elapsed());
         let times = vec![("파싱", t.elapsed().as_secs_f64())];
         if let Some(path) = &self.cost_profile_out {
             let parsed = (parsed.iter()).map(|(i, record)| (&self.units[*i], record.as_ref()));
@@ -727,7 +765,8 @@ impl Inputs {
         progress: Option<&crate::progress::ProgressSink>,
         mut timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
-        let _ = progress;
+        last_phase_ended(&timings, progress);
+        phase_start(progress, "pch");
         let t = Instant::now();
         let units: Vec<Unit> = self.units.into_iter().map(|(_, u)| u).collect();
         // PCHs are kept beside the cache, but not of files an overlay changes (`parse_cached`)
@@ -739,6 +778,7 @@ impl Inputs {
                 worker: o.worker,
                 active: None,
                 warm_only: true,
+                progress,
             };
             Some(pch::build_with_stats(
                 &units,
@@ -749,7 +789,7 @@ impl Inputs {
         } else {
             None
         };
-        phase(&mut timings, "pch", t.elapsed());
+        phase_end(&mut timings, progress, "pch", t.elapsed());
         let report = BuildReport {
             translation_units: units.len(),
             compile_commands: self.cc.display().to_string(),
@@ -839,6 +879,8 @@ impl Inputs {
         t: Instant,
         mut timings: Vec<PhaseTiming>,
     ) -> anyhow::Result<Built> {
+        last_phase_ended(&timings, extra.progress);
+        phase_start(extra.progress, "targets");
         let mut times = Vec::new();
         let t_targets = Instant::now();
         let api = self
@@ -856,7 +898,8 @@ impl Inputs {
         drop(api);
         // a library in a header the project installs is its own, not vendored (vendored.rs, C3-5)
         self.scope.public = project.public_paths();
-        phase(&mut timings, "targets", t_targets.elapsed());
+        let targets_took = t_targets.elapsed();
+        phase_end(&mut timings, extra.progress, "targets", targets_took);
         let t = Instant::now();
         let Parsed {
             gathered,
@@ -867,6 +910,7 @@ impl Inputs {
         } = self.parse(o, extra, (&targets, &project), &mut timings, t)?;
         times.push(("파싱", t.elapsed().as_secs_f64()));
 
+        phase_start(extra.progress, "assemble");
         let t = Instant::now();
         let Self {
             scope,
@@ -917,7 +961,7 @@ impl Inputs {
         report.jobs = jobs;
         report.cache = cache_stats;
         report.pch = pch_stats;
-        phase(&mut timings, "assemble", t.elapsed());
+        phase_end(&mut timings, extra.progress, "assemble", t.elapsed());
         report.timings = timings;
         report.peak_rss_bytes = current_peak_rss_bytes();
         report.worker_peak_rss_bytes = worker_rss;
@@ -968,6 +1012,7 @@ impl Inputs {
         }
         let coverage = self.collect_coverage.then(|| CoverageScope::of(scope));
         if !extra.merge_shards.is_empty() {
+            phase_start(extra.progress, "gather");
             let cache = extra.cache.context(
                 "--merge-shards는 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)",
             )?;
@@ -1016,13 +1061,14 @@ impl Inputs {
                 .with_diagnostics(extra.diagnostics_out.map(|_| Diagnostics::default()))
                 .with_file_api(project.file_api);
                 let slice_jobs = o.jobs.clamp(1, (range.1 - range.0).max(1));
-                let (g, _, run) = shard_gather::gather_slice(
+                let (g, _, run) = shard_gather::gather_slice_with_progress(
                     sess,
                     scope,
                     (&plain, &skip_ir),
                     (slice_jobs, o.worker, self.max_rss),
                     range,
                     slice_gather,
+                    extra.progress,
                 )?;
                 worker_rss = worker_rss.max(run.worker_peak_rss);
                 merge_pch_groups(&mut pch_groups, run.pch_groups);
@@ -1062,7 +1108,7 @@ impl Inputs {
             }
             let cache_stats = session.map(cache::Session::finish);
             drop(plain);
-            phase(timings, "gather", t.elapsed());
+            phase_end(timings, extra.progress, "gather", t.elapsed());
             return Ok(Parsed {
                 gathered,
                 jobs,
@@ -1075,6 +1121,8 @@ impl Inputs {
         // "parse" the rest of this step. M3-D: a large build gathers runs of units on threads of
         // their own as they come, merged in order when the parses end; under `--max-rss` one run
         // does, as each holds a table of the shared headers' definitions
+        phase_start(extra.progress, "parse");
+        phase_start(extra.progress, "gather");
         let runs = if units.len() >= RUN_UNITS && self.max_rss.is_none() {
             jobs.min(4)
         } else {
@@ -1084,7 +1132,7 @@ impl Inputs {
             let mut order = cache::InOrder::in_runs(runs, units.len(), take);
             order.collect_coverage = self.collect_coverage;
             let out = Out::InOrder(&mut order);
-            cache::parse_cached_with_plan(
+            cache::parse_cached_with_plan_with_progress(
                 session.as_mut(),
                 scope,
                 &plain,
@@ -1094,6 +1142,7 @@ impl Inputs {
                 None,
                 self.max_rss,
                 out,
+                extra.progress,
             )
         };
         let (mut gathered, parse_run, gather_time) = if runs > 1 {
@@ -1130,8 +1179,9 @@ impl Inputs {
         }
         let cache_stats = session.map(cache::Session::finish);
         drop(plain);
-        phase(timings, "parse", t.elapsed().saturating_sub(gather_time));
-        phase(timings, "gather", gather_time);
+        let parse_time = t.elapsed().saturating_sub(gather_time);
+        phase_end(timings, extra.progress, "parse", parse_time);
+        phase_end(timings, extra.progress, "gather", gather_time);
         Ok(Parsed {
             gathered,
             jobs,
@@ -1169,6 +1219,7 @@ struct Filler<'a> {
     all: &'a [Unit],
     skip_ir: &'a [bool],
     max_rss: Option<u64>,
+    progress: Option<&'a ProgressSink>,
     session: cache::Session<'a>,
     diagnostics: Option<Diagnostics>,
     report: BuildReport,
@@ -1197,7 +1248,7 @@ impl Filler<'_> {
         let (mut waiting, mut next) = (BTreeMap::new(), 0);
         self.session.force_miss = force_miss;
         // the PCHs are planned over all the units, as an unsharded build or --pch-warm does
-        let mut run = cache::parse_cached_with_plan(
+        let mut run = cache::parse_cached_with_plan_with_progress(
             Some(&mut self.session),
             self.scope,
             &plain,
@@ -1224,6 +1275,7 @@ impl Filler<'_> {
                     }
                 }
             }),
+            self.progress,
         )?;
         let report = &mut self.report;
         report.translation_units += plain.len();
