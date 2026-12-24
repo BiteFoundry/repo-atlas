@@ -72,6 +72,8 @@ struct Log {
     /// per deterministic command-group ID: `(unit indices in the passed `units` slice, any_active)`
     group_members: BTreeMap<String, (Vec<usize>, bool)>,
     passes: Vec<Pass>,
+    /// the groups that had a pass end, by their first unit
+    passed: BTreeSet<usize>,
     invalid: BTreeMap<&'static str, usize>,
 }
 
@@ -684,6 +686,7 @@ pub(crate) fn prepare_with_opts<'a>(
         worker: None,
         active,
         warm_only: false,
+        progress: None,
     };
     let mut result = build_with(units, scope, &opts, &|matches, pch| {
         if let Some(pch) = pch {
@@ -722,6 +725,8 @@ pub(crate) struct BuildOpts<'a> {
     /// true only under explicit `--pch-warm`, where no consumer parse runs and singleton store
     /// probes can be skipped safely.
     pub warm_only: bool,
+    /// told of each pass that ends (`--progress-jsonl`)
+    pub(crate) progress: Option<&'a crate::progress::ProgressSink>,
 }
 
 fn is_active(active: Option<&[bool]>, i: usize) -> bool {
@@ -861,7 +866,8 @@ pub(crate) fn build_with<'a>(
     let atlas_ext_ref = atlas_ext.as_deref();
     let permits = opts.permits;
     // the groups build at once, a run of them per job
-    let per = groups.len().div_ceil(permits.jobs);
+    let total = groups.len();
+    let per = total.div_ceil(permits.jobs);
     std::thread::scope(|s| {
         for run in groups.chunks(per) {
             s.spawn(move || {
@@ -880,6 +886,9 @@ pub(crate) fn build_with<'a>(
                         store: opts.store.map(|s| (s, s.group(*c_mode, cwd, args))),
                         active: opts.active,
                         warm_only: opts.warm_only,
+                        progress: opts.progress,
+                        first: indices[0],
+                        total,
                         log,
                     };
                     group.prepare_group(units, indices, publish);
@@ -1038,6 +1047,10 @@ struct Group<'a> {
     store: Option<(&'a Store, String)>,
     active: Option<&'a [bool]>,
     warm_only: bool,
+    progress: Option<&'a crate::progress::ProgressSink>,
+    /// its first unit, and how many groups build
+    first: usize,
+    total: usize,
     log: &'a Mutex<Log>,
 }
 
@@ -1065,7 +1078,19 @@ impl Group<'_> {
                 None
             }
         };
-        self.log.lock().unwrap().passes.push(pass);
+        let mut log = self.log.lock().unwrap();
+        log.passed.insert(self.first);
+        if let Some(progress) = self.progress {
+            let outcome = match &pass.outcome {
+                Outcome::Hit => "hit",
+                Outcome::Compiled => "compiled",
+                Outcome::LowActive => "low_active",
+                Outcome::Failed(why, _) => why,
+            };
+            // under the lock: the counts ascend in the file
+            progress.pch_progress(&pass.id, outcome, log.passed.len(), self.total);
+        }
+        log.passes.push(pass);
         pch
     }
 

@@ -702,6 +702,7 @@ fn every_unit_is_published_once_whatever_the_jobs() {
                 worker: None,
                 active: None,
                 warm_only: false,
+                progress: None,
             },
             &|lot, pch| {
                 lots.lock().unwrap().push((lot.to_vec(), pch.is_some()));
@@ -753,6 +754,7 @@ fn stored_build(units: &[Unit], scope: &Scope, store: &Store) -> Vec<(Vec<usize>
         worker: None,
         active: None,
         warm_only: false,
+        progress: None,
     };
     let built = build_with(units, scope, &opts, &|lot, pch| {
         let lot = lot.to_vec();
@@ -908,6 +910,7 @@ fn active_build(
         worker: None,
         active,
         warm_only: false,
+        progress: None,
     };
     let built = build_with(units, scope, &opts, &|lot, pch| {
         let mut got = got.lock().unwrap();
@@ -1259,6 +1262,7 @@ fn warm_stats(units: &[Unit], scope: &Scope, store: &Store) -> (PchStats, usize)
         worker: None,
         active: None,
         warm_only: true,
+        progress: None,
     };
     let served = AtomicUsize::new(0);
     let stats = build_with_stats(units, scope, &opts, &|lot, pch| {
@@ -1304,6 +1308,78 @@ fn a_warming_build_tells_its_pchs_by_kind_and_calls_none_inefficient() {
 }
 
 #[test]
+fn progress_tells_of_each_pass() {
+    let dir = std::env::temp_dir().join(format!("atlas-pass-progress-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.jsonl");
+    let sink = crate::progress::ProgressSink::open(&path, false, "cpp").unwrap();
+    let (scope, permits, log) = (Scope::default(), Permits::new(1), Mutex::default());
+    let built = || Pch {
+        resource: None,
+        path: dir.join("x.pch"),
+        dir: dir.clone(),
+        deps: Vec::new().into(),
+        external_only: false,
+        loaded_pp_mode: Default::default(),
+        retry_on_error: false,
+        has_excluded: false,
+        generation_id: None,
+        parent_generation_id: None,
+        manifest: None,
+        uses: Default::default(),
+    };
+    let failed = Outcome::Failed("compile_failed", "x.h:1: what the compiler said".into());
+    for (first, name, got) in [
+        (0, "p", Ok((built(), Outcome::Compiled))),
+        (0, "c0", Err(Outcome::LowActive)),
+        (4, "p", Ok((built(), Outcome::Hit))),
+        (4, "0", Err(failed)),
+    ] {
+        let group = Group {
+            dir: &dir,
+            cwd: &dir,
+            args: &[],
+            compiler: None,
+            atlas_ext: None,
+            worker: None,
+            c_mode: false,
+            scope: &scope,
+            permits: &permits,
+            store: None,
+            active: None,
+            warm_only: true,
+            progress: Some(&sink),
+            first,
+            total: 3,
+            log: &log,
+        };
+        let pass = Pass::new(format!("group_{first}_{name}"), PREFIX, (2, 2));
+        group.logged(pass, PREFIX, got);
+    }
+    let text = fs::read_to_string(&path).unwrap();
+    let got: Vec<_> = (text.lines().skip(1))
+        .map(|l| {
+            let e: serde_json::Value = serde_json::from_str(l).unwrap();
+            assert_eq!(
+                (&e["event"], &e["total"]),
+                (&"pch_progress".into(), &3.into())
+            );
+            let text = |key: &str| e[key].as_str().unwrap().to_owned();
+            (text("group"), text("outcome"), e["done"].as_u64().unwrap())
+        })
+        .collect();
+    let want = [
+        ("group_0_p", "compiled", 1),
+        ("group_0_c0", "low_active", 1),
+        ("group_4_p", "hit", 2),
+        ("group_4_0", "compile_failed", 2),
+    ];
+    assert_eq!(got, want.map(|(g, o, n)| (g.to_owned(), o.to_owned(), n)));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_parsing_build_tells_which_pchs_paid_off() {
     let (scope, units) = composite("stats-use");
     let store = Store::new(&scope.root.join("cache"), "test");
@@ -1315,6 +1391,7 @@ fn a_parsing_build_tells_which_pchs_paid_off() {
         worker: None,
         active,
         warm_only: false,
+        progress: None,
     };
     let built = build_with(&units, &scope, &opts(None), &|lot, pch| {
         got.lock().unwrap().push((lot.to_vec(), pch));

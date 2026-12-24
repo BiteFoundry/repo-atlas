@@ -1,1 +1,378 @@
-//! Live JSONL progress event writer for `atlas-harness run --progress-jsonl` (Lane 3).
+//! Live JSONL progress of `atlas-harness run --progress-jsonl`. Each event writes the fields it
+//! names and no others: whoever reads the file may be an agent, which must not learn the names,
+//! numbers or errors of holdout workloads.
+#![allow(dead_code)] // the run loop opens it in another lane
+
+use crate::{config, ledger};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) const SCHEMA: &str = "atlas-harness-progress/1";
+/// What is told of a failed baseline measurement, whose error may be a holdout's.
+pub(crate) const BASELINE_FAILED: &str = "baseline_measurement_failed";
+/// The most of an existing file's first line that is read to tell whose it is.
+const FIRST_LINE: u64 = 64 * 1024;
+const REASON_CHARS: usize = 1000;
+
+/// The detail to show of a failed S0 stage.
+pub(crate) fn s0_failure(stage: &str, detail: &str) -> String {
+    let shown = if stage == "measure_baseline" {
+        BASELINE_FAILED
+    } else {
+        detail
+    };
+    shown.chars().take(REASON_CHARS).collect()
+}
+
+/// A fixed code of ours as it is; any other text may tell of a holdout.
+fn code(s: &str) -> &str {
+    let fixed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    if !s.is_empty() && s.len() <= 40 && s.chars().all(fixed) {
+        s
+    } else {
+        "error"
+    }
+}
+
+/// One candidate's attempt in a slot (v2) or beam (v1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Attempt<'a> {
+    pub round: u32,
+    pub attempt: u32,
+    pub slot: &'a str,
+    pub candidate: &'a str,
+}
+
+impl Attempt<'_> {
+    fn fields(&self) -> Value {
+        json!({"round": self.round, "attempt": self.attempt, "slot": self.slot,
+            "candidate": self.candidate})
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ProgressWriter {
+    file: Mutex<File>,
+    start: Instant,
+}
+
+impl ProgressWriter {
+    /// Opens `path` and writes `run_start`. The file must be new or, with `resume`, may be the
+    /// progress of the same run, which goes on. It may not be, hold or lie in one of
+    /// `forbidden`: the source, the worktrees and what the harness itself reads and writes.
+    pub(crate) fn open(
+        path: &Path,
+        run_id: &str,
+        resume: bool,
+        forbidden: &[PathBuf],
+    ) -> Result<Self> {
+        let open = || {
+            let real = config::normalized(path)?;
+            for other in forbidden {
+                let other = config::normalized(other)?;
+                ensure!(
+                    !real.starts_with(&other) && !other.starts_with(&real),
+                    "overlaps {}",
+                    other.display()
+                );
+            }
+            let file = if resume && path.exists() {
+                reopen(path, run_id)?
+            } else {
+                OpenOptions::new().write(true).create_new(true).open(path)?
+            };
+            let writer = Self {
+                file: Mutex::new(file),
+                start: Instant::now(),
+            };
+            writer.write(
+                "run_start",
+                json!({"schema": SCHEMA, "runId": run_id, "version": env!("CARGO_PKG_VERSION"),
+                    "resume": resume}),
+            )?;
+            anyhow::Ok(writer)
+        };
+        open().with_context(|| format!("--progress-jsonl {}", path.display()))
+    }
+
+    fn write(&self, event: &str, mut fields: Value) -> io::Result<()> {
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH);
+        fields["event"] = json!(event);
+        fields["ts"] = json!(ts.map_or(0, |d| d.as_secs()));
+        fields["elapsedMs"] = json!(self.start.elapsed().as_millis() as u64);
+        file.write_all(format!("{fields}\n").as_bytes())?;
+        file.flush()
+    }
+
+    /// Progress is an aid: a full disk does not end a run.
+    fn emit(&self, event: &str, fields: Value) {
+        let _ = self.write(event, fields);
+    }
+
+    pub(crate) fn s0_stage_start(&self, stage: &str) {
+        self.emit("s0_stage_start", json!({"stage": stage}));
+    }
+
+    pub(crate) fn s0_stage_done(&self, stage: &str, wall_ms: u64, failure: Option<&str>) {
+        let mut fields = json!({"stage": stage, "wallMs": wall_ms, "ok": failure.is_none()});
+        if let Some(detail) = failure {
+            fields["error"] = json!(s0_failure(stage, detail));
+        }
+        self.emit("s0_stage_done", fields);
+    }
+
+    pub(crate) fn round_start(&self, round: u32, candidates: usize) {
+        let fields = json!({"round": round, "candidates": candidates});
+        self.emit("round_start", fields);
+    }
+
+    pub(crate) fn attempt_start(&self, attempt: &Attempt) {
+        self.emit("attempt_start", attempt.fields());
+    }
+
+    pub(crate) fn attempt_stage(&self, attempt: &Attempt, stage: &str) {
+        let mut fields = attempt.fields();
+        fields["stage"] = json!(code(stage));
+        self.emit("attempt_stage", fields);
+    }
+
+    /// The end of an attempt, of its log `row`: the outcome, and the reason as an agent may see it
+    /// by the workloads' `roles` ([`ledger::project_v2_rows_for_learning`]).
+    pub(crate) fn attempt_done(
+        &self,
+        attempt: &Attempt,
+        row: &Value,
+        roles: &BTreeMap<String, String>,
+    ) {
+        let mut fields = attempt.fields();
+        let seen = ledger::project_v2_rows_for_learning(std::slice::from_ref(row), roles);
+        if let Some(row) = seen.first() {
+            fields["outcome"] = json!(code(row["outcome"].as_str().unwrap_or_default()));
+            if let Some(reason) = row["reason"].as_str() {
+                let reason: String = reason.chars().take(REASON_CHARS).collect();
+                fields["reason"] = json!(reason);
+            }
+        }
+        self.emit("attempt_done", fields);
+    }
+
+    pub(crate) fn candidate_promote(&self, attempt: &Attempt, snapshot_id: &str) {
+        let mut fields = attempt.fields();
+        fields["snapshotId"] = json!(snapshot_id);
+        self.emit("candidate_promote", fields);
+    }
+
+    pub(crate) fn round_end(&self, round: u32, promoted: usize) {
+        self.emit("round_end", json!({"round": round, "promoted": promoted}));
+    }
+
+    pub(crate) fn final_verify_start(&self) {
+        self.emit("final_verify_start", json!({}));
+    }
+
+    /// Whether the check passed, none when it was skipped. Why it did not is for the report: the
+    /// error may be a holdout's.
+    pub(crate) fn final_verify_done(&self, passed: Option<bool>) {
+        self.emit("final_verify_done", json!({"passed": passed}));
+    }
+
+    /// `stop_reason` is a fixed code such as `max_rounds`; an error's text becomes `error`.
+    pub(crate) fn run_end(&self, stop_reason: &str) {
+        self.emit("run_end", json!({"stopReason": code(stop_reason)}));
+    }
+}
+
+/// The progress file of `run_id` at `path`, to append to.
+fn reopen(path: &Path, run_id: &str) -> Result<File> {
+    ensure!(path.is_file(), "not a regular file");
+    let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+    let mut first = Vec::new();
+    BufReader::new((&file).take(FIRST_LINE)).read_until(b'\n', &mut first)?;
+    let first: Value = serde_json::from_slice(&first).unwrap_or_default();
+    ensure!(first["schema"] == SCHEMA, "not a {SCHEMA} file");
+    ensure!(first["runId"] == run_id, "the progress of another run");
+    // a line cut short when the run was killed must not take the next one with it
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    if last != *b"\n" {
+        file.write_all(b"\n")?;
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture;
+    use std::fs;
+
+    const ARM: Attempt = Attempt {
+        round: 1,
+        attempt: 2,
+        slot: "slot-0-9",
+        candidate: "app::f",
+    };
+
+    fn lines(path: &Path) -> Vec<Value> {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.ends_with('\n'));
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn progress_tells_no_holdout() {
+        let dir = fixture::temp("progress-events");
+        let path = dir.join("p.jsonl");
+        let p = ProgressWriter::open(&path, "r1", false, &[]).unwrap();
+        let raw = "SECRET_HOLDOUT: exit 1, 12.5% slower";
+        p.s0_stage_start("build");
+        p.s0_stage_done("build", 3, Some("cc: no such file"));
+        p.s0_stage_done("measure_baseline", 5, Some(raw));
+        p.round_start(1, 2);
+        p.attempt_start(&ARM);
+        p.attempt_stage(&ARM, "verify");
+        let roles = [("SECRET_HOLDOUT", "holdout"), ("main", "train")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into();
+        let row = json!({"outcome": "reject", "reason": raw,
+            "holdouts": [{"name": "SECRET_HOLDOUT", "speedupPct": -12.5}],
+            "workloads": [{"name": "SECRET_HOLDOUT", "speedupPct": -12.5}]});
+        p.attempt_done(&ARM, &row, &roles);
+        let row = json!({"outcome": "reject", "reason": "the build failed"});
+        p.attempt_done(&ARM, &row, &roles);
+        p.candidate_promote(&ARM, "snap");
+        p.round_end(1, 1);
+        p.final_verify_start();
+        p.final_verify_done(Some(false));
+        p.run_end(raw);
+        p.run_end("max_rounds");
+
+        let text = fs::read_to_string(&path).unwrap();
+        for secret in ["SECRET_HOLDOUT", "12.5", "speedup", "holdouts"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+        let got = lines(&path);
+        let events: Vec<_> = got.iter().map(|v| v["event"].as_str().unwrap()).collect();
+        assert_eq!(
+            events,
+            [
+                "run_start",
+                "s0_stage_start",
+                "s0_stage_done",
+                "s0_stage_done",
+                "round_start",
+                "attempt_start",
+                "attempt_stage",
+                "attempt_done",
+                "attempt_done",
+                "candidate_promote",
+                "round_end",
+                "final_verify_start",
+                "final_verify_done",
+                "run_end",
+                "run_end"
+            ]
+        );
+        assert_eq!(got[0]["schema"], SCHEMA);
+        assert_eq!(
+            (&got[0]["runId"], &got[0]["resume"]),
+            (&json!("r1"), &json!(false))
+        );
+        assert_eq!(got[0]["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            got.iter()
+                .all(|v| v["ts"].is_u64() && v["elapsedMs"].is_u64())
+        );
+        assert_eq!(got[2]["error"], "cc: no such file");
+        assert_eq!(got[3]["error"], BASELINE_FAILED);
+        assert_eq!(got[7]["reason"], ledger::HOLDOUT_FAILED);
+        assert_eq!(got[8]["reason"], "the build failed");
+        assert_eq!(got[13]["stopReason"], "error");
+        assert_eq!(got[14]["stopReason"], "max_rounds");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn progress_resumes_only_the_same_run() {
+        let dir = fixture::temp("progress-resume");
+        let path = dir.join("p.jsonl");
+        let open = |run, resume| ProgressWriter::open(&path, run, resume, &[]);
+        // a resumed run may ask for its progress for the first time
+        open("r1", true).unwrap().round_start(1, 1);
+        assert!(open("r1", false).is_err(), "exists");
+        // killed in the middle of a line
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("{\"event\":\"rou");
+        fs::write(&path, &text).unwrap();
+        assert!(open("r2", true).is_err(), "another run");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        open("r1", true).unwrap();
+        let got = fs::read_to_string(&path).unwrap();
+        let last: Value =
+            serde_json::from_str(got.strip_prefix(&text).unwrap().trim_start()).unwrap();
+        assert_eq!(
+            (&last["event"], &last["resume"]),
+            (&json!("run_start"), &json!(true))
+        );
+        for other in [
+            "",
+            "fn main() {}\n",
+            "{\"runId\":\"r1\"}\n",
+            "{\"schema\":\"repo-atlas-progress/1\",\"runId\":\"r1\"}\n",
+        ] {
+            fs::write(&path, other).unwrap();
+            assert!(open("r1", true).is_err(), "{other}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), other);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn progress_stays_out_of_what_a_run_uses() {
+        let dir = fixture::temp("progress-guard");
+        let names = [
+            "repo",
+            "wt",
+            "run/private",
+            "runs",
+            "export",
+            "corpus",
+            "rsi.toml",
+            "memory.jsonl",
+            "coverage.json",
+            "metrics.json",
+            "repo/.atlas-harness/log.jsonl",
+        ];
+        let forbidden = names.map(|n| dir.join(n));
+        fs::create_dir_all(dir.join("repo/.atlas-harness")).unwrap();
+        for path in &forbidden {
+            for path in [path.clone(), path.join("p.jsonl")] {
+                let got = ProgressWriter::open(&path, "r", false, &forbidden);
+                assert!(got.is_err(), "{}", path.display());
+                assert!(!path.is_file());
+            }
+        }
+        // a file in the place of a folder that is still to be made
+        assert!(ProgressWriter::open(&dir.join("run"), "r", false, &forbidden).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("repo"), dir.join("link")).unwrap();
+            let path = dir.join("link/p.jsonl");
+            assert!(ProgressWriter::open(&path, "r", false, &forbidden).is_err());
+        }
+        ProgressWriter::open(&dir.join("p.jsonl"), "r", false, &forbidden).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
