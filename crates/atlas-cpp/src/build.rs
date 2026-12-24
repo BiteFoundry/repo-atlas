@@ -1,12 +1,15 @@
 use crate::assembly::AssemblyInput;
+use crate::cost::{self, CostProfile, EstimateReport};
 use crate::gather::{self, Gather, count_failures_fields};
 use crate::parse::{Scope, Unit};
+use crate::records::hex16;
 use crate::report::{CoverageScope, Diagnostics, current_peak_rss_bytes, phase};
 use crate::targets::unit_owners_of;
 use crate::worker::{Out, ReplyHead};
 use crate::{
-    BuildReport, Built, Extra, LibclangInfo, Options, PhaseTiming, ShardBy, Targets, assemble,
-    cache, compdb, parse, paths, pch, probe_libclang_then, tests_api, vfs,
+    BuildReport, Built, Extra, LibclangInfo, Options, PhaseTiming, ShardBy, Targets,
+    UnitCostRecord, assemble, cache, compdb, parse, paths, pch, probe_libclang_then, queue,
+    tests_api, vfs,
 };
 use anyhow::{Context, bail};
 use atlas_common::source_input::SourceReader;
@@ -87,6 +90,9 @@ pub(super) struct Inputs {
     max_rss: Option<u64>,
     cpp: CppConfig,
     libclang: LibclangInfo,
+    /// what `--cost-profile` told of the units
+    costs: CostProfile,
+    cost_profile_out: Option<PathBuf>,
 }
 
 fn configure(
@@ -104,6 +110,9 @@ fn configure(
     }
     if extra.pch_warm && extra.cache.is_none() {
         bail!("--pch-warm은 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)");
+    }
+    if extra.shard_queue.is_some() && extra.cache.is_none() {
+        bail!("--shard-queue는 파싱 캐시(--cache-dir)가 필요함 (--no-cache와 함께 쓸 수 없음)");
     }
     let cpp = config.cpp.clone().unwrap_or_default();
     let symlinks_keep = extra
@@ -223,11 +232,19 @@ fn probe(scope: &mut Scope, units: &[(String, Unit)]) -> anyhow::Result<Libclang
 
 impl Inputs {
     pub(super) fn select(o: &Options, extra: &Extra) -> anyhow::Result<Self> {
+        let mut inputs = Self::read(o, extra)?;
+        inputs.libclang = probe(&mut inputs.scope, &inputs.units)?;
+        Ok(inputs)
+    }
+
+    /// [`Self::select`] without libclang: what it says of itself and of the scope is not known.
+    fn read(o: &Options, extra: &Extra) -> anyhow::Result<Self> {
         let max_rss = extra.max_rss.filter(|_| cfg!(target_os = "linux"));
         if max_rss != extra.max_rss {
             eprintln!("WARN  --max-rss는 Linux에서만 지원되어 무시됩니다");
         }
-        let (mut scope, overlay_vfs, path_map, cpp) = configure(&o.dir, o.config, extra)?;
+        let (scope, overlay_vfs, path_map, cpp) = configure(&o.dir, o.config, extra)?;
+        let costs = CostProfile::read(&extra.cost_profiles)?;
         let root = &scope.root;
         let given = o
             .compile_commands
@@ -257,7 +274,6 @@ impl Inputs {
             cmake_build.as_deref(),
             extra.collect_coverage.then_some(&mut skipped_unit_files),
         )?;
-        let libclang = probe(&mut scope, &units)?;
         Ok(Self {
             scope,
             overlay_vfs,
@@ -272,134 +288,214 @@ impl Inputs {
             cache_errors: extra.cache_errors,
             max_rss,
             cpp,
-            libclang,
+            libclang: LibclangInfo { path: None, abi: 0 },
+            costs,
+            cost_profile_out: extra.cost_profile_out.clone(),
         })
     }
 
-    pub(super) fn warm(
-        self,
-        o: &Options,
-        (k, n, by): (usize, usize, ShardBy),
-        cache: &cache::Cache,
-        diagnostics_out: Option<&Path>,
-        mut timings: Vec<PhaseTiming>,
-    ) -> anyhow::Result<Built> {
-        // the units' targets and what CMake says, as a build reads them: the units it parses
-        // without IR have keys of their own
+    /// The targets that compile each unit, and the units parsed without IR, over all the units,
+    /// so that a shard has the keys and the PCHs of an unsharded build. Puts the project's public
+    /// paths into the scope, as a build's cache keys have them.
+    fn owners(&mut self, top: &str) -> anyhow::Result<(Vec<Vec<usize>>, Vec<bool>)> {
         let api = (self.api_dir.as_deref())
             .map(compdb::SharedFileApi::read)
             .transpose()
             .map(Option::flatten);
-        let (targets, _) = self.targets(&o.repo.name, api.as_ref().map(Option::as_ref))?;
+        let (targets, _) = self.targets(top, api.as_ref().map(Option::as_ref))?;
         let api_ref = api.as_ref().ok().and_then(Option::as_ref);
         let project = tests_api::Project::read_with(self.api_dir.as_deref(), api_ref, &self.scope);
-        drop(api);
-        let Self {
-            scope,
-            cc,
-            cmake_build,
-            units,
-            skipped,
-            libclang,
-            ..
-        } = self;
-        let mut times = Vec::new();
-        // the scope of an unsharded build's cache keys: the public paths, not the targets
-        let scope = Scope {
-            public: project.public_paths(),
-            ..scope
-        };
-        let unit_owners: Vec<Vec<usize>> = (units.iter())
-            .map(|(r, u)| unit_owners_of(&targets, &scope, r, u, &o.repo.name))
+        self.scope.public = project.public_paths();
+        let unit_owners: Vec<Vec<usize>> = (self.units.iter())
+            .map(|(r, u)| unit_owners_of(&targets, &self.scope, r, u, top))
             .collect();
         let skip_ir = project.ir_skip_units(&targets, &unit_owners);
-        // the plan over all the units, before this shard's are taken
-        let plan = (by == ShardBy::Group).then(|| group_shards(&groups_of(&unit_owners), n));
-        // the shard plans its PCHs over all the units, as an unsharded build or --pch-warm does
-        let all_units: Vec<Unit> = units.into_iter().map(|(_, u)| u).collect();
-        let shard_to_all: Vec<usize> = (0..all_units.len())
-            .filter(|&i| plan.as_ref().map_or(i % n, |p| p[i]) == k)
-            .collect();
-        let plain: Vec<Unit> = shard_to_all.iter().map(|&i| all_units[i].clone()).collect();
-        let skip_ir: Vec<bool> = shard_to_all.iter().map(|&i| skip_ir[i]).collect();
-        let jobs = o.jobs.clamp(1, plain.len().max(1));
-        let mut report = BuildReport {
-            translation_units: plain.len(),
-            compile_commands: cc.display().to_string(),
-            skipped_units: skipped,
-            skipped_unit_files: self.skipped_unit_files,
-            jobs,
-            ..Default::default()
+        Ok((unit_owners, skip_ir))
+    }
+
+    pub(super) fn warm(
+        mut self,
+        o: &Options,
+        (k, n, by): (usize, usize, ShardBy),
+        cache: &cache::Cache,
+        diagnostics_out: Option<&Path>,
+        timings: Vec<PhaseTiming>,
+    ) -> anyhow::Result<Built> {
+        let (unit_owners, skip_ir) = self.owners(&o.repo.name)?;
+        let of = |shard: Vec<usize>| (0..shard.len()).filter(|&i| shard[i] == k).collect();
+        let units: Vec<usize> = match by {
+            ShardBy::Mod => (k..self.units.len()).step_by(n).collect(),
+            ShardBy::Group => of(group_shards(&groups_of(&unit_owners), n)),
+            ShardBy::Cost => of(cost::cost_shards(&self.costs.weights(&self.units), n)),
+            ShardBy::Block => {
+                let (lo, hi) = cost::block_range(&self.units, &self.costs, k, n);
+                (lo..hi).collect()
+            }
         };
+        self.fill(o, cache, skip_ir, diagnostics_out, timings, |filler| {
+            filler.parse(&units, None).map(drop)
+        })
+    }
+
+    /// Parses units into `cache` beside the other builds that share the work queue `dir`
+    /// (`--shard-queue`), until none is left that no build has done or claimed. An empty atlas.
+    #[allow(dead_code)] // `build_with` calls it (Phase 1, Wave 2)
+    pub(super) fn queue(
+        mut self,
+        o: &Options,
+        (dir, reclaim): (&Path, bool),
+        cache: &cache::Cache,
+        diagnostics_out: Option<&Path>,
+        timings: Vec<PhaseTiming>,
+    ) -> anyhow::Result<Built> {
+        let (_, skip_ir) = self.owners(&o.repo.name)?;
+        if reclaim {
+            queue::reclaim(dir)?;
+        }
+        let weights = self.costs.weights(&self.units);
+        let order = queue::join(dir, self.queue_plan(cache, &skip_ir, &weights)?)?;
+        let mean = weights.iter().sum::<u64>() / weights.len().max(1) as u64;
+        self.fill(o, cache, skip_ir, diagnostics_out, timings, |filler| {
+            let drained = queue::drain(dir, &order, |u| weights[u] > mean, filler)?;
+            eprintln!(
+                "[cpp] --shard-queue: 완료 {}, 이미 캐시에 있음 {}, 다른 빌드가 맡음 {}, 저장 안 됨 {}",
+                drained.completed, drained.skipped, drained.claimed, drained.failed
+            );
+            Ok(())
+        })
+    }
+
+    fn queue_plan(
+        &self,
+        cache: &cache::Cache,
+        skip_ir: &[bool],
+        weights: &[u64],
+    ) -> anyhow::Result<queue::Plan> {
+        // the folder has one name for all the builds once it is there
+        std::fs::create_dir_all(cache.dir())
+            .with_context(|| format!("캐시 폴더 {} 만들기 실패", cache.dir().display()))?;
+        let keys: Vec<String> = (self.units.iter())
+            .map(|(rel, unit)| cost::unit_key(rel, unit))
+            .collect();
+        // without what differs by checkout or process
+        let scope = Scope {
+            root: PathBuf::new(),
+            vfs_overlay: None,
+            vfs_cxx_tail: Vec::new(),
+            ..self.scope.clone()
+        };
+        let options = serde_json::to_string(&(scope, skip_ir, self.cache_errors))?;
+        Ok(queue::Plan {
+            schema: queue::SCHEMA.into(),
+            cdb_hash: hex16(keys.iter().map(String::as_str)),
+            options_hash: hex16([options.as_str()]),
+            cache_salt_hash: cache::hex(&cache.salt_hash()),
+            cache_dir_canon: paths::canonical(cache.dir()).display().to_string(),
+            order: cost::costliest_first(weights),
+        })
+    }
+
+    /// Fills `cache` with the units `work` has parsed, keeping of each what its head says. An
+    /// empty atlas.
+    fn fill(
+        self,
+        o: &Options,
+        cache: &cache::Cache,
+        skip_ir: Vec<bool>,
+        diagnostics_out: Option<&Path>,
+        mut timings: Vec<PhaseTiming>,
+        work: impl FnOnce(&mut Filler) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Built> {
         let t = Instant::now();
-        let mut session = cache.session(&scope, cmake_build.as_deref());
+        let all: Vec<Unit> = self.units.iter().map(|(_, u)| u.clone()).collect();
+        let mut session = cache.session(&self.scope, self.cmake_build.as_deref());
         session.collect_coverage = self.collect_coverage;
         session.cache_errors = self.cache_errors;
-        let mut heads: Vec<Option<ReplyHead>> = (0..plain.len()).map(|_| None).collect();
-        let mut diagnostics = diagnostics_out.map(create_diagnostics).transpose()?;
-        // the heads come in any order: the diagnostics of one wait here for those before it
-        let (mut waiting, mut next) = (BTreeMap::new(), 0);
-        let parse_run = cache::parse_cached_with_plan(
-            Some(&mut session),
-            &scope,
-            &plain,
-            &skip_ir,
-            jobs,
-            o.worker,
-            Some(cache::PchPlan {
-                units: &all_units,
-                to_plan: &shard_to_all,
-            }),
-            self.max_rss,
-            Out::Heads(&mut |i, mut h| {
-                if !self.collect_coverage {
-                    h.includes = Vec::new();
-                }
-                let found = std::mem::take(&mut h.diagnostics);
-                heads[i] = Some(h);
-                if let Some(out) = &mut diagnostics {
-                    waiting.insert(i, found);
-                    while let Some(found) = waiting.remove(&next) {
-                        let h = heads[next].as_ref().expect("came with it");
-                        out.unit(&h.file, h.failed.as_deref(), &found);
-                        next += 1;
-                    }
-                }
-            }),
-        )?;
-        let worker_rss = parse_run.worker_peak_rss;
+        let mut filler = Filler {
+            o,
+            scope: &self.scope,
+            all: &all,
+            skip_ir: &skip_ir,
+            max_rss: self.max_rss,
+            session,
+            diagnostics: diagnostics_out.map(create_diagnostics).transpose()?,
+            report: BuildReport {
+                compile_commands: self.cc.display().to_string(),
+                skipped_units: self.skipped,
+                skipped_unit_files: self.skipped_unit_files,
+                jobs: 1,
+                ..Default::default()
+            },
+            parsed: Vec::new(),
+        };
+        work(&mut filler)?;
+        let Filler {
+            session,
+            diagnostics,
+            mut report,
+            parsed,
+            ..
+        } = filler;
         if let (Some(out), Some(path)) = (diagnostics, diagnostics_out) {
             out.finish(path)?;
         }
-        let coverage = CoverageScope::of(&scope);
-        for h in heads.into_iter().flatten() {
-            if self.collect_coverage {
-                report.unit_coverage.push(crate::UnitCoverage::new(
-                    &coverage,
-                    &h.file,
-                    &h.includes,
-                    h.failed.is_some(),
-                    h.error_count > 0 || h.missing_include,
-                ));
-            }
-            count_failures_fields(
-                &mut report,
-                &h.file,
-                h.failed.as_deref(),
-                h.error_count,
-                &h.errors,
-                &h.error_categories,
-            );
-        }
         phase(&mut timings, "parse", t.elapsed());
-        times.push(("파싱", t.elapsed().as_secs_f64()));
+        let times = vec![("파싱", t.elapsed().as_secs_f64())];
+        if let Some(path) = &self.cost_profile_out {
+            let parsed = (parsed.iter()).map(|(i, record)| (&self.units[*i], record.as_ref()));
+            costs_of(&self.scope, parsed).write(path)?;
+        }
         report.cache = Some(session.stats);
         report.timings = timings;
         report.peak_rss_bytes = current_peak_rss_bytes();
-        report.worker_peak_rss_bytes = worker_rss;
-        report.libclang_path = libclang.path;
-        report.libclang_abi = Some(libclang.abi);
+        report.libclang_path = self.libclang.path;
+        report.libclang_abi = Some(self.libclang.abi);
         Ok(empty_built(o, report, times))
+    }
+
+    /// What a build of the units would take ([`estimate_cpp`]).
+    fn estimate(
+        mut self,
+        o: &Options,
+        cache: Option<&cache::Cache>,
+    ) -> anyhow::Result<EstimateReport> {
+        let fresh = costs_of(&self.scope, self.units.iter().map(|u| (u, None)));
+        // the measured times of the units there are
+        let mut costs = std::mem::take(&mut self.costs);
+        costs.units.retain(|key, _| fresh.units.contains_key(key));
+        costs.merge(fresh);
+        if let Some(path) = &self.cost_profile_out {
+            costs.write(path)?;
+        }
+        let mut report = EstimateReport::new(&costs, self.units.len(), self.skipped);
+        // the cache's keys hold what libclang says of the scope
+        if let Some(cache) = cache
+            && probe(&mut self.scope, &self.units).is_ok()
+        {
+            let (_, skip_ir) = self.owners(&o.repo.name)?;
+            let mut session = cache.session(&self.scope, self.cmake_build.as_deref());
+            session.cache_errors = self.cache_errors;
+            let units: Vec<(&Unit, bool)> =
+                (self.units.iter().map(|(_, u)| u)).zip(skip_ir).collect();
+            let share = units.len().div_ceil(o.jobs.max(1)).max(1);
+            let look = |units: &[(&Unit, bool)]| {
+                let found = units
+                    .iter()
+                    .filter_map(|(u, s)| session.probe_unit_meta(u, *s));
+                found.fold((0, 0), |(n, bytes), p| (n + 1, bytes + p.payload_bytes))
+            };
+            let (hits, bytes) = std::thread::scope(|s| {
+                let threads: Vec<_> = units.chunks(share).map(|c| s.spawn(|| look(c))).collect();
+                (threads.into_iter())
+                    .map(|t| t.join().expect("a cache lookup does not panic"))
+                    .fold((0, 0), |(n, b), (m, c)| (n + m, b + c))
+            });
+            report.cache_probe = "probed";
+            report.meta_hits = Some(hits);
+            report.meta_misses = Some(units.len() - hits);
+            report.cached_payload_bytes = Some(bytes);
+        }
+        Ok(report)
     }
 
     /// Builds the persistent PCHs of the units into the store beside `cache` without parsing
@@ -696,6 +792,11 @@ impl Inputs {
             )?
         };
         let worker_rss = parse_run.worker_peak_rss;
+        if let Some(path) = &self.cost_profile_out {
+            let record = |i: usize| parse_run.unit_timings.get(i).and_then(Option::as_ref);
+            let units = units.iter().enumerate().map(|(i, u)| (u, record(i)));
+            costs_of(scope, units).write(path)?;
+        }
         if let (Some(out), Some(path)) = (gathered.diagnostics.take(), extra.diagnostics_out) {
             out.finish(path)?;
         }
@@ -709,6 +810,137 @@ impl Inputs {
             cache_stats,
             worker_rss,
         })
+    }
+}
+
+/// What a build would take, before it parses anything (`--estimate`): from the compile commands,
+/// the sources and `--cost-profile`, and from the parse cache when `extra` has one. Only that
+/// loads libclang.
+#[allow(dead_code)] // the crate's root exports it (Phase 1, Wave 2)
+pub fn estimate_cpp(o: &Options, extra: &Extra) -> anyhow::Result<EstimateReport> {
+    Inputs::read(o, extra)?.estimate(o, extra.cache)
+}
+
+/// The cost profile of `units`, each with what its parse told.
+fn costs_of<'u>(
+    scope: &Scope,
+    units: impl Iterator<Item = (&'u (String, Unit), Option<&'u UnitCostRecord>)>,
+) -> CostProfile {
+    let mut costs = CostProfile::default();
+    for ((rel, unit), record) in units {
+        costs.add(rel, unit, &source_path(scope, rel), record);
+    }
+    costs
+}
+
+/// Parses units of a build into its cache, some at a time.
+struct Filler<'a> {
+    o: &'a Options<'a>,
+    scope: &'a Scope,
+    /// every unit of the build, not this shard's alone
+    all: &'a [Unit],
+    skip_ir: &'a [bool],
+    max_rss: Option<u64>,
+    session: cache::Session<'a>,
+    diagnostics: Option<Diagnostics>,
+    report: BuildReport,
+    /// the units parsed so far, by their place in `all`
+    parsed: Vec<(usize, Option<UnitCostRecord>)>,
+}
+
+impl Filler<'_> {
+    /// Parses the units `which` of all, those `force_miss` marks whatever the cache has of them.
+    /// The vectors of the result go by `which`.
+    fn parse(
+        &mut self,
+        which: &[usize],
+        force_miss: Option<Vec<bool>>,
+    ) -> anyhow::Result<cache::ParseRun> {
+        let plain: Vec<Unit> = which.iter().map(|&i| self.all[i].clone()).collect();
+        let skip_ir: Vec<bool> = which.iter().map(|&i| self.skip_ir[i]).collect();
+        let jobs = self.o.jobs.clamp(1, plain.len().max(1));
+        let mut heads: Vec<Option<ReplyHead>> = (0..plain.len()).map(|_| None).collect();
+        let collect_coverage = self.session.collect_coverage;
+        let diagnostics = &mut self.diagnostics;
+        // the heads come in any order: the diagnostics of one wait here for those before it
+        let (mut waiting, mut next) = (BTreeMap::new(), 0);
+        self.session.force_miss = force_miss;
+        // the PCHs are planned over all the units, as an unsharded build or --pch-warm does
+        let run = cache::parse_cached_with_plan(
+            Some(&mut self.session),
+            self.scope,
+            &plain,
+            &skip_ir,
+            jobs,
+            self.o.worker,
+            Some(cache::PchPlan {
+                units: self.all,
+                to_plan: which,
+            }),
+            self.max_rss,
+            Out::Heads(&mut |i, mut h| {
+                if !collect_coverage {
+                    h.includes = Vec::new();
+                }
+                let found = std::mem::take(&mut h.diagnostics);
+                heads[i] = Some(h);
+                if let Some(out) = diagnostics.as_mut() {
+                    waiting.insert(i, found);
+                    while let Some(found) = waiting.remove(&next) {
+                        let h = heads[next].as_ref().expect("came with it");
+                        out.unit(&h.file, h.failed.as_deref(), &found);
+                        next += 1;
+                    }
+                }
+            }),
+        )?;
+        let report = &mut self.report;
+        report.translation_units += plain.len();
+        report.jobs = report.jobs.max(jobs);
+        report.worker_peak_rss_bytes = report.worker_peak_rss_bytes.max(run.worker_peak_rss);
+        let coverage = CoverageScope::of(self.scope);
+        for h in heads.into_iter().flatten() {
+            if collect_coverage {
+                report.unit_coverage.push(crate::UnitCoverage::new(
+                    &coverage,
+                    &h.file,
+                    &h.includes,
+                    h.failed.is_some(),
+                    h.error_count > 0 || h.missing_include,
+                ));
+            }
+            count_failures_fields(
+                report,
+                &h.file,
+                h.failed.as_deref(),
+                h.error_count,
+                &h.errors,
+                &h.error_categories,
+            );
+        }
+        let record = |k: usize| run.unit_timings.get(k).cloned().flatten();
+        let parsed = which.iter().enumerate().map(|(k, &i)| (i, record(k)));
+        self.parsed.extend(parsed);
+        Ok(run)
+    }
+}
+
+impl queue::Work for Filler<'_> {
+    fn stored(&self, unit: usize) -> bool {
+        (self.session)
+            .verify_unit_payload(&self.all[unit], self.skip_ir[unit])
+            .is_some()
+    }
+
+    fn run(&mut self, units: &[usize]) -> anyhow::Result<Vec<bool>> {
+        // the cache may list results of them that cannot be read
+        let run = self.parse(units, Some(vec![true; units.len()]))?;
+        let has = |ids: &[Option<[u8; 32]>], k: usize| ids.get(k).is_some_and(Option::is_some);
+        Ok((units.iter().enumerate())
+            .map(|(k, &unit)| {
+                has(&run.stored_variants, k) || has(&run.hit_variants, k) || self.stored(unit)
+            })
+            .collect())
     }
 }
 
@@ -791,13 +1023,16 @@ fn groups_of(unit_owners: &[Vec<usize>]) -> Vec<usize> {
 
 /// Repository file `rel` as the assembly reads it, through the overlay and the include roots.
 fn read_source(scope: &Scope, source: &SourceReader, rel: &str) -> Option<String> {
-    let disk = vfs::resolve_relative(
+    source.read_from(rel, &source_path(scope, rel))
+}
+
+fn source_path(scope: &Scope, rel: &str) -> PathBuf {
+    vfs::resolve_relative(
         &scope.root,
         scope.overlay.as_deref(),
         &scope.include_roots,
         rel,
-    );
-    source.read_from(rel, &disk)
+    )
 }
 
 fn snapshot_of(extra: &Extra) -> Option<SnapshotMeta> {
@@ -840,7 +1075,194 @@ fn file_hashes(
 
 #[cfg(test)]
 mod tests {
-    use super::group_shards;
+    use super::{Inputs, estimate_cpp, group_shards};
+    use crate::cache::Cache;
+    use crate::{BuildReport, Extra, Options};
+    use atlas_common::config::Config;
+    use atlas_model::schema::{BaseCommit, Repo};
+    use std::path::{Path, PathBuf};
+
+    const UNITS: usize = 6;
+
+    /// A repository of `UNITS` C files with one header, and its compile commands.
+    fn project(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("atlas-fill-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::paths::canonical(&root);
+        std::fs::write(root.join("h.h"), "int h(void);\n").unwrap();
+        let entries: Vec<_> = (0..UNITS)
+            .map(|i| {
+                let name = format!("u{i}.c");
+                let text = format!("#include \"h.h\"\nint f{i}(void) {{ return h(); }}\n");
+                std::fs::write(root.join(&name), text).unwrap();
+                serde_json::json!({"directory": root, "file": name, "arguments": ["clang", "-c", name]})
+            })
+            .collect();
+        let db = serde_json::to_vec(&entries).unwrap();
+        std::fs::write(root.join("compile_commands.json"), db).unwrap();
+        root
+    }
+
+    fn with_options<T>(root: &Path, f: impl FnOnce(&Options) -> T) -> T {
+        f(&Options {
+            dir: root.to_path_buf(),
+            compile_commands: None,
+            jobs: 1,
+            worker: None,
+            repo: Repo {
+                name: "fill".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+                library: None,
+            },
+            commit: BaseCommit {
+                sha: "WORKTREE".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Config::default(),
+        })
+    }
+
+    fn queue(root: &Path, extra: &Extra) -> anyhow::Result<BuildReport> {
+        let dir = root.join("queue");
+        with_options(root, |o| {
+            let inputs = Inputs::select(o, extra)?;
+            let cache = extra.cache.expect("a queue has a cache");
+            let built = inputs.queue(o, (&dir, extra.reclaim_claims), cache, None, Vec::new())?;
+            Ok(built.report)
+        })
+    }
+
+    /// The entries of the cache, in order.
+    fn entries(cache: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = (std::fs::read_dir(cache).unwrap())
+            .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+            .map(|f| f.unwrap().path())
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn builds_on_one_queue_store_every_unit_once_and_parse_a_spoiled_result_again() {
+        let root = project("queue");
+        let dir = root.join("cache");
+        let cache = Cache::open(&dir).unwrap();
+        let extra = Extra {
+            cache: Some(&cache),
+            ..Extra::default()
+        };
+        let stored: usize = std::thread::scope(|s| {
+            let builds = [0, 1].map(|_| s.spawn(|| queue(&root, &extra).unwrap()));
+            let stats = builds.map(|b| b.join().unwrap().cache.unwrap());
+            stats.iter().map(|s| s.stored).sum()
+        });
+        assert_eq!((stored, entries(&dir).len()), (UNITS, UNITS));
+        assert_eq!(
+            std::fs::read_dir(root.join("queue/claims"))
+                .unwrap()
+                .count(),
+            0
+        );
+
+        // the entry still lists the result, but its bytes cannot be read
+        let spoiled = &entries(&dir)[0];
+        let mut bytes = std::fs::read(spoiled).unwrap();
+        let at = bytes.len() - 40;
+        bytes[at..].fill(0xff);
+        std::fs::write(spoiled, bytes).unwrap();
+        let again = queue(&root, &extra).unwrap();
+        let stats = again.cache.unwrap();
+        assert_eq!(
+            (again.translation_units, stats.parsed, stats.stored),
+            (1, 1, 1)
+        );
+        assert_eq!(queue(&root, &extra).unwrap().translation_units, 0);
+
+        // another build's options
+        let other = Extra {
+            no_ir: true,
+            cache: Some(&cache),
+            ..Extra::default()
+        };
+        let e = queue(&root, &other).unwrap_err().to_string();
+        assert!(e.contains("optionsHash"), "{e}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_unit_not_stored_keeps_its_claim_until_it_is_reclaimed() {
+        let root = project("claim");
+        let source = std::fs::read(root.join("u0.c")).unwrap();
+        std::fs::write(root.join("u0.c"), "#include \"gone.h\"\n").unwrap();
+        let cache = Cache::open(&root.join("cache")).unwrap();
+        let run = |reclaim_claims| {
+            let extra = Extra {
+                cache: Some(&cache),
+                reclaim_claims,
+                ..Extra::default()
+            };
+            let stats = queue(&root, &extra).unwrap().cache.unwrap();
+            (stats.stored, stats.not_stored)
+        };
+        assert_eq!(run(false), (UNITS - 1, 1));
+        assert!(root.join("queue/claims/0.claim").exists());
+        std::fs::write(root.join("u0.c"), source).unwrap();
+        assert_eq!(run(false), (0, 0));
+        assert_eq!(run(true), (1, 0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_estimate_counts_the_units_and_looks_in_the_cache_it_is_given() {
+        let root = project("estimate");
+        let out = root.join("costs.json");
+        let estimate = |extra: &Extra| with_options(&root, |o| estimate_cpp(o, extra)).unwrap();
+        let cold = estimate(&Extra {
+            cost_profile_out: Some(out.clone()),
+            ..Extra::default()
+        });
+        assert_eq!((cold.total_units, cold.skipped_units), (UNITS, 0));
+        assert_eq!((cold.cache_probe, cold.meta_hits), ("unprobed", None));
+        // each has one include, and is short
+        assert_eq!(
+            (cold.heuristic_cost, cold.estimated_parse_ms),
+            (21 * UNITS as u64, None)
+        );
+
+        let mut costs: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        for cost in costs["units"].as_object_mut().unwrap().values_mut().take(2) {
+            assert!(cost["parseMs"].is_null() && cost["cacheHit"] == false);
+            cost["parseMs"] = 50.into();
+        }
+        std::fs::write(&out, costs.to_string()).unwrap();
+        let cache = Cache::open(&root.join("cache")).unwrap();
+        let shard = Extra {
+            cache: Some(&cache),
+            shard: Some((0, 3)),
+            ..Extra::default()
+        };
+        with_options(&root, |o| crate::build_with(o, &shard)).unwrap();
+        let warm = estimate(&Extra {
+            cache: Some(&cache),
+            cost_profiles: vec![out],
+            ..Extra::default()
+        });
+        assert_eq!(
+            (warm.measured_units, warm.estimated_parse_ms),
+            (2, Some(300))
+        );
+        let probed = (warm.cache_probe, warm.meta_hits, warm.meta_misses);
+        assert_eq!(probed, ("probed", Some(2), Some(UNITS - 2)));
+        assert!(warm.cached_payload_bytes > Some(0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn group_shards_put_the_largest_groups_first_on_the_emptiest_shards() {
