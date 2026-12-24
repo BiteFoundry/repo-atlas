@@ -133,7 +133,8 @@ pub(crate) fn use_pch(args: &mut Vec<String>, pch: &Pch) {
     ]);
 }
 
-const SEARCH: [&str; 4] = ["-iquote", "-I", "-isystem", "-idirafter"];
+/// The options that name search folders, in the order clang reads the folders.
+const SEARCH: [&str; 5] = ["-iquote", "-I", "-isystem", "-isystem-after", "-idirafter"];
 const PERCENTAGES: [usize; 4] = [80, 75, 70, 50];
 
 fn normalize_pch_args(args: Vec<String>) -> Option<Vec<String>> {
@@ -178,7 +179,7 @@ fn has_relative_path_arg(args: &[String]) -> bool {
         .any(|(i, a)| {
             a.starts_with('@')
                 || flags.into_iter().chain(SEARCH).any(|flag| {
-                    let Some(value) = a.strip_prefix(flag) else {
+                    let Some(value) = option_value(a, flag) else {
                         return false;
                     };
                     if value.is_empty() {
@@ -233,18 +234,104 @@ fn search_env_with(
     set.flatten().collect()
 }
 
-fn search_dirs(args: &[String], cwd: &Path, flags: &[&str]) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    for &flag in flags {
+/// What `arg` gives the option `flag`: empty when its value is the next argument.
+fn option_value<'a>(arg: &'a str, flag: &str) -> Option<&'a str> {
+    let value = arg.strip_prefix(flag)?;
+    (flag != "-isystem" || !value.starts_with("-after")).then_some(value)
+}
+
+/// The folders a command and its environment name for `#include`, in the order clang searches them,
+/// before its own.
+#[derive(Hash)]
+pub(crate) struct SearchDirs {
+    all: Vec<PathBuf>,
+    /// how many come first for `"x.h"` alone (`-iquote`)
+    quote: usize,
+    /// where the `-I` and `CPATH` folders after those end
+    user: usize,
+}
+
+pub(crate) fn search_dirs(args: &[String], cwd: &Path, c_mode: bool) -> SearchDirs {
+    search_dirs_with(args, cwd, c_mode, |name| std::env::var(name).ok())
+}
+
+fn search_dirs_with(
+    args: &[String],
+    cwd: &Path,
+    c_mode: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> SearchDirs {
+    let (mut all, mut quote, mut user) = (Vec::new(), 0, 0);
+    for flag in SEARCH {
         for (i, arg) in args.iter().enumerate() {
-            if arg == flag {
-                dirs.extend(args.get(i + 1).map(|p| cwd.join(p)));
-            } else if let Some(p) = arg.strip_prefix(flag) {
-                dirs.push(cwd.join(p));
-            }
+            let dir = match option_value(arg, flag) {
+                Some("") => args.get(i + 1).map(String::as_str),
+                value => value,
+            };
+            all.extend(dir.map(|d| cwd.join(d)));
+        }
+        let env = match flag {
+            "-I" => get("CPATH"),
+            "-isystem" if c_mode => get("C_INCLUDE_PATH"),
+            "-isystem" => get("CPLUS_INCLUDE_PATH"),
+            _ => None,
+        };
+        if let Some(list) = env.filter(|l| !l.is_empty()) {
+            all.extend(std::env::split_paths(&list).map(|d| cwd.join(d)));
+        }
+        match flag {
+            "-iquote" => quote = all.len(),
+            "-I" => user = all.len(),
+            _ => {}
         }
     }
-    dirs
+    SearchDirs { all, quote, user }
+}
+
+impl SearchDirs {
+    pub(crate) fn all(&self) -> &[PathBuf] {
+        &self.all
+    }
+
+    /// The folders an include spelled `lit` searches from a file in no project folder (a PCH's).
+    fn of(&self, lit: &str) -> &[PathBuf] {
+        let quoted = lit.starts_with('"');
+        &self.all[if quoted { 0 } else { self.quote }..]
+    }
+
+    /// Where clang looks for `lit`, in order: `"x.h"` in the folder of `from` first.
+    fn places<'a>(
+        &'a self,
+        from: Option<&'a Path>,
+        lit: &'a str,
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        let own = from.filter(|_| lit.starts_with('"')).and_then(Path::parent);
+        (own.into_iter())
+            .chain(self.of(lit).iter().map(PathBuf::as_path))
+            .map(|d| d.join(&lit[1..lit.len() - 1]))
+    }
+
+    /// Where a new file would be read instead of `file` or instead of one it includes: the places
+    /// searched before the one that has it, none of which has a file now.
+    pub(crate) fn shadows(&self, file: &Path, scope: &Scope) -> Vec<PathBuf> {
+        let text = fs::read(scope.resolve_disk_path(file)).unwrap_or_default();
+        let mut out = Vec::new();
+        for line in cluster::directive_lines(&String::from_utf8_lossy(&text)) {
+            if let Some((_, lit)) = prefix::include_literal(&line) {
+                out.extend((self.places(Some(file), &lit)).take_while(|p| !scope.exists(p)));
+            }
+        }
+        // a computed `#include` does not say in the text what it named
+        for (i, dir) in self.all.iter().enumerate() {
+            if let Some(rel) = crate::paths::relative_to(dir, file) {
+                let before = self.all[..i].iter().map(|d| d.join(&rel));
+                out.extend(before.filter(|p| !scope.exists(p)));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// `units`, those that share a PCH made to load it ([`build_with`]).
@@ -461,9 +548,7 @@ struct Lot<'l> {
     units: &'l [Unit],
     /// the group's first unit, which names its PCHs' files
     first: usize,
-    dirs: Vec<PathBuf>,
-    /// the `-I` folders, where `<x.h>` finds a project header
-    angled: Vec<PathBuf>,
+    dirs: SearchDirs,
     rest: Mutex<BTreeSet<usize>>,
     publish: &'l Publish<'l>,
     active: Option<&'l [bool]>,
@@ -472,6 +557,12 @@ struct Lot<'l> {
 impl Lot<'_> {
     fn left(&self) -> Vec<usize> {
         self.rest.lock().unwrap().iter().copied().collect()
+    }
+
+    /// The leading prefix of the units `of`; `<x.h>` finds a project header in a `-I` folder.
+    fn leading_prefix(&self, of: &[usize], scope: &Scope) -> Option<prefix::PrefixMatch> {
+        let SearchDirs { all, quote, user } = &self.dirs;
+        prefix::select_leading_prefix(self.units, of, all, &all[*quote..*user], scope)
     }
 
     /// How many of `matches` are active.
@@ -575,8 +666,7 @@ impl Group<'_> {
         let lot = &Lot {
             units,
             first: indices[0],
-            dirs: search_dirs(self.args, self.cwd, &SEARCH),
-            angled: search_dirs(self.args, self.cwd, &["-I"]),
+            dirs: search_dirs(self.args, self.cwd, self.c_mode),
             rest: Mutex::new(indices.iter().copied().collect()),
             publish,
             active: self.active,
@@ -594,8 +684,7 @@ impl Group<'_> {
             cluster::select_clusters(units, of, &lot.dirs, self.args, self.scope, base)
         };
         let mut plans = clusters(indices, &BTreeSet::new());
-        let scope = self.scope;
-        let found = prefix::select_leading_prefix(units, indices, &lot.dirs, &lot.angled, scope);
+        let found = lot.leading_prefix(indices, self.scope);
         let mut chained = Vec::new();
         if found
             .as_ref()
@@ -661,8 +750,7 @@ impl Group<'_> {
             lot.take(&without(valid, &waiting), Some(pch.clone()));
             chained.extend(plans.into_iter().map(|p| (pch.clone(), p)));
             let left = without(lot.left(), &waiting);
-            found =
-                prefix::select_leading_prefix(lot.units, &left, &lot.dirs, &lot.angled, self.scope);
+            found = lot.leading_prefix(&left, self.scope);
         }
         chained
     }
@@ -674,7 +762,7 @@ impl Group<'_> {
         let mut eligible: Vec<_> = of
             .iter()
             .filter_map(|&i| {
-                let headers = candidates(&lot.units[i].file, &lot.dirs, &mut seen, self.scope)?;
+                let headers = candidates(&lot.units[i].file, &lot.dirs.all, &mut seen, self.scope)?;
                 Some((i, headers))
             })
             .collect();
@@ -704,12 +792,12 @@ impl Group<'_> {
         let (store, group) = self.store.as_ref()?;
         let system = candidates(
             &lot.units[i].file,
-            &lot.dirs,
+            &lot.dirs.all,
             &mut HashMap::new(),
             self.scope,
         );
         let fits = |kind: char, text: &str| match kind {
-            'p' => prefix::leads_with(lot.units, i, text, &lot.dirs, self.scope),
+            'p' => prefix::leads_with(lot.units, i, text, &lot.dirs.all, self.scope),
             's' => system.as_ref().is_some_and(|have| {
                 (text.lines())
                     .filter_map(|l| l.strip_prefix("#include <")?.strip_suffix('>'))
@@ -787,7 +875,12 @@ impl Group<'_> {
         }
         let mut pch = self.finish_pch(built, kind)?;
         if let Some(entry) = entry {
-            entry.save(&mut pch);
+            let dirs = search_dirs(self.args, self.cwd, self.c_mode);
+            let shadows: BTreeSet<_> = std::iter::once(&hpp)
+                .chain(pch.deps.iter())
+                .flat_map(|p| dirs.shadows(p, self.scope))
+                .collect();
+            entry.save(&mut pch, shadows.into_iter().collect());
         }
         Some(pch)
     }

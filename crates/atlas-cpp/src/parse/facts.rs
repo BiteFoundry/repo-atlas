@@ -97,23 +97,24 @@ impl Scope {
     /// The path relative to the root (or an `--include-root` as `@label/...`) of a file inside
     /// scope and not excluded, with `/`. Normalizes `raw` internally according to `symlinks_keep`.
     pub fn relative(&self, raw: &Path) -> Option<String> {
+        self.unfiltered_relative(raw)
+            .filter(|rel| !self.excluded(rel))
+    }
+
+    /// [`Scope::relative`] of an excluded file too.
+    pub(crate) fn unfiltered_relative(&self, raw: &Path) -> Option<String> {
         let norm = self.normalize(raw);
-        let rel = if let Some(r) = crate::paths::relative_to(&self.root, &norm) {
-            r
-        } else {
-            self.include_roots.iter().find_map(|(label, dir)| {
-                let sub = crate::paths::relative_to(dir, &norm)?;
-                if sub.is_empty() {
-                    return None;
-                }
-                let prefix = crate::vfs::include_root_prefix(label.as_deref(), dir);
-                Some(format!("{prefix}/{sub}"))
-            })?
-        };
-        if rel.is_empty() || self.excluded(&rel) {
-            return None;
+        if let Some(rel) = crate::paths::relative_to(&self.root, &norm) {
+            return Some(rel).filter(|r| !r.is_empty());
         }
-        Some(rel)
+        self.include_roots.iter().find_map(|(label, dir)| {
+            let sub = crate::paths::relative_to(dir, &norm)?;
+            if sub.is_empty() {
+                return None;
+            }
+            let prefix = crate::vfs::include_root_prefix(label.as_deref(), dir);
+            Some(format!("{prefix}/{sub}"))
+        })
     }
 
     pub(crate) fn excluded(&self, rel: &str) -> bool {

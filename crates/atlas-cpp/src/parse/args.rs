@@ -22,7 +22,14 @@ const TAKES_VALUE: [&str; 12] = [
     "-include-pch",
 ];
 /// Search folders (and `-include`), given as two arguments with an absolute path.
-const DIR_OPTS: [&str; 5] = ["-I", "-isystem", "-iquote", "-idirafter", "-include"];
+const DIR_OPTS: [&str; 6] = [
+    "-I",
+    "-isystem-after",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-include",
+];
 /// Other path options, given apart or attached; their path made absolute.
 const PATH_OPTS: [&str; 6] = [
     "--sysroot",
@@ -279,8 +286,12 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
     out
 }
 
-/// The first of `flags` that `arg` starts with, and the value after it.
+/// The first of `flags` that `arg` starts with, and the value after it; none when `arg` is one of
+/// them (`-isystem-after` is not `-isystem` of `-after`).
 fn attached<'a>(arg: &'a str, flags: &[&'static str]) -> Option<(&'static str, &'a str)> {
+    if flags.contains(&arg) {
+        return None;
+    }
     flags
         .iter()
         .find_map(|f| Some((*f, arg.strip_prefix(f).filter(|p| !p.is_empty())?)))
@@ -378,7 +389,6 @@ pub fn detect_resource_dir() -> Option<PathBuf> {
 /// Rewrites repo-internal include flags to the canonical spelling used by `OverlayVfs::prepare`
 /// so Clang's string-matched `-ivfsoverlay` still matches Windows 8.3 short paths (`RUNNER~1`).
 fn normalize_overlay_include_args(args: &mut [String], scope: &Scope) {
-    const OPTS: &[&str] = &["-I", "-isystem", "-iquote", "-idirafter", "-include"];
     let rewrite = |raw: &str| -> Option<String> {
         let norm = scope.normalize(Path::new(raw));
         crate::paths::relative_to(&scope.root, &norm)?;
@@ -386,7 +396,7 @@ fn normalize_overlay_include_args(args: &mut [String], scope: &Scope) {
     };
     let mut i = 0;
     while i < args.len() {
-        if OPTS.contains(&args[i].as_str()) && i + 1 < args.len() {
+        if DIR_OPTS.contains(&args[i].as_str()) && i + 1 < args.len() {
             if let Some(norm) = rewrite(&args[i + 1]) {
                 args[i + 1] = norm;
             }
@@ -686,6 +696,39 @@ mod tests {
             frontend_args(&u),
             ["-Wp,-D_FORTIFY_SOURCE=2", "-fparse-all-comments"]
         );
+    }
+
+    #[test]
+    fn isystem_after_and_the_object_name_are_options_of_their_own() {
+        let dir = crate::paths::canonical(&std::env::temp_dir());
+        let u = unit(
+            &dir,
+            &[
+                "clang++",
+                "-isystem-after",
+                "inc",
+                "-isystem-afterinc",
+                "-isysteminc",
+                "-object-file-name=test.o",
+                "-otest.o",
+                "-c",
+                "a.cc",
+            ],
+        );
+        let inc = dir.join("inc").to_string_lossy().into_owned();
+        let want = [
+            "-isystem-after",
+            &inc,
+            "-isystem-after",
+            &inc,
+            "-isystem",
+            &inc,
+            "-object-file-name=test.o",
+        ];
+        assert_eq!(clang_args(&u)[..want.len()], want);
+        let named = ["cc", "-object-file-name=x.o", "-o", "a.o"].map(String::from);
+        let output = |n: usize| crate::compdb::extract_output(None, &named[..n]);
+        assert_eq!((output(2), output(4)), (None, Some("a.o".into())));
     }
 
     #[test]

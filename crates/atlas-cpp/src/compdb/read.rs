@@ -1,6 +1,6 @@
 use super::{
     Entry, Syntax, Target,
-    args::{Output, compiler_syntax, output_option, strip_wrappers},
+    args::{Output, compiler_syntax, names_object, output_option, strip_wrappers},
     command_syntax, expand_response_files, file_api_targets, is_msvc, msvc_to_clang, split_command,
     split_windows,
 };
@@ -52,7 +52,7 @@ pub(crate) fn extract_output(output: Option<PathBuf>, args: &[String]) -> Option
         if a == "-o" {
             return it.next().filter(|s| !s.is_empty()).map(PathBuf::from);
         }
-        if let Some(rest) = a.strip_prefix("-o").filter(|s| !s.is_empty()) {
+        if let Some(rest) = (a.strip_prefix("-o")).filter(|s| !s.is_empty() && !names_object(a)) {
             return Some(PathBuf::from(rest));
         }
         if let Some(o) = a.strip_prefix('/').or_else(|| a.strip_prefix('-')) {
@@ -86,7 +86,14 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
 /// `--path-map` on the paths a command names: the values of the include options (their own word
 /// or joined) and the words that are no option (the source file).
 pub(crate) fn map_arg_paths(args: &mut [String], map: &crate::vfs::PathMap) {
-    const OPTIONS: [&str; 5] = ["-isystem", "-iquote", "-idirafter", "-include", "-I"];
+    const OPTIONS: [&str; 6] = [
+        "-isystem-after",
+        "-isystem",
+        "-iquote",
+        "-idirafter",
+        "-include",
+        "-I",
+    ];
     let mut value = false;
     for a in args.iter_mut().skip(1) {
         if value || !a.starts_with('-') {

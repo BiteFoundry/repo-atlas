@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs, process::Command, time::Duration};
 
 /// What a cache entry lists of each variant: id, head (file, errors, their diagnostics and counts,
-/// whether an `#include` was missing, the failure), read files, excluded ones, the lengths of the result's frame.
+/// whether an `#include` was missing, the failure), read files, excluded ones, where a new file would be read instead, the lengths of the result's frame.
 type Meta = (
     [u8; 32],
     (
@@ -21,6 +21,7 @@ type Meta = (
     ),
     Vec<(String, [u8; 16])>,
     Vec<(String, bool)>,
+    Vec<String>,
     u32,
     u32,
     bool,
@@ -40,7 +41,7 @@ fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
     for bucket in fs::read_dir(cache.dir()).unwrap() {
         for entry in fs::read_dir(bucket.unwrap().path()).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
-            let mut data = bytes.strip_prefix(b"AC27").unwrap();
+            let mut data = bytes.strip_prefix(b"AC28").unwrap();
             // the variants first, then the newest one's unit
             let metas: Vec<Meta> = postcard::from_bytes(&frame(&mut data)).unwrap();
             let tu: atlas_cpp::parse::Tu =
@@ -948,5 +949,223 @@ fn fast_pch_cluster_builds_isolates_cache_and_retries_errored_consumer() {
     .unwrap();
     assert_eq!(fast_warm.report.cache.as_ref().unwrap().hits, 4);
     assert_eq!(json!(fast_warm.atlas), json!(fast.atlas));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Builds `files` of `dir`, each compiled there with `flags`.
+fn build_flat(
+    dir: &Path,
+    (files, flags): (&[&str], &[&str]),
+    config: &Config,
+    extra: &Extra,
+) -> atlas_cpp::Built {
+    let entry = |file: &&str| {
+        let args = [&["clang++", "-std=c++17"], flags, &["-c", *file]].concat();
+        json!({"directory": dir, "file": file, "arguments": args})
+    };
+    let db = dir.join("compile_commands.json");
+    let entries: Vec<_> = files.iter().map(entry).collect();
+    fs::write(&db, json!(entries).to_string()).unwrap();
+    let options = Options {
+        dir: dir.to_owned(),
+        compile_commands: Some(db),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: "flat".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+            library: None,
+        },
+        commit: BaseCommit {
+            sha: "1234567".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config,
+    };
+    atlas_cpp::build_with(&options, extra).unwrap()
+}
+
+/// Whether `from` calls `to`, by the ends of their ids.
+fn calls(built: &atlas_cpp::Built, from: &str, to: &str) -> bool {
+    let mut edges = built.atlas.base.edges.iter();
+    edges.any(|e| e.from.ends_with(from) && e.to.ends_with(to))
+}
+
+/// A header `CPATH` alone finds sets the macro a shared header tests: the cluster PCH reads both.
+/// This process runs itself with the variable set.
+#[test]
+fn fast_pch_calls_what_a_cpath_header_picks() {
+    const NAME: &str = "fast_pch_calls_what_a_cpath_header_picks";
+    let Some(dir) = std::env::var_os("ATLAS_CPP_TEST_CPATH").map(PathBuf::from) else {
+        let pad = "// ".to_owned() + &"z".repeat(70 * 1024) + "\n";
+        let mut files = vec![
+            (
+                "env/flags.h".to_owned(),
+                "#pragma once\n#define __PROJECT_FLAG 1\n".to_owned(),
+            ),
+            (
+                "inc/api.hpp".to_owned(),
+                format!(
+                    "#pragma once\n{pad}inline int picked_real() {{ return 1; }}\ninline int picked_fake() {{ return 2; }}\n#ifdef __PROJECT_FLAG\ninline int pick() {{ return picked_real(); }}\n#else\ninline int pick() {{ return picked_fake(); }}\n#endif\n"
+                ),
+            ),
+        ];
+        for i in 0..4 {
+            // a header of its own first: the units share no leading includes
+            files.push((
+                format!("inc/own{i}.hpp"),
+                format!("#pragma once\nint own{i}();\n"),
+            ));
+            files.push((
+                format!("u{i}.cc"),
+                format!("#include \"own{i}.hpp\"\n#include <flags.h>\n#include \"api.hpp\"\nint use{i}() {{ return pick(); }}\n"),
+            ));
+        }
+        let files: Vec<_> = files.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+        let dir = project("cpath", &files);
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("ATLAS_CPP_TEST_CPATH", &dir)
+            .env("CPATH", dir.join("env"))
+            .output()
+            .unwrap();
+        let text = [ran.stdout, ran.stderr].map(|b| String::from_utf8_lossy(&b).into_owned());
+        assert!(ran.status.success(), "{}{}", text[0], text[1]);
+        fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    let units: &[&str] = &["u0.cc", "u1.cc", "u2.cc", "u3.cc"];
+    let log = dir.join("log");
+    fs::create_dir(&log).unwrap();
+    let flags = ["-Iinc", "-gen-cdb-fragment-path", log.to_str().unwrap()];
+    let build = |fast_pch| {
+        let extra = Extra {
+            fast_pch,
+            ..Extra::default()
+        };
+        build_flat(&dir, (units, &flags), &Config::default(), &extra)
+    };
+    let plain = build(false);
+    fs::remove_dir_all(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    let fast = build(true);
+    let (generated, _) = compiles(&log);
+    assert!(
+        generated.iter().any(|p| p.ends_with("_c0.pch")),
+        "{generated:?}"
+    );
+    assert_eq!(
+        plain.report.units_with_errors, 0,
+        "{:?}",
+        plain.report.errors
+    );
+    assert!(calls(&plain, "::pick", "::picked_real"));
+    assert_eq!(json!(fast.atlas), json!(plain.atlas));
+}
+
+/// A header added to a folder searched before the one that has it: neither the units' stored
+/// results nor the stored PCH that read the other one are used.
+#[test]
+fn a_header_added_earlier_in_the_search_order_is_read() {
+    let which = |name: &str| {
+        format!(
+            "#pragma once\ninline int {name}() {{ return 1; }}\ninline int which() {{ return {name}(); }}\n"
+        )
+    };
+    let unit = |n: &str, more: &str| {
+        format!("#include \"which.h\"\n{more}int use_{n}() {{ return which(); }}\n")
+    };
+    let dir = project(
+        "shadow",
+        &[
+            ("late/which.h", which("from_late")),
+            ("a.cc", unit("a", "")),
+            ("b.cc", unit("b", "")),
+        ],
+    );
+    let build = |cache: &str| {
+        let cache = Cache::open(&dir.join(cache)).unwrap();
+        let extra = Extra {
+            cache: Some(&cache),
+            ..Extra::default()
+        };
+        let flags = ["-Iearly", "-Ilate"];
+        build_flat(
+            &dir,
+            (&["a.cc", "b.cc"], &flags),
+            &Config::default(),
+            &extra,
+        )
+    };
+    let hits = |b: &atlas_cpp::Built| b.report.cache.as_ref().unwrap().hits;
+    let stored = |cache: &str| {
+        fs::read_dir(dir.join(format!("{cache}-pch")))
+            .unwrap()
+            .count()
+    };
+    for cache in ["units", "pchs"] {
+        assert!(calls(&build(cache), "::which", "::from_late"));
+        assert!(stored(cache) > 0, "a stored PCH");
+        assert_eq!(hits(&build(cache)), 2);
+    }
+    // what is searched later changes nothing
+    fs::create_dir(dir.join("early")).unwrap();
+    fs::write(dir.join("early/other.h"), "").unwrap();
+    assert_eq!(hits(&build("units")), 2);
+
+    fs::write(dir.join("early/which.h"), which("from_early")).unwrap();
+    let units = build("units");
+    assert_eq!(hits(&units), 0);
+    assert!(calls(&units, "::which", "::from_early"));
+    // the units parse again whatever their results say: the PCH alone decides
+    for n in ["a", "b"] {
+        let text = unit(n, "// edited\n");
+        fs::write(dir.join(format!("{n}.cc")), text).unwrap();
+    }
+    let pchs = build("pchs");
+    assert!(calls(&pchs, "::which", "::from_early"));
+    assert!(!calls(&pchs, "::which", "::from_late"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// `exclude` of an `--include-root`'s files is part of what a stored result holds for.
+#[test]
+fn excluding_an_include_root_parses_its_units_again() {
+    let dir = project(
+        "ext-exclude",
+        &[
+            (
+                "ext/ext.h",
+                "#pragma once\ninline int ext_fn() { return 1; }\n".into(),
+            ),
+            (
+                "repo/a.cc",
+                "#include <ext.h>\nint main() { return ext_fn(); }\n".into(),
+            ),
+        ],
+    );
+    let (repo, ext) = (dir.join("repo"), dir.join("ext"));
+    let cache = Cache::open(&dir.join("cache")).unwrap();
+    let build = |exclude: &str| {
+        let config = Config::from_toml(&format!("[cpp]\nexclude = [{exclude}]\n")).unwrap();
+        let extra = Extra {
+            cache: Some(&cache),
+            include_roots: vec![format!("ext={}", ext.display())],
+            ..Extra::default()
+        };
+        let built = build_flat(&repo, (&["a.cc"], &["-I../ext"]), &config, &extra);
+        let shown = (built.atlas.base.functions.iter()).any(|f| f.file == "@ext/ext.h");
+        (built.report.cache.unwrap().hits, shown)
+    };
+    assert_eq!(build(""), (0, true));
+    assert_eq!(build("'tools/'"), (1, true), "an unrelated exclude");
+    assert_eq!(build("'@ext/'"), (0, false));
+    assert_eq!(build("'@ext/', 'tools/'"), (1, false));
+    assert_eq!(build(""), (1, true));
     fs::remove_dir_all(dir).unwrap();
 }

@@ -18,10 +18,12 @@
 use crate::cache::{Cache, Stats};
 use crate::{BuildReport, Built, Extra, Options, compdb};
 use anyhow::{Context, bail};
+use atlas_common::cdb_path::{PathMap, Syntax, command_syntax, split_command, split_windows};
 use atlas_common::git::{first_parent, is_ancestor, rev_parse, run as git};
 use atlas_common::history::{self, Step};
 use atlas_model::schema::{Atlas, BaseCommit};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -164,6 +166,8 @@ struct Plan {
     /// what a single build of the repository folder would read when nothing is given
     found: Option<PathBuf>,
     cmake_args: Vec<String>,
+    /// [`tracked_dirs`] of `root`
+    tracked: HashSet<String>,
 }
 
 const STAMP: &str = ".repo-atlas-configure";
@@ -222,8 +226,8 @@ impl Plan {
 
     /// `file` with the repository folder's paths moved into the worktree `wt`, written next to
     /// the worktree; entries of files the commit does not have are left out. Paths under a
-    /// command's own folder inside the repository (an untracked build folder) stay where they
-    /// are.
+    /// command's own folder inside the repository stay where they are when git tracks nothing in
+    /// it (a build folder).
     fn mapped(&self, file: &Path, wt: &Path) -> anyhow::Result<PathBuf> {
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("{} 읽기 실패", file.display()))?;
@@ -231,7 +235,7 @@ impl Plan {
             .with_context(|| format!("{} 형식 오류 (JSON compilation database)", file.display()))?;
         let root = self.root.to_string_lossy().into_owned();
         let wt_s = wt.to_string_lossy().into_owned();
-        remap_entries(&mut entries, &root, &wt_s);
+        remap_entries(&mut entries, &root, &wt_s, &self.tracked);
         entries.retain(|e| {
             let dir = Path::new(e["directory"].as_str().unwrap_or(""));
             let f = Path::new(e["file"].as_str().unwrap_or(""));
@@ -252,45 +256,127 @@ impl Plan {
     }
 }
 
-fn remap_entries(entries: &mut [serde_json::Value], root: &str, wt_s: &str) {
-    let mut keep: Vec<String> = entries
-        .iter()
+/// A folder relative to the repository, as [`tracked_dirs`] has it.
+fn folded(dir: &str) -> String {
+    if cfg!(windows) {
+        dir.to_lowercase()
+    } else {
+        dir.to_owned()
+    }
+}
+
+/// The folders of `root` git tracks a file in, relative to it.
+fn tracked_dirs(root: &Path) -> anyhow::Result<HashSet<String>> {
+    let mut dirs = HashSet::new();
+    for path in git(root, &["ls-files", "-z"])?.split('\0') {
+        let mut path = path;
+        while let Some((dir, _)) = path.rsplit_once('/') {
+            if !dirs.insert(folded(dir)) {
+                break;
+            }
+            path = dir;
+        }
+    }
+    Ok(dirs)
+}
+
+/// The paths of `entries` under `root` moved under `wt_s`, but those under a command's folder that
+/// is not among `tracked`. A `command` becomes the `arguments` it splits into.
+fn remap_entries(
+    entries: &mut [serde_json::Value],
+    root: &str,
+    wt_s: &str,
+    tracked: &HashSet<String>,
+) {
+    let plain = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_owned();
+    let mut rules: Vec<(String, String)> = (entries.iter())
         .filter_map(|e| e["directory"].as_str())
-        .filter(|d| d.starts_with(root) && d.len() > root.len())
-        .map(str::to_string)
+        .filter(|d| {
+            crate::paths::relative_to(Path::new(root), Path::new(d))
+                .is_some_and(|rel| !rel.is_empty() && !tracked.contains(&folded(&rel)))
+        })
+        .map(|d| (plain(d), plain(d)))
         .collect();
-    keep.sort();
-    keep.dedup();
-    let map = |s: &str| -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s;
-        while let Some(i) = rest.find(root) {
-            out.push_str(&rest[..i]);
-            let tail = &rest[i..];
-            if keep.iter().any(|k| tail.starts_with(k.as_str())) {
-                out.push_str(root);
-            } else {
-                out.push_str(wt_s);
-            }
-            rest = &tail[root.len()..];
-        }
-        out.push_str(rest);
-        out
-    };
+    rules.push((plain(root), plain(wt_s)));
+    // the first rule that fits is taken: the deepest folder's
+    rules.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    rules.dedup();
+    let map = PathMap { rules };
     for e in entries.iter_mut() {
-        for k in ["directory", "file", "command", "output"] {
+        for k in ["directory", "file", "output"] {
             if let Some(s) = e[k].as_str() {
-                e[k] = map(s).into();
+                e[k] = map.apply_str(s).into();
             }
         }
-        if let Some(list) = e.get_mut("arguments").and_then(|a| a.as_array_mut()) {
-            for a in list.iter_mut() {
-                if let Some(s) = a.as_str() {
-                    *a = map(s).into();
-                }
+        if e["arguments"].is_null()
+            && let Some(command) = e["command"].as_str()
+        {
+            e["arguments"] = match command_syntax(command) {
+                Syntax::Gnu => split_command(command),
+                Syntax::Windows => split_windows(command),
+            }
+            .into();
+        }
+        if let Some(entry) = e.as_object_mut() {
+            entry.remove("command");
+        }
+        for a in (e.get_mut("arguments").and_then(|a| a.as_array_mut()))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(s) = a.as_str() {
+                *a = map_argument(&map, s).into();
             }
         }
     }
+}
+
+/// `arg` with the path it is, or has after its option or `=`, mapped: `/repo/a.cc`, `-I/repo/inc`,
+/// `-DDIR="/repo/data"`.
+fn map_argument(map: &PathMap, arg: &str) -> String {
+    const JOINED: [&str; 23] = [
+        "-isystem-after",
+        "-isystem",
+        "-iquote",
+        "-idirafter",
+        "-isysroot",
+        "-ivfsoverlay",
+        "-include-pch",
+        "-include",
+        "-imacros",
+        "-imsvc",
+        "/imsvc",
+        "/external:I",
+        "-I",
+        "/I",
+        "-F",
+        "/FI",
+        "-FI",
+        "-B",
+        "-L",
+        "-o",
+        "-MF",
+        "/Fo",
+        "@",
+    ];
+    let joined = (JOINED.iter()).filter_map(|o| arg.starts_with(o).then_some(o.len()));
+    let value = ["=", "=\""].map(|eq| arg.find(eq).map(|at| at + eq.len()));
+    for at in std::iter::once(0)
+        .chain(joined)
+        .chain(value.into_iter().flatten())
+    {
+        let (option, path) = arg.split_at(at);
+        // the quote that closes `="` is not the path's
+        let (path, quote) = match path.strip_suffix('"') {
+            Some(p) if option.ends_with('"') => (p, "\""),
+            _ => (path, ""),
+        };
+        let mapped = map.apply_str(path);
+        if mapped != path {
+            return format!("{option}{mapped}{quote}");
+        }
+    }
+    arg.to_owned()
 }
 
 /// Per-step times summed.
@@ -425,6 +511,7 @@ fn build_commits(
         given,
         root: root.to_path_buf(),
         cmake_args: cpp.cmake_args.clone(),
+        tracked: tracked_dirs(root)?,
     };
 
     let total = shas.len();
@@ -613,6 +700,93 @@ mod tests {
         assert!(cmake_input("cmake/Flags.cmake"));
         assert!(!cmake_input("src/main.cc"));
         assert!(!cmake_input("README.md"));
+    }
+
+    /// `entry` moved from `/repo` to `/WT`, where git tracks files in `tracked`.
+    fn moved(entry: serde_json::Value, tracked: &[&str]) -> serde_json::Value {
+        let tracked = tracked.iter().map(|d| folded(d)).collect();
+        let mut entries = [entry];
+        remap_entries(&mut entries, "/repo", "/WT", &tracked);
+        let [entry] = entries;
+        entry
+    }
+
+    #[test]
+    fn paths_move_whole_and_a_command_moves_as_its_arguments() {
+        let args = [
+            "/repo/tools/c++",
+            "-I/repo/include",
+            "-I/repo2/include",
+            "-I",
+            "/repo/src",
+            "-isystem-after/repo/sys",
+            "-I../repo/x",
+            "-I/other/repo/x",
+            "-DDATA=\"/repo/data\"",
+            "-DROOT=\"/repo\"",
+            "--sysroot=/repo/sdk",
+            "@/repo/flags.rsp",
+            "/repo/src/a.cc",
+        ];
+        let want = serde_json::json!({
+            "directory": "/WT/src",
+            "file": "/WT/src/a.cc",
+            "arguments": [
+                "/WT/tools/c++", "-I/WT/include", "-I/repo2/include", "-I", "/WT/src",
+                "-isystem-after/WT/sys", "-I../repo/x", "-I/other/repo/x",
+                "-DDATA=\"/WT/data\"", "-DROOT=\"/WT\"", "--sysroot=/WT/sdk",
+                "@/WT/flags.rsp", "/WT/src/a.cc",
+            ],
+        });
+        let command = args.map(|a| a.replace('"', "\\\"")).join(" ");
+        for (key, value) in [
+            ("arguments", serde_json::json!(args)),
+            ("command", serde_json::json!(command)),
+        ] {
+            let mut entry = serde_json::json!({"directory": "/repo/src", "file": "/repo/src/a.cc"});
+            entry[key] = value;
+            assert_eq!(moved(entry, &["src"]), want, "{key}");
+        }
+    }
+
+    #[test]
+    fn only_an_untracked_command_folder_stays() {
+        let entry = |dir: &str| {
+            let args = ["cc", &format!("-I{dir}/gen"), "-I/repo/src"];
+            serde_json::json!({"directory": dir, "file": "/repo/src/a.c", "arguments": args})
+        };
+        let got = moved(entry("/repo/build"), &["src"]);
+        assert_eq!(got["directory"], "/repo/build");
+        let args = serde_json::json!(["cc", "-I/repo/build/gen", "-I/WT/src"]);
+        assert_eq!(got["arguments"], args);
+        assert_eq!(
+            moved(entry("/repo2/build"), &[])["directory"],
+            "/repo2/build"
+        );
+        assert_eq!(moved(entry("/repo"), &[])["directory"], "/WT");
+    }
+
+    /// A folder the older commit lacks is a source folder all the same when git tracks it now: its
+    /// commands move, and do not mix the checkout's files into the older commit.
+    #[test]
+    fn a_folder_tracked_since_a_later_commit_moves() {
+        let root = std::env::temp_dir().join(format!("atlas-tracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["src/새 폴더", "build"] {
+            std::fs::create_dir_all(root.join(dir)).expect("dir");
+            std::fs::write(root.join(dir).join("a.c"), "int a;\n").expect("write");
+        }
+        git(&root, &["init", "--quiet"]).expect("init");
+        git(&root, &["add", "src"]).expect("add");
+        let tracked = tracked_dirs(&root).expect("tracked");
+        assert_eq!(tracked, ["src", "src/새 폴더"].map(String::from).into());
+        let text = root.to_string_lossy().into_owned();
+        let at = |dir: &str| format!("{}/{dir}", text.replace('\\', "/"));
+        let mut entries = ["src/새 폴더", "build"].map(|d| serde_json::json!({"directory": at(d)}));
+        remap_entries(&mut entries, &text, "/WT", &tracked);
+        assert_eq!(entries[0]["directory"], "/WT/src/새 폴더");
+        assert_eq!(entries[1]["directory"].as_str(), Some(&*at("build")));
+        std::fs::remove_dir_all(&root).expect("rm");
     }
 
     #[test]

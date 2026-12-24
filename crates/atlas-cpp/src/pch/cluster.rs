@@ -1,6 +1,6 @@
 //! Opt-in agglomerative macro-isolated cluster PCH selection (`--fast-pch` / `[cpp] fast_pch`).
 use super::prefix::{directive, guard_macro, include_literal, valid_header};
-use super::{BTreeMap, BTreeSet, HashMap, Path, PathBuf, Scope, Unit};
+use super::{BTreeMap, BTreeSet, HashMap, Path, PathBuf, Scope, SearchDirs, Unit};
 use std::cell::OnceCell;
 use std::collections::{BinaryHeap, HashSet};
 
@@ -58,7 +58,7 @@ fn builtin_weight(lit: &str) -> usize {
 /// The directive lines of `source` in one pass over its bytes: a comment is a space (a line it
 /// spans goes on after it), a backslash-newline joins two lines, a string or character literal is
 /// kept whole.
-fn directive_lines(source: &str) -> Vec<String> {
+pub(super) fn directive_lines(source: &str) -> Vec<String> {
     let b = source.as_bytes();
     let (mut out, mut line, mut i) = (Vec::new(), Vec::new(), 0);
     while i < b.len() {
@@ -127,21 +127,34 @@ fn directive_line(line: &mut Vec<u8>, out: &mut Vec<String>) {
 }
 
 fn is_skip_ident(ident: &str) -> bool {
-    ident.starts_with("__")
-        || matches!(
-            ident,
-            "defined"
-                | "and"
-                | "or"
-                | "not"
-                | "bitand"
-                | "bitor"
-                | "xor"
-                | "compl"
-                | "true"
-                | "false"
-        )
+    matches!(
+        ident,
+        "defined" | "and" | "or" | "not" | "bitand" | "bitor" | "xor" | "compl" | "true" | "false"
+    )
 }
+
+/// What clang itself defines and no header does: an include it does not find here does not decide
+/// them.
+const PREDEFINED: [&str; 18] = [
+    "__cplusplus",
+    "__clang__",
+    "__clang_major__",
+    "__GNUC__",
+    "__GNUC_MINOR__",
+    "_MSC_VER",
+    "_WIN32",
+    "_WIN64",
+    "__linux__",
+    "__APPLE__",
+    "__x86_64__",
+    "__aarch64__",
+    "__has_include",
+    "__has_attribute",
+    "__has_builtin",
+    "__has_feature",
+    "__has_extension",
+    "__has_cpp_attribute",
+];
 
 fn collect_idents(expr: &str, out: &mut BTreeSet<String>) {
     let bytes = expr.as_bytes();
@@ -269,14 +282,15 @@ fn scan_file(path: &Path, is_unit: bool, scope: &Scope) -> Option<FileScan> {
     Some(scan_directives(&src, is_unit, &guard))
 }
 
-fn cmd_macros(args: &[String]) -> BTreeSet<String> {
+/// The macros the options `flags` (`-D`, `-U`) of `args` name.
+fn cmd_macros(args: &[String], flags: &[&str]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        let val = if arg == "-D" || arg == "-U" {
+        let val = if flags.contains(&arg.as_str()) {
             it.next().map(String::as_str)
         } else {
-            arg.strip_prefix("-D").or_else(|| arg.strip_prefix("-U"))
+            flags.iter().find_map(|f| arg.strip_prefix(f))
         };
         if let Some(v) = val.and_then(|s| s.split('=').next())
             && !v.is_empty()
@@ -287,46 +301,29 @@ fn cmd_macros(args: &[String]) -> BTreeSet<String> {
     out
 }
 
-/// The include search folders: all of them for `"x.h"` (after the including file's folder), those
-/// after the `-iquote` ones for `<x.h>`.
-struct Dirs<'a> {
-    all: &'a [PathBuf],
-    angled: &'a [PathBuf],
-}
-
-impl Dirs<'_> {
-    /// The folders an include spelled `lit` searches from a file in no project folder (a PCH's).
-    fn of(&self, lit: &str) -> &[PathBuf] {
-        if lit.starts_with('"') {
-            self.all
-        } else {
-            self.angled
-        }
-    }
-}
-
-fn resolve_local(from: &Path, lit: &str, dirs: &Dirs, scope: &Scope) -> Option<PathBuf> {
-    let own = lit.starts_with('"').then(|| from.parent()).flatten();
-    own.map(Path::to_path_buf)
-        .into_iter()
-        .chain(dirs.of(lit).iter().cloned())
-        .map(|d| d.join(&lit[1..lit.len() - 1]))
+fn resolve_local(from: &Path, lit: &str, dirs: &SearchDirs, scope: &Scope) -> Option<PathBuf> {
+    dirs.places(Some(from), lit)
         .find(|p| scope.exists(p))
         .map(|p| scope.normalize(&p))
 }
 
-fn resolves_via_dirs(lit: &str, target: &Path, dirs: &Dirs, scope: &Scope) -> bool {
-    dirs.of(lit)
-        .iter()
-        .map(|d| d.join(&lit[1..lit.len() - 1]))
+fn resolves_via_dirs(lit: &str, target: &Path, dirs: &SearchDirs, scope: &Scope) -> bool {
+    dirs.places(None, lit)
         .find(|p| scope.exists(p))
         .is_some_and(|p| scope.normalize(&p) == target)
+}
+
+/// Whether `file` is an include found in no search folder, which [`GroupGraph::all_deps`] keeps in
+/// its place as it is spelled.
+fn unresolved(file: &Path) -> bool {
+    matches!(file.as_os_str().as_encoded_bytes(), [b'"' | b'<', ..])
 }
 
 struct GroupGraph {
     scans: HashMap<PathBuf, FileScan>,
     /// the files each file includes, in include order
     uncond_deps: HashMap<PathBuf, Vec<PathBuf>>,
+    /// the same with those in an `#if` and the [`unresolved`] ones
     all_deps: HashMap<PathBuf, Vec<PathBuf>>,
     spellings: HashMap<PathBuf, BTreeMap<String, usize>>,
     eligible_tus: Vec<(usize, BTreeSet<PathBuf>)>,
@@ -334,7 +331,7 @@ struct GroupGraph {
 }
 
 impl GroupGraph {
-    fn explore_header(&mut self, h: &Path, dirs: &Dirs, scope: &Scope) {
+    fn explore_header(&mut self, h: &Path, dirs: &SearchDirs, scope: &Scope) {
         if self.uncond_deps.contains_key(h) {
             return;
         }
@@ -350,39 +347,40 @@ impl GroupGraph {
             .filter(|l| l.starts_with('<') && resolve_local(h, l, dirs, scope).is_none())
             .map(|l| builtin_weight(l))
             .sum();
-        let u_deps = self.resolve_all(h, &scan.uncond_local, dirs, scope);
+        let mut u_deps = self.resolve_all(h, &scan.uncond_local, dirs, scope);
+        u_deps.retain(|d| !unresolved(d));
         let a_deps = self.resolve_all(h, &scan.all_local, dirs, scope);
         let next = a_deps.clone();
         self.scans.insert(h.to_path_buf(), scan);
         self.uncond_deps.insert(h.to_path_buf(), u_deps);
         self.all_deps.insert(h.to_path_buf(), a_deps);
-        for d in next {
-            self.explore_header(&d, dirs, scope);
+        for d in next.iter().filter(|d| !unresolved(d)) {
+            self.explore_header(d, dirs, scope);
         }
     }
 
-    /// The files `incs` of `from` name, once each in include order; each spelling counted.
+    /// The files `incs` of `from` name, once each in include order, [`unresolved`] ones too; each
+    /// spelling of a file counted.
     fn resolve_all(
         &mut self,
         from: &Path,
         incs: &[String],
-        dirs: &Dirs,
+        dirs: &SearchDirs,
         scope: &Scope,
     ) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for inc in incs {
-            if let Some(r) = resolve_local(from, inc, dirs, scope)
-                && r != from
-            {
-                *self
-                    .spellings
-                    .entry(r.clone())
-                    .or_default()
-                    .entry(inc.clone())
-                    .or_insert(0) += 1;
-                if !out.contains(&r) {
-                    out.push(r);
-                }
+            let found = resolve_local(from, inc, dirs, scope);
+            if found.as_deref() == Some(from) {
+                continue;
+            }
+            if let Some(r) = &found {
+                let spellings = self.spellings.entry(r.clone()).or_default();
+                *spellings.entry(inc.clone()).or_insert(0) += 1;
+            }
+            let r = found.unwrap_or_else(|| inc.into());
+            if !out.contains(&r) {
+                out.push(r);
             }
         }
         out
@@ -436,7 +434,7 @@ impl GroupGraph {
 fn build_graph(
     units: &[Unit],
     indices: &[usize],
-    dirs: &Dirs,
+    dirs: &SearchDirs,
     cmd_defs: &BTreeSet<String>,
     scope: &Scope,
 ) -> GroupGraph {
@@ -455,7 +453,8 @@ fn build_graph(
         };
         let undefs_cmd = scan.undefs.iter().any(|m| cmd_defs.contains(m));
         let ok = !scan.has_macro_before_include && !scan.has_computed_include && !undefs_cmd;
-        let direct = g.resolve_all(&path, &scan.uncond_local, dirs, scope);
+        let mut direct = g.resolve_all(&path, &scan.uncond_local, dirs, scope);
+        direct.retain(|d| !unresolved(d));
         g.scans.insert(path, scan);
         if !ok {
             continue;
@@ -485,9 +484,15 @@ struct MacroIndex {
     definers: HashMap<String, HashSet<PathBuf>>,
     /// Macro -> files that test it in `#if`/`#ifdef`/`#ifndef`/`#elif`.
     testers: HashMap<String, HashSet<PathBuf>>,
+    /// The macros of the command's `-D` options.
+    given: BTreeSet<String>,
 }
 
-fn build_macro_index(g: &GroupGraph, cmd_defs: &BTreeSet<String>) -> MacroIndex {
+fn build_macro_index(
+    g: &GroupGraph,
+    cmd_defs: &BTreeSet<String>,
+    given: BTreeSet<String>,
+) -> MacroIndex {
     let mut repo_defined: HashSet<String> = HashSet::new();
     for scan in g.scans.values() {
         for m in &scan.defines {
@@ -510,10 +515,14 @@ fn build_macro_index(g: &GroupGraph, cmd_defs: &BTreeSet<String>) -> MacroIndex 
             testers.entry(m.clone()).or_default().insert(path.clone());
         }
     }
-    MacroIndex { definers, testers }
+    MacroIndex {
+        definers,
+        testers,
+        given,
+    }
 }
 
-fn is_header_structurally_safe(h: &Path, g: &GroupGraph, dirs: &Dirs, scope: &Scope) -> bool {
+fn is_header_structurally_safe(h: &Path, g: &GroupGraph, dirs: &SearchDirs, scope: &Scope) -> bool {
     let Some(scan) = g.scans.get(h) else {
         return false;
     };
@@ -537,7 +546,7 @@ fn cluster_scope(
     units: &[Unit],
     matches: &[usize],
     g: &GroupGraph,
-    dirs: &Dirs,
+    dirs: &SearchDirs,
     scope: &Scope,
 ) -> (HashSet<PathBuf>, Vec<PathBuf>) {
     let mut direct = HashSet::new();
@@ -577,24 +586,32 @@ fn filter_unguarded_direct(
     pool
 }
 
-/// Each unit's files, itself first, at the place it first reads them.
+/// The place a unit first reads each of its files at, itself first.
+struct UnitOrder {
+    at: HashMap<PathBuf, usize>,
+    /// the place of its first [`unresolved`] include
+    unresolved: Option<usize>,
+}
+
 fn unit_orders(
     units: &[Unit],
     matches: &[usize],
     g: &GroupGraph,
-    dirs: &Dirs,
+    dirs: &SearchDirs,
     scope: &Scope,
-) -> Vec<HashMap<PathBuf, usize>> {
+) -> Vec<UnitOrder> {
     let order = |ui: usize| {
         let p = scope.normalize(&units[ui].file);
         let (mut seen, mut files) = (HashSet::from([p.clone()]), vec![p.clone()]);
         let scan = g.scans.get(&p);
         for inc in scan.into_iter().flat_map(|s| &s.all_local) {
-            if let Some(r) = resolve_local(&p, inc, dirs, scope) {
-                g.preorder(&r, &mut seen, &mut files);
-            }
+            let r = resolve_local(&p, inc, dirs, scope).unwrap_or_else(|| inc.into());
+            g.preorder(&r, &mut seen, &mut files);
         }
-        files.into_iter().zip(0..).collect()
+        UnitOrder {
+            unresolved: files.iter().position(|f| unresolved(f)),
+            at: files.into_iter().zip(0..).collect(),
+        }
     };
     matches.iter().map(|&ui| order(ui)).collect()
 }
@@ -608,7 +625,7 @@ fn filter_macro_isolated<'o>(
     cluster_files: &HashSet<PathBuf>,
     g: &GroupGraph,
     macros: &MacroIndex,
-    order: &dyn Fn() -> &'o [HashMap<PathBuf, usize>],
+    order: &dyn Fn() -> &'o [UnitOrder],
 ) -> BTreeSet<PathBuf> {
     loop {
         let before = pool.len();
@@ -624,18 +641,32 @@ fn filter_macro_isolated<'o>(
 /// Whether the macros `h` (with what it includes) tests are defined, and those it defines are
 /// tested, only inside `cl`, outside the cluster, or in a header each unit reads after the file
 /// that tests or defines them (`order`), which sees them as before; command-line macros count when
-/// a cluster file `#undef`s or redefines them.
+/// a cluster file `#undef`s or redefines them. Nor may a unit read an [`unresolved`] include, which
+/// can define any macro, before a file that tests one neither `-D` nor a file of `cl` before it sets.
 fn macro_isolated<'o>(
     h: &Path,
     cl: &BTreeSet<PathBuf>,
     cluster_files: &HashSet<PathBuf>,
     g: &GroupGraph,
     macros: &MacroIndex,
-    order: &dyn Fn() -> &'o [HashMap<PathBuf, usize>],
+    order: &dyn Fn() -> &'o [UnitOrder],
 ) -> bool {
     // a unit reads itself first, so a unit file is never after
     let after = |f: &PathBuf, x: &Path| {
-        (order().iter()).all(|o| o.get(f).is_none_or(|pf| o.get(x).is_some_and(|px| pf > px)))
+        (order().iter().map(|o| &o.at))
+            .all(|o| o.get(f).is_none_or(|pf| o.get(x).is_some_and(|px| pf > px)))
+    };
+    let open = |m: &String, x: &Path| {
+        let set = |o: &UnitOrder, px: usize| {
+            let mut by = macros.definers.get(m).into_iter().flatten();
+            by.any(|f| cl.contains(f) && o.at.get(f).is_some_and(|&pf| pf < px))
+        };
+        !macros.given.contains(m)
+            && !PREDEFINED.contains(&m.as_str())
+            && (order().iter()).any(|o| {
+                let px = o.at.get(x).copied();
+                px.is_some_and(|px| o.unresolved.is_some_and(|u| u < px) && !set(o, px))
+            })
     };
     let inside = |files: &HashSet<PathBuf>, x: &Path| {
         (files.iter()).all(|f| !cluster_files.contains(f) || cl.contains(f) || after(f, x))
@@ -644,7 +675,8 @@ fn macro_isolated<'o>(
     h_cl.iter()
         .filter_map(|x| Some((x, g.scans.get(x)?)))
         .all(|(x, s)| {
-            (s.tested.iter()).all(|m| macros.definers.get(m).is_none_or(|fs| inside(fs, x)))
+            (s.tested.iter())
+                .all(|m| macros.definers.get(m).is_none_or(|fs| inside(fs, x)) && !open(m, x))
                 && (s.defines.iter()).all(|m| macros.testers.get(m).is_none_or(|fs| inside(fs, x)))
         })
 }
@@ -819,7 +851,7 @@ fn agglomerate(
 pub(super) fn select_clusters(
     units: &[Unit],
     indices: &[usize],
-    dirs: &[PathBuf],
+    dirs: &SearchDirs,
     args: &[String],
     scope: &Scope,
     base: &BTreeSet<PathBuf>,
@@ -827,18 +859,12 @@ pub(super) fn select_clusters(
     if indices.len() < MIN_CLUSTER_UNITS {
         return Vec::new();
     }
-    // `search_dirs` lists the `-iquote` folders first
-    let quote = args.iter().filter(|a| a.starts_with("-iquote")).count();
-    let dirs = &Dirs {
-        all: dirs,
-        angled: &dirs[quote.min(dirs.len())..],
-    };
-    let cmd_defs = cmd_macros(args);
+    let cmd_defs = cmd_macros(args, &["-D", "-U"]);
     let g = build_graph(units, indices, dirs, &cmd_defs, scope);
     if g.eligible_tus.len() < MIN_CLUSTER_UNITS {
         return Vec::new();
     }
-    let macros = build_macro_index(&g, &cmd_defs);
+    let macros = build_macro_index(&g, &cmd_defs, cmd_macros(args, &["-D"]));
     let structural: BTreeSet<PathBuf> = g
         .all_headers
         .iter()
@@ -887,7 +913,7 @@ fn root_text(
     g: &GroupGraph,
     units: &[Unit],
     matches: &[usize],
-    dirs: &Dirs,
+    dirs: &SearchDirs,
     scope: &Scope,
 ) -> Option<String> {
     let depended: HashSet<&PathBuf> = isolated
