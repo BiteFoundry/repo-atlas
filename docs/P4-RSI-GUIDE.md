@@ -303,7 +303,7 @@ allow_full_reindex = false
 index_cmd = ["/opt/site/index", "{source_root}", "{cdb_file}", "{atlas_out}", "{report_out}", "{snapshot_id}"]
 ```
 
-`--control-bin`에 npm의 `repo-atlas` 래퍼(JS, Windows의 `.cmd`·`.ps1`)를 주면 플랫폼 패키지의 네이티브 실행 파일을 찾아 고정한다. `LIBCLANG_PATH`가 없거나 비어 있으면 함께 설치된 libclang 패키지를 쓰고 그 경로를 `--resume`에서도 유지한다. 지정한 래퍼의 네이티브 패키지가 없으면 상태를 만들기 전에 실패한다. 끝난 단계를 기록하기 전에 S0가 실패하면 실행 디렉터리의 쓰기 권한을 되돌리므로 `state_root`를 바로 지울 수 있다. S0를 나눠 실행해(§4) 끝난 단계가 있으면 `--resume`에 쓰도록 그 단계의 산출물을 읽기 전용으로 둔다. 이때는 쓰기 권한을 직접 되돌린 뒤 지운다.
+`--control-bin`에 npm의 `repo-atlas` 래퍼(JS, Windows의 `.cmd`·`.ps1`)를 주면 플랫폼 패키지의 네이티브 실행 파일을 찾아 고정한다. `LIBCLANG_PATH`가 없거나 비어 있으면 함께 설치된 libclang 패키지를 쓰고 그 경로를 `--resume`에서도 유지한다. 지정한 래퍼의 네이티브 패키지가 없으면 상태를 만들기 전에 실패한다. 일반 실행이나 최초 `--baseline-only`/`--benchmark-only`의 S0가 실패하면 실행 디렉터리의 쓰기 권한을 되돌리므로 `state_root`를 바로 지울 수 있다. 단계 분할 플래그(`--index-only`/`--build-only`/`--test-only`)나 `--resume`으로 나눠 실행해(§4) 끝난 단계가 있으면 다음 `--resume`에 쓰도록 그 단계의 산출물을 읽기 전용으로 둔다. 이때는 쓰기 권한을 직접 되돌린 뒤 지운다.
 
 사내 등록 함수로 만든 커맨드를 `seed`나 `root`로 쓰려면 분석 루트의 `atlas.toml`에 `[[cpp.command_registrars]]`를 적는다. 규칙은 `docs/BUILD-GUIDE.md` 2.8에 있다.
 

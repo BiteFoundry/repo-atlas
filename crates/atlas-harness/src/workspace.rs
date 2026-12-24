@@ -4150,8 +4150,8 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
             Ok(())
         };
         if let Err(e) = run() {
-            // Finished stages that a resumed run can use stay sealed.
-            if progress.completed_stages.is_empty() {
+            // Partial-stage and resumed runs keep completed stages sealed for the next `--resume`.
+            if (!a.resume && partial.is_none()) || progress.completed_stages.is_empty() {
                 let _ = unseal_tree(&ws.run_dir);
             }
             return Err(e);
