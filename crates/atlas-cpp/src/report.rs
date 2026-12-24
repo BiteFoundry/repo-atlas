@@ -255,6 +255,56 @@ impl Diagnostics {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PchKindStats {
+    pub store_hits: usize,
+    pub compiled: usize,
+    pub compile_failed: usize,
+    pub skipped_low_active: usize,
+    pub compile_wall_ms: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PchGroupStat {
+    pub group_id: String,
+    pub kind: String,
+    pub unit_count: usize,
+    pub consumed_tus: usize,
+    pub build_wall_ms: u64,
+    pub pch_bytes: u64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    pub inefficient: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PchStats {
+    pub groups_total: usize,
+    pub groups_active: usize,
+    pub groups_singleton: usize,
+    pub groups_succeeded: usize,
+    pub groups_failed: usize,
+    pub groups_unused: usize,
+    pub prefix: PchKindStats,
+    pub cluster: PchKindStats,
+    pub chained_cluster: PchKindStats,
+    pub system: PchKindStats,
+    pub units_with_pch: usize,
+    pub units_without_pch: usize,
+    pub retries_failed: usize,
+    pub retries_speculative: usize,
+    pub manifests_invalidated: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fallback_reasons: std::collections::BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<PchGroupStat>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildReport {
@@ -345,6 +395,9 @@ pub struct BuildReport {
     /// what the parse cache did (C3-1); none without a cache
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<cache::Stats>,
+    /// PCH planning, reuse, fallback, and consumer ROI telemetry; none when PCH did not run
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pch: Option<PchStats>,
     /// Operator expressions whose read/write classification remained unresolved in macros (C1).
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub refs_op_unknown: usize,
@@ -413,6 +466,7 @@ impl Default for BuildReport {
             tests_api: Default::default(),
             indirect: Default::default(),
             cache: Default::default(),
+            pch: Default::default(),
             refs_op_unknown: Default::default(),
             timings: Default::default(),
             peak_rss_bytes: Default::default(),

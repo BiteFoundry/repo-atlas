@@ -339,7 +339,7 @@ impl Inputs {
         let mut diagnostics = diagnostics_out.map(create_diagnostics).transpose()?;
         // the heads come in any order: the diagnostics of one wait here for those before it
         let (mut waiting, mut next) = (BTreeMap::new(), 0);
-        let worker_rss = cache::parse_cached_with_plan(
+        let parse_run = cache::parse_cached_with_plan(
             Some(&mut session),
             &scope,
             &plain,
@@ -367,6 +367,7 @@ impl Inputs {
                 }
             }),
         )?;
+        let worker_rss = parse_run.worker_peak_rss;
         if let (Some(out), Some(path)) = (diagnostics, diagnostics_out) {
             out.finish(path)?;
         }
@@ -420,6 +421,7 @@ impl Inputs {
                 store: Some(&store),
                 worker: o.worker,
                 active: None,
+                warm_only: true,
             };
             pch::build_with(&units, &self.scope, &opts, &|_, _| {});
         }
@@ -671,7 +673,7 @@ impl Inputs {
                 out,
             )
         };
-        let (mut gathered, worker_rss, gather_time) = if runs > 1 {
+        let (mut gathered, parse_run, gather_time) = if runs > 1 {
             let new = || {
                 Gather::new(
                     unit_owners.clone(),
@@ -693,6 +695,7 @@ impl Inputs {
                 parse,
             )?
         };
+        let worker_rss = parse_run.worker_peak_rss;
         if let (Some(out), Some(path)) = (gathered.diagnostics.take(), extra.diagnostics_out) {
             out.finish(path)?;
         }

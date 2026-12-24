@@ -481,9 +481,6 @@ fn cpp_extra(
         cache,
         no_git: cpp.no_git,
         no_cmake: cpp.no_cmake,
-        collect_coverage: false,
-        diagnostics_out: None,
-        cmake_build: None,
         snapshot_id: cpp.snapshot_id,
         snapshot_label: cpp.snapshot_label,
         symlinks_keep: cpp.symlinks.map(|s| s == "keep"),
@@ -492,13 +489,11 @@ fn cpp_extra(
         overlay: cpp.overlay,
         clang_resource_dir: cpp.clang_resource_dir,
         no_ir: cpp.no_ir,
-        no_code: false,
         fast_pch: cpp.fast_pch,
         shard,
-        shard_by: atlas_cpp::ShardBy::Mod,
-        pch_warm: false,
         cache_errors: cpp.cache_errors,
         max_rss: cpp.max_rss,
+        ..atlas_cpp::Extra::default()
     }
 }
 
