@@ -821,7 +821,7 @@ pub(crate) fn is_rust(file: &str) -> Option<bool> {
 /// A loop's body is found as in [`branches_and_nesting`]. What runs on every pass is inside too:
 /// a `while` condition, and the single statement after a C `for (…)`. A Rust `for` header runs
 /// once and a C `for (…)` header is left out whole. Growing `v` is left out where `v.reserve(…)`
-/// stands before the loop, in a block around it, and no other `v` was declared since.
+/// stands before the loop, in a block around it, and no other `v` still in scope was declared since.
 pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<LoopHotOp> {
     let Some(rust) = is_rust(file) else {
         return Vec::new();
@@ -838,14 +838,16 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
     let mut state = Loops::default();
     let mut line = base_line;
     let mut out = Vec::new();
-    // What `.reserve(` was called on in the blocks still open, with the brace and loop depths there;
-    // without a loop depth, a name declared anew, which hides those before it.
-    let mut reserved: Vec<(&[u8], u32, Option<u32>)> = Vec::new();
+    let mut reserved: Vec<Reserved> = Vec::new();
     let mut blank = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
         if c == b'.' || is_ident(c) || (c == b'#' && !rust) {
+            // what came after the header's name was in its statement too
+            if let Some(gone) = reserved.iter().position(|r| r.end <= i) {
+                reserved.truncate(gone);
+            }
             let loop_depth = state.hot_op_depth(rust);
             let receiver =
                 || Some(&s[path_start(s, word_start(s, i))?..i]).filter(|r| !r.is_empty());
@@ -855,14 +857,19 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
                 if blank.is_empty() {
                     blank = Code::at(s, 0).collect();
                 }
-                reserved.push((r, state.depth, Some(loop_depth)));
+                reserved.push(Reserved {
+                    name: r,
+                    depth: state.depth,
+                    end: usize::MAX,
+                    outside: Some(loop_depth),
+                });
             }
             let grown = |op| {
                 matches!(op, ".push_back" | ".emplace_back" | ".insert")
                     && receiver().is_some_and(|r| {
-                        let of_r = |&(v, _, outside): &(&[u8], u32, Option<u32>)| match outside {
-                            Some(outside) => (v == r).then_some(Some(outside)),
-                            None => (v == first_name(r)).then_some(None),
+                        let of_r = |v: &Reserved| match v.outside {
+                            Some(outside) => (v.name == r).then_some(Some(outside)),
+                            None => (v.name == first_name(r)).then_some(None),
                         };
                         (reserved.iter().rev().filter_map(of_r))
                             .map_while(|outside| outside)
@@ -889,12 +896,15 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
         if is_ident(c) {
             let start = i;
             let word = state.word(s, &mut i);
-            if reserved.iter().any(|r| first_name(r.0) == word)
-                && let Some(before) = declared_after(&blank, start, i)
+            if reserved.iter().any(|r| first_name(r.name) == word)
+                && let Some(end) = declared_until(&blank, start, i)
             {
-                // one in the header of a loop or an `if` is gone with its body
-                let depth = state.depth + u32::from(before == b'(');
-                reserved.push((word, depth, None));
+                reserved.push(Reserved {
+                    name: word,
+                    depth: state.depth,
+                    end,
+                    outside: None,
+                });
             }
             continue;
         }
@@ -908,11 +918,161 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
         }
         state.punctuation(c);
         if c == b'}' {
-            reserved.retain(|r| r.1 <= state.depth);
+            reserved.retain(|r| r.depth <= state.depth);
         }
         i += 1;
     }
     out
+}
+
+/// What `.reserve(` was called on, or a name declared anew, which hides those before it.
+struct Reserved<'a> {
+    name: &'a [u8],
+    /// The braces around it: it is gone when they close.
+    depth: u32,
+    /// Where it is gone before that: the end of the statement whose header declares it.
+    end: usize,
+    /// The loops around the `reserve`; none for a declaration.
+    outside: Option<u32>,
+}
+
+/// The `(` that the code at `at` stands in, with no block of its own in between.
+fn enclosing_paren(s: &[u8], at: usize) -> Option<usize> {
+    let mut closed = 0u32;
+    for (k, c) in s[..at].iter().enumerate().rev() {
+        match c {
+            b')' | b']' | b'}' => closed += 1,
+            b'(' | b'[' | b'{' if closed > 0 => closed -= 1,
+            b'(' => return Some(k),
+            b'[' | b'{' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where a name declared in the parentheses at `open` goes out of scope: at the end of the control
+/// statement they are the header of, else of the block or statement after them (a parameter, a
+/// macro that loops).
+fn header_scope_end(s: &[u8], open: usize) -> usize {
+    let word_before = |end: usize| {
+        let end = s[..end].trim_ascii_end().len();
+        word_start(s, end)
+    };
+    let mut start = word_before(open);
+    if word_at(s, start, b"constexpr") {
+        start = word_before(start);
+    }
+    if [&b"if"[..], b"for", b"while", b"switch"]
+        .iter()
+        .any(|w| word_at(s, start, w))
+    {
+        return statement_end(s, start);
+    }
+    let mut k = group_end(s, open);
+    while k < s.len() {
+        match s[k] {
+            b'{' => return group_end(s, k),
+            b';' => return k + 1,
+            _ => k += 1,
+        }
+    }
+    k
+}
+
+/// The end (exclusive) of the C/C++ statement at `at` of `s`, code [`blanked`] of literals, with
+/// the statements it controls: `if (a) for (;;) f(); else { g(); }`.
+fn statement_end(s: &[u8], mut at: usize) -> usize {
+    let skip_space = |k: usize| s.len() - s[k..].trim_ascii_start().len();
+    // the `if`s that may still have an `else` and the `do`s before their `while`
+    let mut open: Vec<&[u8]> = Vec::new();
+    loop {
+        at = skip_space(at);
+        let len = s[at..].iter().take_while(|&&c| is_ident(c)).count();
+        let word = &s[at..at + len];
+        if matches!(word, b"if" | b"do") {
+            open.push(word);
+        }
+        match word {
+            b"do" | b"else" | b"try" => {
+                at += len;
+                continue;
+            }
+            b"if" | b"for" | b"while" | b"switch" | b"catch" => {
+                at = skip_space(at + len);
+                if word_at(s, at, b"constexpr") {
+                    at = skip_space(at + b"constexpr".len());
+                }
+                if s.get(at) == Some(&b'(') {
+                    at = group_end(s, at);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        // an attribute or a directive before the statement
+        if s[at..].starts_with(b"[[") {
+            at = group_end(s, at);
+            continue;
+        }
+        if s.get(at) == Some(&b'#') {
+            at = find(s, at, b"\n").unwrap_or(s.len());
+            continue;
+        }
+        at = match s.get(at) {
+            Some(b'{') => group_end(s, at),
+            _ => simple_statement_end(s, at),
+        };
+        loop {
+            let next = skip_space(at);
+            if word_at(s, next, b"catch") {
+                break;
+            }
+            let has_else = word_at(s, next, b"else");
+            match open.pop() {
+                None => return at,
+                Some(b"if") if has_else => break,
+                Some(b"if") => {}
+                // the `while (…);` of a `do`
+                Some(_) => at = simple_statement_end(s, next),
+            }
+        }
+    }
+}
+
+/// Past the first `;` at or after `at` that is in no brackets, or up to the bracket that closes
+/// around it.
+fn simple_statement_end(s: &[u8], mut at: usize) -> usize {
+    while let Some(c) = s.get(at) {
+        match c {
+            b';' => return at + 1,
+            b'(' | b'[' | b'{' => at = group_end(s, at),
+            b')' | b']' | b'}' => return at,
+            _ => at += 1,
+        }
+    }
+    at
+}
+
+/// Past the bracket that closes the one at `open`; the end of `s` when none does.
+fn group_end(s: &[u8], open: usize) -> usize {
+    let close = match s[open] {
+        b'(' => b')',
+        b'[' => b']',
+        _ => b'}',
+    };
+    let mut depth = 0u32;
+    for (k, &c) in s.iter().enumerate().skip(open) {
+        if c == s[open] {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return k + 1;
+            }
+        }
+    }
+    s.len()
 }
 
 /// The variable a receiver starts with: `p` of `p->v`.
@@ -923,8 +1083,9 @@ fn first_name(receiver: &[u8]) -> &[u8] {
 
 /// Whether the name at `start..end` of `s`, code [`blanked`] of literals, is declared there: only a
 /// type stands between it and the start of its statement (`std::vector<int> &v = w;`,
-/// `let mut v = w;`, `for (auto &v : vs)`). Gives the byte before the statement.
-fn declared_after(s: &[u8], start: usize, end: usize) -> Option<u8> {
+/// `let mut v = w;`, `for (auto &v : vs)`). Gives where a name declared in parentheses goes out of
+/// scope (see [`header_scope_end`]), and `usize::MAX` for one that stays as long as its block.
+fn declared_until(s: &[u8], start: usize, end: usize) -> Option<usize> {
     const STATEMENTS: [&[u8]; 14] = [
         b"return",
         b"else",
@@ -966,14 +1127,18 @@ fn declared_after(s: &[u8], start: usize, end: usize) -> Option<u8> {
     };
     let mut words = (head[k..].split(|&c| !is_ident(c))).filter(|w| !w.is_empty());
     let named = words.clone().next().is_some() && !words.any(|w| STATEMENTS.contains(&w));
+    if angles > 0 || !named {
+        return None;
+    }
+    let header = enclosing_paren(s, start);
     let after = s[end..].trim_ascii_start();
     let ends = match after.first()? {
         b'=' => after.get(1) != Some(&b'='),
-        b':' => before == b'(' && after.get(1) != Some(&b':'),
+        b':' => header.is_some() && after.get(1) != Some(&b':'),
         b',' => before != b'(',
         c => matches!(c, b';' | b'(' | b'{'),
     };
-    (angles == 0 && named && ends).then_some(before)
+    ends.then(|| header.map_or(usize::MAX, |open| header_scope_end(s, open)))
 }
 
 /// How many parameters the function's own list holds (see [`list_start`]): `()` and `(void)` hold
@@ -1414,6 +1579,14 @@ mod tests {
             "for (;;) { T v; v.push_back(1); }",
             "for (auto &v : vs) { v.push_back(1); }",
             "for (auto &v : vs) v.push_back(1);",
+            "for (auto v = std::vector<int>{}; check(v);) { v.push_back(1); }",
+            "for (T a = T{}; T v = g(a);) { v.push_back(1); }",
+            "for (auto &v : vs) if (a) { g(v); } else for (;;) v.push_back(1);",
+            "for (auto &v : vs) for (;;) { if (a) g(v); v.push_back(1); }",
+            "if (T v = g(); a) { h(v); } else for (;;) { v.push_back(1); }",
+            // reserved on the inner one, which is gone
+            "for (auto &v : vs) { T v; } { T v; for (auto &v : vs) v.reserve(8); \
+             for (;;) for (;;) v.push_back(1); }",
             "{ T v; { for (;;) { v.push_back(1); } } }",
         ] {
             assert_eq!(grown(body), 1, "{body}");
@@ -1422,6 +1595,12 @@ mod tests {
             // the inner one is gone, or has a reserve of its own
             "{ std::vector<int> v; } for (;;) { v.push_back(1); }",
             "for (auto &v : vs) { g(v); } for (;;) { v.push_back(1); }",
+            "for (auto &v : vs) g(v); for (int i = 0; i < 8; ++i) { v.push_back(i); }",
+            "for (int i = 0; auto &v : vs) g(v); for (;;) { v.push_back(1); }",
+            "for (auto &v : vs) if (a) { g(v); } else h({v}); for (;;) { v.push_back(1); }",
+            "for (auto &v : vs) do g(v); while (a); for (;;) { v.push_back(1); }",
+            "for (auto &v : vs) try { g(v); } catch (E) { h(); } for (;;) { v.push_back(1); }",
+            "if (T v = g(); v.ok()) { h(v); } else { h(v); } for (;;) { v.push_back(1); }",
             "{ std::vector<int> v; v.reserve(8); for (;;) { v.push_back(1); } }",
             // another name, and uses that declare nothing
             "{ std::vector<int> w; for (;;) { v.push_back(1); } }",

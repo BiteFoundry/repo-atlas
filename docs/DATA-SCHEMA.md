@@ -685,9 +685,9 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **파싱 캐시: `repo-atlas-cpp-cache/<N>`**
 
-- `N`과 추출 버전 `EXTRACT_VERSION`(v0.8.0), libclang 버전은 캐시 열쇠의 소금에 들어가므로, 올리면 옛 항목은 맞는 것이 없어 다시 파싱됨. 실행 파일의 내용 해시는 v0.8.0부터 들어가지 않음. 캐시 폴더를 지울 필요는 없고 결과 데이터도 캐시 유무와 상관없이 같음. 남은 옛 항목은 `cache prune`으로 지우며, 그 수는 빌드 보고서의 `cache.obsoleteEntries`(v0.8.0, 0이면 없음)
+- `N`과 추출 버전 `EXTRACT_VERSION`(v0.8.0), libclang 버전과 ABI는 캐시 열쇠의 소금에 들어가므로, 올리면 옛 항목은 맞는 것이 없어 다시 파싱됨. 실행 파일의 내용 해시는 v0.8.0부터 들어가지 않음. 캐시 폴더를 지울 필요는 없고 결과 데이터도 캐시 유무와 상관없이 같음. 남은 옛 항목은 `cache prune`으로 지우며, 그 수는 빌드 보고서의 `cache.obsoleteEntries`(v0.8.0, 0이면 없음)
 - 올리는 때: `N`은 항목의 배치나 직렬화가 바뀔 때와 열쇠에 넣는 것의 뜻이 바뀔 때, `EXTRACT_VERSION`은 같은 입력에서 추출기가 다른 결과를 내게 될 때(추출 규칙 수정), `shard_gather::FORMAT_VERSION`은 `SG01` 파일의 배치가 바뀔 때. 헷갈리면 올림: 안 올려서 생기는 것은 조용히 틀린 데이터이고, 올려서 드는 것은 한 번의 다시 파싱
-- `build --shard K/N`으로 나눠 채우는 러너들은 `N`, `EXTRACT_VERSION`, libclang 버전이 같아야 함(v0.8.0부터 실행 파일이 같을 필요는 없음). 다르면 서로의 항목을 못 씀. 분배는 `mod`(기본, `i % N == K`), `group`(PCH 그룹), `cost`(비용 프로파일 LPT), `block`(비용 프로파일 연속 구간)을 지원하며, `block`과 `--shard-gather-out`으로 `SG01` 부분 병합 파일을 만든 뒤 `--merge-shards`로 합칠 수 있음. 동적 작업 분배는 `--shard-queue <폴더>`(+ 오프라인 복구 `--reclaim-claims`)를 씀
+- `build --shard K/N`으로 나눠 채우는 러너들은 `N`, `EXTRACT_VERSION`, libclang 버전과 ABI가 같아야 함(v0.8.0부터 실행 파일이 같을 필요는 없음). 다르면 서로의 항목을 못 씀. 분배는 `mod`(기본, `i % N == K`), `group`(PCH 그룹), `cost`(비용 프로파일 LPT), `block`(비용 프로파일 연속 구간)을 지원하며, `block`과 `--shard-gather-out`으로 `SG01` 부분 병합 파일을 만든 뒤 `--merge-shards`로 합칠 수 있음. 동적 작업 분배는 `--shard-queue <폴더>`(+ 오프라인 복구 `--reclaim-claims`)를 씀
 - 영구 PCH 저장소는 `build --cache-dir` 경로의 하위 디렉터리가 아니라 형제 디렉터리 `<cache_dir>-pch`(`pch-cache/1`)에 둠(`--no-cache`·`--overlay`에서는 비활성). `--pch-warm`으로 공유 PCH를 먼저 채울 수 있음
 - 대용량 조회 가속 캐시(`ABIN` v1, 매직 `ABIN\x01\x00`, v0.7.0): 검증 통과한 `atlas-data.json`의 무손실 4-섹션(`Header`, `Graph`, `Refs`, `Code`) LZ4 캐시. 사용자 캐시 폴더(`$XDG_CACHE_HOME/repo-atlas/atlas-bin` / `%LOCALAPPDATA%\repo-atlas\atlas-bin`)에 원본 전체 SHA-256·길이·도구 버전·섹션 해시와 함께 보관되며, 원본이 바뀌면 자동 무효화됨. `repo-atlas validate`는 캐시를 거치지 않고 원본을 직접 검사함
 

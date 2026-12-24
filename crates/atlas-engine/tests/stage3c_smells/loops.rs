@@ -446,6 +446,87 @@ fn redundant_call_counts_only_the_calls_of_the_callee() {
     assert_eq!(found(&[2, 3], scoped), Some(json!([2, 3])));
 }
 
+/// Another call of the name on the same line or around the callee's own is not one of the callee.
+#[test]
+fn redundant_call_is_at_the_column_of_its_site_not_around_or_beside_it() {
+    let found = |sites: Value, body: &str| {
+        let code = format!("int caller(int x, Obj &obj) {{\n{body}\nreturn 0; }}");
+        let named = |id: &str, name: &str| {
+            let mut f = declared("int cost(int x)");
+            f["name"] = json!(name);
+            func(id, "src/a.cpp", f)
+        };
+        let functions = vec![
+            body_of("caller", &code),
+            named("app::cost", "cost"),
+            named("app::load", "load"),
+        ];
+        let mut edges = Vec::new();
+        for (id, sites) in sites.as_object().expect("sites by callee") {
+            let mut edge = call("caller", id);
+            edge["sites"] = sites.clone();
+            edges.push(edge);
+        }
+        let items = only(&plain(functions, edges), SmellKind::RedundantCall);
+        (items.iter())
+            .map(|i| {
+                (
+                    i.metrics["callee"].clone(),
+                    i.metrics["discardedLines"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let cost = |sites: Value| json!({"app::cost": sites});
+    let hit = |lines: Value| vec![(json!("app::cost"), lines)];
+
+    let around = "obj.cost(\n app::cost(x)\n);";
+    let beside = "int a = app::cost(x); obj.cost(x);";
+    for (sites, body) in [
+        (json!([{"line": 3, "col": 2}]), around),
+        (json!([{"line": 3}]), around),
+        (json!([{"line": 2, "col": 9}]), beside),
+        // the name's own column, as Rust sites have it
+        (json!([{"line": 2, "col": 14}]), beside),
+        (json!([{"line": 2, "col": 0}]), beside),
+        (json!([{"line": 2}]), beside),
+        // a call written by a macro
+        (
+            json!([{"line": 2, "col": 1}]),
+            "M(obj.cost(x)); obj.cost(x);",
+        ),
+        // which of the two is not told
+        (json!([{"line": 2}]), "app::cost(x); obj.cost(x);"),
+        (json!([{"line": 2}]), "app::cost<int>(x); obj.cost(x);"),
+    ] {
+        assert_eq!(found(cost(sites.clone()), body), [], "{sites} {body}");
+    }
+    for (sites, body) in [
+        (json!([{"line": 2, "col": 1}]), "app::cost(x); obj.cost(x);"),
+        (
+            json!([{"line": 2, "col": 14}]),
+            "obj.cost(x); app::cost(x);",
+        ),
+        (json!([{"line": 2, "col": 6}]), "app::cost(x); obj.cost(x);"),
+        (json!([{"line": 2}]), "app::cost(x);"),
+    ] {
+        assert_eq!(found(cost(sites), body), hit(json!([2])), "{body}");
+    }
+
+    // the code of a method lost its indent, here 4, and the sites did not
+    let indented = |col: u32| {
+        json!({"app::cost": [{"line": 2, "col": col}],
+            "app::load": [{"line": 3, "col": 13}]})
+    };
+    let load = "\nint b = load(x);";
+    assert_eq!(found(indented(13), &format!("{beside}{load}")), []);
+    let first = format!("app::cost(x); obj.cost(x);{load}");
+    assert_eq!(found(indented(5), &first), hit(json!([2])));
+    // nothing else tells the indent: 1 puts the site on the first call, 8 on the second
+    let close = "cost(x+cost(x));";
+    assert_eq!(found(cost(json!([{"line": 2, "col": 9}])), close), []);
+}
+
 fn body_of(id: &str, code: &str) -> Value {
     body(id, "src/a.cpp", 1, code)
 }
