@@ -171,8 +171,22 @@ fn parse(text: &str) -> Vec<MemoryEntry> {
         .collect()
 }
 
+/// Call before the memory is opened: to open a FIFO waits for its other end.
+fn check_regular(path: &Path) -> Result<()> {
+    // what else is wrong with it shows when it is opened
+    if let Ok(meta) = fs::metadata(path) {
+        ensure!(
+            meta.is_file(),
+            "--memory {} is not a regular file",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// The entries of all runs so far, none when there is no file yet.
 pub fn load(path: &Path) -> Result<Vec<MemoryEntry>> {
+    check_regular(path)?;
     let mut file = match File::open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
         file => file.with_context(|| path.display().to_string())?,
@@ -210,6 +224,7 @@ fn open_locked(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    check_regular(path)?;
     let file = File::options()
         .read(true)
         .append(true)
@@ -349,13 +364,14 @@ pub fn check_coverage(memory: &Path, coverage: Option<&Path>) -> Result<()> {
             coverage.display()
         );
     }
+    check_regular(memory)?;
     match File::open(memory) {
-        Ok(file) if file.metadata()?.is_file() => {
+        Ok(file) => {
             file.lock_shared()?;
             reject_sidecar(&file, memory)
         }
         // what else is wrong with it shows when it is read
-        _ => Ok(()),
+        Err(_) => Ok(()),
     }
 }
 
@@ -486,6 +502,33 @@ mod tests {
             held.unlock().unwrap();
         });
         assert_eq!(load(&path).unwrap().len(), 15);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_and_not_waited_for() {
+        let dir = temp("memory-fifo");
+        let path = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let entries = [entry("r", 1, "a", true)];
+            for result in [
+                check_coverage(&path, None),
+                load(&path).map(drop),
+                append(&path, &entries).map(drop),
+                append_new(&path, &entries),
+            ] {
+                tx.send(result.unwrap_err().to_string()).unwrap();
+            }
+        });
+        for _ in 0..4 {
+            let e = rx.recv_timeout(std::time::Duration::from_secs(10));
+            let e = e.expect("waits for the other end of the FIFO");
+            assert!(e.contains("is not a regular file"), "{e}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
