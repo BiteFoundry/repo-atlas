@@ -1931,3 +1931,65 @@ fn dhat_v1_aps_and_root() {
     let err = failed(ingest(&dir, &bad, "auto", None));
     assert!(err.contains("'aps'") && err.contains("'pps'"), "{err}");
 }
+
+#[test]
+fn history_from_git_decodes_quoted_paths_after_the_rename() {
+    let log = r#"COMMIT|Alice|2026-12-01
+1	0	"caf\303\251.cpp"
+2	0	"src/\355\225\234\352\270\200.cpp"
+3	0	old.cpp => "new\303\251.cpp"
+4	0	"old\303\251.cpp" => plain.cpp
+5	0	"{a\303\251.cpp" => "b}\303\251.cpp"
+6	0	src/{a => b}/x.cpp
+"#;
+    let files = history_git(log, &[]);
+    let added: Vec<_> = (files.iter())
+        .map(|(path, (m, _))| (path.as_str(), m.lines_added))
+        .collect();
+    let want = BTreeMap::from([
+        ("café.cpp", 1),
+        ("src/한글.cpp", 2),
+        ("newé.cpp", 3),
+        ("plain.cpp", 4),
+        ("b}é.cpp", 5),
+        ("src/b/x.cpp", 6),
+    ]);
+    assert_eq!(added.into_iter().collect::<BTreeMap<_, _>>(), want);
+}
+
+#[test]
+fn profile_never_overwrites_its_atlas_or_inputs() {
+    let dir = scratch("protect");
+    let data = atlas(&dir);
+    let raw = put(&dir, "raw.folded", "main;Store::get 3\n");
+    let merged = put(
+        &dir,
+        "m.json",
+        &json!({"schema": METRICS_SCHEMA}).to_string(),
+    );
+    let run = |out: &Path, inputs: &[&Path], merge: Option<&Path>| {
+        let mut args = workloads(&dir, inputs);
+        args.out = out.into();
+        args.merge = merge.map(Into::into);
+        run_ingest_profile(args)
+    };
+    // the same file by another spelling
+    let dotted = dir.join("out").join("..").join("raw.folded");
+    for (out, inputs, merge) in [
+        (&raw, vec![raw.as_path()], None),
+        (&dotted, vec![raw.as_path()], None),
+        (&data, vec![raw.as_path()], None),
+        (&data, vec![raw.as_path()], Some(data.as_path())),
+        (&merged, vec![&raw, &merged], Some(merged.as_path())),
+    ] {
+        let before = std::fs::read(out).ok();
+        assert!(failed(run(out, &inputs, merge)).contains("--out"));
+        assert_eq!(std::fs::read(out).ok(), before);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&raw).unwrap(),
+        "main;Store::get 3\n"
+    );
+    done(run(&merged, &[&raw], Some(&merged)));
+    assert!(metrics(&merged).profile.contains_key("app::main"));
+}

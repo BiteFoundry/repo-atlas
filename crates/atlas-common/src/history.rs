@@ -561,10 +561,71 @@ pub fn numstat(text: &str) -> Vec<FileChange> {
             let mut p = l.splitn(3, '\t');
             let (a, d, path) = (p.next()?, p.next()?, p.next()?);
             Some(FileChange {
-                path: path.to_string(),
+                path: unquote_git_path(path).into_owned(),
                 add: a.parse().unwrap_or(0),
                 del: d.parse().unwrap_or(0),
             })
         })
         .collect()
+}
+
+/// A path as Git writes it in C quotes (`core.quotePath`): `"caf\303\251.cpp"` -> `café.cpp`. A
+/// path without the quotes stays as it is.
+pub fn unquote_git_path(raw: &str) -> Cow<'_, str> {
+    let Some(quoted) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = Vec::with_capacity(quoted.len());
+    let mut rest = quoted.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        let (byte, used) = match *tail {
+            _ if byte != b'\\' => (byte, 0),
+            [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', ..] => {
+                ((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0'), 3)
+            }
+            [b'a', ..] => (0x07, 1),
+            [b'b', ..] => (0x08, 1),
+            [b't', ..] => (b'\t', 1),
+            [b'n', ..] => (b'\n', 1),
+            [b'v', ..] => (0x0b, 1),
+            [b'f', ..] => (0x0c, 1),
+            [b'r', ..] => (b'\r', 1),
+            [c @ (b'"' | b'\\'), ..] => (c, 1),
+            _ => (byte, 0),
+        };
+        out.push(byte);
+        rest = &tail[used..];
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unquote_git_path_decodes_octal_utf8_and_escapes() {
+        for (raw, want) in [
+            (r#""caf\303\251.cpp""#, "café.cpp"),
+            (r#""src/\355\225\234\352\270\200.cpp""#, "src/한글.cpp"),
+            (r#""a\tb\nc\rd\"e\\f""#, "a\tb\nc\rd\"e\\f"),
+            // an escaped backslash does not start an octal escape
+            (r#""a\\303""#, r"a\303"),
+            (r#""한\011글""#, "한\t글"),
+            (r"plain\303.cpp", r"plain\303.cpp"),
+            ("\"", "\""),
+            ("", ""),
+        ] {
+            assert_eq!(unquote_git_path(raw), want, "{raw}");
+        }
+        assert!(matches!(unquote_git_path("src/a.rs"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn numstat_unquotes_paths() {
+        let files = numstat("3\t1\t\"caf\\303\\251.cpp\"\n-\t-\tlogo.png\n");
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["café.cpp", "logo.png"]);
+        assert_eq!((files[0].add, files[0].del), (3, 1));
+    }
 }

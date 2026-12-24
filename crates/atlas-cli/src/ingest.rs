@@ -3,8 +3,9 @@
 //! files, and write them as `repo-atlas-coverage/1` / `repo-atlas-metrics/1` files, so that
 //! telemetry stays out of `atlas-data.json`.
 
-use crate::Failure;
+use crate::{Failure, output_guard::same_file};
 use anyhow::{Context, anyhow};
+use atlas_common::history::unquote_git_path;
 use atlas_engine::{
     COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
     METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
@@ -294,6 +295,12 @@ fn need_stacks(path: &Path, root: Option<&str>) -> anyhow::Result<()> {
 
 /// Each input contributes one workload, regardless of its sample or allocation count.
 pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
+    // `--merge` may be written in place, but not when it is an input too.
+    let mut inputs = std::iter::once(&args.atlas).chain(&args.inputs);
+    if let Some(input) = inputs.find(|input| same_file(&args.out, input)) {
+        let (out, input) = (args.out.display(), input.display());
+        return Err(anyhow!("--out {out}이 입력 {input}과 같음").into());
+    }
     let atlas = crate::read_checked(&args.atlas)?;
     let ix = AtlasIndex::build(&atlas);
     let strip = &args.strip_prefix;
@@ -1155,7 +1162,7 @@ fn history_git(text: &str, strip: &[String]) -> Files {
         } else if let Some(when) = line.strip_prefix("Date:") {
             date = when;
         } else if let Some((added, deleted, path)) = numstat(line) {
-            let file = norm_path(&rename_target(path), strip);
+            let file = norm_path(&unquote_git_path(&rename_target(path)), strip);
             let (metric, authors) = files.entry(file).or_default();
             metric.commits += 1;
             metric.lines_added += added;
@@ -1174,9 +1181,12 @@ fn numstat(line: &str) -> Option<(u64, u64, &str)> {
     Some((count(cols.next()?)?, count(cols.next()?)?, cols.next()?))
 }
 
-/// The path a `git log --numstat` rename (`a/{b => c}/d` or `a => b`) ends at.
+/// The path a `git log --numstat` rename (`a/{b => c}/d` or `a => b`) ends at. Git quotes each side
+/// of `a => b` on its own and never shortens quoted paths with braces.
 fn rename_target(path: &str) -> String {
-    if let (Some(open), Some(close)) = (path.find('{'), path.rfind('}'))
+    if !path.starts_with('"')
+        && !path.ends_with('"')
+        && let (Some(open), Some(close)) = (path.find('{'), path.rfind('}'))
         && let Some((_, to)) = path.get(open + 1..close).and_then(|s| s.split_once(" => "))
     {
         return format!("{}{to}{}", &path[..open], &path[close + 1..]).replace("//", "/");

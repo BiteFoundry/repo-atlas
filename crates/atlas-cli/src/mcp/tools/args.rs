@@ -28,6 +28,10 @@ pub(super) fn required<'v>(args: &'v Args, key: &str) -> Result<&'v str, ToolCal
 pub(super) fn count(args: &Args, key: &str, default: usize) -> Result<usize, ToolCallResult> {
     match args.get(key) {
         None => Ok(default),
+        // an empty page would answer hasMore with the same nextOffset forever
+        Some(v) if key == "limit" && v.as_u64() == Some(0) => {
+            Err(invalid(format!("`{key}` must be at least 1")))
+        }
         Some(v) => v
             .as_u64()
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX))

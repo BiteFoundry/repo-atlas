@@ -4,6 +4,7 @@ use super::impact::IMPACT_SECTIONS;
 use super::metrics::{HOTSPOT_SORTS, REF_ACCESS, REF_KINDS};
 
 fn graph_tools(count: &Value) -> [Value; 6] {
+    let limit = json!({"type": "integer", "minimum": 1});
     [
         json!({
             "name": "atlas_search",
@@ -28,7 +29,7 @@ fn graph_tools(count: &Value) -> [Value; 6] {
                     "file_prefix": {"type": "string"},
                     "compact": {"type": "boolean"},
                     "offset": count,
-                    "limit": count,
+                    "limit": limit,
                 },
             },
         }),
@@ -68,7 +69,7 @@ fn graph_tools(count: &Value) -> [Value; 6] {
                     "renames": {"type": "object", "additionalProperties": {"type": "string"}},
                     "expect": {"type": "string", "enum": ["refactor"]},
                     "offset": count,
-                    "limit": count,
+                    "limit": limit,
                 },
             },
         }),
@@ -80,7 +81,7 @@ fn graph_tools(count: &Value) -> [Value; 6] {
                 "properties": {
                     "section": {"type": "string", "enum": ["summary", "unresolved"]},
                     "offset": count,
-                    "limit": count,
+                    "limit": limit,
                 },
             },
         }),
@@ -88,6 +89,7 @@ fn graph_tools(count: &Value) -> [Value; 6] {
 }
 
 fn analysis_tools(count: &Value) -> [Value; 5] {
+    let limit = json!({"type": "integer", "minimum": 1});
     let weight = json!({"type": "number", "minimum": 0});
     [
         json!({
@@ -102,7 +104,7 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
                     "direct_only": {"type": "boolean"},
                     "section": {"type": "string", "enum": IMPACT_SECTIONS, "default": "summary"},
                     "offset": count,
-                    "limit": count,
+                    "limit": limit,
                 },
                 "required": ["target", "change"],
             },
@@ -112,7 +114,7 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
             "description": "The tests that reach one function: statically, from the tests' entry functions over the call graph, and from a coverage sidecar when one is loaded (hasCoverageSidecar). Each test has its source (static, coverage or static+coverage); counts has total, static and coverage; tests are paged by offset/limit. A pure virtual or declared-only method expands to its overriders, as in atlas_impact. target as in atlas_trace.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"target": {"type": "string"}, "offset": count, "limit": count},
+                "properties": {"target": {"type": "string"}, "offset": count, "limit": limit},
                 "required": ["target"],
             },
         }),
@@ -135,7 +137,7 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
                         "additionalProperties": false,
                     },
                     "offset": count,
-                    "limit": count,
+                    "limit": limit,
                 },
             },
         }),
@@ -150,7 +152,7 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
                     "access": {"type": "string", "enum": REF_ACCESS},
                     "file_prefix": {"type": "string"},
                     "offset": count,
-                    "limit": count,
+                    "limit": limit,
                 },
                 "required": ["target"],
             },
@@ -165,7 +167,7 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
                     "scope_prefix": {"type": "string"},
                     "crate": {"type": "string"},
                     "offset": count,
-                    "limit": count,
+                    "limit": limit,
                 },
             },
         }),

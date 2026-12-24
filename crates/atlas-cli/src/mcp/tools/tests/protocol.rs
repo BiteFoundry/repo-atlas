@@ -88,6 +88,48 @@ fn search_follows_the_strata_golden_order() {
 }
 
 #[test]
+fn limit_starts_at_one_and_offset_at_zero() {
+    let atlas = small(&["app::a"], json!([]), &[]);
+    with_view(&atlas, |view| {
+        let call = |name: &str, args| dispatch(&Session::default(), &atlas, view, None, name, args);
+        let mut paged = 0;
+        for tool in definitions(ProtocolVersion::V2025_03_26)
+            .as_array()
+            .unwrap()
+        {
+            let props = &tool["inputSchema"]["properties"];
+            if props["limit"].is_null() {
+                continue;
+            }
+            paged += 1;
+            assert_eq!(
+                (&props["limit"]["minimum"], &props["offset"]["minimum"]),
+                (&json!(1), &json!(0))
+            );
+            let mut args = json!({"limit": 0});
+            for key in ["target", "change"] {
+                if !props[key].is_null() {
+                    args[key] = if key == "target" { "app::a" } else { "body" }.into();
+                }
+            }
+            if !props["basePath"].is_null() {
+                args["basePath"] = "x".into();
+            }
+            let name = tool["name"].as_str().unwrap();
+            assert_eq!(
+                call(name, args),
+                ToolCallResult::InvalidParams("`limit` must be at least 1".into()),
+                "{name}"
+            );
+        }
+        assert_eq!(paged, 8);
+        let args = json!({"target": "app::a", "limit": 1, "offset": 0});
+        assert_eq!(ok(call("atlas_trace", args))["inbound"]["limit"], 1);
+        ok(call("atlas_hotspots", json!({"min_lines": 0, "limit": 1})));
+    });
+}
+
+#[test]
 fn bad_arguments_are_invalid_params() {
     let atlas = small(&["app::a"], json!([]), &[]);
     with_view(&atlas, |view| {
