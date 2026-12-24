@@ -1185,6 +1185,22 @@ fn search_folders_come_in_the_order_clang_reads_them() {
         (name == "CPATH").then(|| "envinc".into())
     });
     assert_eq!(split.all, [root.join("inc"), proc_cwd.join("envinc")]);
+    // Nested system header under Windows SDK (`.../Include/10.0.22621.0/ucrt/sys/stat.h`)
+    // is watched in both the computed-includer dir and explicit search dirs.
+    let sdk_hdr = root.join("sdk/Include/10.0.22621.0/ucrt/sys/stat.h");
+    let early = root.join("early");
+    let inc = root.join("inc");
+    let computed = BTreeSet::from([inc.as_path()]);
+    let search = search_dirs_in(
+        &["-Iearly".into(), "-Iinc".into()],
+        &root,
+        &root,
+        false,
+        |_| None,
+    );
+    let watched = search.shadows_for_computed([sdk_hdr.as_path()], &computed, &Scope::default());
+    assert!(watched.contains(&inc.join("sys/stat.h")), "{watched:?}");
+    assert!(watched.contains(&early.join("sys/stat.h")), "{watched:?}");
     fs::remove_dir_all(root).unwrap();
 }
 

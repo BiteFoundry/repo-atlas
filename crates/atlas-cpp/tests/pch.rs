@@ -1251,12 +1251,13 @@ fn macro_quoted_include_shadow_invalidates_tu_and_pch_caches() {
         };
         build_flat(
             &sys_dir,
-            (&["a.cc", "b.cc"], &["-Iinc"]),
+            (&["a.cc", "b.cc"], &["-Iearly", "-Iinc"]),
             &Config::default(),
             &extra,
         )
     };
-    for cache in ["units", "pchs"] {
+    fs::create_dir(sys_dir.join("early")).unwrap();
+    for cache in ["units", "pchs", "early-units", "early-pchs"] {
         let cold = build_sys(cache);
         assert!(
             !cold
@@ -1268,6 +1269,24 @@ fn macro_quoted_include_shadow_invalidates_tu_and_pch_caches() {
         );
         assert_eq!(hits(&build_sys(cache)), 2);
     }
+    // Adding `early/iso646.h` (before `inc` in `-I` search order) must also invalidate both.
+    fs::write(
+        sys_dir.join("early/iso646.h"),
+        "#pragma once\ninline void shadowed_iso646() {}\n",
+    )
+    .unwrap();
+    let early_units = build_sys("early-units");
+    assert_eq!(hits(&early_units), 0);
+    assert!(
+        early_units
+            .atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.name == "shadowed_iso646")
+    );
+    fs::remove_file(sys_dir.join("early/iso646.h")).unwrap();
+    // Adding `inc/iso646.h` beside the includer must invalidate both TU and persistent PCH caches.
     fs::write(
         sys_dir.join("inc/iso646.h"),
         "#pragma once\ninline void shadowed_iso646() {}\n",
