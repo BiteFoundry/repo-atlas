@@ -80,6 +80,15 @@ use targets::Targets;
 
 pub use build::{estimate_cpp, selected_compile_units};
 pub use cache::{EXTRACT_VERSION, PruneOptions, PruneReport, prune_cache};
+pub use cache_ops::{
+    CacheInspectReport, CacheOverview, CacheStatsReport, CacheVerifyReport, CorruptEntry,
+    EntriesStats, KindStats, ManifestCounts, MetaStats, MissSample, PchStoreStats, SaltStats,
+    cache_stats, inspect_cache, verify_cache,
+};
+pub use cdb::{
+    AuditIssue, AuditOptions, AuditReport, IssueClass, IssueSample, SemanticOptions,
+    SemanticReport, audit_with,
+};
 pub use cost::EstimateReport;
 pub use worker::worker_lines;
 

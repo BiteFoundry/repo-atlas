@@ -337,11 +337,6 @@ fn last_phase_ended(timings: &[PhaseTiming], progress: Option<&ProgressSink>) {
     }
 }
 
-// Builds parse with a progress sink; the parse without one is left to the tests in cache.rs.
-const _: () = {
-    let _ = cache::parse_cached_with_plan;
-};
-
 /// One load of libclang for what the units need of it.
 fn probe(scope: &mut Scope, units: &[(String, Unit)]) -> anyhow::Result<LibclangInfo> {
     let sample = (scope.vfs_overlay.is_some()).then(|| {
