@@ -21,19 +21,20 @@ use impact::{impact, tests_for};
 use metrics::{hotspots, refs_tool, smells_tool};
 use page::*;
 use report::coverage;
-pub(crate) use trace::resolve;
+pub(crate) use trace::{NameIndex, resolve};
 use trace::{path_tool, search, symbol, trace};
 
 use super::{ActiveSlot, ProtocolVersion, Session, ToolCallResult};
 use atlas_engine::{
     ChangeKind, GraphDiffOptions, HotspotOptions, HotspotSort, HotspotWeights, ImpactCaller,
     ImpactOptions, RefAccessFilter, RefsOptions, SmellKind, SmellOptions, View, build_refs_index,
-    extract_signature, graph_diff,
+    compare_graphs, extract_signature,
 };
-use atlas_model::Atlas;
+use atlas_model::fx::FxHashMap;
 use atlas_model::schema::{Edge, EdgeKind, Function, OverrideRef, RefKind};
+use atlas_model::{Atlas, CallGraph};
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 

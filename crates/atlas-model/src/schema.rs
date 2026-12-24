@@ -100,7 +100,11 @@ impl Atlas {
     fn read(text: &str, graph_only: bool) -> Result<Self, LoadError> {
         let _guard = Reading {
             text_len: text.len(),
-            graph_only,
+            options: ReadOptions {
+                skip_refs: false,
+                skip_code: graph_only,
+                skip_tests: graph_only,
+            },
         }
         .enter();
         // This is faster than serde_json, which reads what it refuses. The engine in the page does
@@ -114,18 +118,28 @@ impl Atlas {
     }
 
     /// The atlas whose `len` bytes of text are in `input`, which are read piece by piece and never
-    /// in memory together. With `skip_refs`, `refs` is absent: it is passed over as JSON of any
-    /// kind. `None` when the text is not a plain atlas: [`Self::from_json`] may still read it as
-    /// one, or says what is wrong.
+    /// in memory together. With `skip_refs`, `refs` is absent. `None` when the text is not a
+    /// plain atlas: [`Self::from_json`] may still read it as one, or says what is wrong.
     pub fn from_reader(input: &mut dyn std::io::Read, len: usize, skip_refs: bool) -> Option<Self> {
+        let options = ReadOptions {
+            skip_refs,
+            ..ReadOptions::default()
+        };
+        Self::from_reader_opts(input, len, options)
+    }
+
+    /// [`Self::from_reader`] without what `options` name.
+    pub fn from_reader_opts(
+        input: &mut dyn std::io::Read,
+        len: usize,
+        options: ReadOptions,
+    ) -> Option<Self> {
         let _guard = Reading {
             text_len: len,
-            graph_only: false,
+            options,
         }
         .enter();
-        let before = SKIP_REFS.replace(skip_refs);
         let atlas = Reader::new(input).read::<Self>();
-        SKIP_REFS.set(before);
         atlas.ok().filter(|atlas| atlas.schema == crate::SCHEMA)
     }
 
@@ -148,21 +162,33 @@ impl Atlas {
     }
 }
 
+/// What a read leaves out. It is still checked as the records it would have become, so the same
+/// texts are refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// `refs` is absent
+    pub skip_refs: bool,
+    /// every `code` is empty
+    pub skip_code: bool,
+    /// `tests` is absent, in the atlas, its base and the deltas of its commits
+    pub skip_tests: bool,
+}
+
 /// What [`Atlas::read`] tells the field readers below, which serde calls with the field alone.
 /// Records read any other way find no text length and keep every field.
 #[derive(Clone, Copy)]
 pub(crate) struct Reading {
     pub text_len: usize,
-    /// see [`Atlas::graph_from_json`]
-    pub graph_only: bool,
+    pub options: ReadOptions,
 }
 
 thread_local! {
     static READING: Cell<Reading> = const {
-        Cell::new(Reading { text_len: 0, graph_only: false })
+        Cell::new(Reading {
+            text_len: 0,
+            options: ReadOptions { skip_refs: false, skip_code: false, skip_tests: false },
+        })
     };
-    /// see [`Atlas::from_reader`]
-    static SKIP_REFS: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Reading {
@@ -308,7 +334,7 @@ where
 }
 
 fn read_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
-    if READING.get().graph_only {
+    if READING.get().options.skip_code {
         SkipStr::deserialize(de)?;
         return Ok(String::new());
     }
@@ -316,16 +342,27 @@ fn read_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error
 }
 
 fn read_refs<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RefIndex>, D::Error> {
-    if SKIP_REFS.get() {
-        serde::de::IgnoredAny::deserialize(de)?;
+    if READING.get().options.skip_refs {
+        Option::<SkipRefIndex>::deserialize(de)?;
         return Ok(None);
     }
     Option::deserialize(de)
 }
 
 fn read_tests<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<Test>>, D::Error> {
-    if READING.get().graph_only {
+    if READING.get().options.skip_tests {
         Option::<SkipList<SkipTest>>::deserialize(de)?;
+        return Ok(None);
+    }
+    Option::deserialize(de)
+}
+
+fn read_test_delta<'de, D>(de: D) -> Result<Option<TestDelta>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if READING.get().options.skip_tests {
+        Option::<SkipTestDelta>::deserialize(de)?;
         return Ok(None);
     }
     Option::deserialize(de)
@@ -384,6 +421,33 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for SkipList<T> {
 
         de.deserialize_seq(Visitor(PhantomData))
     }
+}
+
+/// A list that is absent or has items read as `T`, none of them kept.
+fn skip_items<'de, D, T>(de: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    SkipList::<T>::deserialize(de).map(drop)
+}
+
+/// [`RefIndex::by_fn`], not kept.
+fn skip_uses<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(), D::Error> {
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while map.next_entry::<SkipStr, SkipList<SkipRefUse>>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    de.deserialize_map(Visitor)
 }
 
 macro_rules! record {
@@ -614,6 +678,42 @@ record!(
         pub by_fn: std::collections::BTreeMap<String, Vec<RefUse>>,
     }
 );
+
+/// The fields of a [`RefIndex`], as a read that leaves it out checks them. This and the two below
+/// must agree with the records: a test compares what they take.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SkipRefIndex {
+    #[serde(default, deserialize_with = "skip_items::<_, SkipRefSymbol>")]
+    symbols: (),
+    #[serde(default, deserialize_with = "skip_uses")]
+    by_fn: (),
+}
+
+/// The fields of a [`RefSymbol`].
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkipRefSymbol {
+    symbol: SkipStr,
+    name: SkipStr,
+    kind: RefKind,
+    file: SkipStr,
+    line: u32,
+}
+
+/// The fields of a [`RefUse`].
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkipRefUse {
+    sym: u32,
+    #[serde(default)]
+    access: u8,
+    #[serde(default, deserialize_with = "skip_items::<_, u32>")]
+    lines: (),
+}
 
 record!(Crate { pub id: String, pub name: String });
 
@@ -934,7 +1034,11 @@ record!(Delta {
     pub edges: Option<EdgeDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<CommandDelta>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_test_delta",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tests: Option<TestDelta>,
 });
 
@@ -1078,6 +1182,16 @@ struct SkipTestDep {
 struct SkipTestEntryCtx {
     entry: SkipStr,
     ctx: SkipList<SkipStr>,
+}
+
+/// The fields of a [`TestDelta`].
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkipTestDelta {
+    added: Option<SkipList<SkipTest>>,
+    modified: Option<SkipList<SkipTest>>,
+    removed: Option<SkipList<SkipStr>>,
 }
 
 impl Test {
@@ -1230,5 +1344,102 @@ mod tests {
         }
         assert!(read(&text.replacen(crate::SCHEMA, "other/1", 1), true).is_none());
         assert!(read(&text[..text.len() / 2], true).is_none());
+    }
+
+    /// Each option leaves out its own part and refuses what the whole read does, and the next read
+    /// on the thread has everything again.
+    #[test]
+    fn what_is_left_out_is_checked_as_its_records() {
+        let text = include_str!("../../../fixtures/strata/atlas-data.json");
+        let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+        v["refs"] = serde_json::json!({
+            "symbols": [{"symbol": "s", "name": "s", "kind": "global", "file": "a.c", "line": 3}],
+            "byFn": {"f": [{"sym": 0, "access": 3, "lines": [4, 9]}]},
+        });
+        let test = v["tests"][0].clone();
+        v["commits"][0]["delta"]["tests"] =
+            serde_json::json!({"added": [test], "modified": [test], "removed": ["t"]});
+        let read = |v: &serde_json::Value, options| {
+            let text = v.to_string();
+            Atlas::from_reader_opts(&mut text.as_bytes(), text.len(), options)
+        };
+        let none = ReadOptions::default();
+        let refs = ReadOptions {
+            skip_refs: true,
+            ..none
+        };
+        let code = ReadOptions {
+            skip_code: true,
+            ..none
+        };
+        let tests = ReadOptions {
+            skip_tests: true,
+            ..none
+        };
+
+        let whole = read(&v, none).unwrap();
+        let mut want = whole.clone();
+        want.refs = None;
+        assert!(read(&v, refs).unwrap() == want);
+        let mut want = whole.clone();
+        want.tests = None;
+        want.commits.as_mut().unwrap()[0]
+            .delta
+            .as_mut()
+            .unwrap()
+            .tests = None;
+        assert!(read(&v, tests).unwrap() == want);
+        let got = read(&v, code).unwrap();
+        assert!(got.base.functions.iter().all(|f| f.code.is_empty()));
+        assert!(got.refs == whole.refs && got.tests == whole.tests);
+
+        let mut refused = 0;
+        for (at, options) in [
+            ("/refs", refs),
+            ("/refs/symbols/0", refs),
+            ("/refs/byFn", refs),
+            ("/refs/byFn/f/0", refs),
+            ("/commits/0/delta/tests", tests),
+            ("/commits/0/delta/tests/added/0", tests),
+        ] {
+            let record = v.pointer(at).unwrap().as_object().unwrap().clone();
+            for key in record.keys() {
+                let mut variants = vec![record.clone(), record.clone()];
+                variants[0].shift_remove(key);
+                let moved = variants[1].shift_remove(key).unwrap();
+                variants[1].insert(format!("{key}2"), moved);
+                for bad in [
+                    "null",
+                    "7",
+                    "300",
+                    "true",
+                    "\"x\"",
+                    "[]",
+                    "[7]",
+                    "[\"x\"]",
+                    "{}",
+                    "[{}]",
+                    "[{\"sym\": \"bad\"}]",
+                ] {
+                    let mut other = record.clone();
+                    other[key] = serde_json::from_str(bad).unwrap();
+                    variants.push(other);
+                }
+                for record in variants {
+                    let mut w = v.clone();
+                    *w.pointer_mut(at).unwrap() = record.into();
+                    let whole = read(&w, none).is_some();
+                    assert_eq!(read(&w, options).is_some(), whole, "{at} {key}: {w}");
+                    if options.skip_refs {
+                        let text = w.to_string();
+                        let graph = crate::CallGraph::read(&mut text.as_bytes(), text.len());
+                        assert_eq!(graph.is_some(), whole, "{at} {key}");
+                    }
+                    refused += usize::from(!whole);
+                }
+            }
+        }
+        assert!(refused > 100, "{refused}");
+        assert!(read(&v, none).unwrap() == whole);
     }
 }

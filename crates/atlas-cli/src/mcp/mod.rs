@@ -1,7 +1,7 @@
 //! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot, or over several named
 //! ones (`--data NAME=PATH`, picked per call by `snapshot`; the first is the default) (`atlas_search`,
 //! `atlas_trace`, `atlas_path`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`,
-//! `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, `atlas_smells`) with mtime+len hot reload, an optional
+//! `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, `atlas_smells`) with hot reload by mtime, length and content, an optional
 //! personal-workspace delta (`--delta`) applied over it in memory, and optional coverage (`--coverage`) and metrics
 //! (`--metrics`) sidecars, read again whenever their files change, and with `--repo` each answered
 //! function's file checked against the hash the atlas recorded for it.
@@ -15,7 +15,8 @@ use atlas_engine::{
     AtlasDelta, CoverageSidecar, DELTA_SCHEMA, DeltaApplyOutcome, Engine, MetricsSidecar,
     RefsIndex, StaticMetricsIndex, View, apply_delta,
 };
-use atlas_model::{Atlas, validate};
+use atlas_model::Atlas;
+use atlas_model::binary::{ReadSections, content_hash};
 use serde_json::json;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -70,6 +71,8 @@ pub(crate) struct Session<'a> {
     pub(crate) loaded_at: Option<u64>,
     /// the view without inferred edges, made by the first `direct_only` command path
     pub(crate) direct: OnceCell<View<'a>>,
+    /// the functions by what a target may call them, made by the first target that is no id
+    pub(crate) names: OnceCell<tools::NameIndex<'a>>,
     /// the last `atlas_graph_diff`: its key (the files' stamps and the options) and its result
     pub(crate) diff: RefCell<Option<(String, serde_json::Value)>>,
     /// `snapshot.overlay` of every answer: what `--delta` did, when its file exists
@@ -207,15 +210,25 @@ fn repo_root(dir: &Path) -> anyhow::Result<PathBuf> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     modified: Option<SystemTime>,
-    pub(crate) len: u64,
+    len: u64,
+    /// of the content: a file can be replaced by one as long and as old. None for a pipe, which can
+    /// be read only once.
+    sha256: Option<[u8; 32]>,
 }
 
 pub(crate) fn file_stamp(path: &Path) -> anyhow::Result<FileStamp> {
-    let meta =
-        std::fs::metadata(path).with_context(|| format!("{} 상태 확인 실패", path.display()))?;
+    let unread = || format!("{} 상태 확인 실패", path.display());
+    let mut meta = std::fs::metadata(path).with_context(unread)?;
+    let mut sha256 = None;
+    if meta.is_file() {
+        let mut file = std::fs::File::open(path).with_context(unread)?;
+        meta = file.metadata().with_context(unread)?;
+        sha256 = Some(content_hash(&mut file).with_context(unread)?.0);
+    }
     Ok(FileStamp {
         modified: meta.modified().ok(),
         len: meta.len(),
+        sha256,
     })
 }
 
@@ -247,19 +260,9 @@ fn load_initial(path: &Path) -> Result<(Atlas, FileStamp), Failure> {
     Ok((crate::read_checked(path)?, stamp))
 }
 
-fn load_reload(path: &Path) -> anyhow::Result<(Atlas, FileStamp)> {
-    let stamp = file_stamp(path)?;
-    let data = crate::read_json(path)?;
-    let report = validate(&data);
-    if !report.ok() {
-        let first = report
-            .errors
-            .first()
-            .map(|e| format!("{}: {}", e.code, e.message))
-            .unwrap_or_default();
-        bail!("데이터 오류 {}건 ({first})", report.errors.len());
-    }
-    Ok((Atlas::from_value(data).context("데이터 읽기")?, stamp))
+fn load_reload(path: &Path) -> anyhow::Result<Atlas> {
+    crate::load_validated_result(path, ReadSections::ALL, true)?
+        .map_err(|report| crate::data_error(&report))
 }
 
 /// The stamp of the file at `path`, None without a path or while the file does not exist.
@@ -311,18 +314,20 @@ struct Reload {
 }
 
 /// None while neither file changed since `loaded`. An error leaves `loaded` as it is.
-/// When `force` is true (after a prior reload error), re-reads even if `(mtime, len)` matches
-/// the pre-error stamp so a same-size replacement within the same coarse mtime tick is not missed.
+/// When `force` is true (after a prior reload error), re-reads even if the stamp is the one from
+/// before the error.
 fn reload(
     path: &Path,
     delta_path: Option<&Path>,
     loaded: &LoadedAtlas,
     force: bool,
 ) -> anyhow::Result<Option<Reload>> {
-    let base = if !force && file_stamp(path)? == loaded.stamp {
+    let stamp = file_stamp(path)?;
+    let base = if !force && stamp == loaded.stamp {
         None
     } else {
-        Some(load_reload(path).context(path.display().to_string())?)
+        let base = load_reload(path).with_context(|| path.display().to_string())?;
+        Some((base, stamp))
     };
     if !force && base.is_none() && existing_stamp(delta_path)? == loaded.delta.stamp {
         return Ok(None);
@@ -471,5 +476,76 @@ pub(crate) fn run(
                 ctx.pending = Some(pending);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    /// Writes `text` at `path` with the time the file there has.
+    fn replace(path: &Path, text: &str) {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::write(path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn a_file_as_long_and_as_old_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("atlas-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, delta) = (dir.join("a.json"), dir.join("delta.json"));
+        // compact, as `build` could have written it
+        let atlas = Atlas::from_json(include_str!(
+            "../../../../fixtures/extract-svc/atlas-data.json"
+        ))
+        .unwrap();
+        let text = serde_json::to_string(&atlas).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let Ok((base, stamp)) = load_initial(&path) else {
+            panic!("the example data")
+        };
+        let mut loaded = LoadedAtlas {
+            base,
+            stamp,
+            delta: Delta::default(),
+        };
+        let run = |loaded: &LoadedAtlas, force| reload(&path, Some(&delta), loaded, force);
+        assert!(run(&loaded, false).unwrap().is_none());
+
+        let name = format!("\"name\":\"{}\"", atlas.repo.name);
+        let renamed = name.to_uppercase().replace("NAME", "name");
+        assert_ne!(name, renamed);
+        replace(&path, &text.replacen(&name, &renamed, 1));
+        let (base, stamp) = run(&loaded, false).unwrap().unwrap().base.unwrap();
+        assert_eq!(base.repo.name, atlas.repo.name.to_uppercase());
+        (loaded.base, loaded.stamp) = (base, stamp);
+
+        // errors name the file and what is wrong, and leave what was loaded
+        replace(&path, &text.replacen("repo-atlas/1", "repo-atlas/9", 1));
+        let err = format!("{:#}", run(&loaded, false).err().unwrap());
+        assert!(
+            err.contains("a.json") && err.contains("데이터 오류 "),
+            "{err}"
+        );
+        replace(&path, &text.replacen(&name, &renamed, 1));
+        assert!(run(&loaded, true).unwrap().unwrap().base.is_some());
+
+        // the delta alone: over the base that is loaded
+        let functions = loaded.base.base.functions.len();
+        let given = json!({"schema": DELTA_SCHEMA, "label": "one",
+            "base": {"functions": functions, "edges": loaded.base.base.edges.len()}});
+        std::fs::write(&delta, given.to_string()).unwrap();
+        let next = run(&loaded, false).unwrap().unwrap();
+        assert!(next.base.is_none());
+        assert_eq!(next.delta.overlay.as_ref().unwrap()["label"], "one");
+        loaded.delta = next.delta;
+        replace(&delta, &given.to_string().replace("one", "two"));
+        let next = run(&loaded, false).unwrap().unwrap();
+        assert_eq!(next.delta.overlay.unwrap()["label"], "two");
+
+        std::fs::remove_file(atlas_model::binary::cache_path(&path).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

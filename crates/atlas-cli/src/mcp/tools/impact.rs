@@ -1,25 +1,25 @@
 use super::*;
 
-use super::trace::overriders;
+use super::trace::names;
 
 /// What `target` names for `atlas_impact` and `atlas_tests_for`: the function ids to analyse, the
 /// `target` block of the answer, and the function when it is one. A pure virtual or declared-only
 /// method has no record of its own and stands for its overriders. An ambiguous name is a tool
 /// error, and a target nothing names answers `not_in_index`.
 fn targets<'a>(
-    s: &Session<'_>,
+    s: &Session<'a>,
     atlas: &Atlas,
     view: &View<'a>,
     target: &str,
 ) -> Result<(Vec<String>, Value, Option<&'a Function>), ToolCallResult> {
-    if let Some((id, f)) = resolve(view, target).map_err(ToolCallResult::ToolError)? {
+    if let Some((id, f)) = resolve(&s.names, view, target).map_err(ToolCallResult::ToolError)? {
         let mut t = function(f);
         if f.partial == Some(true) {
             t["partial"] = json!(true);
         }
         return Ok((vec![id.into()], t, Some(f)));
     }
-    let by = overriders(view, |o| o.symbol == target || o.name == target).1;
+    let by = names(&s.names, view).overriders(target, false).1;
     if by.is_empty() {
         return Err(ToolCallResult::Ok(not_found(s, atlas, target)));
     }
@@ -50,7 +50,7 @@ pub(super) fn caller(c: &ImpactCaller, depth: bool) -> Value {
     v
 }
 
-pub(super) fn impact(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+pub(super) fn impact<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, args: &Args) -> Out {
     let target = required(args, "target")?;
     let change = required(args, "change")?;
     let change = ChangeKind::parse(change).ok_or_else(|| {
@@ -113,7 +113,7 @@ pub(super) fn impact(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Arg
     })
 }
 
-pub(super) fn tests_for(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+pub(super) fn tests_for<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, args: &Args) -> Out {
     let target = required(args, "target")?;
     let offset = count(args, "offset", 0)?;
     let limit = count(args, "limit", 100)?;
