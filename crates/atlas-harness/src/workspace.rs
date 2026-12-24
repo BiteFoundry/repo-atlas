@@ -2540,7 +2540,7 @@ impl FsWorkspace {
             ),
         ]);
         let mut validator = |key: String, stage: Stage, cmd: &CmdSpec| -> Result<()> {
-            hashes.insert(key, self.program_digest(stage, cmd, &v)?);
+            hashes.insert(key, self.validator_digest(stage, cmd, &v)?);
             Ok(())
         };
         validator(
@@ -2664,7 +2664,28 @@ impl FsWorkspace {
         };
         Ok(Some([digest(cdb)?, cdb_remap::mapped_digest(cfg, &paths)?]))
     }
-    /// The digest of the program that a stage command runs. A bare name is looked up on PATH only.
+    /// The digest of the program of a validator, found as v0.7.0 does so that its fingerprints hold:
+    /// a file in the command's folder, for a bare name too, and then on PATH.
+    fn validator_digest(&self, stage: Stage, cmd: &CmdSpec, v: &Vars) -> Result<String> {
+        let inv = invoke(self, stage, cmd, v)?;
+        let exe = Path::new(inv.argv.first().context("empty validator")?);
+        let local = inv.cwd.join(exe);
+        let file = if local.is_file() {
+            Some(local)
+        } else if let Some(path) = self.config.execution.env.get("PATH") {
+            let mut files = std::env::split_paths(path).map(|d| d.join(exe));
+            files.find(|p| p.is_file())
+        } else if exe.is_file() {
+            Some(exe.into())
+        } else {
+            let suffixed = format!("{}{}", exe.display(), std::env::consts::EXE_SUFFIX);
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .flat_map(|d| [d.join(exe), d.join(&suffixed)])
+                .find(|p| p.is_file())
+        };
+        digest(&file.with_context(|| format!("validator not found {}", exe.display()))?)
+    }
+    /// The digest of the program that `index_cmd` runs. A bare name is looked up on PATH only.
     fn program_digest(&self, stage: Stage, cmd: &CmdSpec, v: &Vars) -> Result<String> {
         let inv = invoke(self, stage, cmd, v)?;
         let exe = Path::new(inv.argv.first().context("empty command")?);
@@ -2766,11 +2787,8 @@ impl FsWorkspace {
             save(&summary_file, &summary)?;
             if record {
                 if result.is_ok() {
-                    let done = &progress.completed_stages;
-                    let digests = stage_run::stage_digests(self, inputs, stage, done)?;
+                    let digests = stage_run::stage_digests(self, inputs, stage)?;
                     progress.complete(stage, digests, ms);
-                } else if stage == S0Stage::Tests {
-                    progress.tests_failed(self)?;
                 }
                 progress.elapsed_seconds = clock.elapsed();
                 stage_run::save_progress(self, progress)?;
@@ -3075,7 +3093,7 @@ impl Learning {
         Ok(())
     }
     /// Adds rows that this process has just logged, without reading the memory again.
-    fn remember_new(&self, rows: &[Value]) -> Result<()> {
+    pub(crate) fn remember_new(&self, rows: &[Value]) -> Result<()> {
         if let Some(file) = &self.file {
             memory::append_new(file, &self.entries(rows))?;
         }
@@ -3528,8 +3546,8 @@ fn disjoint(slots: &[Slot]) -> Result<()> {
 impl FsWorkspace {
     /// The root options of ingest-profile: the profile's own roots, else the seeds that candidates
     /// are reached from. A control binary from before v0.8.0 would refuse a profile without call
-    /// stacks for a seed, so it gets none.
-    fn profile_roots(&self) -> Result<Vec<String>> {
+    /// stacks for a seed, so it gets none. `map` gives the parent's ids, whose atlas is profiled.
+    fn profile_roots(&self, map: Option<&adopt::ParentMap>) -> Result<Vec<String>> {
         let (explicit, rsi) = (self.config.profile.effective_roots(), &self.config.rsi);
         let control = self.control();
         gate::check_multi_root(&control, &explicit)?;
@@ -3544,7 +3562,8 @@ impl FsWorkspace {
         } else {
             return Ok(vec![]);
         };
-        let args = roots.iter().flat_map(|r| [flag.to_owned(), r.clone()]);
+        let id = |r| map.map_or(r, |m| m.to_parent(r)).to_owned();
+        let args = roots.iter().flat_map(|r| [flag.to_owned(), id(r)]);
         Ok(args.collect())
     }
     fn queue(
@@ -3577,10 +3596,13 @@ impl FsWorkspace {
         queue
             .exclude_prefix
             .extend(excluded.into_iter().map(str::to_owned));
+        let supplied = self.s0().work.join(TRIAGE_ATLAS);
+        let supplied = (supplied.is_file().then(|| load_atlas(&supplied))).transpose()?;
+        let map = (supplied.as_ref()).map(|s| adopt::ParentMap::new(s, &atlas));
         let profile = &self.config.profile;
         let mut roots = vec![];
         if !(profile.cpu_cmd.is_empty() && profile.mem_cmd.is_empty()) {
-            roots = self.profile_roots()?;
+            roots = self.profile_roots(map.as_ref())?;
         }
         let mut merge = false;
         let out = self.private().join(format!("metrics-{round}.json"));
@@ -3642,20 +3664,22 @@ impl FsWorkspace {
         }
         let r = &self.config.rsi;
         // A target is a function of the parent.
-        let supplied = self.s0().work.join(TRIAGE_ATLAS);
-        let supplied = (a.target.is_none() && supplied.is_file()).then_some(supplied);
-        let supplied = supplied.as_deref().map(load_atlas).transpose()?;
-        let to_parent = (supplied.as_ref()).map(|s| adopt::ParentMap::new(s, &atlas));
+        let chosen = map.as_ref().filter(|_| a.target.is_none());
+        let seed = |s: &String| match (chosen, &map) {
+            (Some(map), _) => map.to_triage(s).to_owned(),
+            (None, Some(map)) => map.to_parent(s).to_owned(),
+            (None, None) => s.clone(),
+        };
+        let seeds: Vec<_> = r.seed.iter().map(seed).collect();
         let mut sidecar = queue.sidecar()?;
-        if let Some(map) = &to_parent {
+        if let Some(map) = chosen {
             sidecar = sidecar.map(|s| map.metrics(s));
         }
-        let limit = queue.limit;
-        if supplied.is_some() {
-            queue.limit = usize::MAX;
-        }
-        let mut found = triage::rsi_candidates_scoped_with_memory(
-            supplied.as_ref().unwrap_or(&atlas),
+        let found = triage::rsi_candidates_scoped_with_memory(
+            supplied
+                .as_ref()
+                .filter(|_| chosen.is_some())
+                .unwrap_or(&atlas),
             &queue,
             r.objective,
             sidecar.as_ref(),
@@ -3665,17 +3689,14 @@ impl FsWorkspace {
             a.target.as_deref(),
             r.scope,
             &p.join("src").join(&self.config.workspace.source_subdir),
-            &triage::run_scope(&r.seed, r.seed_direction, r.seed_depth, &r.include_prefix),
+            &triage::run_scope(&seeds, r.seed_direction, r.seed_depth, &r.include_prefix),
             Some(&learning.memory),
-            to_parent.as_ref(),
+            chosen,
         )?;
-        if let Some(map) = &to_parent {
-            found = found.into_iter().filter_map(|c| map.candidate(c)).collect();
-            // The memory knows the ids of the parent.
-            found.sort_by_key(|c| learning.memory.is_demoted(&c.id));
-            found.truncate(limit);
-        }
-        Ok(found)
+        Ok(match chosen {
+            Some(map) => found.into_iter().filter_map(|c| map.candidate(c)).collect(),
+            None => found,
+        })
     }
     fn optimize(
         &self,

@@ -1,5 +1,5 @@
 //! Partial S0 runs and their resume, and what a candidate changed besides file contents.
-use super::{FsWorkspace, digest, load, remove_tree, save, tree_hash, unseal_tree};
+use super::{FsWorkspace, TreeData, digest, load, remove_tree, save, sha, tree_hash, unseal_tree};
 use crate::{
     RunArgs,
     baseline::{self, Manifest},
@@ -77,8 +77,8 @@ impl S0Stage {
 
 /// The inputs and artifacts of one stage by name. A stage lists only what the ones before it do not.
 pub(crate) type StageDigests = BTreeMap<String, String>;
-/// The build folder as the last of the build and the tests left it.
-const BUILD_TREE: &str = "build_dir_tree_sha256";
+/// Starts the name of each file that the build left in its folder. The tests may add others.
+const BUILD_FILE: &str = "build_dir/";
 
 /// `private/s0-progress.json`. Only current.json says that S0 is finished.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,24 +102,11 @@ impl S0Progress {
             ..Self::default()
         })
     }
-    /// Adds the stage that just ran. The tests may write logs into the build folder, so from then
-    /// on its digest is theirs.
+    /// Adds the stage that just ran.
     pub(crate) fn complete(&mut self, stage: S0Stage, digests: StageDigests, ms: u64) {
-        if stage == S0Stage::Tests
-            && let Some(build) = self.stage_digests.get_mut(&S0Stage::Build)
-        {
-            build.remove(BUILD_TREE);
-        }
         self.completed_stages.push(stage);
         self.stage_digests.insert(stage, digests);
         self.durations_ms.insert(stage, ms);
-    }
-    /// Takes the build folder with the logs of tests that failed, so that they can run again.
-    pub(crate) fn tests_failed(&mut self, ws: &FsWorkspace) -> Result<()> {
-        let tree = tree_hash(&ws.s0().work.join("build"))?;
-        let build = self.stage_digests.entry(S0Stage::Build).or_default();
-        build.insert(BUILD_TREE.into(), tree);
-        Ok(())
     }
 }
 
@@ -143,12 +130,10 @@ pub(crate) struct StageInputs<'a> {
 }
 
 /// The digests of a stage whose artifacts are on disk, made as `FsWorkspace::fingerprint` makes them.
-/// `done` are the completed stages.
 pub(crate) fn stage_digests(
     ws: &FsWorkspace,
     inputs: &StageInputs,
     stage: S0Stage,
-    done: &[S0Stage],
 ) -> Result<StageDigests> {
     let (cfg, a, s, p) = (&ws.config, inputs.args, ws.s0(), ws.private());
     let v = s.vars();
@@ -199,23 +184,25 @@ pub(crate) fn stage_digests(
         }
         S0Stage::Build => {
             add("release_bin_sha256", digest(&s.bin())?);
-            if !done.contains(&S0Stage::Tests) {
-                add(BUILD_TREE, tree_hash(&s.work.join("build"))?);
+            let tree = TreeData::read(&s.work.join("build"))?;
+            for (name, (kind, bits)) in tree.shape.iter().filter(|(_, (k, _))| k != "dir") {
+                let bytes = tree.files.get(name);
+                let value = bytes.map_or_else(|| kind.clone(), |b| format!("{}:{bits:o}", sha(b)));
+                add(&format!("{BUILD_FILE}{name}"), value);
             }
         }
         S0Stage::Tests => {
             let test = (cfg.execution.test.as_ref()).context("missing execution.test")?;
             add(
                 "test_validator_sha256",
-                ws.program_digest(Stage::Test, test, &v)?,
+                ws.validator_digest(Stage::Test, test, &v)?,
             );
             if let Some(cmd) = &cfg.execution.extra_check {
                 add(
                     "extra_check_validator_sha256",
-                    ws.program_digest(Stage::Test, cmd, &v)?,
+                    ws.validator_digest(Stage::Test, cmd, &v)?,
                 );
             }
-            add(BUILD_TREE, tree_hash(&s.work.join("build"))?);
             add("tests_json_sha256", digest(&s.work.join("tests.json"))?);
             add(
                 "baseline_tests_json_sha256",
@@ -228,7 +215,7 @@ pub(crate) fn stage_digests(
                 let cmd = cfg.execution.benchmark.as_ref().unwrap_or(&hyperfine);
                 add(
                     "benchmark_validator_sha256",
-                    ws.program_digest(Stage::Measure, cmd, &v)?,
+                    ws.validator_digest(Stage::Measure, cmd, &v)?,
                 );
             }
             for w in &cfg.workloads {
@@ -236,7 +223,7 @@ pub(crate) fn stage_digests(
                     let cmd = w.comparator.as_ref().context("missing comparator")?;
                     add(
                         &format!("comparator_validator_sha256.{}", w.name),
-                        ws.program_digest(Stage::Compare, cmd, &v)?,
+                        ws.validator_digest(Stage::Compare, cmd, &v)?,
                     );
                 }
             }
@@ -266,12 +253,13 @@ pub(crate) fn verify_completed_stages(
         let restart = "start a new run without --resume";
         let saved = (progress.stage_digests.get(stage))
             .with_context(|| format!("S0 stage {name} has no digests, {restart}"))?;
-        let now = stage_digests(ws, inputs, *stage, done)
+        let now = stage_digests(ws, inputs, *stage)
             .with_context(|| format!("S0 stage {name} cannot be verified, {restart}"))?;
         for key in saved.keys().chain(now.keys()) {
             let (old, new) = (saved.get(key), now.get(key));
+            let added = old.is_none() && key.starts_with(BUILD_FILE);
             ensure!(
-                old == new,
+                added || old == new,
                 "S0 stage {name} changed since it completed: {key} was {}, now {}; {restart}",
                 old.map_or("absent", String::as_str),
                 new.map_or("absent", String::as_str)
@@ -513,7 +501,6 @@ pub(crate) fn discard_new_files(
 
 #[cfg(test)]
 mod tests {
-    use super::super::TreeData;
     #[cfg(unix)]
     use super::super::permissions;
     use super::*;
@@ -608,8 +595,7 @@ mod tests {
         fn progress(&self, stages: &[S0Stage]) -> Result<S0Progress> {
             let mut progress = S0Progress::default();
             for stage in stages {
-                let done = &progress.completed_stages;
-                let digests = stage_digests(&self.ws, &self.inputs(), *stage, done)?;
+                let digests = stage_digests(&self.ws, &self.inputs(), *stage)?;
                 progress.complete(*stage, digests, 7);
             }
             Ok(progress)
@@ -673,7 +659,7 @@ mod tests {
             (s.work.join("base.json"), "base_json_sha256"),
             (s.work.join("coverage.json"), "coverage_json_sha256"),
             (s.bin(), "release_bin_sha256"),
-            (s.work.join("build/app"), "build_dir_tree_sha256"),
+            (s.work.join("build/app"), "build_dir/app"),
             (run.ws.run_dir.join("test-tool"), "test_validator_sha256"),
             (
                 run.ws.run_dir.join("extra-tool"),
@@ -720,7 +706,7 @@ mod tests {
         let inputs = run.inputs();
         let m: Manifest = load(&run.ws.private().join("baseline.json"))?;
         let full = (run.ws).fingerprint(&run.args, &m, &run.control, &run.corpus)?;
-        let d = stage_digests(&run.ws, &inputs, S0Stage::CollectS0, &[])?;
+        let d = stage_digests(&run.ws, &inputs, S0Stage::CollectS0)?;
         assert_eq!(full["s0ConfigSha256"], d["s0_config_sha256"]);
         assert_eq!(full["s0SnapshotId"], d["s0_snapshot_id"]);
         let progress = run.progress(&S0Stage::ALL[..1])?;
@@ -757,26 +743,76 @@ mod tests {
     }
 
     #[test]
-    fn logs_of_the_tests_in_the_build_folder_change_no_finished_stage() -> Result<()> {
+    fn the_tests_may_add_files_to_the_build_folder_but_change_none() -> Result<()> {
         let run = Run::new("stage-test-logs")?;
-        let log = run.ws.s0().work.join("build/LastTest.log");
-        let mut progress = run.progress(&S0Stage::ALL[..4])?;
-        fs::write(&log, "failed")?;
-        assert!(run.verify(&progress).is_err());
-        progress.tests_failed(&run.ws)?;
-        run.verify(&progress)?;
+        let build = run.ws.s0().work.join("build");
+        let (app, log) = (build.join("app"), build.join("LastTest.log"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("app", build.join("app.so"))?;
+        for n in [4, 5] {
+            let progress = run.progress(&S0Stage::ALL[..n])?;
+            for text in ["failed", "changed later"] {
+                fs::write(&log, text)?;
+                assert_eq!(run.verify(&progress)?, S0Stage::ALL[..n]);
+            }
+            fs::write(&app, "other")?;
+            let e = format!("{:#}", run.verify(&progress).unwrap_err());
+            assert!(e.contains("\"build\" changed") && e.contains("build_dir/app was"));
+            fs::remove_file(&app)?;
+            let e = format!("{:#}", run.verify(&progress).unwrap_err());
+            assert!(e.contains("now absent"), "{e}");
+            fs::write(&app, "app")?;
+            run.verify(&progress)?;
+            #[cfg(unix)]
+            {
+                fs::remove_file(build.join("app.so"))?;
+                std::os::unix::fs::symlink("LastTest.log", build.join("app.so"))?;
+                let e = format!("{:#}", run.verify(&progress).unwrap_err());
+                assert!(e.contains("build_dir/app.so was link:app"), "{e}");
+                fs::remove_file(build.join("app.so"))?;
+                std::os::unix::fs::symlink("app", build.join("app.so"))?;
+            }
+            fs::remove_file(&log)?;
+        }
+        Ok(())
+    }
 
-        fs::write(&log, "passed")?;
-        let tests = S0Stage::Tests;
-        let digests = stage_digests(&run.ws, &run.inputs(), tests, &progress.completed_stages)?;
-        progress.complete(tests, digests, 7);
-        assert_eq!(run.verify(&progress)?, S0Stage::ALL[..5]);
-        fs::write(&log, "changed later")?;
-        let e = format!("{:#}", run.verify(&progress).unwrap_err());
-        assert!(
-            e.contains("\"tests\" changed") && e.contains(BUILD_TREE),
-            "{e}"
-        );
+    /// v0.7.0 takes a bare name from the command's folder first, executable or not.
+    #[test]
+    fn validators_are_found_as_in_v0_7_0() -> Result<()> {
+        let mut run = Run::new("stage-validator")?;
+        run.ws.config.workloads.clear();
+        let [local, on_path] = ["tools", "path"].map(|dir| run.ws.run_dir.join(dir));
+        for dir in [&local, &on_path] {
+            fs::create_dir(dir)?;
+            fs::write(dir.join("check.sh"), dir.to_str().unwrap())?;
+        }
+        let cmd = CmdSpec::Detailed {
+            argv: vec!["check.sh".into()],
+            cwd: Some(local.to_str().unwrap().into()),
+        };
+        let execution = &mut run.ws.config.execution;
+        execution.test = Some(cmd.clone());
+        let path = on_path.to_str().unwrap().to_owned();
+        execution.env.insert("PATH".into(), path);
+        let found = || -> Result<[Value; 2]> {
+            let m: Manifest = load(&run.ws.private().join("baseline.json"))?;
+            let full = (run.ws).fingerprint(&run.args, &m, &run.control, &run.corpus)?;
+            let stage = stage_digests(&run.ws, &run.inputs(), S0Stage::Tests)?;
+            let test = json!(stage["test_validator_sha256"]);
+            Ok([full["validatorDigests"]["test"].clone(), test])
+        };
+        let [here, there] = [&local, &on_path].map(|d| digest(&d.join("check.sh")).unwrap());
+        assert_eq!(found()?, [json!(here), json!(here)]);
+        // cpp.index_cmd is new in v0.8.0 and takes a bare name from PATH only.
+        #[cfg(unix)]
+        permissions(&on_path.join("check.sh"), 0o755)?;
+        let index = (run.ws).program_digest(Stage::Index, &cmd, &run.ws.s0().vars())?;
+        assert_eq!(index, there);
+        #[cfg(unix)]
+        permissions(&on_path.join("check.sh"), 0o644)?;
+        fs::remove_file(local.join("check.sh"))?;
+        assert_eq!(found()?, [json!(there), json!(there)]);
         Ok(())
     }
 

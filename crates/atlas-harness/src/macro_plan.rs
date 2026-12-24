@@ -326,27 +326,25 @@ pub fn rust_definitions(atlas: &Atlas, root: &Path) -> BTreeMap<String, (String,
 }
 
 /// Rank only surviving candidates. Compute full reach counts for the chosen clusters.
-/// A cluster that failed in earlier runs comes last.
+/// A `demoted` cluster, which failed in earlier runs, comes last and so displaces no other.
 pub fn select_with_memory(
     atlas: &Atlas,
     view: &View<'_>,
     mut raw: Vec<Candidate>,
     limit: usize,
-    memory: Option<&crate::memory::MemoryView>,
+    demoted: impl Fn(&Candidate) -> bool,
 ) -> Vec<Candidate> {
     let reached = |c: &Candidate| {
         c.members
             .iter()
             .any(|id| view.reached(id) == Some(Reached::Command))
     };
-    let demoted = |c: &Candidate| memory.is_some_and(|m| m.is_demoted(&c.id));
     raw.sort_by(|a, b| {
-        demoted(a)
-            .cmp(&demoted(b))
-            .then_with(|| reached(b).cmp(&reached(a)))
+        (reached(b).cmp(&reached(a)))
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.id.cmp(&b.id))
     });
+    raw.sort_by_cached_key(demoted);
     let mut selected: Vec<Candidate> = Vec::new();
     for mut c in raw {
         if selected.len() == limit {
@@ -431,7 +429,7 @@ mod tests {
         found[0].members.push("c".into());
         found.insert(0, other);
         let engine = atlas_engine::Engine::new(&a).unwrap();
-        let selected = select_with_memory(&a, &engine.view(0), found, 2, None);
+        let selected = select_with_memory(&a, &engine.view(0), found, 2, |_| false);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "macro:chain:a");
     }

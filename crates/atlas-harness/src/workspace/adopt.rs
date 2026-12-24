@@ -434,6 +434,20 @@ impl<'a> ParentMap<'a> {
     pub(crate) fn has(&self, id: &str) -> bool {
         self.functions.contains_key(id)
     }
+    /// The parent's id of a function that is named by its id in either atlas. An id that both have
+    /// is the parent's. Anything else, such as a command or a symbol, stays.
+    pub(crate) fn to_parent<'s>(&'s self, id: &'s str) -> &'s str {
+        if self.to_triage(id) != id {
+            return id;
+        }
+        self.functions.get(id).map_or(id, |f| &f.id)
+    }
+    /// The reverse of `to_parent`.
+    pub(crate) fn to_triage<'s>(&'s self, id: &'s str) -> &'s str {
+        let mut functions = self.functions.iter();
+        let own = functions.find(|(_, f)| f.id == id);
+        own.map_or(id, |(triage, _)| triage)
+    }
     /// Gives the parent's measurements to the counterparts. An entry that names no function of the
     /// parent, as in a `--metrics` file for the triage atlas, stays.
     pub(crate) fn metrics(&self, s: MetricsSidecar) -> MetricsSidecar {
@@ -455,28 +469,43 @@ impl<'a> ParentMap<'a> {
         }
         out
     }
-    /// The candidate with the parent's functions. None when one of them, or the type that a cluster
+    /// The file and line of the type that a cluster shares. None for another candidate.
+    fn type_site(&self, id: &str) -> Option<Option<(String, u32)>> {
+        let symbol = id.strip_prefix("macro:type:")?;
+        let mut symbols = self.parent.refs.iter().flat_map(|r| &r.symbols);
+        let found = symbols.find(|s| s.symbol == symbol);
+        Some(found.map(|s| (s.file.clone(), s.line)))
+    }
+    /// The parent's id of a candidate. None when one of its functions, or the type that a cluster
     /// shares, has no counterpart.
+    pub(crate) fn candidate_id(&self, id: &str, members: &[String]) -> Option<String> {
+        let Some(first) = members.first() else {
+            return Some(self.functions.get(id)?.id.clone());
+        };
+        if !members.iter().all(|m| self.has(m)) {
+            return None;
+        }
+        if let Some(site) = self.type_site(id) {
+            return site.map(|_| id.to_owned());
+        }
+        // macro:<pattern>:<id of the first member>
+        let head = id.strip_suffix(first.as_str())?;
+        Some(format!("{head}{}", self.functions[first.as_str()].id))
+    }
+    /// The candidate with the parent's functions, if it has a `candidate_id`.
     pub(crate) fn candidate(&self, mut c: Candidate) -> Option<Candidate> {
-        if c.members.is_empty() {
-            let f = self.functions.get(c.id.as_str())?;
-            (c.id, c.file, c.line) = (f.id.clone(), f.file.clone(), f.line);
-            return Some(c);
-        }
-        let members = c.members.iter().map(|id| self.functions.get(id.as_str()));
-        let members: Vec<_> = members.collect::<Option<_>>()?;
-        if let Some(symbol) = c.id.strip_prefix("macro:type:") {
-            let refs = self.parent.refs.as_ref()?;
-            let s = refs.symbols.iter().find(|s| s.symbol == symbol)?;
-            (c.file, c.line) = (s.file.clone(), s.line);
-            c.type_def = Some((s.file.clone(), s.line));
+        let id = self.candidate_id(&c.id, &c.members)?;
+        if let Some(site) = self.type_site(&c.id) {
+            c.type_def = site;
+            (c.file, c.line) = c.type_def.clone()?;
         } else {
-            // macro:<pattern>:<id of the first member>
-            let head = c.id.strip_suffix(c.members[0].as_str())?;
-            c.id = format!("{head}{}", members[0].id);
-            (c.file, c.line) = (members[0].file.clone(), members[0].line);
+            let f = self.functions[c.members.first().unwrap_or(&c.id).as_str()];
+            (c.file, c.line) = (f.file.clone(), f.line);
         }
-        c.members = members.into_iter().map(|f| f.id.clone()).collect();
+        c.id = id;
+        for m in &mut c.members {
+            *m = self.functions[m.as_str()].id.clone();
+        }
         Some(c)
     }
 }
@@ -861,6 +890,63 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "macro:chain:core::a");
         assert_eq!(found[0].members, ["core::a", "core::b"]);
+    }
+
+    /// The chains of a and f have the same functions, so only one of them is chosen.
+    #[test]
+    fn a_failed_cluster_displaces_no_other_whatever_the_ids_of_the_atlas() {
+        use crate::{
+            config::{Objective, Scope},
+            memory::{MemoryHint, MemoryView},
+        };
+        let functions = ["a", "f"].map(|id| (id, 1, "fn f() {}"));
+        let triage = crate::fixture::atlas(&functions, &[("a", "f", 0)], &[], &["a"]);
+        let mut parent = triage.clone();
+        for f in &mut parent.base.functions {
+            f.id = format!("core::{}", f.id);
+        }
+        let map = ParentMap::new(&triage, &parent);
+        for (id, own, theirs) in [
+            ("a", "a", "core::a"),
+            ("core::a", "a", "core::a"),
+            ("other", "other", "other"),
+        ] {
+            assert_eq!((map.to_triage(id), map.to_parent(id)), (own, theirs));
+        }
+        let sidecar = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profile":{"a":{"selfPct":9},"f":{"selfPct":9}}}"#,
+        )
+        .unwrap();
+        let mut memory = MemoryView::default();
+        let hint = MemoryHint {
+            demote: true,
+            ..Default::default()
+        };
+        (memory.by_candidate).insert("macro:chain:core::a".into(), hint);
+        let pick = |memory: &MemoryView| {
+            let found = crate::triage::rsi_candidates_scoped_with_memory(
+                &triage,
+                &crate::fixture::run_args(&[]).queue,
+                Objective::Runtime,
+                Some(&sidecar),
+                &[],
+                &Default::default(),
+                &Default::default(),
+                None,
+                Scope::Macro,
+                Path::new("."),
+                &Default::default(),
+                Some(memory),
+                Some(&map),
+            );
+            let found = found.unwrap().into_iter();
+            found
+                .map(|c| map.candidate(c).unwrap().id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pick(&memory), ["macro:chain:core::f"]);
+        memory.policy.retry_memory = true;
+        assert_eq!(pick(&memory), ["macro:chain:core::a"]);
     }
 
     #[test]
