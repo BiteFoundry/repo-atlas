@@ -243,12 +243,49 @@ fn cpu_rows(rows: Vec<Row<'_>>, stats: &mut MetricsIngestStats) -> Cpu {
     profile
 }
 
+/// A sum with what its additions rounded off (Neumaier), so that many small weights add up to the
+/// same whole in any grouping.
+#[derive(Clone, Copy, Default)]
+struct Sum {
+    sum: f64,
+    lost: f64,
+}
+
+impl Sum {
+    fn add(&mut self, x: f64) {
+        let sum = self.sum + x;
+        self.lost += if self.sum.abs() >= x.abs() {
+            (self.sum - sum) + x
+        } else {
+            (x - sum) + self.sum
+        };
+        self.sum = sum;
+    }
+
+    fn get(self) -> f64 {
+        self.sum + self.lost
+    }
+}
+
+/// The sample weights of a function: its own, and those of the stacks it is on.
+#[derive(Default)]
+struct Weights {
+    own: Sum,
+    total: Sum,
+    samples: Option<u64>,
+}
+
 /// Summed sample weights as percentages of `whole`, divided once.
-fn shares(sums: BTreeMap<&str, ProfileMetric>, whole: f64) -> Cpu {
-    let share = |(id, mut m): (&str, ProfileMetric)| {
-        m.self_pct = m.self_pct / whole * 100.0;
-        m.total_pct = m.total_pct.map(|w| w / whole * 100.0);
-        (id.into(), m)
+fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
+    let pct = |w: Sum| w.get() / whole.get() * 100.0;
+    let share = |(id, w): (&str, Weights)| {
+        let metric = ProfileMetric {
+            self_pct: pct(w.own),
+            total_pct: Some(pct(w.total)),
+            samples: w.samples,
+            ambiguous: false,
+        };
+        (id.into(), metric)
     };
     sums.into_iter().map(share).collect()
 }
@@ -931,10 +968,10 @@ fn firefox_frame(
     }]
 }
 
-fn firefox(
+fn firefox<'a>(
     doc: &Value,
     path: &Path,
-    ix: &AtlasIndex<'_>,
+    ix: &AtlasIndex<'a>,
     strip: &[String],
     roots: &Roots<'_>,
     stats: &mut MetricsIngestStats,
@@ -949,14 +986,47 @@ fn firefox(
         }
     }
     let symbols = symbol_tables(doc, &precog);
-    let mut sums: BTreeMap<&str, ProfileMetric> = BTreeMap::new();
+    let mut sums: BTreeMap<&str, Weights> = BTreeMap::new();
     // each resolved frame: its label, what it matched, whether a kept sample has it
     let mut found: Vec<(String, Matched, bool)> = Vec::new();
-    // each sample: its frames innermost first, as indices into `found`, and its weight
-    let mut chains: Vec<(Vec<usize>, f64)> = Vec::new();
     let mut symbolic = false;
-    let mut whole = 0.0;
-    let mut kept = 0;
+    let mut whole = Sum::default();
+    let (mut records, mut kept) = (0, 0);
+    // counts a sample: its frames innermost first, as indices into `found`, and its weight
+    let mut count = |chain: &[usize],
+                     weight,
+                     found: &mut [(String, Matched<'a>, bool)],
+                     roots: &BTreeSet<&str>| {
+        let mut chain = chain;
+        if !roots.is_empty() {
+            let is_root = |&n: &usize| found[n].1.0.is_some_and(|id| roots.contains(id));
+            let Some(k) = chain.iter().rposition(is_root) else {
+                return;
+            };
+            chain = &chain[..=k];
+        }
+        kept += 1;
+        whole.add(weight);
+        let mut on = BTreeSet::new();
+        for &n in chain {
+            found[n].2 = true;
+            if let Some(id) = found[n].1.0
+                && on.insert(id)
+            {
+                let w = sums.entry(id).or_default();
+                w.total.add(weight);
+                if on.len() == 1 {
+                    w.own.add(weight);
+                    *w.samples.get_or_insert(0) += 1;
+                }
+            }
+        }
+    };
+    // `--root-if-stacks` is looked up once a sample is known to have a stack: only then do the
+    // samples wait
+    let deferred = !roots.if_stacks.is_empty();
+    let mut chains: Vec<(Vec<usize>, f64)> = Vec::new();
+    let mut chain = Vec::new();
     for thread in array(&doc["threads"]) {
         let samples = &thread["samples"];
         let stacks = doc["shared"]
@@ -968,7 +1038,7 @@ fn firefox(
             if !weight.is_finite() || weight <= 0.0 {
                 continue;
             }
-            let mut chain = Vec::new();
+            chain.clear();
             let mut stack = index(leaf);
             while let Some(k) = stack {
                 let Some(frame) = index(&stacks["frame"][k]) else {
@@ -996,10 +1066,15 @@ fn firefox(
                 }
                 .filter(|&parent| parent < k);
             }
-            chains.push((chain, weight));
+            records += 1;
+            if deferred {
+                chains.push((chain.clone(), weight));
+            } else {
+                count(&chain, weight, &mut found, &roots.ids);
+            }
         }
     }
-    need_records(path, chains.len(), &BTreeSet::new())?;
+    need_records(path, records, &BTreeSet::new())?;
     if !symbolic {
         anyhow::bail!(
             "{}: Firefox 심볼 없음. samply record --unstable-presymbolicate 또는 --presymbolicate로 다시 기록해 주세요",
@@ -1007,30 +1082,8 @@ fn firefox(
         );
     }
     let roots = roots.of_input(chains.iter().any(|(chain, _)| chain.len() > 1))?;
-    for (mut chain, weight) in chains {
-        if !roots.is_empty() {
-            let is_root = |&n: &usize| found[n].1.0.is_some_and(|id| roots.contains(id));
-            let Some(k) = chain.iter().rposition(is_root) else {
-                continue;
-            };
-            chain.truncate(k + 1);
-        }
-        kept += 1;
-        whole += weight;
-        let mut on = BTreeSet::new();
-        for n in chain {
-            found[n].2 = true;
-            if let Some(id) = found[n].1.0
-                && on.insert(id)
-            {
-                let m = sums.entry(id).or_default();
-                *m.total_pct.get_or_insert(0.0) += weight;
-                if on.len() == 1 {
-                    m.self_pct += weight;
-                    *m.samples.get_or_insert(0) += 1;
-                }
-            }
-        }
+    for (chain, weight) in chains {
+        count(&chain, weight, &mut found, &roots);
     }
     need_records(path, kept, &roots)?;
     let used = found.into_iter().filter(|f| f.2);
@@ -1213,22 +1266,23 @@ fn stack_shares(
     stacks: &[Stack],
     stats: &mut MetricsIngestStats,
 ) -> Cpu {
-    let whole: f64 = stacks.iter().map(|s| s.1).sum();
+    let mut whole = Sum::default();
     let mut frames: BTreeMap<FrameKey, (String, Matched)> = BTreeMap::new();
-    let mut sums: BTreeMap<&str, ProfileMetric> = BTreeMap::new();
+    let mut sums: BTreeMap<&str, Weights> = BTreeMap::new();
     for (stack, weight, samples) in stacks {
+        whole.add(*weight);
         let mut on = BTreeSet::new();
         for (depth, at) in stack.iter().rev().enumerate() {
             let find = || (at.label(), matched(&ix.find(at, strip)));
             let (_, (hit, _)) = frames.entry(at.key()).or_insert_with(find);
             let Some(id) = *hit else { continue };
-            let m = sums.entry(id).or_default();
+            let w = sums.entry(id).or_default();
             if depth == 0 {
-                m.self_pct += weight;
-                *m.samples.get_or_insert(0) += samples;
+                w.own.add(*weight);
+                *w.samples.get_or_insert(0) += samples;
             }
             if on.insert(id) {
-                *m.total_pct.get_or_insert(0.0) += weight;
+                w.total.add(*weight);
             }
         }
     }
@@ -1455,7 +1509,14 @@ impl<'a> AtlasIndex<'a> {
             && let Some(function) = &at.function
         {
             let name = skeleton(function);
-            narrow(&mut fns, |f| is_scoped(f, &name));
+            if name.contains("::") {
+                narrow(&mut fns, |f| is_scoped(f, &name));
+            } else {
+                // by the name alone: an id says more than a bare name does (`app::clamp@a.c`)
+                narrow(&mut fns, |f| {
+                    skeleton(&f.name).rsplit("::").next() == Some(&name)
+                });
+            }
         }
         if fns.len() > 1
             && let Some(file) = &file
@@ -1516,13 +1577,14 @@ impl<'a> AtlasIndex<'a> {
     /// The functions with a name. A qualified one never falls back to its last `::` part, as
     /// `std::map::find` is not `app::Index::find`; it can leave out the outer scopes of an id
     /// (`gfx::Widget::draw` is `app::gfx::Widget::draw(int)`). A bare one is a free function
-    /// when there is one, else a method.
+    /// when there is one, else a method; one that only lost its scope here
+    /// (`(anonymous namespace)::find`) is never a method.
     fn named(&self, raw: &str) -> Vec<&'a Function> {
-        let name = skeleton(raw);
+        let (name, scoped) = scoped_skeleton(raw);
         let Some((_, tail)) = name.rsplit_once("::") else {
             let free = self.by_bare_free.get(&name);
             return free
-                .or_else(|| self.by_tail.get(&name))
+                .or_else(|| self.by_tail.get(&name).filter(|_| !scoped))
                 .cloned()
                 .unwrap_or_default();
         };
@@ -1535,9 +1597,14 @@ impl<'a> AtlasIndex<'a> {
     }
 }
 
-/// Whether the id of `f` is `name` or ends with it after a `::`.
+/// Whether the id of `f` is `name` or ends with it after a `::`, apart from the `@file` or `#2`
+/// that tells functions of one name apart.
 fn is_scoped(f: &Function, name: &str) -> bool {
-    let id = skeleton(&f.id);
+    let id = f.id.split('@').next().unwrap_or_default();
+    let numbered = id
+        .rsplit_once('#')
+        .filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit()));
+    let id = skeleton(numbered.map_or(id, |(id, _)| id));
     id.strip_suffix(name)
         .is_some_and(|outer| outer.is_empty() || outer.ends_with("::"))
 }
@@ -1595,6 +1662,12 @@ fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
 /// arguments, parameters or qualifiers (`void ns::A<int>::f(int) const` -> `ns::A::f`); operator
 /// names stay whole (`ns::A::operator()`, `operator<`).
 fn skeleton(sig: &str) -> String {
+    scoped_skeleton(sig).0
+}
+
+/// The [`skeleton`] of `sig`, and whether a scope was written before the name, also one the
+/// skeleton leaves out (`(anonymous namespace)::f`).
+fn scoped_skeleton(sig: &str) -> (String, bool) {
     let sig = rust_path(sig.split(" [clone ").next().unwrap_or(sig).trim());
     let sig = sig.as_str();
     let (mut out, mut depth, mut rest) = (String::new(), 0usize, sig);
@@ -1628,10 +1701,11 @@ fn skeleton(sig: &str) -> String {
         Some(i) => i + 1,
         None => 0,
     };
-    s[start..]
+    let name = s[start..]
         .trim_start_matches(['*', '&', ':'])
         .trim_end_matches(':')
-        .replace("::::", "::")
+        .replace("::::", "::");
+    (name, s[start..].contains("::"))
 }
 
 fn rust_function_name(sig: &str) -> &str {

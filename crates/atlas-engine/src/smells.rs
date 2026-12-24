@@ -295,7 +295,8 @@ fn returns_value(f: &Function) -> bool {
     let after = sig[close..].trim_start();
     if rust {
         let returned = after.strip_prefix("->").map_or("", str::trim_start);
-        let none = ["()", "!", "Self"].iter().any(|t| returned.starts_with(t));
+        let unit = (returned.strip_prefix('(')).is_some_and(|t| t.trim_start().starts_with(')'));
+        let none = unit || ["!", "Self"].iter().any(|t| returned.starts_with(t));
         return !returned.is_empty() && !none && base_name(&f.name) != "new";
     }
     let mut scopes = f.name.split('(').next().unwrap_or_default().rsplit("::");
@@ -304,7 +305,8 @@ fn returns_value(f: &Function) -> bool {
     if constructor || f.name.contains('~') {
         return false;
     }
-    const QUALIFIERS: [&str; 9] = [
+    const QUALIFIERS: [&str; 10] = [
+        "template",
         "static",
         "inline",
         "virtual",
@@ -316,15 +318,57 @@ fn returns_value(f: &Function) -> bool {
         "nodiscard",
     ];
     let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':' | '~');
-    let before = sig[..open].trim_end().trim_end_matches(in_name);
+    // without them the name is one word: `void C<int *>::f`
+    let before = without_template_args(&sig[..open]);
+    let before = before.trim_end().trim_end_matches(in_name);
+    let trailing;
     let returned = if words(before).any(|(_, w)| w == "auto") {
-        after.split_once("->").map_or("", |(_, t)| t)
+        trailing = without_template_args(after.split_once("->").map_or("", |(_, t)| t));
+        &trailing
     } else {
         before
     };
     // `void *` is a value, also behind a macro (`API void *f()`)
     let void = words(returned).any(|(k, w)| w == "void" && !returned[k..].contains('*'));
     !void && words(returned).any(|(_, w)| !QUALIFIERS.contains(&w))
+}
+
+/// `text` without its `<…>`.
+fn without_template_args(text: &str) -> String {
+    let mut depth = 0u32;
+    let mut outside = |&c: &char| {
+        let inside = depth > 0;
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ => return !inside,
+        }
+        false
+    };
+    text.chars().filter(|c| outside(c)).collect()
+}
+
+/// The scopes before the last name of a path, a function's name or its id (`app::S::f(int)`).
+fn scopes(path: &str) -> Vec<String> {
+    let path = without_template_args(path.split('(').next().unwrap_or_default());
+    let mut names: Vec<String> = path.split("::").map(String::from).collect();
+    names.pop();
+    names.retain(|n| !n.is_empty());
+    names
+}
+
+/// Whether a call written `path` can be one of `f`: the scopes written (`other::cost`) end those of
+/// `f`, when it has any. A member's receiver tells nothing of its scopes.
+fn may_name(path: Option<&str>, f: &Function) -> bool {
+    let Some(path) = path.filter(|p| !p.contains(['.', '>'])) else {
+        return true;
+    };
+    let mut written = scopes(path);
+    written.retain(|s| !matches!(s.as_str(), "crate" | "self" | "super" | "Self"));
+    let known = [scopes(&f.id), scopes(&f.name)];
+    written.is_empty()
+        || known.iter().all(Vec::is_empty)
+        || known.iter().any(|k| k.ends_with(&written))
 }
 
 /// The identifiers and numbers of `text` with where each starts.
@@ -471,6 +515,15 @@ fn discarded(blank: &str, call: &Call<'_>) -> bool {
         && blank[..call.start].trim_end().ends_with([';', '{', '}'])
 }
 
+/// What a name written in a caller calls.
+struct Callee<'a> {
+    f: &'a Function,
+    /// only direct calls, all of `f`
+    direct: bool,
+    /// the lines of the calls; none when an edge does not tell its own
+    lines: Option<BTreeSet<u32>>,
+}
+
 struct Cx<'v, 'a> {
     atlas: &'v Atlas,
     view: &'v View<'a>,
@@ -593,15 +646,26 @@ impl<'a> Cx<'_, 'a> {
         let functions = self.view.snapshot.functions.values().copied();
         for caller in functions.filter(|f| !f.code.is_empty() && self.in_scope(f)) {
             // by the name written at the call; not where that name may be another function too
-            let mut callees: BTreeMap<&str, (&Function, bool)> = BTreeMap::new();
+            let mut callees: BTreeMap<&str, Callee> = BTreeMap::new();
             for e in (self.view.snapshot.edges.get(caller.id.as_str()).into_iter()).flatten() {
                 if let Some(g) = self.function(&e.to) {
                     let direct = e.kind == EdgeKind::Call && e.conf.is_none();
-                    let known = callees.entry(base_name(&g.name)).or_insert((g, direct));
-                    known.1 &= direct && known.0.id == g.id;
+                    let known = callees.entry(base_name(&g.name)).or_insert(Callee {
+                        f: g,
+                        direct,
+                        lines: Some(BTreeSet::new()),
+                    });
+                    known.direct &= direct && known.f.id == g.id;
+                    match e.sites.as_deref().filter(|sites| !sites.is_empty()) {
+                        Some(sites) => {
+                            let lines = known.lines.iter_mut();
+                            lines.for_each(|l| l.extend(sites.iter().map(|s| s.line)));
+                        }
+                        None => known.lines = None,
+                    }
                 }
             }
-            callees.retain(|_, (_, direct)| *direct);
+            callees.retain(|_, callee| callee.direct);
             if !callees.is_empty() {
                 self.redundant_calls_of(caller, &callees, out);
             }
@@ -611,17 +675,32 @@ impl<'a> Cx<'_, 'a> {
     fn redundant_calls_of(
         &self,
         caller: &Function,
-        callees: &BTreeMap<&str, (&Function, bool)>,
+        callees: &BTreeMap<&str, Callee>,
         out: &mut Vec<SmellItem>,
     ) {
         let blank = blanked(&caller.code);
         let calls = calls(&caller.code, &blank, |name| callees.contains_key(name));
-        for (name, (callee, _)) in callees {
+        let breaks: Vec<usize> = blank.match_indices('\n').map(|(k, _)| k).collect();
+        let line = |&at: &usize| caller.line + breaks.partition_point(|&k| k < at) as u32;
+        for (
+            name,
+            Callee {
+                f: callee, lines, ..
+            },
+        ) in callees
+        {
+            // the edge says where it is called; another function of the name may be called too
+            let called = |c: &&Call| {
+                let listed = |lines: &BTreeSet<u32>| {
+                    (lines.range(line(&c.start)..=line(&c.end)).next()).is_some()
+                };
+                c.name == *name && lines.as_ref().is_none_or(listed) && may_name(c.path, callee)
+            };
             let m = self.measure(callee);
             let expensive = m.lines >= 20 || m.loop_depth > 0;
             let (mut repeated, mut again, mut dropped) = (BTreeSet::new(), Vec::new(), Vec::new());
             let mut last = BTreeMap::new();
-            for call in calls.iter().filter(|c| c.name == *name) {
+            for call in calls.iter().filter(called) {
                 if expensive && discarded(&blank, call) {
                     dropped.push(call.start);
                 }
@@ -635,7 +714,6 @@ impl<'a> Cx<'_, 'a> {
                     again.push(call.start);
                 }
             }
-            let line = |&at: &usize| caller.line + blank[..at].matches('\n').count() as u32;
             let Some(at) = again.first().or(dropped.first()).map(line) else {
                 continue;
             };

@@ -2179,13 +2179,13 @@ fn perf_script_objects_and_source_lines_reach_the_match() {
     );
     // one name in two libraries, whose folders have spaces and nested parentheses
     let script = "\
- app 1 1.0: 10 cycles: 
+ app 1 1.0: 10 cycles:
 \t10 init+0x1 (/opt/my (old (v1)) dir/libfoo.so.1)
 
- app 1 1.1: 30 cycles: 
+ app 1 1.1: 30 cycles:
 \t11 init+0x1 (/opt/my dir/libbar.so (deleted))
 
- app 1 1.2: 60 cycles: 
+ app 1 1.2: 60 cycles:
 \t12 Q::b+0x1 (/opt/my dir/libbar.so)
   bar/q.h:3 (discriminator 2)
 \t13 init (inlined)
@@ -2248,6 +2248,124 @@ fn stack_shares_divide_once_and_keep_unmatched_samples_in_the_whole() {
     assert_eq!(m.profile["svc::run"].total_pct, Some(100.0));
     assert_eq!(self_sum(&m), 25.0);
     assert_eq!(ambiguous(&m.profile_stats), (1, strings(&["get"])));
+}
+
+/// Added up plainly, a hundred weights of 0.1 and fifty of them round apart: 100.00000000000016%.
+#[test]
+fn shares_of_many_small_weights_do_not_exceed_the_whole() {
+    let dir = scratch("compensated");
+    rust_atlas(&dir);
+    let data = Atlas::from_json(&std::fs::read_to_string(rust_atlas(&dir)).unwrap()).unwrap();
+    let ix = AtlasIndex::build(&data);
+    let limit = 100.0 + f64::EPSILON * 100.0;
+    for (second, shares) in [("svc::walk", 2), ("other::leaf", 1)] {
+        let stack = |name: &str| {
+            let at = Locator {
+                function: Some(name.into()),
+                ..Locator::default()
+            };
+            (vec![at], 0.1, 1)
+        };
+        let stacks: Vec<Stack> = (0..100)
+            .map(|i| stack(if i < 50 { "svc::run" } else { second }))
+            .collect();
+        let folded = stack_shares(&ix, &[], &stacks, &mut MetricsIngestStats::default());
+
+        let doc = json!({"meta": {"preprocessedProfileVersion": 49}, "threads": [{
+            "samples": {"stack": (0..100).map(|i| i / 50).collect::<Vec<_>>(), "weight": vec![0.1; 100]},
+            "stackTable": {"frame": [0, 1], "prefix": [null, null]},
+            "frameTable": {"func": [0, 1]},
+            "funcTable": {"name": [0, 1]},
+            "stringArray": ["svc::run", second],
+        }]});
+        let input = put(&dir, "small.json", &doc.to_string());
+        done(ingest(&dir, &input, "firefox", None));
+        for cpu in [folded, metrics(&dir.join("out.json")).profile] {
+            assert_eq!(cpu.len(), shares);
+            assert!(
+                cpu.values()
+                    .all(|m| *m == pm(50.0, Some(50.0), Some(50), false))
+            );
+            assert!(cpu.values().map(|m| m.self_pct).sum::<f64>() <= limit);
+        }
+    }
+}
+
+/// The `@file` in the id of a `static` does not make another crate's function a better match.
+#[test]
+fn a_bare_name_keeps_the_statics_until_the_file_and_object_decide() {
+    let dir = scratch("static-ids");
+    let mut data = atlas_of(
+        &dir,
+        &[
+            ("app", "clamp", "a.c", 1, 9),
+            ("app", "clamp", "b.c", 1, 9),
+            ("tool", "clamp", "t.c", 1, 9),
+        ],
+    );
+    data.base.functions[0].id = "app::clamp@a.c".into();
+    data.base.functions[1].id = "app::clamp@b.c".into();
+    data.base.commands[0].root = "app::clamp@a.c".into();
+    put(
+        &dir,
+        "atlas-data.json",
+        &serde_json::to_string(&data).unwrap(),
+    );
+    let ix = AtlasIndex::build(&data);
+    let find = |function: &str, file: Option<&str>, object: Option<&str>| -> Vec<&str> {
+        let at = Locator {
+            function: Some(function.into()),
+            file: file.map(Into::into),
+            line: file.map(|_| 3),
+            object: object.map(Into::into),
+            ..Locator::default()
+        };
+        ix.find(&at, &[]).iter().map(|f| f.id.as_str()).collect()
+    };
+    let (a, b) = ("app::clamp@a.c", "app::clamp@b.c");
+    assert_eq!(find("clamp", None, None), [a, b, "tool::clamp"]);
+    assert_eq!(find("clamp", None, Some("libapp.so")), [a, b]);
+    assert_eq!(find("clamp", Some("/build/a.c"), Some("libapp.so")), [a]);
+    assert_eq!(find("clamp", None, Some("libtool.so")), ["tool::clamp"]);
+    assert_eq!(find("app::clamp", None, None), [a, b]);
+
+    let script = " x 1 1.0: 10 cycles:\n\t10 clamp+0x1 (/x/libapp.so)\n  /build/a.c:3\n";
+    let input = put(&dir, "a.script", script);
+    done(ingest(&dir, &input, "perf-script", None));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile.keys().collect::<Vec<_>>(), [a]);
+}
+
+/// The skeleton leaves an anonymous namespace out, but its function is still no method.
+#[test]
+fn a_function_of_an_anonymous_namespace_is_never_a_method_of_its_name() {
+    let dir = scratch("anonymous");
+    let find = |functions: &[(&str, &str, &str, u32, u32)], name: &str| -> Vec<String> {
+        let data = atlas_of(&dir, functions);
+        let ix = AtlasIndex::build(&data);
+        ix.named(name).iter().map(|f| f.id.clone()).collect()
+    };
+    let method = ("app", "A::find", "a.cpp", 1, 9);
+    for name in [
+        "(anonymous namespace)::find(int)",
+        "void (anonymous namespace)::find<int>(int) const",
+        "::find(int)",
+    ] {
+        assert!(find(&[method], name).is_empty(), "{name}");
+        let free = ("app", "find", "b.cpp", 1, 9);
+        assert_eq!(find(&[method, free], name), ["app::find"], "{name}");
+    }
+    // a scope in the parameters or the return type is not the function's
+    for name in ["find", "find(std::string const&)", "std::string find(int)"] {
+        assert_eq!(find(&[method], name), ["app::A::find"], "{name}");
+    }
+    atlas_of(&dir, &[method]);
+    let input = put(&dir, "a.folded", "(anonymous namespace)::find(int) 7\n");
+    done(ingest(&dir, &input, "folded", None));
+    let m = metrics(&dir.join("out.json"));
+    assert!(m.profile.is_empty());
+    let label = strings(&["(anonymous namespace)::find(int)"]);
+    assert_eq!(counts(m.profile_stats), (1, 0, 1, label));
 }
 
 #[test]

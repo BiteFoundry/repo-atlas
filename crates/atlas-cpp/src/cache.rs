@@ -820,9 +820,13 @@ impl Cache {
         Some(())
     }
 
-    /// Tells once a run how many entries [`prune_cache`] would remove, and gives their number;
-    /// 0 when it told before.
+    /// Looks once a run how many entries [`prune_cache`] would remove, tells of them and gives
+    /// their number; 0 when it looked before.
     fn notice_obsolete(&self) -> usize {
+        // before the scan, which every commit of a history would pay for again
+        if self.noticed.swap(true, Ordering::Relaxed) {
+            return 0;
+        }
         let obsolete = read_meta(&self.dir).unwrap_or_default().obsolete_salts;
         let files = match real_dir(&self.dir) {
             Ok(true) => scan(&self.dir, &obsolete).unwrap_or_default(),
@@ -832,7 +836,7 @@ impl Cache {
         let formats = count(Kind::LegacyFormat);
         let keys = count(Kind::LegacyKey) + count(Kind::ObsoleteSalt);
         let total = formats + keys;
-        if total == 0 || self.noticed.swap(true, Ordering::Relaxed) {
+        if total == 0 {
             return 0;
         }
         eprintln!(
@@ -1892,6 +1896,14 @@ pub(crate) fn create_tmp(path: &Path, next: &AtomicU64) -> io::Result<(PathBuf, 
     }
 }
 
+/// Whether `ext` is what [`create_tmp`] writes for an extension: `tmp.<pid>.<n>`.
+pub(crate) fn is_tmp(ext: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    ext.strip_prefix("tmp.")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(pid, n)| digits(pid) && digits(n))
+}
+
 /// Writes the entry at `path`: `new` and its result first, then those of `old` kept.
 fn write_entry(
     path: &Path,
@@ -1993,7 +2005,7 @@ fn entry_kind(name: &str, obsolete: &BTreeSet<String>) -> Kind {
     let Some((_, ext)) = rest.split_once('.').filter(|(key, _)| is_hex(key, 64)) else {
         return Kind::Unknown;
     };
-    if ext.starts_with("tmp.") {
+    if is_tmp(ext) {
         return Kind::Live;
     }
     match (1..=FORMAT_NUMBER).rev().find(|n| ext == format!("r{n}")) {
@@ -2013,6 +2025,24 @@ fn real_dir(dir: &Path) -> anyhow::Result<bool> {
     }
 }
 
+/// An error unless `dir` is closed to other users, as [`private_dir`] leaves it: one that is and
+/// that this process can still read is the user's own.
+fn check_private(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::symlink_metadata(dir)?;
+        if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
+            bail!(
+                "{}이(가) 사용자 전용 폴더(0700)가 아니어서 지우지 않음. 폴더를 확인하고 --cache-dir로 지정할 것",
+                dir.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 type Files = Vec<(PathBuf, Kind)>;
 
 /// Every file of the cache in `dir`, without following a symlink.
@@ -2027,7 +2057,7 @@ fn scan(dir: &Path, obsolete: &BTreeSet<String>) -> io::Result<Files> {
             continue;
         }
         let ours = name == META_NAME && read_meta(dir).is_some()
-            || of.is_file() && name.starts_with(".cache-meta.tmp.");
+            || of.is_file() && name.strip_prefix(".cache-meta.").is_some_and(is_tmp);
         files.push((e.path(), if ours { Kind::Live } else { Kind::Unknown }));
     }
     Ok(files)
@@ -2078,13 +2108,21 @@ pub struct PruneReport {
 
 /// Removes the entries and PCH manifests no program reads any more; with `all` the whole cache,
 /// or nothing when a file in it is not a cache's. PCHs and temporary files go only with `all`: a
-/// manifest or a running build may need them. Follows no symlink and makes no folder.
+/// manifest or a running build may need them. Follows no symlink and makes no folder. The default
+/// cache is only taken from a parent [`Cache::open_default`] uses.
 pub fn prune_cache(opts: &PruneOptions) -> anyhow::Result<PruneReport> {
     let dir = opts.cache_dir.clone().unwrap_or_else(Cache::default_dir);
     // without a trailing slash, which would follow a symlink
     let dir: PathBuf = dir.components().collect();
     let pch_dir = crate::pch::Store::dir_of(&dir);
+    let parent = dir.parent().filter(|_| opts.cache_dir.is_none());
+    if let Some(parent) = parent {
+        real_dir(parent)?;
+    }
     let (has_dir, has_pch) = (real_dir(&dir)?, real_dir(&pch_dir)?);
+    if let Some(parent) = parent.filter(|_| has_dir || has_pch) {
+        check_private(parent)?;
+    }
     let failed = |dir: &Path| format!("{} 읽기 실패", dir.display());
     let (mut obsolete, mut files, mut pch_files) = (BTreeSet::new(), Vec::new(), Vec::new());
     if has_dir {
@@ -3485,6 +3523,12 @@ mod tests {
             (format!("{other}-{key}.r28"), Kind::Live),
             (format!("{key}.tmp.1.2"), Kind::Live),
             (format!("{old}-{key}.tmp.1.2"), Kind::Live),
+            (format!("{key}.tmp.notes"), Kind::Unknown),
+            (format!("{key}.tmp.1"), Kind::Unknown),
+            (format!("{key}.tmp.1."), Kind::Unknown),
+            (format!("{key}.tmp..2"), Kind::Unknown),
+            (format!("{key}.tmp.1.2.3"), Kind::Unknown),
+            (format!("{key}.tmp.1.2x"), Kind::Unknown),
             (format!("{key}.r0"), Kind::Unknown),
             (format!("{key}.r027"), Kind::Unknown),
             (format!("{key}.r+27"), Kind::Unknown),

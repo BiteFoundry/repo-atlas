@@ -114,8 +114,15 @@ const CHILD: &str = "ATLAS_CPP_PRUNE_TEST";
 fn child() {
     match env::var(CHILD).as_deref() {
         Ok("prune") => {
-            let report = prune_cache(&PruneOptions::default()).unwrap();
-            eprintln!("RESULT {}", serde_json::to_string(&report).unwrap());
+            let all = env::var_os("ATLAS_CPP_PRUNE_ALL").is_some();
+            let report = match prune_cache(&PruneOptions {
+                all,
+                ..PruneOptions::default()
+            }) {
+                Ok(report) => json!(report),
+                Err(e) => json!({"error": format!("{e:#}")}),
+            };
+            eprintln!("RESULT {report}");
         }
         Ok(root) => {
             let stats = build(Path::new(root)).report.cache;
@@ -366,6 +373,9 @@ fn a_whole_prune_removes_all_or_nothing() {
         "cache/notes.txt",
         "cache/ab/notes.txt",
         "cache/ab/sub/x",
+        "cache/.cache-meta.tmp.backup",
+        &format!("cache/ab/{}.tmp.notes", "ab".repeat(32)),
+        &format!("cache-pch/{}.tmp.notes", "ab".repeat(32)),
         "cache/xy/x",
         "cache-pch/notes.txt",
     ];
@@ -427,6 +437,52 @@ fn a_prune_follows_no_symlink() {
     assert_eq!(prune(&dir, false, false).unwrap().removed_files, 1);
     assert!(!old.exists() && fs::symlink_metadata(&entry).is_ok());
     untouched();
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The default folder is only pruned in a parent a build would use: no symlink, and closed to
+/// other users.
+#[cfg(unix)]
+#[test]
+fn a_default_prune_needs_a_private_parent() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = temp("parent");
+    let real = root.join("real");
+    let (gone, _) = mixed(&real.join("cpp-cache"));
+    fs::rename(root.join("real/cache-pch"), root.join("real/cpp-cache-pch")).unwrap();
+    let mode = |m| fs::set_permissions(&real, fs::Permissions::from_mode(m)).unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    let parent = home.join("repo-atlas");
+    let exe = env::current_exe().unwrap();
+    let run = |all: bool| {
+        let mut vars = vec![("XDG_CACHE_HOME", home.as_path())];
+        vars.extend(all.then_some(("ATLAS_CPP_PRUNE_ALL", Path::new("1"))));
+        run_child(&exe, "prune", &vars).0
+    };
+
+    mode(0o700);
+    symlink(&real, &parent).unwrap();
+    let before = tree(&real);
+    for all in [false, true] {
+        let error = run(all)["error"].to_string();
+        assert!(error.contains("심볼릭 링크"), "{error}");
+    }
+    fs::remove_file(&parent).unwrap();
+
+    fs::rename(&real, &parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    for all in [false, true] {
+        let error = run(all)["error"].to_string();
+        assert!(error.contains("0700"), "{error}");
+    }
+    assert!(tree(&parent) == before);
+    // nor is the mode changed
+    let now = fs::metadata(&parent).unwrap().permissions().mode();
+    assert_eq!(now & 0o777, 0o755);
+
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(run(false)["removedFiles"], gone.len());
     fs::remove_dir_all(root).unwrap();
 }
 
