@@ -169,7 +169,7 @@ impl Profile {
 /// file clang did not find.
 /// Extracts forced-include (`-include`/`-imacros`) paths from `args`, returning `(path, forwarded)`.
 pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
-    const OTHER_VAL_OPTS: [&str; 18] = [
+    const OTHER_VAL_OPTS: [&str; 27] = [
         "-D",
         "-U",
         "-x",
@@ -184,6 +184,15 @@ pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
         "-fmodule-map-file",
         "--sysroot",
         "-resource-dir",
+        "-isysroot",
+        "-ivfsoverlay",
+        "-working-directory",
+        "-B",
+        "-F",
+        "--gcc-toolchain",
+        "-mllvm",
+        "-Xassembler",
+        "-Xlinker",
         "-internal-isystem",
         "-internal-externc-isystem",
         "-c-isystem",
@@ -195,7 +204,7 @@ pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
         Skip,
     }
     fn observe_forwarded<'a>(out: &mut Vec<(&'a str, bool)>, word: &'a str, expect: &mut Expect) {
-        const OTHER_VAL_OPTS: [&str; 18] = [
+        const OTHER_VAL_OPTS: [&str; 22] = [
             "-D",
             "-U",
             "-x",
@@ -210,6 +219,10 @@ pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
             "-fmodule-map-file",
             "--sysroot",
             "-resource-dir",
+            "-isysroot",
+            "-ivfsoverlay",
+            "-working-directory",
+            "--gcc-toolchain",
             "-internal-isystem",
             "-internal-externc-isystem",
             "-c-isystem",

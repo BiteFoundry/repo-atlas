@@ -508,46 +508,33 @@ impl Engine<'_> {
             ..Tu::default()
         };
         // Row 4 fallback (in-process parse when both a CWD-shadowed relative forced include AND a
-        // relative search env var exist so `-working-directory` cannot be passed): hide the
-        // shadowed process-CWD files via an ephemeral `-ivfsoverlay`, alias legitimate search-dir,
-        // resource-dir, and `CPATH=.`/`C*_INCLUDE_PATH=.` references at native precedence (A14),
-        // and parse source files located under `env_cwd` through the alias directory so ordinary
-        // source-relative `#include "..."` directives still find sibling files (A33).
-        let mut parse_file = unit.file.clone();
-        let _cwd_guard = if !has_explicit_working_directory(&args) && has_relative_search_env(&args)
+        // relative search env var exist so `-working-directory <unit.dir>` cannot be passed):
+        // isolate `<command line>` forced-header lookups via an ephemeral empty `-working-directory`
+        // and replay relative `CPATH`/`C*_INCLUDE_PATH` at their exact native preprocessor tiers
+        // (A14, A33, A37), while keeping `external_args` unguarded for external `clang`/`clang++`
+        // subprocesses (`diagnose_failure`, `emit_ir`) that already run in `unit.dir` with
+        // absolutized env vars (A38).
+        let external_args = args.clone();
+        let _empty_wd = if !has_explicit_working_directory(&args) && has_relative_search_env(&args)
         {
             let env_cwd = std::env::current_dir().unwrap_or_else(|_| unit.dir.clone());
             let shadowed = cwd_shadowed_forced_includes(unit, &args, &env_cwd, scope.symlinks_keep);
             if shadowed.is_empty() {
                 None
             } else {
-                let guard = match crate::vfs::CwdGuardVfs::create(&shadowed, &env_cwd) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        tu.failed = Some(format!("CWD guard overlay failed: {e}"));
-                        return tu;
-                    }
-                };
-                if let Some(rel) = crate::paths::relative_to(&env_cwd, &unit.file)
-                    && !rel.is_empty()
-                {
-                    parse_file = guard.alias().join(rel);
-                }
-                let base_args = args.clone();
-                apply_cwd_alias(
-                    &mut args,
-                    &env_cwd,
-                    guard.alias(),
-                    guard.alias_resource_dir(),
-                    c,
-                    scope.symlinks_keep,
-                );
-                args.push("-ivfsoverlay".into());
-                args.push(guard.path().to_string_lossy().into_owned());
-                if !c && scope.vfs_overlay.is_none() && uses_default_cxx_stdlib(&args) {
-                    args.extend(probe_vfs_cxx_tail_with(index, unit, &base_args, &args));
-                }
-                Some(guard)
+                let wd =
+                    match crate::vfs::EmptyWorkDir::create(relative_search_env_parent_depth(&args))
+                    {
+                        Ok(g) => g,
+                        Err(e) => {
+                            tu.failed = Some(format!("empty working directory failed: {e}"));
+                            return tu;
+                        }
+                    };
+                args.push("-working-directory".into());
+                args.push(wd.path().to_string_lossy().into_owned());
+                replay_relative_search_env(&mut args, &env_cwd, c, scope.symlinks_keep);
+                Some(wd)
             }
         } else {
             None
@@ -559,7 +546,7 @@ impl Engine<'_> {
         // libclang reads them against the process's, so the unit is parsed by absolute paths
         let parsed = self.parse_file(|| {
             index
-                .parser(&parse_file)
+                .parser(&unit.file)
                 .ignore_non_errors_from_included_files(true)
                 .arguments(&args)
                 .keep_going(!speculative)
@@ -570,7 +557,7 @@ impl Engine<'_> {
         let parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
-                tu.failed = Some(failure(unit, &args, self.drivers.get(tu.c), e));
+                tu.failed = Some(failure(unit, &external_args, self.drivers.get(tu.c), e));
                 return tu;
             }
         };
@@ -580,7 +567,13 @@ impl Engine<'_> {
             return tu;
         }
         let filter = self.atlas_ext.zip(loaded_pp);
-        let callback = collect_facts(&parsed, (unit, scope, &args), filter, &mut tu, &mut prof);
+        let callback = collect_facts(
+            &parsed,
+            (unit, scope, &external_args),
+            filter,
+            &mut tu,
+            &mut prof,
+        );
         if !opts.wants_ir(&tu, scope, callback) {
             drop(parsed);
             prof.lap("dispose");
@@ -601,8 +594,9 @@ impl Engine<'_> {
             let name = if tu.c { "clang" } else { "clang++" };
             match (self.drivers.get(tu.c))
                 .ok_or_else(|| format!("{name} driver missing"))
-                .and_then(|d| emit_ir(unit, scope, &args, d).map_err(|e| format!("{name}: {e}")))
-            {
+                .and_then(|d| {
+                    emit_ir(unit, scope, &external_args, d).map_err(|e| format!("{name}: {e}"))
+                }) {
                 Ok(ir) => tu.ir = Some(StoredIr::live(ir)),
                 Err(reason) => tu.ir_error = Some(reason),
             }

@@ -906,9 +906,10 @@ fn each_configuration_is_sampled_the_largest_first() {
     fs::remove_dir_all(&dir).expect("remove");
 }
 
-/// Exercises the real in-process (`worker: None`) Row 4 `CwdGuardVfs` + `CPATH=.` alias path,
-/// relative `-Xclang -internal-isystem`/`-internal-externc-isystem` (A26), and `probe_needs_resource_dir`
-/// isolation (A30) in a child invocation with custom CWD and `CPATH=.`.
+/// Exercises the real in-process (`worker: None`) Row 4 `EmptyWorkDir` + native env replay path
+/// (A14, A33, A37, A38, A42), relative `-Xclang -internal-isystem`/`-internal-externc-isystem`
+/// (A26), and `probe_needs_resource_dir` isolation (A30) in a child invocation with custom CWD
+/// (`sdk_cwd/include`) and relative `CPATH`/`C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH`.
 #[test]
 fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
     const CHILD_ENV: &str = "ATLAS_IN_PROCESS_CWD_CHILD";
@@ -925,7 +926,7 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
                     no_ir: true,
                     ..Scope::default()
                 },
-                sample_by_config: 10,
+                sample_by_config: 20,
                 max_samples: None,
                 jobs: 1,
                 worker: None,
@@ -935,11 +936,44 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
         let sem = report.semantic.expect("semantic");
         assert_eq!(sem.error_units, 0, "{sem:?}");
         assert_eq!(sem.failed_units, 0, "{sem:?}");
-        assert_eq!(sem.clean_units, 8, "{sem:?}");
+        assert_eq!(sem.clean_units, 12, "{sem:?}");
+
+        // A38: external IR generation (when `clang++` driver is present) uses unguarded
+        // `external_args` so C++ source-relative sibling includes in process CWD succeed in both
+        // AST and `emit_ir`.
+        let unit_dir = root.join("repo/sub");
+        let a38_src = root.join("sdk_cwd/include/a38_ir.cpp");
+        let a38_unit = atlas_cpp::parse::Unit {
+            file: a38_src.clone(),
+            dir: unit_dir.clone(),
+            args: vec![
+                "c++".into(),
+                "-fno-ms-compatibility".into(),
+                "-Igen".into(),
+                "-Wp,-include,local_pair.h".into(),
+                "-c".into(),
+                a38_src.to_string_lossy().into_owned(),
+            ],
+            outputs: Vec::new(),
+        };
+        let ir_scope = Scope {
+            root: root.clone(),
+            no_ir: false,
+            ..Scope::default()
+        };
+        let tu_ir = atlas_cpp::parse::Parser::new()
+            .expect("libclang")
+            .parse(&a38_unit, &ir_scope);
+        assert_eq!(tu_ir.error_count, 0, "{:?}", tu_ir.errors);
+        if let Some(err) = &tu_ir.ir_error {
+            assert!(
+                err.contains("clang++ driver missing"),
+                "A38: unexpected IR compile error: {err}"
+            );
+        }
 
         // A30: probe_needs_resource_dir ignores CWD-poisoned `-Wp,-include,probe_poison.h`
         // containing `#include "vendor/stddef.h"`.
-        let unit_dir = root.join("repo/sub");
         let clean_unit = atlas_cpp::parse::Unit {
             file: unit_dir.join("a.c"),
             dir: unit_dir.clone(),
@@ -968,19 +1002,24 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
     let dir = tree(
         "inproc-cwd-guard",
         &[
-            ("poison_cwd/config.h", "#error poison_config\n"),
-            ("poison_cwd/only_cwd.h", "#define ONLY_CWD 7\n"),
-            ("poison_cwd/lang_pref.h", "#define LANG_CWD_OK 11\n"),
-            ("poison_cwd/local_pair.h", "#define LOCAL_PAIR 13\n"),
+            ("sdk_cwd/parent_sibling.h", "#define PARENT_SIB 23\n"),
+            ("sdk_cwd/include/config.h", "#error poison_config\n"),
+            ("sdk_cwd/include/only_cwd.h", "#define ONLY_CWD 7\n"),
+            ("sdk_cwd/include/lang_pref.h", "#define LANG_CWD_OK 11\n"),
+            ("sdk_cwd/include/local_pair.h", "#define LOCAL_PAIR 13\n"),
+            ("sdk_cwd/include/res_choice.h", "#define RES_OK 29\n"),
             (
-                "poison_cwd/a33_src.c",
-                "#include \"local_pair.h\"\nint f33(void) { return GEN_PAIR + LOCAL_PAIR; }\n",
-            ),
-            (
-                "poison_cwd/probe_poison.h",
+                "sdk_cwd/include/probe_poison.h",
                 "#include \"vendor/stddef.h\"\n",
             ),
+            (
+                "sdk_cwd/include/a38_ir.cpp",
+                "#include \"local_pair.h\"\nstruct Base { virtual int v() const { return LOCAL_PAIR; } };\nstruct Der : Base { int v() const override { return GEN_PAIR + LOCAL_PAIR; } };\nint call_v(const Base* b) { return b->v(); }\n",
+            ),
             ("other_lang/lang_pref.h", "#error wrong_other_lang\n"),
+            ("repo/sub/pp_c/lang_pref.h", "#define PP_C_WINS 31\n"),
+            ("repo/sub/pp_cxx/lang_pref.h", "#define PP_CXX_WINS 37\n"),
+            ("repo/sub/fallback/res_choice.h", "#error fallback_res\n"),
             ("repo/sub/real/config.h", "#define FROM_REAL 1\n"),
             ("repo/sub/gen/local_pair.h", "#define GEN_PAIR 17\n"),
             ("repo/sub/int1/int_hdr.h", "#define INT_OK 2\n"),
@@ -1001,31 +1040,68 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
                 "repo/sub/g_lang_cpp.cpp",
                 "int flcpp() { return LANG_CWD_OK; }\n",
             ),
+            (
+                "repo/sub/h_pp_c.c",
+                "int fhpc(void) { return PP_C_WINS; }\n",
+            ),
+            (
+                "repo/sub/i_pp_cxx.cpp",
+                "int fhpcpp() { return PP_CXX_WINS; }\n",
+            ),
+            ("repo/sub/j_res.c", "int fjres(void) { return RES_OK; }\n"),
+            (
+                "repo/sub/k_direct_inc.c",
+                "int fkdir(void) { return FROM_REAL; }\n",
+            ),
         ],
     );
+    let sdk_cwd = dir.join("sdk_cwd");
+    let env_cwd = sdk_cwd.join("include");
+    let abs_local_pair = env_cwd
+        .join("local_pair.h")
+        .to_string_lossy()
+        .replace('\\', "/");
+    // A33 + A37: source in process CWD uses sibling `#include "local_pair.h"`, parent-relative
+    // `#include "../parent_sibling.h"`, and absolute `#include "<env_cwd>/local_pair.h"` while
+    // forced `-Wp,-include,local_pair.h` resolves to `gen/local_pair.h`.
+    let a33_src = env_cwd.join("a33_src.c");
+    fs::write(
+        &a33_src,
+        format!(
+            "#include \"local_pair.h\"\n#include \"../parent_sibling.h\"\n#include \"{abs_local_pair}\"\nint f33(void) {{ return GEN_PAIR + LOCAL_PAIR + PARENT_SIB; }}\n"
+        ),
+    )
+    .expect("write a33_src");
     let sub = dir.join("repo/sub");
-    let a33_src = dir.join("poison_cwd/a33_src.c");
+    let sdk_cwd_str = sdk_cwd.to_string_lossy().replace('\\', "/");
     let entries = json!([
         // A14: CPATH=. + -Ireal + conflicting poison_cwd/config.h -> -Ireal wins!
         {"directory": &sub, "file": "a.c", "command": "cc -Ireal -Wp,-include,config.h -c a.c"},
-        // A14: CPATH=. fallback when header exists ONLY in process CWD -> still found via alias!
+        // A14: CPATH=. fallback when header exists ONLY in process CWD -> still found!
         {"directory": &sub, "file": "b.c", "command": "cc -Ireal -Wp,-include,only_cwd.h -c b.c"},
         // A26: relative -Xclang -internal-isystem & -internal-externc-isystem resolve against unit.dir!
         {"directory": &sub, "file": "c.c", "command": "cc -Xclang -internal-isystem -Xclang int1 -Wp,-imacros,int_hdr.h -c c.c"},
         {"directory": &sub, "file": "d.c", "command": "cc -Xclang -internal-externc-isystem -Xclang int2 -Wp,-imacros,extc_hdr.h -c d.c"},
-        // A14 + C++ stdlib under CwdGuardVfs in-process
+        // A14 + C++ stdlib under Row 4 in-process isolation
         {"directory": &sub, "file": "e.cpp", "command": "c++ -Ireal -Wp,-include,config.h -c e.cpp"},
         // A14: C_INCLUDE_PATH=.:other_lang & CPLUS_INCLUDE_PATH=.:other_lang keep `.` ahead of `other_lang`!
         {"directory": &sub, "file": "f_lang_c.c", "command": "cc -nostdinc -Wp,-include,lang_pref.h -c f_lang_c.c"},
         {"directory": &sub, "file": "g_lang_cpp.cpp", "command": "c++ -nostdinc++ -Wp,-include,lang_pref.h -c g_lang_cpp.cpp"},
-        // A33: source file inside process CWD uses `#include "local_pair.h"` while forced `-Wp,-include,local_pair.h` reads `gen/local_pair.h`!
+        // A14: `-Wp,-c-isystem,pp_c` and `-Wp,-cxx-isystem,pp_cxx` stay strictly AHEAD of C*_INCLUDE_PATH!
+        {"directory": &sub, "file": "h_pp_c.c", "command": "cc -nostdinc -Wp,-c-isystem,pp_c -Wp,-include,lang_pref.h -c h_pp_c.c"},
+        {"directory": &sub, "file": "i_pp_cxx.cpp", "command": "c++ -nostdinc++ -Wp,-cxx-isystem,pp_cxx -Wp,-include,lang_pref.h -c i_pp_cxx.cpp"},
+        // A33: physical `-resource-dir` succeeds even when process CWD IS `<resource-dir>/include`!
+        {"directory": &sub, "file": "j_res.c", "command": format!("cc -resource-dir {sdk_cwd_str} -idirafter fallback -Wp,-include,res_choice.h -c j_res.c")},
+        // A42: direct `-include config.h` resolves via `-Ireal` instead of nonexistent `<unit.dir>/config.h`!
+        {"directory": &sub, "file": "k_direct_inc.c", "command": "cc -Ireal -include config.h -c k_direct_inc.c"},
+        // A33 + A37: source in process CWD with sibling, parent-relative, and absolute includes!
         {"directory": &sub, "file": &a33_src, "command": format!("cc -fno-ms-compatibility -Igen -Wp,-include,local_pair.h -c {}", a33_src.to_string_lossy().replace('\\', "/"))}
     ]);
     fs::write(dir.join("compile_commands.json"), entries.to_string()).expect("write");
     let lang_list = std::env::join_paths([std::path::Path::new("."), &dir.join("other_lang")])
         .expect("join_paths");
     let out = std::process::Command::new(std::env::current_exe().expect("exe"))
-        .current_dir(dir.join("poison_cwd"))
+        .current_dir(&env_cwd)
         .env("CPATH", ".")
         .env("C_INCLUDE_PATH", &lang_list)
         .env("CPLUS_INCLUDE_PATH", &lang_list)

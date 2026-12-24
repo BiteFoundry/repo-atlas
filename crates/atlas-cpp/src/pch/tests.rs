@@ -1165,9 +1165,9 @@ fn search_folders_come_in_the_order_clang_reads_them() {
         })
     };
     for (c_mode, lang) in [(false, "cxx"), (true, "c")] {
-        let order = [
-            "q", "inc", "cpath", "sys", lang, "sysafter", "joined", "after",
-        ];
+        // A39: `-isystem-after` is ignored by Clang in C/C++ driver mode, so it is excluded from
+        // active search directories while still consuming its separate operand cleanly.
+        let order = ["q", "inc", "cpath", "sys", lang, "after"];
         assert_eq!(env(c_mode).all, order.map(|d| root.join(d)));
         assert_eq!(env(c_mode).of("<x.h>")[0], root.join("inc"));
     }
@@ -1486,6 +1486,7 @@ fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem(
     }
     fs::write(root.join("fallback/choice.h"), "#define CHOICE 1\n").unwrap();
     let args = [
+        "--target=x86_64-linux-gnu",
         "-resource-dir",
         "sdk",
         "-Xclang",
@@ -1527,6 +1528,7 @@ fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem(
     );
     // A29: forwarded `-Xclang -nobuiltininc` / `-nostdsysteminc` must NOT hide driver `-resource-dir` / `--sysroot`.
     let xclang_excl = [
+        "--target=x86_64-linux-gnu",
         "-resource-dir",
         "sdk",
         "--sysroot=sr",
@@ -1599,7 +1601,8 @@ fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem(
     assert!(pos("q_pp") < pos("q_fe"), "{:?}", od.all);
     assert!(pos("s_pp") < pos("s_fe"), "{:?}", od.all);
     assert!(pos("a_pp") < pos("a_fe"), "{:?}", od.all);
-    // A36: lower-priority `-resource-dir` is NOT watched when `-Ireal` selected `choice.h` without `#include_next`.
+    // A36: lower-priority `-resource-dir` is NOT watched when `-Ireal` selected `choice.h` without `#include_next`,
+    // and repeated `-Ireal -Isecond -Ireal` does NOT watch `second/choice.h`.
     fs::create_dir_all(root.join("real")).unwrap();
     let real_choice = root.join("real").join("choice.h");
     fs::write(&real_choice, "#define CHOICE 9\n").unwrap();
@@ -1611,5 +1614,340 @@ fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem(
         !a36_shadows.contains(&root.join("sdk").join("include").join("choice.h")),
         "{a36_shadows:?}"
     );
+    let rep_args = ["-Ireal", "-Isecond", "-Ireal", "-Wp,-include,choice.h"].map(String::from);
+    let rep_dirs = search_dirs(&rep_args, &root, true);
+    assert_eq!(rep_dirs.all, [root.join("real"), root.join("second")]);
+    assert!(
+        !rep_dirs
+            .shadows_for_forced(&rep_args, std::slice::from_ref(&real_choice), &scope)
+            .contains(&root.join("second").join("choice.h"))
+    );
+    assert!(
+        !rep_dirs
+            .shadows_scan(&real_choice, &scope)
+            .paths
+            .contains(&root.join("second").join("choice.h"))
+    );
+    // A34 + A44: target-specific sysroot, multiarch (`arm-linux-gnueabi`, `-m32`), `sr/include`,
+    // Linux `-isysroot` ignored, Darwin `macosx14.0` + `usr/local/include` before `sdk/include`,
+    // and `aarch64-linux-musl` `usr/include` before `sdk/include`.
+    let linux_sr_args = [
+        "--target=aarch64-linux-gnu",
+        "--sysroot=sr",
+        "-resource-dir",
+        "sdk",
+    ]
+    .map(String::from);
+    let linux_sr = search_dirs(&linux_sr_args, &root, true);
+    assert_eq!(
+        linux_sr.all,
+        [
+            root.join("sdk/include"),
+            root.join("sr/usr/local/include"),
+            root.join("sr/usr/include/aarch64-linux-gnu"),
+            root.join("sr/include"),
+            root.join("sr/usr/include"),
+        ]
+    );
+    let linux_isys_only = ["--target=aarch64-linux-gnu", "-isysroot", "other_sr"].map(String::from);
+    assert!(search_dirs(&linux_isys_only, &root, true).all.is_empty());
+    let darwin_args = [
+        "--target=x86_64-apple-macosx14.0",
+        "--sysroot=sr",
+        "-isysroot",
+        "other_sr",
+        "-resource-dir",
+        "sdk",
+    ]
+    .map(String::from);
+    assert_eq!(
+        search_dirs(&darwin_args, &root, true).all,
+        [
+            root.join("other_sr/usr/local/include"),
+            root.join("sdk/include"),
+            root.join("other_sr/usr/include"),
+        ]
+    );
+    let musl_args = [
+        "--target=aarch64-linux-musl",
+        "--sysroot=sr",
+        "-resource-dir",
+        "sdk",
+    ]
+    .map(String::from);
+    assert_eq!(
+        search_dirs(&musl_args, &root, true).all,
+        [
+            root.join("sr/usr/local/include"),
+            root.join("sr/usr/include/aarch64-linux-gnu"),
+            root.join("sr/include"),
+            root.join("sr/usr/include"),
+            root.join("sdk/include"),
+        ]
+    );
+    let m32_args = ["--target=x86_64-linux-gnu", "-m32", "--sysroot=sr"].map(String::from);
+    assert!(
+        search_dirs(&m32_args, &root, true)
+            .all
+            .contains(&root.join("sr/usr/include/i386-linux-gnu"))
+    );
+    let eabi_args = ["--target=arm-linux-gnueabi", "--sysroot=sr"].map(String::from);
+    let eabi_dirs = search_dirs(&eabi_args, &root, true);
+    assert!(
+        eabi_dirs
+            .all
+            .contains(&root.join("sr/usr/include/arm-linux-gnueabi"))
+    );
+    assert!(
+        !eabi_dirs
+            .all
+            .contains(&root.join("sr/usr/include/arm-linux-gnueabihf"))
+    );
+    // A35: `-Wp,-c-isystem` before `-Xclang -c-isystem`, and `-Wp,-internal-isystem` before
+    // `-resource-dir` before `-Xclang -internal-isystem`.
+    let ch_args = [
+        "-resource-dir",
+        "sdk",
+        "-Xclang",
+        "-c-isystem",
+        "-Xclang",
+        "fe_c",
+        "-Wp,-c-isystem,pp_c",
+        "-Xclang",
+        "-internal-isystem",
+        "-Xclang",
+        "fe_int",
+        "-Wp,-internal-isystem,pp_int",
+    ]
+    .map(String::from);
+    assert_eq!(
+        search_dirs(&ch_args, &root, true).all,
+        [
+            root.join("pp_c"),
+            root.join("fe_c"),
+            root.join("pp_int"),
+            root.join("sdk/include"),
+            root.join("fe_int"),
+        ]
+    );
+    // A39: inactive `-isystem-after` does NOT drop `-Iearly`, while implicit Linux `/usr/include`
+    // DOES drop `-I/usr/include` ahead of `-Isecond`.
+    let sa_args = ["-Iearly", "-Ireal", "-isystem-after", "early"].map(String::from);
+    assert_eq!(
+        search_dirs(&sa_args, &root, true).all,
+        [root.join("early"), root.join("real")]
+    );
+    let usr_args = [
+        "--target=aarch64-linux-gnu",
+        "-I/usr/include",
+        "-Isecond",
+        "-Wp,-include,stdc-predef.h",
+    ]
+    .map(String::from);
+    let usr_dirs = search_dirs(&usr_args, &root, true);
+    assert_eq!(usr_dirs.all, [root.join("second")]);
+    assert!(
+        usr_dirs
+            .shadows_for_forced(
+                &usr_args,
+                &[PathBuf::from("/usr/include/stdc-predef.h")],
+                &scope
+            )
+            .contains(&root.join("second").join("stdc-predef.h"))
+    );
+    // A40: `#include_next` watches its actual operand (NOT the forced header's name), and
+    // conditional `__has_include_next` watches `-idirafter` candidates.
+    fs::write(
+        root.join("real/next_wrap.h"),
+        "#include_next <other_target.h>\n#if __has_include_next(<cond_next.h>)\n#include_next <cond_next.h>\n#endif\n",
+    )
+    .unwrap();
+    let a40_args = [
+        "-Ireal",
+        "-Isecond",
+        "-idirafter",
+        "fallback",
+        "-Wp,-include,next_wrap.h",
+    ]
+    .map(String::from);
+    let a40_dirs = search_dirs(&a40_args, &root, true);
+    let next_wrap = root.join("real/next_wrap.h");
+    let forced_sh =
+        a40_dirs.shadows_for_forced(&a40_args, std::slice::from_ref(&next_wrap), &scope);
+    assert!(
+        !forced_sh.contains(&root.join("second/next_wrap.h")),
+        "A40: must not falsely watch second/next_wrap.h: {forced_sh:?}"
+    );
+    let scan_sh = a40_dirs.shadows_scan(&next_wrap, &scope).paths;
+    assert!(
+        scan_sh.contains(&root.join("second/other_target.h")),
+        "{scan_sh:?}"
+    );
+    assert!(
+        scan_sh.contains(&root.join("fallback/cond_next.h")),
+        "{scan_sh:?}"
+    );
+    // A41: sysroot-relative `-I=/custom` and `-Wp,-I,=/custom` expand against effective frontend sysroot.
+    let eq_args = [
+        "--sysroot=sr",
+        "-I=/custom1",
+        "-Wp,-I,=/custom2",
+        "-idirafter",
+        "fallback",
+    ]
+    .map(String::from);
+    let eq_dirs = search_dirs(&eq_args, &root, true);
+    assert_eq!(
+        eq_dirs.all[..2],
+        [root.join("sr/custom1"), root.join("sr/custom2")]
+    );
+    // A43: persistent PCH group key distinguishes `-resource-dir` commands from legacy keys.
+    let store = store::Store::new(&root.join("cache"), "salt");
+    let plain_args: Vec<String> = ["-Ireal"].map(String::from).into();
+    let res_args: Vec<String> = ["-Ireal", "-resource-dir", "sdk"].map(String::from).into();
+    assert!(search_dirs(&res_args, &root, true).uses_v2_search());
+    assert!(!search_dirs(&plain_args, &root, true).uses_v2_search());
+    assert_ne!(
+        store.group(true, &root, &res_args),
+        store.group(true, &root, &plain_args)
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Differential checks against live `libclang` verifying target-specific system ordering,
+/// duplicate removal, sysroot-relative `-I=`, and conditional `#include_next` match `SearchDirs`.
+#[test]
+fn search_dirs_match_libclang_differentially() {
+    let root = crate::paths::canonical(&std::env::temp_dir())
+        .join(format!("atlas-pch-diff-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for d in [
+        "sr/usr/local/include",
+        "sr/include",
+        "sr/usr/include/aarch64-linux-gnu",
+        "sr/usr/include",
+        "sr/custom",
+        "sdk/include",
+        "real",
+        "second",
+        "fallback",
+    ] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let src = root.join("probe.c");
+    fs::write(&src, "int ok(void) { return 0; }\n").unwrap();
+    let _lock = crate::lock();
+    let clang = clang::Clang::new().expect("libclang");
+    let index = clang::Index::new(&clang, false, false);
+    let parse_includes = |args: &[String]| -> Vec<PathBuf> {
+        let tu = index
+            .parser(&src)
+            .arguments(args)
+            .detailed_preprocessing_record(true)
+            .parse()
+            .expect("parse");
+        let mut found = Vec::new();
+        for c in tu.get_entity().get_children() {
+            if c.get_kind() == clang::EntityKind::InclusionDirective
+                && let Some(f) = c.get_file()
+            {
+                found.push(crate::paths::normalize_path(&f.get_path(), false));
+            }
+        }
+        found
+    };
+    let s = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+    let norm = |rel: &str| crate::paths::normalize_path(&root.join(rel), false);
+    let scope = Scope {
+        root: root.clone(),
+        ..Scope::default()
+    };
+
+    // 1. A44: Darwin `sr/usr/local/include` precedes `sdk/include`.
+    fs::write(root.join("sdk/include/d44.h"), "#define D44 1\n").unwrap();
+    let darwin_args = vec![
+        "--target=arm64-apple-darwin".into(),
+        "-isysroot".into(),
+        s("sr"),
+        "-resource-dir".into(),
+        s("sdk"),
+        "-Wp,-include,d44.h".into(),
+    ];
+    let incs_before = parse_includes(&darwin_args);
+    assert!(incs_before.contains(&norm("sdk/include/d44.h")));
+    let darwin_dirs = search_dirs(&darwin_args, &root, true);
+    let darwin_sh = darwin_dirs.shadows_for_forced(&darwin_args, &incs_before, &scope);
+    assert!(darwin_sh.contains(&root.join("sr/usr/local/include/d44.h")));
+    fs::write(root.join("sr/usr/local/include/d44.h"), "#define D44 2\n").unwrap();
+    assert!(parse_includes(&darwin_args).contains(&norm("sr/usr/local/include/d44.h")));
+
+    // 2. A44 + A34: `aarch64-linux-musl` searches `sr/include` before `sdk/include`.
+    fs::write(root.join("sdk/include/m44.h"), "#define M44 1\n").unwrap();
+    let musl_args = vec![
+        "--target=aarch64-linux-musl".into(),
+        format!("--sysroot={}", s("sr")),
+        "-resource-dir".into(),
+        s("sdk"),
+        "-Wp,-include,m44.h".into(),
+    ];
+    let musl_before = parse_includes(&musl_args);
+    assert!(musl_before.contains(&norm("sdk/include/m44.h")));
+    let musl_dirs = search_dirs(&musl_args, &root, true);
+    assert!(
+        musl_dirs
+            .shadows_for_forced(&musl_args, &musl_before, &scope)
+            .contains(&root.join("sr/include/m44.h"))
+    );
+    fs::write(root.join("sr/include/m44.h"), "#define M44 2\n").unwrap();
+    assert!(parse_includes(&musl_args).contains(&norm("sr/include/m44.h")));
+
+    // 3. A41: `--sysroot=sr -Wp,-I,=/custom -idirafter fallback` switches when `sr/custom/e41.h` appears.
+    fs::write(root.join("fallback/e41.h"), "#define E41 1\n").unwrap();
+    let eq_args = vec![
+        "-nostdinc".into(),
+        format!("--sysroot={}", s("sr")),
+        "-Wp,-I,=/custom".into(),
+        "-idirafter".into(),
+        s("fallback"),
+        "-Wp,-include,e41.h".into(),
+    ];
+    let eq_before = parse_includes(&eq_args);
+    assert!(eq_before.contains(&norm("fallback/e41.h")));
+    let eq_dirs = search_dirs(&eq_args, &root, true);
+    assert!(
+        eq_dirs
+            .shadows_for_forced(&eq_args, &eq_before, &scope)
+            .contains(&root.join("sr/custom/e41.h"))
+    );
+    fs::write(root.join("sr/custom/e41.h"), "#define E41 2\n").unwrap();
+    assert!(parse_includes(&eq_args).contains(&norm("sr/custom/e41.h")));
+
+    // 4. A40: conditional `#if __has_include_next(<c40.h>)` with `-Ireal -idirafter fallback`.
+    fs::write(
+        root.join("real/c40.h"),
+        "#define C40 1\n#if __has_include_next(<c40.h>)\n#include_next <c40.h>\n#endif\n",
+    )
+    .unwrap();
+    let c40_args = vec![
+        "-nostdinc".into(),
+        "-I".into(),
+        s("real"),
+        "-idirafter".into(),
+        s("fallback"),
+        "-Wp,-include,c40.h".into(),
+    ];
+    let c40_before = parse_includes(&c40_args);
+    assert_eq!(c40_before, vec![norm("real/c40.h")]);
+    let c40_dirs = search_dirs(&c40_args, &root, true);
+    assert!(
+        c40_dirs
+            .shadows_scan(&root.join("real/c40.h"), &scope)
+            .paths
+            .contains(&root.join("fallback/c40.h"))
+    );
+    fs::write(root.join("fallback/c40.h"), "#define C40_NEXT 2\n").unwrap();
+    let c40_after = parse_includes(&c40_args);
+    assert!(c40_after.contains(&norm("fallback/c40.h")), "{c40_after:?}");
+
     fs::remove_dir_all(&root).unwrap();
 }

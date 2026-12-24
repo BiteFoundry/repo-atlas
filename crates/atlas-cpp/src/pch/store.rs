@@ -250,6 +250,15 @@ impl Store {
             cwd.to_string_lossy().into_owned(),
         ];
         parts.extend(args.iter().cloned());
+        // A43: version persistent PCH group keys when v0.9.0 search/shadow semantics change so
+        // pre-v0.9.0 manifests missing resource-dir/sysroot/forwarded shadows cannot stay eligible.
+        let dirs = super::search_dirs(args, cwd, c_mode);
+        if dirs.uses_v2_search()
+            || crate::parse::has_forwarded_forced_include(args)
+            || crate::parse::has_relative_forced_include(args)
+        {
+            parts.push("search_shadow_v2".into());
+        }
         for (name, value) in super::search_env(args) {
             parts.extend([name, value]);
         }

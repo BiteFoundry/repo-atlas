@@ -126,138 +126,59 @@ impl Drop for OverlayVfs {
     }
 }
 
-/// Ephemeral `-ivfsoverlay` YAML file that hides specific process-CWD files shadowing relative
-/// forced includes (`-include`/`-imacros`) when relative include env vars prevent passing
-/// `-working-directory`, while exposing `env_cwd` through a virtual alias directory so legitimate
-/// search-dir / `CPATH=.` references preserve Clang's native search precedence (A14, A31).
-pub(crate) struct CwdGuardVfs {
-    yaml_path: PathBuf,
-    alias_dir: PathBuf,
-    alias_resource_dir: PathBuf,
+/// Ephemeral empty working directory used for in-process (`worker: None`) Row 4 CWD isolation
+/// when both a process-CWD-shadowed relative forced include AND a relative header-search env var
+/// (`CPATH` / `C_INCLUDE_PATH` / `CPLUS_INCLUDE_PATH`) are present. Passing
+/// `-working-directory <leaf>` isolates `<command line>` forced-header CWD lookups without masking
+/// real source-relative, parent-relative, absolute, resource-dir, or sysroot files (A14, A33,
+/// A37). Nested empty subdirs ensure relative env entries with `..` stay inside the private empty
+/// root.
+pub(crate) struct EmptyWorkDir {
+    root: PathBuf,
+    leaf: PathBuf,
 }
 
-impl CwdGuardVfs {
-    pub(crate) fn create(shadowed: &[PathBuf], env_cwd: &Path) -> std::io::Result<Self> {
+impl EmptyWorkDir {
+    pub(crate) fn create(parent_depth: usize) -> std::io::Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self::create_in(&std::env::temp_dir(), &NEXT, shadowed, env_cwd)
+        Self::create_in(&std::env::temp_dir(), &NEXT, parent_depth)
     }
 
     fn create_in(
         tmp_dir: &Path,
         next: &std::sync::atomic::AtomicU64,
-        shadowed: &[PathBuf],
-        env_cwd: &Path,
+        parent_depth: usize,
     ) -> std::io::Result<Self> {
-        use std::io::Write;
         let pid = std::process::id();
-        let (yaml_path, mut file, n) = loop {
+        let root = loop {
             let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let cand = crate::paths::simplify(
-                tmp_dir.join(format!("repo-atlas-cwd-guard-{pid}-{n}.yaml")),
-            );
-            let absent_cand =
-                crate::paths::simplify(tmp_dir.join(format!("repo-atlas-absent-{pid}-{n}")));
-            let alias_cand =
-                crate::paths::simplify(tmp_dir.join(format!("repo-atlas-cwd-alias-{pid}-{n}")));
-            let alias_res_cand =
-                crate::paths::simplify(tmp_dir.join(format!("repo-atlas-cwd-res-{pid}-{n}")));
-            if absent_cand.exists() || alias_cand.exists() || alias_res_cand.exists() {
-                continue;
-            }
-            match std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(&cand)
-            {
-                Ok(f) => break (cand, f, n),
+            let cand = crate::paths::simplify(tmp_dir.join(format!("repo-atlas-wd-{pid}-{n}")));
+            match std::fs::create_dir(&cand) {
+                Ok(()) => break cand,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
         };
-        let absent = crate::paths::simplify(tmp_dir.join(format!("repo-atlas-absent-{pid}-{n}")));
-        let alias_dir =
-            crate::paths::simplify(tmp_dir.join(format!("repo-atlas-cwd-alias-{pid}-{n}")));
-        let alias_resource_dir =
-            crate::paths::simplify(tmp_dir.join(format!("repo-atlas-cwd-res-{pid}-{n}")));
-        let mut dirs: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
-        for (i, path) in shadowed.iter().enumerate() {
-            let Some(parent) = path.parent() else {
-                continue;
-            };
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            let dir_key = clang_path(parent);
-            let dir_key = if dir_key.len() > 1 {
-                dir_key.trim_end_matches('/').to_owned()
-            } else {
-                dir_key
-            };
-            let ext = clang_path(&absent.join(format!("h{i}")));
-            dirs.entry(dir_key).or_default().push(json!({
-                "name": name,
-                "type": "file",
-                "external-contents": ext,
-            }));
+        let depth = parent_depth.clamp(1, 32);
+        let mut leaf = root.clone();
+        for i in 0..depth {
+            leaf.push(format!(".a{i}"));
+            if let Err(e) = std::fs::create_dir(&leaf) {
+                let _ = std::fs::remove_dir_all(&root);
+                return Err(e);
+            }
         }
-        let mut roots: Vec<_> = dirs
-            .into_iter()
-            .map(|(name, contents)| {
-                json!({
-                    "name": name,
-                    "type": "directory",
-                    "contents": contents,
-                })
-            })
-            .collect();
-        roots.push(json!({
-            "name": clang_path(&alias_dir),
-            "type": "directory-remap",
-            "external-contents": clang_path(env_cwd),
-        }));
-        roots.push(json!({
-            "name": clang_path(&alias_resource_dir.join("include")),
-            "type": "directory-remap",
-            "external-contents": clang_path(env_cwd),
-        }));
-        let yaml = json!({
-            "version": 0,
-            "case-sensitive": cfg!(not(windows)),
-            "use-external-names": true,
-            "fallthrough": true,
-            "roots": roots,
-        });
-        if let Err(e) = file
-            .write_all(yaml.to_string().as_bytes())
-            .and_then(|()| file.flush())
-        {
-            drop(file);
-            let _ = std::fs::remove_file(&yaml_path);
-            return Err(e);
-        }
-        Ok(Self {
-            yaml_path,
-            alias_dir,
-            alias_resource_dir,
-        })
+        Ok(Self { root, leaf })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.yaml_path
-    }
-
-    pub(crate) fn alias(&self) -> &Path {
-        &self.alias_dir
-    }
-
-    pub(crate) fn alias_resource_dir(&self) -> &Path {
-        &self.alias_resource_dir
+        &self.leaf
     }
 }
 
-impl Drop for CwdGuardVfs {
+impl Drop for EmptyWorkDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.yaml_path);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -434,59 +355,27 @@ mod tests {
     }
 
     #[test]
-    fn cwd_guard_vfs_hides_only_listed_shadow_files_in_libclang() {
-        let dir = tree(
-            "cwd-guard",
-            &["poison/h.h", "poison/keep.h", "real/h.h", "src/a.c"],
-        );
-        std::fs::write(dir.join("poison/h.h"), "#error wrong_poison\n").unwrap();
-        std::fs::write(dir.join("poison/keep.h"), "#define KEPT 7\n").unwrap();
-        std::fs::write(dir.join("real/h.h"), "#define REAL 5\n").unwrap();
-        std::fs::write(
-            dir.join("src/a.c"),
-            "#include \"keep.h\"\nint f(void) { return REAL + KEPT; }\n",
-        )
-        .unwrap();
-        let guard =
-            CwdGuardVfs::create(&[dir.join("poison/h.h")], &dir.join("poison")).expect("guard");
-        let _lock = crate::lock();
-        let clang = clang::Clang::new().expect("clang");
-        let index = clang::Index::new(&clang, false, false);
-        let args = vec![
-            "-I".into(),
-            dir.join("poison").to_string_lossy().into_owned(),
-            "-I".into(),
-            dir.join("real").to_string_lossy().into_owned(),
-            "-ivfsoverlay".into(),
-            guard.path().to_string_lossy().into_owned(),
-            "-Wp,-include,h.h".into(),
-        ];
-        let tu = index
-            .parser(dir.join("src/a.c"))
-            .arguments(&args)
-            .parse()
-            .expect("parse");
-        let errs: Vec<_> = tu
-            .get_diagnostics()
-            .into_iter()
-            .filter(|d| d.get_severity() >= clang::diagnostic::Severity::Error)
-            .map(|d| d.get_text())
-            .collect();
-        assert!(errs.is_empty(), "{errs:?}");
-        // A31: pre-existing file at the next counter slot is neither overwritten nor deleted.
+    fn empty_work_dir_creates_exclusively_and_cleans_up_on_drop() {
+        let dir = tree("empty-wd", &[]);
         let pid = std::process::id();
-        let pre = dir.join(format!("repo-atlas-cwd-guard-{pid}-0.yaml"));
-        std::fs::write(&pre, "sentinel").unwrap();
+        // A31: pre-existing directory at counter slot 0 is neither overwritten nor removed.
+        let pre = dir.join(format!("repo-atlas-wd-{pid}-0"));
+        std::fs::create_dir(&pre).unwrap();
+        std::fs::write(pre.join("keep.txt"), "sentinel").unwrap();
         let next = std::sync::atomic::AtomicU64::new(0);
-        let g2 =
-            CwdGuardVfs::create_in(&dir, &next, &[dir.join("poison/h.h")], &dir.join("poison"))
-                .expect("collision retry");
-        assert_ne!(g2.path(), pre.as_path());
-        drop(g2);
-        assert_eq!(std::fs::read_to_string(&pre).unwrap(), "sentinel");
-        let yaml_path = guard.path().to_path_buf();
-        drop(guard);
-        assert!(!yaml_path.exists());
+        let wd = EmptyWorkDir::create_in(&dir, &next, 3).expect("wd");
+        assert!(wd.path().is_dir());
+        assert_ne!(wd.root, pre);
+        // Going up 2 levels stays inside the private empty root (no files visible).
+        let up2 = wd.path().parent().unwrap().parent().unwrap();
+        assert!(up2.starts_with(&wd.root));
+        let root_path = wd.root.clone();
+        drop(wd);
+        assert!(!root_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(pre.join("keep.txt")).unwrap(),
+            "sentinel"
+        );
         std::fs::remove_dir_all(&dir).expect("remove");
     }
 }
