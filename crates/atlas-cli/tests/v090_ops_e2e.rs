@@ -981,27 +981,49 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
         "{next_after:#}"
     );
 
-    // A29: creating a higher-priority `-resource-dir` header invalidates a cached `-idirafter`
-    // build (`shadowed`), and A32: editing an UNSELECTED `-resource-dir` header when `-Ireal`
-    // won does NOT produce a false `depModified` cache miss.
+    // A29 + A32 + A35 + A36:
+    // - A29: creating a higher-priority `-resource-dir` header invalidates a cached `-idirafter`
+    //   build (`shadowed`), even when `-Xclang -nobuiltininc` was forwarded.
+    // - A32: editing an UNSELECTED `-resource-dir` header when `-Ireal` won does NOT produce a
+    //   false `depModified` miss.
+    // - A35: creating a header in `-Wp,-isystem,second` ahead of `-Xclang -isystem first`
+    //   invalidates a transitive `#include <nested.h>` (`shadowed`).
+    // - A36: creating a LOWER-priority `-resource-dir` header when `-Ireal` already selected the
+    //   forced header does NOT produce a false `shadowed` miss.
     w.write("sdk_a29/include/.keep", "");
     w.write("repo/a29/fallback/choice.h", "#define CHOICE 1\n");
     w.write("repo/a29/real/selected.h", "#define SEL 10\n");
+    w.write("repo/a29/real/only_real.h", "#define ONLY_REAL 20\n");
     w.write("sdk_a29/include/selected.h", "#define SEL 99\n");
+    w.write("repo/a29/wrap/wrapper.h", "#include <nested.h>\n");
+    w.write("repo/a29/first/nested.h", "#define NESTED 1\n");
+    w.write("repo/a29/second/.keep", "");
     w.write("repo/a29/u1.c", "int main(void) { return CHOICE; }\n");
     w.write("repo/a29/u2.c", "int u2(void) { return SEL; }\n");
+    w.write("repo/a29/u3.c", "int u3(void) { return ONLY_REAL; }\n");
+    w.write("repo/a29/u4.c", "int u4(void) { return NESTED; }\n");
     let a29_dir = w.0.join("repo/a29");
     let sdk_a29_str = w.0.join("sdk_a29").to_string_lossy().replace('\\', "/");
     let a29_cdb = json!([
         {
             "directory": &a29_dir,
             "file": "u1.c",
-            "command": format!("cc -resource-dir {sdk_a29_str} -idirafter fallback -Wp,-include,choice.h -c u1.c")
+            "command": format!("cc -resource-dir {sdk_a29_str} -Xclang -nobuiltininc -idirafter fallback -Wp,-include,choice.h -c u1.c")
         },
         {
             "directory": &a29_dir,
             "file": "u2.c",
             "command": format!("cc -Ireal -resource-dir {sdk_a29_str} -Wp,-include,selected.h -c u2.c")
+        },
+        {
+            "directory": &a29_dir,
+            "file": "u3.c",
+            "command": format!("cc -Ireal -resource-dir {sdk_a29_str} -Wp,-include,only_real.h -c u3.c")
+        },
+        {
+            "directory": &a29_dir,
+            "file": "u4.c",
+            "command": "cc -Xclang -isystem -Xclang first -Wp,-isystem,second -Iwrap -Wp,-include,wrapper.h -c u4.c"
         }
     ]);
     w.write("a29.json", a29_cdb.to_string());
@@ -1047,26 +1069,30 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
         assert_eq!(out.status.code(), Some(0));
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    assert_eq!(inspect_a29()["hits"], 2);
-    // A32: editing the UNSELECTED `sdk_a29/include/selected.h` keeps both entries hitting!
+    assert_eq!(inspect_a29()["hits"], 4);
+    // A32 + A36: editing unselected `sdk_a29/include/selected.h` AND creating lower-priority
+    // `sdk_a29/include/only_real.h` both keep all 4 entries hitting!
     w.write("sdk_a29/include/selected.h", "#define SEL 100\n");
-    assert_eq!(inspect_a29()["hits"], 2);
-    // A29: creating `sdk_a29/include/choice.h` shadows `fallback/choice.h` and invalidates u1.c!
+    w.write("sdk_a29/include/only_real.h", "#define ONLY_REAL 99\n");
+    assert_eq!(inspect_a29()["hits"], 4);
+    // A29 + A35: creating `sdk_a29/include/choice.h` (higher than `-idirafter`) AND
+    // `repo/a29/second/nested.h` (`-Wp,-isystem` ahead of `-Xclang -isystem`) both report `shadowed`!
     w.write("sdk_a29/include/choice.h", "#define CHOICE 2\n");
+    w.write("repo/a29/second/nested.h", "#define NESTED 2\n");
     let after_shadow = inspect_a29();
-    assert_eq!(after_shadow["hits"], 1, "{after_shadow:#}");
+    assert_eq!(after_shadow["hits"], 2, "{after_shadow:#}");
     assert_eq!(
         after_shadow["missReasons"],
-        json!({"shadowed": 1}),
+        json!({"shadowed": 2}),
         "{after_shadow:#}"
     );
     // A32: editing the SELECTED `real/selected.h` invalidates u2.c (`depModified`)!
     w.write("repo/a29/real/selected.h", "#define SEL 11\n");
     let after_sel = inspect_a29();
-    assert_eq!(after_sel["hits"], 0, "{after_sel:#}");
+    assert_eq!(after_sel["hits"], 1, "{after_sel:#}");
     assert_eq!(
         after_sel["missReasons"],
-        json!({"depModified": 1, "shadowed": 1}),
+        json!({"depModified": 1, "shadowed": 2}),
         "{after_sel:#}"
     );
 }

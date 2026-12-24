@@ -1616,9 +1616,9 @@ impl Session<'_> {
             }
         }
         // Relative forced includes (`-include`/`-imacros`) stay relative to preserve Clang's
-        // search-directory position for `#include_next`; record nonexistent search-dir candidates
-        // across direct, env, forwarded, resource-dir, internal-isystem, and sysroot tiers (A29).
-        for cand in dirs.shadows_for_forced(args, self.scope) {
+        // search-directory position for `#include_next`; record nonexistent higher-priority
+        // candidates capable of superseding each selected forced header (A29, A36).
+        for cand in dirs.shadows_for_forced(args, includes, self.scope) {
             all.push(self.generic(&cand.to_string_lossy()).into_owned());
         }
         if !computed_dirs.is_empty() {

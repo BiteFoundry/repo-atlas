@@ -1503,7 +1503,8 @@ fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem(
         root: root.clone(),
         ..Scope::default()
     };
-    let shadows = dirs.shadows_for_forced(&args, &scope);
+    let fallback_choice = root.join("fallback").join("choice.h");
+    let shadows = dirs.shadows_for_forced(&args, std::slice::from_ref(&fallback_choice), &scope);
     assert!(
         shadows.contains(&root.join("sdk").join("include").join("choice.h")),
         "{shadows:?}"
@@ -1517,12 +1518,98 @@ fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem(
         "{shadows:?}"
     );
     // `fallback/choice.h` already exists, so it is not listed as a missing shadow candidate.
-    assert!(!shadows.contains(&root.join("fallback").join("choice.h")));
+    assert!(!shadows.contains(&fallback_choice));
     // Also verify `shadows_for_files` sees `sdk/include` ahead of `fallback` for `#include` files.
-    let file_shadows = dirs.shadows_for_files([root.join("fallback/choice.h").as_path()], &scope);
+    let file_shadows = dirs.shadows_for_files([fallback_choice.as_path()], &scope);
     assert!(
         file_shadows.contains(&root.join("sdk").join("include").join("choice.h")),
         "{file_shadows:?}"
+    );
+    // A29: forwarded `-Xclang -nobuiltininc` / `-nostdsysteminc` must NOT hide driver `-resource-dir` / `--sysroot`.
+    let xclang_excl = [
+        "-resource-dir",
+        "sdk",
+        "--sysroot=sr",
+        "-Xclang",
+        "-nobuiltininc",
+        "-Xclang",
+        "-nostdsysteminc",
+        "-idirafter",
+        "fallback",
+        "-Wp,-include,choice.h",
+    ]
+    .map(String::from);
+    let excl_dirs = search_dirs(&xclang_excl, &root, true);
+    let excl_shadows =
+        excl_dirs.shadows_for_forced(&xclang_excl, std::slice::from_ref(&fallback_choice), &scope);
+    assert!(
+        excl_shadows.contains(&root.join("sdk").join("include").join("choice.h")),
+        "{excl_shadows:?}"
+    );
+    assert!(
+        excl_shadows.contains(&root.join("sr").join("usr").join("include").join("choice.h")),
+        "{excl_shadows:?}"
+    );
+    // A34: Linux `--sysroot` wins over `-isysroot` and tracks nonexistent target multiarch dir.
+    let ma_args = [
+        "--target=aarch64-unknown-linux-gnu",
+        "--sysroot=sr",
+        "-isysroot",
+        "other_sr",
+        "-idirafter",
+        "fallback",
+        "-Wp,-include,choice.h",
+    ]
+    .map(String::from);
+    let ma_dirs = search_dirs(&ma_args, &root, true);
+    let ma_shadows =
+        ma_dirs.shadows_for_forced(&ma_args, std::slice::from_ref(&fallback_choice), &scope);
+    assert!(
+        ma_shadows.contains(
+            &root
+                .join("sr")
+                .join("usr")
+                .join("include")
+                .join("aarch64-linux-gnu")
+                .join("choice.h")
+        ),
+        "{ma_shadows:?}"
+    );
+    // A35: `-Wp,` preprocessor dirs precede `-Xclang` frontend dirs for `-isystem`, `-iquote`, `-idirafter`.
+    let order_args = [
+        "-Xclang",
+        "-iquote",
+        "-Xclang",
+        "q_fe",
+        "-Wp,-iquote,q_pp",
+        "-Xclang",
+        "-isystem",
+        "-Xclang",
+        "s_fe",
+        "-Wp,-isystem,s_pp",
+        "-Xclang",
+        "-idirafter",
+        "-Xclang",
+        "a_fe",
+        "-Wp,-idirafter,a_pp",
+    ]
+    .map(String::from);
+    let od = search_dirs(&order_args, &root, true);
+    let pos = |name: &str| od.all.iter().position(|p| p == &root.join(name)).unwrap();
+    assert!(pos("q_pp") < pos("q_fe"), "{:?}", od.all);
+    assert!(pos("s_pp") < pos("s_fe"), "{:?}", od.all);
+    assert!(pos("a_pp") < pos("a_fe"), "{:?}", od.all);
+    // A36: lower-priority `-resource-dir` is NOT watched when `-Ireal` selected `choice.h` without `#include_next`.
+    fs::create_dir_all(root.join("real")).unwrap();
+    let real_choice = root.join("real").join("choice.h");
+    fs::write(&real_choice, "#define CHOICE 9\n").unwrap();
+    let a36_args = ["-Ireal", "-resource-dir", "sdk", "-Wp,-include,choice.h"].map(String::from);
+    let a36_dirs = search_dirs(&a36_args, &root, true);
+    let a36_shadows =
+        a36_dirs.shadows_for_forced(&a36_args, std::slice::from_ref(&real_choice), &scope);
+    assert!(
+        !a36_shadows.contains(&root.join("sdk").join("include").join("choice.h")),
+        "{a36_shadows:?}"
     );
     fs::remove_dir_all(&root).unwrap();
 }

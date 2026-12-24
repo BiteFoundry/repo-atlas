@@ -935,7 +935,7 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
         let sem = report.semantic.expect("semantic");
         assert_eq!(sem.error_units, 0, "{sem:?}");
         assert_eq!(sem.failed_units, 0, "{sem:?}");
-        assert_eq!(sem.clean_units, 5, "{sem:?}");
+        assert_eq!(sem.clean_units, 8, "{sem:?}");
 
         // A30: probe_needs_resource_dir ignores CWD-poisoned `-Wp,-include,probe_poison.h`
         // containing `#include "vendor/stddef.h"`.
@@ -970,11 +970,19 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
         &[
             ("poison_cwd/config.h", "#error poison_config\n"),
             ("poison_cwd/only_cwd.h", "#define ONLY_CWD 7\n"),
+            ("poison_cwd/lang_pref.h", "#define LANG_CWD_OK 11\n"),
+            ("poison_cwd/local_pair.h", "#define LOCAL_PAIR 13\n"),
+            (
+                "poison_cwd/a33_src.c",
+                "#include \"local_pair.h\"\nint f33(void) { return GEN_PAIR + LOCAL_PAIR; }\n",
+            ),
             (
                 "poison_cwd/probe_poison.h",
                 "#include \"vendor/stddef.h\"\n",
             ),
+            ("other_lang/lang_pref.h", "#error wrong_other_lang\n"),
             ("repo/sub/real/config.h", "#define FROM_REAL 1\n"),
+            ("repo/sub/gen/local_pair.h", "#define GEN_PAIR 17\n"),
             ("repo/sub/int1/int_hdr.h", "#define INT_OK 2\n"),
             ("repo/sub/int2/extc_hdr.h", "#define EXTC_OK 3\n"),
             ("repo/sub/a.c", "int fa(void) { return FROM_REAL; }\n"),
@@ -985,9 +993,18 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
                 "repo/sub/e.cpp",
                 "#include <ciso646>\nint fe() { return FROM_REAL; }\n",
             ),
+            (
+                "repo/sub/f_lang_c.c",
+                "int flc(void) { return LANG_CWD_OK; }\n",
+            ),
+            (
+                "repo/sub/g_lang_cpp.cpp",
+                "int flcpp() { return LANG_CWD_OK; }\n",
+            ),
         ],
     );
     let sub = dir.join("repo/sub");
+    let a33_src = dir.join("poison_cwd/a33_src.c");
     let entries = json!([
         // A14: CPATH=. + -Ireal + conflicting poison_cwd/config.h -> -Ireal wins!
         {"directory": &sub, "file": "a.c", "command": "cc -Ireal -Wp,-include,config.h -c a.c"},
@@ -997,12 +1014,21 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
         {"directory": &sub, "file": "c.c", "command": "cc -Xclang -internal-isystem -Xclang int1 -Wp,-imacros,int_hdr.h -c c.c"},
         {"directory": &sub, "file": "d.c", "command": "cc -Xclang -internal-externc-isystem -Xclang int2 -Wp,-imacros,extc_hdr.h -c d.c"},
         // A14 + C++ stdlib under CwdGuardVfs in-process
-        {"directory": &sub, "file": "e.cpp", "command": "c++ -Ireal -Wp,-include,config.h -c e.cpp"}
+        {"directory": &sub, "file": "e.cpp", "command": "c++ -Ireal -Wp,-include,config.h -c e.cpp"},
+        // A14: C_INCLUDE_PATH=.:other_lang & CPLUS_INCLUDE_PATH=.:other_lang keep `.` ahead of `other_lang`!
+        {"directory": &sub, "file": "f_lang_c.c", "command": "cc -nostdinc -Wp,-include,lang_pref.h -c f_lang_c.c"},
+        {"directory": &sub, "file": "g_lang_cpp.cpp", "command": "c++ -nostdinc++ -Wp,-include,lang_pref.h -c g_lang_cpp.cpp"},
+        // A33: source file inside process CWD uses `#include "local_pair.h"` while forced `-Wp,-include,local_pair.h` reads `gen/local_pair.h`!
+        {"directory": &sub, "file": &a33_src, "command": format!("cc -fno-ms-compatibility -Igen -Wp,-include,local_pair.h -c {}", a33_src.to_string_lossy().replace('\\', "/"))}
     ]);
     fs::write(dir.join("compile_commands.json"), entries.to_string()).expect("write");
+    let lang_list = std::env::join_paths([std::path::Path::new("."), &dir.join("other_lang")])
+        .expect("join_paths");
     let out = std::process::Command::new(std::env::current_exe().expect("exe"))
         .current_dir(dir.join("poison_cwd"))
         .env("CPATH", ".")
+        .env("C_INCLUDE_PATH", &lang_list)
+        .env("CPLUS_INCLUDE_PATH", &lang_list)
         .env(CHILD_ENV, &dir)
         .args([
             "--exact",
