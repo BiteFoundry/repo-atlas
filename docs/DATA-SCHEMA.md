@@ -387,8 +387,11 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `schema` | 필수 | `"repo-atlas-coverage/1"`. 다르면 읽지 않음 |
 | `source` | 선택 | 어디서 온 커버리지인지(도구 이름, 실행 이름 등) |
 | `symbols` | 선택 | 함수 `id`(또는 USR `symbol`)를 겹치지 않게 모은 표. 없으면 빈 목록 |
-| `tests` | 선택 | 테스트마다 `{id, name?, kind?, symbolIndices}`. `symbolIndices`는 그 테스트가 지나간 함수의 `symbols` 안 위치(0부터). 없으면 빈 목록 |
-| `stats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, unmappedSample?}`. `unmappedSample`은 함수에 맞추지 못한 기록 몇 개 |
+| `tests` | 선택 | 테스트마다 `{id, name?, kind?, symbolIndices, mappedFiles?}`. `symbolIndices`는 그 테스트가 지나간 함수의 `symbols` 안 위치(0부터). `mappedFiles`(v0.9.0)는 그 테스트와 짝지어졌을 뿐인 파일. 없으면 빈 목록 |
+| `observedFiles` | 선택 | 커버리지에 기록이 있는 atlas의 파일. v0.9.0에서 더함 |
+| `unmappedFiles` | 선택 | 함수에 맞추지 못한 기록이 있는 파일. 모두 `observedFiles`에도 있음. v0.9.0에서 더함 |
+| `measuredZeroSymbols` | 선택 | 쟀지만 한 번도 실행되지 않은 함수. `symbols`에는 실행된 함수만 있음. v0.9.0에서 더함 |
+| `stats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, unmappedSample?, ambiguousRecords?, ambiguousSample?}`. `unmappedSample`은 함수에 맞추지 못한 기록 몇 개. `ambiguousRecords`(여러 함수에 맞은 기록, 0이면 쓰지 않음)와 `ambiguousSample`은 v0.9.0에서 더했고 `unmappedRecords`의 일부라 따로 더하지 않음 |
 
 ```json
 {
@@ -405,13 +408,25 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 - 함수 이름을 테스트마다 되풀이하지 않고 `symbols` 표의 위치로 적어, 테스트와 함수가 많아도 파일이 작음
 - `symbolIndices`에 `symbols` 길이 이상인 값이 있으면 파일 전체를 읽지 않음. 모르는 필드가 있어도 읽지 않음
-- 엔진의 `tests_for`와 `impact`가 받아, 정적으로 찾은 테스트와 합침. 테스트의 `source`는 `static`(호출 그래프만), `coverage`(사이드카만), `static+coverage`(둘 다)
+- 엔진의 `tests_for`와 `impact`가 받아, 정적으로 찾은 테스트와 합침. 테스트의 `source`는 `static`(호출 그래프만), `coverage`(사이드카만), `static+coverage`(둘 다), `file_map`(`mappedFiles`뿐)
+- `file_map`은 실행했다는 증거가 아님(v0.9.0): 목록과 `counts.total`, `counts.fileMap`에는 들지만 `atlas_impact`의 `no_tests` 위험 점수를 없애지 않음. `atlas-harness`도 이 테스트를 선택 테스트(`Pack.tests`)로 돌리거나 `confidence: high`의 근거로 쓰지 않음
 - MCP `atlas_tests_for`와 `atlas_impact`의 `hasCoverageSidecar`는 사이드카를 읽어 답했는지를 말함. `false`면 답은 정적 도달만 본 것
+- 테스트가 없으면 두 도구의 답에 `zeroTestsReason`이 붙음(v0.9.0). 테스트가 있으면 없음
 
-**만드는 법**: `repo-atlas ingest-coverage <atlas 파일> [--test <ID=PATH>]… [--input <파일|폴더>] [--format auto|json|llvm-cov] [--strip-prefix <앞부분>]… -o <coverage.json>`
+| `zeroTestsReason` | 뜻 |
+|---|---|
+| `measured_zero` | 쟀고 실행 횟수가 0 |
+| `out_of_scope` | 커버리지가 그 파일을 재지 않음 |
+| `unmapped` | 그 파일의 기록을 함수에 맞추지 못함. 사이드카가 없으면 시작 함수를 모르는 테스트가 있음 |
+| `no_coverage` | 파일이나 저장소에 테스트 정보는 있지만 이 함수에 닿은 기록이 없음 |
+| `none` | 테스트 정보가 없음 |
+
+**만드는 법**: `repo-atlas ingest-coverage <atlas 파일> [--test <ID=PATH>]… [--input <파일|폴더>] [--format auto|json|llvm-cov|lcov] [--strip-prefix <앞부분>]… -o <coverage.json>`
 
 - `--test <ID=PATH>`: 테스트 `ID` 하나가 지나간 곳을 담은 커버리지 파일. 테스트마다 되풀이함
-- `--input`: 여러 테스트를 담은 일반 JSON이나 llvm-cov JSON 파일, 또는 테스트별 JSON 파일을 모은 폴더
+- `--input`: 여러 테스트를 담은 일반 JSON이나 llvm-cov JSON 파일, LCOV 파일, 또는 그런 파일(`*.json`, `*.info`, `*.lcov`)을 모은 폴더
+- `lcov`(v0.9.0): `SF:` 구역마다 `FNDA:`의 횟수로, 없으면 함수 범위의 `DA:` 줄로 실행 여부를 정함. 테스트 이름은 `TN:`, 없으면 `--test`의 ID나 파일 이름
+- 일반 JSON의 `{"tests":[{"id":"…","functions":[…],"files":["src/a.cc"]}]}`에서 `files`는 `mappedFiles`가 되고 `symbols`에는 들지 않음(v0.9.0)
 - `--format`: 입력 형식. `auto`(기본)는 입력을 보고 정함
 - `--strip-prefix`: 입력의 파일 경로에서 떼어 낼 앞부분(커버리지를 돌린 머신의 체크아웃 경로 등). 남은 경로를 atlas의 저장소 기준 경로와 맞춤. 여러 번 쓸 수 있음
 - stdout에 요약 JSON을 씀
@@ -433,10 +448,10 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `memorySource` | 선택 | 힙 메모리 프로파일이 어디서 왔는지(`dhat`). v0.5.0에서 더함 |
 | `historySource` | 선택 | 이력이 어디서 왔는지(`git`, `p4`, `json` 등) |
 | `historyGranularity` | 선택 | `history`의 단위. 지금은 `"file"`뿐: `git log --numstat`과 `p4 filelog`는 파일 단위로만 알려 줌 |
-| `profile` | 선택 | `{함수 id: {selfPct, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `samples`는 샘플 수. `dhat`만 넣었을 때는 하위 호환을 위해 `profile`에도 할당 비율(`selfPct`, `totalPct`, `samples`)을 함께 씀. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
+| `profile` | 선택 | `{함수 id: {selfPct, externalSelfPct?, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `externalSelfPct`(v0.9.0)는 atlas에 없는 리프(표준 라이브러리 등)의 비율을 스택에서 가장 가까운 atlas 함수에 준 것(0이면 쓰지 않음), `samples`는 샘플 수. `dhat`만 넣었을 때는 하위 호환을 위해 `profile`에도 할당 비율(`selfPct`, `totalPct`, `samples`)을 함께 씀. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
 | `memory` | 선택 | `{함수 id: {allocBytes, allocPct, totalAllocPct?, peakLiveBytes?, peakLivePct?, blocks?, ambiguous?}}`. DHAT(`dhat-rs`·Valgrind DHAT)의 직접 할당 바이트·비율, 스택 포함 누적 할당 비율(`totalAllocPct`), 전역 힙 피크 시점 생존 바이트·비율(`peakLiveBytes`, `peakLivePct`), 할당 블록 수. v0.5.0에서 더함 |
 | `history` | 선택 | `{저장소 기준 파일 경로: {commits, linesAdded?, linesDeleted?, authors?, lastChanged?, owners?}}`. 그 파일을 바꾼 커밋 수(필수), 더하고 뺀 줄 수, 작성자 수(없으면 0), 마지막으로 바뀐 때, 그 파일에 적용되는 OWNERS 목록 |
-| `profileStats`, `memoryStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, ambiguousRecords?, unmappedSample?, ambiguousSample?}`. 14장의 `stats`에, 여러 함수에 맞아 어느 쪽에도 주지 않은 기록의 수 `ambiguousRecords`(0이면 쓰지 않음)와 그 예 `ambiguousSample`을 더한 것(둘 다 v0.8.0). 세 수의 합이 `totalRecords` (`memoryStats`는 v0.5.0에서 더함) |
+| `profileStats`, `memoryStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, ambiguousRecords?, unmappedSample?, ambiguousSample?}`. `ambiguousRecords`(0이면 쓰지 않음)는 여러 함수에 맞아 어느 쪽에도 주지 않은 기록의 수, `ambiguousSample`은 그 예(둘 다 v0.8.0). 14장과 달리 `unmappedRecords`에 들지 않아 세 수의 합이 `totalRecords` (`memoryStats`는 v0.5.0에서 더함) |
 
 ```json
 {
@@ -458,7 +473,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 ```
 
 - 모르는 필드가 어디에든 있으면 파일 전체를 읽지 않음. 비어 있는 선택 필드는 쓰지 않음
-- 판 사이의 호환: v0.8은 v0.7이 만든 파일을 그대로 읽음. 거꾸로 `ambiguousRecords`가 0보다 큰 파일은 v0.7 이하가 모르는 필드로 보고 거부하므로 v0.8 이상으로 읽어야 함. 0이면 두 필드를 쓰지 않으므로 v0.7도 읽음
+- 판 사이의 호환: v0.8은 v0.7이 만든 파일을 그대로 읽음. 거꾸로 `ambiguousRecords`가 0보다 큰 파일은 v0.7 이하가 모르는 필드로 보고 거부하므로 v0.8 이상으로 읽어야 함. 0이면 두 필드를 쓰지 않으므로 v0.7도 읽음 `externalSelfPct`가 있는 파일은 v0.9 이상으로 읽어야 함
 - **이력은 파일 단위**(`historyGranularity: "file"`): 한 파일의 함수는 모두 그 파일의 churn, 작성자, OWNERS를 나눠 가짐. 어느 파일이 자주 바뀌는지는 알려 주지만, 그 안의 어느 함수가 바뀌었는지는 알려 주지 않음
 - `profile`과 `history`는 따로 만들어 한 파일에 합칠 수 있음(`--merge`)
 
@@ -468,6 +483,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
   - Rust 심볼은 끝의 해시(`::h…`)와 클로저(`::{{closure}}`)를 떼어 바깥 함수에 맞추고, `<T as Trait>::f`는 `T::f`로 맞춤
   - `클래스::이름`처럼 한정된 이름은 끝 이름만 같은 함수에 맞추지 않음. 여러 함수에 맞으면 어느 쪽에도 주지 않고 `ambiguousRecords`와 `ambiguousSample`에 셈(v0.8.0)
   - `folded`·`firefox`: 리프 프레임에 `selfPct`와 `samples`를 주고, `totalPct`는 스택에 그 함수가 몇 번 나오든(재귀, 클로저) 스택마다 한 번만 더함. `profileStats`의 레코드는 서로 다른 프레임 하나씩
+  - `externalSelfPct`(v0.9.0): 맞는 함수가 없는 리프만 올려 줌. 여러 함수에 맞은(`ambiguous`) 리프나 그런 프레임을 사이에 둔 리프는 주지 않음. 모든 함수의 `selfPct`와 `externalSelfPct`를 더해도 100을 넘지 않음
   - `dhat`: 할당 지점의 리프는 표준 라이브러리이므로, 리프에서 거슬러 올라가 처음 나오는 atlas 함수에 `allocBytes`/`allocPct`/`peakLiveBytes`/`blocks`를 주고, 스택 전체에 `totalAllocPct`를 집계함. `profile`이 비어 있거나 이전 `dhat` 값만 있으면 하위 호환을 위해 `profile`에도 미러링함
 - `repo-atlas ingest-history <atlas 파일> --input <파일> [--format auto|json|git|p4] [--strip-prefix <앞부분>]… [--owners-root <폴더>] [--merge <metrics.json>] -o <metrics.json>`: 파일별 변경 이력을 `history`, `historySource`, `historyGranularity`, `historyStats`로 씀. `--input`은 실제 파일 경로(stdin `-` 미지원). `git`은 `git log --numstat` 출력, `p4`는 `p4 filelog` 출력(리비전 수·고유 작성자 수·최근 날짜를 읽고 증감 줄 수는 0), `json`은 배열 또는 `{"files": [{"file": "src/a.cc", "commits": 3, "linesAdded": 10, "linesDeleted": 2, "authors": 2, "lastChanged": "2026-12-01", "owners": ["alice"]}]}`(필수 `file`·`commits`, 나머지 선택). `--owners-root`를 주면 `owners`가 비어 있는 파일에 폴더별 `OWNERS` 파일을 찾아 채움
 - `--merge <metrics.json>`: 이미 있는 지표 사이드카에 합쳐 씀. `ingest-profile`은 그 파일의 이력을, `ingest-history`는 프로파일을 그대로 둠
@@ -658,13 +674,26 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `category` | `missing_header`, `undeclared`, `other`. `severity`가 `failed`면 `parse_failed` |
 | `message` | clang의 메시지. `failed`면 읽지 못한 까닭 |
 
+**진행 기록 (`build --progress-jsonl <파일>`, v0.9.0)**
+
+모든 언어의 빌드가 일어나는 대로 쓰는 JSONL. 첫 줄은 `"schema":"repo-atlas-progress/1"`과 `lang`이 있는 `build_start`. 모든 줄에 `event`, `ts`(Unix 초), `elapsedMs`가 있음.
+
+| `event` | 필드 |
+|---|---|
+| `phase_start`, `phase_end` | `phase`, 끝에는 `wallMs`와 `peakRssBytes?` |
+| `parse_progress` | `done`, `total`, `hits`(캐시), `parsed`, `etaMs?`, `rssBytes?` |
+| `pch_progress` | `group`, `outcome`, `done`, `total` |
+| `commit_progress` | `index`, `total`, `sha` |
+| `done`, `error` | `peakRssBytes?`, `message` |
+
 ## 20. 버전, 호환성 정책과 운영 절차 (F2)
 
-형식 넷에 판 이름이 있고, 올리는 기준이 서로 다름. 회귀 시험은 `crates/atlas-model/tests/stage3_compat.rs`.
+형식 다섯에 판 이름이 있고, 올리는 기준이 서로 다름. 회귀 시험은 `crates/atlas-model/tests/stage3_compat.rs`.
 
 | 형식 | 판 | 올리는 때 |
 |---|---|---|
 | atlas-data와 사이드카의 `schema` | `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1` | 이미 있는 필드의 뜻이나 형식을 바꾸거나 필수 필드를 더할 때만. 지금까지 없음 |
+| 진행 기록(JSONL)의 `schema` | `repo-atlas-progress/1`(19장), `atlas-harness-progress/1`(`atlas-harness run --progress-jsonl`) | 이미 있는 이벤트나 필드의 뜻을 바꿀 때. 이벤트와 필드는 더할 수 있으므로 읽는 쪽은 모르는 것을 건너뜀 |
 | 묶은 형식(`atlas_model::packed`)의 머리글 | `RATLAS` + 판 4 | 화면(뷰어 엔진)이 읽는 열을 더하거나 바꿀 때만 |
 | C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 28, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`, `.r28` 바이너리 배치 `AC28`: 번역 단위의 모든 오류 진단(`DiagRecord`, 19장) + 상위 우선순위 헤더 섀도잉 감시 경로(`shadow_paths`) + `lz4_flex` + `postcard` 문자열 테이블 + 압축 `StoredIr` + `has_placeholders` 우회) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
 | 실행 파일 | SemVer `vX.Y.Z`(workspace `Cargo.toml`의 `version`) | 아래 "릴리스" |
@@ -673,6 +702,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 - 새 정보는 선택 필드로만 더함. 그 필드가 없는 데이터는 전과 바이트 단위로 같게 읽히고, 검사되고, 패킹되어야 함. Stage 3이 더한 `refs`, `noCode`, `semHash`, `depHash`, `signature`, `metrics`, v0.3.0의 `semLines`, v0.3.8의 `repo.library`가 그 예이고, Stage 0~2의 fixture(`strata`, `synth-small`, `cpp-synth`)가 그대로 통과하는지를 시험이 봄
 - 새 필드는 비어 있으면 쓰지 않음(`skip_serializing_if`). 그래야 그 필드를 안 쓰는 추출기의 출력이 달라지지 않음
+- 사이드카도 같음: v0.9.0의 `repo-atlas-coverage/1`(`observedFiles`, `unmappedFiles`, `measuredZeroSymbols`, `tests[].mappedFiles`, `ambiguousRecords`, `ambiguousSample`)과 `repo-atlas-metrics/1`(`externalSelfPct`)의 새 필드는 모두 선택이라 v0.9는 옛 파일을 그대로 읽음. 새 필드가 든 파일은 v0.8 이하가 거부하므로 읽는 쪽을 먼저 올릴 것
 - 모르는 필드는 받지 않음: 타입 있는 레코드는 모두 `deny_unknown_fields`이고 `validate`는 `field_unknown`으로 잡음(8장). 그래서 새 필드를 쓰는 데이터는 그 필드를 아는 판 이상의 repo-atlas로만 읽힘. 읽는 쪽(MCP 서버, CI의 `validate`)을 먼저 올리고 만드는 쪽(`build`)을 나중에 올릴 것
 - 필드를 더할 때 함께 고치는 것: `schema.rs`의 레코드, `validate.rs`의 허용 필드와 형식 검사, 이 문서의 표, 그리고 화면이 쓰지 않으면 `packed.rs`에서 뺀다는 것(9장 목록)
 - 뜻을 바꾸거나 필드를 없애야 하면 `repo-atlas/2`로 올림. `/1` 데이터는 다시 `build`해서 옮기고, 자동 변환은 두지 않음

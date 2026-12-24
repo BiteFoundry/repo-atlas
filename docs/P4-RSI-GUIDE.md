@@ -76,6 +76,7 @@ v2에서 `--mode`, `--bench-bin`, `--bench-args`, `--bench-cmd`, `--gbench`, `--
 | `run --vcs p4` + have | 위 검사와 필요 시 print, 사후 재검사, 격리 실행 | state_root, 지정 export와 `--memory` 파일. 원본과 서버에 변경 명령 없음 |
 | `run` + prepared | 로컬 파일과 선택 manifest 검사, 격리 실행 | 같은 전용 경로. P4 호출 없음 |
 | `report` | state_root, report.json, log.jsonl 또는 기존 Git 저장소 조회 | stdout만 |
+| `status` | 실행이 남긴 파일 조회(v0.9.0, §4) | stdout만 |
 
 P4 어댑터의 읽기 명령은 `info`, `client -o`, `where`, `have`, `files`, `fstat`, `opened`, `changes -s shelved`, `reconcile -n`, `print`다. 일반 응답은 `-ztag -Mj`, 복원은 `-ztag -G -x - print`를 사용한다.
 
@@ -165,6 +166,7 @@ atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 \
 | rsi | `objective="runtime"`, `scope="micro"` | runtime/memory/pareto, micro/macro/hybrid |
 | rsi | `beam_width=1`, `max_rounds=2`, `candidates_per_round=2`, `max_attempts=1`, `max_wall_seconds=3600` | 병렬 폭, 라운드, 후보 수, 시도 수, 누적 시간 예산 |
 | rsi | `seed`, `seed_direction`, `seed_depth`, `include_prefix` | 후보 범위: 시드 배열, callees/callers/both, 홉 수, 파일 접두사 배열(§2.5) |
+| rsi | `coverage` | `repo-atlas ingest-coverage`가 만든 커버리지 사이드카. 설정 파일 기준 경로(v0.9.0, §2.6) |
 | profile | `cpu_cmd`, `mem_cmd`, `strip_prefix` | 채널별 CmdSpec 배열과 프로파일 경로에서 제거할 접두사 배열 |
 | profile | `root`, `roots` | 집계할 하위 트리의 함수나 커맨드, 또는 그 배열. `ingest-profile --root`로 전달(§2.5) |
 | gate | `time_metric="instructions"`, `ab_pairs=8`, `final_verify=false` | instructions/wall, A/B 쌍 수, 마지막 S0 대 Sn 재검증 |
@@ -342,6 +344,15 @@ root = "report_timing"
 
 `profile.root`는 그 함수 아래의 호출 사슬만 남겨 비율을 다시 계산한다. `folded`, `perf script`, `firefox`, `dhat` 형식에서 쓴다. CDB 자체를 줄이려면 `repo-atlas cdb slice`를 쓴다. `profile.roots`로 여러 개를 준다. 둘 다 없고 `seed`가 있으면(방향 callees) 시드를 root로 쓰되 호출 사슬이 없는 프로파일에는 적용하지 않는다. `roots`를 여러 개 쓰거나 시드를 root로 쓰려면 `--control-bin`이 0.8.0 이상이어야 한다. 그보다 낮으면 여러 `roots`는 오류이고 시드는 root로 쓰지 않는다.
 
+### 2.6 커버리지와 메모리 프로파일 (v0.9.0)
+
+`repo-atlas ingest-coverage`가 만든 사이드카를 `triage`와 `run`의 `--coverage <PATH>`, v2의 `[rsi].coverage`, v1의 `[target].coverage`로 준다. 명령줄이 설정보다 우선한다. 후보의 테스트 수, `--brief`, 에이전트 프롬프트에 쓰며, 테스트가 없으면 그 까닭(`zeroTestsReason`, DATA-SCHEMA 14장)을 적는다.
+
+- 실행된 기록이 있는 테스트만 `confidence: high`의 근거와 선택 테스트가 된다. 파일에 짝지어졌을 뿐인 테스트는 `[file_map]`으로 표시한다.
+- v2는 파일의 SHA-256을 실행 지문에 넣으므로 내용이 바뀌면 `--resume`을 거부한다. `plan --redact`는 이 경로도 치환한다. `atlas_mode = "candidates-only"`이면 S0의 함수 ID를 후보를 고르는 atlas의 ID로 옮겨 맞춘다.
+- 메모리 후보는 힙 피크에 살아 있는 양(`peakLivePct`)으로 먼저 고른다. 피크 전에 모두 해제된 할당(`peakLivePct`가 0, churn)은 버리지 않고 그 뒤에 할당 비율 순으로 둔다. macro 묶음은 피크에 살아 있는 멤버가 하나도 없을 때만 churn으로 점수를 매긴다.
+- CPU 후보는 `selfPct`에 `externalSelfPct`(부른 외부 리프의 몫)를 더해 고른다.
+
 ## 3. 래퍼 계약
 
 각 명령은 완료까지 기다려야 한다. 큐에 제출한 뒤 바로 0을 반환하면 다음 단계가 새 결과 파일을 찾지 못한다. 배치 환경에서는 래퍼가 실제 작업의 종료, 산출물 수집과 취소까지 책임진다. 테스트의 명시적 예외를 제외하면 성공 종료 코드는 0이다. 시간 초과 시 Unix는 프로세스 그룹에 TERM을 보내고 최대 5초 뒤 KILL을 보낸다. Windows는 `taskkill /T /F`로 트리를 회수한다. 시간 초과 후보는 `tainted=true`로 기록한다.
@@ -405,7 +416,7 @@ comparator_version_cmd = ["/opt/tools/check", "--version"]
 
 `time_wall_clock`(초)은 필수다. `instructions`는 명령어 수, `memory_peak_resident`는 최대 RSS(바이트)다. memory와 pareto는 RSS가 필요하다. 모든 제공 수치는 유한한 양수여야 하며 빠진 선택 지표는 키를 생략한다. 기본 hyperfine 경로는 `--shell=none --runs 1 --metrics ... --export-json`을 사용하고 `results[0].measurements[0].time_wall_clock.value` 등 지표별 value를 읽는다. 이 형식을 지원하지 않는 환경에서는 측정기를 지정한다.
 
-S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정된다. instructions로 고정한 뒤에는 누락 시 기각한다. A/B 쌍은 개선율과 양측 Wilcoxon 부호순위 검정에 사용한다. train에서 목적에 맞는 개선이 하나 이상이고 p < 0.05여야 한다. `ab_pairs`는 6 이상을 권장한다. 점수는 train 개선율의 `weight` 가중 평균이다. holdout은 train을 모두 잰 뒤에 재고 점수에 넣지 않으며 회귀 한도를 검사한다. holdout의 이름과 수치는 운영자용 기록인 `log.jsonl`의 `holdouts`, 이를 옮긴 `report.json`과 `report.md`, `finalVerify`, 그리고 모든 워크로드의 S0 첫 측정값을 담는 `private/baseline-summary.json`과 `report.json`의 `baselineSummary`에만 남는다. 에이전트 프롬프트와 메모리에는 넣지 않으며 기각 사유도 `holdout_regression`이나 `holdout_failed`로만 적는다. instructions 기준이어도 wall 회귀를 함께 본다.
+S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정된다. instructions로 고정한 뒤에는 누락 시 기각한다. v0.9.0부터 Unix의 기본 hyperfine 경로는 S0에서 instructions를 한 번 요청해 보고, 호스트가 세지 못한다고 답하면 wall로 다시 잰다. 워크로드 자체의 실패는 여기에 들지 않는다. S0에서 instructions로 고정한 워크로드는 뒤에 셀 수 없게 되어도 wall로 바꾸지 않는다. 결과에는 실제 지표(`timeMetric`)와 요청한 지표(`requestedTimeMetric`)를 함께 적는다. A/B 쌍은 개선율과 양측 Wilcoxon 부호순위 검정에 사용한다. train에서 목적에 맞는 개선이 하나 이상이고 p < 0.05여야 한다. `ab_pairs`는 6 이상을 권장한다. 점수는 train 개선율의 `weight` 가중 평균이다. holdout은 train을 모두 잰 뒤에 재고 점수에 넣지 않으며 회귀 한도를 검사한다. holdout의 이름과 수치는 운영자용 기록인 `log.jsonl`의 `holdouts`, 이를 옮긴 `report.json`과 `report.md`, `finalVerify`, 그리고 모든 워크로드의 S0 첫 측정값을 담는 `private/baseline-summary.json`과 `report.json`의 `baselineSummary`에만 남는다. 에이전트 프롬프트와 메모리에는 넣지 않으며 기각 사유도 `holdout_regression`이나 `holdout_failed`로만 적는다. instructions 기준이어도 wall 회귀를 함께 본다.
 
 ### 샌드박스
 
@@ -432,9 +443,38 @@ S0를 나눠 실행하려면(v0.8.0, v2 전용) `--index-only`, `--build-only`, 
 
 `beam_width`가 2 이상이고 한 후보만 남으면 같은 함수의 여러 대안을 비교해 하나만 승격한다. 다른 함수들이 병렬로 통과하면 최상위 후보를 먼저 승격하고 나머지 패치는 새 부모 위에서 다시 검증한다. 재검증이 실패하면 직전 승자를 유지한다.
 
+`max_attempts`가 2 이상이면 다음 시도가 앞선 변경을 이어 갈 수 있다(v0.9.0). v1은 worktree에 남은 변경의 `diffStat`을 프롬프트에 더한다. v2는 train 성능만 기준에 못 미치고 holdout은 통과한 시도(Stage 2b)에 한해, 같은 후보의 바로 다음 시도를 그 변경 위에서 시작하고 `diffStat`과 train 측정값을 준다. 에이전트는 그 위에 두 번째 최적화를 쌓거나 되돌릴 수 있다. 설정은 필요 없다. 그 밖의 실패, 승격으로 부모가 바뀐 뒤, `--resume` 뒤에는 부모 스냅샷에서 시작한다.
+
 중단 시 **동일한 run 명령에 `--resume`**을 추가한다. `state_root/runs/<id>/private`의 `run_fingerprint.json`으로 S0, 설정, CDB와 rsp, 생성 입력, corpus, 비교기 버전, 검증 실행 파일 등을 확인한다. `current.json`의 조상 체인과 해시를 확인한 뒤 누락된 마지막 승격을 `log.jsonl`에 한 번만 복구한다. `budget.json`의 누적 시간과 라운드를 이어 간다. 지문이 달라졌다면 기존 기록을 유지하고 새 상태·출력 경로로 실행한다.
 
 `report <state_root> --run <id> --format md|json`으로 특정 실행을 조회한다. 결과 디렉터리에는 `baseline.json`, `accepted.patch`, `changes.json`, `report.md`, `report.json`이 있다. 기존 사용자 파일은 유지한다. 다른 실행 소유의 결과나 소유 표시 없는 예약 이름(`current`, `.bundles`, 결과 파일 등)이 있으면 덮어쓰기를 거부하므로 새 출력 경로를 쓴다.
+
+v0.9.0부터 v2의 `report.md`는 시도별 표(`diffStat`, 걸린 시간, 사유)와 워크로드별 표를 담고, 개선율에 A/B 쌍의 최솟값과 최댓값을 `+5.00% (+3.10..+6.40%)`처럼 붙인다. JSON 필드는 `minSpeedupPct`, `maxSpeedupPct`, `minRssReductionPct`, `maxRssReductionPct`다. 이 범위가 있는 v1 기록에는 라운드 요약 표가 더해진다.
+
+### 진행 상태 보기 (v0.9.0)
+
+```sh
+atlas-harness status /scratch/rsi
+atlas-harness status /scratch/rsi --run <ID> --format json
+atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 \
+  --agent-cmd local-agent --progress-jsonl /scratch/progress.jsonl
+```
+
+`status <PATH> [--run <ID>] [--format text|json]`는 v1 저장소, v2의 state_root·실행 디렉터리·결과 디렉터리를 읽기만 한다. `--run`이 없으면 마지막 실행이다. JSON의 `schema`는 `atlas-harness-status/1`이다.
+
+| `state` | 의미 |
+|---|---|
+| `in_progress_s0`, `partial_s0`, `failed_s0` | S0의 끝난 단계가 없음, 일부 단계가 끝남(`completedStages`), 실패(`failedPhase`, `failedDetail`) |
+| `in_progress_rsi` | 라운드 진행 중(`phase="optimize"`), 또는 라운드는 끝났고 최종 검증과 결과 내보내기가 남음(`phase="finalizing"`) |
+| `completed` | v2는 보고서까지 썼고 v1은 최종 검증을 기록함. `stopReason`과 `finalVerifyPassed`를 확인한다. `final_verify` 없이 끝난 v1 실행은 `in_progress_rsi`로 남는다 |
+| `in_progress_legacy` | 끝났는지 기록하지 않는 v1 실행 |
+
+`in_progress`는 끝나지 않았다는 뜻이며 프로세스가 살아 있는지는 알려 주지 않는다. `unrecordedSlots`는 실행 중이거나 중단되어 결과가 기록되지 않은 슬롯이다.
+
+`run --progress-jsonl <PATH>`는 `atlas-harness-progress/1` 이벤트를 한 줄에 하나씩 쓴다. 첫 줄은 `schema`와 `runId`가 있는 `run_start`이고 `s0_stage_start`/`s0_stage_done`, `round_start`/`round_end`, `attempt_start`/`attempt_stage`/`attempt_done`, `candidate_promote`, `final_verify_start`/`final_verify_done`, `run_end`가 이어진다.
+
+- 새 파일이어야 한다. `--resume`이면 `runId`가 같은 진행 파일에 이어 쓰고, 다른 실행의 파일이면 거부한다. 소스, 상태, 출력과 다른 입력 경로 안에는 둘 수 없다.
+- 두 출력 모두 holdout의 이름, 수치, 오류를 쓰지 않는다. S0 측정 실패는 `baseline_measurement_failed`로만 적는다. 자세한 내용은 `private/`와 보고서에서 확인한다.
 
 에이전트의 stdout과 stderr는 승격, 기각, 비0 종료, 시간 초과와 무관하게 시도마다 `<run_dir>/reports/<slot>/attempt-<n>/agent.log`에 남는다. `<run_dir>`은 `state_root/runs/<id>`다. `log.jsonl`의 `commit`과 `reject` 행은 `agentLog`에 이 상대 경로를 적는다. 에이전트를 실행하기 전에 실패한 시도에는 없다.
 
