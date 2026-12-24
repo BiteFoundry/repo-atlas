@@ -1,7 +1,7 @@
 use crate::cache::{self, GatheredTu, Placeholders, RawTu};
 use crate::parse::{ParseOpts, Scope, Tu, Unit};
 use crate::report::{current_peak_rss_bytes, current_rss_bytes};
-use crate::{WorkerCommand, lock, parse, pch};
+use crate::{PchStats, UnitCostRecord, WorkerCommand, lock, parse, pch};
 use anyhow::{Context, bail};
 use atlas_clang_ext::LoadedPpMode;
 use atlas_model::fx::FxIndexSet;
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct WorkerJob<U = Unit> {
@@ -49,6 +50,10 @@ pub(crate) struct ReplyHead {
     pub(crate) errors: Vec<String>,
     pub(crate) diagnostics: Vec<parse::DiagRecord>,
     pub(crate) error_categories: parse::ErrorCategories,
+    /// how long the parse took, with one dropped for it ([`pch::retry`]), and the definitions it
+    /// found: 0 of a cached result, which does not say
+    pub(crate) parse_ms: u64,
+    pub(crate) def_count: u32,
 }
 
 impl ReplyHead {
@@ -63,6 +68,8 @@ impl ReplyHead {
             errors: tu.errors.clone(),
             diagnostics: tu.diagnostics.clone(),
             error_categories: tu.error_categories.clone(),
+            parse_ms: 0,
+            def_count: tu.defs.len() as u32,
         }
     }
 }
@@ -153,8 +160,10 @@ pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::
             skip_ir: job.skip_ir,
             pch_has_excluded: job.pch_has_excluded,
         };
+        let started = Instant::now();
         let mut tu = session.parse_with_opts(&job.unit, &scope, opts);
-        let head = ReplyHead::take(&mut tu);
+        let mut head = ReplyHead::take(&mut tu);
+        head.parse_ms = millis(started);
         buf.push(REPLY);
         put_block(&mut buf, |b| postcard::to_extend(&head, b))?;
         tu.compress_ir();
@@ -165,6 +174,10 @@ pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::
         cache::trim(&mut buf);
     }
     write_worker_meta(output)
+}
+
+pub(crate) fn millis(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Compiles the PCH `req` asks for (a [`PchBuildReq`]) with `libatlas_clang` and writes the
@@ -184,15 +197,15 @@ fn answer_pch_build(req: &[u8], mut output: impl Write) -> anyhow::Result<()> {
 }
 
 /// Compiles a PCH with `libatlas_clang` in a process `start` starts ([`worker_lines`]), so that
-/// what the compile holds goes when the process ends: the PCH's `-resource-dir` and inputs, none
-/// when the compile or the process fails.
+/// what the compile holds goes when the process ends: the PCH's `-resource-dir` and inputs, or why
+/// the compile or the process failed.
 pub(crate) fn run_pch_build(
     start: &WorkerCommand,
     args: &[String],
     cwd: &Path,
     allow_project: bool,
     dir: &Path,
-) -> Option<(Option<String>, Vec<PathBuf>)> {
+) -> Result<(Option<String>, Vec<PathBuf>), String> {
     let profile = std::env::var_os("ATLAS_CPP_PROFILE").is_some();
     let mut child = start()
         .stdin(std::process::Stdio::piped())
@@ -203,7 +216,7 @@ pub(crate) fn run_pch_build(
             std::process::Stdio::null()
         })
         .spawn()
-        .ok()?;
+        .map_err(|e| format!("PCH 프로세스 실행 실패: {e}"))?;
     let req = PchBuildReq {
         args: args.to_vec(),
         cwd: cwd.to_path_buf(),
@@ -228,8 +241,11 @@ pub(crate) fn run_pch_build(
         let _ = child.kill();
     }
     match (answer, child.wait()) {
-        (Ok(Ok(built)), Ok(status)) if status.success() => Some((built.resource, built.deps)),
-        _ => None,
+        (Ok(Ok(built)), Ok(status)) if status.success() => Ok((built.resource, built.deps)),
+        (Ok(Err(why)), _) => Err(why),
+        (Err(e), _) => Err(format!("PCH 프로세스: {e:#}")),
+        (_, Ok(status)) => Err(format!("PCH 프로세스 실패 ({status})")),
+        (_, Err(e)) => Err(format!("PCH 프로세스: {e}")),
     }
 }
 
@@ -993,21 +1009,63 @@ impl Reply {
     }
 }
 
-/// Where a result comes from: the cache, or a unit given to a worker process.
-#[derive(PartialEq)]
+/// Where a result comes from: the cache, or a unit given to a worker process, with its cost.
 enum Src {
     Cache,
-    Worker,
+    Worker(UnitCostRecord),
 }
 
 /// What a parse did: the largest peak memory its worker processes told of, the results read
-/// from the cache, the units parsed and the results stored.
+/// from the cache, the units parsed and the results stored; by unit, what it cost and the ids of
+/// the cached result handed on and of the one stored; and what the PCHs did, when units were parsed.
 #[derive(Default)]
 pub(crate) struct Ran {
     pub(crate) worker_rss: Option<u64>,
     pub(crate) hits: usize,
     pub(crate) parsed: usize,
     pub(crate) stored: usize,
+    pub(crate) costs: Vec<Option<UnitCostRecord>>,
+    pub(crate) hit_ids: Vec<Option<[u8; 32]>>,
+    pub(crate) stored_ids: Vec<Option<[u8; 32]>>,
+    pub(crate) pch: Option<PchStats>,
+}
+
+impl Ran {
+    fn new(units: usize) -> Self {
+        Self {
+            costs: vec![None; units],
+            hit_ids: vec![None; units],
+            stored_ids: vec![None; units],
+            ..Self::default()
+        }
+    }
+
+    fn hit(&mut self, c: &Ctx, i: usize) {
+        self.hits += 1;
+        self.hit_ids[i] = c.cached.and_then(|cached| cached.id(i));
+        self.costs[i] = Some(UnitCostRecord {
+            cache_hit: true,
+            ..UnitCostRecord::default()
+        });
+    }
+
+    fn parsed(&mut self, i: usize, cost: UnitCostRecord) {
+        self.parsed += 1;
+        self.costs[i] = Some(cost);
+    }
+
+    fn stored(&mut self, i: usize, id: [u8; 32]) {
+        self.stored += 1;
+        self.stored_ids[i] = Some(id);
+    }
+}
+
+fn parse_cost(parse_ms: u64, def_count: u32) -> UnitCostRecord {
+    UnitCostRecord {
+        parse_ms: Some(parse_ms),
+        cache_hit: false,
+        def_count: Some(def_count),
+    }
 }
 
 /// How many cache writes may be queued, with `jobs` workers.
@@ -1241,11 +1299,11 @@ impl Ctx<'_> {
         r
     }
 
-    /// Stores a result parsed here when the cache keeps it.
-    fn store_here(&self, i: usize, tu: &mut Tu) -> bool {
+    /// Stores a result parsed here when the cache keeps it: its id once stored.
+    fn store_here(&self, i: usize, tu: &mut Tu) -> Option<[u8; 32]> {
         self.cached
-            .filter(|c| c.keeps(tu.missing_include, tu.failed.is_some()))
-            .is_some_and(|cached| cached.store_tu(i, &self.units[i], tu))
+            .filter(|c| c.keeps(tu.missing_include, tu.failed.is_some()))?
+            .store_tu(i, &self.units[i], tu)
     }
 
     /// Unit `i`'s result from the cache: in order, unpacked, for its gather to read; without
@@ -1282,13 +1340,14 @@ fn run_here(c: &Ctx, mut out: Out, progress: &mut dyn FnMut(bool)) -> anyhow::Re
     let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
     let session = parse::ParseSession::new(&clang);
     let parse = |u: &Unit, opts: ParseOpts| session.parse_with_opts(u, c.scope, opts);
-    let mut ran = Ran::default();
+    let mut ran = Ran::new(c.units.len());
     for (i, unit) in c.units.iter().enumerate() {
+        let started = Instant::now();
         let mut tu = match c.misses.binary_search(&i) {
             Ok(j) => parse_planned(&parse, &pch, at[j], unit, c.skip_ir(i)),
             Err(_) => match c.cached_reply(i) {
                 Some(reply) => {
-                    ran.hits += 1;
+                    ran.hit(c, i);
                     progress(true);
                     out.put(i, reply);
                     continue;
@@ -1297,11 +1356,14 @@ fn run_here(c: &Ctx, mut out: Out, progress: &mut dyn FnMut(bool)) -> anyhow::Re
                 None => session.parse_with_opts(unit, c.scope, plain(c.skip_ir(i))),
             },
         };
-        ran.parsed += 1;
-        ran.stored += usize::from(c.store_here(i, &mut tu));
+        ran.parsed(i, parse_cost(millis(started), tu.defs.len() as u32));
+        if let Some(id) = c.store_here(i, &mut tu) {
+            ran.stored(i, id);
+        }
         progress(false);
         out.put(i, Reply::Tu(Box::new(tu)));
     }
+    ran.pch = (!c.misses.is_empty()).then(|| pch.stats(Some(ran.parsed)));
     Ok(ran)
 }
 
@@ -1339,6 +1401,7 @@ fn parse_or_retry(
 ) -> (Tu, bool) {
     let tu = parse(with_pch, pch::parse_opts(pch, skip_ir));
     if !pch::retry(pch, tu.failed.is_some(), tu.error_count) {
+        pch::consumed(pch);
         return (tu, false);
     }
     let without = parse(original, plain(skip_ir));
@@ -1374,6 +1437,7 @@ impl Ends<'_> {
     /// the thread that takes the results; its result to the writers, with the head and its
     /// `includes`, when the cache keeps it.
     fn hand_on(&self, c: &Ctx, i: usize, head: ReplyHead, raw: Vec<u8>) -> anyhow::Result<()> {
+        let cost = parse_cost(head.parse_ms, head.def_count);
         let reply = if c.need_tu {
             let mut tu: Tu = decode(&raw, &c.places).context("파싱 프로세스 출력 형식")?;
             if c.collect_coverage {
@@ -1391,7 +1455,7 @@ impl Ends<'_> {
             let _ = write.send(WriteJob { i, head, raw });
         }
         // the receiver lives until every thread has ended
-        let _ = self.tx.send((i, reply, Src::Worker));
+        let _ = self.tx.send((i, reply, Src::Worker(cost)));
         Ok(())
     }
 
@@ -1405,13 +1469,21 @@ impl Ends<'_> {
             ..Tu::default()
         };
         // the receiver lives until every thread has ended
-        let _ = self.tx.send((i, Reply::Tu(Box::new(tu)), Src::Worker));
+        let cost = UnitCostRecord::default();
+        let _ = self
+            .tx
+            .send((i, Reply::Tu(Box::new(tu)), Src::Worker(cost)));
     }
 }
 
-/// A writer of the cache: stores the results it takes, says how many.
-fn write_results(c: &Ctx, rx: &Mutex<Receiver<WriteJob>>, backlog: &Backlog) -> usize {
-    let mut stored = 0;
+/// A writer of the cache: stores the results it takes, gives the units of those written with their
+/// results' ids.
+fn write_results(
+    c: &Ctx,
+    rx: &Mutex<Receiver<WriteJob>>,
+    backlog: &Backlog,
+) -> Vec<(usize, [u8; 32])> {
+    let mut stored = Vec::new();
     loop {
         let job = rx.lock().unwrap().recv();
         let (Ok(job), Some(cached)) = (job, c.cached) else {
@@ -1419,7 +1491,8 @@ fn write_results(c: &Ctx, rx: &Mutex<Receiver<WriteJob>>, backlog: &Backlog) -> 
         };
         backlog.queued.fetch_sub(job.raw.len(), Ordering::Relaxed);
         let unit = &c.units[job.i];
-        stored += usize::from(cached.store(job.i, unit, &job.head, &job.raw));
+        let id = cached.store(job.i, unit, &job.head, &job.raw);
+        stored.extend(id.map(|id| (job.i, id)));
         drop(job);
         c.cv.notify_all();
     }
@@ -1525,20 +1598,23 @@ fn run_workers(
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|_| bail!("파싱 스레드가 멈춤")))
             .collect();
-        let stored: usize = writers
+        let stored: Vec<(usize, [u8; 32])> = writers
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .sum();
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect();
         (ran, results, stored, producer.map(|p| p.join()))
     });
     for r in results {
         ran.worker_rss = ran.worker_rss.max(r?);
     }
     // owns the PCHs' folder: every process has ended
-    let _pch = built
+    let pch = built
         .transpose()
         .unwrap_or_else(|e| std::panic::resume_unwind(e));
-    ran.stored += stored;
+    ran.pch = pch.as_ref().map(|p| p.stats(Some(ran.parsed)));
+    for (i, id) in stored {
+        ran.stored(i, id);
+    }
     if ran.hits + ran.parsed < c.units.len() {
         bail!("파싱 프로세스의 결과가 모자람");
     }
@@ -1569,16 +1645,17 @@ fn receive(
     out: &mut Out,
     progress: &mut dyn FnMut(bool),
 ) -> Ran {
-    let mut ran = Ran::default();
+    let mut ran = Ran::new(c.units.len());
     for (i, reply, src) in rx {
+        let cached = matches!(src, Src::Cache);
         match src {
-            Src::Cache => ran.hits += 1,
-            Src::Worker => ran.parsed += 1,
+            Src::Cache => ran.hit(c, i),
+            Src::Worker(cost) => ran.parsed(i, cost),
         }
-        progress(src == Src::Cache);
+        progress(cached);
         out.put(i, reply);
         let mut q = c.queue.lock().unwrap();
-        q.in_flight -= usize::from(src == Src::Worker);
+        q.in_flight -= usize::from(!cached);
         q.early = out.update_fronts(&mut q.next_needed);
         drop(q);
         c.cv.notify_all();
@@ -1889,10 +1966,12 @@ fn reply(
     let (mut head, raw) = send_job(stdin, stdout, unit, pch, skip_ir)?;
     let failed = head.failed.is_some();
     if pch::retry(pch, failed, head.error_count) {
-        let without = send_job(stdin, stdout, unit, None, skip_ir)?;
+        let mut without = send_job(stdin, stdout, unit, None, skip_ir)?;
+        without.0.parse_ms += head.parse_ms;
         pch::retried(pch, failed, without.0.failed.is_some());
         return Ok(without);
     }
+    pch::consumed(pch);
     if let Some(pch) = pch {
         pch::apply_includes(&pch.dir, &pch.deps, &mut head.includes);
     }
@@ -2070,6 +2149,8 @@ pub(crate) mod tests {
             errors: Vec::new(),
             diagnostics: Vec::new(),
             error_categories: Default::default(),
+            parse_ms: 5,
+            def_count: 2,
         }
     }
 
@@ -2140,6 +2221,7 @@ pub(crate) mod tests {
             generation_id: None,
             parent_generation_id: None,
             manifest: None,
+            uses: Default::default(),
         }
     }
 
@@ -2174,6 +2256,7 @@ pub(crate) mod tests {
         let (got, raw) = reply(&mut stdin, &mut out.as_slice(), &a, Some(&pch), false).unwrap();
         assert_eq!((got.error_count, raw.as_slice()), (0, plain));
         assert_eq!(got.includes, head(0).includes, "no PCH's inputs");
+        assert_eq!((got.parse_ms, got.def_count), (10, 2), "both parses' time");
         let jobs = jobs(&stdin);
         assert_eq!(jobs.len(), 2);
         assert_eq!((jobs[0].speculative, jobs[0].exclude_pch), (true, true));
@@ -2423,10 +2506,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A PCH compiled in a process: its answer when the process ends well, else none, and the
+    /// A PCH compiled in a process: its answer when the process ends well, else why not, and the
     /// process ended either way, also after an answer cut short or not an answer.
     #[test]
-    fn a_pch_build_process_gives_its_answer_or_none() {
+    fn a_pch_build_process_gives_its_answer_or_why_not() {
         let frame = |a: Result<PchBuildResp, String>| {
             let mut f = Vec::new();
             write_frame(&mut f, &postcard::to_stdvec(&a).unwrap()).unwrap();
@@ -2442,15 +2525,13 @@ pub(crate) mod tests {
             |start: &WorkerCommand, args: &[String]| run_pch_build(start, args, &tmp, true, &tmp);
         let t = std::time::Instant::now();
         let got = build(&answering(&ok, 0), &[]);
-        assert_eq!(got, Some((Some("r".into()), vec![PathBuf::from("d")])));
-        assert_eq!(build(&answering(&ok, 3), &[]), None, "the process failed");
-        assert_eq!(
-            build(&answering(&failed, 0), &[]),
-            None,
-            "the compile failed"
-        );
-        assert_eq!(build(&answering(b"not a frame\n", 0), &[]), None);
-        assert_eq!(build(&answering(&[3, 0, 0, 0, 9, 9, 9], 0), &[]), None);
+        assert_eq!(got, Ok((Some("r".into()), vec![PathBuf::from("d")])));
+        let why = build(&answering(&ok, 3), &[]).expect_err("the process failed");
+        assert!(why.contains('3'), "{why}");
+        let why = build(&answering(&failed, 0), &[]);
+        assert_eq!(why, Err("no".into()), "the compiler's own words");
+        assert!(build(&answering(b"not a frame\n", 0), &[]).is_err());
+        assert!(build(&answering(&[3, 0, 0, 0, 9, 9, 9], 0), &[]).is_err());
         assert!(t.elapsed().as_secs() < 30, "waited {:?}", t.elapsed());
         // this test binary's worker process compiles where `libatlas_clang` does
         let hpp = tmp.join(format!("atlas-pch-worker-{}.hpp", std::process::id()));
@@ -2467,7 +2548,7 @@ pub(crate) mod tests {
         let got = build(&worker, &args);
         let ext = crate::libclang::resolved_library_path()
             .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p));
-        assert_eq!(got.is_some(), ext.is_some());
+        assert_eq!(got.is_ok(), ext.is_some(), "{got:?}");
         let _ = std::fs::remove_file(&hpp);
         let _ = std::fs::remove_file(&pch);
     }
