@@ -574,7 +574,7 @@ impl Default for BuildReport {
     }
 }
 
-fn is_zero_usize(v: &usize) -> bool {
+pub(crate) fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 

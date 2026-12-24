@@ -2,10 +2,13 @@
 //! file whose compile command and read files did not change is not parsed again, in the next
 //! commit of a history or in the next run.
 //!
-//! - key: the cache format, this program (a hash of its executable) and libclang's version, the
-//!   scope's public and generated paths, the unit's path in the repository, its compile command
+//! - key: the cache format, [`EXTRACT_VERSION`] and libclang's version, the scope's public and
+//!   generated paths, the unit's path in the repository, its compile command
 //!   and the content of its source file. Paths in the checkout and in the CMake build folder are
 //!   written as placeholders, so another checkout of the same commit (a history worktree) hits
+//! - an entry is `<first two digits of the key>/<salt16>-<key>.r28`: `salt16` tells the entries of
+//!   one format, extraction and libclang from the others' without reading them, so that
+//!   [`prune_cache`] can remove those no program reads any more
 //! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
 //!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
 //!   those hashes and the exclusion status of its checkout dependencies still match, and no file
@@ -23,7 +26,7 @@
 //! it (`tests/history.rs` builds every commit both ways).
 use crate::parse::{DiagRecord, Scope, Tu, Unit};
 use crate::worker::ReplyHead;
-use anyhow::Context;
+use anyhow::{Context, bail};
 use atlas_model::fx::{FxBuild, FxHashMap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,11 +37,20 @@ use std::fs::File;
 use std::hash::BuildHasher;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-/// Bumped when the entry layout or the meaning of a key changes.
+/// What the extraction gives for the same input. The cache outlives a release of the program, so
+/// this must be bumped by hand:
+/// - `EXTRACT_VERSION`: a unit's result ([`RawTu`]) has other content or another meaning
+/// - [`FORMAT`] (with [`FORMAT_NUMBER`] and [`MAGIC`]): the layout of an `.r28` entry or the
+///   meaning of a key changes
+/// - `shard_gather::FORMAT_VERSION`: the layout of an `SG01` file changes
+pub const EXTRACT_VERSION: u32 = 1;
+/// The entry layout: see [`EXTRACT_VERSION`] for when to bump it.
 const FORMAT: &str = "repo-atlas-cpp-cache/28";
+/// The number in [`FORMAT`] and in the entries' extension.
+const FORMAT_NUMBER: u32 = 28;
 /// What an entry starts with.
 const MAGIC: &[u8; 4] = b"AC28";
 /// Results kept per key (one source file with the headers of several commits).
@@ -165,8 +177,12 @@ fn sized(buf: &mut Vec<u8>, len: usize) -> &mut [u8] {
 /// A cache folder opened for one run of `repo-atlas`.
 pub struct Cache {
     dir: PathBuf,
-    /// what every key starts with: format, program, libclang
+    /// what every key starts with: format, extraction, libclang
     salt: String,
+    /// [`salt16`] of `salt`
+    salt16: String,
+    /// the run told of its obsolete entries: a history's builds share the cache and tell once
+    noticed: AtomicBool,
     /// content hashes of files outside the checkout and the build folder (system headers),
     /// read once per run
     outside: Hashes,
@@ -187,6 +203,9 @@ pub struct Stats {
     pub stored: usize,
     /// parsed units not stored: an `#include` was not found, or libclang failed
     pub not_stored: usize,
+    /// entries in the cache no program reads any more, when the build told of them
+    #[serde(default, skip_serializing_if = "crate::report::is_zero_usize")]
+    pub obsolete_entries: usize,
 }
 
 /// A stored result, unpacked and not decoded: the gather of its unit's run reads it, borrowing the
@@ -371,7 +390,8 @@ fn streamed_digest(path: &Path) -> io::Result<[u8; 32]> {
     }
 }
 
-/// The program's hash.
+/// A file's hash as `atlas_model` writes it.
+#[cfg(test)]
 fn streamed_file_hash(path: &Path) -> io::Result<String> {
     Ok(atlas_model::hash::file_hash_digest(&streamed_digest(path)?))
 }
@@ -743,25 +763,26 @@ impl Cache {
     fn new(dir: PathBuf, salt: String) -> Self {
         Self {
             dir,
+            salt16: salt16(&salt),
             salt,
+            noticed: AtomicBool::new(false),
             outside: Hashes::default(),
             locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
         }
     }
 
-    /// Opens (and makes) the cache in `dir` for this program and the libclang it loads.
+    /// Opens the cache in `dir` for this extraction and the libclang it loads. Writes nothing: the
+    /// folder is made when the first entry is stored.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("캐시 폴더 {} 만들기 실패", dir.display()))?;
-        let exe = std::env::current_exe().context("실행 파일 경로")?;
-        let program =
-            streamed_file_hash(&exe).with_context(|| format!("{} 읽기 실패", exe.display()))?;
+        if dir.exists() && !dir.is_dir() {
+            bail!("캐시 폴더 {}이(가) 폴더가 아님", dir.display());
+        }
         let (info, clang) =
             crate::probe_libclang_then(|_| clang::get_version()).map_err(|e| anyhow::anyhow!(e))?;
         let abi = info.abi;
         Ok(Self::new(
             dir.to_path_buf(),
-            format!("{FORMAT}\n{program}\n{clang}\natlas-abi={abi}"),
+            format!("{FORMAT}\nextract={EXTRACT_VERSION}\n{clang}\natlas-abi={abi}"),
         ))
     }
 
@@ -769,9 +790,56 @@ impl Cache {
         &self.dir
     }
 
-    /// SHA-256 digest of the cache salt (program + libclang version + ABI) for queue/SG01 binding.
+    /// SHA-256 digest of the cache salt (format + extraction + libclang version + ABI) for
+    /// queue/SG01 binding.
     pub(crate) fn salt_hash(&self) -> [u8; 32] {
         Sha256::digest(self.salt.as_bytes()).into()
+    }
+
+    /// Says in the cache's [`META_NAME`] whose entries it has. A file there that is not ours is
+    /// left as it is; a failed write only loses what it says.
+    fn write_meta(&self) -> Option<()> {
+        let old = read_meta(&self.dir)?;
+        let mut obsolete_salts = old.obsolete_salts.clone();
+        if old.extract_version < EXTRACT_VERSION && !old.salt16.is_empty() {
+            obsolete_salts.insert(old.salt16.clone());
+        }
+        // an older program that still runs keeps its entries
+        obsolete_salts.remove(&self.salt16);
+        let new = CacheMeta {
+            schema: META_SCHEMA.into(),
+            extract_version: EXTRACT_VERSION,
+            format: FORMAT.into(),
+            salt16: self.salt16.clone(),
+            obsolete_salts,
+        };
+        if new != old {
+            let json = serde_json::to_vec_pretty(&new).ok()?;
+            write_through(&self.dir.join(META_NAME), |mut f| f.write_all(&json)).ok()?;
+        }
+        Some(())
+    }
+
+    /// Tells once a run how many entries [`prune_cache`] would remove, and gives their number;
+    /// 0 when it told before.
+    fn notice_obsolete(&self) -> usize {
+        let obsolete = read_meta(&self.dir).unwrap_or_default().obsolete_salts;
+        let files = match real_dir(&self.dir) {
+            Ok(true) => scan(&self.dir, &obsolete).unwrap_or_default(),
+            _ => return 0,
+        };
+        let count = |kind| files.iter().filter(|(_, k)| *k == kind).count();
+        let formats = count(Kind::LegacyFormat);
+        let keys = count(Kind::LegacyKey) + count(Kind::ObsoleteSalt);
+        let total = formats + keys;
+        if total == 0 || self.noticed.swap(true, Ordering::Relaxed) {
+            return 0;
+        }
+        eprintln!(
+            "[cpp] 구 캐시 {total}개 발견 (구 포맷 {formats}개, 구 캐시 키 {keys}개) — repo-atlas cache prune --cache-dir {}로 정리 가능",
+            self.dir.display()
+        );
+        total
     }
 
     /// The store of the PCHs kept beside this cache (`--pch-warm`, M3-D).
@@ -858,6 +926,19 @@ pub(crate) struct ParseRun {
 }
 
 impl Session<'_> {
+    /// The numbers of the build, which has ended: one that stored results says in the cache whose
+    /// they are, and one that parsed tells of entries no program reads any more.
+    pub(crate) fn finish(self) -> Stats {
+        let mut stats = self.stats;
+        if stats.stored > 0 {
+            self.cache.write_meta();
+        }
+        if stats.parsed > 0 {
+            stats.obsolete_entries = self.cache.notice_obsolete();
+        }
+        stats
+    }
+
     /// `s` with the build folder and the checkout written as placeholders.
     fn generic<'s>(&self, s: &'s str) -> Cow<'s, str> {
         self.places.generic(s)
@@ -1009,8 +1090,9 @@ impl Session<'_> {
         put(&hex(&content));
         let digest: [u8; 32] = h.finalize().into();
         let k = hex(&digest);
+        let name = format!("{}-{k}.r{FORMAT_NUMBER}", self.cache.salt16);
         Some(Key {
-            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r28")),
+            path: self.cache.dir.join(&k[..2]).join(name),
             hash: digest,
         })
     }
@@ -1817,16 +1899,248 @@ fn write_entry(
     payload: &[u8],
     old: Option<Entry>,
 ) -> io::Result<()> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    // a name of its own: other threads and processes may write the same key
+    write_through(path, |file| write_frames(file, new, payload, old))
+}
+
+/// Writes `path` through a file of its own beside it, renamed into place: other threads and
+/// processes may write the same one.
+fn write_through(path: &Path, write: impl FnOnce(File) -> io::Result<()>) -> io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let (tmp, file) = create_tmp(path, &NEXT_TMP)?;
-    write_frames(file, new, payload, old)
+    write(file)
         .and_then(|()| std::fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })
+}
+
+/// The first 16 digits of the salt's SHA-256: which entries and PCH manifests are read with it.
+pub(crate) fn salt16(salt: &str) -> String {
+    hex(&Sha256::digest(salt.as_bytes())[..8])
+}
+
+/// The file of a cache folder that says whose it is.
+const META_NAME: &str = ".cache-meta.json";
+const META_SCHEMA: &str = "repo-atlas-cpp-cache-meta/1";
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CacheMeta {
+    schema: String,
+    extract_version: u32,
+    format: String,
+    /// of the last build that stored results
+    salt16: String,
+    /// those builds of an older `extract_version` had
+    obsolete_salts: BTreeSet<String>,
+}
+
+/// What the cache in `dir` says of itself, empty when it says nothing; none when the file of that
+/// name is not ours (another schema, a symlink).
+fn read_meta(dir: &Path) -> Option<CacheMeta> {
+    let path = dir.join(META_NAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(CacheMeta::default()),
+        _ => return None,
+    }
+    let meta: CacheMeta = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (meta.schema == META_SCHEMA).then_some(meta)
+}
+
+/// What a file in a cache folder is to [`prune_cache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// some program may read it, or be writing it
+    Live,
+    /// an entry of an older [`FORMAT`]
+    LegacyFormat,
+    /// named without a `salt16`: its key had a hash of the program
+    LegacyKey,
+    /// of an older [`EXTRACT_VERSION`]
+    ObsoleteSalt,
+    /// not a cache's file, or a later program's
+    Unknown,
+}
+
+/// `text` is `len` digits as [`hex`] writes them.
+pub(crate) fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len && (text.bytes()).all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A file name's `salt16`, when it starts with one, and the rest.
+pub(crate) fn split_salt(name: &str) -> (Option<&str>, &str) {
+    match name.split_once('-') {
+        Some((salt, rest)) if is_hex(salt, 16) => (Some(salt), rest),
+        _ => (None, name),
+    }
+}
+
+/// The kind of what is named with `salt` in the current layout.
+pub(crate) fn salted_kind(salt: Option<&str>, obsolete: &BTreeSet<String>) -> Kind {
+    match salt {
+        None => Kind::LegacyKey,
+        Some(s) if obsolete.contains(s) => Kind::ObsoleteSalt,
+        Some(_) => Kind::Live,
+    }
+}
+
+/// The kind of the file `name` in a bucket.
+fn entry_kind(name: &str, obsolete: &BTreeSet<String>) -> Kind {
+    let (salt, rest) = split_salt(name);
+    let Some((_, ext)) = rest.split_once('.').filter(|(key, _)| is_hex(key, 64)) else {
+        return Kind::Unknown;
+    };
+    if ext.starts_with("tmp.") {
+        return Kind::Live;
+    }
+    match (1..=FORMAT_NUMBER).rev().find(|n| ext == format!("r{n}")) {
+        Some(FORMAT_NUMBER) => salted_kind(salt, obsolete),
+        Some(_) if salt.is_none() => Kind::LegacyFormat,
+        _ => Kind::Unknown,
+    }
+}
+
+/// Whether there is a folder at `dir`: an error when something else is, a symlink too.
+fn real_dir(dir: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => bail!("{}은(는) 심볼릭 링크이거나 폴더가 아님", dir.display()),
+        Err(e) => Err(e).with_context(|| format!("{} 읽기 실패", dir.display())),
+    }
+}
+
+type Files = Vec<(PathBuf, Kind)>;
+
+/// Every file of the cache in `dir`, without following a symlink.
+fn scan(dir: &Path, obsolete: &BTreeSet<String>) -> io::Result<Files> {
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let (name, of) = (e.file_name(), e.file_type()?);
+        let name = name.to_str().unwrap_or_default();
+        if of.is_dir() && is_hex(name, 2) {
+            scan_files(&e.path(), &mut files, |n| entry_kind(n, obsolete))?;
+            continue;
+        }
+        let ours = name == META_NAME && read_meta(dir).is_some()
+            || of.is_file() && name.starts_with(".cache-meta.tmp.");
+        files.push((e.path(), if ours { Kind::Live } else { Kind::Unknown }));
+    }
+    Ok(files)
+}
+
+/// The files in `dir` by their names; what is no regular file is unknown.
+fn scan_files(dir: &Path, files: &mut Files, kind: impl Fn(&str) -> Kind) -> io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let kind = match e.file_name().to_str() {
+            Some(name) if e.file_type()?.is_file() => kind(name),
+            _ => Kind::Unknown,
+        };
+        files.push((e.path(), kind));
+    }
+    Ok(())
+}
+
+/// What [`prune_cache`] removes.
+#[derive(Debug, Clone, Default)]
+pub struct PruneOptions {
+    /// none: [`Cache::default_dir`]
+    pub cache_dir: Option<PathBuf>,
+    /// only tell what would be removed
+    pub dry_run: bool,
+    /// the whole cache and its PCHs, not only what no program reads any more
+    pub all: bool,
+}
+
+/// What [`prune_cache`] removed, or would with `dry_run`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport {
+    pub cache_dir: PathBuf,
+    pub dry_run: bool,
+    pub all: bool,
+    pub removed_files: usize,
+    pub removed_bytes: u64,
+    /// of `removed_files`: entries of an older format
+    pub legacy_format: usize,
+    /// entries whose key had a hash of the program
+    pub legacy_key: usize,
+    /// entries of an older [`EXTRACT_VERSION`]
+    pub obsolete_salt: usize,
+    /// files of the PCH folder beside the cache
+    pub pch_files: usize,
+}
+
+/// Removes the entries and PCH manifests no program reads any more; with `all` the whole cache,
+/// or nothing when a file in it is not a cache's. PCHs and temporary files go only with `all`: a
+/// manifest or a running build may need them. Follows no symlink and makes no folder.
+pub fn prune_cache(opts: &PruneOptions) -> anyhow::Result<PruneReport> {
+    let dir = opts.cache_dir.clone().unwrap_or_else(Cache::default_dir);
+    // without a trailing slash, which would follow a symlink
+    let dir: PathBuf = dir.components().collect();
+    let pch_dir = crate::pch::Store::dir_of(&dir);
+    let (has_dir, has_pch) = (real_dir(&dir)?, real_dir(&pch_dir)?);
+    let failed = |dir: &Path| format!("{} 읽기 실패", dir.display());
+    let (mut obsolete, mut files, mut pch_files) = (BTreeSet::new(), Vec::new(), Vec::new());
+    if has_dir {
+        obsolete = read_meta(&dir).unwrap_or_default().obsolete_salts;
+        files = scan(&dir, &obsolete).with_context(|| failed(&dir))?;
+    }
+    if has_pch {
+        let kind = |name: &str| crate::pch::Store::file_kind(name, &obsolete);
+        scan_files(&pch_dir, &mut pch_files, kind).with_context(|| failed(&pch_dir))?;
+    }
+    let unknown = |(path, kind): &(PathBuf, Kind)| (*kind == Kind::Unknown).then(|| path.clone());
+    if opts.all
+        && let Some(path) = files.iter().chain(&pch_files).filter_map(unknown).min()
+    {
+        bail!(
+            "{}은(는) 캐시 파일이 아니어서 --all로 지울 수 없음 (아무것도 지우지 않음)",
+            path.display()
+        );
+    }
+    let mut report = PruneReport {
+        cache_dir: dir.clone(),
+        dry_run: opts.dry_run,
+        all: opts.all,
+        ..PruneReport::default()
+    };
+    let entries = files.len();
+    for (i, (path, kind)) in files.into_iter().chain(pch_files).enumerate() {
+        if kind == Kind::Unknown || kind == Kind::Live && !opts.all {
+            continue;
+        }
+        let bytes = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
+        if !opts.dry_run {
+            match std::fs::remove_file(&path) {
+                // another process removed it
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                done => done.with_context(|| format!("{} 삭제 실패", path.display()))?,
+            }
+        }
+        report.removed_files += 1;
+        report.removed_bytes += bytes;
+        match kind {
+            _ if i >= entries => report.pch_files += 1,
+            Kind::LegacyFormat => report.legacy_format += 1,
+            Kind::LegacyKey => report.legacy_key += 1,
+            Kind::ObsoleteSalt => report.obsolete_salt += 1,
+            Kind::Live | Kind::Unknown => {}
+        }
+    }
+    if opts.all && !opts.dry_run {
+        // the folders left empty: one a build wrote to meanwhile stays
+        let buckets = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        for made in buckets.map(|e| e.path()).chain([dir, pch_dir]) {
+            let _ = std::fs::remove_dir(made);
+        }
+    }
+    Ok(report)
 }
 
 /// The list of the variants, `new`'s result, then the results of `old` other than `new`'s
@@ -2428,6 +2742,7 @@ mod tests {
             parsed: 4,
             stored: 3,
             not_stored: 1,
+            ..Stats::default()
         };
         assert_eq!(stats, expected);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2882,6 +3197,7 @@ mod tests {
             parsed: 2,
             stored: 2,
             not_stored: 0,
+            ..Stats::default()
         };
         assert_eq!(session.stats, stats);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2934,6 +3250,7 @@ mod tests {
             parsed: 2,
             stored: 2,
             not_stored: 0,
+            ..Stats::default()
         };
         assert_eq!(session.stats, stats);
         // what was parsed again is stored
@@ -3019,6 +3336,7 @@ mod tests {
             parsed: 3,
             stored: 2,
             not_stored: 1,
+            ..Stats::default()
         };
         assert_eq!(session.stats, stats);
         let [a, b, gone] = heads.map(|h| h.expect("head"));
@@ -3058,6 +3376,7 @@ mod tests {
             parsed: 1,
             stored: 0,
             not_stored: 1,
+            ..Stats::default()
         };
         assert_eq!(session.stats, stats);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3153,7 +3472,75 @@ mod tests {
     }
 
     #[test]
-    fn the_program_hash_is_read_in_pieces() {
+    fn a_file_name_tells_what_prune_does_with_it() {
+        assert!(FORMAT.ends_with(&format!("/{FORMAT_NUMBER}")));
+        assert_eq!(MAGIC, format!("AC{FORMAT_NUMBER}").as_bytes());
+        let (key, old, other) = ("0f".repeat(32), "a".repeat(16), "b".repeat(16));
+        let obsolete = BTreeSet::from([old.clone()]);
+        for (name, kind) in [
+            (format!("{key}.r1"), Kind::LegacyFormat),
+            (format!("{key}.r27"), Kind::LegacyFormat),
+            (format!("{key}.r28"), Kind::LegacyKey),
+            (format!("{old}-{key}.r28"), Kind::ObsoleteSalt),
+            (format!("{other}-{key}.r28"), Kind::Live),
+            (format!("{key}.tmp.1.2"), Kind::Live),
+            (format!("{old}-{key}.tmp.1.2"), Kind::Live),
+            (format!("{key}.r0"), Kind::Unknown),
+            (format!("{key}.r027"), Kind::Unknown),
+            (format!("{key}.r+27"), Kind::Unknown),
+            (format!("{key}.r29"), Kind::Unknown),
+            (format!("{old}-{key}.r29"), Kind::Unknown),
+            (format!("{old}-{key}.r27"), Kind::Unknown),
+            (format!("{}.r27", key.to_uppercase()), Kind::Unknown),
+            (format!("{}.r27", &key[1..]), Kind::Unknown),
+            (key.clone(), Kind::Unknown),
+            ("notes.r27".into(), Kind::Unknown),
+        ] {
+            assert_eq!(entry_kind(&name, &obsolete), kind, "{name}");
+        }
+    }
+
+    /// The salts of older extractions are kept as obsolete, but not that of the program running:
+    /// an older one may still use the cache.
+    #[test]
+    fn the_metadata_keeps_the_salts_of_older_extractions() {
+        let dir = temp("meta");
+        let c = Cache::new(dir.clone(), "salt".into());
+        let meta = |version, salt16: &str, obsolete: &[&str]| CacheMeta {
+            schema: META_SCHEMA.into(),
+            extract_version: version,
+            format: FORMAT.into(),
+            salt16: salt16.into(),
+            obsolete_salts: obsolete.iter().map(|s| s.to_string()).collect(),
+        };
+        let ours = c.salt16.as_str();
+        for (before, obsolete) in [
+            (None, &[][..]),
+            (
+                Some(meta(EXTRACT_VERSION - 1, "old", &["older"])),
+                &["old", "older"],
+            ),
+            // another libclang with the same extraction, and a later program
+            (Some(meta(EXTRACT_VERSION, "other", &["old"])), &["old"]),
+            (
+                Some(meta(EXTRACT_VERSION + 1, "new", &["old", ours])),
+                &["old"],
+            ),
+        ] {
+            let path = dir.join(META_NAME);
+            let _ = std::fs::remove_file(&path);
+            if let Some(before) = before {
+                std::fs::write(&path, serde_json::to_vec(&before).expect("json")).expect("write");
+            }
+            c.write_meta().expect("written");
+            assert!(read_meta(&dir) == Some(meta(EXTRACT_VERSION, ours, obsolete)));
+        }
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 1);
+        std::fs::remove_dir_all(&dir).expect("rm");
+    }
+
+    #[test]
+    fn a_file_hash_is_read_in_pieces() {
         let exe = std::env::current_exe().expect("exe");
         assert_eq!(
             streamed_file_hash(&exe).expect("read"),

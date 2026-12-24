@@ -796,6 +796,7 @@ fn sum_stats(notes: &[StepNote]) -> Option<Stats> {
         o.parsed += s.parsed;
         o.stored += s.stored;
         o.not_stored += s.not_stored;
+        o.obsolete_entries += s.obsolete_entries;
     }
     out
 }
@@ -833,6 +834,26 @@ pub fn text(h: &HistoryBuilt) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_steps_cache_numbers_are_added_up() {
+        let note = |cache| StepNote {
+            sha: String::new(),
+            commands: Commands::Tracked,
+            cache,
+            seconds: 0.0,
+        };
+        let stats = |hits, obsolete_entries| {
+            Some(Stats {
+                hits,
+                obsolete_entries,
+                ..Stats::default()
+            })
+        };
+        let notes = [note(stats(1, 3)), note(None), note(stats(2, 4))];
+        assert_eq!(sum_stats(&notes), stats(3, 7));
+        assert_eq!(sum_stats(&[note(None)]), None);
+    }
 
     #[test]
     fn cmake_inputs() {

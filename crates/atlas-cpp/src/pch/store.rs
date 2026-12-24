@@ -1,11 +1,12 @@
 //! The PCHs a cache keeps between builds (`pch-cache/1`), in the folder beside the cache's named
 //! `<cache folder>-pch`. Each PCH is `<generation>.pch`, never written again with other content;
-//! the manifest `<group>-<lookup>.json` names it, with the digests of its inputs, and the PCH's
-//! main file `<group>-<lookup>.h[pp]` stays beside it, where the PCH reads it from.
+//! the manifest `<salt16>-<group>-<lookup>.json` names it, with the digests of its inputs, and the
+//! PCH's main file `<salt16>-<group>-<lookup>.h[pp]` stays beside it, where the PCH reads it from.
 use super::{Built, Path, PathBuf, Pch, fs};
-use crate::cache::{create_tmp, file_hash, hex};
+use crate::cache::{Kind, create_tmp, file_hash, hex, is_hex, salt16, salted_kind, split_salt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::OnceLock;
@@ -14,6 +15,8 @@ use std::sync::atomic::AtomicU64;
 pub(crate) struct Store {
     dir: PathBuf,
     salt: String,
+    /// what its manifests' names start with, as the cache's entries' do
+    salt16: String,
     /// the manifests there when a unit alone in its group first looks
     names: OnceLock<Vec<String>>,
 }
@@ -65,8 +68,8 @@ impl HitOutcome {
     }
 }
 
-/// A pass's place in the store: its manifest's name, `<group>-<lookup>`, from its group, its
-/// kind, its text and the PCH it builds on.
+/// A pass's place in the store: its manifest's name, `<salt16>-<group>-<lookup>`, from its group,
+/// its kind, its text and the PCH it builds on.
 pub(super) struct Entry<'s> {
     store: &'s Store,
     name: String,
@@ -76,13 +79,37 @@ pub(super) struct Entry<'s> {
 }
 
 impl Store {
-    /// The store of the cache in `cache_dir` whose keys start with `salt` (its format, the
-    /// program and the libclang it loads).
-    pub(crate) fn new(cache_dir: &Path, salt: &str) -> Self {
-        let mut dir = cache_dir.as_os_str().to_owned();
+    /// The folder of the store beside the cache in `cache_dir`.
+    pub(crate) fn dir_of(cache_dir: &Path) -> PathBuf {
+        // without a trailing slash, which would put it inside
+        let mut dir = cache_dir.components().collect::<PathBuf>().into_os_string();
         dir.push("-pch");
+        dir.into()
+    }
+
+    /// What the file `name` of a store is to `prune_cache`. A PCH is live: which manifests name it
+    /// is not looked up.
+    pub(crate) fn file_kind(name: &str, obsolete: &BTreeSet<String>) -> Kind {
+        let (salt, rest) = split_salt(name);
+        let Some((stem, ext)) = rest.split_once('.') else {
+            return Kind::Unknown;
+        };
+        let pch = salt.is_none() && is_hex(stem, 64);
+        let named = (stem.split_once('-')).is_some_and(|(g, l)| is_hex(g, 32) && is_hex(l, 32));
+        match ext {
+            "pch" if pch => Kind::Live,
+            "json" | "h" | "hpp" if named => salted_kind(salt, obsolete),
+            _ if (pch || named) && ext.starts_with("tmp.") => Kind::Live,
+            _ => Kind::Unknown,
+        }
+    }
+
+    /// The store of the cache in `cache_dir` whose keys start with `salt` (its format, the
+    /// extraction and the libclang it loads).
+    pub(crate) fn new(cache_dir: &Path, salt: &str) -> Self {
         Self {
-            dir: dir.into(),
+            dir: Self::dir_of(cache_dir),
+            salt16: salt16(salt),
             salt: format!("pch-cache/1\n{salt}"),
             names: OnceLock::new(),
         }
@@ -114,7 +141,7 @@ impl Store {
         let lookup = digest(&[kind.to_string(), text.clone(), parent_hex]);
         Entry {
             store: self,
-            name: format!("{group}-{}", hex(&lookup[..16])),
+            name: format!("{}-{group}-{}", self.salt16, hex(&lookup[..16])),
             kind,
             text,
             parent,
@@ -133,7 +160,7 @@ impl Store {
             let names = entries.filter_map(|e| e.file_name().into_string().ok());
             names.filter(|n| n.ends_with(".json")).collect()
         });
-        let ours = format!("{group}-");
+        let ours = format!("{}-{group}-", self.salt16);
         let mut found: Vec<(Manifest, PathBuf)> = Vec::new();
         let mut saw_corrupt = false;
         for n in names.iter().filter(|n| n.starts_with(&ours)) {
@@ -305,6 +332,25 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn names_start_with_the_salt_the_caches_entries_have() {
+        let store = Store::new(Path::new("a/cache/"), "salt");
+        assert_eq!(store.dir, Path::new("a/cache-pch"));
+        let group = store.group(true, Path::new("/w"), &[]);
+        let manifest = store.entry(&group, 'p', "text".into(), None).manifest();
+        let name = manifest.file_name().unwrap().to_str().unwrap();
+        let salt = salt16("salt");
+        assert!(name.starts_with(&format!("{salt}-{group}-")), "{name}");
+        let (none, obsolete) = (BTreeSet::new(), BTreeSet::from([salt.clone()]));
+        assert_eq!(Store::file_kind(name, &none), Kind::Live);
+        assert_eq!(Store::file_kind(name, &obsolete), Kind::ObsoleteSalt);
+        let legacy = name.strip_prefix(&format!("{salt}-")).unwrap();
+        assert_eq!(Store::file_kind(legacy, &none), Kind::LegacyKey);
+        let pch = store.pch_path(&[7; 32]);
+        let pch = pch.file_name().unwrap().to_str().unwrap();
+        assert_eq!(Store::file_kind(pch, &obsolete), Kind::Live);
+    }
 
     #[test]
     fn a_colliding_temporary_file_is_neither_cut_nor_removed() {
