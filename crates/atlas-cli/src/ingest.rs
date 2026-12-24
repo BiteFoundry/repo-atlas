@@ -275,6 +275,26 @@ struct Weights {
     samples: Option<u64>,
 }
 
+/// Takes what rounding each share on its own put above 100% off the largest one, the first of
+/// equals, until they add up to no more, both plainly in this order and without rounding.
+fn trim_overshoot<'m>(shares: impl Iterator<Item = &'m mut f64>) {
+    let mut shares: Vec<&mut f64> = shares.collect();
+    loop {
+        let (mut exact, mut plain) = (Sum::default(), 0.0);
+        for share in &shares {
+            exact.add(**share);
+            plain += **share;
+        }
+        let over = exact.get().max(plain) - 100.0;
+        // the last of the largest in reverse is the first
+        let largest = shares.iter_mut().rev().max_by(|a, b| a.total_cmp(b));
+        let Some(largest) = largest.filter(|_| over > 0.0) else {
+            return;
+        };
+        **largest = (**largest - over).min(largest.next_down());
+    }
+}
+
 /// Summed sample weights as percentages of `whole`, divided once.
 fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
     let pct = |w: Sum| w.get() / whole.get() * 100.0;
@@ -287,7 +307,9 @@ fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
         };
         (id.into(), metric)
     };
-    sums.into_iter().map(share).collect()
+    let mut cpu: Cpu = sums.into_iter().map(share).collect();
+    trim_overshoot(cpu.values_mut().map(|m| &mut m.self_pct));
+    cpu
 }
 
 /// The functions that stacks are cut to: `--root`, or `--root-if-stacks`, which is looked up only
@@ -448,6 +470,7 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
         }
     }
     let n = args.inputs.len() as f64;
+    let normalized = !sources.contains("perf") && !sources.contains("json");
     let source = sources.into_iter().collect::<Vec<_>>().join("+");
     let (functions, stats) = if source == "dhat" {
         for m in sums.memory.values_mut() {
@@ -458,6 +481,7 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
                 m.peak_live_bytes.get_or_insert(0);
             }
         }
+        trim_overshoot(sums.memory.values_mut().map(|m| &mut m.alloc_pct));
         sidecar.memory = sums.memory;
         sidecar.memory_source = Some(source.clone());
         sidecar.memory_stats = sums.memory_stats;
@@ -482,6 +506,10 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
         for m in sums.profile.values_mut() {
             m.self_pct /= n;
             m.total_pct = m.total_pct.map(|p| p / n);
+        }
+        // the percentages of `perf` and `json` are what the input says
+        if normalized {
+            trim_overshoot(sums.profile.values_mut().map(|m| &mut m.self_pct));
         }
         sidecar.profile = sums.profile;
         sidecar.profile_source = Some(source.clone());
@@ -1508,13 +1536,16 @@ impl<'a> AtlasIndex<'a> {
         if fns.len() > 1
             && let Some(function) = &at.function
         {
-            let name = skeleton(function);
+            let (name, scoped) = scoped_skeleton(function);
             if name.contains("::") {
                 narrow(&mut fns, |f| is_scoped(f, &name));
             } else {
-                // by the name alone: an id says more than a bare name does (`app::clamp@a.c`)
+                // by the name alone: an id says more than a bare name does (`app::clamp@a.c`). As in
+                // [`Self::named`], one that only lost its scope here is never a method.
                 narrow(&mut fns, |f| {
-                    skeleton(&f.name).rsplit("::").next() == Some(&name)
+                    let own = skeleton(&f.name);
+                    let method = own.rsplit_once("::");
+                    method.map_or(own == name, |(_, tail)| !scoped && tail == name)
                 });
             }
         }

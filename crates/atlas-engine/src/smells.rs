@@ -399,6 +399,8 @@ struct Call<'c> {
     /// The arguments when there are some and each is one identifier or literal.
     args: Option<Vec<&'c str>>,
     start: usize,
+    /// Where the name itself starts.
+    named: usize,
     end: usize,
 }
 
@@ -427,6 +429,7 @@ fn calls<'c>(code: &'c str, blank: &str, named: impl Fn(&str) -> bool) -> Vec<Ca
             path: from.map(|from| &code[from..after]),
             args: args.collect(),
             start: from.unwrap_or(start),
+            named: start,
             end,
         });
     }
@@ -520,8 +523,78 @@ struct Callee<'a> {
     f: &'a Function,
     /// only direct calls, all of `f`
     direct: bool,
-    /// the lines of the calls; none when an edge does not tell its own
-    lines: Option<BTreeSet<u32>>,
+    /// the lines and columns of the calls; none when an edge does not tell its own
+    sites: Option<BTreeSet<(u32, Option<u32>)>>,
+}
+
+/// Where a call starts and where the name in it does (C++ call sites give the one, Rust ones the
+/// other): the line in the file and the 1-based column in the code.
+type Place = [(u32, u32); 2];
+
+/// The names of callees where a caller may call them, and how far its code was moved left when it
+/// was cut out of the file, as the columns of call sites are the file's.
+struct Written<'c> {
+    by_line: BTreeMap<(&'c str, u32), Vec<Place>>,
+    /// The indent that puts the most call sites on such a name; several when they tie.
+    indents: Vec<u32>,
+}
+
+impl<'c> Written<'c> {
+    fn new(
+        blank: &str,
+        callees: &BTreeMap<&'c str, Callee>,
+        place: impl Fn(usize, usize) -> Place,
+    ) -> Self {
+        let mut by_line: BTreeMap<_, Vec<Place>> = BTreeMap::new();
+        let body = blank.find('{').unwrap_or(blank.len());
+        for (k, word) in words(&blank[body..]) {
+            let (start, after) = (body + k, blank[body + k + word.len()..].trim_start());
+            let called = ["(", "<", "::<"].iter().any(|open| after.starts_with(open));
+            let Some((&name, _)) = callees.get_key_value(word).filter(|_| called) else {
+                continue;
+            };
+            let from = path_start(blank.as_bytes(), start).unwrap_or(start);
+            let at = place(from, start);
+            for line in BTreeSet::from(at.map(|(line, _)| line)) {
+                by_line.entry((name, line)).or_default().push(at);
+            }
+        }
+        let mut votes: BTreeMap<u32, u32> = BTreeMap::new();
+        for (&name, callee) in callees {
+            for &(line, col) in callee.sites.iter().flatten() {
+                let here = by_line.get(&(name, line)).into_iter().flatten().flatten();
+                let indents: BTreeSet<u32> = here
+                    .filter(|at| at.0 == line)
+                    .filter_map(|at| col?.checked_sub(at.1))
+                    .collect();
+                for indent in indents {
+                    *votes.entry(indent).or_default() += 1;
+                }
+            }
+        }
+        let most = votes.values().max().copied();
+        votes.retain(|_, n| Some(*n) == most);
+        let mut indents: Vec<u32> = votes.into_keys().collect();
+        // most functions are not indented, and another indent seldom comes out as 0
+        if indents.first() == Some(&0) {
+            indents.truncate(1);
+        }
+        Self { by_line, indents }
+    }
+
+    /// Whether `sites`, the calls of the function `name`, list the call at `at` itself, not one in
+    /// its arguments or beside it. A site without a column tells only the one call of its line.
+    fn lists(&self, sites: &BTreeSet<(u32, Option<u32>)>, name: &str, at: Place) -> bool {
+        let by_column = |indent: &u32| {
+            at.iter()
+                .any(|&(line, col)| sites.contains(&(line, Some(col + indent))))
+        };
+        let by_line = |&(line, _): &(u32, u32)| {
+            sites.contains(&(line, None))
+                && (self.by_line.get(&(name, line))).is_some_and(|names| names.len() == 1)
+        };
+        (!self.indents.is_empty() && self.indents.iter().all(by_column)) || at.iter().any(by_line)
+    }
 }
 
 struct Cx<'v, 'a> {
@@ -653,15 +726,15 @@ impl<'a> Cx<'_, 'a> {
                     let known = callees.entry(base_name(&g.name)).or_insert(Callee {
                         f: g,
                         direct,
-                        lines: Some(BTreeSet::new()),
+                        sites: Some(BTreeSet::new()),
                     });
                     known.direct &= direct && known.f.id == g.id;
                     match e.sites.as_deref().filter(|sites| !sites.is_empty()) {
                         Some(sites) => {
-                            let lines = known.lines.iter_mut();
-                            lines.for_each(|l| l.extend(sites.iter().map(|s| s.line)));
+                            let sites = sites.iter().map(|s| (s.line, s.col.filter(|&c| c > 0)));
+                            known.sites.iter_mut().for_each(|k| k.extend(sites.clone()));
                         }
-                        None => known.lines = None,
+                        None => known.sites = None,
                     }
                 }
             }
@@ -682,19 +755,26 @@ impl<'a> Cx<'_, 'a> {
         let calls = calls(&caller.code, &blank, |name| callees.contains_key(name));
         let breaks: Vec<usize> = blank.match_indices('\n').map(|(k, _)| k).collect();
         let line = |&at: &usize| caller.line + breaks.partition_point(|&k| k < at) as u32;
+        let place = |start: usize, named: usize| {
+            [start, named].map(|at| {
+                let before = breaks[..breaks.partition_point(|&k| k < at)].last();
+                (line(&at), (at - before.map_or(0, |k| k + 1)) as u32 + 1)
+            })
+        };
+        let written = Written::new(&blank, callees, place);
         for (
             name,
             Callee {
-                f: callee, lines, ..
+                f: callee, sites, ..
             },
         ) in callees
         {
             // the edge says where it is called; another function of the name may be called too
             let called = |c: &&Call| {
-                let listed = |lines: &BTreeSet<u32>| {
-                    (lines.range(line(&c.start)..=line(&c.end)).next()).is_some()
-                };
-                c.name == *name && lines.as_ref().is_none_or(listed) && may_name(c.path, callee)
+                let at = || place(c.start, c.named);
+                c.name == *name
+                    && (sites.as_ref()).is_none_or(|sites| written.lists(sites, name, at()))
+                    && may_name(c.path, callee)
             };
             let m = self.measure(callee);
             let expensive = m.lines >= 20 || m.loop_depth > 0;

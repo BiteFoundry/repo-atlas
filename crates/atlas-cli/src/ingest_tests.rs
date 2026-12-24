@@ -2257,7 +2257,7 @@ fn shares_of_many_small_weights_do_not_exceed_the_whole() {
     rust_atlas(&dir);
     let data = Atlas::from_json(&std::fs::read_to_string(rust_atlas(&dir)).unwrap()).unwrap();
     let ix = AtlasIndex::build(&data);
-    let limit = 100.0 + f64::EPSILON * 100.0;
+    let limit = 100.0_f64.next_up();
     for (second, shares) in [("svc::walk", 2), ("other::leaf", 1)] {
         let stack = |name: &str| {
             let at = Locator {
@@ -2289,6 +2289,83 @@ fn shares_of_many_small_weights_do_not_exceed_the_whole() {
             assert!(cpu.values().map(|m| m.self_pct).sum::<f64>() <= limit);
         }
     }
+}
+
+/// Rounded one by one the shares add up to 100.00000000000003% and more.
+#[test]
+fn rounded_shares_do_not_exceed_the_whole() {
+    let dir = scratch("overshoot");
+    let names: Vec<String> = (0..27).map(|i| format!("f{i:02}::run")).collect();
+    let functions: Vec<_> = (names.iter())
+        .map(|name| ("app", name.as_str(), "a.cpp", 1, 1))
+        .collect();
+    atlas_of(&dir, &functions);
+    let firefox = |weights: &[f64]| {
+        let all: Vec<usize> = (0..weights.len()).collect();
+        json!({"meta": {"preprocessedProfileVersion": 49}, "threads": [{
+            "samples": {"stack": all, "weight": weights},
+            "stackTable": {"frame": all, "prefix": vec![Value::Null; weights.len()]},
+            "frameTable": {"func": all},
+            "funcTable": {"name": all},
+            "stringArray": names,
+        }]})
+        .to_string()
+    };
+    let run = |inputs: &[&Path]| {
+        done(run_ingest_profile(workloads(&dir, inputs)));
+        metrics(&dir.join("out.json"))
+    };
+    let bounded = |m: &MetricsSidecar, close_to: f64| {
+        let mut exact = Sum::default();
+        m.profile.values().for_each(|m| exact.add(m.self_pct));
+        for sum in [self_sum(m), exact.get()] {
+            assert!(sum <= 100.0_f64.next_up(), "{sum}");
+            assert!((sum - close_to).abs() < 1e-12, "{sum}");
+        }
+    };
+
+    let two = put(&dir, "two.json", &firefox(&[0.28, 0.93]));
+    let m = run(&[&two]);
+    bounded(&m, 100.0);
+    // the larger one is trimmed
+    let small = m.profile["app::f00::run"].self_pct;
+    assert_eq!(small, 0.28 / (0.28 + 0.93) * 100.0);
+
+    let equal = put(&dir, "equal.json", &firefox(&[1.0; 27]));
+    let folded: String = names
+        .iter()
+        .map(|name| format!("main;{name} 1\n"))
+        .collect();
+    let script: String = (names.iter().enumerate())
+        .map(|(i, name)| format!(" app 1 1.{i}: 1 cycles:\n\t10 {name}+0x1 (/app)\n\n"))
+        .collect();
+    let points: Vec<Value> = (0..27)
+        .map(|i| json!({"tb": 1, "tbk": 1, "fs": [i]}))
+        .collect();
+    let heap = json!({"dhatFileVersion": 2, "ftbl": names, "pps": points}).to_string();
+    let folded = put(&dir, "equal.folded", &folded);
+    for input in [
+        &equal,
+        &folded,
+        &put(&dir, "equal.script", &script),
+        &put(&dir, "heap.json", &heap),
+    ] {
+        let m = run(&[input]);
+        assert_eq!(m.profile.len(), 27);
+        bounded(&m, 100.0);
+        assert_eq!(m, run(&[input]));
+    }
+    // the mean of several inputs rounds again
+    bounded(&run(&[&two, &equal, &folded]), 100.0);
+
+    // what matches nothing keeps its share
+    let mut weights = vec![1.0; 27];
+    weights.push(27.0);
+    let mut unknown: Value = serde_json::from_str(&firefox(&weights)).unwrap();
+    let strings = unknown["threads"][0]["stringArray"].as_array_mut().unwrap();
+    strings.push(json!("std::sort"));
+    let m = run(&[&put(&dir, "unknown.json", &unknown.to_string())]);
+    bounded(&m, 50.0);
 }
 
 /// The `@file` in the id of a `static` does not make another crate's function a better match.
@@ -2366,6 +2443,45 @@ fn a_function_of_an_anonymous_namespace_is_never_a_method_of_its_name() {
     assert!(m.profile.is_empty());
     let label = strings(&["(anonymous namespace)::find(int)"]);
     assert_eq!(counts(m.profile_stats), (1, 0, 1, label));
+}
+
+/// Nor is it when a file and line tie the method with another function.
+#[test]
+fn a_function_of_an_anonymous_namespace_is_no_method_on_a_tied_line() {
+    let dir = scratch("anonymous-tie");
+    let (method, other) = (
+        ("app", "A::find", "p.h", 4, 4),
+        ("app", "B::other", "p.h", 4, 4),
+    );
+    let name = "(anonymous namespace)::find(int)";
+    let find = |functions: &[(&str, &str, &str, u32, u32)], name: &str| -> Vec<String> {
+        let data = atlas_of(&dir, functions);
+        let at = Locator {
+            file: Some("p.h".into()),
+            line: Some(4),
+            function: Some(name.into()),
+            ..Locator::default()
+        };
+        let ix = AtlasIndex::build(&data);
+        ix.find(&at, &[]).iter().map(|f| f.id.clone()).collect()
+    };
+    let free = ("app", "find", "p.h", 4, 4);
+    assert_eq!(find(&[method, other, free], name), ["app::find"]);
+    for bare in ["find", "find(std::string const&)", "A::find(int)"] {
+        assert_eq!(find(&[method, other], bare), ["app::A::find"], "{bare}");
+    }
+    for scoped in [name, "::find(int)"] {
+        assert_eq!(
+            find(&[method, other], scoped),
+            ["app::A::find", "app::B::other"]
+        );
+    }
+    let input = json!([{"file": "p.h", "line": 4, "function": name, "selfPct": 60.0}]);
+    let input = put(&dir, "lines.json", &input.to_string());
+    done(ingest(&dir, &input, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    assert!(m.profile.is_empty());
+    assert_eq!(ambiguous(&m.profile_stats).0, 1);
 }
 
 #[test]
