@@ -914,8 +914,8 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
     }
     let expected_next = next_entries.len();
     w.write("next.json", Value::Array(next_entries).to_string());
-    // Run from `poison_cwd` with relative `CPATH=../rel_cpath` and `--jobs 1` (exercises in-process
-    // Row 4 CwdGuardVfs as well as A28 `#include_next`!)
+    // Run from `poison_cwd` with relative `CPATH=../rel_cpath` (worker path; in-process
+    // `worker: None` Row 4 `CwdGuardVfs` is covered directly in `stage3_cdb.rs`).
     let next_build = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
         .current_dir(w.0.join("poison_cwd"))
         .env("CPATH", "../rel_cpath")
@@ -979,6 +979,95 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
         next_after["missReasons"],
         json!({"depModified": 2}),
         "{next_after:#}"
+    );
+
+    // A29: creating a higher-priority `-resource-dir` header invalidates a cached `-idirafter`
+    // build (`shadowed`), and A32: editing an UNSELECTED `-resource-dir` header when `-Ireal`
+    // won does NOT produce a false `depModified` cache miss.
+    w.write("sdk_a29/include/.keep", "");
+    w.write("repo/a29/fallback/choice.h", "#define CHOICE 1\n");
+    w.write("repo/a29/real/selected.h", "#define SEL 10\n");
+    w.write("sdk_a29/include/selected.h", "#define SEL 99\n");
+    w.write("repo/a29/u1.c", "int main(void) { return CHOICE; }\n");
+    w.write("repo/a29/u2.c", "int u2(void) { return SEL; }\n");
+    let a29_dir = w.0.join("repo/a29");
+    let sdk_a29_str = w.0.join("sdk_a29").to_string_lossy().replace('\\', "/");
+    let a29_cdb = json!([
+        {
+            "directory": &a29_dir,
+            "file": "u1.c",
+            "command": format!("cc -resource-dir {sdk_a29_str} -idirafter fallback -Wp,-include,choice.h -c u1.c")
+        },
+        {
+            "directory": &a29_dir,
+            "file": "u2.c",
+            "command": format!("cc -Ireal -resource-dir {sdk_a29_str} -Wp,-include,selected.h -c u2.c")
+        }
+    ]);
+    w.write("a29.json", a29_cdb.to_string());
+    let a29_build = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .args([
+            "build",
+            "repo",
+            "--lang",
+            "cpp",
+            "--compile-commands",
+            "a29.json",
+            "--cache-dir",
+            "a29-cache",
+            "--out",
+            "a29-out.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        a29_build.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&a29_build.stdout),
+        String::from_utf8_lossy(&a29_build.stderr)
+    );
+    let inspect_a29 = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+            .current_dir(&w.0)
+            .args([
+                "cache",
+                "inspect",
+                "repo",
+                "--compile-commands",
+                "a29.json",
+                "--cache-dir",
+                "a29-cache",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(inspect_a29()["hits"], 2);
+    // A32: editing the UNSELECTED `sdk_a29/include/selected.h` keeps both entries hitting!
+    w.write("sdk_a29/include/selected.h", "#define SEL 100\n");
+    assert_eq!(inspect_a29()["hits"], 2);
+    // A29: creating `sdk_a29/include/choice.h` shadows `fallback/choice.h` and invalidates u1.c!
+    w.write("sdk_a29/include/choice.h", "#define CHOICE 2\n");
+    let after_shadow = inspect_a29();
+    assert_eq!(after_shadow["hits"], 1, "{after_shadow:#}");
+    assert_eq!(
+        after_shadow["missReasons"],
+        json!({"shadowed": 1}),
+        "{after_shadow:#}"
+    );
+    // A32: editing the SELECTED `real/selected.h` invalidates u2.c (`depModified`)!
+    w.write("repo/a29/real/selected.h", "#define SEL 11\n");
+    let after_sel = inspect_a29();
+    assert_eq!(after_sel["hits"], 0, "{after_sel:#}");
+    assert_eq!(
+        after_sel["missReasons"],
+        json!({"depModified": 1, "shadowed": 1}),
+        "{after_sel:#}"
     );
 }
 

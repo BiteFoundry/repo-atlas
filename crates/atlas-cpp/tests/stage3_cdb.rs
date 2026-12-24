@@ -905,3 +905,117 @@ fn each_configuration_is_sampled_the_largest_first() {
     assert_eq!((errors(Some(1)), errors(None)), (json!(0), json!(1)));
     fs::remove_dir_all(&dir).expect("remove");
 }
+
+/// Exercises the real in-process (`worker: None`) Row 4 `CwdGuardVfs` + `CPATH=.` alias path,
+/// relative `-Xclang -internal-isystem`/`-internal-externc-isystem` (A26), and `probe_needs_resource_dir`
+/// isolation (A30) in a child invocation with custom CWD and `CPATH=.`.
+#[test]
+fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
+    const CHILD_ENV: &str = "ATLAS_IN_PROCESS_CWD_CHILD";
+    if let Ok(root_str) = std::env::var(CHILD_ENV) {
+        let root = std::path::PathBuf::from(root_str);
+        let db = root.join("compile_commands.json");
+        let report = audit_with(&AuditOptions {
+            path: &db,
+            root: Some(&root.join("repo")),
+            path_map: &PathMap::default(),
+            semantic: Some(SemanticOptions {
+                scope: Scope {
+                    root: root.join("repo"),
+                    no_ir: true,
+                    ..Scope::default()
+                },
+                sample_by_config: 10,
+                max_samples: None,
+                jobs: 1,
+                worker: None,
+            }),
+        })
+        .expect("in-process audit");
+        let sem = report.semantic.expect("semantic");
+        assert_eq!(sem.error_units, 0, "{sem:?}");
+        assert_eq!(sem.failed_units, 0, "{sem:?}");
+        assert_eq!(sem.clean_units, 5, "{sem:?}");
+
+        // A30: probe_needs_resource_dir ignores CWD-poisoned `-Wp,-include,probe_poison.h`
+        // containing `#include "vendor/stddef.h"`.
+        let unit_dir = root.join("repo/sub");
+        let clean_unit = atlas_cpp::parse::Unit {
+            file: unit_dir.join("a.c"),
+            dir: unit_dir.clone(),
+            args: vec!["cc".into(), "-Ireal".into(), "-c".into(), "a.c".into()],
+            outputs: Vec::new(),
+        };
+        let poisoned_unit = atlas_cpp::parse::Unit {
+            file: unit_dir.join("a.c"),
+            dir: unit_dir,
+            args: vec![
+                "cc".into(),
+                "-Ireal".into(),
+                "-Wp,-include,probe_poison.h".into(),
+                "-c".into(),
+                "a.c".into(),
+            ],
+            outputs: Vec::new(),
+        };
+        assert_eq!(
+            atlas_cpp::parse::probe_needs_resource_dir(&poisoned_unit, false),
+            atlas_cpp::parse::probe_needs_resource_dir(&clean_unit, false)
+        );
+        return;
+    }
+
+    let dir = tree(
+        "inproc-cwd-guard",
+        &[
+            ("poison_cwd/config.h", "#error poison_config\n"),
+            ("poison_cwd/only_cwd.h", "#define ONLY_CWD 7\n"),
+            (
+                "poison_cwd/probe_poison.h",
+                "#include \"vendor/stddef.h\"\n",
+            ),
+            ("repo/sub/real/config.h", "#define FROM_REAL 1\n"),
+            ("repo/sub/int1/int_hdr.h", "#define INT_OK 2\n"),
+            ("repo/sub/int2/extc_hdr.h", "#define EXTC_OK 3\n"),
+            ("repo/sub/a.c", "int fa(void) { return FROM_REAL; }\n"),
+            ("repo/sub/b.c", "int fb(void) { return ONLY_CWD; }\n"),
+            ("repo/sub/c.c", "int fc(void) { return INT_OK; }\n"),
+            ("repo/sub/d.c", "int fd(void) { return EXTC_OK; }\n"),
+            (
+                "repo/sub/e.cpp",
+                "#include <cstddef>\nstd::size_t fe() { return FROM_REAL; }\n",
+            ),
+        ],
+    );
+    let sub = dir.join("repo/sub");
+    let entries = json!([
+        // A14: CPATH=. + -Ireal + conflicting poison_cwd/config.h -> -Ireal wins!
+        {"directory": &sub, "file": "a.c", "command": "cc -Ireal -Wp,-include,config.h -c a.c"},
+        // A14: CPATH=. fallback when header exists ONLY in process CWD -> still found via alias!
+        {"directory": &sub, "file": "b.c", "command": "cc -Ireal -Wp,-include,only_cwd.h -c b.c"},
+        // A26: relative -Xclang -internal-isystem & -internal-externc-isystem resolve against unit.dir!
+        {"directory": &sub, "file": "c.c", "command": "cc -Xclang -internal-isystem -Xclang int1 -Wp,-imacros,int_hdr.h -c c.c"},
+        {"directory": &sub, "file": "d.c", "command": "cc -Xclang -internal-externc-isystem -Xclang int2 -Wp,-imacros,extc_hdr.h -c d.c"},
+        // A14 + C++ stdlib under CwdGuardVfs in-process
+        {"directory": &sub, "file": "e.cpp", "command": "c++ -Ireal -Wp,-include,config.h -c e.cpp"}
+    ]);
+    fs::write(dir.join("compile_commands.json"), entries.to_string()).expect("write");
+    let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .current_dir(dir.join("poison_cwd"))
+        .env("CPATH", ".")
+        .env(CHILD_ENV, &dir)
+        .args([
+            "--exact",
+            "in_process_forced_headers_preserve_precedence_with_relative_cpath",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn child");
+    fs::remove_dir_all(&dir).expect("remove");
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

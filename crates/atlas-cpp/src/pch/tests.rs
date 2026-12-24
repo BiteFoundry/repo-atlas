@@ -1476,3 +1476,53 @@ fn a_manifest_that_gives_no_pch_says_why() {
     assert_eq!(reasons(), BTreeMap::from([("manifest_shadowed".into(), 1)]));
     fs::remove_dir_all(&scope.root).unwrap();
 }
+
+#[test]
+fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem() {
+    let root = std::env::temp_dir().join(format!("atlas-pch-a29-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for d in ["sdk/include", "internal", "sr/usr/include", "fallback"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::write(root.join("fallback/choice.h"), "#define CHOICE 1\n").unwrap();
+    let args = [
+        "-resource-dir",
+        "sdk",
+        "-Xclang",
+        "-internal-isystem",
+        "-Xclang",
+        "internal",
+        "--sysroot=sr",
+        "-idirafter",
+        "fallback",
+        "-Wp,-include,choice.h",
+    ]
+    .map(String::from);
+    let dirs = search_dirs(&args, &root, true);
+    let scope = Scope {
+        root: root.clone(),
+        ..Scope::default()
+    };
+    let shadows = dirs.shadows_for_forced(&args, &scope);
+    assert!(
+        shadows.contains(&root.join("sdk").join("include").join("choice.h")),
+        "{shadows:?}"
+    );
+    assert!(
+        shadows.contains(&root.join("internal").join("choice.h")),
+        "{shadows:?}"
+    );
+    assert!(
+        shadows.contains(&root.join("sr").join("usr").join("include").join("choice.h")),
+        "{shadows:?}"
+    );
+    // `fallback/choice.h` already exists, so it is not listed as a missing shadow candidate.
+    assert!(!shadows.contains(&root.join("fallback").join("choice.h")));
+    // Also verify `shadows_for_files` sees `sdk/include` ahead of `fallback` for `#include` files.
+    let file_shadows = dirs.shadows_for_files([root.join("fallback/choice.h").as_path()], &scope);
+    assert!(
+        file_shadows.contains(&root.join("sdk").join("include").join("choice.h")),
+        "{file_shadows:?}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
