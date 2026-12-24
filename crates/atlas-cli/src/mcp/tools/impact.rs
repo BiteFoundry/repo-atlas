@@ -99,6 +99,9 @@ pub(super) fn impact<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, args: 
     });
     out["risk"] = json!(res.risk);
     out["hasCoverageSidecar"] = json!(sidecar.is_some());
+    if let Some(reason) = res.zero_tests_reason {
+        out["zeroTestsReason"] = json!(reason);
+    }
     Ok(match section {
         "transitive" => page(out, &res.transitive, offset, limit, section, |c| {
             caller(c, true)
@@ -125,6 +128,12 @@ pub(super) fn tests_for<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, arg
     let mut out = head(s, atlas);
     out["target"] = shown;
     out["counts"] = json!({"total": res.tests.len(), "static": res.static_count, "coverage": res.coverage_count});
+    if res.file_map_count > 0 {
+        out["counts"]["fileMap"] = json!(res.file_map_count);
+    }
     out["hasCoverageSidecar"] = json!(res.has_coverage_sidecar);
+    if let Some(reason) = res.zero_tests_reason {
+        out["zeroTestsReason"] = json!(reason);
+    }
     Ok(page(out, &res.tests, offset, limit, "tests", |t| json!(t)))
 }

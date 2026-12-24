@@ -24,10 +24,10 @@ pub(crate) struct IngestCoverageArgs {
     /// 테스트 하나의 커버리지 파일 (여러 번 쓸 수 있음)
     #[arg(long = "test", value_name = "ID=PATH")]
     pub tests: Vec<String>,
-    /// 커버리지 입력: 일반 JSON이나 llvm-cov JSON 파일, 또는 테스트별 JSON 폴더
+    /// 커버리지 입력: 일반 JSON, llvm-cov JSON이나 lcov 파일, 또는 테스트별 파일(*.json, *.info, *.lcov) 폴더
     #[arg(long)]
     pub input: Option<PathBuf>,
-    /// 입력 형식: auto, json, llvm-cov
+    /// 입력 형식: auto, json, llvm-cov, lcov
     #[arg(long, default_value = "auto")]
     pub format: String,
     /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
@@ -99,9 +99,9 @@ fn coverage_inputs(args: &IngestCoverageArgs) -> Result<Vec<(Option<&str>, PathB
         inputs.push((Some(id), file.into()));
     }
     if let Some(input) = &args.input {
-        let json = |p: &PathBuf| p.extension().is_some_and(|x| x == "json");
+        let known = |p: &PathBuf| is_lcov_file(p) || p.extension().is_some_and(|x| x == "json");
         let mut files: Vec<PathBuf> = match std::fs::read_dir(input) {
-            Ok(dir) => dir.flatten().map(|e| e.path()).filter(json).collect(),
+            Ok(dir) => dir.flatten().map(|e| e.path()).filter(known).collect(),
             Err(_) => vec![input.clone()],
         };
         files.sort();
@@ -113,38 +113,202 @@ fn coverage_inputs(args: &IngestCoverageArgs) -> Result<Vec<(Option<&str>, PathB
     Ok(inputs)
 }
 
-fn coverage_records(
-    path: &Path,
-    forced: Option<bool>,
-) -> Result<(&'static str, Vec<CovDoc>), Failure> {
-    let shown = path.display();
-    let mut doc: CovDoc = serde_json::from_str(&read_text(path)?)
-        .with_context(|| format!("{shown}: 커버리지 JSON 형식 오류"))?;
-    let llvm = forced.unwrap_or(doc.data.is_some());
-    let list = match (if llvm { &mut doc.data } else { &mut doc.tests }).take() {
-        Some(list) => list,
-        None if !llvm && doc.functions.is_some() => vec![doc],
-        None if llvm => return Err(anyhow!("{shown}: llvm-cov export(data)가 아님").into()),
-        None => return Err(anyhow!("{shown}: tests나 functions가 없음").into()),
-    };
-    Ok((if llvm { "llvm-cov" } else { "json" }, list))
+fn is_lcov_file(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x == "info" || x == "lcov")
 }
 
-/// Which atlas functions each test ran, from `llvm-cov export` JSON or the generic JSON: the
-/// `--test id=file` files, and `--input`, a file or a folder of `*.json` files named by test.
+/// What one test recorded in one input, whatever the format. Paths are as the input writes them.
+#[derive(Default)]
+struct CovRecords {
+    id: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+    functions: Vec<Locator>,
+    /// the instrumented files
+    observed: Vec<String>,
+    /// the files the test is mapped to as a whole
+    files: Vec<String>,
+}
+
+impl From<LlvmExport> for CovRecords {
+    fn from(export: LlvmExport) -> Self {
+        let functions = export.functions.unwrap_or_default();
+        let mut observed: Vec<_> = export.files.into_iter().map(|f| f.filename).collect();
+        for f in &functions {
+            if let CovFunction::Llvm { filenames, .. } = f {
+                observed.extend(filenames.iter().cloned());
+            }
+        }
+        Self {
+            functions: functions.into_iter().map(CovFunction::locator).collect(),
+            observed,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<GenericCovDoc> for CovRecords {
+    fn from(doc: GenericCovDoc) -> Self {
+        let functions = doc.functions.into_iter().flatten();
+        Self {
+            id: doc.id,
+            name: doc.name,
+            kind: doc.kind,
+            functions: functions.map(CovFunction::locator).collect(),
+            observed: Vec::new(),
+            files: doc.files.unwrap_or_default(),
+        }
+    }
+}
+
+/// The sections of an lcov tracefile, one per `SF:`. A `TN:` names the test of those after it.
+fn lcov_records(text: &str, ix: &AtlasIndex<'_>, strip: &[String]) -> Vec<CovRecords> {
+    #[derive(Default)]
+    struct Section<'t> {
+        file: &'t str,
+        starts: HashMap<&'t str, u32>,
+        calls: Vec<(&'t str, u64)>,
+        lines: Vec<(u32, u64)>,
+    }
+    let (mut records, mut test, mut open) = (Vec::new(), None, None::<Section>);
+    let close = |section: Section<'_>, test: &Option<String>| {
+        let mut functions: Vec<Locator> = Vec::new();
+        for (name, count) in &section.calls {
+            functions.push(Locator {
+                file: Some(section.file.into()),
+                line: section.starts.get(name).copied(),
+                function: Some((*name).into()),
+                count: Some(*count),
+                ..Locator::default()
+            });
+        }
+        if section.calls.is_empty() {
+            // only lines were counted: a function ran when one of its lines did
+            let fns = ix.by_file.get(&norm_path(section.file, strip));
+            for f in fns.into_iter().flatten() {
+                let span = f.line..=f.end_line.unwrap_or(f.line);
+                let inside = section.lines.iter().filter(|(line, _)| span.contains(line));
+                if let Some(count) = inside.map(|(_, count)| *count).max() {
+                    functions.push(Locator {
+                        id: Some(f.id.clone()),
+                        file: Some(section.file.into()),
+                        count: Some(count),
+                        ..Locator::default()
+                    });
+                }
+            }
+        }
+        CovRecords {
+            id: test.clone(),
+            functions,
+            observed: vec![section.file.into()],
+            ..CovRecords::default()
+        }
+    };
+    for line in text.lines().map(str::trim) {
+        let (key, value) = line.split_once(':').unwrap_or((line, ""));
+        match key {
+            "TN" => test = (!value.is_empty()).then(|| value.to_string()),
+            "SF" => {
+                let next = Section {
+                    file: value,
+                    ..Section::default()
+                };
+                records.extend(open.replace(next).map(|s| close(s, &test)));
+            }
+            "end_of_record" => records.extend(open.take().map(|s| close(s, &test))),
+            _ => {
+                let (Some(section), Some((first, rest))) = (&mut open, value.split_once(','))
+                else {
+                    continue;
+                };
+                match key {
+                    "FN" => {
+                        // lcov 2 can write the last line before the name
+                        let named = rest
+                            .split_once(',')
+                            .filter(|(end, _)| end.parse::<u32>().is_ok());
+                        if let Ok(line) = first.parse() {
+                            section
+                                .starts
+                                .insert(named.map_or(rest, |(_, name)| name), line);
+                        }
+                    }
+                    "FNDA" => section.calls.extend(first.parse().ok().map(|n| (rest, n))),
+                    "DA" => {
+                        // a checksum may follow the count
+                        let count = rest.split(',').next().unwrap_or(rest).parse();
+                        section.lines.extend(first.parse().ok().zip(count.ok()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    records.extend(open.map(|s| close(s, &test)));
+    records
+}
+
+fn coverage_records(
+    path: &Path,
+    forced: Option<&str>,
+    ix: &AtlasIndex<'_>,
+    strip: &[String],
+) -> Result<(&'static str, Vec<CovRecords>), Failure> {
+    #[derive(Deserialize)]
+    struct Probe {
+        data: Option<serde::de::IgnoredAny>,
+    }
+    let shown = path.display();
+    let text = read_text(path)?;
+    let mut lines = text.lines().map(str::trim);
+    let first = lines.find(|l| !l.is_empty() && !l.starts_with('#'));
+    let traced = first.is_some_and(|l| l.starts_with("TN:") || l.starts_with("SF:"));
+    if forced.map_or(traced || is_lcov_file(path), |f| f == "lcov") {
+        let list = lcov_records(&text, ix, strip);
+        if list.is_empty() {
+            return Err(anyhow!("{shown}: lcov의 SF 레코드가 없음").into());
+        }
+        return Ok(("lcov", list));
+    }
+    let bad = || format!("{shown}: 커버리지 JSON 형식 오류");
+    let llvm = match forced {
+        Some(f) => f == "llvm-cov",
+        None => (serde_json::from_str::<Probe>(&text).with_context(bad)?.data).is_some(),
+    };
+    if llvm {
+        let doc: LlvmExportDoc = serde_json::from_str(&text).with_context(bad)?;
+        let data = (doc.data).with_context(|| format!("{shown}: llvm-cov export(data)가 아님"))?;
+        return Ok(("llvm-cov", data.into_iter().map(Into::into).collect()));
+    }
+    let mut doc: GenericCovDoc = serde_json::from_str(&text).with_context(bad)?;
+    let list = match doc.tests.take() {
+        Some(list) => list,
+        None if doc.functions.is_some() || doc.files.is_some() => vec![doc],
+        None => return Err(anyhow!("{shown}: tests, functions, files가 모두 없음").into()),
+    };
+    Ok(("json", list.into_iter().map(Into::into).collect()))
+}
+
+/// Which atlas functions each test ran, from `llvm-cov export` JSON, lcov or the generic JSON: the
+/// `--test id=file` files, and `--input`, a file or a folder of files named by test.
 pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Failure> {
     let atlas = crate::read_checked_sections(&args.atlas, ReadSections::GRAPH)?;
     let forced = match args.format.as_str() {
         "" | "auto" => None,
-        f @ ("json" | "llvm-cov") => Some(f == "llvm-cov"),
-        f => return Err(anyhow!("--format {f}: auto, json, llvm-cov 중 하나").into()),
+        f @ ("json" | "llvm-cov" | "lcov") => Some(f),
+        f => return Err(anyhow!("--format {f}: auto, json, llvm-cov, lcov 중 하나").into()),
     };
     let inputs = coverage_inputs(&args)?;
     let ix = AtlasIndex::build(&atlas);
-    let (mut stats, mut sources) = (MetricsIngestStats::default(), BTreeSet::new());
+    let strip = &args.strip_prefix;
+    let atlas_file = |raw: &str| ix.atlas_files.get(&norm_path(raw, strip));
+    let (mut stats, mut sources) = (CoverageIngestStats::default(), BTreeSet::new());
     let mut tests: BTreeMap<String, (CoverageTestEntry, BTreeSet<&str>)> = BTreeMap::new();
+    let (mut observed, mut unmapped) = (BTreeSet::<&String>::new(), BTreeSet::<&String>::new());
+    let mut zero_candidates: BTreeSet<&str> = BTreeSet::new();
     for (cli_id, path) in inputs {
-        let (source, list) = coverage_records(&path, forced)?;
+        let (source, list) = coverage_records(&path, forced, &ix, strip)?;
         sources.insert(source);
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
         for t in list {
@@ -154,13 +318,35 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
             let (test, covered) = tests.entry(id.unwrap_or_default()).or_default();
             test.name = t.name.or(test.name.take());
             test.kind = t.kind.or(test.kind.take());
-            for at in t.functions.into_iter().flatten().map(CovFunction::locator) {
+            observed.extend(t.observed.iter().filter_map(|raw| atlas_file(raw)));
+            for file in t.files.iter().filter_map(|raw| atlas_file(raw)) {
+                observed.insert(file);
+                test.mapped_files.push(file.clone());
+            }
+            for at in t.functions {
+                let fns = ix.find(&at, strip);
+                let hit = match fns[..] {
+                    [f] => Some(f),
+                    _ => None,
+                };
+                match hit {
+                    Some(f) if source == "json" => {
+                        observed.insert(&f.file);
+                    }
+                    Some(_) => {}
+                    None => {
+                        let file = at.file.as_deref().and_then(atlas_file);
+                        observed.extend(file);
+                        unmapped.extend(file);
+                    }
+                }
+                let hit = hit.map(|f| f.id.as_str());
+                // a function that never ran is no record of the test
                 if at.count == Some(0) {
+                    zero_candidates.extend(hit);
                     continue;
                 }
-                let fns = ix.find(&at, &args.strip_prefix);
-                let hit = (fns.len() == 1).then(|| fns[0].id.as_str());
-                tally(&mut stats, hit.is_some(), || at.label());
+                tally_coverage(&mut stats, fns.len(), || at.label());
                 covered.extend(hit);
             }
         }
@@ -170,27 +356,24 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
     let mut entries = Vec::new();
     for (id, (mut test, covered)) in tests {
         test.symbol_indices = covered.iter().map(|s| index[s]).collect();
+        test.mapped_files.sort_unstable();
+        test.mapped_files.dedup();
         entries.push(CoverageTestEntry { id, ..test });
     }
+    let zero = zero_candidates.difference(&symbols);
     let sidecar = CoverageSidecar {
         schema: COVERAGE_SCHEMA.into(),
         source: Some(sources.into_iter().collect::<Vec<_>>().join("+")),
+        measured_zero_symbols: zero.map(|s| s.to_string()).collect(),
         symbols: symbols.into_iter().map(String::from).collect(),
         tests: entries,
-        observed_files: Vec::new(),
-        unmapped_files: Vec::new(),
-        measured_zero_symbols: Vec::new(),
-        stats: Some(CoverageIngestStats {
-            total_records: stats.total_records,
-            mapped_records: stats.mapped_records,
-            unmapped_records: stats.unmapped_records,
-            ambiguous_records: 0,
-            unmapped_sample: stats.unmapped_sample,
-            ambiguous_sample: Vec::new(),
-        }),
+        observed_files: observed.into_iter().cloned().collect(),
+        unmapped_files: unmapped.into_iter().cloned().collect(),
+        stats: Some(stats),
     };
     let summary = json!({"source": sidecar.source, "tests": sidecar.tests.len(),
-                         "symbols": sidecar.symbols.len(), "stats": sidecar.stats});
+                         "symbols": sidecar.symbols.len(),
+                         "observedFiles": sidecar.observed_files.len(), "stats": sidecar.stats});
     finish(&args.out, &sidecar, summary)
 }
 
@@ -227,6 +410,9 @@ type Cpu = BTreeMap<String, ProfileMetric>;
 
 fn add_cpu(sum: &mut ProfileMetric, m: &ProfileMetric) {
     sum.self_pct += m.self_pct;
+    if let Some(external) = m.external_self_pct {
+        *sum.external_self_pct.get_or_insert(0.0) += external;
+    }
     if let Some(total) = m.total_pct {
         *sum.total_pct.get_or_insert(0.0) += total;
     }
@@ -276,28 +462,41 @@ impl Sum {
 #[derive(Default)]
 struct Weights {
     own: Sum,
+    /// of the leaves outside the atlas that it is the nearest caller of
+    ext_own: Sum,
     total: Sum,
     samples: Option<u64>,
 }
 
 /// Takes what rounding each share on its own put above 100% off the largest one, the first of
-/// equals, until they add up to no more, both plainly in this order and without rounding.
-fn trim_overshoot<'m>(shares: impl Iterator<Item = &'m mut f64>) {
-    let mut shares: Vec<&mut f64> = shares.collect();
+/// equals, until they add up to no more, both plainly in this order and without rounding. A share
+/// can have a second part, which counts with it.
+fn trim_overshoot<'m>(shares: impl Iterator<Item = (&'m mut f64, Option<&'m mut f64>)>) {
+    let mut shares: Vec<_> = shares.collect();
     loop {
         let (mut exact, mut plain) = (Sum::default(), 0.0);
-        for share in &shares {
-            exact.add(**share);
-            plain += **share;
+        for (own, extra) in &shares {
+            let extra = extra.as_ref().map_or(0.0, |x| **x);
+            exact.add(**own);
+            exact.add(extra);
+            plain += **own + extra;
         }
         let over = exact.get().max(plain) - 100.0;
+        let parts = shares.iter_mut().flat_map(|(own, extra)| {
+            std::iter::once(&mut **own).chain(extra.as_mut().map(|x| &mut **x))
+        });
         // the last of the largest in reverse is the first
-        let largest = shares.iter_mut().rev().max_by(|a, b| a.total_cmp(b));
+        let largest = parts.rev().max_by(|a, b| a.total_cmp(b));
         let Some(largest) = largest.filter(|_| over > 0.0) else {
             return;
         };
-        **largest = (**largest - over).min(largest.next_down());
+        *largest = (*largest - over).min(largest.next_down());
     }
+}
+
+/// The parts of a CPU share that add up to at most 100% over all functions.
+fn cpu_parts(m: &mut ProfileMetric) -> (&mut f64, Option<&mut f64>) {
+    (&mut m.self_pct, m.external_self_pct.as_mut())
 }
 
 /// Summed sample weights as percentages of `whole`, divided once.
@@ -306,7 +505,7 @@ fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
     let share = |(id, w): (&str, Weights)| {
         let metric = ProfileMetric {
             self_pct: pct(w.own),
-            external_self_pct: None,
+            external_self_pct: Some(pct(w.ext_own)).filter(|p| *p > 0.0),
             total_pct: Some(pct(w.total)),
             samples: w.samples,
             ambiguous: false,
@@ -314,7 +513,7 @@ fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
         (id.into(), metric)
     };
     let mut cpu: Cpu = sums.into_iter().map(share).collect();
-    trim_overshoot(cpu.values_mut().map(|m| &mut m.self_pct));
+    trim_overshoot(cpu.values_mut().map(cpu_parts));
     cpu
 }
 
@@ -487,7 +686,7 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
                 m.peak_live_bytes.get_or_insert(0);
             }
         }
-        trim_overshoot(sums.memory.values_mut().map(|m| &mut m.alloc_pct));
+        trim_overshoot(sums.memory.values_mut().map(|m| (&mut m.alloc_pct, None)));
         sidecar.memory = sums.memory;
         sidecar.memory_source = Some(source.clone());
         sidecar.memory_stats = sums.memory_stats;
@@ -512,11 +711,12 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
     } else {
         for m in sums.profile.values_mut() {
             m.self_pct /= n;
+            m.external_self_pct = m.external_self_pct.map(|p| p / n).filter(|p| *p > 0.0);
             m.total_pct = m.total_pct.map(|p| p / n);
         }
         // the percentages of `perf` and `json` are what the input says
         if normalized {
-            trim_overshoot(sums.profile.values_mut().map(|m| &mut m.self_pct));
+            trim_overshoot(sums.profile.values_mut().map(cpu_parts));
         }
         sidecar.profile = sums.profile;
         sidecar.profile_source = Some(source.clone());
@@ -579,16 +779,34 @@ pub(crate) fn run_ingest_history(args: IngestHistoryArgs) -> Result<String, Fail
     finish(&args.out, &sidecar, summary)
 }
 
-/// A coverage file, or a test in one: an `llvm-cov export` (`data`), or the generic JSON with
-/// several tests (`tests`) or one (`functions`).
-#[derive(Default, Deserialize)]
-struct CovDoc {
-    data: Option<Vec<CovDoc>>,
-    tests: Option<Vec<CovDoc>>,
+/// An `llvm-cov export`.
+#[derive(Deserialize)]
+struct LlvmExportDoc {
+    data: Option<Vec<LlvmExport>>,
+}
+
+#[derive(Deserialize)]
+struct LlvmExport {
+    #[serde(default)]
+    files: Vec<LlvmFileEntry>,
+    functions: Option<Vec<CovFunction>>,
+}
+
+#[derive(Deserialize)]
+struct LlvmFileEntry {
+    filename: String,
+}
+
+/// The generic coverage JSON, or a test in one: several tests (`tests`), or one with the functions
+/// it ran, the files it is mapped to as a whole, or both.
+#[derive(Deserialize)]
+struct GenericCovDoc {
+    tests: Option<Vec<GenericCovDoc>>,
     id: Option<String>,
     name: Option<String>,
     kind: Option<String>,
     functions: Option<Vec<CovFunction>>,
+    files: Option<Vec<String>>,
 }
 
 /// A function a test ran: a key (an id, a symbol or a name), a function of an `llvm-cov export`,
@@ -1293,7 +1511,9 @@ fn merge_dhat(
 }
 
 /// Each function's share of the stacks it is on anywhere (once per stack, however many of its
-/// frames and closures are there). A stack's own share and samples go to its innermost frame.
+/// frames and closures are there). A stack's own share and samples go to its innermost frame. When
+/// that one is outside the atlas, the share is the external one of its nearest caller in the atlas,
+/// unless a frame that matches several functions comes before it.
 /// Frames that match no one function count for none, but their stacks stay in the whole.
 fn stack_shares(
     ix: &AtlasIndex<'_>,
@@ -1307,14 +1527,23 @@ fn stack_shares(
     for (stack, weight, samples) in stacks {
         whole.add(*weight);
         let mut on = BTreeSet::new();
+        let mut uplift_needed = false;
         for (depth, at) in stack.iter().rev().enumerate() {
             let find = || (at.label(), matched(&ix.find(at, strip)));
-            let (_, (hit, _)) = frames.entry(at.key()).or_insert_with(find);
+            let (_, (hit, outcome)) = frames.entry(at.key()).or_insert_with(find);
+            match outcome {
+                MatchOutcome::Unmapped => uplift_needed |= depth == 0,
+                MatchOutcome::Ambiguous => uplift_needed = false,
+                MatchOutcome::Mapped => {}
+            }
             let Some(id) = *hit else { continue };
             let w = sums.entry(id).or_default();
             if depth == 0 {
                 w.own.add(*weight);
                 *w.samples.get_or_insert(0) += samples;
+            }
+            if std::mem::take(&mut uplift_needed) {
+                w.ext_own.add(*weight);
             }
             if on.insert(id) {
                 w.total.add(*weight);
@@ -1883,6 +2112,27 @@ fn tally_outcome(
         if !sample.contains(&what) {
             sample.push(what);
         }
+    }
+}
+
+/// Counts a coverage record that matched `matches` functions. One that matched several is unmapped
+/// and counts as ambiguous too. Each list keeps the first 20 different examples.
+fn tally_coverage(stats: &mut CoverageIngestStats, matches: usize, what: impl FnOnce() -> String) {
+    stats.total_records += 1;
+    if matches == 1 {
+        stats.mapped_records += 1;
+        return;
+    }
+    let what = what();
+    let miss = |count: &mut usize, sample: &mut Vec<String>| {
+        *count += 1;
+        if sample.len() < 20 && !sample.contains(&what) {
+            sample.push(what.clone());
+        }
+    };
+    miss(&mut stats.unmapped_records, &mut stats.unmapped_sample);
+    if matches > 1 {
+        miss(&mut stats.ambiguous_records, &mut stats.ambiguous_sample);
     }
 }
 
