@@ -154,12 +154,13 @@ pub struct CacheOverview {
     pub legacy_key_files: usize,
 }
 
-/// The files of the cache in `dir`, sorted; an error when one the cache names so is a symlink.
+/// The files of the cache in `dir`, sorted; an error when one the cache names so is no
+/// regular file.
 fn listed(dir: &Path) -> anyhow::Result<Files> {
     let failed = || format!("{} 읽기 실패", dir.display());
     let obsolete = cache::obsolete_salts(dir).with_context(failed)?;
     let mut files = cache::scan(dir, &obsolete).with_context(failed)?;
-    cache::refuse_links(&files, |name| {
+    cache::refuse_irregular(&files, |name| {
         cache::is_hex(name, 2) || cache::entry_kind(name, &obsolete) != Kind::Unknown
     })?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -292,6 +293,8 @@ pub fn inspect_cache(
     repo_name: &str,
 ) -> anyhow::Result<CacheInspectReport> {
     let (cache_dir, exists, _) = cache::cache_dirs(cache_dir)?;
+    // a build reads the PCHs too: what stats and verify refuse there is refused here
+    Store::verify_dir(&cache_dir)?;
     let inputs =
         crate::build::select_existing_for_inspect(dir, compile_commands, config, extra, repo_name)?;
     let cache = Cache::open_readonly(&cache_dir)?;

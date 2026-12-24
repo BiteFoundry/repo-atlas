@@ -145,7 +145,8 @@ impl BuildArgs {
 }
 
 /// Runs `work` with the file of `--progress-jsonl`, whose last line says how it ended. Called once
-/// every check of the options has passed, in the process that builds.
+/// every check of the options has passed, in the process that builds. A build that succeeded still
+/// fails when its events could not be written.
 pub(super) fn with_progress(
     path: Option<&Path>,
     overwrite: bool,
@@ -156,9 +157,13 @@ pub(super) fn with_progress(
         .map(|path| ProgressSink::open(path, overwrite, lang))
         .transpose()?;
     let result = work(sink.as_ref());
-    if let Some(sink) = &sink {
+    if let (Some(sink), Some(path)) = (&sink, path) {
         match &result {
-            Ok(()) => sink.done(),
+            Ok(()) => {
+                sink.done();
+                sink.finish()
+                    .with_context(|| format!("--progress-jsonl {} 쓰기 실패", path.display()))?;
+            }
             Err(Failure::Data) => sink.error("데이터 검증 실패"),
             Err(Failure::Other(e)) => sink.error(&format!("{e:#}")),
         }
@@ -334,9 +339,10 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
         no_ir,
         cache_dir,
     };
+    let checked = build::check(&options)?;
     with_progress(progress_jsonl.as_deref(), overwrite, "rust", |progress| {
         let extract = Span::start(progress, "extract");
-        let outcome = build::run(&options)?;
+        let outcome = build::run(&options, checked)?;
         extract.end();
         let write = Span::start(progress, "write");
         match outcome {

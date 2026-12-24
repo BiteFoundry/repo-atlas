@@ -681,10 +681,11 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `event` | 필드 |
 |---|---|
 | `phase_start`, `phase_end` | `phase`, 끝에는 `wallMs`와 `peakRssBytes?` |
-| `parse_progress` | `done`, `total`, `hits`(캐시), `parsed`, `etaMs?`, `rssBytes?` |
-| `pch_progress` | `group`, `outcome`, `done`, `total` |
-| `commit_progress` | `index`, `total`, `sha` |
-| `done`, `error` | `peakRssBytes?`, `message` |
+| `parse_progress` | C/C++만. `done`, `total`, `hits`(캐시), `parsed`, `etaMs?`, `rssBytes?`. `--shard-queue`에서는 선점한 묶음마다 다시 셈 |
+| `pch_progress` | C/C++만. `group`, `outcome`, `done`, `total` |
+| `commit_progress` | C/C++의 히스토리만. `index`, `total`, `sha` |
+| `done` | 성공한 빌드의 마지막 줄. `peakRssBytes?` (`message`는 없음) |
+| `error` | 실패한 빌드의 마지막 줄. `message`(실패한 까닭) |
 
 ## 20. 버전, 호환성 정책과 운영 절차 (F2)
 

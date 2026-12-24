@@ -78,7 +78,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use targets::Targets;
 
-pub use build::{estimate_cpp, selected_compile_units};
+pub use build::{check_options, estimate_cpp, selected_compile_units};
 pub use cache::{EXTRACT_VERSION, PruneOptions, PruneReport, prune_cache};
 pub use cache_ops::{
     CacheInspectReport, CacheOverview, CacheStatsReport, CacheVerifyReport, CorruptEntry,

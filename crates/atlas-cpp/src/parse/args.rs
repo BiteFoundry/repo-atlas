@@ -376,18 +376,16 @@ pub(crate) fn needs_resource_dir(clang: &Clang, sample: &Unit, force_cpp: bool) 
         .and_then(|e| e.to_str())
         .filter(|e| !e.is_empty())
         .unwrap_or("cpp");
-    let probe =
-        std::env::temp_dir().join(format!("atlas-resource-probe-{}.{ext}", std::process::id()));
-    if std::fs::write(&probe, "#include <stddef.h>\n#include <stdarg.h>\n").is_err() {
-        return true;
-    }
+    // in memory alone: `cache inspect` writes nothing
+    let probe = sample.dir.join(format!("atlas-resource-probe.{ext}"));
+    let text = "#include <stddef.h>\n#include <stdarg.h>\n";
     let index = Index::new(clang, false, false);
     let parsed = index
         .parser(&probe)
         .arguments(&args)
+        .unsaved(&[clang::Unsaved::new(&probe, text)])
         .keep_going(true)
         .parse();
-    let _ = std::fs::remove_file(&probe);
     let Ok(parsed) = parsed else {
         return true;
     };

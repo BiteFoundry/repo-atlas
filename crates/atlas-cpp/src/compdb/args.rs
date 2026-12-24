@@ -1,5 +1,5 @@
 use atlas_common::cdb_path::compiler_name;
-pub(super) use atlas_common::cdb_path::compiler_syntax;
+pub(crate) use atlas_common::cdb_path::compiler_syntax;
 #[cfg(test)]
 pub(super) use atlas_common::cdb_path::is_cl;
 pub use atlas_common::cdb_path::{

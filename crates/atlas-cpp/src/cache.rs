@@ -653,7 +653,10 @@ fn open_entry_result<'b>(
     let Some((file, packed, raw_len, len)) = open_list_result(path, packed)? else {
         return Ok(None);
     };
-    let metas = unpack_read(raw_len, packed, list).and_then(|l| postcard::from_bytes(l).ok());
+    let metas = unpack_read(raw_len, packed, list)
+        .and_then(|l| postcard::from_bytes(l).ok())
+        // as many as [`write_frames`] writes
+        .filter(|metas: &Vec<_>| (1..=VARIANTS).contains(&metas.len()));
     Ok(metas.map(|metas| Entry {
         metas,
         file,
@@ -665,7 +668,7 @@ fn open_entry_result<'b>(
 /// What an entry's list says of its results.
 #[derive(Debug, Default)]
 pub(crate) struct EntryStats {
-    /// the list cannot be read: nothing else is known
+    /// the list cannot be read, or the file is not as long as it says: nothing else is known
     pub corrupt: bool,
     pub variants: usize,
     /// failed, with errors or without an `#include`
@@ -676,8 +679,10 @@ pub(crate) struct EntryStats {
 
 /// The [`EntryStats`] of the entry at `path`, from its first frame alone.
 pub(crate) fn entry_stats(path: &Path) -> Result<EntryStats, io::Error> {
+    regular(path)?;
     let mut bufs = Bufs::default();
-    let entry = open_entry_result(path, &mut bufs.packed, &mut bufs.list)?;
+    let entry =
+        open_entry_result(path, &mut bufs.packed, &mut bufs.list)?.filter(|e| e.whole().is_eq());
     let mut stats = EntryStats {
         corrupt: entry.is_none(),
         ..EntryStats::default()
@@ -702,14 +707,21 @@ pub(crate) struct EntryVerifyResult {
 
 /// Reads every result of the entry at `path` as a build would; with `deep` their IR too.
 pub(crate) fn verify_entry_file(path: &Path, deep: bool) -> Result<EntryVerifyResult, io::Error> {
+    regular(path)?;
     let mut bufs = Bufs::default();
     let mut result = EntryVerifyResult::default();
     let Some(mut entry) = open_entry_result(path, &mut bufs.packed, &mut bufs.list)? else {
         result.corrupt = Some("badList".into());
         return Ok(result);
     };
-    if !entry.whole() {
-        result.corrupt = Some("truncated".into());
+    let end = entry.whole();
+    if end.is_ne() {
+        let why = if end.is_lt() {
+            "truncated"
+        } else {
+            "trailingBytes"
+        };
+        result.corrupt = Some(why.into());
         return Ok(result);
     }
     for i in 0..entry.metas.len() {
@@ -745,9 +757,10 @@ fn list_hash(packed: &[u8]) -> u64 {
 }
 
 impl Entry<'_> {
-    /// Whether every result's frame is in the file.
-    fn whole(&self) -> bool {
-        self.at + self.metas.iter().map(VariantMeta::frame_len).sum::<u64>() <= self.len
+    /// The file's length against the end of the last result's frame: equal in a whole entry.
+    fn whole(&self) -> std::cmp::Ordering {
+        let frames: u64 = self.metas.iter().map(VariantMeta::frame_len).sum();
+        self.len.cmp(&(self.at + frames))
     }
 
     /// How far past the list variant `i`'s frame is, and its lengths; none when the file ends
@@ -1322,35 +1335,59 @@ impl Session<'_> {
     /// Whether the session reads `meta`'s result and the files its parse read still have their
     /// content and exclusion status, with no file where one would be read instead.
     fn matches(&self, meta: &VariantMeta<&str>) -> bool {
-        self.matches_reason(meta) == MatchReason::Hit
+        let Ok(reason) = self.match_reason::<std::convert::Infallible>(
+            meta,
+            |p| Ok(self.listed_hash(p)),
+            |p| Ok(self.listed_exists(p)),
+        );
+        reason == MatchReason::Hit
     }
 
-    /// [`Self::matches`], and the first thing that differs.
-    fn matches_reason(&self, meta: &VariantMeta<&str>) -> MatchReason {
+    /// [`Self::matches`], and the first thing that differs. An error when a file it goes by is
+    /// there and cannot be read.
+    fn inspect_reason(&self, meta: &VariantMeta<&str>) -> io::Result<MatchReason> {
+        let hash = |p: &str| match self.listed_hash_result(p) {
+            Err(e) if is_missing(&e) => Ok(None),
+            hash => hash.map(Some),
+        };
+        self.match_reason(meta, hash, |p| self.listed_exists_result(p))
+    }
+
+    /// The first thing that differs, by the `hash` of a listed file (none: not there) and whether
+    /// one `exists`.
+    fn match_reason<E>(
+        &self,
+        meta: &VariantMeta<&str>,
+        hash: impl Fn(&str) -> Result<Option<Digest16>, E>,
+        exists: impl Fn(&str) -> Result<bool, E>,
+    ) -> Result<MatchReason, E> {
         let shown = |p: &str| self.concrete(p).to_string_lossy().into_owned();
         if !self.reads(meta) {
-            return MatchReason::ErrorCachedExcluded;
+            return Ok(MatchReason::ErrorCachedExcluded);
         }
         let mut excluded = meta.excluded_deps.iter();
         if let Some((rel, _)) = excluded.find(|(rel, was)| self.scope.excluded(rel) != *was) {
-            return MatchReason::ExcludedDepChanged((*rel).into());
+            return Ok(MatchReason::ExcludedDepChanged((*rel).into()));
         }
         for (p, h) in &meta.deps {
-            match self.listed_hash(p) {
+            match hash(p)? {
                 Some(now) if now == *h => {}
-                Some(_) => return MatchReason::DepModified(shown(p)),
-                None => return MatchReason::DepMissing(shown(p)),
+                Some(_) => return Ok(MatchReason::DepModified(shown(p))),
+                None => return Ok(MatchReason::DepMissing(shown(p))),
             }
         }
-        match meta.shadow_paths.iter().find(|p| self.listed_exists(p)) {
-            Some(p) => MatchReason::Shadowed(shown(p)),
-            None => MatchReason::Hit,
+        for p in &meta.shadow_paths {
+            if exists(p)? {
+                return Ok(MatchReason::Shadowed(shown(p)));
+            }
         }
+        Ok(MatchReason::Hit)
     }
 
     /// What a build finds for `unit` (parsed without IR when `skip_ir`), nothing read but its
     /// entry's list. Without a match the reason is the newest result's. An error when the entry or
-    /// a file it lists is there and cannot be read, or the entry is a symlink.
+    /// a file one of its results was matched by is there and cannot be read, or the entry is no
+    /// regular file.
     pub(crate) fn inspect_unit(
         &self,
         unit: &Unit,
@@ -1371,32 +1408,24 @@ impl Session<'_> {
                 Ok(_) => {}
             }
         }
+        regular(&key.path)?;
         self.with_bufs(|bufs| {
             let entry = open_entry_result(&key.path, &mut bufs.packed, &mut bufs.list)?;
-            let Some(entry) = entry.filter(|e| !e.metas.is_empty()) else {
+            let Some(entry) = entry.filter(|e| e.whole().is_eq()) else {
                 return Ok(miss(MatchReason::CorruptEntry));
             };
-            let mut reasons: Vec<_> = entry.metas.iter().map(|m| self.matches_reason(m)).collect();
-            let Some(i) = reasons.iter().position(|r| *r == MatchReason::Hit) else {
-                // told apart from a file that is there but closed to this user
-                if let MatchReason::DepMissing(p) = &reasons[0]
-                    && let Err(e) = self.listed_hash_result(p)
-                    && !is_missing(&e)
-                {
-                    return Err(e);
+            let mut newest = None;
+            for meta in &entry.metas {
+                let reason = self.inspect_reason(meta)?;
+                if reason == MatchReason::Hit {
+                    return Ok(UnitInspectOutcome {
+                        reason,
+                        payload_bytes: u64::from(meta.payload_lz4_len),
+                    });
                 }
-                return Ok(miss(reasons.swap_remove(0)));
-            };
-            for p in &entry.metas[i].shadow_paths {
-                self.listed_exists_result(p)?;
+                newest.get_or_insert(reason);
             }
-            Ok(match entry.frame(i) {
-                Some((_, (_, lz4_len))) => UnitInspectOutcome {
-                    reason: MatchReason::Hit,
-                    payload_bytes: u64::from(lz4_len),
-                },
-                None => miss(MatchReason::CorruptEntry),
-            })
+            Ok(miss(newest.unwrap_or(MatchReason::CorruptEntry)))
         })
     }
 
@@ -1678,7 +1707,8 @@ impl Session<'_> {
             let _same_key = locks[usize::from(key.key_hash_byte()) % locks.len()]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let old = open_entry(&key.path, &mut bufs.packed, &mut bufs.list).filter(Entry::whole);
+            let old = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)
+                .filter(|e| e.whole().is_eq());
             write_entry(&key.path, &meta, payload, old).ok()?;
             Some(meta.id)
         })
@@ -2210,8 +2240,19 @@ pub(crate) struct CacheMeta {
     pub(crate) obsolete_salts: BTreeSet<String>,
 }
 
+impl CacheMeta {
+    /// Whether it is as a build writes it. Its salts tell which entries no program reads any more,
+    /// so one that names the salt in use is not to be believed.
+    fn valid(&self) -> bool {
+        self.schema == META_SCHEMA
+            && is_hex(&self.salt16, 16)
+            && self.obsolete_salts.iter().all(|s| is_hex(s, 16))
+            && !self.obsolete_salts.contains(&self.salt16)
+    }
+}
+
 /// What the cache in `dir` says of itself, empty when it says nothing; none when the file of that
-/// name is not ours (another schema, a symlink).
+/// name is not ours (another schema, bad salts, a symlink).
 fn read_meta(dir: &Path) -> Option<CacheMeta> {
     match read_meta_result(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(CacheMeta::default()),
@@ -2219,15 +2260,13 @@ fn read_meta(dir: &Path) -> Option<CacheMeta> {
     }
 }
 
-/// [`read_meta`]: none when the file is not ours, an error when it is not there (`NotFound`), a
-/// symlink or cannot be read.
+/// [`read_meta`]: none when the file is not ours, an error when it is not there (`NotFound`), no
+/// regular file or cannot be read.
 pub(crate) fn read_meta_result(dir: &Path) -> io::Result<Option<CacheMeta>> {
     let path = dir.join(META_NAME);
-    if std::fs::symlink_metadata(&path)?.is_symlink() {
-        return Err(link_error(&path));
-    }
+    regular(&path)?;
     let meta: Option<CacheMeta> = serde_json::from_slice(&std::fs::read(path)?).ok();
-    Ok(meta.filter(|m| m.schema == META_SCHEMA))
+    Ok(meta.filter(CacheMeta::valid))
 }
 
 /// The salts the cache in `dir` says no program reads any more; none without metadata of ours.
@@ -2255,6 +2294,19 @@ pub(crate) fn there<T>(read: io::Result<T>) -> io::Result<Option<T>> {
 pub(crate) fn link_error(path: &Path) -> io::Error {
     let text = format!("{}은(는) 심볼릭 링크임", path.display());
     io::Error::new(io::ErrorKind::InvalidInput, text)
+}
+
+/// An error unless there is a regular file at `path`: reading a FIFO would wait for its writer.
+pub(crate) fn regular(path: &Path) -> io::Result<()> {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() {
+        return Err(link_error(path));
+    }
+    if !kind.is_file() {
+        let text = format!("{}은(는) 일반 파일이 아님", path.display());
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+    }
+    Ok(())
 }
 
 /// What a file in a cache folder is to [`prune_cache`].
@@ -2326,13 +2378,13 @@ pub(crate) fn real_dir(dir: &Path) -> anyhow::Result<bool> {
     }
 }
 
-/// An error unless `dir` is closed to other users, as [`private_dir`] leaves it: one that is and
-/// that this process can still read is the user's own.
+/// An error unless `dir` has the mode [`private_dir`] leaves it with: one closed to other users that
+/// this process can still read is the user's own.
 fn check_private(dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let meta = std::fs::symlink_metadata(dir)?;
-        if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
+        if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777 != 0o700 {
             bail!(
                 "{}이(가) 사용자 전용 폴더(0700)가 아니어서 쓰지 않음. 폴더를 확인하고 --cache-dir로 지정할 것",
                 dir.display()
@@ -2352,28 +2404,25 @@ pub(crate) fn cache_dirs(given: Option<&Path>) -> anyhow::Result<(PathBuf, bool,
     // without a trailing slash, which would follow a symlink
     let dir: PathBuf = dir.components().collect();
     let parent = dir.parent().filter(|_| given.is_none());
-    if let Some(parent) = parent {
-        real_dir(parent)?;
+    if let Some(parent) = parent
+        && real_dir(parent)?
+    {
+        check_private(parent)?;
     }
     let has_dir = real_dir(&dir)?;
     let has_pch = real_dir(&crate::pch::Store::dir_of(&dir))?;
-    if let Some(parent) = parent.filter(|_| has_dir || has_pch) {
-        check_private(parent)?;
-    }
     Ok((dir, has_dir, has_pch))
 }
 
 pub(crate) type Files = Vec<(PathBuf, Kind)>;
 
-/// An error when one of `files` is a symlink where the cache has a folder or a file of its own
-/// (`named`): [`scan`] only takes it as unknown.
-pub(crate) fn refuse_links(files: &Files, named: impl Fn(&str) -> bool) -> io::Result<()> {
+/// An error when one of `files` is no regular file (a symlink, a FIFO, a folder) where the cache has
+/// one or a folder of its own (`named`): [`scan`] only takes it as unknown.
+pub(crate) fn refuse_irregular(files: &Files, named: impl Fn(&str) -> bool) -> io::Result<()> {
     for (path, _) in files.iter().filter(|(_, k)| *k == Kind::Unknown) {
         let name = path.file_name().and_then(|n| n.to_str());
-        if name.is_some_and(&named)
-            && there(std::fs::symlink_metadata(path))?.is_some_and(|m| m.is_symlink())
-        {
-            return Err(link_error(path));
+        if name.is_some_and(&named) {
+            there(regular(path))?;
         }
     }
     Ok(())
@@ -3876,6 +3925,9 @@ mod tests {
     /// an older one may still use the cache.
     #[test]
     fn the_metadata_keeps_the_salts_of_older_extractions() {
+        const OLD: &str = "aaaaaaaaaaaaaaaa";
+        const OLDER: &str = "bbbbbbbbbbbbbbbb";
+        const OTHER: &str = "cccccccccccccccc";
         let dir = temp("meta");
         let c = Cache::new(dir.clone(), "salt".into());
         let meta = |version, salt16: &str, obsolete: &[&str]| CacheMeta {
@@ -3889,15 +3941,12 @@ mod tests {
         for (before, obsolete) in [
             (None, &[][..]),
             (
-                Some(meta(EXTRACT_VERSION - 1, "old", &["older"])),
-                &["old", "older"],
+                Some(meta(EXTRACT_VERSION - 1, OLD, &[OLDER])),
+                &[OLD, OLDER],
             ),
             // another libclang with the same extraction, and a later program
-            (Some(meta(EXTRACT_VERSION, "other", &["old"])), &["old"]),
-            (
-                Some(meta(EXTRACT_VERSION + 1, "new", &["old", ours])),
-                &["old"],
-            ),
+            (Some(meta(EXTRACT_VERSION, OTHER, &[OLD])), &[OLD]),
+            (Some(meta(EXTRACT_VERSION + 1, OTHER, &[OLD, ours])), &[OLD]),
         ] {
             let path = dir.join(META_NAME);
             let _ = std::fs::remove_file(&path);

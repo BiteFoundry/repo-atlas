@@ -262,6 +262,28 @@ fn cache_inspect_says_why_each_unit_misses() {
     assert_eq!(overview["activeSalt16"].as_str().unwrap().len(), 16);
     assert_eq!(overview["obsoleteSaltFiles"], 0);
 
+    // not even in the folder for temporary files
+    let temp = w.0.join("temp");
+    fs::create_dir(&temp).unwrap();
+    let changed = || fs::metadata(&temp).unwrap().modified().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let since = changed();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        cmd.env(name, &temp);
+    }
+    let mut args = vec!["cache", "inspect", "repo", "--compile-commands"];
+    args.extend(["cdb.json", "--cache-dir", "cache", "--format", "json"]);
+    let (report, _) = finish(&w, cmd, &args, 0);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["hits"], 2);
+    assert_eq!(changed(), since);
+    assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+
     w.write("repo/inc/h.h", "long f(int);\n");
     let r = inspect("cdb.json", "cache", &[]);
     assert_eq!(r["missReasons"], json!({"depModified": 2}));
@@ -400,8 +422,19 @@ fn cdb_audit_finds_traps_only_when_asked_and_only_where_they_are() {
     w.cli(&[&base[..], &["1"]].concat(), 2);
 }
 
-/// The events of a progress file, whose first is the `build_start` of `lang` and last is `done`.
+/// [`log_events`] of a build that succeeded.
 fn events(w: &Workspace, file: &str, lang: &str) -> Vec<Value> {
+    let events = log_events(w, file, lang);
+    let last = events.last().unwrap();
+    assert_eq!(last["event"], "done", "{events:?}");
+    assert!(last.get("message").is_none(), "{last}");
+    assert_eq!(phases(&events, "phase_start"), phases(&events, "phase_end"));
+    events
+}
+
+/// The events of a progress file, whose first is the `build_start` of `lang` and whose only
+/// `done` or `error` is the last.
+fn log_events(w: &Workspace, file: &str, lang: &str) -> Vec<Value> {
     let text = fs::read_to_string(w.0.join(file)).unwrap();
     assert!(text.ends_with('\n'));
     let events: Vec<Value> = text
@@ -412,7 +445,12 @@ fn events(w: &Workspace, file: &str, lang: &str) -> Vec<Value> {
     assert_eq!(first["schema"], "repo-atlas-progress/1");
     assert_eq!(first["event"], "build_start");
     assert_eq!(first["lang"], lang);
-    assert_eq!(events.last().unwrap()["event"], "done", "{text}");
+    let ends = |e: &Value| e["event"] == "done" || e["event"] == "error";
+    assert_eq!(
+        events.iter().position(ends),
+        Some(events.len() - 1),
+        "{text}"
+    );
     let mut elapsed = 0;
     for e in &events {
         assert!(e["ts"].is_u64(), "{e}");
@@ -420,7 +458,6 @@ fn events(w: &Workspace, file: &str, lang: &str) -> Vec<Value> {
         assert!(at >= elapsed, "{text}");
         elapsed = at;
     }
-    assert_eq!(phases(&events, "phase_start"), phases(&events, "phase_end"));
     events
 }
 
@@ -489,6 +526,179 @@ fn build_progress_of_c_is_a_log_beside_the_usual_output() {
     w.cli(&build_c("cdb.json", &args), 0);
     let log = events(&w, "e.jsonl", "cpp");
     assert_eq!(phases(&log, "phase_end"), ["estimate"]);
+}
+
+/// `git` in the folder `repo` of the workspace.
+fn git(w: &Workspace, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(w.0.join("repo"))
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+}
+
+#[test]
+fn build_progress_of_a_queue_a_pch_warm_up_and_a_history() {
+    let w = c_repo("v090-progress-modes");
+    let queue = ["--shard-queue", "queue", "--cache-dir", "cache"];
+    let args = [&queue[..], &["--progress-jsonl", "q.jsonl"]].concat();
+    w.cli(&build_c("cdb.json", &args), 0);
+    let log = events(&w, "q.jsonl", "cpp");
+    // each batch a worker claims counts from 0 to its own total
+    let parsed = log.iter().filter(|e| e["event"] == "parse_progress");
+    let ended = parsed.filter(|e| e["done"] == e["total"]);
+    let units: u64 = ended.map(|e| e["total"].as_u64().unwrap()).sum();
+    assert_eq!(units, 2, "{log:?}");
+    assert!(!phases(&log, "phase_end").contains(&"write"));
+
+    let warm = ["--pch-warm", "--cache-dir", "warm"];
+    let args = [&warm[..], &["--progress-jsonl", "w.jsonl"]].concat();
+    w.cli(&build_c("cdb.json", &args), 0);
+    let log = events(&w, "w.jsonl", "cpp");
+    assert!(log.iter().all(|e| e["event"] != "parse_progress"));
+
+    // the commands of a history are those of each commit
+    write_cdb(
+        &w,
+        "repo/compile_commands.json",
+        &[("a.c", json!(["cc", "-Iinc", "-c", "a.c"]))],
+    );
+    git(&w, &["init", "-q"]);
+    for (n, text) in ["int g(void) { return 1; }\n", "int g(void) { return 2; }\n"]
+        .iter()
+        .enumerate()
+    {
+        w.write("repo/a.c", text);
+        git(&w, &["add", "-A"]);
+        git(&w, &["commit", "-q", "-m", &format!("c{n}")]);
+    }
+    let mut args = vec!["build", "repo", "--lang", "cpp", "--library"];
+    args.extend(["--jobs", "1", "--last", "1", "--out", "h.json"]);
+    args.extend(["--no-cache", "--progress-jsonl", "h.jsonl"]);
+    w.cli(&args, 0);
+    let log = events(&w, "h.jsonl", "cpp");
+    let commits: Vec<_> = log
+        .iter()
+        .filter(|e| e["event"] == "commit_progress")
+        .collect();
+    let last = commits.last().unwrap();
+    assert_eq!(last["index"], last["total"], "{log:?}");
+    assert_eq!(last["sha"].as_str().unwrap().len(), 40);
+    let atlas = w.json("h.json");
+    assert_eq!(atlas["commits"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn build_progress_of_a_build_that_fails_ends_with_the_error() {
+    let w = c_repo("v090-progress-error");
+    w.write("bad.json", "[{");
+    let args = ["--out", "o.json", "--progress-jsonl", "p.jsonl"];
+    let text = w.cli(&build_c("bad.json", &args), 2);
+    let log = log_events(&w, "p.jsonl", "cpp");
+    let last = log.last().unwrap();
+    assert_eq!(last["event"], "error");
+    let message = last["message"].as_str().unwrap();
+    assert!(message.contains("bad.json"), "{message}");
+    assert!(text.contains(message), "{text}");
+    assert!(!w.0.join("o.json").exists());
+}
+
+/// What is wrong with the options or the configuration is said before the file is opened.
+#[test]
+fn refused_options_and_configurations_leave_the_progress_file() {
+    let w = c_repo("v090-progress-refused");
+    w.write(
+        "repo/Cargo.toml",
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+    );
+    w.write("repo/src/lib.rs", "pub fn a() {}\n");
+    git(&w, &["init", "-q"]);
+    git(&w, &["add", "-A"]);
+    git(&w, &["commit", "-q", "-m", "one"]);
+    w.write("bad.toml", "[repo\n");
+    w.write("unknown.toml", "nonsense = 1\n");
+    w.write("x.scip", "");
+    let rust = ["build", "repo", "--lang", "rust", "--out", "o.json"];
+    let mut cpp = vec!["build", "repo", "--lang", "cpp", "--no-cmake", "--out"];
+    cpp.extend(["o.json", "--compile-commands", "cdb.json"]);
+    let old = "{\"schema\":\"repo-atlas-progress/1\",\"event\":\"build_start\"}\nold\n";
+    let refused = |base: &[&str], more: &[&str]| {
+        let args = [base, more, &["--progress-jsonl", "p.jsonl"]].concat();
+        w.cli(&args, 2);
+        assert!(!w.0.join("p.jsonl").exists(), "{args:?}");
+        w.write("p.jsonl", old);
+        w.cli(&[&args[..], &["--overwrite"]].concat(), 2);
+        let left = fs::read_to_string(w.0.join("p.jsonl")).unwrap();
+        assert_eq!(left, old, "{args:?}");
+        fs::remove_file(w.0.join("p.jsonl")).unwrap();
+        assert!(!w.0.join("o.json").exists(), "{args:?}");
+    };
+    for more in [
+        &["--scip", "x.scip", "--last", "1"][..],
+        &["--commits", "nothing"],
+        &["--commits", "gone..HEAD"],
+        &["--config", "bad.toml"],
+        &["--config", "unknown.toml"],
+        &["--append", "none.json"],
+        &["--features", "gone"],
+    ] {
+        refused(&rust, more);
+    }
+    for more in [
+        &["--commits", "nothing"][..],
+        &["--commits", "gone..HEAD"],
+        &["--config", "bad.toml"],
+        &["--config", "unknown.toml"],
+        &["--estimate", "--config", "bad.toml"],
+        &["--estimate", "--cost-profile", "none.json"],
+        &["--shard-queue", "queue"],
+    ] {
+        refused(&cpp, more);
+    }
+}
+
+/// A log where the commands are looked for first would be read as them by the next build.
+#[test]
+fn build_progress_never_takes_the_place_of_the_compile_commands() {
+    let w = c_repo("v090-progress-cdb");
+    fs::create_dir(w.0.join("repo/build")).unwrap();
+    fs::rename(
+        w.0.join("cdb.json"),
+        w.0.join("repo/build/compile_commands.json"),
+    )
+    .unwrap();
+    let mut args = vec!["build", "repo", "--lang", "cpp", "--no-git", "--no-cmake"];
+    args.extend(["--library", "--jobs", "1", "--no-cache", "--out", "o.json"]);
+    let before = tree(&w);
+    for place in [
+        "repo/compile_commands.json",
+        "repo/build/compile_commands.json",
+    ] {
+        for more in [&[][..], &["--overwrite"], &["--estimate"]] {
+            let args = [&args[..], &["--progress-jsonl", place], more].concat();
+            let args: Vec<&str> = if more.contains(&"--estimate") {
+                let out = args.iter().position(|a| *a == "--out").unwrap();
+                [&args[..out], &args[out + 2..]].concat()
+            } else {
+                args
+            };
+            let text = w.cli(&args, 2);
+            assert!(text.contains("compile_commands.json"), "{text}");
+            assert_eq!(tree(&w), before, "{place} {more:?}");
+        }
+    }
+    w.cli(&[&args[..], &["--progress-jsonl", "p.jsonl"]].concat(), 0);
+    events(&w, "p.jsonl", "cpp");
+    assert_eq!(
+        w.json("o.json")["base"]["functions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]

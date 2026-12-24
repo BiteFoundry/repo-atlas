@@ -537,7 +537,7 @@ fn summed(times: Vec<(&'static str, f64)>) -> Vec<(&'static str, f64)> {
 
 /// Builds the history of `h.options.dir`.
 pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
-    let (root, prev, shas) = match commits(&h.options, &h.range)? {
+    let (root, prev, shas) = match commits(&h.options.dir, &h.range)? {
         Ok(found) => found,
         Err(done) => return Ok(done),
     };
@@ -559,7 +559,7 @@ pub fn build_history_owned_with_progress(
     h: HistoryOptions,
     progress: Option<&ProgressSink>,
 ) -> anyhow::Result<Outcome> {
-    let (root, prev, shas) = match commits(&h.options, &h.range)? {
+    let (root, prev, shas) = match commits(&h.options.dir, &h.range)? {
         Ok(found) => found,
         Err(done) => return Ok(done),
     };
@@ -571,15 +571,20 @@ pub fn build_history_owned_with_progress(
     build_commits(&h.options, h.cache, found, data, progress)
 }
 
+/// An error in `range` for the repository at `dir`, as a build of it gives before its first commit.
+pub fn check_range(dir: &Path, range: &Range) -> anyhow::Result<()> {
+    commits(dir, range).map(drop)
+}
+
 /// The repository folder, the commit before the first one built and the commits to build; Err:
 /// nothing to build.
 type Found = (PathBuf, Option<String>, Vec<String>);
 type Commits = (Option<String>, Vec<String>);
 
-fn commits(o: &Options, range: &Range) -> anyhow::Result<Result<Found, Outcome>> {
-    let root = crate::paths::normalize_path(&o.dir, false);
+fn commits(dir: &Path, range: &Range) -> anyhow::Result<Result<Found, Outcome>> {
+    let root = crate::paths::normalize_path(dir, false);
     if !root.is_dir() {
-        bail!("{} 폴더가 없음", o.dir.display());
+        bail!("{} 폴더가 없음", dir.display());
     }
     let (prev, shas) = match range {
         Range::Commits(r) => {

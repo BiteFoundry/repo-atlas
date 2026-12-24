@@ -190,6 +190,14 @@ fn configure(
     Ok((scope, overlay_vfs, path_map, cpp))
 }
 
+/// An error in the options and the configuration of a build that is told without looking at the
+/// compile commands: for a caller that writes something before it builds.
+pub fn check_options(o: &Options, extra: &Extra) -> anyhow::Result<()> {
+    configure(&o.dir, o.config, extra)?;
+    CostProfile::read(&extra.cost_profiles)?;
+    Ok(())
+}
+
 /// The units of the compile commands `cc` a build parses, and the number left out
 /// ([`select_units`]): an error when there is none.
 fn read_units(

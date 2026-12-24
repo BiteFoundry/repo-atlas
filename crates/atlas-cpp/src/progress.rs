@@ -8,19 +8,26 @@ use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA: &str = "repo-atlas-progress/1";
 
-/// The most of an existing file's first line that is read to tell whose it is.
-const FIRST_LINE: u64 = 64 * 1024;
+/// The longest first line of an existing file that is read to tell whose it is.
+const FIRST_LINE: usize = 64 * 1024;
 
 /// The file of `--progress-jsonl`, written by any thread of the build.
 #[derive(Debug)]
 pub struct ProgressSink {
-    file: Mutex<File>,
+    out: Mutex<Output>,
     start: Instant,
+}
+
+#[derive(Debug)]
+struct Output {
+    file: File,
+    /// the first write that failed: nothing is written after it, which could join half a line
+    failed: Option<io::Error>,
 }
 
 impl ProgressSink {
@@ -28,30 +35,47 @@ impl ProgressSink {
     /// one that is not a progress file of ours: it may be a source, an empty one too.
     pub fn open(path: &Path, overwrite: bool, lang: &str) -> anyhow::Result<Self> {
         let open = || {
-            let sink = Self {
-                file: Mutex::new(open_file(path, overwrite)?),
-                start: Instant::now(),
-            };
-            sink.write("build_start", json!({"schema": SCHEMA, "lang": lang}))?;
+            let sink = Self::new(open_file(path, overwrite)?);
+            sink.emit("build_start", json!({"schema": SCHEMA, "lang": lang}));
+            sink.finish()?;
             anyhow::Ok(sink)
         };
         open().with_context(|| format!("--progress-jsonl {}", path.display()))
     }
 
-    fn write(&self, event: &str, mut fields: Value) -> io::Result<()> {
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+    fn new(file: File) -> Self {
+        Self {
+            out: Mutex::new(Output { file, failed: None }),
+            start: Instant::now(),
+        }
+    }
+
+    fn out(&self) -> MutexGuard<'_, Output> {
+        self.out.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The first write that failed, if any: the build goes on without the events after it, and
+    /// tells of it at the end.
+    pub fn finish(&self) -> io::Result<()> {
+        match &self.out().failed {
+            Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    fn emit(&self, event: &str, mut fields: Value) {
+        let mut out = self.out();
+        if out.failed.is_some() {
+            return;
+        }
         // taken under the lock: the times ascend in the file
         let ts = SystemTime::now().duration_since(UNIX_EPOCH);
         fields["event"] = json!(event);
         fields["ts"] = json!(ts.map_or(0, |d| d.as_secs()));
         fields["elapsedMs"] = json!(millis(self.start.elapsed()));
-        file.write_all(format!("{fields}\n").as_bytes())?;
-        file.flush()
-    }
-
-    /// Progress is an aid: a full disk does not fail the build.
-    fn emit(&self, event: &str, fields: Value) {
-        let _ = self.write(event, fields);
+        let line = format!("{fields}\n");
+        let written = out.file.write_all(line.as_bytes());
+        out.failed = written.and_then(|()| out.file.flush()).err();
     }
 
     pub(crate) fn phase_start(&self, phase: &str) {
@@ -114,8 +138,10 @@ fn open_file(path: &Path, overwrite: bool) -> anyhow::Result<File> {
     // the file that was looked at is the one emptied, whatever `path` names by then
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut first = Vec::new();
-    BufReader::new((&file).take(FIRST_LINE)).read_until(b'\n', &mut first)?;
-    if !serde_json::from_slice::<Value>(&first).is_ok_and(|v| v["schema"] == SCHEMA) {
+    BufReader::new((&file).take(FIRST_LINE as u64 + 1)).read_until(b'\n', &mut first)?;
+    // a line cut at the limit could read as JSON that the whole line is not
+    let cut = first.len() > FIRST_LINE && !first.ends_with(b"\n");
+    if cut || !serde_json::from_slice::<Value>(&first).is_ok_and(|v| v["schema"] == SCHEMA) {
         bail!("이미 있는 파일이 {SCHEMA} 진행 기록이 아니어서 --overwrite로도 덮어쓰지 않음");
     }
     file.set_len(0)?;
@@ -215,7 +241,11 @@ mod tests {
         );
         assert!(got[0]["ts"].is_u64() && got[0]["elapsedMs"].is_u64());
 
-        let long = " ".repeat(FIRST_LINE as usize) + "{}";
+        let long = " ".repeat(FIRST_LINE) + "{}";
+        // ours up to the limit, and not JSON as a whole
+        let ours = json!({"schema": SCHEMA}).to_string();
+        let padded = ours.clone() + &" ".repeat(FIRST_LINE - ours.len());
+        let longer = format!("{padded}x\n");
         for text in [
             "",
             "\n",
@@ -225,6 +255,7 @@ mod tests {
             "{\"meta\":{\"schema\":\"repo-atlas-progress/1\"}}\n",
             "\n{\"schema\":\"repo-atlas-progress/1\"}\n",
             &long,
+            &longer,
         ] {
             std::fs::write(&path, text).unwrap();
             for overwrite in [false, true] {
@@ -233,6 +264,30 @@ mod tests {
             }
         }
         assert!(ProgressSink::open(&dir, true, "cpp").is_err(), "a folder");
+        std::fs::write(&path, padded + "\n").unwrap();
+        ProgressSink::open(&path, true, "cpp").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn progress_ends_with_the_first_failed_write() {
+        let dir = temp("failed");
+        let path = dir.join("p.jsonl");
+        std::fs::write(&path, "").unwrap();
+        // a file that is not open for writing
+        let sink = ProgressSink::new(File::open(&path).unwrap());
+        sink.finish().unwrap();
+        sink.done();
+        let first = sink.finish().unwrap_err();
+        // what could be written now would follow a hole
+        sink.out().file = File::create(&path).unwrap();
+        sink.done();
+        let last = sink.finish().unwrap_err();
+        assert_eq!(
+            (last.kind(), last.to_string()),
+            (first.kind(), first.to_string())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
