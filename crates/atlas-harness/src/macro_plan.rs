@@ -98,6 +98,7 @@ pub fn discover(
             tests: 0,
             members: ids.into_iter().map(str::to_owned).collect(),
             type_def,
+            brief: None,
         });
     };
 
@@ -322,20 +323,29 @@ pub fn rust_definitions(atlas: &Atlas, root: &Path) -> BTreeMap<String, (String,
 }
 
 /// Rank only surviving candidates. Compute full reach counts for the chosen clusters.
-pub fn select(
+#[allow(dead_code)]
+pub fn select(atlas: &Atlas, view: &View<'_>, raw: Vec<Candidate>, limit: usize) -> Vec<Candidate> {
+    select_with_memory(atlas, view, raw, limit, None)
+}
+
+/// Rank surviving macro candidates, optionally demoting memory-flagged clusters before `limit`.
+pub fn select_with_memory(
     atlas: &Atlas,
     view: &View<'_>,
     mut raw: Vec<Candidate>,
     limit: usize,
+    memory: Option<&crate::memory::MemoryView>,
 ) -> Vec<Candidate> {
     let reached = |c: &Candidate| {
         c.members
             .iter()
             .any(|id| view.reached(id) == Some(Reached::Command))
     };
+    let demoted = |c: &Candidate| memory.is_some_and(|m| m.is_demoted(&c.id));
     raw.sort_by(|a, b| {
-        reached(b)
-            .cmp(&reached(a))
+        demoted(a)
+            .cmp(&demoted(b))
+            .then_with(|| reached(b).cmp(&reached(a)))
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.id.cmp(&b.id))
     });

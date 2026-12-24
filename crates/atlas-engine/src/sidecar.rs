@@ -169,14 +169,22 @@ pub struct HistoryFileMetric {
     pub owners: Vec<String>,
 }
 
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MetricsIngestStats {
     pub total_records: usize,
     pub mapped_records: usize,
     pub unmapped_records: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ambiguous_records: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmapped_sample: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_sample: Vec<String>,
 }
 
 impl MetricsSidecar {

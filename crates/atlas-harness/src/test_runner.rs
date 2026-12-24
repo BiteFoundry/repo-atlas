@@ -302,9 +302,12 @@ pub fn run(
     invocation: &Invocation,
     report: &Path,
 ) -> Result<TestOutcome> {
+    let format = execution
+        .test_format
+        .ok_or_else(|| anyhow::anyhow!("missing execution.test_format"))?;
     crate::measure::clear_output(report).map_err(anyhow::Error::msg)?;
     let out = sandbox::run_with_context(execution, ctx, invocation)?;
-    evaluate_output(&out, execution.test_format, report)
+    evaluate_output(&out, format, report)
 }
 
 #[derive(Debug, Default, Serialize)]

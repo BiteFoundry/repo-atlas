@@ -78,6 +78,28 @@ pub enum TriageOutcome {
     TimedOut(IncompleteTriage),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateBrief {
+    pub evidence: Vec<String>,
+    pub hypothesis: String,
+    pub side_effects: Vec<String>,
+    pub confidence: Confidence,
+    pub relevant_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_benchmark: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_commands: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
@@ -98,6 +120,8 @@ pub struct Candidate {
     /// Recovered from the current workspace on resume.
     #[serde(skip)]
     pub type_def: Option<(String, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<CandidateBrief>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,6 +609,28 @@ pub fn rsi_candidates_scoped(
     root: &Path,
     filter: &TriageScope,
 ) -> anyhow::Result<Vec<Candidate>> {
+    rsi_candidates_scoped_with_memory(
+        atlas, queue, objective, sidecar, readonly, exhausted, skip_ids, target, scope, root,
+        filter, None,
+    )
+}
+
+/// Scores in the full graph with optional cross-run memory hints applied before the limit.
+#[allow(clippy::too_many_arguments)]
+pub fn rsi_candidates_scoped_with_memory(
+    atlas: &Atlas,
+    queue: &Queue,
+    objective: Objective,
+    sidecar: Option<&MetricsSidecar>,
+    readonly: &[String],
+    exhausted: &HashSet<(String, String)>,
+    skip_ids: &HashSet<String>,
+    target: Option<&str>,
+    scope: Scope,
+    root: &Path,
+    filter: &TriageScope,
+    memory: Option<&crate::memory::MemoryView>,
+) -> anyhow::Result<Vec<Candidate>> {
     let view = base_view(atlas)?;
     let filter = ScopeFilter::of_view(&view, filter, || false)?.expect("no time budget");
     let excluded = excluder(queue, readonly);
@@ -619,7 +665,7 @@ pub fn rsi_candidates_scoped(
                         && !skip_ids.contains(&c.id)
                 })
             });
-            macros = macro_plan::select(atlas, &view, macros, queue.limit);
+            macros = macro_plan::select_with_memory(atlas, &view, macros, queue.limit, memory);
         }
         if scope == Scope::Macro {
             return Ok(macros);
@@ -779,6 +825,7 @@ fn with_counts(
         reason,
         members: Vec::new(),
         type_def: None,
+        brief: None,
     }
 }
 

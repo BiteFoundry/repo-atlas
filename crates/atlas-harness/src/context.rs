@@ -806,6 +806,7 @@ mod tests {
             tests: 0,
             members: vec![],
             type_def: None,
+            brief: None,
         }
     }
 

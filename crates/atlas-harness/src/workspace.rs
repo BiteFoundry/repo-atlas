@@ -1,4 +1,6 @@
 //! Version 2 RSI. Candidates work on copies. Only the host can advance current.json.
+pub(crate) mod adopt;
+pub(crate) mod stage_run;
 use crate::{
     PlanFormat, RunArgs, agent,
     baseline::{self, BaselineError, Manifest},
@@ -149,6 +151,7 @@ fn protected_context(cfg: &ConfigV2, cli: &Path, root: Option<&Path>) -> Protect
         prepared_dir: cfg.vcs.prepared_dir.clone().filter(|_| prepared),
         runs_dir: cfg.workspace.state_root.join("runs"),
         extra_private: None,
+        memory_file: None,
     }
 }
 
