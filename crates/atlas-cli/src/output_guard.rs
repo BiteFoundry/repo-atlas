@@ -107,7 +107,14 @@ pub(super) fn check_cdb(
     let cc = match explicit {
         // The explicit path as given was checked separately. History also looks under root.
         Some(path) => Some(root.join(path)),
-        None => atlas_cpp::compdb::find(root, None)?,
+        None => match atlas_cpp::compdb::find(root, None)? {
+            Some(path) => Some(path),
+            // the build makes them with CMake
+            None => {
+                let build = config.cpp.as_ref().and_then(|c| c.build_dir.as_deref());
+                atlas_cpp::compdb::cmake_output(root, build.map(Path::new))?
+            }
+        },
     };
     if explicit.is_none()
         && let Some(dest) = (outputs.iter().flatten())
@@ -148,7 +155,8 @@ impl StagedSet {
         self.create(dest).map(|(tmp, _)| tmp)
     }
 
-    fn create(&mut self, dest: &Path) -> Result<(PathBuf, File)> {
+    /// [`Self::reserve`], open for writing: never a file that was there before.
+    pub fn create(&mut self, dest: &Path) -> Result<(PathBuf, File)> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);

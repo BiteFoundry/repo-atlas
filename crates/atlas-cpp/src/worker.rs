@@ -104,7 +104,8 @@ struct PchBuildReq {
 }
 
 /// The start of a first frame that asks a worker process which units find no builtin headers
-/// ([`resource_needs`]), as [`PCH_BUILD_MAGIC`] does for a PCH: `(Vec<Unit>, force_cpp)` follows.
+/// ([`resource_needs`]), as [`PCH_BUILD_MAGIC`] does for a PCH: `(Vec<Unit>, force_cpp)` follows. The
+/// answer starts with [`READY_MAGIC`] too.
 const RESOURCE_MAGIC: &[u8; 7] = b"\xff\xff\xff\xffRES";
 
 /// A PCH compiled: its `-resource-dir` and its inputs.
@@ -137,7 +138,7 @@ pub(super) fn worker_meta(mut output: impl Read) -> Option<u64> {
 /// parsed, `[u8 1][u32][ReplyHead][u32][Tu]`: the [`Tu`] without `includes`, as [`encode`] writes it. Where peak memory is known (Linux), ends with `[u8 2][u32][WorkerMeta]` (B4).
 /// A first frame of [`PCH_BUILD_MAGIC`] and a [`PchBuildReq`] asks for one PCH instead: the
 /// answer is one frame, `Result<PchBuildResp, String>`, and the process ends. One of
-/// [`RESOURCE_MAGIC`] asks for a byte per unit.
+/// [`RESOURCE_MAGIC`] asks for a byte per unit, after [`READY_MAGIC`].
 pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::Result<()> {
     let mut frame = Vec::new();
     if !read_frame(&mut input, &mut frame)? {
@@ -257,11 +258,14 @@ pub(crate) fn run_pch_build(
     }
 }
 
-/// Writes for each unit `req` has whether it finds no builtin headers, as soon as it is known.
+/// Writes [`READY_MAGIC`], then for each unit `req` has whether it finds no builtin headers, as soon
+/// as it is known.
 fn answer_resource_needs(req: &[u8], mut output: impl Write) -> anyhow::Result<()> {
     let (units, force_cpp): (Vec<Unit>, bool) = postcard::from_bytes(req).context("작업 형식")?;
     let _guard = lock();
     let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    output.write_all(READY_MAGIC).context("결과 쓰기")?;
+    output.flush().context("결과 쓰기")?;
     for unit in &units {
         let needs = parse::needs_resource_dir(&clang, unit, force_cpp);
         output.write_all(&[u8::from(needs)]).context("결과 쓰기")?;
@@ -272,15 +276,16 @@ fn answer_resource_needs(req: &[u8], mut output: impl Write) -> anyhow::Result<(
 
 /// [`parse::probe_needs_resource_dir`] of each unit, in processes `worker` starts (none: here), up to
 /// `jobs` at once. None for a unit whose process ended before it answered: libclang crashed on it.
+/// An error when a process does not even get ready: no other would either.
 pub(crate) fn resource_needs(
     worker: Option<&WorkerCommand>,
     jobs: usize,
     units: &[Unit],
     force_cpp: bool,
-) -> Vec<Option<bool>> {
+) -> anyhow::Result<Vec<Option<bool>>> {
     let Some(start) = worker else {
         let needs = |u| Some(parse::probe_needs_resource_dir(u, force_cpp));
-        return units.iter().map(needs).collect();
+        return Ok(units.iter().map(needs).collect());
     };
     let parts: Vec<&[Unit]> = units
         .chunks(units.len().div_ceil(jobs.max(1)).max(1))
@@ -292,19 +297,20 @@ pub(crate) fn resource_needs(
             let mut out = Vec::new();
             while out.len() < parts[i].len() {
                 let left = &parts[i][out.len()..];
-                let answered = ask_resource_needs(start, left, force_cpp).unwrap_or_default();
+                let answered = ask_resource_needs(start, left, force_cpp)?;
                 let crashed = answered.len() < left.len();
                 out.extend(answered.into_iter().map(|b| Some(b != 0)));
                 // the units after the one it crashed on go to another process
                 out.extend(crashed.then_some(None));
             }
-            out
+            Ok(out)
         },
     );
-    answers.into_iter().flatten().collect()
+    let answers: anyhow::Result<Vec<Vec<_>>> = answers.into_iter().collect();
+    Ok(answers?.into_iter().flatten().collect())
 }
 
-/// The answers of one process for `units`, as many as it gave.
+/// The answers of one process for `units`, as many as it gave; an error when it did not get ready.
 fn ask_resource_needs(
     start: &WorkerCommand,
     units: &[Unit],
@@ -313,20 +319,65 @@ fn ask_resource_needs(
     let mut child = start()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("파싱 프로세스 실행 실패")?;
+    let log = messages(&mut child);
+    let mut stdout = child.stdout.take().context("stdout")?;
     let req = postcard::to_extend(&(units, force_cpp), RESOURCE_MAGIC.to_vec())?;
     // one that ended before it read all of it has no answer to give
     if let Some(mut stdin) = child.stdin.take() {
         let _ = write_frame(&mut stdin, &req).and_then(|()| Ok(stdin.flush()?));
     }
+    if let Err(why) = read_ready(&mut stdout) {
+        // it may hang
+        let _ = child.kill();
+        let status = child
+            .wait()
+            .map_or_else(|e| e.to_string(), |s| s.to_string());
+        return Err(never_ready(&why, &status, log));
+    }
+    // cut short, they are those of the units before the one it crashed on
     let mut answers = Vec::new();
-    let read = (child.stdout.take().context("stdout")?)
-        .take(units.len() as u64)
-        .read_to_end(&mut answers);
-    child.wait()?;
-    read?;
+    let _ = stdout.take(units.len() as u64).read_to_end(&mut answers);
+    let _ = child.wait();
     Ok(answers)
+}
+
+/// What a worker process writes to stderr, read as it comes, so that the process never waits for
+/// room to write it.
+fn messages(child: &mut std::process::Child) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = e.read_to_end(&mut buf);
+            buf
+        })
+    })
+}
+
+/// Reads [`READY_MAGIC`].
+fn read_ready(output: &mut impl Read) -> anyhow::Result<()> {
+    let mut magic = [0u8; READY_MAGIC.len()];
+    let read = output.read_exact(&mut magic);
+    read.context("파싱 프로세스가 준비되기 전에 끝남")?;
+    if magic != *READY_MAGIC {
+        bail!("파싱 프로세스 출력 형식: 준비 신호가 아님");
+    }
+    Ok(())
+}
+
+/// Why a worker process that has ended did not get ready, with the last of its [`messages`].
+fn never_ready(
+    why: &anyhow::Error,
+    status: &str,
+    log: Option<std::thread::JoinHandle<Vec<u8>>>,
+) -> anyhow::Error {
+    let log = log.and_then(|h| h.join().ok()).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+    let lines: Vec<&str> = log.lines().collect();
+    let tail = lines[lines.len().saturating_sub(10)..].join("\n");
+    anyhow::anyhow!("파싱 프로세스 실패 ({status})\n{why:#}\n{tail}")
 }
 
 /// The next frame of a worker process's input, `[u32 len][len bytes]`, into `frame`: false at
@@ -1892,14 +1943,7 @@ impl Process {
             })
             .spawn()
             .context("파싱 프로세스 실행 실패")?;
-        // read as they come, so that the process never waits for room to write them
-        let log = child.stderr.take().map(|mut e| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = e.read_to_end(&mut buf);
-                buf
-            })
-        });
+        let log = messages(&mut child);
         let stdin = child.stdin.take().context("stdin")?;
         let stdout = child.stdout.take().context("stdout")?;
         let mut process = Self {
@@ -1911,23 +1955,13 @@ impl Process {
             return Ok(process);
         };
         let status = process.kill();
-        let log = log.and_then(|h| h.join().ok()).unwrap_or_default();
-        let log = String::from_utf8_lossy(&log);
-        let lines: Vec<&str> = log.lines().collect();
-        let tail = lines[lines.len().saturating_sub(10)..].join("\n");
-        bail!("파싱 프로세스 실패 ({status})\n{why:#}\n{tail}");
+        Err(never_ready(&why, &status, log))
     }
 
     fn ready(&mut self, init: &[u8]) -> anyhow::Result<()> {
         write_frame(&mut self.stdin, init).context("작업 쓰기")?;
         self.stdin.flush().context("작업 쓰기")?;
-        let mut magic = [0u8; READY_MAGIC.len()];
-        let read = self.stdout.read_exact(&mut magic);
-        read.context("파싱 프로세스가 준비되기 전에 끝남")?;
-        if magic != *READY_MAGIC {
-            bail!("파싱 프로세스 출력 형식: 준비 신호가 아님");
-        }
-        Ok(())
+        read_ready(&mut self.stdout)
     }
 
     /// Ends the process, which may write on or hang, and says how it ended.
@@ -2635,14 +2669,53 @@ pub(crate) mod tests {
         // the builtin headers are not found, whether this libclang has its own or not
         let units = ["-nostdinc", "-nostdinc", "-nostdinc"].map(unit);
         for jobs in [1, 2, 8] {
-            let needs = resource_needs(Some(&worker), jobs, &units, false);
+            let needs = resource_needs(Some(&worker), jobs, &units, false).unwrap();
             assert_eq!(needs, [Some(true); 3], "{jobs}");
         }
-        assert_eq!(resource_needs(None, 1, &units, false), [Some(true); 3]);
-        assert_eq!(resource_needs(Some(&worker), 1, &[], false), []);
-        let one = |answer: &[u8]| resource_needs(Some(&answering(answer, 9)), 1, &units, false);
+        let here = resource_needs(None, 1, &units, false).unwrap();
+        assert_eq!(here, [Some(true); 3]);
+        assert_eq!(resource_needs(Some(&worker), 1, &[], false).unwrap(), []);
+        let one = |answer: &[u8]| {
+            let answer = [READY_MAGIC, answer].concat();
+            resource_needs(Some(&answering(&answer, 9)), 1, &units, false).unwrap()
+        };
         assert_eq!(one(&[]), [None; 3]);
         assert_eq!(one(&[1]), [Some(true), None, Some(true)]);
+    }
+
+    /// One that does not start, or ends or hangs before it is ready, is not started again for each
+    /// unit that is left.
+    #[test]
+    fn a_worker_that_never_gets_ready_ends_the_probes_at_once() {
+        let dir = std::env::temp_dir();
+        let units = [(); 5].map(|()| Unit {
+            file: dir.join("a.c"),
+            dir: dir.clone(),
+            args: vec!["cc".into()],
+            outputs: Vec::new(),
+        });
+        let (ends, writes) = (answering(&[], 3), answering(&[1, 1, 1, 1, 1], 0));
+        let hangs = || hanging("not ready");
+        let absent = || Command::new("atlas-no-such-worker");
+        let broken: [(Box<WorkerCommand>, &str); 4] = [
+            (Box::new(ends), "준비되기 전에"),
+            (Box::new(writes), "형식"),
+            (Box::new(hangs), "형식"),
+            (Box::new(absent), "실행 실패"),
+        ];
+        let begun = Instant::now();
+        for (start, why) in broken {
+            let started = std::sync::Arc::new(AtomicUsize::new(0));
+            let count = started.clone();
+            let counted = move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                start()
+            };
+            let err = resource_needs(Some(&counted), 1, &units, false).unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{err:#}");
+            assert_eq!(started.load(Ordering::Relaxed), 1, "{why}");
+        }
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
     }
 
     /// A PCH compiled in a process: its answer when the process ends well, else why not, and the

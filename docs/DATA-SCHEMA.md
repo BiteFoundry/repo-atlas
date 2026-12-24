@@ -425,7 +425,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 - `--test <ID=PATH>`: 테스트 `ID` 하나가 지나간 곳을 담은 커버리지 파일. 테스트마다 되풀이함
 - `--input`: 여러 테스트를 담은 일반 JSON이나 llvm-cov JSON 파일, LCOV 파일, 또는 그런 파일(`*.json`, `*.info`, `*.lcov`)을 모은 폴더
-- `lcov`(v0.9.0): `SF:` 구역마다 `FNDA:`의 횟수로, 없으면 함수 범위의 `DA:` 줄로 실행 여부를 정함. 테스트 이름은 `TN:`, 없으면 `--test`의 ID나 파일 이름
+- `lcov`(v0.9.0): `SF:` 구역마다 `FNDA:`의 횟수로, 없으면 함수 범위의 `DA:` 줄로 실행 여부를 정함. 테스트 이름은 `TN:`, 없으면 `--test`의 ID나 파일 이름. 함수는 그 `SF:` 파일에서만 찾고, atlas에 없는 파일의 함수는 이름이 같은 것이 있어도 맞추지 않음
 - 일반 JSON의 `{"tests":[{"id":"…","functions":[…],"files":["src/a.cc"]}]}`에서 `files`는 `mappedFiles`가 되고 `symbols`에는 들지 않음(v0.9.0)
 - `--format`: 입력 형식. `auto`(기본)는 입력을 보고 정함
 - `--strip-prefix`: 입력의 파일 경로에서 떼어 낼 앞부분(커버리지를 돌린 머신의 체크아웃 경로 등). 남은 경로를 atlas의 저장소 기준 경로와 맞춤. 여러 번 쓸 수 있음
@@ -479,7 +479,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **만드는 법**
 
-- `repo-atlas ingest-profile <atlas 파일> --input <파일>… [--format auto|json|perf|perf-script|folded|dhat|firefox] [--strip-prefix <앞부분>]… [--root <함수 또는 커맨드>]… [--root-if-stacks <함수 또는 커맨드>]… [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`/`profileSource`/`profileStats`(CPU) 또는 `memory`/`memorySource`/`memoryStats`(DHAT 힙)를 씀. `--input`은 여러 번 줄 수 있으며(gzip 지원) 같은 채널의 여러 입력은 같은 비중으로 평균함. `perf`는 `perf report --stdio` 또는 `perf script` 출력(`perf-script`는 `perf script`만), `--root`는 그 함수나 커맨드 아래의 호출 스택만 집계(`folded`·`perf script`·`firefox`·`dhat`). 여러 번 주면 스택마다 가장 바깥쪽 것에서 한 번 자름(v0.8.0). `--root-if-stacks`는 스택이 없는 입력에서 오류 대신 무시되고 `--root`와 함께 쓸 수 없음, `folded`는 한 줄이 `바깥;안쪽;리프 샘플수`인 folded stacks(`inferno-collapse-*`, `cargo flamegraph`의 중간 출력 등), `firefox`는 `samply` 등이 쓰는 Firefox Profiler JSON, `dhat`은 `dhat-rs`·Valgrind DHAT JSON
+- `repo-atlas ingest-profile <atlas 파일> --input <파일>… [--format auto|json|perf|perf-script|folded|dhat|firefox] [--strip-prefix <앞부분>]… [--root <함수 또는 커맨드>]… [--root-if-stacks <함수 또는 커맨드>]… [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`/`profileSource`/`profileStats`(CPU) 또는 `memory`/`memorySource`/`memoryStats`(DHAT 힙)를 씀. `--input`은 여러 번 줄 수 있으며(gzip 지원) 같은 채널의 여러 입력은 같은 비중으로 평균함(CPU 몫의 합이 100%를 넘는 입력은 먼저 100%로 줄임). `perf`는 `perf report --stdio` 또는 `perf script` 출력(`perf-script`는 `perf script`만), `--root`는 그 함수나 커맨드 아래의 호출 스택만 집계(`folded`·`perf script`·`firefox`·`dhat`). 여러 번 주면 스택마다 가장 바깥쪽 것에서 한 번 자름(v0.8.0). `--root-if-stacks`는 스택이 없는 입력에서 오류 대신 무시되고 `--root`와 함께 쓸 수 없음, `folded`는 한 줄이 `바깥;안쪽;리프 샘플수`인 folded stacks(`inferno-collapse-*`, `cargo flamegraph`의 중간 출력 등), `firefox`는 `samply` 등이 쓰는 Firefox Profiler JSON, `dhat`은 `dhat-rs`·Valgrind DHAT JSON
   - Rust 심볼은 끝의 해시(`::h…`)와 클로저(`::{{closure}}`)를 떼어 바깥 함수에 맞추고, `<T as Trait>::f`는 `T::f`로 맞춤
   - `클래스::이름`처럼 한정된 이름은 끝 이름만 같은 함수에 맞추지 않음. 여러 함수에 맞으면 어느 쪽에도 주지 않고 `ambiguousRecords`와 `ambiguousSample`에 셈(v0.8.0)
   - `folded`·`firefox`: 리프 프레임에 `selfPct`와 `samples`를 주고, `totalPct`는 스택에 그 함수가 몇 번 나오든(재귀, 클로저) 스택마다 한 번만 더함. `profileStats`의 레코드는 서로 다른 프레임 하나씩

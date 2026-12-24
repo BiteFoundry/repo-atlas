@@ -584,8 +584,8 @@ fn shown(scope: &Scope, file: &Path) -> String {
 const NON_SOURCE_EXTENSIONS: [&str; 12] = [
     "a", "o", "obj", "so", "dylib", "dll", "lib", "lo", "la", "s", "asm", "rc",
 ];
-/// path options that a quoted value may be joined to
-const PATH_OPTIONS: [&str; 7] = [
+/// path options that a quoted value may be joined to, those of the files written too
+const PATH_OPTIONS: [&str; 11] = [
     "-isystem",
     "-iquote",
     "-idirafter",
@@ -593,9 +593,28 @@ const PATH_OPTIONS: [&str; 7] = [
     "--sysroot=",
     "-I",
     "-L",
+    "-o",
+    "-MF",
+    "-MT",
+    "-MQ",
 ];
 /// the same of an MSVC command
-const MSVC_PATH_OPTIONS: [&str; 6] = ["external:I", "imsvc", "FI", "I", "D", "U"];
+const MSVC_PATH_OPTIONS: [&str; 14] = [
+    "external:I",
+    "imsvc",
+    "FI",
+    "Fo:",
+    "Fd:",
+    "Fe:",
+    "Fp:",
+    "Fo",
+    "Fd",
+    "Fe",
+    "Fp",
+    "I",
+    "D",
+    "U",
+];
 /// options other than [`VALUE_OPTIONS`] whose next word is their value
 const OTHER_VALUE_OPTIONS: [&str; 17] = [
     "--param",
@@ -845,6 +864,12 @@ fn names_relative_path(args: &[String]) -> bool {
         "-idirafter",
         "-I",
     ];
+    // their value is a path also when it is a bare name
+    const PATH_VALUES: [&str; 3] = [
+        "-fmodule-map-file",
+        "-fmodule-file",
+        "-fprebuilt-module-path",
+    ];
     let mut words: Vec<&str> = Vec::new();
     for a in args {
         match a.strip_prefix("-Wp,") {
@@ -865,8 +890,9 @@ fn names_relative_path(args: &[String]) -> bool {
             return !is_absolute(path);
         }
         // of any other option, a value that reads as a path
-        let value = w.split_once('=').map_or(*w, |(_, v)| v);
-        !value.starts_with('-') && value.contains(['/', '\\']) && !is_absolute(value)
+        let (option, value) = w.split_once('=').unwrap_or(("", w));
+        let path = PATH_VALUES.contains(&option) || value.contains(['/', '\\']);
+        !value.starts_with('-') && path && !is_absolute(value)
     })
 }
 
@@ -961,7 +987,7 @@ fn check_units(
         }
         let (of, probes): (Vec<usize>, Vec<Unit>) =
             (firsts.into_iter().map(|(g, k)| (g, sampled[k].clone()))).unzip();
-        let answers = opts.resource_needs(&probes);
+        let answers = opts.resource_needs(&probes)?;
         let answers: HashMap<_, _> = of.into_iter().zip(answers).collect();
         (picked.iter())
             .map(|(g, _)| answers[g].unwrap_or(true))
@@ -974,7 +1000,13 @@ fn check_units(
     for (k, (&(_, i), head)) in picked.iter().zip(heads).enumerate() {
         let name = &names[i];
         let said = said(&head);
-        for (class, text) in semantic_issues(&said) {
+        let mut issues = semantic_issues(&said);
+        if issues.iter().all(|(c, _)| *c != IssueClass::OpenmpIssue) {
+            let mut errors = head.diagnostics.iter();
+            let of_directive = errors.find(|d| in_openmp_directive(scope, d));
+            issues.extend(of_directive.map(|d| (IssueClass::OpenmpIssue, &*d.message)));
+        }
+        for (class, text) in issues {
             found.confirm(class, name, text);
         }
         if !builtin[i].is_empty() {
@@ -1013,7 +1045,7 @@ type Suspect = (usize, usize, Vec<Said>);
 
 impl SemanticOptions<'_> {
     /// Whether each unit finds no builtin headers ([`crate::worker::resource_needs`]).
-    fn resource_needs(&self, units: &[Unit]) -> Vec<Option<bool>> {
+    fn resource_needs(&self, units: &[Unit]) -> anyhow::Result<Vec<Option<bool>>> {
         crate::worker::resource_needs(self.worker, self.jobs, units, self.scope.force_cpp)
     }
 
@@ -1089,7 +1121,7 @@ impl SemanticOptions<'_> {
         let pairs: Vec<Unit> = (silent.iter())
             .flat_map(|&(_, i, _)| [units[i].clone(), clean(i)])
             .collect();
-        let answers = self.resource_needs(&pairs);
+        let answers = self.resource_needs(&pairs)?;
         for (&(_, i, _), found) in silent.iter().zip(answers.chunks(2)) {
             if found == [Some(true), Some(false)] {
                 out.push((i, "stddef.h, stdarg.h를 찾지 못함".into()));
@@ -1132,6 +1164,31 @@ fn semantic_issues(said: &[Said]) -> Vec<(IssueClass, &str)> {
     (classes.into_iter())
         .filter_map(|(class, re)| Some((class, first(re)?)))
         .collect()
+}
+
+/// Whether an error is in a `#pragma omp` line, for those whose message does not say OpenMP
+/// (`argument to 'num_threads' clause must be …`). A name that the code does not have is no matter
+/// of OpenMP's there either.
+fn in_openmp_directive(scope: &Scope, d: &parse::DiagRecord) -> bool {
+    static DIRECTIVE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*#\s*pragma\s+omp\b").expect("regex"));
+    if d.category != "other" || d.file.is_empty() {
+        return false;
+    }
+    let (overlay, roots) = (scope.overlay.as_deref(), &scope.include_roots);
+    let file = crate::vfs::resolve_relative(&scope.root, overlay, roots, &d.file);
+    let text = std::fs::read(file).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let lines: Vec<&str> = text.lines().take(d.line as usize).collect();
+    let Some((_, before)) = lines
+        .split_last()
+        .filter(|_| lines.len() == d.line as usize)
+    else {
+        return false;
+    };
+    // the directive may go on over lines that end with a `\`
+    let ended = before.iter().rposition(|l| !l.trim_end().ends_with('\\'));
+    DIRECTIVE.is_match(lines[ended.map_or(0, |i| i + 1)])
 }
 
 /// The errors that the builtin headers in `dirs`, not those of the clang that parses, may be the
@@ -1196,6 +1253,27 @@ mod tests {
     }
 
     #[test]
+    fn quotes_left_in_an_attached_output_path_are_found() {
+        for option in ["-o", "-MF", "-MT", "-MQ"] {
+            for msvc in [false, true] {
+                assert!(leftover_quotes(&format!("{option}\"out dir/a.o\""), msvc));
+                assert!(leftover_quotes(&format!("{option}'out dir/a.o'"), msvc));
+                assert!(!leftover_quotes(&format!("{option}out dir/a.o"), msvc));
+            }
+        }
+        for option in ["Fo", "Fd", "Fe", "Fp"] {
+            for word in ["/", "-"].map(|start| format!("{start}{option}")) {
+                assert!(leftover_quotes(&format!("{word}\"obj dir/a.obj\""), true));
+                assert!(leftover_quotes(&format!("{word}:\"obj dir/a.obj\""), true));
+                assert!(!leftover_quotes(&format!("{word}obj dir/a.obj"), true));
+                // a path, or no option, of another compiler
+                assert!(!leftover_quotes(&format!("{word}\"a.obj\""), false));
+            }
+        }
+        assert!(!leftover_quotes("-object-file-name=\"a\"", false));
+    }
+
+    #[test]
     fn a_path_in_the_commands_folder_is_told_by_its_option() {
         for (args, relative) in [
             (&["-imacros", "config.h"][..], true),
@@ -1203,6 +1281,8 @@ mod tests {
             (&["-Xclang", "-include-pch", "-Xclang", "a.pch"], true),
             (&["-Wp,-imacros,config.h"], true),
             (&["-fmodule-map-file=sub\\m.map"], true),
+            (&["-Xclang", "-fmodule-map-file=module.modulemap"], true),
+            (&["-fmodule-map-file=/x/module.modulemap"], false),
             (&["-imacros", "/x/config.h", "-I", "/x"], false),
             (&["-imacros", "C:\\x\\config.h"], false),
             (&["-DA=a/b", "-D", "B=a/b", "-std=c11", "-w"], false),
