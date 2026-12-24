@@ -436,7 +436,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `profile` | 선택 | `{함수 id: {selfPct, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `samples`는 샘플 수. `dhat`만 넣었을 때는 하위 호환을 위해 `profile`에도 할당 비율(`selfPct`, `totalPct`, `samples`)을 함께 씀. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
 | `memory` | 선택 | `{함수 id: {allocBytes, allocPct, totalAllocPct?, peakLiveBytes?, peakLivePct?, blocks?, ambiguous?}}`. DHAT(`dhat-rs`·Valgrind DHAT)의 직접 할당 바이트·비율, 스택 포함 누적 할당 비율(`totalAllocPct`), 전역 힙 피크 시점 생존 바이트·비율(`peakLiveBytes`, `peakLivePct`), 할당 블록 수. v0.5.0에서 더함 |
 | `history` | 선택 | `{저장소 기준 파일 경로: {commits, linesAdded?, linesDeleted?, authors?, lastChanged?, owners?}}`. 그 파일을 바꾼 커밋 수(필수), 더하고 뺀 줄 수, 작성자 수(없으면 0), 마지막으로 바뀐 때, 그 파일에 적용되는 OWNERS 목록 |
-| `profileStats`, `memoryStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, unmappedSample?}`. 14장의 `stats`와 같음 (`memoryStats`는 v0.5.0에서 더함) |
+| `profileStats`, `memoryStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, ambiguousRecords?, unmappedSample?, ambiguousSample?}`. 14장의 `stats`에, 여러 함수에 맞아 어느 쪽에도 주지 않은 기록의 수 `ambiguousRecords`(0이면 쓰지 않음)와 그 예 `ambiguousSample`을 더한 것(둘 다 v0.8.0). 세 수의 합이 `totalRecords` (`memoryStats`는 v0.5.0에서 더함) |
 
 ```json
 {
@@ -458,6 +458,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 ```
 
 - 모르는 필드가 어디에든 있으면 파일 전체를 읽지 않음. 비어 있는 선택 필드는 쓰지 않음
+- 판 사이의 호환: v0.8은 v0.7이 만든 파일을 그대로 읽음. 거꾸로 `ambiguousRecords`가 0보다 큰 파일은 v0.7 이하가 모르는 필드로 보고 거부하므로 v0.8 이상으로 읽어야 함. 0이면 두 필드를 쓰지 않으므로 v0.7도 읽음
 - **이력은 파일 단위**(`historyGranularity: "file"`): 한 파일의 함수는 모두 그 파일의 churn, 작성자, OWNERS를 나눠 가짐. 어느 파일이 자주 바뀌는지는 알려 주지만, 그 안의 어느 함수가 바뀌었는지는 알려 주지 않음
 - `profile`과 `history`는 따로 만들어 한 파일에 합칠 수 있음(`--merge`)
 
@@ -493,7 +494,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `atlas_tests_for` | 한 함수에 닿는 테스트: 정적 도달과 커버리지 사이드카(14장) |
 | `atlas_hotspots` | 먼저 리팩터링할 함수 순위: 정적 복잡도, fan-in, fan-out과 지표 사이드카(15장)의 프로파일, 변경 이력을 가중 합한 점수 |
 | `atlas_refs` | 호출이 아닌 C/C++ 저장소 심볼 하나(타입, 필드, 전역 변수, 열거자, 매크로)를 참조하는 함수 (17장) |
-| `atlas_smells` | 구조에서 드러나는 코드 스멜 여덟 가지: 너무 큰 함수, 허브, 모듈 순환, 중복 본문, 닿지 않는 함수, 전역 상태, 함수를 건너 겹친 루프, 루프 안의 할당·락·파일 I/O |
+| `atlas_smells` | 구조에서 드러나는 코드 스멜 아홉 가지: 너무 큰 함수, 허브, 모듈 순환, 중복 본문, 닿지 않는 함수, 전역 상태, 함수를 건너 겹친 루프, 루프 안의 할당·락·파일 I/O, 되풀이하거나 결과를 버리는 호출 |
 
 **`atlas_trace`**
 
@@ -684,9 +685,9 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **파싱 캐시: `repo-atlas-cpp-cache/<N>`**
 
-- `N`은 캐시 열쇠의 소금에 들어가므로, 올리면 옛 항목은 맞는 것이 없어 다시 파싱됨. 캐시 폴더를 지울 필요는 없고 결과 데이터도 캐시 유무와 상관없이 같음
-- 올리는 때: 저장하는 파싱 결과(`Tu`)의 필드나 직렬화가 바뀔 때, 열쇠에 넣는 것의 뜻이 바뀔 때, 같은 입력에서 추출기가 다른 결과를 내게 될 때(추출 규칙 수정). 헷갈리면 올림: 안 올려서 생기는 것은 조용히 틀린 데이터이고, 올려서 드는 것은 한 번의 다시 파싱
-- `build --shard K/N`으로 나눠 채우는 러너들은 같은 판의 실행 파일을 써야 함. 판이 다르면 서로의 항목을 못 씀. 분배는 `mod`(기본, `i % N == K`), `group`(PCH 그룹), `cost`(비용 프로파일 LPT), `block`(비용 프로파일 연속 구간)을 지원하며, `block`과 `--shard-gather-out`으로 `SG01` 부분 병합 파일을 만든 뒤 `--merge-shards`로 합칠 수 있음. 동적 작업 분배는 `--shard-queue <폴더>`(+ 오프라인 복구 `--reclaim-claims`)를 씀
+- `N`과 추출 버전 `EXTRACT_VERSION`(v0.8.0), libclang 버전은 캐시 열쇠의 소금에 들어가므로, 올리면 옛 항목은 맞는 것이 없어 다시 파싱됨. 실행 파일의 내용 해시는 v0.8.0부터 들어가지 않음. 캐시 폴더를 지울 필요는 없고 결과 데이터도 캐시 유무와 상관없이 같음. 남은 옛 항목은 `cache prune`으로 지우며, 그 수는 빌드 보고서의 `cache.obsoleteEntries`(v0.8.0, 0이면 없음)
+- 올리는 때: `N`은 항목의 배치나 직렬화가 바뀔 때와 열쇠에 넣는 것의 뜻이 바뀔 때, `EXTRACT_VERSION`은 같은 입력에서 추출기가 다른 결과를 내게 될 때(추출 규칙 수정), `shard_gather::FORMAT_VERSION`은 `SG01` 파일의 배치가 바뀔 때. 헷갈리면 올림: 안 올려서 생기는 것은 조용히 틀린 데이터이고, 올려서 드는 것은 한 번의 다시 파싱
+- `build --shard K/N`으로 나눠 채우는 러너들은 `N`, `EXTRACT_VERSION`, libclang 버전이 같아야 함(v0.8.0부터 실행 파일이 같을 필요는 없음). 다르면 서로의 항목을 못 씀. 분배는 `mod`(기본, `i % N == K`), `group`(PCH 그룹), `cost`(비용 프로파일 LPT), `block`(비용 프로파일 연속 구간)을 지원하며, `block`과 `--shard-gather-out`으로 `SG01` 부분 병합 파일을 만든 뒤 `--merge-shards`로 합칠 수 있음. 동적 작업 분배는 `--shard-queue <폴더>`(+ 오프라인 복구 `--reclaim-claims`)를 씀
 - 영구 PCH 저장소는 `build --cache-dir` 경로의 하위 디렉터리가 아니라 형제 디렉터리 `<cache_dir>-pch`(`pch-cache/1`)에 둠(`--no-cache`·`--overlay`에서는 비활성). `--pch-warm`으로 공유 PCH를 먼저 채울 수 있음
 - 대용량 조회 가속 캐시(`ABIN` v1, 매직 `ABIN\x01\x00`, v0.7.0): 검증 통과한 `atlas-data.json`의 무손실 4-섹션(`Header`, `Graph`, `Refs`, `Code`) LZ4 캐시. 사용자 캐시 폴더(`$XDG_CACHE_HOME/repo-atlas/atlas-bin` / `%LOCALAPPDATA%\repo-atlas\atlas-bin`)에 원본 전체 SHA-256·길이·도구 버전·섹션 해시와 함께 보관되며, 원본이 바뀌면 자동 무효화됨. `repo-atlas validate`는 캐시를 거치지 않고 원본을 직접 검사함
 

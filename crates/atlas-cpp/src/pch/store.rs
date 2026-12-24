@@ -3,7 +3,9 @@
 //! the manifest `<salt16>-<group>-<lookup>.json` names it, with the digests of its inputs, and the
 //! PCH's main file `<salt16>-<group>-<lookup>.h[pp]` stays beside it, where the PCH reads it from.
 use super::{Built, Path, PathBuf, Pch, fs};
-use crate::cache::{Kind, create_tmp, file_hash, hex, is_hex, salt16, salted_kind, split_salt};
+use crate::cache::{
+    Kind, create_tmp, file_hash, hex, is_hex, is_tmp, salt16, salted_kind, split_salt,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -99,7 +101,7 @@ impl Store {
         match ext {
             "pch" if pch => Kind::Live,
             "json" | "h" | "hpp" if named => salted_kind(salt, obsolete),
-            _ if (pch || named) && ext.starts_with("tmp.") => Kind::Live,
+            _ if (pch || named) && is_tmp(ext) => Kind::Live,
             _ => Kind::Unknown,
         }
     }

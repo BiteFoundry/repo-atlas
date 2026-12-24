@@ -365,6 +365,9 @@ fn redundant_call_needs_a_returned_type() {
         "[[nodiscard]] bool cost(int x)",
         "auto cost(int x) -> int",
         "template <class T> T cost(T x)",
+        "template <class T = void> int cost(T x)",
+        "template <> int *C<void>::cost(int x)",
+        "std::function<void()> cost(int x)",
     ] {
         assert!(found("src/a.cpp", "cost", sig), "{sig}");
     }
@@ -374,6 +377,9 @@ fn redundant_call_needs_a_returned_type() {
         "virtual void S::cost(int x) const",
         "constexpr void cost(int x)",
         "API void cost(int x)",
+        "template<> void C<int*>::cost(int x)",
+        "template <> void ns::C<std::pair<int *, T *>>::cost(int x)",
+        "template <> void cost<int *>(int x)",
         "auto cost(int x) -> void",
         "auto cost(int x)",
         "explicit cost(int x)",
@@ -387,12 +393,15 @@ fn redundant_call_needs_a_returned_type() {
     for sig in [
         "fn cost(x: u32) -> u32",
         "pub fn cost<F: Fn(u32) -> u32>(x: F) -> Result<(), E>",
+        "fn cost(x: u32) -> ( (), u32)",
     ] {
         assert!(found("src/a.rs", "cost", sig), "{sig}");
     }
     for sig in [
         "fn cost(x: u32)",
         "fn cost(x: u32) -> ()",
+        "fn cost(x: i32) -> ( )",
+        "fn cost(x: i32) -> (/* unit */)",
         "fn cost(x: u32) -> !",
         "fn cost(x: u32) -> Self",
         "fn cost(x: impl Fn(u32) -> u32)",
@@ -400,6 +409,45 @@ fn redundant_call_needs_a_returned_type() {
         assert!(!found("src/a.rs", "cost", sig), "{sig}");
     }
     assert!(!found("tools/a.py", "cost", "int cost(int x)"));
+}
+
+/// The lines of the edge's calls, and a scope written at a call, tell another function of the name
+/// apart.
+#[test]
+fn redundant_call_counts_only_the_calls_of_the_callee() {
+    let found = |lines: &[u32], body: &str| {
+        let code = format!("int caller(int x) {{\n{body}\nreturn 0; }}");
+        let mut cost = declared("int cost(int x)");
+        cost["name"] = json!("cost");
+        let functions = vec![
+            body_of("caller", &code),
+            func("app::cost", "src/a.cpp", cost),
+        ];
+        let mut edge = call("caller", "app::cost");
+        if !lines.is_empty() {
+            let sites: Vec<_> = lines.iter().map(|l| json!({"line": l})).collect();
+            edge["sites"] = json!(sites);
+        }
+        let items = only(&plain(functions, vec![edge]), SmellKind::RedundantCall);
+        items.first().map(|i| i.metrics["repeatedLines"].clone())
+    };
+    let other = "a = cost(x);\nb = other::cost(x);\nc = other::cost(x);";
+    assert_eq!(found(&[2], other), None);
+    assert_eq!(found(&[], other), None);
+    // on the line of a call of the callee, too
+    let one_line = "a = cost(x); b = other::cost(x); c = other::cost(x);";
+    assert_eq!(found(&[2], one_line), None);
+    // calls the edge does not list
+    let same = "a = cost(x);\nb = cost(x);\nc = cost(x);";
+    assert_eq!(found(&[2], same), None);
+    assert_eq!(found(&[2, 4], same), Some(json!([2, 4])));
+    assert_eq!(found(&[], same), Some(json!([2, 3, 4])));
+    let scoped = "a = app::cost(x);\nb = app::cost(x);\nc = ::app::cost(x);";
+    assert_eq!(found(&[2, 3], scoped), Some(json!([2, 3])));
+}
+
+fn body_of(id: &str, code: &str) -> Value {
+    body(id, "src/a.cpp", 1, code)
 }
 
 #[test]
