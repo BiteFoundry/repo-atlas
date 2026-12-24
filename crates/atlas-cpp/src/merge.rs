@@ -5,10 +5,11 @@ use crate::gather::{Gather, Kept, Witnesses, add_group, has_group, hash_of, or_b
 use crate::parse;
 use crate::parse::{At, Call, Def, ImplicitDtor, TemplateBinding};
 use atlas_model::fx::FxHashMap;
+use serde::{Deserialize, Serialize};
 
 /// The units of a function that showed one of its places: all of its units, or those whose bits
 /// (by unit index) are set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SeenUnits {
     All,
     Subset(Vec<u64>),
@@ -26,7 +27,7 @@ impl SeenUnits {
 
 /// The places of a function's calls outside, sorted, each once, with the units that show it. A list,
 /// as most functions have few: a map's smallest node has room for eleven.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OutsideAt(Vec<(At, SeenUnits)>);
 
 impl OutsideAt {
@@ -70,7 +71,7 @@ impl OutsideAt {
 }
 
 /// Distinct `sem_hash` values: the first, and the others, which few functions have (P0-4).
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct SemHashes {
     first: Option<String>,
     // every function has two of these: a pointer where a list takes three words
@@ -128,7 +129,7 @@ impl SemHashes {
 
 /// Sparse per-function documentation and symbol metadata, boxed on [`MergedDef`] because most
 /// functions leave most of these empty.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DefMeta {
     pub comment: Option<String>,
     pub qualifiers: Vec<String>,
@@ -149,7 +150,7 @@ impl DefMeta {
 
 /// The fields of [`Def`] kept after a function's calls, destructors, template bindings,
 /// references, overrides, external call places and semantic hash have moved onto [`Merged`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MergedDef {
     pub usr: String,
     pub kind: parse::FnKind,
@@ -228,6 +229,7 @@ impl From<Def> for MergedDef {
 }
 
 /// A function merged from the translation units that define it.
+#[derive(Serialize, Deserialize)]
 pub(super) struct Merged {
     pub(super) def: MergedDef,
     /// units (by index) that define it, in order
@@ -714,7 +716,7 @@ impl Fact for TemplateBinding {
 /// A field of a function whose value is its first clean unit's, else the first one a unit gives
 /// (`decl_site`, `access`; the clean unit's is in its definition): the first value of the units
 /// before that one, and after, so that runs of units merge to what one run gives (M3-D).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct FirstOf<T> {
     before: Option<T>,
     after: Option<T>,
@@ -769,7 +771,7 @@ impl<T> FirstOf<T> {
 }
 
 /// The [`FirstOf`] a function's `decl_site` and `access`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Firsts {
     decl_site: FirstOf<(String, u32, u32)>,
     access: FirstOf<String>,

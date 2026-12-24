@@ -6,12 +6,16 @@ mod store;
 mod system;
 
 use crate::parse::{ParseOpts, Scope, Unit, clang_args_with_tail, driver, is_c};
+use crate::worker::millis;
+use crate::{PchGroupStat, PchStats};
 use atlas_clang_ext::LoadedPpMode;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 use std::{borrow::Cow, fs, process::Command};
+use store::HitOutcome;
 pub(crate) use store::Store;
 use system::candidates;
 
@@ -19,6 +23,54 @@ pub(crate) struct GroupPch<'a> {
     pub(crate) units: Cow<'a, [Unit]>,
     dir: Option<PathBuf>,
     pchs: BTreeMap<usize, Arc<Pch>>,
+    log: Mutex<Log>,
+}
+
+/// The units a PCH was given to, parsed with it, parsed with one built on it, and parsed again
+/// without it as they failed or had an error.
+#[derive(Default)]
+pub(crate) struct PchUse {
+    served: AtomicUsize,
+    consumed: AtomicUsize,
+    chained: AtomicUsize,
+    retries_failed: AtomicUsize,
+    retries_speculative: AtomicUsize,
+    parent: Option<Arc<PchUse>>,
+}
+
+/// How a pass got its PCH, or why it has none.
+enum Outcome {
+    Hit,
+    Compiled,
+    /// not compiled for fewer than two active units
+    LowActive,
+    /// the reason's name in [`PchStats::fallback_reasons`], and what the compiler said
+    Failed(&'static str, String),
+}
+
+fn compile_failed(why: impl std::fmt::Display) -> Outcome {
+    Outcome::Failed("compile_failed", why.to_string())
+}
+
+/// One pass of a group: a PCH planned for `units` units, `needed` of them active.
+struct Pass {
+    id: String,
+    kind: &'static str,
+    units: usize,
+    needed: usize,
+    wall_ms: u64,
+    bytes: u64,
+    outcome: Outcome,
+    uses: Arc<PchUse>,
+}
+
+/// What [`build_with`] did, for [`GroupPch::stats`].
+#[derive(Default)]
+struct Log {
+    /// the groups of units of one command: all, those with an active unit, those of one unit
+    groups: [usize; 3],
+    passes: Vec<Pass>,
+    invalid: BTreeMap<&'static str, usize>,
 }
 
 impl Drop for GroupPch<'_> {
@@ -47,6 +99,93 @@ impl GroupPch<'_> {
     #[cfg(test)]
     pub(crate) fn loaded_pp_mode(&self, i: usize) -> LoadedPpMode {
         parse_opts(self.pch(i), false).loaded_pp
+    }
+    /// What the PCHs did for the `parsed` units of a parse that has ended; for none
+    /// (`--pch-warm`), what they are there for.
+    pub(crate) fn stats(&self, parsed: Option<usize>) -> PchStats {
+        let log = self.log.lock().unwrap();
+        let mut s = PchStats {
+            groups_total: log.groups[0],
+            groups_active: log.groups[1],
+            groups_singleton: log.groups[2],
+            manifests_invalidated: log.invalid.values().sum(),
+            ..PchStats::default()
+        };
+        let mut why: BTreeMap<&str, usize> = log.invalid.clone();
+        for p in &log.passes {
+            let of = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+            let kind = match p.kind {
+                "prefix" => &mut s.prefix,
+                "cluster" => &mut s.cluster,
+                "chained_cluster" => &mut s.chained_cluster,
+                _ => &mut s.system,
+            };
+            let (status, reason) = match &p.outcome {
+                Outcome::Hit => {
+                    kind.store_hits += 1;
+                    ("store_hit", None)
+                }
+                Outcome::Compiled => {
+                    kind.compiled += 1;
+                    ("compiled", None)
+                }
+                Outcome::LowActive => {
+                    kind.skipped_low_active += 1;
+                    *why.entry("low_active").or_default() += 1;
+                    continue;
+                }
+                Outcome::Failed(name, said) => {
+                    kind.compile_failed += 1;
+                    *why.entry(name).or_default() += 1;
+                    ("failed", Some(said.clone()))
+                }
+            };
+            kind.compile_wall_ms += p.wall_ms;
+            kind.total_bytes += p.bytes;
+            let consumed_tus = of(&p.uses.consumed) + of(&p.uses.chained);
+            let (failed, speculative) =
+                (of(&p.uses.retries_failed), of(&p.uses.retries_speculative));
+            let retries = failed + speculative;
+            s.retries_failed += failed;
+            s.retries_speculative += speculative;
+            if reason.is_some() {
+                s.groups_failed += 1;
+            } else {
+                s.groups_succeeded += 1;
+                let unused = parsed.is_some() && p.needed > 0 && consumed_tus == 0;
+                s.groups_unused += usize::from(unused);
+            }
+            s.units_with_pch += match parsed {
+                Some(_) => of(&p.uses.consumed),
+                None => of(&p.uses.served),
+            };
+            s.groups.push(PchGroupStat {
+                group_id: p.id.clone(),
+                kind: p.kind.into(),
+                unit_count: p.units,
+                consumed_tus,
+                build_wall_ms: p.wall_ms,
+                pch_bytes: p.bytes,
+                status: status.into(),
+                fallback_reason: reason,
+                inefficient: parsed.is_some()
+                    && p.wall_ms > 0
+                    && (consumed_tus <= 1 || retries > consumed_tus),
+            });
+        }
+        for (name, n) in [
+            ("consumer_failed", s.retries_failed),
+            ("consumer_errors", s.retries_speculative),
+        ] {
+            if n > 0 {
+                why.insert(name, n);
+            }
+        }
+        s.groups.sort_by(|a, b| a.group_id.cmp(&b.group_id));
+        s.fallback_reasons = why.into_iter().map(|(k, n)| (k.into(), n)).collect();
+        let units = parsed.unwrap_or(self.units.len());
+        s.units_without_pch = units.saturating_sub(s.units_with_pch);
+        s
     }
     fn directory(&mut self) -> Option<&Path> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -95,6 +234,7 @@ pub(crate) struct Pch {
     pub(crate) parent_generation_id: Option<[u8; 32]>,
     /// The store's manifest that names the PCH.
     pub(crate) manifest: Option<PathBuf>,
+    pub(crate) uses: Arc<PchUse>,
 }
 
 /// How a unit parses with `pch`: speculatively where the PCH asks; without IR with `skip_ir`.
@@ -114,10 +254,27 @@ pub(crate) fn retry(pch: Option<&Pch>, failed: bool, errors: usize) -> bool {
     pch.is_some_and(|p| failed || (p.retry_on_error && errors > 0))
 }
 
-/// After a parse with `pch` was dropped for one without: when it `failed` and that one did not,
-/// the PCH does not load, and the store forgets it so that the next build makes it again. The
-/// PCH itself stays for whoever reads it now.
+/// Counts a unit whose parse with `pch` is the one kept.
+pub(crate) fn consumed(pch: Option<&Pch>) {
+    if let Some(pch) = pch {
+        pch.uses.consumed.fetch_add(1, Ordering::Relaxed);
+        if let Some(parent) = &pch.uses.parent {
+            parent.chained.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// After a parse with `pch` was dropped for one without, which is counted: when it `failed` and
+/// that one did not, the PCH does not load, and the store forgets it so that the next build makes
+/// it again. The PCH itself stays for whoever reads it now.
 pub(crate) fn retried(pch: Option<&Pch>, failed: bool, failed_without: bool) {
+    if let Some(pch) = pch {
+        let retries = match failed {
+            true => &pch.uses.retries_failed,
+            false => &pch.uses.retries_speculative,
+        };
+        retries.fetch_add(1, Ordering::Relaxed);
+    }
     let manifest = pch.and_then(|p| p.manifest.as_ref());
     if let Some(manifest) = manifest.filter(|_| failed && !failed_without) {
         let _ = fs::remove_file(manifest);
@@ -557,7 +714,6 @@ pub(crate) struct BuildOpts<'a> {
     pub active: Option<&'a [bool]>,
     /// true only under explicit `--pch-warm`, where no consumer parse runs and singleton store
     /// probes can be skipped safely.
-    #[allow(dead_code)]
     pub warm_only: bool,
 }
 
@@ -599,6 +755,18 @@ impl Drop for Permit<'_> {
     }
 }
 
+/// [`build_with`] for a build that parses no unit after it (`--pch-warm`): what the PCHs are there
+/// for.
+#[allow(dead_code)] // `build.rs`'s `pch_warm` calls it once Wave 2 reports PCHs
+pub(crate) fn build_with_stats(
+    units: &[Unit],
+    scope: &Scope,
+    opts: &BuildOpts,
+    publish: &Publish,
+) -> PchStats {
+    build_with(units, scope, opts, publish).stats(None)
+}
+
 /// Builds PCHs for the groups of `units` with the same command and hands each unit to `publish`
 /// once: first those in no group; then a group's as soon as no PCH they wait for can take them.
 /// With a store, a unit alone in its group takes a stored PCH that fits it, and the PCHs built are
@@ -614,6 +782,13 @@ pub(crate) fn build_with<'a>(
         units: Cow::Borrowed(units),
         dir: None,
         pchs: BTreeMap::new(),
+        log: Mutex::default(),
+    };
+    let publish = &|lot: &[usize], pch: Option<Arc<Pch>>| {
+        if let Some(pch) = &pch {
+            pch.uses.served.fetch_add(lot.len(), Ordering::Relaxed);
+        }
+        publish(lot, pch);
     };
     let atlas_ext = crate::libclang::resolved_library_path()
         .and_then(|p| atlas_clang_ext::AtlasClangExt::open(&p))
@@ -638,11 +813,17 @@ pub(crate) fn build_with<'a>(
             groups.entry((c_mode, cwd, args)).or_default().push(i);
         }
     }
+    let any_active = |of: &[usize]| of.iter().any(|&i| is_active(opts.active, i));
+    result.log.get_mut().unwrap().groups = [
+        groups.len(),
+        groups.values().filter(|g| any_active(g)).count(),
+        groups.values().filter(|g| g.len() == 1).count(),
+    ];
     let mut groups: Vec<_> = groups
         .into_iter()
         // the store may hold a PCH for a unit alone
         .filter(|(_, indices)| indices.len() >= 2 || opts.store.is_some())
-        .filter(|(_, indices)| indices.iter().any(|&i| is_active(opts.active, i)))
+        .filter(|(_, indices)| any_active(indices))
         .collect();
     if !groups.is_empty() && result.directory().is_none() {
         groups.clear();
@@ -657,6 +838,7 @@ pub(crate) fn build_with<'a>(
     let Some(dir) = result.dir.as_deref() else {
         return result;
     };
+    let log = &result.log;
     let atlas_ext_ref = atlas_ext.as_deref();
     let permits = opts.permits;
     // the groups build at once, a run of them per job
@@ -678,6 +860,8 @@ pub(crate) fn build_with<'a>(
                         permits,
                         store: opts.store.map(|s| (s, s.group(*c_mode, cwd, args))),
                         active: opts.active,
+                        warm_only: opts.warm_only,
+                        log,
                     };
                     group.prepare_group(units, indices, publish);
                 }
@@ -800,6 +984,16 @@ impl Kind<'_> {
             (false, false) => 's',
         }
     }
+
+    /// The kind's name in [`PchStats`].
+    fn name(self) -> &'static str {
+        match (self.letter(), self.parent) {
+            ('p', _) => "prefix",
+            ('s', _) => "system",
+            (_, None) => "cluster",
+            (_, Some(_)) => "chained_cluster",
+        }
+    }
 }
 
 /// A PCH compiled: its path, the folder of its main file, its `-resource-dir` and its inputs.
@@ -824,9 +1018,49 @@ struct Group<'a> {
     /// the store, and the key of the group's command in it
     store: Option<(&'a Store, String)>,
     active: Option<&'a [bool]>,
+    warm_only: bool,
+    log: &'a Mutex<Log>,
 }
 
 impl Group<'_> {
+    /// Notes how `pass` went, and gives its PCH.
+    fn logged(
+        &self,
+        mut pass: Pass,
+        kind: Kind,
+        got: Result<(Pch, Outcome), Outcome>,
+    ) -> Option<Pch> {
+        let pch = match got {
+            Ok((mut pch, how)) => {
+                pch.uses = Arc::new(PchUse {
+                    parent: kind.parent.map(|p| p.uses.clone()),
+                    ..PchUse::default()
+                });
+                pass.uses = pch.uses.clone();
+                pass.bytes = fs::metadata(&pch.path).map_or(0, |m| m.len());
+                pass.outcome = how;
+                Some(pch)
+            }
+            Err(why) => {
+                pass.outcome = why;
+                None
+            }
+        };
+        self.log.lock().unwrap().passes.push(pass);
+        pch
+    }
+
+    /// The PCH the store has, one that is there but no longer valid noted.
+    fn found(&self, found: HitOutcome) -> Option<store::Hit> {
+        if let Some(why) = found.invalid() {
+            *self.log.lock().unwrap().invalid.entry(why).or_default() += 1;
+        }
+        match found {
+            HitOutcome::Hit(hit) => Some(hit),
+            _ => None,
+        }
+    }
+
     /// A group's passes: leading prefixes, each the base of `--fast-pch` clusters chained on it,
     /// unless clusters alone cover more units; clusters over the units left, built at once; then
     /// common system headers. A unit goes to `publish` once, as soon as no PCH it waits for can
@@ -841,8 +1075,8 @@ impl Group<'_> {
             active: self.active,
         };
         if indices.len() < 2 {
-            let pch = self.stored_for(lot, indices[0]).map(Arc::new);
-            return publish(indices, pch);
+            let pch = (!self.warm_only).then(|| self.stored_for(lot, indices[0]));
+            return publish(indices, pch.flatten().map(Arc::new));
         }
         let cluster_ok = self.scope.fast_pch
             && (self.scope.no_ir || self.atlas_ext.is_none_or(|e| e.supports_pch_ir_fix()));
@@ -873,9 +1107,9 @@ impl Group<'_> {
                         parent: base.as_deref(),
                         ..CLUSTER
                     };
-                    let needed = lot.needed(&plan.matches);
+                    let of = (plan.matches.len(), lot.needed(&plan.matches));
                     let name = format!("c{idx}");
-                    let pch = self.build_pass(lot.first, &name, plan.text, kind, needed);
+                    let pch = self.build_pass(lot.first, &name, plan.text, kind, of);
                     // the units of a chained cluster that failed keep their base
                     lot.take(&plan.matches, pch.map(Arc::new).or(base));
                 });
@@ -903,8 +1137,8 @@ impl Group<'_> {
                 format!("p{pass}")
             };
             pass += 1;
-            let needed = lot.needed(&m.matches);
-            let Some(pch) = self.build_pass(lot.first, &name, m.text, PREFIX, needed) else {
+            let of = (m.matches.len(), lot.needed(&m.matches));
+            let Some(pch) = self.build_pass(lot.first, &name, m.text, PREFIX, of) else {
                 break;
             };
             let valid =
@@ -945,8 +1179,8 @@ impl Group<'_> {
                 .map(|h| format!("#include <{h}>\n"))
                 .collect();
             let name = format!("{tag}{pass}");
-            let needed = lot.needed(&matches);
-            let Some(pch) = self.build_pass(lot.first, &name, text, SYSTEM, needed) else {
+            let of = (matches.len(), lot.needed(&matches));
+            let Some(pch) = self.build_pass(lot.first, &name, text, SYSTEM, of) else {
                 break;
             };
             eligible.retain(|(i, _)| matches.binary_search(i).is_err());
@@ -975,11 +1209,14 @@ impl Group<'_> {
             _ => false,
         };
         // what it serves is not what this unit would get from a PCH of its own
-        self.stored(store.find(group, fits)?, true)
+        let hit = self.found(store.find(group, fits))?;
+        let kind = if hit.kind == 's' { SYSTEM } else { PREFIX };
+        let pass = Pass::new(format!("group_{i}_stored"), kind, (1, 1));
+        self.logged(pass, kind, self.stored(hit, true))
     }
 
     /// The stored PCH `hit` names; with `retry_on_error`, its units retry without it on an error.
-    fn stored(&self, hit: store::Hit, retry_on_error: bool) -> Option<Pch> {
+    fn stored(&self, hit: store::Hit, retry_on_error: bool) -> Result<(Pch, Outcome), Outcome> {
         let kind = Kind {
             allow_project: hit.kind != 's',
             retry_on_error,
@@ -989,20 +1226,31 @@ impl Group<'_> {
         pch.generation_id = Some(hit.generation);
         pch.parent_generation_id = hit.parent;
         pch.manifest = Some(hit.manifest);
-        Some(pch)
+        Ok((pch, Outcome::Hit))
     }
 
     /// The PCH of `text`: the store's when it keeps one whose inputs still have their content,
-    /// else compiled (on `kind.parent`) and kept there; with active units, only for `needed`
-    /// (those of its units that are) two or more.
+    /// else compiled (on `kind.parent`) and kept there; `of` says how many units it is for, and how
+    /// many of them are active: with active units, it is compiled only for two or more.
     fn build_pass(
         &self,
         first: usize,
-        pass: &str,
+        name: &str,
         text: String,
         kind: Kind,
-        needed: usize,
+        of: (usize, usize),
     ) -> Option<Pch> {
+        let mut pass = Pass::new(format!("group_{first}_{name}"), kind, of);
+        let got = self.make_pch(&mut pass, text, kind);
+        self.logged(pass, kind, got)
+    }
+
+    fn make_pch(
+        &self,
+        pass: &mut Pass,
+        text: String,
+        kind: Kind,
+    ) -> Result<(Pch, Outcome), Outcome> {
         let parent = kind.parent.map(|p| p.generation_id);
         // a PCH on one the store does not keep is not kept either
         let entry = (self.store.as_ref())
@@ -1010,29 +1258,34 @@ impl Group<'_> {
             .map(|(store, group)| {
                 store.entry(group, kind.letter(), text.clone(), parent.flatten())
             });
-        if let Some(hit) = entry.as_ref().and_then(store::Entry::load) {
+        if let Some(hit) = entry.as_ref().and_then(|e| self.found(e.load())) {
             return self.stored(hit, kind.retry_on_error);
         }
-        if self.active.is_some() && needed < 2 {
-            return None;
+        if self.active.is_some() && pass.needed < 2 {
+            return Err(Outcome::LowActive);
         }
         let _permit = self.permits.acquire();
+        let started = Instant::now();
         let (ext, lang) = if self.c_mode {
             ("h", "c-header")
         } else {
             ("hpp", "c++-header")
         };
-        let pch = self.dir.join(format!("group_{first}_{pass}.pch"));
+        let pch = self.dir.join(format!("{}.pch", pass.id));
         let hpp = match &entry {
-            Some(entry) => entry.header(ext)?,
+            Some(entry) => entry
+                .header(ext)
+                .ok_or_else(|| compile_failed("PCH 헤더 쓰기 실패"))?,
             None => {
                 let hpp = pch.with_extension(ext);
-                fs::write(&hpp, text).ok()?;
+                fs::write(&hpp, text).map_err(compile_failed)?;
                 hpp
             }
         };
         let extra = self.chain_args(kind.parent, entry.is_some());
-        let mut built = self.compile_built(lang, &hpp, &pch, &extra, kind)?;
+        let built = self.compile_built(lang, &hpp, &pch, &extra, kind);
+        pass.wall_ms = millis(started);
+        let mut built = built.map_err(compile_failed)?;
         if let Some(parent) = kind.parent {
             let all: BTreeSet<_> = parent
                 .deps
@@ -1051,7 +1304,7 @@ impl Group<'_> {
             );
             entry.save(&mut pch, shadows);
         }
-        Some(pch)
+        Ok((pch, Outcome::Compiled))
     }
 
     fn pch_build_cwd(&self) -> Cow<'_, Path> {
@@ -1070,7 +1323,7 @@ impl Group<'_> {
         pch: &Path,
         extra: &[String],
         kind: Kind,
-    ) -> Option<Built> {
+    ) -> Result<Built, String> {
         if has_relative_env_path(self.c_mode) && has_relative_path_arg(self.args) {
             // Driver invocation can keep `.current_dir(self.cwd)` for relative CLI args while
             // overriding env vars absolutized against the process working directory.
@@ -1102,7 +1355,7 @@ impl Group<'_> {
     }
 
     /// `hpp` compiled to `pch` by the driver with the group's command and `extra`; with
-    /// `allow_project` false, none when a project header is in it.
+    /// `allow_project` false, an error when a project header is in it.
     fn compile(
         &self,
         lang: &str,
@@ -1110,8 +1363,8 @@ impl Group<'_> {
         pch: &Path,
         extra: &[String],
         allow_project: bool,
-    ) -> Option<Built> {
-        let compiler = self.compiler?;
+    ) -> Result<Built, String> {
+        let compiler = self.compiler.ok_or("clang 드라이버 없음")?;
         let depfile = pch.with_extension("d");
         let env_overrides: Vec<(&str, String)> = std::env::current_dir()
             .ok()
@@ -1156,40 +1409,43 @@ impl Group<'_> {
             }
             other => other,
         };
-        let dir = hpp.parent()?;
+        let done = |out: std::io::Result<std::process::Output>| {
+            let out = out.map_err(|e| format!("{}: {e}", compiler.display()))?;
+            match out.status.success() {
+                true => Ok(out),
+                false => Err(said(&out)),
+            }
+        };
+        done(compiled)?;
+        let dir = hpp.parent().ok_or("PCH 폴더 없음")?;
         // -MP exposes project headers. The PCH input table includes nested system headers
         // skipped by libclang's per-TU inclusion walk.
-        if compiled.is_ok_and(|out| out.status.success())
-            && (allow_project
-                || fs::read_to_string(&depfile).is_ok_and(|d| !d.lines().any(|l| l.ends_with(':'))))
-            && let Ok(info) = Command::new(compiler)
-                .arg("-module-file-info")
-                .arg(pch)
-                .output()
-            && info.status.success()
+        if !(allow_project
+            || fs::read_to_string(&depfile).is_ok_and(|d| !d.lines().any(|l| l.ends_with(':'))))
         {
-            let info = String::from_utf8_lossy(&info.stdout);
-            let fields = info.lines().map(str::trim_start);
-            let resource = fields
-                .clone()
-                .find(|l| l.starts_with("Resource dir"))
-                .and_then(|l| l.split('\'').nth(1))
-                .map(str::to_owned);
-            let inputs = fields.filter_map(|l| l.strip_prefix("Input file: "));
-            let deps: Arc<[PathBuf]> = inputs
-                .map(|p| PathBuf::from(p.strip_suffix(" [System]").unwrap_or(p)))
-                .filter(|p| !p.starts_with(dir))
-                .collect();
-            let (path, dir) = (pch.to_path_buf(), dir.to_path_buf());
-            Some(Built {
-                path,
-                dir,
-                resource,
-                deps,
-            })
-        } else {
-            None
+            return Err("시스템 PCH에 프로젝트 헤더가 들어감".into());
         }
+        let mut info = Command::new(compiler);
+        let info = done(info.arg("-module-file-info").arg(pch).output())?;
+        let info = String::from_utf8_lossy(&info.stdout);
+        let fields = info.lines().map(str::trim_start);
+        let resource = fields
+            .clone()
+            .find(|l| l.starts_with("Resource dir"))
+            .and_then(|l| l.split('\'').nth(1))
+            .map(str::to_owned);
+        let inputs = fields.filter_map(|l| l.strip_prefix("Input file: "));
+        let deps: Arc<[PathBuf]> = inputs
+            .map(|p| PathBuf::from(p.strip_suffix(" [System]").unwrap_or(p)))
+            .filter(|p| !p.starts_with(dir))
+            .collect();
+        let (path, dir) = (pch.to_path_buf(), dir.to_path_buf());
+        Ok(Built {
+            path,
+            dir,
+            resource,
+            deps,
+        })
     }
 
     /// The arguments `libatlas_clang` compiles `hpp` to `pch` with: the group's command and
@@ -1230,14 +1486,12 @@ impl Group<'_> {
         pch: &Path,
         extra: &[String],
         kind: Kind,
-    ) -> Option<Built> {
+    ) -> Result<Built, String> {
         let args = self.pch_compile_args(lang, hpp, pch, extra);
-        let dir = hpp.parent()?;
+        let dir = hpp.parent().ok_or("PCH 폴더 없음")?;
         let build_cwd = self.pch_build_cwd();
-        let built = atlas
-            .build_pch(&args, &build_cwd, kind.allow_project, dir)
-            .ok()?;
-        Some(Built {
+        let built = atlas.build_pch(&args, &build_cwd, kind.allow_project, dir)?;
+        Ok(Built {
             path: pch.to_path_buf(),
             dir: dir.to_path_buf(),
             resource: built.resource,
@@ -1255,13 +1509,13 @@ impl Group<'_> {
         pch: &Path,
         extra: &[String],
         kind: Kind,
-    ) -> Option<Built> {
+    ) -> Result<Built, String> {
         let args = self.pch_compile_args(lang, hpp, pch, extra);
-        let dir = hpp.parent()?;
+        let dir = hpp.parent().ok_or("PCH 폴더 없음")?;
         let build_cwd = self.pch_build_cwd();
         let (resource, deps) =
             crate::worker::run_pch_build(start, &args, &build_cwd, kind.allow_project, dir)?;
-        Some(Built {
+        Ok(Built {
             path: pch.to_path_buf(),
             dir: dir.to_path_buf(),
             resource,
@@ -1269,7 +1523,7 @@ impl Group<'_> {
         })
     }
 
-    fn finish_pch(&self, built: Built, kind: Kind) -> Option<Pch> {
+    fn finish_pch(&self, built: Built, kind: Kind) -> Result<Pch, Outcome> {
         let Built {
             path,
             dir,
@@ -1284,7 +1538,8 @@ impl Group<'_> {
             resource.as_deref(),
             &deps,
         ) {
-            return None;
+            let why = "C 시스템 PCH가 MSVC intrinsic 헤더를 읽게 함";
+            return Err(Outcome::Failed("msvc_intrin_tax", why.into()));
         }
         let any_in_scope = deps.iter().any(|p| is_in_scope(p, self.scope));
         let has_excluded = any_in_scope
@@ -1299,7 +1554,7 @@ impl Group<'_> {
         } else {
             LoadedPpMode::Full
         };
-        Some(Pch {
+        Ok(Pch {
             resource,
             path,
             dir,
@@ -1312,9 +1567,32 @@ impl Group<'_> {
             generation_id: None,
             parent_generation_id: None,
             manifest: None,
+            uses: Arc::default(),
             deps,
         })
     }
+}
+
+impl Pass {
+    fn new(id: String, kind: Kind, (units, needed): (usize, usize)) -> Self {
+        Self {
+            id,
+            kind: kind.name(),
+            units,
+            needed,
+            wall_ms: 0,
+            bytes: 0,
+            outcome: Outcome::LowActive,
+            uses: Arc::default(),
+        }
+    }
+}
+
+/// The first error a compiler that failed wrote, else how it ended.
+fn said(out: &std::process::Output) -> String {
+    let log = String::from_utf8_lossy(&out.stderr);
+    let error = log.lines().find(|l| l.contains("error"));
+    error.map_or_else(|| out.status.to_string(), str::to_owned)
 }
 
 /// The templates the headers use are instantiated once, in the PCH, where the compiler can.
