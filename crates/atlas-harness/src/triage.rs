@@ -650,7 +650,7 @@ pub fn rsi_candidates_scoped(
 }
 
 /// Scores in the full graph with optional cross-run memory hints applied before the limit. With
-/// `parent`, a cluster has only functions and types that the parent has too.
+/// `parent`, whose ids the memory has, candidates have only functions and types of the parent too.
 #[allow(clippy::too_many_arguments)]
 pub fn rsi_candidates_scoped_with_memory(
     atlas: &Atlas,
@@ -670,8 +670,17 @@ pub fn rsi_candidates_scoped_with_memory(
     let view = base_view(atlas)?;
     let filter = ScopeFilter::of_view(&view, filter, || false)?.expect("no time budget");
     let excluded = excluder(queue, readonly);
+    let known = |f: &Function| parent.is_none_or(|p| p.has(&f.id));
+    let demoted = |id: &str, members: &[String]| {
+        target.is_none()
+            && memory.is_some_and(|m| match parent {
+                Some(p) => (p.candidate_id(id, members)).is_some_and(|id| m.is_demoted(&id)),
+                None => m.is_demoted(id),
+            })
+    };
     let eligible = |f: &Function| {
         !excluded(&f.file)
+            && known(f)
             && filter.function(f)
             && (target == Some(&f.id)
                 || (!skip_ids.contains(&f.id)
@@ -694,18 +703,19 @@ pub fn rsi_candidates_scoped_with_memory(
     let mut macros = Vec::new();
     if with_macros {
         if let Some(s) = sidecar {
-            let member = |f: &Function| parent.is_none_or(|p| p.has(&f.id));
             macros =
-                macro_plan::discover(atlas, &view, root, s, objective, &loops, &excluded, member);
+                macro_plan::discover(atlas, &view, root, s, objective, &loops, &excluded, known);
             macros.retain(|c| {
-                parent.is_none_or(|p| p.candidate(c.clone()).is_some())
+                parent.is_none_or(|p| p.candidate_id(&c.id, &c.members).is_some())
                     && resolve_candidate(atlas, c).is_some_and(|r| {
                         filter.candidate(&r)
                             && !exhausted.contains(&(r.id, r.fn_hash))
                             && !skip_ids.contains(&c.id)
                     })
             });
-            macros = macro_plan::select_with_memory(atlas, &view, macros, queue.limit, memory);
+            macros = macro_plan::select_with_memory(atlas, &view, macros, queue.limit, |c| {
+                demoted(&c.id, &c.members)
+            });
         }
         if scope == Scope::Macro {
             return Ok(macros);
@@ -813,9 +823,8 @@ pub fn rsi_candidates_scoped_with_memory(
             vec![vec![cpu_prof, mem_prof], vec![cpu_smells, mem_smells]]
         }
     };
-    let demoted = |id: &str| target.is_none() && memory.is_some_and(|m| m.is_demoted(id));
     let mut ranked: Vec<_> = in_turn(tiers, |(f, ..)| f.id.as_str()).collect();
-    ranked.sort_by_key(|(f, ..)| demoted(&f.id));
+    ranked.sort_by_cached_key(|(f, ..)| demoted(&f.id, &[]));
     let micro = (ranked.into_iter())
         .take(queue.limit)
         .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason));
@@ -838,7 +847,7 @@ pub fn rsi_candidates_scoped_with_memory(
     })
     .take(memory.map_or(queue.limit, |_| usize::MAX))
     .collect();
-    mixed.sort_by_key(|c| demoted(&c.id));
+    mixed.sort_by_cached_key(|c| demoted(&c.id, &c.members));
     mixed.truncate(queue.limit);
     Ok(mixed)
 }

@@ -1384,7 +1384,7 @@ impl RsiRound<'_> {
             fields.remove("memberFiles");
         }
         writeln!(self.log, "{row}")?;
-        self.learning.remember(std::slice::from_ref(&row))?;
+        self.learning.remember_new(std::slice::from_ref(&row))?;
         self.rows.push(row);
         Ok(())
     }

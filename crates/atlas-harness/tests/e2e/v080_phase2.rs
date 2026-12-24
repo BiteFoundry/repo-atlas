@@ -107,16 +107,49 @@ fn tests_may_write_into_the_build_folder() {
     p.env.clear();
     let v = summary(p.cmd("run", &["--test-only", "--resume"]));
     assert_eq!(v["verdict"], "pass");
-    let log = p.private().join("snapshots/s0/build/test.log");
-    let written = read(&log);
-    fs::write(&log, "changed").unwrap();
-    failure(
-        p.cmd("run", &["--benchmark-only", "--resume"]),
-        "build_dir_tree_sha256",
-    );
-    fs::write(&log, written).unwrap();
-    success(p.cmd("run", &["--benchmark-only", "--resume"]));
+    let build = p.private().join("snapshots/s0/build");
+    fs::write(build.join("test.log"), "changed").unwrap();
+    let app = read(build.join("app"));
+    fs::write(build.join("app"), "changed").unwrap();
+    let go_on = || p.cmd("run", &["--benchmark-only", "--resume"]);
+    failure(go_on(), "build_dir/app was");
+    fs::write(build.join("app"), app).unwrap();
+    success(go_on());
     assert_eq!(p.control("build").len(), 1);
+}
+
+#[test]
+fn tests_that_change_what_was_built_end_a_partial_s0() {
+    let overwrite = TEST.replace("]", ", \"{build_dir}/app\"]");
+    let delete = "\"exit\", \"6\"]\ntest_format = \"json\"";
+    for (test, fails, change) in [
+        (overwrite.as_str(), true, "now "),
+        (overwrite.as_str(), false, "now "),
+        (delete, true, "now absent"),
+    ] {
+        let mut p = Project::new();
+        let config = p.config.clone();
+        p.config = config.replace(TEST, test);
+        if test == delete {
+            if cfg!(windows) {
+                continue;
+            }
+            let line = p.config.lines().find(|l| l.starts_with("test = ")).unwrap();
+            let script = r#"test = ["sh", "-c", 'rm "$1"; exit 6', "sh", "{build_dir}/app"]"#;
+            p.config = p.config.replace(line, script);
+        }
+        assert_ne!(p.config, config);
+        if fails {
+            p.env.push(("TEST", "fail".into()));
+            failure(p.cmd("run", &["--test-only"]), "exit");
+            p.env.clear();
+        } else {
+            success(p.cmd("run", &["--test-only"]));
+        }
+        let out = p.cmd("run", &["--test-only", "--resume"]);
+        assert!(text(&out).contains(change), "{}", text(&out));
+        failure(out, "build_dir/app was");
+    }
 }
 
 #[test]
@@ -277,7 +310,18 @@ fn a_profile_ranks_the_functions_of_an_atlas_with_other_ids() {
     let cmd = p.tool("profile known {profile_out}");
     p.set("profile", &format!("cpu_cmd = [{cmd}]"));
     let args = ["--atlas", "other.json", "--atlas-mode", "candidates-only"];
-    success(p.cmd("run", &args));
+    // A seed is the root of the profile and the scope of the candidates, with an id of either atlas.
+    for id in ["core::hot1", "external::hot1"] {
+        for target in [&[][..], &["--target", "core::hot1"]] {
+            run(&p, &[&args[..], &["--seed", id], target].concat());
+            let ingest = p.control("ingest-profile").pop().unwrap();
+            assert!(ingest.contains("--root-if-stacks core::hot1"), "{ingest}");
+            let metrics = value(p.private().join("metrics-1.json"));
+            assert!(metrics["profile"]["core::hot1"].is_object(), "{metrics}");
+            assert_eq!(candidate(&p), "core::hot1");
+        }
+    }
+    run(&p, &args);
     let private = p.private();
     let metrics = value(private.join("metrics-1.json"));
     assert!(metrics["profile"]["core::hot1"].is_object(), "{metrics}");
@@ -292,6 +336,24 @@ fn a_profile_ranks_the_functions_of_an_atlas_with_other_ids() {
         "{picked}"
     );
     assert_eq!(chain(&p), json!(["s0", "s1"]));
+
+    // The clusters around hot0 and sum0 overlap. One that failed twice gives way to the other.
+    fs::write(p.dir.join("known"), "main;hot0 40\nmain;hot0;sum0 40\n").unwrap();
+    let cluster = |name: &str| format!("macro:chain:core::{name}");
+    let pick = |failed: Option<&str>, extra: &[&str]| {
+        let row = |round| {
+            json!({"run": "old", "round": round, "candidateId": failed.map(cluster), "attempt": 1,
+                "armId": "0", "reapply": false, "success": false, "lesson": "reject"})
+        };
+        let rows = failed.map_or(String::new(), |_| format!("{}\n{}\n", row(1), row(2)));
+        fs::write(p.dir.join("lessons.jsonl"), rows).unwrap();
+        let own = ["--scope", "macro", "--memory", "lessons.jsonl"];
+        run(&p, &[&args[..], &own, extra].concat());
+        candidate(&p)
+    };
+    assert_eq!(pick(None, &[]), cluster("hot0"));
+    assert_eq!(pick(Some("hot0"), &[]), cluster("sum0"));
+    assert_eq!(pick(Some("hot0"), &["--retry-memory"]), cluster("hot0"));
 }
 
 #[cfg(unix)]

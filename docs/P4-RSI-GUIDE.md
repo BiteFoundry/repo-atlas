@@ -303,7 +303,7 @@ allow_full_reindex = false
 index_cmd = ["/opt/site/index", "{source_root}", "{cdb_file}", "{atlas_out}", "{report_out}", "{snapshot_id}"]
 ```
 
-`--control-bin`에 npm의 `repo-atlas` 래퍼(JS, Windows의 `.cmd`·`.ps1`)를 주면 플랫폼 패키지의 네이티브 실행 파일을 찾아 고정한다. `LIBCLANG_PATH`가 없거나 비어 있으면 함께 설치된 libclang 패키지를 쓰고 그 경로를 `--resume`에서도 유지한다. 지정한 래퍼의 네이티브 패키지가 없으면 상태를 만들기 전에 실패한다. S0 초기화가 실패하면 실행 디렉터리의 쓰기 권한을 되돌리므로 `state_root`를 바로 지울 수 있다.
+`--control-bin`에 npm의 `repo-atlas` 래퍼(JS, Windows의 `.cmd`·`.ps1`)를 주면 플랫폼 패키지의 네이티브 실행 파일을 찾아 고정한다. `LIBCLANG_PATH`가 없거나 비어 있으면 함께 설치된 libclang 패키지를 쓰고 그 경로를 `--resume`에서도 유지한다. 지정한 래퍼의 네이티브 패키지가 없으면 상태를 만들기 전에 실패한다. 끝난 단계를 기록하기 전에 S0가 실패하면 실행 디렉터리의 쓰기 권한을 되돌리므로 `state_root`를 바로 지울 수 있다. S0를 나눠 실행해(§4) 끝난 단계가 있으면 `--resume`에 쓰도록 그 단계의 산출물을 읽기 전용으로 둔다. 이때는 쓰기 권한을 직접 되돌린 뒤 지운다.
 
 사내 등록 함수로 만든 커맨드를 `seed`나 `root`로 쓰려면 분석 루트의 `atlas.toml`에 `[[cpp.command_registrars]]`를 적는다. 규칙은 `docs/BUILD-GUIDE.md` 2.8에 있다.
 
@@ -405,7 +405,7 @@ comparator_version_cmd = ["/opt/tools/check", "--version"]
 
 `time_wall_clock`(초)은 필수다. `instructions`는 명령어 수, `memory_peak_resident`는 최대 RSS(바이트)다. memory와 pareto는 RSS가 필요하다. 모든 제공 수치는 유한한 양수여야 하며 빠진 선택 지표는 키를 생략한다. 기본 hyperfine 경로는 `--shell=none --runs 1 --metrics ... --export-json`을 사용하고 `results[0].measurements[0].time_wall_clock.value` 등 지표별 value를 읽는다. 이 형식을 지원하지 않는 환경에서는 측정기를 지정한다.
 
-S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정된다. instructions로 고정한 뒤에는 누락 시 기각한다. A/B 쌍은 개선율과 양측 Wilcoxon 부호순위 검정에 사용한다. train에서 목적에 맞는 개선이 하나 이상이고 p < 0.05여야 한다. `ab_pairs`는 6 이상을 권장한다. 점수는 train 개선율의 `weight` 가중 평균이다. holdout은 train을 모두 잰 뒤에 재고 점수에 넣지 않으며 회귀 한도를 검사한다. holdout의 이름과 수치는 운영자용 기록인 `log.jsonl`의 `holdouts`, 이를 옮긴 `report.json`과 `report.md`, `finalVerify`에만 남는다. 에이전트 프롬프트와 메모리에는 넣지 않으며 기각 사유도 `holdout_regression`이나 `holdout_failed`로만 적는다. instructions 기준이어도 wall 회귀를 함께 본다.
+S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정된다. instructions로 고정한 뒤에는 누락 시 기각한다. A/B 쌍은 개선율과 양측 Wilcoxon 부호순위 검정에 사용한다. train에서 목적에 맞는 개선이 하나 이상이고 p < 0.05여야 한다. `ab_pairs`는 6 이상을 권장한다. 점수는 train 개선율의 `weight` 가중 평균이다. holdout은 train을 모두 잰 뒤에 재고 점수에 넣지 않으며 회귀 한도를 검사한다. holdout의 이름과 수치는 운영자용 기록인 `log.jsonl`의 `holdouts`, 이를 옮긴 `report.json`과 `report.md`, `finalVerify`, 그리고 모든 워크로드의 S0 첫 측정값을 담는 `private/baseline-summary.json`과 `report.json`의 `baselineSummary`에만 남는다. 에이전트 프롬프트와 메모리에는 넣지 않으며 기각 사유도 `holdout_regression`이나 `holdout_failed`로만 적는다. instructions 기준이어도 wall 회귀를 함께 본다.
 
 ### 샌드박스
 
@@ -424,7 +424,7 @@ atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 --resume --
 
 첫 명령은 수집·CDB 생성·인덱싱·빌드·테스트·측정 후 `stopReason="baseline_only"`로 종료한다. `private/baseline-summary.json`과 `report.json`의 `baselineSummary`에 단계별 시간(ms), 테스트 통과·실패 수, 지표·첫 측정값·oracle 해시가 남는다. 개별 실패는 비교 기준에 포함한다. 빌드·테스트 실행기·측정 실패 시 중단되며 비공개 요약에서 `failedPhase`와 종료 코드·출력 끝부분을 담은 `failedDetail`(v0.6.0)을 확인한다. 두 번째 명령은 S0 설정과 입력을 그대로 유지한 채 1라운드부터 시작하고 누적 시간을 이어 간다. 한 번 기록된 에이전트, 모델과 대상은 재개할 때도 같아야 한다.
 
-S0를 나눠 실행하려면(v0.8.0, v2 전용) `--index-only`, `--build-only`, `--test-only`, `--benchmark-only` 중 하나를 주고 다음 단계를 `--resume`과 함께 실행한다. 앞의 셋은 요약 JSON을 표준 출력에 쓰고 결과를 내보내지 않는다. 공통 필드는 `run`, `stopReason`, `completedStages`, `durationsMs`, `elapsedSeconds`, `testExitCode`다. `testExitCode`는 테스트 명령의 실제 종료 코드이고 테스트 전에는 null이다. `--test-only`는 `verdict`(`pass` 또는 `fail`)와 `tests`(`total`, `pass`, 실패한 이름의 배열 `failing`)를 더한다. 진행 상황은 S0가 끝날 때까지 `private/s0-progress.json`에 남는다. 끝난 단계는 입력과 산출물의 해시를 확인한 뒤 건너뛰고, 달라졌으면 중단한다. `--benchmark-only`는 `--baseline-only`와 같은 지점에서 멈추며, 그 뒤 플래그 없는 `--resume`이 1라운드를 시작한다.
+S0를 나눠 실행하려면(v0.8.0, v2 전용) `--index-only`, `--build-only`, `--test-only`, `--benchmark-only` 중 하나를 주고 다음 단계를 `--resume`과 함께 실행한다. 앞의 셋은 요약 JSON을 표준 출력에 쓰고 결과를 내보내지 않는다. 공통 필드는 `run`, `stopReason`, `completedStages`, `durationsMs`, `elapsedSeconds`, `testExitCode`다. `testExitCode`는 테스트 명령의 실제 종료 코드이고 테스트 전에는 null이다. `--test-only`는 `verdict`(`pass` 또는 `fail`)와 `tests`(`total`, `pass`, 실패한 이름의 배열 `failing`)를 더한다. 진행 상황은 S0가 끝날 때까지 `private/s0-progress.json`에 남는다. 끝난 단계는 입력과 산출물의 해시를 확인한 뒤 건너뛰고, 달라졌으면 중단한다. 테스트가 빌드 폴더에 새 파일을 더하는 것은 괜찮지만 빌드가 만든 파일을 바꾸거나 지우면 중단한다. `--benchmark-only`는 `--baseline-only`와 같은 지점에서 멈추며, 그 뒤 플래그 없는 `--resume`이 1라운드를 시작한다.
 
 시도 결과는 `state_root/rsi-memory.jsonl`(v1은 `.atlas-harness/rsi-memory.jsonl`)에 쌓인다. 다음 실행은 이 기록의 교훈을 프롬프트에 넣고 두 라운드 이상 통과하지 못한 후보를 큐 뒤로 보낸다. `--memory <PATH>`로 원본 밖의 다른 파일을 쓰고, `--no-memory`는 읽지도 쓰지도 않으며, `--retry-memory`는 순서를 미루지 않는다. 실행을 시작할 때의 기록을 `memory-snapshot.json`에 고정하므로 재개할 때는 같은 옵션을 준다. holdout의 이름과 수치는 기록하지 않는다.
 
