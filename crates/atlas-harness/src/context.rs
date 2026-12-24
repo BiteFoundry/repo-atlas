@@ -1,14 +1,14 @@
 //! One candidate's context pack: what the agent needs to know about the function, as Markdown.
 
 use crate::triage::{
-    Candidate, brief_markdown, metric, resolve_candidate, resolve_macro_type_def,
-    unattributed_cpu_pct,
+    Candidate, brief_markdown, cpu_share, file_map_mark, metric, resolve_candidate,
+    resolve_macro_type_def, unattributed_cpu_pct,
 };
 use crate::{cpp, macro_plan};
 use anyhow::Context as _;
 use atlas_engine::{
-    Engine, ImpactOptions, ImpactResult, MetricsSidecar, StaticMetrics, TestMatch, View,
-    compute_static_metrics, extract_signature, impact, tests_for,
+    CoverageSidecar, Engine, ImpactOptions, ImpactResult, MetricsSidecar, StaticMetrics, TestMatch,
+    TestsForResult, View, compute_static_metrics, extract_signature, impact, tests_for,
 };
 use atlas_model::Atlas;
 use atlas_model::schema::Function;
@@ -75,19 +75,31 @@ impl Notes {
 
 pub struct Pack {
     pub text: String,
-    /// the tests that reach the function: what the selected-test gate runs
+    /// the tests that reach the function, without those only mapped to its file: what the
+    /// selected-test gate runs
     pub tests: Vec<TestMatch>,
 }
 
 struct Shift {
     prev: Option<f64>,
     curr: f64,
+    /// percent, when the bytes of both rounds are known
     alloc_change: Option<f64>,
+    /// whether the shares are of the memory at the peak
+    has_peak: bool,
 }
 
 impl Shift {
     fn delta(&self) -> f64 {
         self.curr - self.prev.unwrap_or_default()
+    }
+
+    /// The change that ranks it: of the share, else of the allocated bytes, 0 for none.
+    fn sort_key(&self) -> f64 {
+        match self.delta() {
+            0.0 => (self.alloc_change.filter(|p| p.abs() >= 1.0)).unwrap_or(0.0),
+            delta => delta,
+        }
     }
 }
 
@@ -107,17 +119,15 @@ impl<'a> ProfileDiff<'a> {
             .all(|s| s.profile_source.as_deref() != Some("dhat"))
         {
             diff.cpu = Self::compare(atlas, &prev.profile, &curr.profile, |a, b| {
-                (a.self_pct, b.self_pct, None)
+                (cpu_share(a), cpu_share(b), None, false)
             });
         }
         diff.memory = Self::compare(atlas, &prev.memory, &curr.memory, |a, b| {
-            let (old, new) = a
-                .peak_live_pct
-                .zip(b.peak_live_pct)
-                .unwrap_or((a.alloc_pct, b.alloc_pct));
+            let peaks = a.peak_live_pct.zip(b.peak_live_pct);
+            let (old, new) = peaks.unwrap_or((a.alloc_pct, b.alloc_pct));
             let bytes = (a.alloc_bytes > 0)
                 .then(|| (b.alloc_bytes as f64 / a.alloc_bytes as f64 - 1.0) * 100.0);
-            (old, new, bytes)
+            (old, new, bytes, peaks.is_some())
         });
         diff
     }
@@ -126,7 +136,7 @@ impl<'a> ProfileDiff<'a> {
         atlas: &'a Atlas,
         prev: &'a BTreeMap<String, T>,
         curr: &BTreeMap<String, T>,
-        shares: impl Fn(&T, &T) -> (f64, f64, Option<f64>),
+        shares: impl Fn(&T, &T) -> (f64, f64, Option<f64>, bool),
     ) -> Channel<'a> {
         let mut shifts = Channel::new();
         if prev.is_empty() || curr.is_empty() {
@@ -134,13 +144,15 @@ impl<'a> ProfileDiff<'a> {
         }
         let zero = T::default();
         let mut record = |id: &'a str, a: Option<&T>, b: Option<&T>| {
-            let (old, curr, alloc_change) = shares(a.unwrap_or(&zero), b.unwrap_or(&zero));
+            let (old, curr, alloc_change, has_peak) =
+                shares(a.unwrap_or(&zero), b.unwrap_or(&zero));
             shifts.insert(
                 id,
                 Shift {
                     prev: a.map(|_| old),
                     curr,
                     alloc_change,
+                    has_peak,
                 },
             );
         };
@@ -165,17 +177,26 @@ impl<'a> ProfileDiff<'a> {
     fn summary(&self, out: &mut String) -> std::fmt::Result {
         let mut heading = "\n## Profile shift since previous round (share deltas; a higher share can reflect other code getting faster)\n\n";
         for (label, channel) in [("CPU", &self.cpu), ("Memory", &self.memory)] {
-            let mut ranked: Vec<_> = channel.iter().filter(|(_, s)| s.delta() != 0.0).collect();
-            ranked.sort_by(|a, b| b.1.delta().abs().total_cmp(&a.1.delta().abs()));
+            let mut ranked: Vec<_> = channel
+                .iter()
+                .filter(|(_, s)| s.sort_key() != 0.0)
+                .collect();
+            ranked.sort_by(|a, b| b.1.sort_key().abs().total_cmp(&a.1.sort_key().abs()));
             let mut counts = [0; 2];
             let mut entries = Vec::new();
             for (id, s) in ranked {
                 let delta = s.delta();
-                let count = &mut counts[usize::from(delta > 0.0)];
+                let count = &mut counts[usize::from(s.sort_key() > 0.0)];
                 if *count == 3 {
                     continue;
                 }
                 *count += 1;
+                if delta == 0.0 {
+                    let of = if s.has_peak { "peak" } else { "alloc" };
+                    let (p, curr) = (s.sort_key(), s.curr);
+                    entries.push(format!("allocBytes {p:+.0}% `{id}` ({of} {curr:.1}%)"));
+                    continue;
+                }
                 let bytes = s
                     .alloc_change
                     .map_or(String::new(), |p| format!(", allocBytes {p:+.0}%"));
@@ -201,6 +222,13 @@ fn annotation(channel: &Channel<'_>, f: &Function) -> String {
         return format!(" (prev {prev:.1}%, {:+.1}pp)", s.delta());
     }
     String::new()
+}
+
+/// The share of the external leaves a function calls, when it is worth a mention.
+fn external(p: &atlas_engine::ProfileMetric) -> String {
+    p.external_self_pct
+        .filter(|&ext| ext >= 1.0)
+        .map_or(String::new(), |ext| format!(", external {ext:.1}%"))
 }
 
 fn block_average(m: &atlas_engine::MemoryMetric) -> String {
@@ -269,6 +297,30 @@ pub fn pack_with_memory(
     ledger_section: &str,
     memory_lessons: &[String],
 ) -> anyhow::Result<Option<Pack>> {
+    pack_with_memory_with_coverage(
+        atlas,
+        root,
+        cand,
+        sidecar,
+        prev_sidecar,
+        ledger_section,
+        memory_lessons,
+        None,
+    )
+}
+
+/// [`pack_with_memory`] with the tests a coverage sidecar has.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_with_memory_with_coverage(
+    atlas: &Atlas,
+    root: &Path,
+    cand: &Candidate,
+    sidecar: Option<&MetricsSidecar>,
+    prev_sidecar: Option<&MetricsSidecar>,
+    ledger_section: &str,
+    memory_lessons: &[String],
+    coverage: Option<&CoverageSidecar>,
+) -> anyhow::Result<Option<Pack>> {
     let diff = prev_sidecar
         .zip(sidecar)
         .map(|(prev, curr)| ProfileDiff::compute(atlas, prev, curr))
@@ -282,6 +334,7 @@ pub fn pack_with_memory(
             ledger_section,
             &diff,
             memory_lessons,
+            coverage,
         );
     }
     let engine = Engine::new(atlas)?;
@@ -292,8 +345,8 @@ pub fn pack_with_memory(
         return Ok(None);
     };
     let m = compute_static_metrics(atlas, &view).by_id[id];
-    let imp = impact(atlas, &view, &[id], &ImpactOptions::default(), None);
-    let tests = tests_for(atlas, &view, &[id], None).tests;
+    let imp = impact(atlas, &view, &[id], &ImpactOptions::default(), coverage);
+    let tests = tests_for(atlas, &view, &[id], coverage);
     let ([caller_list, callee_list], near) = neighbours(&view, id)?;
     let mut ledger = String::new();
     if !ledger_section.is_empty() {
@@ -306,14 +359,7 @@ pub fn pack_with_memory(
         "## Callers\n\n{caller_list}\n## Callees\n\n{callee_list}"
     )?;
     writeln!(lists, "## Tests that reach it\n")?;
-    for t in &tests {
-        writeln!(
-            lists,
-            "- {} ({})",
-            t.name,
-            t.krate.as_deref().unwrap_or_default()
-        )?;
-    }
+    let tests = list_tests(&mut lists, tests)?;
     writeln!(lists)?;
     lists.push_str(&cpp::refs_section(atlas, id));
     let header = header(cand, f, m, &imp, sidecar, &view, &diff)?;
@@ -357,9 +403,25 @@ pub fn pack_macro(
         ledger_section,
         &ProfileDiff::default(),
         &[],
+        None,
     )
 }
 
+/// Lists the tests, or why there are none, and gives those that can be run for the function.
+fn list_tests(out: &mut String, found: TestsForResult) -> anyhow::Result<Vec<TestMatch>> {
+    if let Some(reason) = found.zero_tests_reason {
+        writeln!(out, "- 0 tests (reason: {})", reason.as_str())?;
+    }
+    for t in &found.tests {
+        let krate = t.krate.as_deref().unwrap_or_default();
+        writeln!(out, "- {} ({krate}){}", t.name, file_map_mark(t))?;
+    }
+    let mut tests = found.tests;
+    tests.retain(|t| !t.is_file_map());
+    Ok(tests)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn macro_with_diff(
     atlas: &Atlas,
     root: &Path,
@@ -368,6 +430,7 @@ fn macro_with_diff(
     ledger_section: &str,
     diff: &ProfileDiff<'_>,
     memory_lessons: &[String],
+    coverage: Option<&CoverageSidecar>,
 ) -> anyhow::Result<Option<Pack>> {
     let Some(cluster) = resolve_candidate(atlas, cand) else {
         return Ok(None);
@@ -375,15 +438,22 @@ fn macro_with_diff(
     let engine = Engine::new(atlas)?;
     let view = engine.view(0);
     let member_refs: Vec<_> = cluster.members.iter().map(String::as_str).collect();
-    let tests = tests_for(atlas, &view, &member_refs, None).tests;
+    let tests = tests_for(atlas, &view, &member_refs, coverage);
     let mut members = Vec::new();
     let (mut cpu, mut mem, mut u) = (0.0, 0.0, 0.0);
+    let (mut alloc_sum, mut peak_sum) = (0.0, None);
     for &id in &member_refs {
         let f = view.snapshot.functions[id];
         let (c, m) = sidecar.map_or((0.0, 0.0), |s| macro_plan::shares(s, f));
         cpu += c;
         mem += m;
         u += sidecar.map_or(0.0, |s| unattributed_cpu_pct(&view, s, f));
+        if let Some(m) = sidecar.and_then(|s| metric(&s.memory, f)) {
+            alloc_sum += m.alloc_pct;
+            if let Some(p) = m.peak_live_pct {
+                *peak_sum.get_or_insert(0.0) += p;
+            }
+        }
         members.push((f, c, m));
     }
     members.sort_by(|a, b| {
@@ -396,6 +466,9 @@ fn macro_with_diff(
         cluster.id, cluster.kind, cand.reason
     );
     write!(out, "- combined: CPU {cpu:.2}%, Memory {mem:.2}%")?;
+    if peak_sum.is_some_and(|peak| alloc_sum > peak + 1.0) {
+        write!(out, ", total alloc {alloc_sum:.2}%")?;
+    }
     if u >= 1.0 {
         write!(out, " (+{u:.1}% unexplained inclusive)")?;
     }
@@ -419,7 +492,21 @@ fn macro_with_diff(
         {
             write!(out, ", alloc {:.2}%", shift.curr)?;
         }
-        writeln!(out, "{}{avg}", annotation(&diff.memory, f))?;
+        write!(out, "{}{avg}", annotation(&diff.memory, f))?;
+        if let Some(m) = sidecar.and_then(|s| metric(&s.memory, f))
+            && m.peak_live_pct == Some(0.0)
+            && m.alloc_pct > 0.0
+        {
+            let (mb, b) = (m.alloc_bytes as f64 / 1_000_000.0, m.blocks.unwrap_or(0));
+            let pct = m.alloc_pct;
+            write!(out, ", churn alloc {pct:.2}% ({mb:.1} MB, blocks {b})")?;
+        }
+        if *c > 0.0
+            && let Some(p) = sidecar.and_then(|s| metric(&s.profile, f))
+        {
+            out.push_str(&external(p));
+        }
+        writeln!(out)?;
     }
     let head = out;
     let mut out = String::new();
@@ -471,14 +558,7 @@ fn macro_with_diff(
         }
     }
     writeln!(out, "\n## Tests that reach this cluster\n")?;
-    for t in &tests {
-        writeln!(
-            out,
-            "- {} ({})",
-            t.name,
-            t.krate.as_deref().unwrap_or_default()
-        )?;
-    }
+    let tests = list_tests(&mut out, tests)?;
     let mut ledger = String::new();
     if !ledger_section.is_empty() {
         if !ledger_section
@@ -579,7 +659,7 @@ fn header(
         let total = p
             .total_pct
             .map_or(String::new(), |t| format!(", total {t}%"));
-        write!(out, "- profile: self {}%{total}", p.self_pct)?;
+        write!(out, "- profile: self {}%{total}{}", p.self_pct, external(p))?;
         let unattr = unattributed_cpu_pct(view, s, f);
         if unattr >= 1.0 {
             write!(out, ", unexplained inclusive ~{unattr:.1}%")?;
@@ -760,6 +840,84 @@ mod tests {
         );
         curr.profile.clear();
         assert!(ProfileDiff::compute(&a, &prev, &curr).cpu.is_empty());
+    }
+
+    #[test]
+    fn a_change_of_allocated_bytes_shows_where_the_share_stays() {
+        let functions = [("a", 1, ""), ("b", 2, ""), ("c", 3, "")];
+        let a = atlas(&functions, &[], &[], &[]);
+        let side = |a: u32, b: u32, c: u32| {
+            MetricsSidecar::from_json(&format!(
+                r#"{{"schema":"repo-atlas-metrics/1","memory":{{
+                "a":{{"allocPct":9,"peakLivePct":0,"allocBytes":{a}}},
+                "b":{{"allocPct":5,"allocBytes":{b}}},"c":{{"allocPct":5,"allocBytes":{c}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let (prev, curr) = (side(200, 1000, 100), side(100, 1005, 150));
+        let mut out = String::new();
+        ProfileDiff::compute(&a, &prev, &curr)
+            .summary(&mut out)
+            .unwrap();
+        assert!(
+            out.ends_with(
+                "- Memory: allocBytes -50% `a` (peak 0.0%), allocBytes +50% `c` (alloc 5.0%)\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn packs_tell_churn_external_cpu_and_mapped_tests_apart() {
+        let root = temp("churn-pack");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "fn a() {}\nfn b() {}").unwrap();
+        let a = atlas(
+            &[("a", 1, "fn a() {}"), ("b", 2, "fn b() {}")],
+            &[("a", "b", 0)],
+            &[],
+            &[],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1",
+            "profile":{"a":{"selfPct":1,"externalSelfPct":20}},
+            "memory":{"a":{"peakLivePct":0,"allocPct":50,"allocBytes":12300000,"blocks":100},
+                      "b":{"peakLivePct":3,"allocPct":3}}}"#,
+        )
+        .unwrap();
+        let cov = CoverageSidecar::from_json(
+            r#"{"schema":"repo-atlas-coverage/1",
+            "tests":[{"id":"suite","mappedFiles":["src/lib.rs"]}]}"#,
+        )
+        .unwrap();
+        let micro = candidate("a");
+        let mut cluster = candidate("macro:chain:a");
+        cluster.members = vec!["a".into(), "b".into()];
+        let render = |c: &Candidate, cov: Option<&CoverageSidecar>| {
+            pack_with_memory_with_coverage(&a, &root, c, Some(&s), None, "", &[], cov)
+                .unwrap()
+                .unwrap()
+        };
+        for c in [&micro, &cluster] {
+            let p = render(c, Some(&cov));
+            assert!(p.text.contains("- suite () [file_map]\n"), "{}", p.text);
+            assert!(p.tests.is_empty());
+            let p = render(c, None);
+            assert!(p.text.contains("- 0 tests (reason: "), "{}", p.text);
+        }
+        let text = render(&micro, None).text;
+        assert!(
+            text.contains("- profile: self 1%, external 20.0%\n"),
+            "{text}"
+        );
+        let text = render(&cluster, None).text;
+        for want in [
+            "- combined: CPU 21.00%, Memory 3.00%, total alloc 53.00%\n",
+            ", churn alloc 50.00% (12.3 MB, blocks 100), external 20.0%\n",
+        ] {
+            assert!(text.contains(want), "{want} missing in {text}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
