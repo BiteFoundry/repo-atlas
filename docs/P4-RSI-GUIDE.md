@@ -429,8 +429,11 @@ holdout의 이름, 역할이나 수치는 다음 운영자용 파일에 남는�
 | `private/s0-progress.json` | 단계별 지문의 `workload_roles`, `comparator_validator_sha256.<이름>` |
 | `private/baseline/metrics.json`, `private/baseline/<이름>.out` | S0에서 고정한 지표, 정답 출력 |
 | `private/work-host/<slot>/attempt-<n>/row.json` | 통과한 시도의 측정값(`holdouts` 포함) |
+| `private/snapshots/s<N>/meta.json` | 승격한 시도의 기록 `record`(`holdouts` 포함) |
+| `private/snapshots/s0/reports/attempt-0/trial-<이름>-<순번>/` | S0 측정 한 번마다의 출력과 측정 파일 |
 | `work/<slot>/reports/attempt-<n>/trial-<이름>-<순번>/`, `private/final-verify/` | 측정 한 번마다의 출력과 측정 파일 |
 | v1의 `.atlas-harness/log.jsonl`, `runs/<ID>/workloads.json`, `runs/<ID>/baseline/`, `runs/<ID>/beam/batch.json` | 기록, 역할, 정답 출력, 통과한 시도의 측정값 |
+| v1의 `.atlas-harness/runs/<ID>/scratch/`, `runs/<ID>/beam/b<i>/scratch/` | 워크로드별 출력(`baseline-<이름>.out`, `oracle-<이름>.out`, `bench-<이름>.out`)과 마지막 측정 파일 `hf.json` |
 
 ### 샌드박스
 
@@ -451,7 +454,7 @@ atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 --resume --
 
 S0를 나눠 실행하려면(v0.8.0, v2 전용) `--index-only`, `--build-only`, `--test-only`, `--benchmark-only` 중 하나를 주고 다음 단계를 `--resume`과 함께 실행한다. 앞의 셋은 요약 JSON을 표준 출력에 쓰고 결과를 내보내지 않는다. 공통 필드는 `run`, `stopReason`, `completedStages`, `durationsMs`, `elapsedSeconds`, `testExitCode`다. `testExitCode`는 테스트 명령의 실제 종료 코드이고 테스트 전에는 null이다. `--test-only`는 `verdict`(`pass` 또는 `fail`)와 `tests`(`total`, `pass`, 실패한 이름의 배열 `failing`)를 더한다. 진행 상황은 S0가 끝날 때까지 `private/s0-progress.json`에 남는다. 끝난 단계는 입력과 산출물의 해시를 확인한 뒤 건너뛰고, 달라졌으면 중단한다. 테스트가 빌드 폴더에 새 파일을 더하는 것은 괜찮지만 빌드가 만든 파일을 바꾸거나 지우면 중단한다. `--benchmark-only`는 `--baseline-only`와 같은 지점에서 멈추며, 그 뒤 플래그 없는 `--resume`이 1라운드를 시작한다.
 
-시도 결과는 `state_root/rsi-memory.jsonl`(v1은 `.atlas-harness/rsi-memory.jsonl`)에 쌓인다. 다음 실행은 이 기록의 교훈을 프롬프트에 넣고 두 라운드 이상 통과하지 못한 후보를 큐 뒤로 보낸다. `--memory <PATH>`로 원본 밖의 다른 파일을 쓰고, `--no-memory`는 읽지도 쓰지도 않으며, `--retry-memory`는 순서를 미루지 않는다. 실행을 시작할 때의 기록을 `memory-snapshot.json`에 고정하므로 재개할 때는 같은 옵션을 준다. holdout의 이름과 수치는 기록하지 않는다.
+시도 결과는 `state_root/rsi-memory.jsonl`(v1은 `.atlas-harness/rsi-memory.jsonl`)에 쌓인다. 다음 실행은 이 기록의 교훈을 프롬프트에 넣고 두 라운드 이상 통과하지 못한 후보를 큐 뒤로 보낸다. `--memory <PATH>`로 원본 밖의 다른 파일을 쓰고(coverage 사이드카처럼 `schema`가 `repo-atlas`로 시작하는 파일은 거부한다), `--no-memory`는 읽지도 쓰지도 않으며, `--retry-memory`는 순서를 미루지 않는다. 실행을 시작할 때의 기록을 `memory-snapshot.json`에 고정하므로 재개할 때는 같은 옵션을 준다. holdout의 이름과 수치는 기록하지 않는다.
 
 후보를 따로 좁혀 볼 때는 `atlas-harness triage base.json --mode struct --include-prefix core/ --seed main --direction callees --depth 2`를 쓴다. 반복한 접두사와 `--files-from <PATH>`의 파일 목록을 합친 뒤 시드 탐색 결과와 교차한다. `-`는 표준 입력이며 빈 줄과 `#` 주석은 무시한다. 시드는 여러 개 지정할 수 있고 기본 방향은 `both`, 깊이는 1이다. `--time-budget <초>` 초과 시 `incomplete=true` 객체 하나를 출력하고 코드 1로 종료한다. `--brief`(v0.8.0)는 JSON의 후보마다 근거, 가설, 부수 효과, 관련 테스트를 담은 `brief`를 붙인다. `--format markdown`은 같은 내용을 Markdown으로 출력하며 `--brief`를 따로 줄 필요가 없다.
 
@@ -487,7 +490,7 @@ atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 \
 
 `run --progress-jsonl <PATH>`는 `atlas-harness-progress/1` 이벤트를 한 줄에 하나씩 쓴다. 첫 줄은 `schema`와 `runId`가 있는 `run_start`다. `round_start`/`round_end`, `attempt_start`/`attempt_stage`/`attempt_done`, `candidate_promote`, `final_verify_start`/`final_verify_done`, `run_end`는 v1과 v2가 함께 쓴다. S0 단계를 알리는 `s0_stage_start`/`s0_stage_done`은 v2만 쓴다.
 
-- 새 파일이어야 한다. `--resume`이면 `runId`가 같은 진행 파일에 이어 쓰고, 다른 실행의 파일이면 거부한다. 소스, 출력과 다른 입력 경로 안에는 둘 수 없다. v2는 `state_root` 전체, v1은 Git 저장소 전체와 `.atlas-harness`, 빌드 폴더 안도 거부하며 링크를 따라간 실제 위치로 판단한다.
+- 새 파일이어야 한다. `--resume`이면 `runId`가 같은 진행 파일에 이어 쓰고, 다른 실행의 파일이면 거부한다. 소스, 출력과 다른 입력 경로 안에는 둘 수 없다. v2는 `state_root` 전체, v1은 Git 저장소 전체와 `.atlas-harness`, 그리고 beam의 각 작업까지 포함한 빌드 결과의 위치(`--target-dir`, `build_dir`, `compile_commands`, 설정한 실행 파일)도 거부한다. 링크는 대상이 아직 없어도 따라가서 실제 위치로 판단한다.
 - 두 출력 모두 holdout의 이름, 수치, 오류를 쓰지 않는다. S0 측정 실패는 `baseline_measurement_failed`로만 적는다. 자세한 내용은 `private/`와 보고서에서 확인한다.
 
 에이전트의 stdout과 stderr는 승격, 기각, 비0 종료, 시간 초과와 무관하게 시도마다 `<run_dir>/reports/<slot>/attempt-<n>/agent.log`에 남는다. `<run_dir>`은 `state_root/runs/<id>`다. `log.jsonl`의 `commit`과 `reject` 행은 `agentLog`에 이 상대 경로를 적는다. 에이전트를 실행하기 전에 실패한 시도에는 없다.

@@ -1072,8 +1072,15 @@ impl std::fmt::Display for ConfigDiagnostic {
 }
 impl std::error::Error for ConfigDiagnostic {}
 
+/// The most links followed to a target that is still to be made, as Linux allows.
+const MAX_LINKS: u32 = 40;
+
 // Resolve existing ancestors too when the output directory has yet to be created.
 pub(crate) fn normalized(path: &Path) -> Result<PathBuf> {
+    resolve_links(path, MAX_LINKS)
+}
+
+fn resolve_links(path: &Path, links: u32) -> Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         if part == std::path::Component::ParentDir {
@@ -1085,7 +1092,14 @@ pub(crate) fn normalized(path: &Path) -> Result<PathBuf> {
             }
             match resolved.canonicalize() {
                 Ok(real) => resolved = real,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Writing to a link makes its missing target.
+                    if let Ok(target) = std::fs::read_link(&resolved) {
+                        ensure!(links > 0, "too many links: {}", path.display());
+                        resolved.pop();
+                        resolved = resolve_links(&resolved.join(target), links - 1)?;
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1912,6 +1926,29 @@ oracle = "file-equal"
             dir.join("custom")
         );
         fs::remove_dir_all(wt).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_target_is_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = temp("dangling").canonicalize().unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        symlink("hop", dir.join("sub/log")).unwrap();
+        symlink("../away/live", dir.join("sub/hop")).unwrap();
+        symlink(dir.join("away"), dir.join("folder")).unwrap();
+        let live = dir.join("away/live");
+        for path in ["sub/log", "sub/hop", "folder/live", "sub/../folder/live"] {
+            assert_eq!(normalized(&dir.join(path)).unwrap(), live, "{path}");
+        }
+        assert!(same_file(&dir.join("sub/log"), &live).unwrap());
+        // the same once there is one
+        fs::create_dir(dir.join("away")).unwrap();
+        fs::write(&live, "").unwrap();
+        assert_eq!(normalized(&dir.join("sub/log")).unwrap(), live);
+        symlink("ring", dir.join("ring")).unwrap();
+        assert!(normalized(&dir.join("ring")).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

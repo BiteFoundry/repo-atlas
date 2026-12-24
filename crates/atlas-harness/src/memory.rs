@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write as _};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 pub const MEMORY_FILE: &str = "rsi-memory.jsonl";
@@ -184,6 +184,27 @@ pub fn load(path: &Path) -> Result<Vec<MemoryEntry>> {
     Ok(parse(&text))
 }
 
+/// Refuses a file that a run only reads. Its own text tells, by whatever name or hard link it was
+/// opened. The file is left at its start.
+fn reject_sidecar(mut file: &File, path: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Head {
+        schema: String,
+    }
+    // the first value alone: a memory has one on each line, none with a schema
+    let head = serde_json::Deserializer::from_reader(BufReader::new(file))
+        .into_iter::<Head>()
+        .next();
+    if let Some(Ok(Head { schema })) = head {
+        ensure!(
+            !schema.starts_with("repo-atlas"),
+            "--memory {} is a {schema} sidecar, not a memory",
+            path.display()
+        );
+    }
+    Ok(file.rewind()?)
+}
+
 /// The memory for appending. The lock ends with the file handle, also when the process dies.
 fn open_locked(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent() {
@@ -196,6 +217,7 @@ fn open_locked(path: &Path) -> Result<File> {
         .open(path)
         .with_context(|| path.display().to_string())?;
     file.lock()?;
+    reject_sidecar(&file, path)?;
     Ok(file)
 }
 
@@ -327,7 +349,14 @@ pub fn check_coverage(memory: &Path, coverage: Option<&Path>) -> Result<()> {
             coverage.display()
         );
     }
-    Ok(())
+    match File::open(memory) {
+        Ok(file) if file.metadata()?.is_file() => {
+            file.lock_shared()?;
+            reject_sidecar(&file, memory)
+        }
+        // what else is wrong with it shows when it is read
+        _ => Ok(()),
+    }
 }
 
 /// Call before the baseline is collected: the memory must be no part of any v2 source. `sources` are
@@ -588,13 +617,20 @@ mod tests {
         fs::create_dir(dir.join("sub")).unwrap();
         let coverage = dir.join("cov.json");
         fs::write(&coverage, "{}").unwrap();
-        let mut same = vec![coverage.clone(), dir.join("sub/../cov.json")];
-        #[cfg(unix)]
-        {
-            fs::hard_link(&coverage, dir.join("hard")).unwrap();
-            std::os::unix::fs::symlink(&coverage, dir.join("link")).unwrap();
-            same.extend([dir.join("hard"), dir.join("link")]);
-        }
+        let same = [
+            coverage.clone(),
+            dir.join("sub/../cov.json"),
+            #[cfg(unix)]
+            {
+                fs::hard_link(&coverage, dir.join("hard")).unwrap();
+                dir.join("hard")
+            },
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&coverage, dir.join("link")).unwrap();
+                dir.join("link")
+            },
+        ];
         let mut cfg = ConfigV2::default();
         cfg.rsi.coverage = Some(coverage.clone());
         let source = dir.join("client");
@@ -608,6 +644,40 @@ mod tests {
         fs::write(&other, "{}").unwrap();
         check_coverage(&other, Some(&coverage)).unwrap();
         check_coverage(&coverage, None).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_hard_link_to_a_sidecar_is_no_memory() {
+        let dir = temp("memory-hard-link");
+        let (coverage, memory) = (dir.join("cov.json"), dir.join("m.jsonl"));
+        let mut cfg = ConfigV2::default();
+        cfg.rsi.coverage = Some(coverage.clone());
+        for text in [
+            r#"{"schema":"repo-atlas-coverage/1","symbols":[]}"#,
+            "{\n  \"symbols\": [],\n  \"schema\": \"repo-atlas-coverage/1\"\n}\n",
+            r#"{"schema":"repo-atlas-metrics/1"}"#,
+        ] {
+            fs::write(&coverage, text).unwrap();
+            fs::hard_link(&coverage, &memory).unwrap();
+            assert!(check_coverage(&memory, Some(&coverage)).is_err());
+            assert!(check_v2_path(&memory, &[&dir.join("client")], &cfg).is_err());
+            // the text alone tells
+            let new = [entry("r", 1, "a", false)];
+            for refused in [
+                check_coverage(&memory, None),
+                append(&memory, &new).map(drop),
+                append_new(&memory, &new),
+            ] {
+                let e = refused.unwrap_err().to_string();
+                assert!(e.contains("sidecar, not a memory"), "{e}");
+            }
+            assert_eq!(fs::read_to_string(&coverage).unwrap(), text);
+            fs::remove_file(&memory).unwrap();
+        }
+        append(&memory, &[entry("r", 1, "a", false)]).unwrap();
+        check_coverage(&memory, Some(&coverage)).unwrap();
+        assert_eq!(load(&memory).unwrap().len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
