@@ -458,8 +458,8 @@ fn a_wrong_shard_or_one_without_a_cache_is_refused() {
         .expect("refused");
     assert!(why.to_string().contains("--pch-warm"), "{why}");
     assert!(why.to_string().contains("--cache-dir"), "{why}");
-    // nothing was parsed for them
-    assert!(fs::read_dir(root.join("cache")).unwrap().next().is_none());
+    // nothing was parsed for them, and no folder made
+    assert!(!root.join("cache").exists());
     fs::remove_dir_all(root).unwrap();
 }
 

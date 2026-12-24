@@ -38,8 +38,11 @@ fn frame(data: &mut &[u8]) -> Vec<u8> {
 
 fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
     let mut variants = BTreeMap::new();
-    for bucket in fs::read_dir(cache.dir()).unwrap() {
-        for entry in fs::read_dir(bucket.unwrap().path()).unwrap() {
+    let paths = fs::read_dir(cache.dir())
+        .unwrap()
+        .map(|e| e.unwrap().path());
+    for bucket in paths.filter(|p| p.is_dir()) {
+        for entry in fs::read_dir(bucket).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
             let mut data = bytes.strip_prefix(b"AC28").unwrap();
             // the variants first, then the newest one's unit

@@ -77,6 +77,7 @@ use std::time::Instant;
 use targets::Targets;
 
 pub use build::{estimate_cpp, selected_compile_units};
+pub use cache::{EXTRACT_VERSION, PruneOptions, PruneReport, prune_cache};
 pub use cost::EstimateReport;
 pub use worker::worker_lines;
 

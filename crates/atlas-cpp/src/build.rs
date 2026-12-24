@@ -456,7 +456,7 @@ impl Inputs {
         report.skipped_units = self.skipped;
         report.skipped_unit_files = self.skipped_unit_files;
         report.jobs = jobs;
-        report.cache = Some(session.stats);
+        report.cache = Some(session.finish());
         report.pch = run.pch_stats;
         report.timings = timings;
         report.peak_rss_bytes = current_peak_rss_bytes();
@@ -581,7 +581,7 @@ impl Inputs {
             let parsed = (parsed.iter()).map(|(i, record)| (&self.units[*i], record.as_ref()));
             costs_of(&self.scope, parsed).write(path)?;
         }
-        report.cache = Some(session.stats);
+        report.cache = Some(session.finish());
         report.timings = timings;
         report.peak_rss_bytes = current_peak_rss_bytes();
         report.libclang_path = self.libclang.path;
@@ -975,7 +975,7 @@ impl Inputs {
             if let (Some(out), Some(path)) = (gathered.diagnostics.take(), extra.diagnostics_out) {
                 out.finish(path)?;
             }
-            let cache_stats = session.map(|s| s.stats);
+            let cache_stats = session.map(cache::Session::finish);
             drop(plain);
             phase(timings, "gather", t.elapsed());
             return Ok(Parsed {
@@ -1043,7 +1043,7 @@ impl Inputs {
         if let (Some(out), Some(path)) = (gathered.diagnostics.take(), extra.diagnostics_out) {
             out.finish(path)?;
         }
-        let cache_stats = session.map(|s| s.stats);
+        let cache_stats = session.map(cache::Session::finish);
         drop(plain);
         phase(timings, "parse", t.elapsed().saturating_sub(gather_time));
         phase(timings, "gather", gather_time);
@@ -1485,7 +1485,9 @@ mod tests {
     /// The entries of the cache, in order.
     fn entries(cache: &Path) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = (std::fs::read_dir(cache).unwrap())
-            .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+            .map(|d| d.unwrap().path())
+            .filter(|d| d.is_dir()) // not .cache-meta.json
+            .flat_map(|d| std::fs::read_dir(d).unwrap())
             .map(|f| f.unwrap().path())
             .collect();
         files.sort();
