@@ -913,6 +913,32 @@ fn each_configuration_is_sampled_the_largest_first() {
 #[test]
 fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
     const CHILD_ENV: &str = "ATLAS_IN_PROCESS_CWD_CHILD";
+    if let Ok(res_root) = std::env::var("ATLAS_IN_PROCESS_RES_ONLY_CHILD") {
+        let res_root = std::path::PathBuf::from(res_root);
+        let db = res_root.join("compile_commands.json");
+        let report = audit_with(&AuditOptions {
+            path: &db,
+            root: Some(res_root.parent().unwrap()),
+            path_map: &PathMap::default(),
+            semantic: Some(SemanticOptions {
+                scope: Scope {
+                    root: res_root.parent().unwrap().to_path_buf(),
+                    no_ir: true,
+                    ..Scope::default()
+                },
+                sample_by_config: 5,
+                max_samples: None,
+                jobs: 1,
+                worker: None,
+            }),
+        })
+        .expect("res-only audit");
+        let sem = report.semantic.expect("semantic");
+        assert_eq!(sem.error_units, 0, "{sem:?}");
+        assert_eq!(sem.failed_units, 0, "{sem:?}");
+        assert_eq!(sem.clean_units, 1, "{sem:?}");
+        return;
+    }
     if let Ok(root_str) = std::env::var(CHILD_ENV) {
         let root = std::path::PathBuf::from(root_str);
         let db = root.join("compile_commands.json");
@@ -965,12 +991,18 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
             .expect("libclang")
             .parse(&a38_unit, &ir_scope);
         assert_eq!(tu_ir.error_count, 0, "{:?}", tu_ir.errors);
-        if let Some(err) = &tu_ir.ir_error {
-            assert!(
-                err.contains("clang++ driver missing"),
-                "A38: unexpected IR compile error: {err}"
-            );
-        }
+        assert!(
+            !tu_ir.ir_skipped
+                && ((tu_ir.ir.is_some() && tu_ir.ir_error.is_none())
+                    || tu_ir
+                        .ir_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("clang++ driver missing"))),
+            "A38: expected clean external IR emission or explicit missing-driver outcome, got skipped={} ir_some={} ir_error={:?}",
+            tu_ir.ir_skipped,
+            tu_ir.ir.is_some(),
+            tu_ir.ir_error
+        );
 
         // A30: probe_needs_resource_dir ignores CWD-poisoned `-Wp,-include,probe_poison.h`
         // containing `#include "vendor/stddef.h"`.
@@ -1014,7 +1046,7 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
             ),
             (
                 "sdk_cwd/include/a38_ir.cpp",
-                "#include \"local_pair.h\"\nstruct Base { virtual int v() const { return LOCAL_PAIR; } };\nstruct Der : Base { int v() const override { return GEN_PAIR + LOCAL_PAIR; } };\nint call_v(const Base* b) { return b->v(); }\n",
+                "#include \"local_pair.h\"\ntypedef int (*Fn)();\nstatic int target() { return GEN_PAIR + LOCAL_PAIR; }\nint call_fp(Fn fn) { return fn(); }\nint use_fp() { return call_fp(target); }\n",
             ),
             ("other_lang/lang_pref.h", "#error wrong_other_lang\n"),
             ("repo/sub/pp_c/lang_pref.h", "#define PP_C_WINS 31\n"),
@@ -1113,11 +1145,42 @@ fn in_process_forced_headers_preserve_precedence_with_relative_cpath() {
         ])
         .output()
         .expect("spawn child");
+    // Advisory: isolate A33 physical `-resource-dir` check in a second child with `CPATH=../other_lang`
+    // (NOT `CPATH=.` or `C_INCLUDE_PATH=.`) so ONLY `-resource-dir` can resolve `res_choice.h`.
+    let res_only_db = json!([
+        {"directory": &sub, "file": "j_res.c", "command": format!("cc -resource-dir {sdk_cwd_str} -idirafter fallback -Wp,-include,res_choice.h -c j_res.c")}
+    ]);
+    let res_dir = dir.join("res_only_check");
+    fs::create_dir_all(&res_dir).expect("mkdir");
+    fs::write(
+        res_dir.join("compile_commands.json"),
+        res_only_db.to_string(),
+    )
+    .expect("write");
+    let res_out = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .current_dir(&env_cwd)
+        .env("CPATH", "../other_lang")
+        .env_remove("C_INCLUDE_PATH")
+        .env_remove("CPLUS_INCLUDE_PATH")
+        .env("ATLAS_IN_PROCESS_RES_ONLY_CHILD", &res_dir)
+        .args([
+            "--exact",
+            "in_process_forced_headers_preserve_precedence_with_relative_cpath",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn res-only child");
     fs::remove_dir_all(&dir).expect("remove");
     assert!(
         out.status.success(),
         "stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        res_out.status.success(),
+        "res-only stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&res_out.stdout),
+        String::from_utf8_lossy(&res_out.stderr)
     );
 }

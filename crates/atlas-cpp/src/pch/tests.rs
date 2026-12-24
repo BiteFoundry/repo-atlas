@@ -1787,7 +1787,8 @@ fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem(
         scan_sh.contains(&root.join("fallback/cond_next.h")),
         "{scan_sh:?}"
     );
-    // A41: sysroot-relative `-I=/custom` and `-Wp,-I,=/custom` expand against effective frontend sysroot.
+    // A41: sysroot-relative `-I=/custom`, `-Wp,-I,=/custom`, forwarded `-Xclang -isysroot`, and
+    // rootless literal `-I=/custom`.
     let eq_args = [
         "--sysroot=sr",
         "-I=/custom1",
@@ -1801,16 +1802,194 @@ fn search_dirs_and_forced_shadows_include_resource_sysroot_and_internal_isystem(
         eq_dirs.all[..2],
         [root.join("sr/custom1"), root.join("sr/custom2")]
     );
-    // A43: persistent PCH group key distinguishes `-resource-dir` commands from legacy keys.
-    let store = store::Store::new(&root.join("cache"), "salt");
-    let plain_args: Vec<String> = ["-Ireal"].map(String::from).into();
-    let res_args: Vec<String> = ["-Ireal", "-resource-dir", "sdk"].map(String::from).into();
-    assert!(search_dirs(&res_args, &root, true).uses_v2_search());
-    assert!(!search_dirs(&plain_args, &root, true).uses_v2_search());
-    assert_ne!(
-        store.group(true, &root, &res_args),
-        store.group(true, &root, &plain_args)
+    let fwd_isys_eq = [
+        "-nostdinc",
+        "-Xclang",
+        "-isysroot",
+        "-Xclang",
+        "sr",
+        "-I=/custom1",
+    ]
+    .map(String::from);
+    assert_eq!(
+        search_dirs(&fwd_isys_eq, &root, true).all,
+        [root.join("sr/custom1")]
     );
+    let rootless_eq = ["-nostdinc", "-I=/custom1"].map(String::from);
+    assert_eq!(
+        search_dirs(&rootless_eq, &root, true).all,
+        [root.join("=/custom1")]
+    );
+    // A34 additional targets: wasm32-wasi, android24, aarch64 -m32, x86_64-gnux32 -m64, arm-none-eabi.
+    let wasi_dirs = search_dirs(
+        &["--target=wasm32-wasi", "--sysroot=sr"].map(String::from),
+        &root,
+        true,
+    );
+    assert!(
+        wasi_dirs
+            .all
+            .contains(&root.join("sr/local/include/wasm32-wasi"))
+    );
+    assert!(wasi_dirs.all.contains(&root.join("sr/local/include")));
+    let android_dirs = search_dirs(
+        &["--target=aarch64-linux-android24", "--sysroot=sr"].map(String::from),
+        &root,
+        true,
+    );
+    assert!(
+        android_dirs
+            .all
+            .contains(&root.join("sr/usr/include/aarch64-linux-android"))
+    );
+    let a64_m32 = search_dirs(
+        &["--target=aarch64-linux-gnu", "-m32", "--sysroot=sr"].map(String::from),
+        &root,
+        true,
+    );
+    assert!(
+        a64_m32
+            .all
+            .contains(&root.join("sr/usr/include/arm-linux-gnueabi"))
+    );
+    let x32_m64 = search_dirs(
+        &["--target=x86_64-linux-gnux32", "-m64", "--sysroot=sr"].map(String::from),
+        &root,
+        true,
+    );
+    assert!(
+        x32_m64
+            .all
+            .contains(&root.join("sr/usr/include/x86_64-linux-gnu"))
+    );
+    let bare_dirs = search_dirs(
+        &["--target=arm-none-eabi", "--sysroot=sr"].map(String::from),
+        &root,
+        true,
+    );
+    assert!(bare_dirs.all.contains(&root.join("sr/include")));
+    // A36: literal `<leaf.h>` with `-iquote early -Ireal` does NOT watch `early/leaf.h`, while
+    // computed `#include F` with `-iquote real -Iearly -Ireal` DOES watch `early/leaf.h`.
+    fs::create_dir_all(root.join("early")).unwrap();
+    fs::write(root.join("real/leaf.h"), "#define LEAF 1\n").unwrap();
+    fs::write(root.join("real/lit_angle.h"), "#include <leaf.h>\n").unwrap();
+    let lit_dirs = search_dirs(
+        &["-nostdinc", "-iquote", "early", "-Ireal"].map(String::from),
+        &root,
+        true,
+    );
+    assert!(
+        !lit_dirs
+            .shadows_scan(&root.join("real/lit_angle.h"), &scope)
+            .paths
+            .contains(&root.join("early/leaf.h"))
+    );
+    let comp_dirs = search_dirs(
+        &["-nostdinc", "-iquote", "real", "-Iearly", "-Ireal"].map(String::from),
+        &root,
+        true,
+    );
+    let comp_sh = comp_dirs.shadows_for_computed(
+        [root.join("real/leaf.h").as_path()],
+        &BTreeSet::new(),
+        &scope,
+    );
+    assert!(comp_sh.contains(&root.join("early/leaf.h")), "{comp_sh:?}");
+    // A39: `-I/usr/local/include -idirafter fallback` watches `/usr/local/include/choice.h`, and
+    // `-idirafter second -idirafter /usr/include` does NOT watch `second/stdc-predef.h`.
+    let loc_args = [
+        "--target=aarch64-linux-gnu",
+        "-I/usr/local/include",
+        "-idirafter",
+        "fallback",
+        "-Wp,-include,choice.h",
+    ]
+    .map(String::from);
+    let loc_dirs = search_dirs(&loc_args, &root, true);
+    assert!(
+        loc_dirs
+            .shadows_for_forced(&loc_args, std::slice::from_ref(&fallback_choice), &scope)
+            .contains(&PathBuf::from("/usr/local/include/choice.h"))
+    );
+    let dup_after_args = [
+        "--target=aarch64-linux-gnu",
+        "-idirafter",
+        "second",
+        "-idirafter",
+        "/usr/include",
+        "-Wp,-include,stdc-predef.h",
+    ]
+    .map(String::from);
+    let dup_after_dirs = search_dirs(&dup_after_args, &root, true);
+    assert_eq!(dup_after_dirs.all, [root.join("second")]);
+    assert!(
+        !dup_after_dirs
+            .shadows_for_forced(
+                &dup_after_args,
+                &[PathBuf::from("/usr/include/stdc-predef.h")],
+                &scope
+            )
+            .contains(&root.join("second/stdc-predef.h"))
+    );
+    // A40: nested `-Ibase -Ibase/sub -Iother` uses longest matching dir (`base/sub`) for `#include_next`.
+    fs::create_dir_all(root.join("base/sub")).unwrap();
+    fs::create_dir_all(root.join("other")).unwrap();
+    let nested_hdr = root.join("base/sub/nested_next.h");
+    fs::write(
+        &nested_hdr,
+        "#if __has_include_next(<nested_next.h>)\n#include_next <nested_next.h>\n#endif\n",
+    )
+    .unwrap();
+    let nested_dirs = search_dirs(
+        &["-nostdinc", "-Ibase", "-Ibase/sub", "-Iother"].map(String::from),
+        &root,
+        true,
+    );
+    assert!(
+        nested_dirs
+            .shadows_scan(&nested_hdr, &scope)
+            .paths
+            .contains(&root.join("other/nested_next.h"))
+    );
+    // A47: `#define TEXT "__has_include(<ghost.h>)"` must NOT generate a false shadow.
+    let str_hdr = root.join("real/str_macro.h");
+    fs::write(&str_hdr, "#define TEXT \"__has_include(<ghost.h>)\"\n").unwrap();
+    assert!(
+        a40_dirs
+            .shadows_scan(&str_hdr, &scope)
+            .paths
+            .iter()
+            .all(|p| p.file_name() != Some(std::ffi::OsStr::new("ghost.h")))
+    );
+    // A43 (Advisory): verify identical `-resource-dir` args produce a distinct PCH group digest vs
+    // the legacy v0.8.0 digest formula (without `search_shadow_v2`).
+    let store = store::Store::new(&root.join("cache"), "salt");
+    let res_args: Vec<String> = ["-Ireal", "-resource-dir", "sdk"].map(String::from).into();
+    let legacy_group_digest = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let mut put = |s: &str| {
+            h.update(s.as_bytes());
+            h.update([0u8]);
+        };
+        put("pch-cache/1\nsalt");
+        put("c");
+        put(&root.to_string_lossy());
+        for a in &res_args {
+            put(a);
+        }
+        for (name, value) in search_env(&res_args) {
+            put(&name);
+            put(&value);
+        }
+        let d = h.finalize();
+        d[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    assert!(search_dirs(&res_args, &root, true).uses_v2_search());
+    assert_ne!(store.group(true, &root, &res_args), legacy_group_digest);
     fs::remove_dir_all(&root).unwrap();
 }
 
