@@ -539,6 +539,10 @@ fn rsi_loop(
     let selected_file = state.join("workload-selection.json");
     let selected: BTreeSet<String> = a.workload.iter().cloned().collect();
     let coverage = a.queue.coverage_sidecar()?;
+    // C and C++ build in a folder of the run.
+    let cpp_target = |given: Option<PathBuf>| {
+        given.map_or_else(|| state.join("target"), |p| p.join(format!("run-{stamp}")))
+    };
     let open_progress = || {
         let Some(path) = &a.progress_jsonl else {
             return Ok(());
@@ -547,7 +551,6 @@ fn rsi_loop(
             &a.config,
             &a.control_bin,
             &a.atlas,
-            &a.target_dir,
             &a.queue.metrics,
             &a.queue.coverage,
         ];
@@ -555,8 +558,10 @@ fn rsi_loop(
         let mut forbidden = vec![
             repo.clone(),
             root.clone(),
+            root.join(".gitignore"),
             log_file.clone(),
             root.join("runs"),
+            root.join("runs/latest-rsi"),
             wt.clone(),
             corpus.clone(),
             memory_file.clone(),
@@ -565,12 +570,28 @@ fn rsi_loop(
         let real = config::normalized(&repo)?;
         let top = real.ancestors().find(|d| d.join(".git").exists());
         forbidden.extend(top.map(Path::to_owned));
-        if let Some(dir) = &a.target_dir {
-            // The arms of an interrupted batch too, which may have been wider.
-            let saved = fs::read_dir(state.join("beam")).map_or(0, Iterator::count);
-            for i in 0..cfg.target.beam_width.max(saved) {
-                forbidden.push(beam::arm_target(&std::path::absolute(dir)?, i));
-            }
+        // The arms of an interrupted batch too, which may have been wider.
+        let saved = fs::read_dir(state.join("beam")).map_or(0, Iterator::count);
+        let arms = cfg.target.beam_width.max(saved);
+        let target = a.target_dir.as_deref().map(std::path::absolute);
+        let target = target.transpose()?;
+        forbidden.extend(target.clone());
+        // The language may not be known before there is a worktree.
+        for (cpp, target_dir) in [
+            (false, target.clone()),
+            (true, Some(cpp_target(target.clone()))),
+        ] {
+            let gate = Gate {
+                control_bin_dir: None,
+                submodules: &[],
+                wt: &wt,
+                run_state: &state,
+                state: &state,
+                target_dir,
+                args: &a,
+                cpp,
+            };
+            forbidden.extend(beam::build_outputs(&gate, &cfg.build, arms));
         }
         forbidden.extend(given.into_iter().flatten().cloned());
         let writer = ProgressWriter::open(path, &branch, a.resume, &forbidden)?;
@@ -705,9 +726,7 @@ fn rsi_loop(
     let submodules = submodule_paths(&wt)?;
     a.queue.exclude_prefix.extend_from_slice(&submodules);
     if cpp {
-        target_dir = Some(
-            target_dir.map_or_else(|| state.join("target"), |p| p.join(format!("run-{stamp}"))),
-        );
+        target_dir = Some(cpp_target(target_dir));
         if cfg.build.build_dir.is_none() {
             if !cmake
                 && cfg.build.compile_commands.is_none()

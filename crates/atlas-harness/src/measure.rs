@@ -494,9 +494,23 @@ pub fn parse_single_hyperfine(json: &str) -> Result<RunMetrics, String> {
 /// Set once hyperfine refuses the instructions metric, so later runs of this process skip it.
 static HYPERFINE_INSTRUCTIONS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether `text` has `word` by itself, not in a longer word, option or file name.
+fn has_word(text: &str, word: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || "_-/\\".contains(c);
+    text.match_indices(word).any(|(at, _)| {
+        let mut after = text[at + word.len()..].chars();
+        let goes_on = match after.next() {
+            Some('.') => after.next().is_some_and(part),
+            next => next.is_some_and(part),
+        };
+        !goes_on && !text[..at].ends_with(|c| part(c) || c == '.')
+    })
+}
+
 /// Whether hyperfine's stderr says that this host cannot count instructions.
 pub fn is_metric_unsupported_error(stderr: &str) -> bool {
-    let has = |text: &str, words: &[&str]| words.iter().any(|w| text.contains(w));
+    let has = |text: &str, parts: &[&str]| parts.iter().any(|w| text.contains(w));
+    let has_words = |text: &str, words: &[&str]| words.iter().any(|w| has_word(text, w));
     let text = stderr.to_lowercase();
     // The workload started, so its metrics were accepted.
     let ran = ["non-zero exit code", "terminated by signal", "timed out"];
@@ -516,14 +530,16 @@ pub fn is_metric_unsupported_error(stderr: &str) -> bool {
             "not available",
             "not allowed",
         ];
-        let counter = [
-            "metric",
-            "pmu",
-            "perf_event",
-            "perf event",
-            "hardware counter",
-            "count instructions",
+        let denied = [
+            "permission denied",
+            "not permitted",
+            "os error 1",
+            "os error 13",
+            "eperm",
+            "eacces",
         ];
+        let counter = ["pmu", "perf_event", "perf event", "hardware counter"];
+        let metric = ["metric", "metrics", "count instructions"];
         let perf = [
             "perf_event_paranoid",
             "perf_event_open",
@@ -531,10 +547,12 @@ pub fn is_metric_unsupported_error(stderr: &str) -> bool {
             "failed to open perf_event",
             "failed to open perf counter",
         ];
+        let instructions = has_word(line, "instructions");
         has(line, &perf)
+            || has_words(line, &denied) && (instructions || has(line, &counter))
             || has(line, &refused)
-                && (line.contains("--metrics")
-                    || line.contains("instructions") && has(line, &counter))
+                && (has_word(line, "--metrics")
+                    || instructions && (has(line, &counter) || has_words(line, &metric)))
     })
 }
 
@@ -1269,6 +1287,12 @@ fi
             "perf_event_open: Operation not permitted",
             "error: unexpected argument '--metrics' found",
             "Error: hardware counter for instructions is not available",
+            "cannot count instructions: Operation not permitted (os error 1)",
+            "Error: cannot count instructions\n\nCaused by:\n    Operation not permitted (os error 1)",
+            "hardware counter: EPERM",
+            "perf_event: EACCES",
+            "error: a value is required for '--metrics' but it is invalid",
+            "error: invalid --metrics=instructions",
         ] {
             assert!(is_metric_unsupported_error(stderr), "{stderr}");
         }
@@ -1283,6 +1307,10 @@ fi
             "decoding instructions timed out: permission",
             "error: invalid input file",
             "wrote 12 instructions",
+            "bench: invalid instructions in metrics.json",
+            "error: invalid --metrics-file path",
+            "cannot count instructions: Cannot allocate memory (os error 12)",
+            "cannot open instructions.txt: Permission denied (os error 13)",
         ] {
             assert!(!is_metric_unsupported_error(stderr), "{stderr}");
         }

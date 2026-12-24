@@ -154,7 +154,7 @@ pub(crate) fn lex_norm(path: &Path) -> PathBuf {
 }
 
 /// The build folder of an arm, next to that of the main worktree.
-pub(crate) fn arm_target(main: &Path, i: usize) -> PathBuf {
+fn arm_target(main: &Path, i: usize) -> PathBuf {
     PathBuf::from(format!("{}-beam-{i}", main.display()))
 }
 
@@ -170,6 +170,34 @@ fn arm<'a>(main: &'a Gate, wt: &'a Path, state: &'a Path, i: usize) -> Gate<'a> 
         control_bin_dir: main.control_bin_dir.clone(),
         ..*main
     }
+}
+
+/// Where builds write, in the main worktree and in those of the first `arms` arms.
+pub(crate) fn build_outputs(main: &Gate, build: &config::Build, arms: usize) -> Vec<PathBuf> {
+    let of = |g: &Gate| {
+        let profiled = |cpu| {
+            let target = g.target_dir.as_deref();
+            config::resolve_channel_profile_bin(g.wt, g.state, target, build, cpu)
+        };
+        let dir = g.resolved_build_dir();
+        let mut paths = vec![
+            // cmake writes this one, also when another is given
+            dir.join("compile_commands.json"),
+            dir,
+            g.resolved_compile_commands(),
+            g.release_bin(build),
+            profiled(true),
+            profiled(false),
+        ];
+        paths.extend(g.target_dir.clone());
+        paths
+    };
+    let mut paths = of(main);
+    for i in 0..arms {
+        let state = main.state.join(format!("beam/b{i}"));
+        paths.extend(of(&arm(main, &arm_wt(main, i), &state, i)));
+    }
+    paths
 }
 
 #[derive(Default, Serialize, Deserialize)]
