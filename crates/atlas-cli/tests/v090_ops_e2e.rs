@@ -1,0 +1,843 @@
+//! v0.9.0 through the binary: the read-only cache commands, `cdb audit --semantic`, the JSONL
+//! progress of a build and what it refuses to replace, and what `ingest-coverage` and
+//! `ingest-profile` make of a record up to the MCP answers. No compiler has to be on PATH.
+#[path = "support/workspace.rs"]
+mod workspace;
+
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use workspace::Workspace;
+
+const HEADER: &str = "int f(int);\n";
+
+/// The JSON a command writes to stdout.
+fn stdout_json(w: &Workspace, args: &[&str], code: i32) -> Value {
+    let (stdout, _) = run(w, args, code);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+}
+
+/// [`stdout_json`] where no tool and no libclang can be found.
+fn offline(w: &Workspace, args: &[&str], code: i32) -> Value {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
+    cmd.env("PATH", "").env("LIBCLANG_PATH", "absent");
+    let (stdout, _) = finish(w, cmd, args, code);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+}
+
+/// What a command writes to stdout and stderr.
+fn run(w: &Workspace, args: &[&str], code: i32) -> (String, String) {
+    let cmd = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
+    finish(w, cmd, args, code)
+}
+
+fn finish(w: &Workspace, mut cmd: Command, args: &[&str], code: i32) -> (String, String) {
+    let out = cmd.current_dir(&w.0).args(args).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let (stdout, stderr) = (text(out.stdout), text(out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{args:?}\n{stdout}\n{stderr}"
+    );
+    (stdout, stderr)
+}
+
+/// Every file and folder below the workspace with its bytes.
+fn tree(w: &Workspace) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let (mut found, mut left) = (BTreeMap::new(), vec![w.0.clone()]);
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                left.push(path.clone());
+                found.insert(path, None);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
+}
+
+/// A compilation database whose entries are (file, "arguments" or "command", its value).
+fn write_cdb(w: &Workspace, file: &str, entries: &[(&str, Value)]) {
+    let dir = w.0.join("repo");
+    let entries = entries.iter().map(|(file, how)| {
+        let key = if how.is_array() {
+            "arguments"
+        } else {
+            "command"
+        };
+        json!({"directory": dir, "file": file, key: how})
+    });
+    w.write(file, Value::from_iter(entries).to_string());
+}
+
+/// Two C units that share a header, and cdb.json for them.
+fn c_repo(name: &str) -> Workspace {
+    let w = Workspace::new(name);
+    w.write("repo/inc/h.h", HEADER);
+    w.write("repo/early/unused.h", "");
+    w.write("repo/a.c", "#include \"h.h\"\nint f(int x) { return x; }\n");
+    w.write(
+        "repo/b.c",
+        "#include \"h.h\"\nint main(void) { return f(2); }\n",
+    );
+    let args = |file: &str| json!(["cc", "-Iearly", "-Iinc", "-c", file]);
+    write_cdb(
+        &w,
+        "cdb.json",
+        &[("a.c", args("a.c")), ("b.c", args("b.c"))],
+    );
+    w
+}
+
+/// `build repo` of [`c_repo`] with `more` options.
+fn build_c<'a>(cdb: &'a str, more: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["build", "repo", "--lang", "cpp", "--no-git", "--no-cmake"];
+    args.extend(["--library", "--jobs", "1", "--compile-commands", cdb]);
+    args.extend(more);
+    args
+}
+
+/// The only `.r28` files of the cache, sorted.
+fn entries(w: &Workspace, cache: &str) -> Vec<PathBuf> {
+    let files = tree(w).into_keys();
+    files
+        .filter(|p| p.starts_with(w.0.join(cache)) && p.extension().is_some_and(|e| e == "r28"))
+        .collect()
+}
+
+#[test]
+fn cache_stats_counts_what_is_there_and_touches_nothing() {
+    let w = c_repo("v090-stats");
+    w.cli(
+        &build_c("cdb.json", &["--cache-dir", "cache", "--out", "o.json"]),
+        0,
+    );
+    assert!(w.0.join("cache/.cache-meta.json").is_file());
+    let files = entries(&w, "cache");
+    assert_eq!(files.len(), 2);
+    w.write(&format!("cache-pch/{}.pch", "ab".repeat(32)), "orphan");
+
+    let before = tree(&w);
+    let args = ["cache", "stats", "--cache-dir", "cache", "--format", "json"];
+    let s = offline(&w, &args, 0);
+    assert_eq!(s["exists"], true);
+    assert_eq!(s["meta"]["valid"], true);
+    let salt = s["meta"]["salt16"].as_str().unwrap();
+    let bytes: u64 = files.iter().map(|f| f.metadata().unwrap().len()).sum();
+    assert_eq!(s["entries"]["totalFiles"], 2);
+    assert_eq!(s["entries"]["totalBytes"], bytes);
+    assert_eq!(s["entries"]["corruptFiles"], 0);
+    assert_eq!(
+        s["entries"]["byKind"],
+        json!({"live": {"files": 2, "bytes": bytes}})
+    );
+    assert_eq!(s["entries"]["bySalt"][salt]["variants"], 2);
+    assert_eq!(s["pch"]["pchFiles"], 1);
+    assert_eq!(s["pch"]["orphanPchFiles"], 1);
+    assert_eq!(s["pch"]["orphanPchBytes"], 6);
+
+    let text = w.cli(&["cache", "stats", "--cache-dir", "cache"], 0);
+    assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+    for command in ["stats", "verify"] {
+        let args = ["cache", command, "--cache-dir", "none", "--format", "json"];
+        assert_eq!(offline(&w, &args, 0)["exists"], false);
+    }
+    assert_eq!(tree(&w), before);
+}
+
+#[test]
+fn cache_verify_fails_for_corrupt_entries_and_lost_pch_files() {
+    let w = c_repo("v090-verify");
+    w.cli(
+        &build_c("cdb.json", &["--cache-dir", "cache", "--out", "o.json"]),
+        0,
+    );
+    let verify = |code| {
+        let args = [
+            "cache",
+            "verify",
+            "--deep",
+            "--cache-dir",
+            "cache",
+            "--format",
+            "json",
+        ];
+        let before = tree(&w);
+        let report = offline(&w, &args, code);
+        assert_eq!(tree(&w), before);
+        assert_eq!(report["deep"], true);
+        report["corruptEntries"].clone()
+    };
+    assert_eq!(verify(0), json!([]));
+
+    // after the magic come the list and the payloads, each as [raw size][packed size][packed]
+    let entry = &entries(&w, "cache")[0];
+    let good = fs::read(entry).unwrap();
+    let list = u32::from_le_bytes(good[8..12].try_into().unwrap()) as usize;
+    let mut bad = good.clone();
+    bad[12 + list + 8..].fill(0xff);
+    fs::write(entry, &bad).unwrap();
+    let found = verify(1);
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    let name = entry.file_name().unwrap().to_str().unwrap();
+    assert!(
+        found[0]["path"].as_str().unwrap().ends_with(name),
+        "{found}"
+    );
+    let reason = found[0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("variant 0: "), "{reason}");
+    fs::write(entry, &good[..good.len() - 1]).unwrap();
+    assert_eq!(verify(1)[0]["reason"], "truncated");
+    fs::write(entry, &good).unwrap();
+
+    let args = ["cache", "stats", "--cache-dir", "cache", "--format", "json"];
+    let stats = stdout_json(&w, &args, 0);
+    let salt = stats["meta"]["salt16"].as_str().unwrap();
+    let generation = "cd".repeat(32);
+    let manifest = json!({"kind": "p", "text": "", "parent": null, "generation": generation,
+                          "resource": null, "deps": [], "shadow_paths": []});
+    let (key, group) = ("0".repeat(32), "1".repeat(32));
+    w.write(
+        &format!("cache-pch/{salt}-{key}-{group}.json"),
+        manifest.to_string(),
+    );
+    let found = verify(1);
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found[0]["reason"], format!("missingPch: {generation}.pch"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_verify_refuses_symbolic_links() {
+    use std::os::unix::fs::symlink;
+    let w = c_repo("v090-links");
+    w.cli(
+        &build_c("cdb.json", &["--cache-dir", "cache", "--out", "o.json"]),
+        0,
+    );
+    symlink("cache", w.0.join("linked")).unwrap();
+    w.cli(&["cache", "verify", "--deep", "--cache-dir", "linked"], 2);
+    let entry = entries(&w, "cache").remove(0);
+    fs::rename(&entry, w.0.join("moved")).unwrap();
+    symlink(w.0.join("moved"), &entry).unwrap();
+    w.cli(&["cache", "verify", "--deep", "--cache-dir", "cache"], 2);
+}
+
+#[test]
+fn cache_inspect_says_why_each_unit_misses() {
+    let w = c_repo("v090-inspect");
+    let inspect = |cdb: &str, cache: &str, more: &[&str]| {
+        let mut args = vec!["cache", "inspect", "repo", "--compile-commands", cdb];
+        args.extend(["--cache-dir", cache, "--format", "json"]);
+        args.extend(more);
+        let before = tree(&w);
+        let report = stdout_json(&w, &args, 0);
+        assert_eq!(tree(&w), before);
+        report
+    };
+    let r = inspect("cdb.json", "cache", &[]);
+    assert_eq!(r["exists"], false);
+    assert_eq!(r["missReasons"], json!({"noEntry": 2}));
+
+    w.cli(
+        &build_c("cdb.json", &["--cache-dir", "cache", "--out", "o.json"]),
+        0,
+    );
+    let r = inspect("cdb.json", "cache", &[]);
+    assert_eq!(
+        json!([r["totalUnits"], r["hits"], r["misses"], r["hitRatePct"]]),
+        json!([2, 2, 0, 100.0])
+    );
+    assert_eq!(r["missReasons"], json!({}));
+    assert!(r["cachedPayloadBytes"].as_u64().unwrap() > 0);
+    let overview = &r["cacheOverview"];
+    assert_eq!(overview["activeSalt16"].as_str().unwrap().len(), 16);
+    assert_eq!(overview["obsoleteSaltFiles"], 0);
+
+    w.write("repo/inc/h.h", "long f(int);\n");
+    let r = inspect("cdb.json", "cache", &[]);
+    assert_eq!(r["missReasons"], json!({"depModified": 2}));
+    let detail = r["missSamples"][0]["detail"].as_str().unwrap();
+    assert!(detail.ends_with("h.h"), "{detail}");
+    w.write("repo/inc/h.h", HEADER);
+
+    w.write("repo/early/h.h", HEADER);
+    let r = inspect("cdb.json", "cache", &[]);
+    assert_eq!(r["missReasons"], json!({"shadowed": 2}));
+    fs::remove_file(w.0.join("repo/early/h.h")).unwrap();
+
+    fs::remove_file(&entries(&w, "cache")[0]).unwrap();
+    let r = inspect("cdb.json", "cache", &[]);
+    assert_eq!(r["hits"], 1);
+    assert_eq!(r["missReasons"], json!({"noEntry": 1}));
+
+    w.write("repo/bad.c", "#include \"gone.h\"\nint g(void);\n");
+    write_cdb(&w, "bad.json", &[("bad.c", json!(["cc", "-c", "bad.c"]))]);
+    let more = [
+        "--cache-errors",
+        "--cache-dir",
+        "errors",
+        "--out",
+        "bad-o.json",
+    ];
+    w.cli(&build_c("bad.json", &more), 0);
+    let r = inspect("bad.json", "errors", &[]);
+    assert_eq!(r["missReasons"], json!({"errorCachedExcluded": 1}));
+    assert_eq!(
+        inspect("bad.json", "errors", &["--cache-errors"])["hits"],
+        1
+    );
+}
+
+#[test]
+fn cdb_audit_finds_traps_only_when_asked_and_only_where_they_are() {
+    let w = Workspace::new("v090-audit");
+    for file in [
+        "ws.c", "wscmd.c", "quote.c", "input.c", "std.c", "ok1.c", "ok2.c", "ok3.c", "ok4.c",
+    ] {
+        w.write(&format!("repo/{file}"), "int x;\n");
+    }
+    w.write("repo/std.cpp", "int x;\n");
+    w.write("repo/omp.c", "#include <omp.h>\n");
+    w.write("repo/res.c", "#include <stddef.h>\n");
+    let gcc = "repo/lib/gcc/x/13/include";
+    w.write(&format!("{gcc}/stddef.h"), "#error the header of gcc\n");
+    write_cdb(
+        &w,
+        "cdb.json",
+        &[
+            ("ws.c", json!(["gcc", "-DA B=1", "-c", "ws.c"])),
+            ("wscmd.c", json!("gcc -DMSG=hello world -c wscmd.c")),
+            ("quote.c", json!(["gcc", "-I\"inc\"", "-c", "quote.c"])),
+            ("input.c", json!("cc -c input.c missing.o")),
+            ("std.c", json!(["gcc", "-std=c++17", "-c", "std.c"])),
+            ("std.cpp", json!(["g++", "-std=c11", "-c", "std.cpp"])),
+            // without the folders of the host, one of which may have an omp.h
+            (
+                "omp.c",
+                json!(["gcc", "-nostdinc", "-fopenmp", "-c", "omp.c"]),
+            ),
+            (
+                "res.c",
+                json!(["gcc", "-isystem", w.0.join(gcc), "-c", "res.c"]),
+            ),
+            ("ok1.c", json!("cc -DMSG=\"a b\" -c ok1.c")),
+            ("ok2.c", json!(["cc", "-DMSG=\"a b\"", "-c", "ok2.c"])),
+            (
+                "ok3.c",
+                json!(["cc", "-x", "c++", "ok3.c", "-std=gnu++17", "-c"]),
+            ),
+            ("ok4.c", json!(["cc", "-fopenmp", "-c", "ok4.c"])),
+        ],
+    );
+    let plain = stdout_json(&w, &["cdb", "audit", "cdb.json", "--dir", "repo"], 0);
+    let keys: Vec<_> = plain.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        keys,
+        [
+            "totalEntries",
+            "uniqueFiles",
+            "duplicateFiles",
+            "duplicateSample",
+            "missingFiles",
+            "missingSample",
+            "outsideRepo",
+            "outsideSample",
+            "compilers",
+            "standards",
+        ]
+    );
+    assert_eq!(plain["totalEntries"], 12);
+
+    let mut args = vec!["cdb", "audit", "cdb.json", "--dir", "repo", "--semantic"];
+    args.extend(["--sample-by-config", "1", "--max-samples", "100"]);
+    args.extend(["--format", "json"]);
+    let mut full = stdout_json(&w, &args, 0);
+    let mut found = BTreeMap::new();
+    for issue in full["issues"].as_array().unwrap() {
+        let sample = issue["sample"].as_array().unwrap().iter();
+        let mut files: Vec<_> = sample
+            .map(|s| {
+                let file = Path::new(s["file"].as_str().unwrap());
+                file.file_name().unwrap().to_str().unwrap()
+            })
+            .collect();
+        files.sort();
+        files.dedup();
+        assert_eq!(issue["count"], files.len(), "{issue}");
+        found.insert(issue["class"].as_str().unwrap(), files);
+    }
+    let want = BTreeMap::from([
+        ("whitespace_macro", vec!["ws.c", "wscmd.c"]),
+        ("shell_quote", vec!["quote.c"]),
+        ("non_source_input", vec!["input.c"]),
+        ("lang_std_mismatch", vec!["std.c", "std.cpp"]),
+        ("resource_header_collision", vec!["res.c"]),
+        ("openmp_issue", vec!["omp.c"]),
+    ]);
+    assert_eq!(found, want, "{full}");
+    assert_eq!(full["semantic"]["units"], 12);
+    assert_eq!(
+        full["semantic"]["sampledUnits"],
+        full["semantic"]["configGroups"]
+    );
+    // the rest of the report is the plain one
+    let report = full.as_object_mut().unwrap();
+    report.remove("issues");
+    report.remove("semantic");
+    assert_eq!(full, plain);
+
+    let base = ["cdb", "audit", "cdb.json", "--sample-by-config"];
+    w.cli(&[&base[..], &["0", "--semantic"]].concat(), 2);
+    w.cli(&[&base[..], &["1"]].concat(), 2);
+}
+
+/// The events of a progress file, whose first is the `build_start` of `lang` and last is `done`.
+fn events(w: &Workspace, file: &str, lang: &str) -> Vec<Value> {
+    let text = fs::read_to_string(w.0.join(file)).unwrap();
+    assert!(text.ends_with('\n'));
+    let events: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect();
+    let first = &events[0];
+    assert_eq!(first["schema"], "repo-atlas-progress/1");
+    assert_eq!(first["event"], "build_start");
+    assert_eq!(first["lang"], lang);
+    assert_eq!(events.last().unwrap()["event"], "done", "{text}");
+    let mut elapsed = 0;
+    for e in &events {
+        assert!(e["ts"].is_u64(), "{e}");
+        let at = e["elapsedMs"].as_u64().unwrap();
+        assert!(at >= elapsed, "{text}");
+        elapsed = at;
+    }
+    assert_eq!(phases(&events, "phase_start"), phases(&events, "phase_end"));
+    events
+}
+
+/// The phases of the events named `event`, sorted.
+fn phases<'a>(events: &'a [Value], event: &str) -> Vec<&'a str> {
+    let named = events.iter().filter(|e| e["event"] == event);
+    let mut phases: Vec<_> = named.map(|e| e["phase"].as_str().unwrap()).collect();
+    phases.sort();
+    phases
+}
+
+/// Without the words that are times, such as `0.1s)`.
+fn without_times(text: &str) -> Vec<&str> {
+    let time = |w: &str| {
+        let w = w.trim_start_matches('(');
+        w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.')
+    };
+    text.split_whitespace().filter(|w| !time(w)).collect()
+}
+
+#[test]
+fn build_progress_of_c_is_a_log_beside_the_usual_output() {
+    let w = c_repo("v090-progress-c");
+    let base = ["--cache-dir", "cache", "--overwrite", "--out", "o.json"];
+    w.cli(&build_c("cdb.json", &base), 0);
+    let (out, err) = run(&w, &build_c("cdb.json", &base), 0);
+    let atlas = w.json("o.json");
+    let logged = [&base[..], &["--progress-jsonl", "p.jsonl"]].concat();
+    let (out_logged, err_logged) = run(&w, &build_c("cdb.json", &logged), 0);
+    assert_eq!(without_times(&out_logged), without_times(&out));
+    assert_eq!(without_times(&err_logged), without_times(&err));
+    assert_eq!(w.json("o.json")["base"], atlas["base"]);
+
+    let log = events(&w, "p.jsonl", "cpp");
+    for phase in ["parse", "assemble", "write"] {
+        assert!(phases(&log, "phase_end").contains(&phase), "{phase}");
+    }
+    let parsed = log.iter().rfind(|e| e["event"] == "parse_progress");
+    let parsed = parsed.unwrap();
+    assert_eq!(
+        json!([
+            parsed["done"],
+            parsed["total"],
+            parsed["hits"],
+            parsed["parsed"]
+        ]),
+        json!([2, 2, 2, 0])
+    );
+
+    // a shard writes no atlas
+    let args = [
+        "--cache-dir",
+        "cache",
+        "--shard",
+        "0/2",
+        "--progress-jsonl",
+        "s.jsonl",
+    ];
+    w.cli(&build_c("cdb.json", &args), 0);
+    let log = events(&w, "s.jsonl", "cpp");
+    let parsed = log.iter().rfind(|e| e["event"] == "parse_progress");
+    assert_eq!(parsed.unwrap()["total"], 1);
+    assert!(!phases(&log, "phase_end").contains(&"write"));
+
+    let args = ["--estimate", "--progress-jsonl", "e.jsonl"];
+    w.cli(&build_c("cdb.json", &args), 0);
+    let log = events(&w, "e.jsonl", "cpp");
+    assert_eq!(phases(&log, "phase_end"), ["estimate"]);
+}
+
+#[test]
+fn build_progress_of_python_has_its_phases() {
+    let w = Workspace::new("v090-progress-py");
+    w.write(
+        "repo/app.py",
+        "def main():\n    helper()\n\n\ndef helper():\n    pass\n\n\nif __name__ == \"__main__\":\n    main()\n",
+    );
+    let base = [
+        "build",
+        "repo",
+        "--lang",
+        "py",
+        "--overwrite",
+        "--out",
+        "o.json",
+    ];
+    let (_, err) = run(&w, &base, 0);
+    let logged = [&base[..], &["--progress-jsonl", "p.jsonl"]].concat();
+    let (_, err_logged) = run(&w, &logged, 0);
+    assert_eq!(without_times(&err_logged), without_times(&err));
+    let log = events(&w, "p.jsonl", "python");
+    assert_eq!(phases(&log, "phase_end"), ["extract", "write"]);
+}
+
+#[test]
+fn build_progress_replaces_only_a_progress_log() {
+    let w = c_repo("v090-protect");
+    w.write("repo/src/lib.rs", "pub fn a() {}\n");
+    w.write("repo/empty.rs", "");
+    w.write("repo/pkg/__init__.py", "");
+    w.write("ext/e.h", "int e(void);\n");
+    w.write(
+        "nested.jsonl",
+        "{\"a\":{\"schema\":\"repo-atlas-progress/1\"}}\n",
+    );
+    let include = format!("ext={}", w.0.join("ext").display());
+    let before = tree(&w);
+    let refused = |file: &str, more: &[&str]| {
+        let mut args = vec!["--out", "o.json", "--progress-jsonl", file];
+        args.extend(more);
+        let text = w.cli(&build_c("cdb.json", &args), 2);
+        assert!(text.contains(file), "{text}");
+        assert_eq!(tree(&w), before, "{file}");
+    };
+    for file in [
+        "repo/src/lib.rs",
+        "repo/empty.rs",
+        "repo/pkg/__init__.py",
+        "ext/e.h",
+        "nested.jsonl",
+    ] {
+        refused(file, &["--include-root", &include]);
+        refused(file, &["--include-root", &include, "--overwrite"]);
+    }
+    assert_eq!(fs::read(w.0.join("repo/empty.rs")).unwrap(), b"");
+
+    // the builds of the other languages refuse the same files
+    for (lang, file) in [("rust", "repo/src/lib.rs"), ("py", "repo/pkg/__init__.py")] {
+        let mut args = vec!["build", "repo", "--lang", lang, "--out", "o.json"];
+        args.extend(["--overwrite", "--progress-jsonl", file]);
+        let text = w.cli(&args, 2);
+        assert!(text.contains(file), "{lang}: {text}");
+        assert_eq!(tree(&w), before, "{lang}");
+    }
+
+    let old = "{\"schema\":\"repo-atlas-progress/1\",\"event\":\"build_start\"}\nold\n";
+    w.write("p.jsonl", old);
+    let args = ["--out", "o.json", "--progress-jsonl", "p.jsonl"];
+    w.cli(&build_c("cdb.json", &args), 2);
+    assert_eq!(fs::read_to_string(w.0.join("p.jsonl")).unwrap(), old);
+    w.cli(
+        &build_c("cdb.json", &[&args[..], &["--overwrite"]].concat()),
+        0,
+    );
+    events(&w, "p.jsonl", "cpp");
+}
+
+/// Functions of ten lines each, given as (name, file, first line). Their ids are `app::<name>`.
+fn atlas(functions: &[(&str, &str, u32)]) -> Value {
+    let hash = atlas_model::hash::body_hash("");
+    let root = format!("app::{}", functions[0].0);
+    let command = json!({"id": "app", "group": "bin", "verb": "RUN", "label": "app", "root": root});
+    let functions = functions.iter().map(|(name, file, line)| {
+        let last = name.rsplit("::").next().unwrap();
+        json!({"id": format!("app::{name}"), "crate": "app", "name": last, "file": file,
+               "line": line, "endLine": line + 9, "code": "", "hash": hash})
+    });
+    json!({"schema": atlas_model::SCHEMA, "repo": {"name": "t"},
+           "crates": [{"id": "app", "name": "app"}],
+           "base": {"commit": {"sha": "abc"}, "functions": Value::from_iter(functions),
+                    "edges": [], "commands": [command]}})
+}
+
+/// One function in each of four files, and a second in the first.
+fn write_four_files(w: &Workspace) {
+    let functions = [
+        ("a1", "src/a.cc", 1),
+        ("a2", "src/a.cc", 11),
+        ("b1", "src/b.cc", 1),
+        ("c1", "src/c.cc", 1),
+        ("d1", "src/d.cc", 1),
+    ];
+    w.write("atlas.json", atlas(&functions).to_string());
+}
+
+/// The sidecar `out` that `ingest-coverage` makes of `input`.
+fn ingest_coverage(w: &Workspace, input: &str, out: &str) -> Value {
+    let mut args = vec!["ingest-coverage", "atlas.json", "--input", input];
+    args.extend(["--strip-prefix", "/ci", "-o", out]);
+    w.cli(&args, 0);
+    let sidecar = w.json(out);
+    assert_eq!(sidecar["schema"], "repo-atlas-coverage/1");
+    let list = |key: &str| sidecar[key].as_array().cloned().unwrap_or_default();
+    let observed = list("observedFiles");
+    assert!(list("unmappedFiles").iter().all(|f| observed.contains(f)));
+    sidecar
+}
+
+/// The `zeroTestsReason` of each function by `repo-atlas mcp`, null where it has tests.
+fn reasons(w: &Workspace, coverage: Option<&str>, names: &[&str]) -> Vec<Value> {
+    mcp(w, coverage, names)
+        .iter()
+        .map(|(tests, impact)| {
+            assert_eq!(tests["zeroTestsReason"], impact["zeroTestsReason"]);
+            // omitted, not null, exactly when there are tests
+            for (answer, count) in [
+                (tests, &tests["counts"]["total"]),
+                (impact, &impact["counts"]["tests"]),
+            ] {
+                let given = answer.get("zeroTestsReason").is_some();
+                assert_eq!(given, *count == 0, "{answer}");
+            }
+            tests["zeroTestsReason"].clone()
+        })
+        .collect()
+}
+
+/// The answers of `atlas_tests_for` and `atlas_impact` for each function from one server.
+fn mcp(w: &Workspace, coverage: Option<&str>, names: &[&str]) -> Vec<(Value, Value)> {
+    let mut args = vec!["mcp", "atlas.json"];
+    args.extend(coverage.iter().flat_map(|c| ["--coverage", c]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut next = 0;
+    let mut request = |method: &str, params: Value| {
+        next += 1;
+        let frame = json!({"jsonrpc": "2.0", "id": next, "method": method, "params": params});
+        writeln!(stdin, "{frame}").unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert_eq!(answer["id"], next, "{answer}");
+        if method == "initialize" {
+            let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            writeln!(stdin, "{note}").unwrap();
+        }
+        answer["result"].clone()
+    };
+    request(
+        "initialize",
+        json!({"protocolVersion": "2025-03-26", "capabilities": {},
+               "clientInfo": {"name": "v090-ops", "version": "0"}}),
+    );
+    let mut tool = |name: &str, arguments: Value| -> Value {
+        let result = request("tools/call", json!({"name": name, "arguments": arguments}));
+        assert_ne!(result["isError"], true, "{result}");
+        let answer: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(answer["hasCoverageSidecar"], coverage.is_some(), "{answer}");
+        answer
+    };
+    let answers = names
+        .iter()
+        .map(|name| {
+            let target = format!("app::{name}");
+            (
+                tool("atlas_tests_for", json!({"target": target})),
+                tool("atlas_impact", json!({"target": target, "change": "body"})),
+            )
+        })
+        .collect();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    answers
+}
+
+/// The points of the `no_tests` factor, 0 without it.
+fn no_tests_points(impact: &Value) -> i64 {
+    let factors = impact["risk"]["factors"].as_array().unwrap();
+    let factor = factors.iter().find(|f| f["name"] == "no_tests");
+    factor.map_or(0, |f| f["points"].as_f64().unwrap() as i64)
+}
+
+#[test]
+fn lcov_separates_executed_from_measured_and_never_reached() {
+    let w = Workspace::new("v090-lcov");
+    write_four_files(&w);
+    // the second section counts no functions, only lines
+    w.write(
+        "cov.info",
+        "TN:suite\nSF:/ci/src/a.cc\nFN:1,a1\nFN:11,a2\nFNDA:3,a1\nFNDA:0,a2\nDA:2,3\nDA:12,0\nend_of_record\n\
+         SF:/ci/src/b.cc\nFN:1,b1\nDA:2,0\nend_of_record\n",
+    );
+    let s = ingest_coverage(&w, "cov.info", "cov.json");
+    assert_eq!(s["source"], "lcov");
+    assert_eq!(s["symbols"], json!(["app::a1"]));
+    assert_eq!(s["measuredZeroSymbols"], json!(["app::a2", "app::b1"]));
+    assert_eq!(s["observedFiles"], json!(["src/a.cc", "src/b.cc"]));
+    assert_eq!(s["tests"][0]["id"], "suite");
+    assert_eq!(s["tests"][0]["symbolIndices"], json!([0]));
+
+    let got = reasons(&w, Some("cov.json"), &["a1", "a2", "b1", "c1"]);
+    let want = json!([null, "measured_zero", "measured_zero", "out_of_scope"]);
+    assert_eq!(json!(got), want);
+
+    w.write("empty.info", "TN:suite\n");
+    let mut args = vec!["ingest-coverage", "atlas.json", "--format", "lcov"];
+    args.extend(["--input", "empty.info", "-o", "none.json"]);
+    w.cli(&args, 2);
+    assert!(!w.0.join("none.json").exists());
+}
+
+#[test]
+fn a_test_mapped_to_a_file_is_listed_but_lifts_no_risk() {
+    let w = Workspace::new("v090-filemap");
+    write_four_files(&w);
+    let tests = json!({"tests": [
+        {"id": "mapped", "files": ["/ci/src/a.cc"]},
+        {"id": "ran", "functions": [{"file": "/ci/src/b.cc", "function": "b1", "count": 1}]},
+    ]});
+    w.write("in.json", tests.to_string());
+    let s = ingest_coverage(&w, "in.json", "cov.json");
+    assert_eq!(s["symbols"], json!(["app::b1"]));
+    let mapped = s["tests"].as_array().unwrap().iter();
+    let mapped = mapped.clone().find(|t| t["id"] == "mapped").unwrap();
+    assert_eq!(mapped["mappedFiles"], json!(["src/a.cc"]));
+
+    let answers = mcp(&w, Some("cov.json"), &["a1", "b1", "c1"]);
+    let (tests, impact) = &answers[0];
+    assert_eq!(tests["tests"][0]["source"], "file_map");
+    assert_eq!(tests["counts"]["total"], 1);
+    assert_eq!(tests["counts"]["fileMap"], 1);
+    assert_eq!(no_tests_points(impact), 15, "{impact}");
+    let (tests, impact) = &answers[1];
+    assert_eq!(tests["tests"][0]["source"], "coverage");
+    assert_eq!(no_tests_points(impact), 0, "{impact}");
+    assert_eq!(no_tests_points(&answers[2].1), 15);
+    let got = reasons(&w, Some("cov.json"), &["a1", "b1"]);
+    assert_eq!(got, [Value::Null, Value::Null]);
+}
+
+#[test]
+fn a_file_whose_only_record_is_unmapped_is_observed() {
+    let w = Workspace::new("v090-unmapped");
+    write_four_files(&w);
+    let functions = json!({"functions": [
+        {"file": "/ci/src/a.cc", "function": "a1", "count": 1},
+        {"file": "/ci/src/b.cc", "function": "gone", "line": 90, "count": 1},
+    ]});
+    w.write("in.json", functions.to_string());
+    let s = ingest_coverage(&w, "in.json", "cov.json");
+    assert_eq!(s["observedFiles"], json!(["src/a.cc", "src/b.cc"]));
+    assert_eq!(s["unmappedFiles"], json!(["src/b.cc"]));
+    assert_eq!(s["stats"]["unmappedRecords"], 1);
+    let got = reasons(&w, Some("cov.json"), &["a1", "a2", "b1", "c1"]);
+    let want = json!([null, "no_coverage", "unmapped", "out_of_scope"]);
+    assert_eq!(json!(got), want);
+
+    // the same from two reports of a folder: llvm-cov without "files", and generic
+    let function = |name: &str, file: &str, line: u32| {
+        json!({"name": name, "count": 1, "filenames": [format!("/ci/{file}")],
+               "regions": [[line, 1, line + 1, 2, 1, 0, 0, 0]]})
+    };
+    let llvm = json!({"type": "llvm.coverage.json.export", "version": "2.0.1", "data": [{
+        "files": [],
+        "functions": [function("a1", "src/a.cc", 1), function("gone", "src/b.cc", 90)],
+    }]});
+    w.write("both/llvm.json", llvm.to_string());
+    let generic = json!({"tests": [
+        {"id": "g", "functions": [{"file": "src/c.cc", "function": "c1", "count": 1}]},
+    ]});
+    w.write("both/generic.json", generic.to_string());
+    let s = ingest_coverage(&w, "both", "both.json");
+    assert_eq!(
+        s["observedFiles"],
+        json!(["src/a.cc", "src/b.cc", "src/c.cc"])
+    );
+    assert_eq!(s["unmappedFiles"], json!(["src/b.cc"]));
+    assert_eq!(s["symbols"], json!(["app::a1", "app::c1"]));
+    let got = reasons(&w, Some("both.json"), &["a1", "a2", "b1", "c1", "d1"]);
+    let want = json!([null, "no_coverage", "unmapped", null, "out_of_scope"]);
+    assert_eq!(json!(got), want);
+}
+
+#[test]
+fn without_a_sidecar_the_reason_comes_from_the_atlas() {
+    let w = Workspace::new("v090-static");
+    write_four_files(&w);
+    assert_eq!(reasons(&w, None, &["a1"]), ["none"]);
+    let mut with_test = w.json("atlas.json");
+    with_test["tests"] = json!([{"name": "t", "crate": "app", "entry": ["app::a1"]}]);
+    w.write("atlas.json", with_test.to_string());
+    let got = reasons(&w, None, &["a1", "b1"]);
+    assert_eq!(json!(got), json!([null, "no_coverage"]));
+}
+
+#[test]
+fn the_share_of_an_external_leaf_goes_to_its_nearest_caller() {
+    let w = Workspace::new("v090-profile");
+    let functions = [
+        ("outer", "src/a.cc", 1),
+        ("inner", "src/a.cc", 11),
+        ("X::get", "src/b.cc", 1),
+        ("Y::get", "src/c.cc", 1),
+    ];
+    w.write("atlas.json", atlas(&functions).to_string());
+    w.write(
+        "in.folded",
+        "outer;inner;foreign 40\nouter;inner 10\nouter;inner;get 20\nouter 30\n",
+    );
+    let mut args = vec!["ingest-profile", "atlas.json", "--format", "folded"];
+    args.extend(["--input", "in.folded", "-o", "m.json"]);
+    w.cli(&args, 0);
+    let m = w.json("m.json");
+    assert_eq!(m["schema"], "repo-atlas-metrics/1");
+    let profile = m["profile"].as_object().unwrap();
+    assert_eq!(profile.len(), 2, "{m}");
+    let (outer, inner) = (&profile["app::outer"], &profile["app::inner"]);
+    assert_eq!(inner["selfPct"], 10.0);
+    assert_eq!(inner["externalSelfPct"], 40.0);
+    assert_eq!(inner["totalPct"], 70.0);
+    assert_eq!(outer["selfPct"], 30.0);
+    assert!(outer.get("externalSelfPct").is_none(), "{outer}");
+    assert_eq!(outer["totalPct"], 100.0);
+    // the 20 % of the ambiguous leaf belong to no function
+    assert_eq!(m["profileStats"]["ambiguousRecords"], 1);
+    let share = |p: &Value, key: &str| p[key].as_f64().unwrap_or_default();
+    let sum: f64 = profile
+        .values()
+        .map(|p| share(p, "selfPct") + share(p, "externalSelfPct"))
+        .sum();
+    assert!((sum - 80.0).abs() < 1e-9, "{sum}");
+}
