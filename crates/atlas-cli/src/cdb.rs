@@ -5,7 +5,10 @@ use crate::Failure;
 use crate::args::Format;
 use crate::output_guard::{self, StagedSet};
 use anyhow::{Context, anyhow};
-use atlas_cpp::cdb::{GenerateOptions, audit, compile_dir_marker, generate_from_str};
+use atlas_cpp::cdb::{
+    AuditOptions, AuditReport, GenerateOptions, SemanticOptions, audit_with, compile_dir_marker,
+    generate_from_str,
+};
 use atlas_cpp::parse::Scope;
 use atlas_cpp::vfs::{PathMap, parse_include_roots};
 use atlas_engine::View;
@@ -63,13 +66,32 @@ pub(crate) struct AuditArgs {
     /// 저장소 루트 폴더 (상대 경로·저장소 외 파일 집계용, 선택)
     #[arg(long)]
     pub(crate) dir: Option<PathBuf>,
-    /// 경로 접두사 치환 (`from=to`, 반복 가능)
-    #[arg(long = "path-map")]
-    pub(crate) path_map: Vec<String>,
+    #[command(flatten)]
+    pub(crate) paths: PathArgs,
+    /// 컴파일 명령의 문제(나뉜 -D, 남은 따옴표, 소스가 아닌 입력, 언어와 표준, 내장 헤더, OpenMP)를 찾고, 설정마다 번역 단위 몇 개를 파싱해 확인한다
+    #[arg(long)]
+    pub(crate) semantic: bool,
+    /// 컴파일 설정마다 파싱할 번역 단위 수
+    #[arg(long, value_name = "N", requires = "semantic", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) sample_by_config: u32,
+    /// 파싱할 번역 단위의 최대 수. 번역 단위가 많은 설정부터 돌아가며 고른다 (기본: 제한 없음)
+    #[arg(long, value_name = "N", requires = "semantic")]
+    pub(crate) max_samples: Option<usize>,
+    /// --semantic: 동시에 파싱할 프로세스 수 (기본은 코어 수, 16까지)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+    pub(crate) jobs: Option<u16>,
+    /// 설정 파일의 [cpp]를 쓴다. --semantic의 기본은 저장소 루트의 atlas.toml (있으면)
+    #[arg(long)]
+    pub(crate) config: Option<PathBuf>,
+    /// --semantic: clang에 넘길 -resource-dir
+    #[arg(long)]
+    pub(crate) clang_resource_dir: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = Format::Json)]
+    pub(crate) format: Format,
 }
 
 /// How a build turns the paths of the compile commands into atlas paths.
-#[derive(Args)]
+#[derive(Args, Debug)]
 pub(crate) struct PathArgs {
     /// 심볼릭 링크 처리: resolve(실제 경로) 또는 keep(적힌 경로)
     #[arg(long, value_parser = ["resolve", "keep"])]
@@ -160,10 +182,98 @@ pub(crate) fn compile_units(
 }
 
 fn run_audit(args: &AuditArgs) -> anyhow::Result<ExitCode> {
-    let path_map = PathMap::parse(&args.path_map)?;
-    let report = audit(&args.file, args.dir.as_deref(), &path_map)?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if args.semantic {
+        crate::rerun_with_found_libclang()?;
+    }
+    let beside = args.file.parent().filter(|p| !p.as_os_str().is_empty());
+    let root = args.dir.as_deref().or(beside).unwrap_or(Path::new("."));
+    let cpp = if args.semantic || args.config.is_some() {
+        crate::load_config(root, args.config.as_deref())?.cpp
+    } else {
+        None
+    };
+    let cpp = cpp.unwrap_or_default();
+    let path_map = PathMap::parse(&[&cpp.path_map[..], &args.paths.path_map].concat())?;
+    let worker;
+    let semantic = if args.semantic {
+        let symlinks = args.paths.symlinks.as_deref().or(cpp.symlinks.as_deref());
+        let keep = symlinks == Some("keep");
+        let include_roots = [&cpp.include_roots[..], &args.paths.include_root].concat();
+        let mut scope = Scope {
+            symlinks_keep: keep,
+            include_roots: parse_include_roots(&include_roots, keep)?,
+            clang_resource_dir: (args.clang_resource_dir.clone())
+                .or_else(|| cpp.clang_resource_dir.as_deref().map(PathBuf::from)),
+            force_cpp: cpp.force_cpp,
+            no_ir: true,
+            ..Scope::default()
+        };
+        scope.root = scope.normalize(root);
+        worker = crate::cpp_build::spawn_worker()?;
+        Some(SemanticOptions {
+            scope,
+            sample_by_config: args.sample_by_config as usize,
+            max_samples: args.max_samples,
+            jobs: args.jobs.map_or_else(
+                || std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
+                usize::from,
+            ),
+            worker: Some(&worker),
+        })
+    } else {
+        None
+    };
+    let report = audit_with(&AuditOptions {
+        path: &args.file,
+        root: args.dir.as_deref(),
+        path_map: &path_map,
+        semantic,
+    })?;
+    match args.format {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        Format::Text => println!("{}", audit_text(&report)),
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+fn audit_text(r: &AuditReport) -> String {
+    let counts = |of: &std::collections::BTreeMap<String, usize>| {
+        let each: Vec<_> = of.iter().map(|(name, n)| format!("{name} {n}")).collect();
+        each.join(", ")
+    };
+    let mut out = format!(
+        "항목 {}개, 파일 {}개 (중복 {}개, 없음 {}개, 저장소 밖 {}개)\n컴파일러: {}\n표준: {}",
+        r.total_entries,
+        r.unique_files,
+        r.duplicate_files,
+        r.missing_files,
+        r.outside_repo,
+        counts(&r.compilers),
+        counts(&r.standards),
+    );
+    if let Some(s) = &r.semantic {
+        out += &format!(
+            "\n설정 {}개에서 번역 단위 {}개를 파싱: 정상 {}개, 오류 {}개, 실패 {}개",
+            s.config_groups, s.sampled_units, s.clean_units, s.error_units, s.failed_units,
+        );
+    }
+    for i in &r.issues {
+        let class = json!(i.class);
+        out += &format!(
+            "\n{}: {}건{}",
+            class.as_str().unwrap_or_default(),
+            i.count,
+            if i.confirmed_by_semantic {
+                " (파싱으로 확인)"
+            } else {
+                ""
+            },
+        );
+        for s in &i.sample {
+            out += &format!("\n  {}: {}", s.file, s.detail);
+        }
+    }
+    out
 }
 
 /// The files of the functions that `name` reaches in at most `depth` calls.
@@ -408,4 +518,37 @@ fn generate(args: GenerateArgs) -> anyhow::Result<ExitCode> {
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: CdbCommand,
+    }
+
+    fn audit_args(more: &[&str]) -> Option<AuditArgs> {
+        let words = [&["cdb", "audit", "db.json"], more].concat();
+        match Cli::try_parse_from(words).ok()?.cmd {
+            CdbCommand::Audit(args) => Some(args),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn cdb_audit_samples_only_with_semantic() {
+        let plain = audit_args(&["--path-map", "/a=/b"]).expect("arguments");
+        assert_eq!(plain.paths.path_map, ["/a=/b"]);
+        assert!(!plain.semantic && matches!(plain.format, Format::Json));
+        assert_eq!(plain.sample_by_config, 1);
+        for flag in ["--sample-by-config", "--max-samples"] {
+            assert!(audit_args(&[flag, "2"]).is_none(), "{flag}");
+            assert!(audit_args(&["--semantic", flag, "2"]).is_some(), "{flag}");
+        }
+        assert!(audit_args(&["--semantic", "--sample-by-config", "0"]).is_none());
+    }
 }

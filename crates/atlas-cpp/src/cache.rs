@@ -608,39 +608,136 @@ struct Place {
     includes: Vec<PathBuf>,
 }
 
-/// The file of the entry at `path` after its list, which is read into `packed` as it is: with the
-/// list, its unpacked length and the file's length.
-fn open_list<'p>(path: &Path, packed: &'p mut Vec<u8>) -> Option<(File, &'p [u8], u32, u64)> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let mut head = [0u8; 12];
-    file.read_exact(&mut head).ok()?;
-    let (magic, frame) = head.split_at(4);
-    if magic != MAGIC {
-        return None;
+/// An entry's file after its list, the list as it is packed, its unpacked length and the file's
+/// length.
+type OpenList<'p> = (File, &'p [u8], u32, u64);
+
+/// The file of the entry at `path` after its list, which is read into `packed` as it is.
+fn open_list<'p>(path: &Path, packed: &'p mut Vec<u8>) -> Option<OpenList<'p>> {
+    open_list_result(path, packed).ok().flatten()
+}
+
+/// [`open_list`]: none when the file is no entry of this format, an error when it cannot be read.
+fn open_list_result<'p>(path: &Path, packed: &'p mut Vec<u8>) -> io::Result<Option<OpenList<'p>>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < 12 {
+        return Ok(None);
     }
-    let (raw_len, lz4_len) = lens(frame.try_into().ok()?);
-    if 12 + u64::from(lz4_len) > len {
-        return None;
+    let (mut magic, mut frame) = ([0u8; 4], [0u8; 8]);
+    file.read_exact(&mut magic)?;
+    file.read_exact(&mut frame)?;
+    let (raw_len, lz4_len) = lens(frame);
+    if magic != *MAGIC || 12 + u64::from(lz4_len) > len {
+        return Ok(None);
     }
     let packed = sized(packed, lz4_len as usize);
-    file.read_exact(packed).ok()?;
-    Some((file, packed, raw_len, len))
+    file.read_exact(packed)?;
+    Ok(Some((file, packed, raw_len, len)))
 }
 
 /// The entry at `path`, its list unpacked into `list`: none when it is missing, of another format
 /// or its list cannot be read.
 fn open_entry<'b>(path: &Path, packed: &mut Vec<u8>, list: &'b mut Vec<u8>) -> Option<Entry<'b>> {
+    open_entry_result(path, packed, list).ok().flatten()
+}
+
+/// [`open_entry`]: none when the entry is damaged, an error when it cannot be read.
+fn open_entry_result<'b>(
+    path: &Path,
+    packed: &mut Vec<u8>,
+    list: &'b mut Vec<u8>,
+) -> io::Result<Option<Entry<'b>>> {
     #[cfg(test)]
     tests::ENTRIES_OPENED.with(|n| n.set(n.get() + 1));
-    let (file, packed, raw_len, len) = open_list(path, packed)?;
-    let metas = postcard::from_bytes(unpack_read(raw_len, packed, list)?).ok()?;
-    Some(Entry {
+    let Some((file, packed, raw_len, len)) = open_list_result(path, packed)? else {
+        return Ok(None);
+    };
+    let metas = unpack_read(raw_len, packed, list).and_then(|l| postcard::from_bytes(l).ok());
+    Ok(metas.map(|metas| Entry {
         metas,
         file,
         at: 12 + packed.len() as u64,
         len,
-    })
+    }))
+}
+
+/// What an entry's list says of its results.
+#[derive(Debug, Default)]
+pub(crate) struct EntryStats {
+    /// the list cannot be read: nothing else is known
+    pub corrupt: bool,
+    pub variants: usize,
+    /// failed, with errors or without an `#include`
+    pub error_variants: usize,
+    pub raw_payload_bytes: u64,
+    pub compressed_payload_bytes: u64,
+}
+
+/// The [`EntryStats`] of the entry at `path`, from its first frame alone.
+pub(crate) fn entry_stats(path: &Path) -> Result<EntryStats, io::Error> {
+    let mut bufs = Bufs::default();
+    let entry = open_entry_result(path, &mut bufs.packed, &mut bufs.list)?;
+    let mut stats = EntryStats {
+        corrupt: entry.is_none(),
+        ..EntryStats::default()
+    };
+    for m in entry.iter().flat_map(|e| &e.metas) {
+        stats.variants += 1;
+        stats.error_variants += usize::from(m.head.bad());
+        stats.raw_payload_bytes += u64::from(m.payload_raw_len);
+        stats.compressed_payload_bytes += u64::from(m.payload_lz4_len);
+    }
+    Ok(stats)
+}
+
+/// What [`verify_entry_file`] found.
+#[derive(Debug, Default)]
+pub(crate) struct EntryVerifyResult {
+    /// results that were read whole
+    pub variants: usize,
+    /// why the entry is damaged
+    pub corrupt: Option<String>,
+}
+
+/// Reads every result of the entry at `path` as a build would; with `deep` their IR too.
+pub(crate) fn verify_entry_file(path: &Path, deep: bool) -> Result<EntryVerifyResult, io::Error> {
+    let mut bufs = Bufs::default();
+    let mut result = EntryVerifyResult::default();
+    let Some(mut entry) = open_entry_result(path, &mut bufs.packed, &mut bufs.list)? else {
+        result.corrupt = Some("badList".into());
+        return Ok(result);
+    };
+    if !entry.whole() {
+        result.corrupt = Some("truncated".into());
+        return Ok(result);
+    }
+    for i in 0..entry.metas.len() {
+        let checked = match entry.payload_at(i, &mut bufs.packed)? {
+            Some(bytes) => check_payload(&bytes, deep),
+            None => Err("badPayload".into()),
+        };
+        if let Err(why) = checked {
+            result.corrupt = Some(format!("variant {i}: {why}"));
+            break;
+        }
+        result.variants += 1;
+    }
+    Ok(result)
+}
+
+/// Why a result as stored cannot be used.
+fn check_payload(bytes: &[u8], deep: bool) -> Result<(), String> {
+    let tu = decode_cached_tu(bytes).map_err(|e| format!("badResult: {e}"))?;
+    if !crate::shard_gather::check_tu_owners(&tu) {
+        return Err("badOwners".into());
+    }
+    if deep && let Some(crate::parse::StoredIr::Compressed { bytes, .. }) = &tu.ir {
+        let raw = lz4_flex::decompress_size_prepended(bytes).map_err(|e| format!("badIr: {e}"))?;
+        postcard::from_bytes::<atlas_common::mono_ir::UnitIr>(&raw)
+            .map_err(|e| format!("badIr: {e}"))?;
+    }
+    Ok(())
 }
 
 fn list_hash(packed: &[u8]) -> u64 {
@@ -666,6 +763,26 @@ impl Entry<'_> {
     fn payload(&mut self, i: usize, packed: &mut Vec<u8>) -> Option<Vec<u8>> {
         let (skip, frame) = self.frame(i)?;
         payload(&mut self.file, skip, frame, packed)
+    }
+
+    /// [`Self::payload`] wherever the file was read to before: none when the frame is damaged, an
+    /// error when it cannot be read.
+    fn payload_at(&mut self, i: usize, packed: &mut Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+        let Some((skip, frame)) = self.frame(i) else {
+            return Ok(None);
+        };
+        self.file.seek(SeekFrom::Start(self.at + skip))?;
+        let mut head = [0u8; 8];
+        self.file.read_exact(&mut head)?;
+        if lens(head) != frame {
+            return Ok(None);
+        }
+        let packed = sized(packed, frame.1 as usize);
+        self.file.read_exact(packed)?;
+        let mut raw = Vec::new();
+        Ok(unpack_read(frame.0, packed, &mut raw)
+            .is_some()
+            .then_some(raw))
     }
 }
 
@@ -786,8 +903,18 @@ impl Cache {
         ))
     }
 
+    /// [`Self::open`] to look into the cache alone: a symlink is no cache folder.
+    pub(crate) fn open_readonly(dir: &Path) -> anyhow::Result<Self> {
+        real_dir(dir)?;
+        Self::open(dir)
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub(crate) fn salt16(&self) -> &str {
+        &self.salt16
     }
 
     /// SHA-256 digest of the cache salt (format + extraction + libclang version + ABI) for
@@ -918,6 +1045,30 @@ pub(crate) struct UnitMetaProbe {
     pub payload_bytes: u64,
 }
 
+/// What the cache has for a unit, and why a build would parse it. The paths are this checkout's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MatchReason {
+    Hit,
+    NoEntry,
+    SourceUnreadable,
+    CorruptEntry,
+    /// a result with a missing `#include` or a failed parse, read only with `--cache-errors`
+    ErrorCachedExcluded,
+    ExcludedDepChanged(String),
+    DepMissing(String),
+    DepModified(String),
+    /// a file there now would be read instead
+    Shadowed(String),
+}
+
+/// What [`Session::inspect_unit`] found.
+#[derive(Debug)]
+pub(crate) struct UnitInspectOutcome {
+    pub reason: MatchReason,
+    /// of the hit's result as it is packed
+    pub payload_bytes: u64,
+}
+
 /// Result returned by [`parse_cached_with_plan`].
 #[derive(Debug, Default)]
 pub(crate) struct ParseRun {
@@ -999,6 +1150,26 @@ impl Session<'_> {
             seen.listed.insert(path.into(), h);
             h
         })
+    }
+
+    /// [`Self::listed_hash`] with why there is none.
+    fn listed_hash_result(&self, path: &str) -> io::Result<Digest16> {
+        if let Some(h) = self.listed_hash(path) {
+            return Ok(h);
+        }
+        let digest = streamed_digest(&self.scope.resolve_disk_path(&self.concrete(path)))?;
+        Ok(std::array::from_fn(|i| digest[i]))
+    }
+
+    /// [`Self::listed_exists`] with why it cannot be told.
+    fn listed_exists_result(&self, path: &str) -> io::Result<bool> {
+        if self.listed_exists(path) {
+            return Ok(true);
+        }
+        match std::fs::metadata(self.scope.resolve_disk_path(&self.concrete(path))) {
+            Err(e) if !is_missing(&e) => Err(e),
+            found => Ok(found.is_ok_and(|m| m.is_file())),
+        }
     }
 
     /// Whether there is a file at a path an entry lists, with placeholders.
@@ -1151,14 +1322,82 @@ impl Session<'_> {
     /// Whether the session reads `meta`'s result and the files its parse read still have their
     /// content and exclusion status, with no file where one would be read instead.
     fn matches(&self, meta: &VariantMeta<&str>) -> bool {
-        self.reads(meta)
-            && (meta.excluded_deps.iter())
-                .all(|(rel, excluded)| self.scope.excluded(rel) == *excluded)
-            && meta
-                .deps
-                .iter()
-                .all(|(p, h)| self.listed_hash(p) == Some(*h))
-            && !meta.shadow_paths.iter().any(|p| self.listed_exists(p))
+        self.matches_reason(meta) == MatchReason::Hit
+    }
+
+    /// [`Self::matches`], and the first thing that differs.
+    fn matches_reason(&self, meta: &VariantMeta<&str>) -> MatchReason {
+        let shown = |p: &str| self.concrete(p).to_string_lossy().into_owned();
+        if !self.reads(meta) {
+            return MatchReason::ErrorCachedExcluded;
+        }
+        let mut excluded = meta.excluded_deps.iter();
+        if let Some((rel, _)) = excluded.find(|(rel, was)| self.scope.excluded(rel) != *was) {
+            return MatchReason::ExcludedDepChanged((*rel).into());
+        }
+        for (p, h) in &meta.deps {
+            match self.listed_hash(p) {
+                Some(now) if now == *h => {}
+                Some(_) => return MatchReason::DepModified(shown(p)),
+                None => return MatchReason::DepMissing(shown(p)),
+            }
+        }
+        match meta.shadow_paths.iter().find(|p| self.listed_exists(p)) {
+            Some(p) => MatchReason::Shadowed(shown(p)),
+            None => MatchReason::Hit,
+        }
+    }
+
+    /// What a build finds for `unit` (parsed without IR when `skip_ir`), nothing read but its
+    /// entry's list. Without a match the reason is the newest result's. An error when the entry or
+    /// a file it lists is there and cannot be read, or the entry is a symlink.
+    pub(crate) fn inspect_unit(
+        &self,
+        unit: &Unit,
+        skip_ir: bool,
+    ) -> Result<UnitInspectOutcome, io::Error> {
+        let miss = |reason| UnitInspectOutcome {
+            reason,
+            payload_bytes: 0,
+        };
+        let Some(key) = self.key_for(unit, skip_ir) else {
+            return Ok(miss(MatchReason::SourceUnreadable));
+        };
+        for path in key.path.parent().into_iter().chain([key.path.as_path()]) {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) if m.is_symlink() => return Err(link_error(path)),
+                Err(e) if is_missing(&e) => return Ok(miss(MatchReason::NoEntry)),
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        self.with_bufs(|bufs| {
+            let entry = open_entry_result(&key.path, &mut bufs.packed, &mut bufs.list)?;
+            let Some(entry) = entry.filter(|e| !e.metas.is_empty()) else {
+                return Ok(miss(MatchReason::CorruptEntry));
+            };
+            let mut reasons: Vec<_> = entry.metas.iter().map(|m| self.matches_reason(m)).collect();
+            let Some(i) = reasons.iter().position(|r| *r == MatchReason::Hit) else {
+                // told apart from a file that is there but closed to this user
+                if let MatchReason::DepMissing(p) = &reasons[0]
+                    && let Err(e) = self.listed_hash_result(p)
+                    && !is_missing(&e)
+                {
+                    return Err(e);
+                }
+                return Ok(miss(reasons.swap_remove(0)));
+            };
+            for p in &entry.metas[i].shadow_paths {
+                self.listed_exists_result(p)?;
+            }
+            Ok(match entry.frame(i) {
+                Some((_, (_, lz4_len))) => UnitInspectOutcome {
+                    reason: MatchReason::Hit,
+                    payload_bytes: u64::from(lz4_len),
+                },
+                None => miss(MatchReason::CorruptEntry),
+            })
+        })
     }
 
     /// The result of `key` that `pick` picks from its entry's list, read past the frames before it.
@@ -1954,32 +2193,66 @@ pub(crate) fn salt16(salt: &str) -> String {
 }
 
 /// The file of a cache folder that says whose it is.
-const META_NAME: &str = ".cache-meta.json";
+pub(crate) const META_NAME: &str = ".cache-meta.json";
 const META_SCHEMA: &str = "repo-atlas-cpp-cache-meta/1";
 
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct CacheMeta {
+pub(crate) struct CacheMeta {
     schema: String,
-    extract_version: u32,
-    format: String,
+    pub(crate) extract_version: u32,
+    pub(crate) format: String,
     /// of the last build that stored results
-    salt16: String,
+    pub(crate) salt16: String,
     /// those builds of an older `extract_version` had
-    obsolete_salts: BTreeSet<String>,
+    pub(crate) obsolete_salts: BTreeSet<String>,
 }
 
 /// What the cache in `dir` says of itself, empty when it says nothing; none when the file of that
 /// name is not ours (another schema, a symlink).
 fn read_meta(dir: &Path) -> Option<CacheMeta> {
-    let path = dir.join(META_NAME);
-    match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.is_file() => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(CacheMeta::default()),
-        _ => return None,
+    match read_meta_result(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(CacheMeta::default()),
+        read => read.ok().flatten(),
     }
-    let meta: CacheMeta = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (meta.schema == META_SCHEMA).then_some(meta)
+}
+
+/// [`read_meta`]: none when the file is not ours, an error when it is not there (`NotFound`), a
+/// symlink or cannot be read.
+pub(crate) fn read_meta_result(dir: &Path) -> io::Result<Option<CacheMeta>> {
+    let path = dir.join(META_NAME);
+    if std::fs::symlink_metadata(&path)?.is_symlink() {
+        return Err(link_error(&path));
+    }
+    let meta: Option<CacheMeta> = serde_json::from_slice(&std::fs::read(path)?).ok();
+    Ok(meta.filter(|m| m.schema == META_SCHEMA))
+}
+
+/// The salts the cache in `dir` says no program reads any more; none without metadata of ours.
+pub(crate) fn obsolete_salts(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let meta = there(read_meta_result(dir))?.flatten();
+    Ok(meta.map(|m| m.obsolete_salts).unwrap_or_default())
+}
+
+/// Whether `e` says that there is no such file.
+fn is_missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// What was read, none when the file is not there: another process may have removed it.
+pub(crate) fn there<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    }
+}
+
+pub(crate) fn link_error(path: &Path) -> io::Error {
+    let text = format!("{}은(는) 심볼릭 링크임", path.display());
+    io::Error::new(io::ErrorKind::InvalidInput, text)
 }
 
 /// What a file in a cache folder is to [`prune_cache`].
@@ -2020,7 +2293,7 @@ pub(crate) fn salted_kind(salt: Option<&str>, obsolete: &BTreeSet<String>) -> Ki
 }
 
 /// The kind of the file `name` in a bucket.
-fn entry_kind(name: &str, obsolete: &BTreeSet<String>) -> Kind {
+pub(crate) fn entry_kind(name: &str, obsolete: &BTreeSet<String>) -> Kind {
     let (salt, rest) = split_salt(name);
     let Some((_, ext)) = rest.split_once('.').filter(|(key, _)| is_hex(key, 64)) else {
         return Kind::Unknown;
@@ -2035,8 +2308,14 @@ fn entry_kind(name: &str, obsolete: &BTreeSet<String>) -> Kind {
     }
 }
 
+/// Whether `path` is named as an entry of this format, not as one being written.
+pub(crate) fn is_entry(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| *e == *format!("r{FORMAT_NUMBER}"))
+}
+
 /// Whether there is a folder at `dir`: an error when something else is, a symlink too.
-fn real_dir(dir: &Path) -> anyhow::Result<bool> {
+pub(crate) fn real_dir(dir: &Path) -> anyhow::Result<bool> {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -2053,7 +2332,7 @@ fn check_private(dir: &Path) -> anyhow::Result<()> {
         let meta = std::fs::symlink_metadata(dir)?;
         if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
             bail!(
-                "{}이(가) 사용자 전용 폴더(0700)가 아니어서 지우지 않음. 폴더를 확인하고 --cache-dir로 지정할 것",
+                "{}이(가) 사용자 전용 폴더(0700)가 아니어서 쓰지 않음. 폴더를 확인하고 --cache-dir로 지정할 것",
                 dir.display()
             );
         }
@@ -2063,10 +2342,43 @@ fn check_private(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-type Files = Vec<(PathBuf, Kind)>;
+/// The cache folder `given`, else the default one, and whether it and the PCH folder beside it are
+/// there. An error when one is a symlink, or when the default one's parent is not one
+/// [`Cache::open_default`] uses. Makes no folder.
+pub(crate) fn cache_dirs(given: Option<&Path>) -> anyhow::Result<(PathBuf, bool, bool)> {
+    let dir = given.map_or_else(Cache::default_dir, Path::to_path_buf);
+    // without a trailing slash, which would follow a symlink
+    let dir: PathBuf = dir.components().collect();
+    let parent = dir.parent().filter(|_| given.is_none());
+    if let Some(parent) = parent {
+        real_dir(parent)?;
+    }
+    let has_dir = real_dir(&dir)?;
+    let has_pch = real_dir(&crate::pch::Store::dir_of(&dir))?;
+    if let Some(parent) = parent.filter(|_| has_dir || has_pch) {
+        check_private(parent)?;
+    }
+    Ok((dir, has_dir, has_pch))
+}
+
+pub(crate) type Files = Vec<(PathBuf, Kind)>;
+
+/// An error when one of `files` is a symlink where the cache has a folder or a file of its own
+/// (`named`): [`scan`] only takes it as unknown.
+pub(crate) fn refuse_links(files: &Files, named: impl Fn(&str) -> bool) -> io::Result<()> {
+    for (path, _) in files.iter().filter(|(_, k)| *k == Kind::Unknown) {
+        let name = path.file_name().and_then(|n| n.to_str());
+        if name.is_some_and(&named)
+            && there(std::fs::symlink_metadata(path))?.is_some_and(|m| m.is_symlink())
+        {
+            return Err(link_error(path));
+        }
+    }
+    Ok(())
+}
 
 /// Every file of the cache in `dir`, without following a symlink.
-fn scan(dir: &Path, obsolete: &BTreeSet<String>) -> io::Result<Files> {
+pub(crate) fn scan(dir: &Path, obsolete: &BTreeSet<String>) -> io::Result<Files> {
     let mut files = Vec::new();
     for e in std::fs::read_dir(dir)? {
         let e = e?;
@@ -2084,7 +2396,11 @@ fn scan(dir: &Path, obsolete: &BTreeSet<String>) -> io::Result<Files> {
 }
 
 /// The files in `dir` by their names; what is no regular file is unknown.
-fn scan_files(dir: &Path, files: &mut Files, kind: impl Fn(&str) -> Kind) -> io::Result<()> {
+pub(crate) fn scan_files(
+    dir: &Path,
+    files: &mut Files,
+    kind: impl Fn(&str) -> Kind,
+) -> io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let kind = match e.file_name().to_str() {
@@ -2131,18 +2447,8 @@ pub struct PruneReport {
 /// manifest or a running build may need them. Follows no symlink and makes no folder. The default
 /// cache is only taken from a parent [`Cache::open_default`] uses.
 pub fn prune_cache(opts: &PruneOptions) -> anyhow::Result<PruneReport> {
-    let dir = opts.cache_dir.clone().unwrap_or_else(Cache::default_dir);
-    // without a trailing slash, which would follow a symlink
-    let dir: PathBuf = dir.components().collect();
+    let (dir, has_dir, has_pch) = cache_dirs(opts.cache_dir.as_deref())?;
     let pch_dir = crate::pch::Store::dir_of(&dir);
-    let parent = dir.parent().filter(|_| opts.cache_dir.is_none());
-    if let Some(parent) = parent {
-        real_dir(parent)?;
-    }
-    let (has_dir, has_pch) = (real_dir(&dir)?, real_dir(&pch_dir)?);
-    if let Some(parent) = parent.filter(|_| has_dir || has_pch) {
-        check_private(parent)?;
-    }
     let failed = |dir: &Path| format!("{} 읽기 실패", dir.display());
     let (mut obsolete, mut files, mut pch_files) = (BTreeSet::new(), Vec::new(), Vec::new());
     if has_dir {

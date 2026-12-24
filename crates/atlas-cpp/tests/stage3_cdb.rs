@@ -1,13 +1,14 @@
 //! B5: `cdb generate` turns a GNU `make -n` log into a compilation database that
 //! `compdb::read` takes, and `cdb audit` counts what a database holds.
 use atlas_cpp::cdb::{
-    GenerateOptions, GenerateReport, audit, compile_dir_marker, generate_from_str,
+    AuditOptions, GenerateOptions, GenerateReport, SemanticOptions, audit, audit_with,
+    compile_dir_marker, generate_from_str,
 };
-use atlas_cpp::{compdb, paths, vfs::PathMap};
-use serde_json::json;
+use atlas_cpp::{compdb, parse::Scope, paths, vfs::PathMap};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let dir = paths::canonical(&std::env::temp_dir())
@@ -242,5 +243,263 @@ fn audit_counts_files_compilers_and_standards() {
     assert!(audit(&db, None, &map).is_err());
     fs::write(&db, "{").expect("write");
     assert!(audit(&db, None, &map).is_err());
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+/// The audit of `commands` (a file, and its arguments or command) in `dir`, parsing here.
+fn semantic(
+    dir: &Path,
+    commands: &[(&str, Value)],
+    more: impl FnOnce(&mut SemanticOptions),
+) -> Value {
+    let entry = |(file, command): &(&str, Value)| {
+        let key = if command.is_array() {
+            "arguments"
+        } else {
+            "command"
+        };
+        json!({"directory": dir, "file": file, key: command})
+    };
+    let db = dir.join("compile_commands.json");
+    let entries: Vec<Value> = commands.iter().map(entry).collect();
+    fs::write(&db, json!(entries).to_string()).expect("write");
+    let mut options = SemanticOptions {
+        scope: Scope {
+            root: dir.to_path_buf(),
+            no_ir: true,
+            ..Scope::default()
+        },
+        sample_by_config: 1,
+        max_samples: None,
+        jobs: 1,
+        worker: None,
+    };
+    more(&mut options);
+    let report = audit_with(&AuditOptions {
+        path: &db,
+        root: None,
+        path_map: &PathMap::default(),
+        semantic: Some(options),
+    });
+    json!(report.expect("audit"))
+}
+
+/// The issues of `class`: the file and what is wrong of each.
+fn issues(report: &Value, class: &str) -> Vec<(String, String)> {
+    let all = report["issues"].as_array().map_or(&[][..], Vec::as_slice);
+    let found = all.iter().find(|i| i["class"] == class);
+    let sample = found.map_or(&[][..], |i| i["sample"].as_array().expect("sample"));
+    let text = |v: &Value| v.as_str().expect("text").to_owned();
+    (sample.iter())
+        .map(|s| (text(&s["file"]), text(&s["detail"])))
+        .collect()
+}
+
+fn confirmed(report: &Value, class: &str) -> bool {
+    let all = report["issues"].as_array().expect("issues");
+    let found = all.iter().find(|i| i["class"] == class).expect(class);
+    found["confirmedBySemantic"] == true
+}
+
+#[test]
+fn valid_commands_have_no_issue() {
+    let text = "int f(void);\n";
+    let dir = tree(
+        "audit-valid",
+        &[("a.c", text), ("b.cpp", text), ("c.S", ""), ("d.m", text)],
+    );
+    let report = semantic(
+        &dir,
+        &[
+            (
+                "a.c",
+                json!(["gcc", "-DMSG=\"a b\"", "-DESC=\"a\\\"b\"", "-c", "a.c"]),
+            ),
+            (
+                "a.c",
+                json!([
+                    "gcc",
+                    "-D",
+                    "MSG=a b",
+                    "-DF(x, y)=x",
+                    "-DCH='x'",
+                    "-c",
+                    "a.c"
+                ]),
+            ),
+            ("a.c", json!("gcc '-DMSG=\"it is\"' -DN=\\\"n\\\" -c a.c")),
+            (
+                "a.c",
+                json!(["gcc", "-x", "c++", "-std=gnu++17", "-c", "a.c"]),
+            ),
+            ("a.c", json!(["g++", "-std=c++17", "-c", "a.c"])),
+            (
+                "a.c",
+                json!([
+                    "gcc",
+                    "-std=iso9899:2011",
+                    "--param",
+                    "ssp-buffer-size=4",
+                    "-c",
+                    "a.c"
+                ]),
+            ),
+            (
+                "a.c",
+                json!(["gcc", "-fopenmp", "-MF", "a.d", "-o", "a.o", "-c", "a.c"]),
+            ),
+            ("b.cpp", json!(["g++", "-std=gnu++20", "-c", "b.cpp"])),
+            ("c.S", json!(["gcc", "-x", "c", "-c", "c.S"])),
+            ("d.m", json!(["clang", "-std=gnu99", "-c", "d.m"])),
+        ],
+        |o| o.sample_by_config = 9,
+    );
+    assert_eq!(report.get("issues"), None, "{report:#}");
+    let semantic = &report["semantic"];
+    assert_eq!(
+        semantic["sampledUnits"], semantic["cleanUnits"],
+        "{report:#}"
+    );
+    assert_eq!(semantic["units"], 10);
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+#[test]
+fn split_macros_and_left_quotes_are_told_apart_from_stray_inputs() {
+    let dir = tree("audit-words", &[("a.c", "int a;\n"), ("there.o", "")]);
+    let report = semantic(
+        &dir,
+        &[
+            ("a.c", json!(["gcc", "-DA B=1", "-c", "a.c"])),
+            ("a.c", json!("gcc -DMSG=hello world -c a.c")),
+            ("a.c", json!("gcc -DM=1 there.o -c a.c")),
+            ("a.c", json!("cc -c a.c missing.o")),
+            (
+                "a.c",
+                json!(["gcc", "-I\"inc\"", "-DQ=\\\"x\\\"", "'-DY'", "-c", "a.c"]),
+            ),
+            ("a.c", json!("gcc \"-DX=1 -c a.c")),
+            ("lib.a", json!(["ar", "lib.a"])),
+            ("start.S", json!(["gcc", "-std=gnu99", "-c", "start.S"])),
+        ],
+        |_| {},
+    );
+    let at = |file: &str, details: &[&str]| -> Vec<(String, String)> {
+        details
+            .iter()
+            .map(|d| (file.into(), d.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        issues(&report, "whitespace_macro"),
+        at("a.c", &["-DA B=1", "world"])
+    );
+    assert_eq!(
+        issues(&report, "shell_quote"),
+        at(
+            "a.c",
+            &["'-DY'", "-DQ=\\\"x\\\"", "-I\"inc\"", "닫히지 않은 따옴표"]
+        )
+    );
+    let mut inputs = at("a.c", &["missing.o", "there.o"]);
+    inputs.extend(at("lib.a", &["lib.a"]));
+    inputs.extend(at("start.S", &["start.S"]));
+    assert_eq!(issues(&report, "non_source_input"), inputs, "{report:#}");
+    assert_eq!(issues(&report, "lang_std_mismatch"), []);
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+#[test]
+fn standards_builtin_headers_and_openmp_are_checked_by_a_parse() {
+    let dir = tree(
+        "audit-semantic",
+        &[
+            ("a.c", "int a;\n"),
+            ("b.cpp", "int b;\n"),
+            ("class.h", "class C {};\n"),
+            ("omp.c", "#include <omp.h>\n"),
+            ("gcc.c", "#include <stddef.h>\n"),
+            ("other.c", "#include <stddef.h>\n"),
+            (
+                "lib/gcc/x/13/include/stddef.h",
+                "int x = __builtin_of_another();\n#error no\n",
+            ),
+            ("lib/clang/1/include/stddef.h", ""),
+        ],
+    );
+    let at = dir.to_string_lossy().replace('\\', "/");
+    let (gcc, clang) = (
+        format!("{at}/lib/gcc/x/13/include"),
+        format!("{at}/lib/clang/1/include"),
+    );
+    let commands = [
+        ("a.c", json!(["gcc", "-std=c++17", "-c", "a.c"])),
+        ("b.cpp", json!(["g++", "-std=c11", "-c", "b.cpp"])),
+        ("class.h", json!(["gcc", "-c", "class.h"])),
+        ("omp.c", json!(["gcc", "-fopenmp", "-c", "omp.c"])),
+        ("gcc.c", json!(["gcc", "-isystem", gcc, "-c", "gcc.c"])),
+        (
+            "other.c",
+            json!(["gcc", format!("-I{clang}"), "-c", "other.c"]),
+        ),
+    ];
+    let report = semantic(&dir, &commands, |o| {
+        o.scope.clang_resource_dir = Some(dir.join("lib/clang/2"));
+    });
+    let one = |file: &str, detail: &str| (file.to_owned(), detail.to_owned());
+    let found = issues(&report, "lang_std_mismatch");
+    assert_eq!(
+        found[..2],
+        [one("a.c", "C: -std=c++17"), one("b.cpp", "C++: -std=c11")],
+        "{report:#}"
+    );
+    assert_eq!(found[2].0, "class.h");
+    assert!(confirmed(&report, "lang_std_mismatch"));
+    assert_eq!(
+        issues(&report, "resource_header_collision"),
+        [one("gcc.c", &gcc), one("other.c", &clang)]
+    );
+    assert!(confirmed(&report, "resource_header_collision"));
+    let openmp = issues(&report, "openmp_issue");
+    assert_eq!(openmp.len(), 1, "{report:#}");
+    assert_eq!(openmp[0].0, "omp.c");
+
+    // without --semantic the report is as it was
+    let db = dir.join("compile_commands.json");
+    let plain = json!(audit(&db, None, &PathMap::default()).expect("audit"));
+    assert!(plain.get("issues").is_none() && plain.get("semantic").is_none());
+    assert_eq!(plain["totalEntries"], 6);
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+#[test]
+fn each_configuration_is_sampled_the_largest_first() {
+    let files = ["a.c", "b.c", "c.c", "d.c"].map(|f| (f, "int x;\n"));
+    let dir = tree("audit-groups", &files);
+    let commands: Vec<_> = (files.iter().enumerate())
+        .map(|(i, (f, _))| {
+            let define = if i == 0 { "-DONE" } else { "-DMANY" };
+            (*f, json!(["gcc", define, "-o", format!("{f}.o"), "-c", f]))
+        })
+        .collect();
+    for (each, max, sampled) in [
+        (1, None, 2),
+        (2, None, 3),
+        (9, None, 4),
+        (9, Some(3), 3),
+        (1, Some(1), 1),
+    ] {
+        let report = semantic(&dir, &commands, |o| {
+            (o.sample_by_config, o.max_samples) = (each, max);
+        });
+        let s = &report["semantic"];
+        assert_eq!((&s["units"], &s["configGroups"]), (&json!(4), &json!(2)));
+        assert_eq!(s["sampledUnits"], sampled, "{each} {max:?}");
+    }
+    // the file that fails is in the smaller group
+    fs::write(dir.join("a.c"), "int x\n").expect("write");
+    let errors =
+        |max| semantic(&dir, &commands, |o| o.max_samples = max)["semantic"]["errorUnits"].clone();
+    assert_eq!((errors(Some(1)), errors(None)), (json!(0), json!(1)));
     fs::remove_dir_all(&dir).expect("remove");
 }
