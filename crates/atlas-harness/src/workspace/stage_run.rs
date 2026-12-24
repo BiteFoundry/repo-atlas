@@ -1,12 +1,9 @@
 //! Partial S0 runs and their resume, and what a candidate changed besides file contents.
-use super::{
-    FsWorkspace, Vars, cdb_remap, digest, executable, invoke, load, remove_tree, save, sha,
-    tree_hash, unseal_tree,
-};
+use super::{FsWorkspace, digest, load, remove_tree, save, tree_hash, unseal_tree};
 use crate::{
     RunArgs,
     baseline::{self, Manifest},
-    config::{CmdSpec, OracleV2},
+    config::{self, CmdSpec, OracleV2},
     sandbox::Stage,
     test_runner::{TestReport, TestStatus},
 };
@@ -80,6 +77,8 @@ impl S0Stage {
 
 /// The inputs and artifacts of one stage by name. A stage lists only what the ones before it do not.
 pub(crate) type StageDigests = BTreeMap<String, String>;
+/// The build folder as the last of the build and the tests left it.
+const BUILD_TREE: &str = "build_dir_tree_sha256";
 
 /// `private/s0-progress.json`. Only current.json says that S0 is finished.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,11 +91,35 @@ pub(crate) struct S0Progress {
     pub test_exit_code: Option<i32>,
 }
 impl S0Progress {
-    /// Adds the stage that just ran.
+    /// What a finished S0 shows, from the files it keeps. s0-progress.json has no say any more.
+    pub(crate) fn finished(ws: &FsWorkspace, elapsed_seconds: u64) -> Result<Self> {
+        let mut summary: Value = load(&ws.private().join("baseline-summary.json"))?;
+        Ok(Self {
+            completed_stages: S0Stage::ALL.into(),
+            durations_ms: serde_json::from_value(summary["durationsMs"].take())?,
+            elapsed_seconds,
+            test_exit_code: serde_json::from_value(summary["testExitCode"].take())?,
+            ..Self::default()
+        })
+    }
+    /// Adds the stage that just ran. The tests may write logs into the build folder, so from then
+    /// on its digest is theirs.
     pub(crate) fn complete(&mut self, stage: S0Stage, digests: StageDigests, ms: u64) {
+        if stage == S0Stage::Tests
+            && let Some(build) = self.stage_digests.get_mut(&S0Stage::Build)
+        {
+            build.remove(BUILD_TREE);
+        }
         self.completed_stages.push(stage);
         self.stage_digests.insert(stage, digests);
         self.durations_ms.insert(stage, ms);
+    }
+    /// Takes the build folder with the logs of tests that failed, so that they can run again.
+    pub(crate) fn tests_failed(&mut self, ws: &FsWorkspace) -> Result<()> {
+        let tree = tree_hash(&ws.s0().work.join("build"))?;
+        let build = self.stage_digests.entry(S0Stage::Build).or_default();
+        build.insert(BUILD_TREE.into(), tree);
+        Ok(())
     }
 }
 
@@ -119,25 +142,13 @@ pub(crate) struct StageInputs<'a> {
     pub corpus: &'a Path,
 }
 
-fn program_digest(ws: &FsWorkspace, stage: Stage, cmd: &CmdSpec, v: &Vars) -> Result<String> {
-    let inv = invoke(ws, stage, cmd, v)?;
-    let exe = Path::new(inv.argv.first().context("empty command")?);
-    let local = inv.cwd.join(exe);
-    let file = if local.is_file() {
-        Some(local)
-    } else if exe.components().count() > 1 {
-        executable(&ws.config, &local)
-    } else {
-        executable(&ws.config, exe)
-    };
-    digest(&file.with_context(|| format!("program not found {}", exe.display()))?)
-}
-
 /// The digests of a stage whose artifacts are on disk, made as `FsWorkspace::fingerprint` makes them.
+/// `done` are the completed stages.
 pub(crate) fn stage_digests(
     ws: &FsWorkspace,
     inputs: &StageInputs,
     stage: S0Stage,
+    done: &[S0Stage],
 ) -> Result<StageDigests> {
     let (cfg, a, s, p) = (&ws.config, inputs.args, ws.s0(), ws.private());
     let v = s.vars();
@@ -146,42 +157,18 @@ pub(crate) fn stage_digests(
     match stage {
         S0Stage::CollectS0 => {
             let file = p.join("baseline.json");
-            let mut settings = json!([
-                cfg,
-                ws.original_root,
-                a.queue.exclude_prefix,
-                a.atlas,
-                a.queue.metrics,
-                inputs.corpus
-            ]);
-            if let Some(rsi) = settings[0]["rsi"].as_object_mut() {
-                rsi.retain(|k, _| !k.starts_with("seed") && k != "include_prefix");
-            }
             let id = baseline::s0_snapshot_id(&load::<Manifest>(&file)?)?;
             add("s0_snapshot_id", id);
             add("baseline_json_sha256", digest(&file)?);
             add("s0_src_tree_sha256", tree_hash(&s.src())?);
-            add("s0_config_sha256", sha(&serde_json::to_vec(&settings)?));
+            add("s0_config_sha256", ws.s0_config(a, inputs.corpus)?.0);
             add("control_bin_sha256", digest(inputs.control)?);
             add("frozen_control_sha256", digest(&ws.control())?);
         }
         S0Stage::GenerateCdb => {
-            if let Some(cdb) = &cfg.cpp.compile_commands
-                && cfg.cpp.cdb_cmd.is_none()
-            {
-                let paths = cdb_remap::RemapPaths {
-                    original_root: ws.original_root.clone(),
-                    workspace: s.src(),
-                    gen_dir: s.work.join("gen"),
-                    input: cdb.clone(),
-                    cdb_dir: s.cdb(),
-                    response_roots: cdb_remap::static_response_roots(cfg, &ws.original_root, cdb),
-                };
-                add("input_cdb_sha256", digest(cdb)?);
-                add(
-                    "input_cdb_and_rsp_sha256",
-                    cdb_remap::mapped_digest(cfg, &paths)?,
-                );
+            if let Some([cdb, with_rsp]) = ws.input_cdb()? {
+                add("input_cdb_sha256", cdb);
+                add("input_cdb_and_rsp_sha256", with_rsp);
             }
             add("cdb_and_rsp_sha256", tree_hash(&s.cdb())?);
             add("generated_inputs_sha256", tree_hash(&s.work.join("gen"))?);
@@ -197,7 +184,7 @@ pub(crate) fn stage_digests(
                 let v = ws.index_vars(&s, &id);
                 add(
                     "index_cmd_sha256",
-                    program_digest(ws, Stage::Index, cmd, &v)?,
+                    ws.program_digest(Stage::Index, cmd, &v)?,
                 );
             }
             add("base_json_sha256", digest(&s.work.join("base.json"))?);
@@ -212,20 +199,23 @@ pub(crate) fn stage_digests(
         }
         S0Stage::Build => {
             add("release_bin_sha256", digest(&s.bin())?);
-            add("build_dir_tree_sha256", tree_hash(&s.work.join("build"))?);
+            if !done.contains(&S0Stage::Tests) {
+                add(BUILD_TREE, tree_hash(&s.work.join("build"))?);
+            }
         }
         S0Stage::Tests => {
             let test = (cfg.execution.test.as_ref()).context("missing execution.test")?;
             add(
                 "test_validator_sha256",
-                program_digest(ws, Stage::Test, test, &v)?,
+                ws.program_digest(Stage::Test, test, &v)?,
             );
             if let Some(cmd) = &cfg.execution.extra_check {
                 add(
                     "extra_check_validator_sha256",
-                    program_digest(ws, Stage::Test, cmd, &v)?,
+                    ws.program_digest(Stage::Test, cmd, &v)?,
                 );
             }
+            add(BUILD_TREE, tree_hash(&s.work.join("build"))?);
             add("tests_json_sha256", digest(&s.work.join("tests.json"))?);
             add(
                 "baseline_tests_json_sha256",
@@ -238,20 +228,19 @@ pub(crate) fn stage_digests(
                 let cmd = cfg.execution.benchmark.as_ref().unwrap_or(&hyperfine);
                 add(
                     "benchmark_validator_sha256",
-                    program_digest(ws, Stage::Measure, cmd, &v)?,
+                    ws.program_digest(Stage::Measure, cmd, &v)?,
                 );
             }
-            let mut roles = BTreeMap::new();
             for w in &cfg.workloads {
-                roles.insert(&w.name, if w.holdout { "holdout" } else { "train" });
                 if w.oracle == OracleV2::Custom {
                     let cmd = w.comparator.as_ref().context("missing comparator")?;
                     add(
                         &format!("comparator_validator_sha256.{}", w.name),
-                        program_digest(ws, Stage::Compare, cmd, &v)?,
+                        ws.program_digest(Stage::Compare, cmd, &v)?,
                     );
                 }
             }
+            let roles = config::workload_roles(&cfg.workloads);
             add("workload_roles", serde_json::to_string(&roles)?);
             add("corpus_sha256", tree_hash(inputs.corpus)?);
             add("golden_tree_sha256", tree_hash(&p.join("baseline"))?);
@@ -277,7 +266,7 @@ pub(crate) fn verify_completed_stages(
         let restart = "start a new run without --resume";
         let saved = (progress.stage_digests.get(stage))
             .with_context(|| format!("S0 stage {name} has no digests, {restart}"))?;
-        let now = stage_digests(ws, inputs, *stage)
+        let now = stage_digests(ws, inputs, *stage, done)
             .with_context(|| format!("S0 stage {name} cannot be verified, {restart}"))?;
         for key in saved.keys().chain(now.keys()) {
             let (old, new) = (saved.get(key), now.get(key));
@@ -351,23 +340,18 @@ pub(crate) fn cleanup_failed_stage_artifacts(ws: &FsWorkspace, stage: S0Stage) -
     Ok(())
 }
 
-/// The run's wall clock. `elapsed` is the total to store in s0-progress.json and budget.json. A
-/// clock made later in the same process must take `prior`, not the total stored since: that total
-/// already has the time from `start`.
+/// The run's wall clock: the time of the processes before it and that since `start`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct StageClock {
+pub(crate) struct Clock {
     prior: u64,
     start: Instant,
 }
-impl StageClock {
+impl Clock {
     pub(crate) fn from_elapsed(prior_elapsed_secs: u64, start: Instant) -> Self {
         Self {
             prior: prior_elapsed_secs,
             start,
         }
-    }
-    pub(crate) fn prior(&self) -> u64 {
-        self.prior
     }
     pub(crate) fn elapsed(&self) -> u64 {
         self.prior + self.start.elapsed().as_secs()
@@ -375,6 +359,19 @@ impl StageClock {
     /// budget.json of a run that stops here.
     pub(crate) fn budget(&self, stop: StageStop) -> Value {
         json!({"elapsedSeconds": self.elapsed(), "stopReason": stage_stop_reason(stop)})
+    }
+    pub(crate) fn check(&self, ws: &FsWorkspace) -> Result<()> {
+        ensure!(
+            self.elapsed() < ws.config.rsi.max_wall_seconds,
+            "max_wall_seconds"
+        );
+        Ok(())
+    }
+    pub(crate) fn save(&self, ws: &FsWorkspace, round: u32) -> Result<()> {
+        save(
+            &ws.private().join("budget.json"),
+            &json!({"elapsedSeconds":self.elapsed(),"round":round}),
+        )
     }
 }
 
@@ -477,12 +474,14 @@ pub(crate) fn format_shape_rejection(d: &ShapeDiff) -> String {
 }
 
 /// Deletes the regular files a candidate created, then its new folders that are empty. Any other
-/// change stays for `diff_shape` to reject. Returns the deleted files, sorted.
+/// change stays for `diff_shape` to reject. `files` gets the deleted files, sorted, on an error too.
+/// Returns whether it removed anything.
 pub(crate) fn discard_new_files(
     work_src: &Path,
     base: &Shape,
     edited: &Shape,
-) -> Result<Vec<String>> {
+    files: &mut Vec<String>,
+) -> Result<bool> {
     let new = diff_shape(base, edited);
     let is_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
     // A link in place of a parent folder would lead out of the slot.
@@ -490,14 +489,15 @@ pub(crate) fn discard_new_files(
         let mut parents = Path::new(rel).ancestors().skip(1);
         parents.all(|dir| is_dir(&work_src.join(dir)))
     };
-    let mut discarded = Vec::new();
+    let mut removed = false;
     for rel in new.created {
         let path = work_src.join(&rel);
         if inside(&rel) && path.symlink_metadata().is_ok_and(|m| m.is_file()) {
             #[cfg(windows)] // which deletes no read-only file
             super::permissions(&path, 0o644)?;
             fs::remove_file(&path).with_context(|| format!("discard {rel}"))?;
-            discarded.push(rel);
+            files.push(rel);
+            removed = true;
         }
     }
     // A folder sorts before what is in it.
@@ -505,9 +505,10 @@ pub(crate) fn discard_new_files(
         let path = work_src.join(rel);
         if inside(rel) && is_dir(&path) && fs::read_dir(&path)?.next().is_none() {
             fs::remove_dir(&path).with_context(|| format!("discard {rel}"))?;
+            removed = true;
         }
     }
-    Ok(discarded)
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -607,7 +608,8 @@ mod tests {
         fn progress(&self, stages: &[S0Stage]) -> Result<S0Progress> {
             let mut progress = S0Progress::default();
             for stage in stages {
-                let digests = stage_digests(&self.ws, &self.inputs(), *stage)?;
+                let done = &progress.completed_stages;
+                let digests = stage_digests(&self.ws, &self.inputs(), *stage, done)?;
                 progress.complete(*stage, digests, 7);
             }
             Ok(progress)
@@ -718,7 +720,7 @@ mod tests {
         let inputs = run.inputs();
         let m: Manifest = load(&run.ws.private().join("baseline.json"))?;
         let full = (run.ws).fingerprint(&run.args, &m, &run.control, &run.corpus)?;
-        let d = stage_digests(&run.ws, &inputs, S0Stage::CollectS0)?;
+        let d = stage_digests(&run.ws, &inputs, S0Stage::CollectS0, &[])?;
         assert_eq!(full["s0ConfigSha256"], d["s0_config_sha256"]);
         assert_eq!(full["s0SnapshotId"], d["s0_snapshot_id"]);
         let progress = run.progress(&S0Stage::ALL[..1])?;
@@ -751,6 +753,48 @@ mod tests {
         assert!(s.host.join("atlas-cache").is_dir());
         cleanup_failed_stage_artifacts(&run.ws, S0Stage::CollectS0)?;
         assert!(!s.src().exists() && !p.join("baseline.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn logs_of_the_tests_in_the_build_folder_change_no_finished_stage() -> Result<()> {
+        let run = Run::new("stage-test-logs")?;
+        let log = run.ws.s0().work.join("build/LastTest.log");
+        let mut progress = run.progress(&S0Stage::ALL[..4])?;
+        fs::write(&log, "failed")?;
+        assert!(run.verify(&progress).is_err());
+        progress.tests_failed(&run.ws)?;
+        run.verify(&progress)?;
+
+        fs::write(&log, "passed")?;
+        let tests = S0Stage::Tests;
+        let digests = stage_digests(&run.ws, &run.inputs(), tests, &progress.completed_stages)?;
+        progress.complete(tests, digests, 7);
+        assert_eq!(run.verify(&progress)?, S0Stage::ALL[..5]);
+        fs::write(&log, "changed later")?;
+        let e = format!("{:#}", run.verify(&progress).unwrap_err());
+        assert!(
+            e.contains("\"tests\" changed") && e.contains(BUILD_TREE),
+            "{e}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_resumed_s0_seals_the_files_of_its_finished_stages() -> Result<()> {
+        let run = Run::new("stage-seal")?;
+        let s = run.ws.s0();
+        fs::write(s.work.join("gen/g.h"), "int g;")?;
+        save_progress(&run.ws, &run.progress(&S0Stage::ALL[..3])?)?;
+        unseal_tree(&run.ws.run_dir)?;
+        let files = [s.src().join("core/a.c"), s.work.join("gen/g.h")];
+        for file in &files {
+            super::super::permissions(file, 0o644)?;
+        }
+        run.ws.resume_s0(&run.inputs())?;
+        for file in &files {
+            assert!(file.metadata()?.permissions().readonly(), "{file:?}");
+        }
         Ok(())
     }
 
@@ -800,17 +844,16 @@ mod tests {
     }
 
     #[test]
-    fn stage_clock_counts_a_process_once() {
+    fn the_clock_goes_on_from_the_stored_total() {
         let start = Instant::now().checked_sub(Duration::from_secs(40)).unwrap();
-        let clock = StageClock::from_elapsed(100, start);
+        let clock = Clock::from_elapsed(100, start);
         let budget = clock.budget(StageStop::BenchmarkOnly);
         assert_eq!(budget["stopReason"], "benchmark_only");
         let stored = budget["elapsedSeconds"].as_u64().unwrap();
         assert!((140..150).contains(&stored), "{stored}");
-        // The budget is stored, and the same process then saves its final total.
-        let end = StageClock::from_elapsed(clock.prior(), start).elapsed();
-        assert!((140..150).contains(&end), "{end}");
-        let resumed = StageClock::from_elapsed(stored, Instant::now());
+        // The same process then saves its final total.
+        assert!((140..150).contains(&clock.elapsed()));
+        let resumed = Clock::from_elapsed(stored, Instant::now());
         assert!((140..150).contains(&resumed.elapsed()));
     }
 
@@ -888,7 +931,13 @@ mod tests {
             fs::remove_file(src.join("core/b.c"))?;
         }
         let edited = TreeData::read(&src)?;
-        let gone = discard_new_files(&src, &base.shape, &edited.shape)?;
+        let mut gone = vec![];
+        assert!(discard_new_files(
+            &src,
+            &base.shape,
+            &edited.shape,
+            &mut gone
+        )?);
         assert_eq!(gone, ["core/a.c.probe", "kept/y", "probe/deep/x", "z"]);
         assert!(!src.join("probe").exists());
         #[cfg(unix)]
@@ -908,14 +957,22 @@ mod tests {
             std::os::unix::fs::symlink(dir.join("away"), src.join("moved"))?;
             let mut stale = left.shape.clone();
             stale.extend(shape(&[("moved", "dir", 0), ("moved/f", "file", 0)]));
-            assert!(discard_new_files(&src, &base.shape, &stale)?.is_empty());
+            assert!(!discard_new_files(&src, &base.shape, &stale, &mut vec![])?);
             assert!(dir.join("away/f").exists());
         }
         // Only a new file: it is reported although no edit remains.
         let src = dir.join("probe-only");
         base.write(&src, |_| true)?;
         fs::write(src.join("probe"), "new")?;
-        let gone = discard_new_files(&src, &base.shape, &TreeData::read(&src)?.shape)?;
+        let discard = |gone: &mut Vec<String>| {
+            discard_new_files(&src, &base.shape, &TreeData::read(&src)?.shape, gone)
+        };
+        let mut gone = vec![];
+        assert!(discard(&mut gone)? && !discard(&mut gone)?);
+        assert_eq!(gone, ["probe"]);
+        // A folder without files has none to report, but it was removed.
+        fs::create_dir(src.join("probe"))?;
+        assert!(discard(&mut gone)?);
         assert_eq!(gone, ["probe"]);
         let left = TreeData::read(&src)?;
         assert!(diff_shape(&base.shape, &left.shape).is_empty() && left.files == base.files);

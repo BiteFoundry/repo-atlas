@@ -107,7 +107,17 @@ fn main() {
             let gains: usize = sources.iter().map(|s| read(s).matches("// gain").count()).sum();
             fs::write(&a[2], (100 - 20 * gains).to_string()).unwrap();
         }
-        "test" => fs::write(&a[2], r#"{"tests":[{"name":"T","status":"pass"}]}"#).unwrap(),
+        "test" => {
+            // as ctest does in its --test-dir
+            if let Some(file) = a.get(3) {
+                fs::write(file, format!("{:?}", std::time::SystemTime::now())).unwrap();
+            }
+            if env::var("TEST").is_ok_and(|v| v == "fail") {
+                exit(6);
+            }
+            fs::write(&a[2], r#"{"tests":[{"name":"T","status":"pass"}]}"#).unwrap();
+        }
+        "exit" => exit(a[2].parse().unwrap()),
         "exit-test" => exit(if sources.iter().any(|s| read(s).contains("// gain")) { 7 } else { 0 }),
         "oracle" => fs::write(&a[2], "ok").unwrap(),
         "compare" => assert_eq!(read(&a[2]), read(&a[3])),

@@ -1027,4 +1027,40 @@ oracle = "stdout-equal"
         assert!(err.to_string().contains("--control-bin"));
         fs::remove_dir_all(repo).unwrap();
     }
+
+    #[test]
+    fn a_corpus_is_required_by_the_selected_workloads_only() {
+        let repo = fixture::temp("workload-corpus");
+        let file = repo.join("rsi.toml");
+        let workload = |name: &str, cmd: &str, holdout: bool| {
+            format!(
+                "[[workloads]]\nname = \"{name}\"\ncmd = \"{cmd}\"\noracle = \"stdout-equal\"\nholdout = {holdout}\n"
+            )
+        };
+        let config = |holdout: &str| {
+            let head = "version = 1\n[build]\nrelease_bin = \"tool\"\n".to_owned();
+            head + &workload("one", "{bin}", false)
+                + &workload("other", "{bin} {corpus}", false)
+                + &workload("sealed", holdout, true)
+        };
+        let load = |flags: &[&str]| {
+            run(
+                &repo,
+                &[&["--config", file.to_str().unwrap()], flags].concat(),
+            )
+        };
+        fs::write(&file, config("{bin}")).unwrap();
+        let (_, cfg) = load(&["--workload", "one"]).unwrap();
+        // The roles of every workload are still there for workloads.json.
+        assert_eq!(cfg.unwrap().workloads.len(), 3);
+        let missing = |flags: &[&str]| {
+            let err = load(flags).err().unwrap().to_string();
+            assert!(err.contains("missing corpus directory"), "{err}");
+        };
+        missing(&[]);
+        missing(&["--workload", "other"]);
+        fs::write(&file, config("{bin} {corpus}")).unwrap();
+        missing(&["--workload", "one"]);
+        fs::remove_dir_all(repo).unwrap();
+    }
 }

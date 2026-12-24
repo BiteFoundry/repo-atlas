@@ -1109,6 +1109,15 @@ pub fn frozen_libclang(control_bin_dir: &Path) -> Option<String> {
     }
 }
 
+/// Several profile roots need a control binary that takes them. Call before profiling.
+pub(crate) fn check_multi_root(control_bin: &Path, roots: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        roots.len() < 2 || Gate::control_bin_supports_multi_root(control_bin)?,
+        "upgrade --control-bin to 0.8.0+ for several profile.roots"
+    );
+    Ok(())
+}
+
 impl Gate<'_> {
     pub fn control_bin_exe(state: &Path) -> PathBuf {
         state
@@ -1545,6 +1554,10 @@ impl Gate<'_> {
         if p.cpu_cmd.is_empty() && p.mem_cmd.is_empty() {
             return Ok(false);
         }
+        let roots = p.effective_roots();
+        let control = format!("repo-atlas{}", env::consts::EXE_SUFFIX);
+        let dir = self.control_bin_dir.as_deref().unwrap_or(Path::new(""));
+        check_multi_root(&dir.join(control), &roots).map_err(|e| format!("{e:#}"))?;
         let scratch = self.state.join("scratch");
         fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
         let tmp = scratch.join("metrics.next.json");
@@ -1617,7 +1630,7 @@ impl Gate<'_> {
             {
                 ingest.arg("--strip-prefix").arg(source.trim());
             }
-            for root in p.effective_roots() {
+            for root in &roots {
                 ingest.arg("--root").arg(root);
             }
             if merge {
@@ -2305,6 +2318,11 @@ mod tests {
             fn main() {
                 let a: Vec<_> = std::env::args().collect();
                 assert_eq!(a[1], "ingest-profile");
+                if a[2] == "--help" {
+                    let help = std::env::current_exe().unwrap().with_file_name("help");
+                    println!("{}", std::fs::read_to_string(help).unwrap());
+                    return;
+                }
                 assert_eq!(std::path::Path::new(&a[2]), std::env::current_dir().unwrap().join("base.json"));
                 assert_eq!(a[3], "--input");
                 let mut i = 3;
@@ -2429,6 +2447,14 @@ mod tests {
         cfg.profile.roots = vec!["handler".into(), "other".into()];
         cfg.profile.mem_cmd = vec![r#"echo ran > mem-ran && echo mem unmapped> "{out}""#.into()];
         assert!(!dir.join("mem-ran").exists());
+        // A control binary with one root only is found out before anything is profiled.
+        cfg.profile.cpu_cmd = vec!["echo ran > cpu-ran".into()];
+        let help = dir.join("control-bin/help");
+        fs::write(&help, "--root <ID>").unwrap();
+        let err = gate.run_rsi_profile(&cfg, &dir, &release).unwrap_err();
+        assert!(err.contains("0.8.0+ for several profile.roots"), "{err}");
+        assert!(!dir.join("cpu-ran").exists());
+        fs::write(&help, "--root <ID> --root-if-stacks <ID>").unwrap();
         for (cpu, channel) in [("cpu unmapped", "cpu"), ("cpu", "mem")] {
             cfg.profile.cpu_cmd = vec![format!(r#"echo {cpu}> "{{out}}""#)];
             let err = gate.run_rsi_profile(&cfg, &dir, &release).unwrap_err();

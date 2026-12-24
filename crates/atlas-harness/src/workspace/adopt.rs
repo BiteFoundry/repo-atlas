@@ -5,9 +5,10 @@ use crate::{
     config::AtlasMode,
     cpp,
     p4::slash,
-    triage::Candidate,
+    triage::{Candidate, metric},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
+use atlas_engine::MetricsSidecar;
 use atlas_model::{Atlas, schema::Function};
 use serde::Serialize;
 use std::{
@@ -332,20 +333,17 @@ impl AtlasUse {
     }
 }
 
-/// Only `strict` fails on a difference. The caller prints the table for the other modes.
+/// What to do about an atlas that `strict` refuses.
+pub(crate) const MODE_HINT: &str = "hint: --atlas-mode partial indexes S0 with the shared cache, --atlas-mode candidates-only also picks candidates from this atlas";
+
+/// Only `strict` fails on a difference. The caller has printed the table.
 pub(crate) fn decide_atlas_use(mode: AtlasMode, d: &AdoptDiff) -> Result<AtlasUse> {
     Ok(match mode {
         AtlasMode::Partial => AtlasUse::IndexS0,
         AtlasMode::CandidatesOnly => AtlasUse::IndexS0AndTriage,
         AtlasMode::Strict => {
             let problems = d.problems();
-            if !problems.is_empty() {
-                bail!(
-                    "{}\n{}hint: --atlas-mode partial indexes S0 with the shared cache, --atlas-mode candidates-only also picks candidates from this atlas",
-                    problems.join("\n"),
-                    format_adopt_diff_table(d)
-                );
-            }
+            ensure!(problems.is_empty(), "{}\n{MODE_HINT}", problems.join("\n"));
             AtlasUse::Adopt
         }
     })
@@ -387,16 +385,12 @@ pub(crate) fn normalize_triage_atlas(mut atlas: Atlas, strip: &StripPrefix) -> R
 }
 
 /// Functions by file and one of their names. None when several share it.
-type Names<'a> = BTreeMap<(String, &'a str), Option<&'a Function>>;
-fn names<'a>(
-    atlas: &'a Atlas,
-    strip: &StripPrefix,
-    name: impl Fn(&'a Function) -> Option<&'a str>,
-) -> Names<'a> {
+type Names<'a> = BTreeMap<(&'a str, &'a str), Option<&'a Function>>;
+fn names<'a>(atlas: &'a Atlas, name: impl Fn(&'a Function) -> Option<&'a str>) -> Names<'a> {
     let mut out = Names::new();
     for f in &atlas.base.functions {
         if let Some(name) = name(f) {
-            out.entry((strip.strip(&f.file), name))
+            out.entry((f.file.as_str(), name))
                 .and_modify(|v| *v = None)
                 .or_insert(Some(f));
         }
@@ -404,58 +398,78 @@ fn names<'a>(
     out
 }
 
-/// Moves candidates picked in the triage atlas to the functions of the parent's base.json: the one
-/// with the same file and symbol, or else the same file and name. Drops a candidate when one of its
-/// functions has no counterpart or several. Give it all candidates and apply the limit afterwards.
-/// `strip` is for an atlas as supplied, not one that `normalize_triage_atlas` made.
-pub(crate) fn map_triage_candidates_to_parent(
-    triage: &Atlas,
-    parent: &Atlas,
-    candidates: Vec<Candidate>,
-    strip: &StripPrefix,
-) -> Vec<Candidate> {
-    let raw = StripPrefix::default();
-    let ids: BTreeMap<_, _> = (triage.base.functions.iter())
-        .map(|f| (f.id.as_str(), f))
-        .collect();
-    let symbols = [
-        names(triage, strip, |f| f.symbol.as_deref()),
-        names(parent, &raw, |f| f.symbol.as_deref()),
-    ];
-    let plain = [
-        names(triage, strip, |f| Some(&f.name)),
-        names(parent, &raw, |f| Some(&f.name)),
-    ];
-    let map = |id: &str| -> Option<&Function> {
-        let f = *ids.get(id)?;
-        let file = strip.strip(&f.file);
-        if let Some(symbol) = &f.symbol {
-            let key = (file.clone(), symbol.as_str());
-            if let Some(found) = symbols[1].get(&key) {
-                return symbols[0][&key].and(*found);
+/// The functions of a triage atlas that `normalize_triage_atlas` made and their counterparts in the
+/// parent's base.json, one to one: the one with the same file and symbol, or else the same file and
+/// name. A function with no counterpart or several is left out.
+pub(crate) struct ParentMap<'a> {
+    functions: BTreeMap<&'a str, &'a Function>,
+    parent: &'a Atlas,
+}
+impl<'a> ParentMap<'a> {
+    pub(crate) fn new(triage: &'a Atlas, parent: &'a Atlas) -> Self {
+        let symbols = [triage, parent].map(|a| names(a, |f| f.symbol.as_deref()));
+        let plain = [triage, parent].map(|a| names(a, |f| Some(&f.name)));
+        let find = |f: &'a Function| {
+            let file = f.file.as_str();
+            if let Some(symbol) = &f.symbol {
+                let key = (file, symbol.as_str());
+                if let Some(found) = symbols[1].get(&key) {
+                    return symbols[0][&key].and(*found);
+                }
+            }
+            let key = (file, f.name.as_str());
+            let found = plain[0][&key].and(*plain[1].get(&key)?)?;
+            // Its symbol makes it the counterpart of another function.
+            let taken = |s: &String| symbols[0].contains_key(&(file, s.as_str()));
+            (!found.symbol.as_ref().is_some_and(taken)).then_some(found)
+        };
+        let functions = triage.base.functions.iter();
+        Self {
+            functions: functions
+                .filter_map(|f| Some((f.id.as_str(), find(f)?)))
+                .collect(),
+            parent,
+        }
+    }
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.functions.contains_key(id)
+    }
+    /// Gives the parent's measurements to the counterparts. An entry that names no function of the
+    /// parent, as in a `--metrics` file for the triage atlas, stays.
+    pub(crate) fn metrics(&self, s: MetricsSidecar) -> MetricsSidecar {
+        MetricsSidecar {
+            profile: self.project(&s.profile),
+            memory: self.project(&s.memory),
+            ..s
+        }
+    }
+    fn project<T: Clone>(&self, of: &BTreeMap<String, T>) -> BTreeMap<String, T> {
+        let functions = &self.parent.base.functions;
+        let ids: BTreeSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
+        let mut out = of.clone();
+        out.retain(|id, _| !ids.contains(id.as_str()));
+        for (id, f) in &self.functions {
+            if let Some(m) = metric(of, f) {
+                out.insert((*id).to_owned(), m.clone());
             }
         }
-        let key = (file, f.name.as_str());
-        plain[0][&key].and(*plain[1].get(&key)?)
-    };
-    // The parent's definition of the type that a cluster shares.
-    let type_def = |symbol: &str| {
-        let refs = parent.refs.as_ref()?;
-        let s = refs.symbols.iter().find(|s| s.symbol == symbol)?;
-        Some((s.file.clone(), s.line))
-    };
-    let move_one = |mut c: Candidate| {
+        out
+    }
+    /// The candidate with the parent's functions. None when one of them, or the type that a cluster
+    /// shares, has no counterpart.
+    pub(crate) fn candidate(&self, mut c: Candidate) -> Option<Candidate> {
         if c.members.is_empty() {
-            let f = map(&c.id)?;
+            let f = self.functions.get(c.id.as_str())?;
             (c.id, c.file, c.line) = (f.id.clone(), f.file.clone(), f.line);
             return Some(c);
         }
-        let members: Option<Vec<_>> = c.members.iter().map(|id| map(id)).collect();
-        let members = members?;
+        let members = c.members.iter().map(|id| self.functions.get(id.as_str()));
+        let members: Vec<_> = members.collect::<Option<_>>()?;
         if let Some(symbol) = c.id.strip_prefix("macro:type:") {
-            let def = type_def(symbol)?;
-            (c.file, c.line) = def.clone();
-            c.type_def = Some(def);
+            let refs = self.parent.refs.as_ref()?;
+            let s = refs.symbols.iter().find(|s| s.symbol == symbol)?;
+            (c.file, c.line) = (s.file.clone(), s.line);
+            c.type_def = Some((s.file.clone(), s.line));
         } else {
             // macro:<pattern>:<id of the first member>
             let head = c.id.strip_suffix(c.members[0].as_str())?;
@@ -464,8 +478,7 @@ pub(crate) fn map_triage_candidates_to_parent(
         }
         c.members = members.into_iter().map(|f| f.id.clone()).collect();
         Some(c)
-    };
-    candidates.into_iter().filter_map(move_one).collect()
+    }
 }
 
 #[cfg(test)]
@@ -571,12 +584,12 @@ mod tests {
             "S0 snapshot.id mismatch: name this S0 with repo-atlas migrate --snapshot-id S0 ",
             "S0 compileConfig.units mismatch: missing [\"b.c\"], extra [\"a.c\", \"x.c\"]",
             "S0 atlas file hash mismatch: b.c",
-            &table,
             "--atlas-mode partial",
             "--atlas-mode candidates-only",
         ] {
             assert!(e.contains(text), "{text}: {e}");
         }
+        assert!(!e.contains("--atlas compared with S0"), "{e}");
         let partial = decide_atlas_use(AtlasMode::Partial, &d).unwrap();
         assert_eq!(partial, AtlasUse::IndexS0);
         assert!(!partial.cache_errors(true));
@@ -776,23 +789,78 @@ mod tests {
                 assert!(crate::triage::resolve_candidate(&parent, c).is_some());
             }
         };
-        let strip = explicit("p");
-        check(map_triage_candidates_to_parent(
-            &triage,
-            &parent,
-            list(),
-            &strip,
-        ));
-        let normal = normalize_triage_atlas(triage, &strip).unwrap();
+        let normal = normalize_triage_atlas(triage, &explicit("p")).unwrap();
         assert_eq!(normal.base.functions[0].file, "a.c");
         assert!(normal.file_hashes.as_ref().unwrap().contains_key("a.c"));
-        let raw = StripPrefix::default();
-        check(map_triage_candidates_to_parent(
-            &normal,
-            &parent,
-            list(),
-            &raw,
-        ));
+        let map = ParentMap::new(&normal, &parent);
+        check(
+            list()
+                .into_iter()
+                .filter_map(|c| map.candidate(c))
+                .collect(),
+        );
+
+        // The parent's function belongs to t1, whose symbol it has, and not to another name's.
+        let twins = [
+            ("t1", "s:f", "f", "a.c", 1),
+            ("t2", "s:gone", "g", "a.c", 2),
+        ];
+        let twins = atlas("T", &[], &[], &twins);
+        let one = atlas("S0", &[], &[], &[("s1", "s:f", "g", "a.c", 1)]);
+        let map = ParentMap::new(&twins, &one);
+        assert!(map.has("t1") && !map.has("t2"));
+    }
+
+    /// a calls b and gone, which the parent does not have.
+    #[test]
+    fn measurements_follow_the_functions_and_clusters_leave_unknown_ones_out() {
+        use crate::config::{Objective, Scope};
+        let code = "fn f() {}";
+        let functions = ["a", "b", "gone"].map(|id| (id, 1, code));
+        let edges = [("a", "b", 0), ("a", "gone", 0)];
+        let triage = crate::fixture::atlas(&functions, &edges, &[], &["a"]);
+        let mut parent = crate::fixture::atlas(&functions[..2], &[], &[], &[]);
+        for f in &mut parent.base.functions {
+            f.id = format!("core::{}", f.id);
+        }
+        let sidecar = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1",
+            "profile":{"core::a":{"selfPct":60},"core::b":{"selfPct":10},"gone":{"selfPct":30}},
+            "memory":{"core::b":{"allocPct":7}}}"#,
+        );
+        let map = ParentMap::new(&triage, &parent);
+        let sidecar = map.metrics(sidecar.unwrap());
+        assert_eq!(
+            sidecar.profile.keys().collect::<Vec<_>>(),
+            ["a", "b", "gone"]
+        );
+        assert_eq!(sidecar.profile["a"].self_pct, 60.0);
+        assert_eq!(sidecar.memory["b"].alloc_pct, 7.0);
+        let pick = |parent: Option<&ParentMap>| {
+            crate::triage::rsi_candidates_scoped_with_memory(
+                &triage,
+                &crate::fixture::run_args(&[]).queue,
+                Objective::Runtime,
+                Some(&sidecar),
+                &[],
+                &Default::default(),
+                &Default::default(),
+                None,
+                Scope::Macro,
+                Path::new("."),
+                &Default::default(),
+                None,
+                parent,
+            )
+            .unwrap()
+        };
+        assert_eq!(pick(None)[0].members, ["a", "gone", "b"]);
+        let found: Vec<_> = (pick(Some(&map)).into_iter())
+            .filter_map(|c| map.candidate(c))
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "macro:chain:core::a");
+        assert_eq!(found[0].members, ["core::a", "core::b"]);
     }
 
     #[test]
