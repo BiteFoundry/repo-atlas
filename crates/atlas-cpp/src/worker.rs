@@ -1498,6 +1498,7 @@ fn run_workers(
                     store: c.store(),
                     worker: Some(start),
                     active: active.as_deref(),
+                    warm_only: false,
                 };
                 pch::build_with(&plan_units, c.scope, &opts, &publish)
             })

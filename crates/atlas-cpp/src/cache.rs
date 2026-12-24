@@ -763,6 +763,12 @@ impl Cache {
         &self.dir
     }
 
+    /// SHA-256 digest of the cache salt (program + libclang version + ABI) for queue/SG01 binding.
+    #[allow(dead_code)]
+    pub(crate) fn salt_hash(&self) -> [u8; 32] {
+        Sha256::digest(self.salt.as_bytes()).into()
+    }
+
     /// The store of the PCHs kept beside this cache (`--pch-warm`, M3-D).
     pub(crate) fn pch_store(&self) -> crate::pch::Store {
         crate::pch::Store::new(&self.dir, &self.salt)
@@ -775,6 +781,7 @@ impl Cache {
         Session {
             collect_coverage: false,
             cache_errors: false,
+            force_miss: None,
             cache: self,
             scope,
             places: Arc::new(Placeholders::new(&scope.root, build.as_deref())),
@@ -793,6 +800,9 @@ pub struct Session<'a> {
     pub(crate) collect_coverage: bool,
     /// `--cache-errors` ([`Self::keeps`])
     pub(crate) cache_errors: bool,
+    /// Optional per-unit mask (indexed by the batch's `units`) forcing cache misses (used by
+    /// `--shard-queue` after a post-claim `verify_unit_payload` failure).
+    pub(crate) force_miss: Option<Vec<bool>>,
     cache: &'a Cache,
     scope: &'a Scope,
     build: Option<PathBuf>,
@@ -812,15 +822,35 @@ pub struct Session<'a> {
 /// The key of a unit and where its entry is.
 pub struct Key {
     path: PathBuf,
-    /// the first byte of the key's hash
-    byte: u8,
+    /// full SHA-256 digest of the cache key
+    hash: [u8; 32],
 }
 
 impl Key {
     /// The first byte of the key's hash: which lock its entry is written under.
     pub(crate) fn key_hash_byte(&self) -> u8 {
-        self.byte
+        self.hash[0]
     }
+}
+
+/// Metadata summary returned by [`Session::probe_unit_meta`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnitMetaProbe {
+    pub key_hash: [u8; 32],
+    pub variant_id: [u8; 32],
+    pub payload_bytes: u64,
+}
+
+/// Result returned by [`parse_cached_with_plan`].
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub(crate) struct ParseRun {
+    pub worker_peak_rss: Option<u64>,
+    pub unit_timings: Vec<Option<crate::UnitCostRecord>>,
+    pub hit_variants: Vec<Option<[u8; 32]>>,
+    pub stored_variants: Vec<Option<[u8; 32]>>,
+    pub pch_stats: Option<crate::PchStats>,
 }
 
 impl Session<'_> {
@@ -968,11 +998,47 @@ impl Session<'_> {
             put(&value);
         }
         put(&hex(&content));
-        let digest = h.finalize();
+        let digest: [u8; 32] = h.finalize().into();
         let k = hex(&digest);
         Some(Key {
             path: self.cache.dir.join(&k[..2]).join(format!("{k}.r28")),
-            byte: digest[0],
+            hash: digest,
+        })
+    }
+
+    /// Probes the metadata frame of `unit` (using `skip_ir`) without reading or decompressing its
+    /// payload. Returns the cache key hash, matched variant ID, and compressed payload size.
+    #[allow(dead_code)]
+    pub(crate) fn probe_unit_meta(&self, unit: &Unit, skip_ir: bool) -> Option<UnitMetaProbe> {
+        let key = self.key_for(unit, skip_ir)?;
+        self.with_bufs(|bufs| {
+            let entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
+            let i = entry.metas.iter().position(|m| self.matches(m))?;
+            let payload_bytes = entry
+                .frame(i)
+                .map_or(0, |(_, (_, lz4_len))| u64::from(lz4_len));
+            Some(UnitMetaProbe {
+                key_hash: key.hash,
+                variant_id: entry.metas[i].id,
+                payload_bytes,
+            })
+        })
+    }
+
+    /// Verifies that `unit` has a matching cache variant whose payload frame decompresses and
+    /// decodes cleanly via [`RawTu::decode`]. Returns the verified variant ID.
+    #[allow(dead_code)]
+    pub(crate) fn verify_unit_payload(&self, unit: &Unit, skip_ir: bool) -> Option<[u8; 32]> {
+        let key = self.key_for(unit, skip_ir)?;
+        self.with_bufs(|bufs| {
+            let mut entry = open_entry(&key.path, &mut bufs.packed, &mut bufs.list)?;
+            let i = entry.metas.iter().position(|m| self.matches(m))?;
+            let bytes = entry.payload(i, &mut bufs.packed)?;
+            let meta = &entry.metas[i];
+            let places = meta.has_placeholders.then_some(&self.places);
+            let raw = RawTu::new(bytes, places, meta.head.bad());
+            raw.decode().ok()?;
+            Some(meta.id)
         })
     }
 
@@ -1597,13 +1663,15 @@ pub(crate) fn parse_cached(
     parse_cached_with_plan(
         session, scope, units, skip_ir, jobs, worker, None, None, out,
     )
+    .map(|r| r.worker_peak_rss)
 }
 
 /// The results of `units` handed to `out` (`worker::run`): those `session` has, each read
 /// when its turn comes, and the others parsed and stored meanwhile; without a session, all parsed.
-/// Gives the largest peak memory the worker processes told of (Linux), in bytes. A unit `skip_ir`
-/// marks parses without IR, and is stored so. The PCHs are planned over `plan`'s units, else over
-/// `units`; `max_rss` is `--max-rss` in bytes.
+/// Gives the largest peak memory the worker processes told of (Linux), in bytes, along with
+/// per-unit timings, hit/stored variant IDs, and PCH telemetry. A unit `skip_ir` marks parses
+/// without IR, and is stored so. The PCHs are planned over `plan`'s units, else over `units`;
+/// `max_rss` is `--max-rss` in bytes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_cached_with_plan(
     session: Option<&mut Session>,
@@ -1615,7 +1683,7 @@ pub(crate) fn parse_cached_with_plan(
     plan: Option<PchPlan>,
     max_rss: Option<u64>,
     out: crate::worker::Out,
-) -> anyhow::Result<Option<u64>> {
+) -> anyhow::Result<ParseRun> {
     use crate::worker::run;
     let mut progress = progress(units.len());
     let Some(session) = session else {
@@ -1631,7 +1699,10 @@ pub(crate) fn parse_cached_with_plan(
             out,
             &mut progress,
         )?;
-        return Ok(ran.worker_rss);
+        return Ok(ParseRun {
+            worker_peak_rss: ran.worker_rss,
+            ..Default::default()
+        });
     };
     let shared: &Session = session;
     let heads = matches!(out, crate::worker::Out::Heads(_));
@@ -1648,7 +1719,17 @@ pub(crate) fn parse_cached_with_plan(
     // the first frames only: a result is read when its turn comes, a shard's not at all
     let lookup = |i: usize, u: &Unit| {
         let key = shared.key_for(u, skip_ir.get(i) == Some(&true));
-        let found = key.as_ref().and_then(|k| shared.check_meta(k, heads));
+        let forced = shared
+            .force_miss
+            .as_deref()
+            .and_then(|m| m.get(i))
+            .copied()
+            .unwrap_or(false);
+        let found = if forced {
+            None
+        } else {
+            key.as_ref().and_then(|k| shared.check_meta(k, heads))
+        };
         (key, found)
     };
     lookup_units(units, jobs, lookup, |i, (key, found)| {
@@ -1677,7 +1758,10 @@ pub(crate) fn parse_cached_with_plan(
     stats.parsed += ran.parsed;
     stats.stored += ran.stored;
     stats.not_stored += ran.parsed - ran.stored;
-    Ok(ran.worker_rss)
+    Ok(ParseRun {
+        worker_peak_rss: ran.worker_rss,
+        ..Default::default()
+    })
 }
 
 /// A new file beside `path` to write it through, named by the first number of `next` no file has:

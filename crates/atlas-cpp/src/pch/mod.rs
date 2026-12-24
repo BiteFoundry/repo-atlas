@@ -519,6 +519,7 @@ pub(crate) fn prepare_with_opts<'a>(
         store,
         worker: None,
         active,
+        warm_only: false,
     };
     let mut result = build_with(units, scope, &opts, &|matches, pch| {
         if let Some(pch) = pch {
@@ -554,6 +555,10 @@ pub(crate) struct BuildOpts<'a> {
     /// every unit, so that the store's PCHs serve the active ones; one the store lacks is not
     /// compiled for fewer than two active units.
     pub active: Option<&'a [bool]>,
+    /// true only under explicit `--pch-warm`, where no consumer parse runs and singleton store
+    /// probes can be skipped safely.
+    #[allow(dead_code)]
+    pub warm_only: bool,
 }
 
 fn is_active(active: Option<&[bool]>, i: usize) -> bool {

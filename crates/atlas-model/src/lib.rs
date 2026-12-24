@@ -13,9 +13,12 @@
 //! same results.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "binary")]
+pub mod binary;
 pub mod callgraph;
 pub mod fx;
 pub mod hash;
+pub mod header;
 pub mod history;
 mod js;
 pub mod json;

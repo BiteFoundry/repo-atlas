@@ -256,6 +256,7 @@ name = "atlas-model"
 version = "0.6.1"
 dependencies = [
  "indexmap",
+ "lz4_flex",
  "pretty_assertions",
  "regex",
  "serde",

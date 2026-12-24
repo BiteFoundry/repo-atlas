@@ -324,22 +324,15 @@ fn cpp_head(
             collect_coverage: a.report.is_some() || a.base_report.is_some(),
             diagnostics_out,
             cache: Some(&cache),
-            cmake_build: None,
-            snapshot_id: None,
-            snapshot_label: None,
             symlinks_keep: a.symlinks.as_deref().map(|s| s == "keep"),
             include_roots: std::mem::take(&mut a.include_root),
             path_map: std::mem::take(&mut a.path_map),
             overlay: a.overlay.take(),
             clang_resource_dir: a.clang_resource_dir.take(),
             no_ir: a.no_ir,
-            no_code: false,
             fast_pch: a.fast_pch || config.cpp.as_ref().is_some_and(|c| c.fast_pch),
-            shard: None,
-            shard_by: atlas_cpp::ShardBy::Mod,
-            pch_warm: false,
-            cache_errors: false,
             max_rss: a.max_rss,
+            ..atlas_cpp::Extra::default()
         },
     )
 }

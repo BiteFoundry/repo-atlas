@@ -45,13 +45,16 @@ pub mod vfs;
 
 mod assembly;
 mod build;
+mod cost;
 mod direct;
 mod gather;
 mod merge;
 mod mono;
 mod placement;
+mod queue;
 mod records;
 mod report;
+mod shard_gather;
 mod targets;
 mod template_context;
 #[cfg(test)]
@@ -66,8 +69,8 @@ use placement::{Near, pick_definition};
 use report::phase;
 
 pub use report::{
-    Adapters, BuildReport, CallSites, IncludePath, IrSkipped, Laps, PhaseTiming, UnitCoverage,
-    parse_proc_status_vmhwm, text,
+    Adapters, BuildReport, CallSites, IncludePath, IrSkipped, Laps, PchGroupStat, PchKindStats,
+    PchStats, PhaseTiming, UnitCoverage, parse_proc_status_vmhwm, text,
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -330,6 +333,28 @@ pub struct Extra<'a> {
     /// The memory in bytes the build and its worker processes should stay within (`--max-rss`,
     /// Linux).
     pub max_rss: Option<u64>,
+    /// Previous TU cost profile JSON paths (`--cost-profile`, repeatable).
+    pub cost_profiles: Vec<PathBuf>,
+    /// Write measured/estimated per-TU cost profile JSON to this path (`--cost-profile-out`).
+    pub cost_profile_out: Option<PathBuf>,
+    /// Shared-filesystem dynamic work queue directory (`--shard-queue`, requires `--cache-dir`).
+    pub shard_queue: Option<PathBuf>,
+    /// Offline recovery for `--shard-queue`: reclaim incomplete claims and unpublished lock files.
+    pub reclaim_claims: bool,
+    /// Write contiguous shard partial-gather (`SG01`) to this path (`--shard-gather-out`).
+    pub shard_gather_out: Option<PathBuf>,
+    /// Merge pre-gathered `SG01` shard files or directories (`--merge-shards`).
+    pub merge_shards: Vec<PathBuf>,
+    /// Pre-merge resource & time estimation without compiling (`--estimate`).
+    pub estimate: bool,
+}
+
+/// Per-TU measured timing collected during parse/cache execution (global TU index side-channel).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnitCostRecord {
+    pub parse_ms: Option<u64>,
+    pub cache_hit: bool,
+    pub def_count: Option<u32>,
 }
 
 /// How a shard of `--shard K/N` picks its units (`--shard-by`, M3-D).
@@ -341,6 +366,10 @@ pub enum ShardBy {
     /// the units the same targets compile go together: the largest groups first, each to the
     /// shard with the fewest units, a group larger than a shard's share cut into runs of units
     Group,
+    /// deterministic LPT cost-balanced assignment from immutable CDB + `--cost-profile`
+    Cost,
+    /// deterministic contiguous cost-balanced Painter's Partition intervals `[lo..hi)`
+    Block,
 }
 
 /// [`build()`] with a parse cache: units whose result is in the cache are not parsed. The data is

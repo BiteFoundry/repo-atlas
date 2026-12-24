@@ -701,6 +701,7 @@ fn every_unit_is_published_once_whatever_the_jobs() {
                 store: None,
                 worker: None,
                 active: None,
+                warm_only: false,
             },
             &|lot, pch| {
                 lots.lock().unwrap().push((lot.to_vec(), pch.is_some()));
@@ -751,6 +752,7 @@ fn stored_build(units: &[Unit], scope: &Scope, store: &Store) -> Vec<(Vec<usize>
         store: Some(store),
         worker: None,
         active: None,
+        warm_only: false,
     };
     let built = build_with(units, scope, &opts, &|lot, pch| {
         let lot = lot.to_vec();
@@ -905,6 +907,7 @@ fn active_build(
         store: Some(store),
         worker: None,
         active,
+        warm_only: false,
     };
     let built = build_with(units, scope, &opts, &|lot, pch| {
         let mut got = got.lock().unwrap();
