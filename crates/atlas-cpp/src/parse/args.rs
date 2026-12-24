@@ -39,9 +39,12 @@ const PATH_OPTS: [&str; 6] = [
     "-B",
     "-F",
 ];
-const PATH_ATTACHED: [&str; 6] = [
+const PATH_ATTACHED: [&str; 9] = [
     "--sysroot=",
     "-resource-dir=",
+    "-fmodule-map-file=",
+    "-fmodule-file=",
+    "-fprebuilt-module-path=",
     "-isysroot",
     "-ivfsoverlay",
     "-B",
@@ -301,10 +304,24 @@ fn frontend_args(unit: &Unit) -> Vec<String> {
 /// two arguments each.
 fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<String> {
     let abs = |p: &str| absolute_in(dir, p, symlinks_keep);
+    // clang looks for it in the folder of the command, then in the search folders
+    let macros_file = |p: &str| Some(abs(p)).filter(|p| Path::new(p).is_file());
     let mut out = Vec::with_capacity(args.len() + 2);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let f = a.as_str();
+        if let Some(p) = f.strip_prefix("-imacros") {
+            out.push("-imacros".into());
+            let p = Some(p).filter(|p| !p.is_empty());
+            let p = p.or_else(|| it.next().map(String::as_str));
+            out.extend(p.map(|p| macros_file(p).unwrap_or_else(|| p.to_owned())));
+            continue;
+        }
+        if f == "-include-pch" {
+            out.push(a.clone());
+            out.extend(it.next().map(|p| abs(p)));
+            continue;
+        }
         if !f.starts_with("-include-pch")
             && let Some((flag, p)) = attached(f, &DIR_OPTS)
         {
@@ -312,7 +329,14 @@ fn absolute_paths(args: &[String], dir: &Path, symlinks_keep: bool) -> Vec<Strin
             continue;
         }
         out.push(match attached(f, &PATH_ATTACHED) {
-            Some((flag, p)) if !LINKER_B.contains(&f) => format!("{flag}{}", abs(p)),
+            Some((flag, p)) if !LINKER_B.contains(&f) => {
+                // `-fmodule-file=` may have a name first: `name=path`
+                let named = p.split_once('=').filter(|_| flag == "-fmodule-file=");
+                match named {
+                    Some((name, p)) => format!("{flag}{name}={}", abs(p)),
+                    None => format!("{flag}{}", abs(p)),
+                }
+            }
             _ => a.clone(),
         });
         if TAKES_VALUE.contains(&f) {
@@ -687,6 +711,52 @@ mod tests {
                 "-Irel".into(),
             ]
         );
+    }
+
+    /// A bare file name too: the process that parses is in another folder.
+    #[test]
+    fn files_named_by_an_option_are_those_of_the_commands_folder() {
+        let dir = crate::paths::canonical(&std::env::temp_dir())
+            .join(format!("atlas-args-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.h"), "").unwrap();
+        let at = |p: &str| dir.join(p).to_string_lossy().into_owned();
+        for (args, want) in [
+            (
+                &["-imacros", "config.h"][..],
+                vec!["-imacros".into(), at("config.h")],
+            ),
+            (
+                &["-imacrosconfig.h"],
+                vec!["-imacros".into(), at("config.h")],
+            ),
+            // one that a search folder may have
+            (
+                &["-imacros", "other.h"],
+                vec!["-imacros".into(), "other.h".into()],
+            ),
+            (&["-include", "foo.h"], vec!["-include".into(), at("foo.h")]),
+            (
+                &["-include-pch", "a.pch"],
+                vec!["-include-pch".into(), at("a.pch")],
+            ),
+            (&["-iquote", "inc"], vec!["-iquote".into(), at("inc")]),
+            (
+                &["-fmodule-map-file=module.modulemap"],
+                vec![format!("-fmodule-map-file={}", at("module.modulemap"))],
+            ),
+            (
+                &["-fmodule-file=m.pcm", "-fmodule-file=n=n.pcm"],
+                vec![
+                    format!("-fmodule-file={}", at("m.pcm")),
+                    format!("-fmodule-file=n={}", at("n.pcm")),
+                ],
+            ),
+        ] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(absolute_paths(&args, &dir, false), want, "{args:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

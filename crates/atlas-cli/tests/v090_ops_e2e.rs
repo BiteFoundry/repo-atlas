@@ -701,6 +701,85 @@ fn build_progress_never_takes_the_place_of_the_compile_commands() {
     );
 }
 
+/// The folder of a Visual Studio preset may be a link, and CMake may be told where to build.
+#[test]
+fn build_progress_never_takes_the_place_of_commands_cmake_writes() {
+    let w = c_repo("v090-progress-cmake");
+    fs::create_dir_all(w.0.join("repo/out/build/x64")).unwrap();
+    fs::create_dir(w.0.join("real")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(w.0.join("real"), w.0.join("repo/out/build/linked")).unwrap();
+    let build = ["build", "repo", "--lang", "cpp", "--no-git", "--no-cache"];
+    let refused = |place: &str, why: &str| {
+        let before = tree(&w);
+        for more in [&[][..], &["--overwrite"]] {
+            let args = [&build[..], &["--progress-jsonl", place], more].concat();
+            let text = w.cli(&args, 2);
+            assert!(text.contains(why), "{text}");
+            assert_eq!(tree(&w), before, "{place} {more:?}");
+        }
+    };
+    let searched = "자동으로 찾는 자리";
+    refused("repo/out/build/x64/compile_commands.json", searched);
+    if cfg!(unix) {
+        refused("repo/out/build/linked/compile_commands.json", searched);
+        refused("real/compile_commands.json", searched);
+    }
+
+    w.write("repo/CMakeLists.txt", "project(p C)\n");
+    let toml = json!(w.0.join("custom"));
+    w.write("repo/atlas.toml", format!("[cpp]\nbuild_dir = {toml}\n"));
+    fs::create_dir(w.0.join("custom")).unwrap();
+    refused("custom/compile_commands.json", "입력");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("custom", w.0.join("alias")).unwrap();
+        refused("alias/compile_commands.json", "입력");
+    }
+}
+
+/// A log named as a shard in a folder of shards would be read as one of them.
+#[test]
+fn build_progress_is_never_a_shard_of_the_folder_merged() {
+    let w = c_repo("v090-progress-shards");
+    for k in 0..2 {
+        let (shard, gathered) = (format!("{k}/2"), format!("shards/{k}.sg01"));
+        fs::create_dir_all(w.0.join("shards")).unwrap();
+        let more = ["--cache-dir", "cache", "--shard-by", "block", "--shard"];
+        let more = [&more[..], &[&shard, "--shard-gather-out", &gathered]].concat();
+        w.cli(&build_c("cdb.json", &more), 0);
+    }
+    let mut merge = build_c("cdb.json", &["--cache-dir", "cache", "--out", "o.json"]);
+    merge.extend(["--merge-shards", "shards", "--progress-jsonl"]);
+    let mut places = vec!["shards/progress.sg01", "shards/../shards/p.SG01"];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("shards", w.0.join("linked")).unwrap();
+        places.push("linked/progress.sg01");
+    }
+    let before = tree(&w);
+    for place in places {
+        for more in [&[][..], &["--overwrite"]] {
+            let text = w.cli(&[&merge[..], &[place], more].concat(), 2);
+            assert!(text.contains("--merge-shards 폴더"), "{text}");
+            assert_eq!(tree(&w), before, "{place} {more:?}");
+        }
+    }
+    // from within the folder, by its name alone
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
+    let within = ["build", "../repo", "--lang", "cpp", "--merge-shards", "."];
+    cmd.args(within).args(["--progress-jsonl", "p.sg01"]);
+    let out = cmd.current_dir(w.0.join("shards")).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(tree(&w), before);
+
+    // another name there, or the same elsewhere, is no shard of it
+    for place in ["shards/p.jsonl", "p.sg01"] {
+        w.cli(&[&merge[..], &[place, "--overwrite"]].concat(), 0);
+        log_events(&w, place, "cpp");
+    }
+}
+
 #[test]
 fn build_progress_of_python_has_its_phases() {
     let w = Workspace::new("v090-progress-py");
