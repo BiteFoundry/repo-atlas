@@ -195,7 +195,12 @@ fn reopen(path: &Path, run_id: &str) -> Result<File> {
     ensure!(path.is_file(), "not a regular file");
     let mut file = OpenOptions::new().read(true).append(true).open(path)?;
     let mut first = Vec::new();
-    BufReader::new((&file).take(FIRST_LINE)).read_until(b'\n', &mut first)?;
+    BufReader::new((&file).take(FIRST_LINE + 1)).read_until(b'\n', &mut first)?;
+    // the rest of a longer line is not known to be ours
+    ensure!(
+        first.len() as u64 <= FIRST_LINE || first.ends_with(b"\n"),
+        "not a {SCHEMA} file"
+    );
     let first: Value = serde_json::from_slice(&first).unwrap_or_default();
     ensure!(first["schema"] == SCHEMA, "not a {SCHEMA} file");
     ensure!(first["runId"] == run_id, "the progress of another run");
@@ -334,6 +339,19 @@ mod tests {
             fs::write(&path, other).unwrap();
             assert!(open("r1", true).is_err(), "{other}");
             assert_eq!(fs::read_to_string(&path).unwrap(), other);
+        }
+        // a valid start that fills all that is read of a line which goes on
+        let line = |end: &str| {
+            let start = json!({"schema": SCHEMA, "runId": "r1"}).to_string();
+            let pad = " ".repeat(FIRST_LINE as usize - start.len());
+            start + &pad + end
+        };
+        fs::write(&path, line("x\n")).unwrap();
+        assert!(open("r1", true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), line("x\n"));
+        for end in ["\n", ""] {
+            fs::write(&path, line(end)).unwrap();
+            open("r1", true).unwrap();
         }
         fs::remove_dir_all(dir).unwrap();
     }

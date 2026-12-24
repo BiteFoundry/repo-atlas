@@ -496,24 +496,46 @@ static HYPERFINE_INSTRUCTIONS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether hyperfine's stderr says that this host cannot count instructions.
 pub fn is_metric_unsupported_error(stderr: &str) -> bool {
+    let has = |text: &str, words: &[&str]| words.iter().any(|w| text.contains(w));
     let text = stderr.to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
     // The workload started, so its metrics were accepted.
-    if has(&["non-zero exit code", "terminated by signal", "timed out"]) {
+    let ran = ["non-zero exit code", "terminated by signal", "timed out"];
+    if has(&text, &ran) {
         return false;
     }
-    has(&["perf_event_paranoid", "failed to open perf"])
-        || text.contains("instructions")
-            && has(&[
-                "unsupported",
-                "not supported",
-                "unknown",
-                "invalid",
-                "permission",
-                "perf_event",
-                "not available",
-                "not allowed",
-            ])
+    // An error and its cause are one message. Any other line may be the workload's own.
+    text.replace("\n\ncaused by:\n", " ").lines().any(|line| {
+        let refused = [
+            "unsupported",
+            "not supported",
+            "unknown",
+            "unexpected",
+            "unrecognized",
+            "invalid",
+            "permission",
+            "not available",
+            "not allowed",
+        ];
+        let counter = [
+            "metric",
+            "pmu",
+            "perf_event",
+            "perf event",
+            "hardware counter",
+            "count instructions",
+        ];
+        let perf = [
+            "perf_event_paranoid",
+            "perf_event_open",
+            "failed to open perf event",
+            "failed to open perf_event",
+            "failed to open perf counter",
+        ];
+        has(line, &perf)
+            || has(line, &refused)
+                && (line.contains("--metrics")
+                    || line.contains("instructions") && has(line, &counter))
+    })
 }
 
 /// One run timed in wall clock, without asking for instructions.
@@ -1243,6 +1265,10 @@ fi
             "Error: cannot count instructions\n\nCaused by:\n    Permission denied (os error 13)",
             "consider lowering /proc/sys/kernel/perf_event_paranoid",
             "Failed to open perf counter",
+            "Error: Failed to open perf event: No such file or directory (os error 2)",
+            "perf_event_open: Operation not permitted",
+            "error: unexpected argument '--metrics' found",
+            "Error: hardware counter for instructions is not available",
         ] {
             assert!(is_metric_unsupported_error(stderr), "{stderr}");
         }
@@ -1250,6 +1276,10 @@ fi
             "",
             "Error: Command terminated with non-zero exit code: 1",
             "bench: invalid instructions in input\nError: Command terminated with non-zero exit code: 2",
+            "bench: invalid instructions in input",
+            "failed to open performance.log",
+            "failed to open perf.data",
+            "bench: invalid instructions in input\nbench: wrote metrics.json",
             "decoding instructions timed out: permission",
             "error: invalid input file",
             "wrote 12 instructions",

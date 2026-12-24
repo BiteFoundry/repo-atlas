@@ -97,20 +97,29 @@ fn measured_cells(role: &str, w: &Value) -> String {
     )
 }
 
-/// The metric that all measurements share, or that they differ.
-fn time_metric<'a>(measured: impl Iterator<Item = &'a Value>) -> Option<&'a str> {
-    let measured: Vec<_> = measured.collect();
-    let mut metrics = measured.iter().filter_map(|w| w["timeMetric"].as_str());
-    let actual = metrics.next()?;
-    let fell_back =
-        |w: &Value| w["timeMetric"] == "wall" && w["requestedTimeMetric"] == "instructions";
-    Some(if metrics.any(|m| m != actual) {
-        "mixed"
-    } else if actual == "wall" && measured.iter().any(|w| fell_back(w)) {
-        "wall (requested instructions — fell back to wall)"
-    } else {
-        actual
-    })
+const FELL_BACK: &str = " (requested instructions — fell back to wall)";
+
+/// The actual and the requested metric of a measurement of a candidate.
+fn metrics(w: &Value) -> (&Value, &Value) {
+    (&w["timeMetric"], &w["requestedTimeMetric"])
+}
+
+/// The metric that all measurements share, or "mixed", and whether one of them fell back from
+/// instructions to wall. Each has the actual and the requested metric.
+fn time_metric<'a>(
+    measured: impl Iterator<Item = (&'a Value, &'a Value)>,
+) -> Option<(&'a str, bool)> {
+    let (mut shared, mut fell_back) = (None, false);
+    for (actual, requested) in measured {
+        let Some(actual) = actual.as_str() else {
+            continue;
+        };
+        fell_back |= actual == "wall" && requested == "instructions";
+        if *shared.get_or_insert(actual) != actual {
+            shared = Some("mixed");
+        }
+    }
+    Some((shared?, fell_back))
 }
 
 fn workload_table<'a>(
@@ -232,8 +241,14 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
         )
     };
     let measured = || rows.iter().chain(verifies.last()).flat_map(workloads);
-    if let Some(label) = time_metric(measured()) {
-        writeln!(heading, "- timeMetric: {label}")?;
+    if let Some((label, fell_back)) = time_metric(measured().map(metrics)) {
+        // of a mixed log it says no more, as before v0.9.0
+        let note = if fell_back && label == "wall" {
+            FELL_BACK
+        } else {
+            ""
+        };
+        writeln!(heading, "- timeMetric: {label}{note}")?;
     }
     let unit = if beam { "arm-seconds" } else { "seconds" };
     if rsi && rows.iter().any(|r| r["stageSeconds"].is_object()) {
@@ -311,13 +326,25 @@ fn render(text: &str, run: Option<&str>) -> anyhow::Result<String> {
             changes,
         )?;
     }
-    let ranged = |(_, w): (&str, &Value)| bounds(w, "speedupPct").is_some();
-    if rsi && rows.iter().flat_map(by_role).any(ranged) {
+    let ranged = |row: &Value| {
+        by_role(row).any(|(_, w)| {
+            let keys = ["speedupPct", "wallSpeedupPct", "rssReductionPct"];
+            keys.iter().any(|key| bounds(w, key).is_some())
+        })
+    };
+    if rsi && rows.iter().chain(verifies.last()).any(ranged) {
         round_summary(&mut table, &candidates)?;
     }
-    let finals = candidates
-        .iter()
-        .map(|(_, attempts)| attempts[attempts.len() - 1]);
+    // An attempt that failed before it was measured does not hide what an earlier one measured. A
+    // log without ranges reads as before.
+    let finals = candidates.iter().map(|(_, attempts)| {
+        let last = attempts[attempts.len() - 1];
+        let mut earlier = attempts.iter().rev().filter(|r| ranged(r));
+        match by_role(last).next() {
+            Some(_) => last,
+            None => earlier.next().copied().unwrap_or(last),
+        }
+    });
     if finals
         .clone()
         .flat_map(workloads)
@@ -433,8 +460,13 @@ pub fn markdown(data: &Value) -> String {
         all.filter(|r| r["outcome"].is_string())
     };
     let measured = rows().chain([final_check]).flat_map(by_role);
-    if let Some(label) = time_metric(measured.map(|(_, w)| w)) {
-        let _ = writeln!(md, "- timeMetric: {label}");
+    // a run without candidates has only what S0 measured
+    let baseline = workloads(&data["baselineSummary"]);
+    let baseline = baseline.map(|w| (&w["metric"], &w["requestedMetric"]));
+    if let Some((label, fell_back)) = time_metric(measured.map(|(_, w)| metrics(w)).chain(baseline))
+    {
+        let note = if fell_back { FELL_BACK } else { "" };
+        let _ = writeln!(md, "- timeMetric: {label}{note}");
     }
     if data["baselineSummary"].is_object() {
         md.push_str(&baseline_line(&data["baselineSummary"]));
@@ -750,6 +782,70 @@ not json
                 "wall | +5.00% (+3.10..+6.80%) | +5.00% | 0.5 | +2.00% (-1.00..+4.00%) |",
             );
         assert_eq!(two_rounds(extra), want);
+    }
+
+    const RANGE: &str = r#","minSpeedupPct":1,"maxSpeedupPct":4"#;
+
+    #[test]
+    fn a_failed_build_does_not_hide_the_ranges_measured_before_it() {
+        let log = |range: &str| {
+            r#"{"run":"r","round":1,"candidate":"f","outcome":"fail","stage":2,"reason":"slow","workloads":[{"name":"w","timeMetric":"wall","speedupPct":2RANGE}]}
+            {"run":"r","round":1,"candidate":"f","outcome":"fail","stage":1,"reason":"build","workloads":null}"#
+                .replace("RANGE", range)
+        };
+        let text = render(&log(RANGE), None).unwrap();
+        for part in [
+            "| 1 | f |  | 2 | fail | stage 1: build |",
+            "\n## Round summary\n",
+            "\n## Workload details\n",
+            "| 1 | f | w | train | wall | +2.00% (+1.00..+4.00%) |",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let text = render(&log(""), None).unwrap();
+        assert!(!text.contains("##"), "{text}");
+    }
+
+    #[test]
+    fn ranges_of_the_final_verification_alone_sum_up_the_rounds() {
+        let log = |range: &str| {
+            r#"{"run":"r","round":1,"candidate":"f","outcome":"commit","commit":"abc","workloads":[{"name":"w","timeMetric":"wall","speedupPct":2}]}
+            {"run":"r","round":0,"candidate":"final_verify","outcome":"verify","reproduced":true,"workloads":[{"name":"w","timeMetric":"wall","speedupPct":3RANGE}]}"#
+                .replace("RANGE", range)
+        };
+        let text = render(&log(RANGE), None).unwrap();
+        assert!(
+            text.contains("\n## Round summary\n") && text.contains("+3.00% (+1.00..+4.00%)"),
+            "{text}"
+        );
+        let text = render(&log(""), None).unwrap();
+        assert!(!text.contains("Round summary"), "{text}");
+    }
+
+    #[test]
+    fn v2_markdown_tells_of_a_fallback_that_only_the_baseline_shows() {
+        let label = |workloads: Value, rows: Value| {
+            let summary = json!({"workloads": workloads});
+            let md = markdown(&json!({"runId":"r","baselineSummary":summary,"rows":rows}));
+            let line = md.lines().find_map(|l| l.strip_prefix("- timeMetric: "));
+            line.map(str::to_owned)
+        };
+        let s0 = |metric| json!({"name":"w","metric":metric,"requestedMetric":"instructions"});
+        let row = |metric| {
+            json!([{"outcome":"commit","workloads":
+                [{"name":"w","timeMetric":metric,"requestedTimeMetric":"instructions"}]}])
+        };
+        let fell_back = |metric: &str| Some(format!("{metric}{FELL_BACK}"));
+        // --baseline-only, --benchmark-only or no candidate
+        assert_eq!(label(json!([s0("wall")]), json!([])), fell_back("wall"));
+        assert_eq!(label(json!([s0("wall")]), row("wall")), fell_back("wall"));
+        let both = json!([s0("instructions"), s0("wall")]);
+        assert_eq!(label(both, json!([])), fell_back("mixed"));
+        let counted = label(json!([s0("instructions")]), row("instructions"));
+        assert_eq!(counted.as_deref(), Some("instructions"));
+        // before v0.9.0 the summary did not have the requested metric
+        let old = label(json!([{"name":"w","metric":"wall"}]), json!([]));
+        assert_eq!(old.as_deref(), Some("wall"));
     }
 
     #[test]

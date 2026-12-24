@@ -517,6 +517,7 @@ fn rsi_loop(
     let memory_file = memory::resolve_path(a.memory.memory.as_deref(), &root)?;
     if policy.enabled {
         memory::check_v1_path(&memory_file, &repo)?;
+        memory::check_coverage(&memory_file, a.queue.coverage.as_deref())?;
     }
     let corpus = a.corpus.clone().unwrap_or_else(|| root.join("corpus"));
     let log_file = root.join("log.jsonl");
@@ -550,7 +551,27 @@ fn rsi_loop(
             &a.queue.metrics,
             &a.queue.coverage,
         ];
-        let mut forbidden = vec![repo.clone(), corpus.clone(), memory_file.clone()];
+        // `.atlas-harness`, or a part of it, may be a link that leads out of the repository.
+        let mut forbidden = vec![
+            repo.clone(),
+            root.clone(),
+            log_file.clone(),
+            root.join("runs"),
+            wt.clone(),
+            corpus.clone(),
+            memory_file.clone(),
+        ];
+        // The repository may be given by one of its folders.
+        let real = config::normalized(&repo)?;
+        let top = real.ancestors().find(|d| d.join(".git").exists());
+        forbidden.extend(top.map(Path::to_owned));
+        if let Some(dir) = &a.target_dir {
+            // The arms of an interrupted batch too, which may have been wider.
+            let saved = fs::read_dir(state.join("beam")).map_or(0, Iterator::count);
+            for i in 0..cfg.target.beam_width.max(saved) {
+                forbidden.push(beam::arm_target(&std::path::absolute(dir)?, i));
+            }
+        }
         forbidden.extend(given.into_iter().flatten().cloned());
         let writer = ProgressWriter::open(path, &branch, a.resume, &forbidden)?;
         progress.get_or_init(|| writer);
@@ -887,6 +908,13 @@ fn final_verify(
         .rev()
         .find(|r| r["run"] == branch && r["outcome"] == "verify");
     if let Some(row) = latest.filter(|r| r["toCommit"] == head && r["verifyConfig"] == fp) {
+        let last = rows.iter().rev().find(|r| r["run"] == branch);
+        if last.is_some_and(|r| r["outcome"] != "verify") {
+            // Attempts since then promoted nothing. The run ends with its verification again.
+            let mut again = row.clone();
+            again["ts"] = json!(now());
+            writeln!(log, "{again}")?;
+        }
         return verify_summary(row);
     }
 

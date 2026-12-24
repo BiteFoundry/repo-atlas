@@ -1,7 +1,11 @@
 //! `atlas-harness status`: where a run stands, from the files it keeps. Nothing is written, and no
 //! holdout workload's name, number or error is shown.
 
-use crate::{ledger, progress, report};
+use crate::{
+    export::{self, MARK as EXPORT_MARK},
+    ledger, progress, report,
+    workspace::stage_run::S0Stage,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::Value;
@@ -89,6 +93,15 @@ pub(crate) fn inspect(path: &Path, run: Option<&str>) -> Result<StatusReport> {
         if state.is_dir() {
             return inspect_state(&state, run);
         }
+        // before the folders of a run: an export may lie next to others of those names
+        let marker = json(&path.join(EXPORT_MARK))?;
+        if !marker.is_null() {
+            let id = marker["runId"].as_str().unwrap_or_default();
+            // the output of a run may be its state root itself
+            if !path.join("runs").join(id).join("private").is_dir() {
+                return inspect_export(path, run);
+            }
+        }
         if path.join("private").is_dir() {
             return inspect_run(path, run);
         }
@@ -104,8 +117,6 @@ pub(crate) fn inspect(path: &Path, run: Option<&str>) -> Result<StatusReport> {
     };
     look().with_context(|| path.display().to_string())
 }
-
-const EXPORT_MARK: &str = ".atlas-harness-export.json";
 
 /// The JSON file at `path`, null when there is none.
 fn json(path: &Path) -> Result<Value> {
@@ -199,8 +210,18 @@ fn inspect_run(dir: &Path, run: Option<&str>) -> Result<StatusReport> {
     }
     let summary = json(&p.join("baseline-summary.json"))?;
     let saved = json(&p.join("s0-progress.json"))?;
-    let stages = saved["completedStages"].as_array();
-    s.completed_stages = (stages.into_iter().flatten()).filter_map(string).collect();
+    s.completed_stages = if saved.is_null() {
+        // only a run in stages keeps s0-progress.json, any other just the time of each stage
+        let stages = S0Stage::ALL.map(|stage| serde_json::json!(stage));
+        let done = |stage: &&Value| {
+            let name = stage.as_str().unwrap_or_default();
+            summary["durationsMs"][name].is_number() && summary["failedPhase"] != name
+        };
+        stages.iter().filter(done).filter_map(string).collect()
+    } else {
+        let stages = saved["completedStages"].as_array();
+        (stages.into_iter().flatten()).filter_map(string).collect()
+    };
     s.elapsed_seconds = s
         .elapsed_seconds
         .or_else(|| saved["elapsedSeconds"].as_u64());
@@ -254,7 +275,10 @@ fn folders(dir: &Path) -> Result<Vec<String>> {
 
 fn inspect_export(dir: &Path, run: Option<&str>) -> Result<StatusReport> {
     let marker = json(&dir.join(EXPORT_MARK))?;
-    let report = json(&dir.join("report.json"))?;
+    let report = match export::committed_report(dir)? {
+        Some(report) => report,
+        None => json(&dir.join("report.json"))?,
+    };
     let run_id = string(&report["runId"]).or_else(|| string(&marker["runId"]));
     ensure!(
         run.is_none_or(|r| run_id.as_deref() == Some(r)),
@@ -277,10 +301,11 @@ fn inspect_export(dir: &Path, run: Option<&str>) -> Result<StatusReport> {
     Ok(s)
 }
 
-/// The number that names a v1 run: `atlas-harness/<stamp>` in the log, `runs/<stamp>`.
+/// The number that names a v1 run: `atlas-harness/<stamp>` in the log, `<stamp>` in `runs`.
 fn stamp(run: &str) -> Option<u64> {
+    let run = run.trim();
     // v2 names are padded with zeros and end in a process number
-    let name = run.trim().rsplit('/').next()?;
+    let name = run.strip_prefix("atlas-harness/").unwrap_or(run);
     name.parse().ok().filter(|n: &u64| n.to_string() == name)
 }
 
@@ -321,8 +346,8 @@ fn inspect_v1(state: &Path, run: Option<&str>) -> Result<StatusReport> {
         return Ok(s);
     }
     let batch = json(&dir.join("beam/batch.json"))?;
+    let len = |key: &str| batch[key].as_array().map_or(0, Vec::len);
     if !batch.is_null() {
-        let len = |key: &str| batch[key].as_array().map_or(0, Vec::len);
         let finalized = batch["finalized"].as_array().into_iter().flatten();
         s.batch = Some(BatchStatus {
             round: batch["round"].as_u64(),
@@ -335,9 +360,14 @@ fn inspect_v1(state: &Path, run: Option<&str>) -> Result<StatusReport> {
         });
         s.round = s.round.max(batch["round"].as_u64());
     }
-    // latest-rsi names a run once its baseline is measured
-    let measured = started.is_some_and(|n| n >= id) || !of_run.is_empty();
-    match of_run.last().filter(|r| r["outcome"] == "verify") {
+    // base.head, and then latest-rsi, name a run once its baseline is measured
+    let measured = dir.join("base.head").is_file() || started == Some(id) || !of_run.is_empty();
+    // a resumed run has its batch before it logs anything after the verification
+    let active = len("finalized") < len("assigned");
+    match of_run
+        .last()
+        .filter(|r| r["outcome"] == "verify" && !active)
+    {
         Some(verify) => {
             s.state = "completed";
             s.final_verify_passed = verify["reproduced"].as_bool();
@@ -423,6 +453,25 @@ mod tests {
         put(p.join("s0-progress.json"), &j!({"completedStages": []}));
         put(p.join("baseline-summary.json"), &j!({"durationsMs": {}}));
         assert_eq!(state().state, "in_progress_s0");
+
+        // a run that is not in stages has only the summary, also of a stage that failed
+        fs::remove_file(p.join("s0-progress.json")).unwrap();
+        let durations = j!({"index": 0, "generate_cdb": 2, "collect_s0": 1});
+        put(
+            p.join("baseline-summary.json"),
+            &j!({"durationsMs": durations}),
+        );
+        let s = state();
+        assert_eq!(s.state, "partial_s0");
+        assert_eq!(s.completed_stages, ["collect_s0", "generate_cdb", "index"]);
+        put(
+            p.join("baseline-summary.json"),
+            &j!({"durationsMs": durations, "failedPhase": "index", "failedDetail": "exit 1"}),
+        );
+        let s = state();
+        assert_eq!(s.state, "failed_s0");
+        assert_eq!(s.completed_stages, ["collect_s0", "generate_cdb"]);
+        put(p.join("baseline-summary.json"), &j!({"durationsMs": {}}));
 
         let done = j!({"completedStages": ["collect_s0", "index"], "elapsedSeconds": 9});
         put(p.join("s0-progress.json"), &done);
@@ -534,6 +583,64 @@ mod tests {
     }
 
     #[test]
+    fn status_of_an_export_is_that_of_its_committed_bundle() {
+        let dir = fixture::temp("status-bundle");
+        let bundle = |stop| export::Bundle {
+            baseline: Default::default(),
+            accepted_patch: vec![],
+            changes: j!([]),
+            report_md: String::new(),
+            report_json: j!({"runId": "r", "snapshotId": "a", "stopReason": stop}),
+        };
+        export::publish(&dir, "r", &bundle("baseline_only")).unwrap();
+        let old = [EXPORT_MARK, "report.json"].map(|n| (n, fs::read(dir.join(n)).unwrap()));
+        export::publish(&dir, "r", &bundle("max_rounds")).unwrap();
+        // interrupted before it refreshed the files next to the bundles
+        for (name, data) in &old[usize::from(cfg!(not(unix)))..] {
+            fs::write(dir.join(name), data).unwrap();
+        }
+        for other in ["private", "runs/other/private"] {
+            fs::create_dir_all(dir.join(other)).unwrap();
+        }
+        let s = inspect(&dir, None).unwrap();
+        assert_eq!((s.layout, s.state), ("export", "completed"));
+        assert_eq!(s.stop_reason.as_deref(), Some("max_rounds"));
+        assert_eq!(fs::read(dir.join("report.json")).unwrap(), old[1].1);
+
+        put(dir.join(".bundles/2/report.json"), &j!({"runId": "other"}));
+        assert!(inspect(&dir, None).is_err());
+        // a state root that is its own output
+        fs::remove_dir(dir.join("private")).unwrap();
+        fs::create_dir_all(dir.join("runs/r/private")).unwrap();
+        assert_eq!(inspect(&dir, Some("r")).unwrap().layout, "v2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn status_of_a_v1_run_is_not_told_by_a_newer_one() {
+        let repo = fixture::temp("status-v1-older");
+        let state = repo.join(".atlas-harness");
+        for run in ["100", "200"] {
+            fs::create_dir_all(state.join("runs").join(run)).unwrap();
+        }
+        let latest = state.join("runs/latest-rsi");
+        fs::write(&latest, "atlas-harness/200").unwrap();
+        let of = |run| inspect(&repo, run).unwrap().state;
+        assert_eq!(of(Some("200")), "in_progress_rsi");
+        // it ended while its baseline was measured
+        assert_eq!(of(Some("100")), "in_progress_s0");
+        fs::write(state.join("runs/100/base.head"), "0").unwrap();
+        assert_eq!(of(Some("100")), "in_progress_rsi");
+
+        fs::write(&latest, "bogus/200").unwrap();
+        assert_eq!(of(Some("200")), "in_progress_s0");
+        fs::write(&latest, "200\n").unwrap();
+        assert_eq!(of(None), "in_progress_rsi");
+        assert!(inspect(&repo, Some("bogus/100")).is_err());
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn status_of_v1_runs() {
         let repo = fixture::temp("status-v1");
         // folders of the repository's own
@@ -574,6 +681,11 @@ mod tests {
         let mut rows = vec![legacy, row("fail"), row("commit"), row("verify")];
         rows[3]["reproduced"] = j!(true);
         log(state.join("log.jsonl"), &rows);
+        // resumed after the verification: the batch runs and has logged nothing yet
+        let s = inspect(&repo, None).unwrap();
+        assert_eq!((s.state, s.phase), ("in_progress_rsi", Some("optimize")));
+        assert_eq!(s.final_verify_passed, None);
+        fs::remove_file(dir.join("beam/batch.json")).unwrap();
         let s = inspect(&repo, None).unwrap();
         assert_eq!((s.state, s.committed, s.rejected), ("completed", 1, 1));
         assert_eq!(s.final_verify_passed, Some(true));
