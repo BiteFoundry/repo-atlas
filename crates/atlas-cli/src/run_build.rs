@@ -356,29 +356,33 @@ pub(super) fn up_to_date(
         to.unwrap_or("HEAD")
     );
     if !same_file(&from, out) {
-        // Rust history skips validation when there is no new commit.
-        let mut atlas = read_checked_with_cache(&from, use_bin_cache)?;
+        // Stage a streaming copy first and validate that exact temp file so memory and disk bytes
+        // cannot diverge even if `from` is replaced concurrently.
         let mut staged = StagedSet::default();
-        let mut written_source = None;
-        staged.write(out, |w| {
-            let mut hw = atlas_model::binary::HashingWriter::new(w);
-            std::io::copy(&mut std::fs::File::open(&from)?, &mut hw)?;
-            let (_, src) = hw.into_source(env!("CARGO_PKG_VERSION"));
-            written_source = Some(src);
-            Ok(())
-        })?;
+        let tmp = staged.reserve(out)?;
+        let written_source = {
+            let mut src = std::fs::File::open(&from)
+                .with_context(|| format!("{} 읽기 실패", from.display()))?;
+            let dst = std::fs::File::create(&tmp)
+                .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+            let mut hw = atlas_model::binary::HashingWriter::new(
+                std::io::BufWriter::with_capacity(256 * 1024, dst),
+            );
+            std::io::copy(&mut src, &mut hw)
+                .and_then(|_| hw.flush())
+                .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+            hw.into_source(env!("CARGO_PKG_VERSION")).1
+        };
+        let mut atlas = read_checked_with_cache(&tmp, false)?;
         staged.commit()?;
-        if bin_cache && let Some(src) = &written_source {
-            publish_bin_cache(out, &mut atlas, src);
+        if bin_cache {
+            publish_bin_cache(out, &mut atlas, &written_source);
         }
         s.push_str(&format!("{}에 그대로 복사함\n", out.display()));
     } else if bin_cache {
-        let mut atlas = read_checked_with_cache(&from, use_bin_cache)?;
-        if let Ok(mut f) = std::fs::File::open(out)
-            && let Ok(src) = atlas_model::binary::Source::of(&mut f, env!("CARGO_PKG_VERSION"))
-        {
-            publish_bin_cache(out, &mut atlas, &src);
-        }
+        // `load_validated_result(..., true)` hashes, validates, re-verifies on the same open file
+        // handle, and publishes the `.abin` cache without TOCTOU.
+        read_checked_with_cache(&from, true)?;
     }
     stdout.write_all(s.as_bytes()).context("출력 실패")?;
     Ok(())

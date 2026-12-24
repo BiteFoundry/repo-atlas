@@ -561,7 +561,7 @@ impl Inputs {
                 jobs: 1,
                 ..Default::default()
             },
-            active_pch_groups: BTreeSet::new(),
+            pch_groups: BTreeMap::new(),
             parsed: Vec::new(),
         };
         work(&mut filler)?;
@@ -918,7 +918,7 @@ impl Inputs {
                 jobs,
             };
             let mut pch_stats: Option<PchStats> = None;
-            let mut active_pch_groups: BTreeSet<String> = BTreeSet::new();
+            let mut pch_groups: BTreeMap<String, (BTreeSet<usize>, bool)> = BTreeMap::new();
             let mut worker_rss: Option<u64> = None;
             let mut regathered_timings: Vec<Option<UnitCostRecord>> = vec![None; units.len()];
             let mut regather = |sess: &mut cache::Session<'_>, range: (usize, usize)| {
@@ -940,14 +940,14 @@ impl Inputs {
                     slice_gather,
                 )?;
                 worker_rss = worker_rss.max(run.worker_peak_rss);
-                active_pch_groups.extend(run.pch_active_groups);
+                merge_pch_groups(&mut pch_groups, run.pch_groups);
                 if let Some(stats) = run.pch_stats {
                     match &mut pch_stats {
                         Some(existing) => existing.merge_from(stats),
                         None => pch_stats = Some(stats),
                     }
                     if let Some(p) = pch_stats.as_mut() {
-                        p.groups_active = active_pch_groups.len();
+                        apply_pch_group_counts(p, &pch_groups);
                     }
                 }
                 for (i, slot) in regathered_timings[range.0..range.1].iter_mut().enumerate() {
@@ -1087,8 +1087,8 @@ struct Filler<'a> {
     session: cache::Session<'a>,
     diagnostics: Option<Diagnostics>,
     report: BuildReport,
-    /// distinct command-group IDs that were active in at least one batch
-    active_pch_groups: BTreeSet<String>,
+    /// distinct command-group IDs -> `(global unit indices, any_active)` across batches
+    pch_groups: BTreeMap<String, (BTreeSet<usize>, bool)>,
     /// the units parsed so far, by their place in `all`
     parsed: Vec<(usize, Option<UnitCostRecord>)>,
 }
@@ -1144,14 +1144,14 @@ impl Filler<'_> {
         report.translation_units += plain.len();
         report.jobs = report.jobs.max(jobs);
         report.worker_peak_rss_bytes = report.worker_peak_rss_bytes.max(run.worker_peak_rss);
-        self.active_pch_groups.extend(run.pch_active_groups.clone());
+        merge_pch_groups(&mut self.pch_groups, std::mem::take(&mut run.pch_groups));
         if let Some(stats) = run.pch_stats.take() {
             match &mut report.pch {
                 Some(existing) => existing.merge_from(stats),
                 None => report.pch = Some(stats),
             }
             if let Some(p) = report.pch.as_mut() {
-                p.groups_active = self.active_pch_groups.len();
+                apply_pch_group_counts(p, &self.pch_groups);
             }
         }
         let coverage = CoverageScope::of(self.scope);
@@ -1298,6 +1298,26 @@ fn snapshot_of(extra: &Extra) -> Option<SnapshotMeta> {
         label: extra.snapshot_label.clone(),
         tool_version: Some(env!("CARGO_PKG_VERSION").into()),
     })
+}
+
+fn merge_pch_groups(
+    into: &mut BTreeMap<String, (BTreeSet<usize>, bool)>,
+    batch: BTreeMap<String, (BTreeSet<usize>, bool)>,
+) {
+    for (id, (units, active)) in batch {
+        let entry = into.entry(id).or_default();
+        entry.0.extend(units);
+        entry.1 |= active;
+    }
+}
+
+fn apply_pch_group_counts(
+    stats: &mut PchStats,
+    groups: &BTreeMap<String, (BTreeSet<usize>, bool)>,
+) {
+    stats.groups_total = groups.len();
+    stats.groups_active = groups.values().filter(|(_, active)| *active).count();
+    stats.groups_singleton = groups.values().filter(|(u, _)| u.len() == 1).count();
 }
 
 /// Normalized checkout root and optional CMake build folder recorded in `SG01` headers so a

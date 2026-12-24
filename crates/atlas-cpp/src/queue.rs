@@ -74,22 +74,32 @@ fn claims(dir: &Path) -> PathBuf {
 
 /// Clears what stopped builds left (`--reclaim-claims`): their claims, and the lock of a plan none
 /// of them published. When a plan is already published, validates its fingerprint and unit-order
-/// permutation against `expected_plan` BEFORE removing any claim. For when no build works on the
-/// queue.
+/// permutation against `expected_plan` BEFORE removing any claim. Propagates filesystem errors on
+/// `plan.json` lookup via `try_exists()` instead of treating them as absence.
 pub(crate) fn reclaim(dir: &Path, expected_plan: &Plan) -> anyhow::Result<()> {
     let published = dir.join("plan.json");
-    if published.exists() {
+    if published
+        .try_exists()
+        .with_context(|| format!("{} 확인 실패", published.display()))?
+    {
         read_plan(&published, expected_plan)?;
     } else {
         for name in ["plan.lock", "plan.tmp"] {
             let path = dir.join(name);
-            if path.exists() {
+            if path
+                .try_exists()
+                .with_context(|| format!("{} 확인 실패", path.display()))?
+            {
                 remove(&path)?;
             }
         }
     }
-    if claims(dir).exists() {
-        for entry in std::fs::read_dir(claims(dir))? {
+    let claims_dir = claims(dir);
+    if claims_dir
+        .try_exists()
+        .with_context(|| format!("{} 확인 실패", claims_dir.display()))?
+    {
+        for entry in std::fs::read_dir(&claims_dir)? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "claim") {
                 remove(&path)?;

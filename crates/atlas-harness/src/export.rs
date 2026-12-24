@@ -125,8 +125,9 @@ impl StagedTemp {
 
     pub(crate) fn commit(mut self, dst: &Path) -> Result<()> {
         let dir = dst.parent().context("missing parent")?;
-        let tmp = self.tmp.take().context("already committed")?;
-        fs::rename(&tmp, dst)?;
+        let tmp = self.tmp.as_deref().context("already committed")?;
+        fs::rename(tmp, dst)?;
+        self.tmp = None;
         sync_dir(dir)
     }
 }
