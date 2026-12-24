@@ -1083,6 +1083,7 @@ pub fn restore(base: &Atlas, root: &Path, row: &Value) -> anyhow::Result<Candida
         tests: 0,
         members,
         type_def,
+        brief: None,
     })
 }
 

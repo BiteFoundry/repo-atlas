@@ -4,6 +4,7 @@
 
 mod args;
 mod build;
+mod cache_cmd;
 mod cdb;
 mod chart;
 mod cpp_build;

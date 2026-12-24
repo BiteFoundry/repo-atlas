@@ -83,6 +83,8 @@ pub struct ProtectedContext {
     pub runs_dir: PathBuf,
     /// The current run's private folder.
     pub extra_private: Option<PathBuf>,
+    /// Cross-run RSI learning memory file, if enabled.
+    pub memory_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1748,6 +1750,7 @@ mod tests {
             prepared_dir: Some(at("prepared")),
             runs_dir: at("state/runs"),
             extra_private: Some(at("state/runs/1/private")),
+            memory_file: None,
         };
         // The host's own HOME also holds the temporary folder on Windows.
         let mut protected = protected_paths(&exec, &ctx);

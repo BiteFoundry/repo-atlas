@@ -589,10 +589,23 @@ macro_rules! choices {
 choices!(VcsKind, P4, Git);
 choices!(Baseline, Have, Prepared, Submitted);
 choices!(UnopenedChanges, Reject, RestoreHave);
+choices!(NewFilesPolicy, Reject, Discard);
+choices!(AtlasMode, Strict, Partial, CandidatesOnly);
 choices!(Symlinks, Resolve, Keep);
 choices!(Sandbox, Bwrap, Custom);
 choices!(TestFormat, ExitCode, Json, Junit, Ctest);
 choices!(OracleV2, FileEqual, StdoutEqual, Custom);
+
+impl NewFilesPolicy {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Reject)
+    }
+}
+impl AtlasMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -640,6 +653,8 @@ pub struct Workspace {
     pub readonly: Vec<String>,
     pub external_inputs: Vec<String>,
     pub static_generated_inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "NewFilesPolicy::is_default")]
+    pub new_files: NewFilesPolicy,
 }
 fn dot() -> PathBuf {
     ".".into()
@@ -685,6 +700,12 @@ pub struct Cpp {
     /// Rebuild the whole index when an update covers too little. Otherwise reject the candidate.
     #[serde(skip_serializing_if = "is_true")]
     pub allow_full_reindex: bool,
+    /// How a supplied `--atlas` is adopted when S0 differs from it.
+    #[serde(default, skip_serializing_if = "AtlasMode::is_default")]
+    pub atlas_mode: AtlasMode,
+    /// Optional path prefix stripped from supplied `--atlas` paths in `partial`/`candidates-only` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas_strip_prefix: Option<String>,
 }
 impl Default for Cpp {
     fn default() -> Self {
@@ -706,6 +727,8 @@ impl Default for Cpp {
             base_report: None,
             index_cmd: None,
             allow_full_reindex: true,
+            atlas_mode: AtlasMode::default(),
+            atlas_strip_prefix: None,
         }
     }
 }
@@ -747,7 +770,7 @@ pub struct Execution {
     pub build: Option<CmdSpec>,
     pub release_bin: String,
     pub test: Option<CmdSpec>,
-    pub test_format: TestFormat,
+    pub test_format: Option<TestFormat>,
     pub benchmark: Option<CmdSpec>,
     pub extra_check: Option<CmdSpec>,
     #[serde(default = "timeout")]
@@ -1044,9 +1067,9 @@ impl ConfigV2 {
             "specify the built executable",
         );
         require(
-            e.test_format != TestFormat::ExitCode,
+            e.test_format.is_some(),
             "execution.test_format",
-            "use json, junit or ctest instead of exit-code",
+            "specify json, junit, ctest or exit-code",
         );
         require(
             !e.env
@@ -1788,7 +1811,7 @@ directory = "{state}/export"
             ),
             ("build = [\"make\"]", "", "execution.build"),
             ("test = { argv = [\"tests\"] }", "", "execution.test"),
-            ("\"ctest\"", "\"exit-code\"", "execution.test_format"),
+            ("test_format = \"ctest\"", "", "execution.test_format"),
             ("CXX", "P4PORT", "execution.env"),
             ("CXX", "p4tickets", "execution.env"),
             ("[\"wrap\"]", "[]", "execution.sandbox_cmd"),

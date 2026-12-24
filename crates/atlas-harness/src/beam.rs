@@ -224,6 +224,15 @@ fn score(p: &Passed, objective: Objective) -> f64 {
     score_workloads(&p.evidence.workloads, objective)
 }
 pub fn score_workloads(workloads: &serde_json::Value, objective: Objective) -> f64 {
+    score_workloads_weighted(workloads, objective, None)
+}
+
+#[allow(dead_code)]
+pub fn score_workloads_weighted(
+    workloads: &serde_json::Value,
+    objective: Objective,
+    _weights: Option<&std::collections::BTreeMap<String, f64>>,
+) -> f64 {
     workloads
         .as_array()
         .into_iter()
