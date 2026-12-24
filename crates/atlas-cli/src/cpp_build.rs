@@ -2,6 +2,7 @@ use super::{BuildArgs, build, chart, format::*, load_config, merge, run_build};
 use crate::output_guard::{StagedSet, check_cdb};
 use anyhow::Context;
 use atlas_common::par;
+use atlas_cpp::progress::{ProgressSink, Span};
 use atlas_model::validate::validate_atlas_skip_body_hashes;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,7 @@ pub(super) fn cpp_snapshot(
 ) -> anyhow::Result<atlas_cpp::Built> {
     let (dir, exclude) = (&options.dir, &options.config.exclude);
     let mut b = atlas_cpp::build_with(options, extra)?;
+    let span = Span::start(extra.progress, "bridges");
     let bridge_start = std::time::Instant::now();
     let mut laps = atlas_cpp::Laps::new("cpp_build");
     let ran_bridge = !b.tcl.is_empty() || !b.py.is_empty() || merge::can_bridge_ts(&b.atlas);
@@ -58,6 +60,7 @@ pub(super) fn cpp_snapshot(
         None => merge::build_and_merge_ts(&mut b.atlas, dir, exclude)?,
     }
     laps.lap("bridges");
+    span.end();
     if ran_bridge {
         b.times
             .push(("브리지", bridge_start.elapsed().as_secs_f64()));
@@ -248,12 +251,33 @@ pub(super) fn build_cpp(
             args.diagnostics_out.as_deref(),
             args.cost_profile_out.as_deref(),
             args.shard_gather_out.as_deref(),
+            args.progress_jsonl.as_deref(),
         ],
     )?;
+    let (progress, overwrite) = (args.progress_jsonl.take(), args.overwrite);
     if args.estimate {
-        return run_estimate(dir, args, &config, stdout);
+        return run_build::with_progress(progress.as_deref(), overwrite, "cpp", |progress| {
+            let span = Span::start(progress, "estimate");
+            run_estimate(dir, args, &config, stdout)?;
+            span.end();
+            Ok(())
+        });
     }
+    // it may build in another process and not return: the progress file is the builder's to open
     rerun_with_found_libclang()?;
+    run_build::with_progress(progress.as_deref(), overwrite, "cpp", |progress| {
+        build_checked(dir, args, &config, shard, progress, stdout)
+    })
+}
+
+fn build_checked(
+    dir: &Path,
+    mut args: BuildArgs,
+    config: &atlas_common::config::Config,
+    shard: Option<(usize, usize)>,
+    progress: Option<&ProgressSink>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
     let name = match args.name.take() {
         Some(n) => n,
         None => std::path::absolute(dir)
@@ -281,7 +305,7 @@ pub(super) fn build_cpp(
             library: (args.library || config.repo.library).then_some(true),
         },
         commit,
-        config: &config,
+        config,
     };
     let cache = if args.no_cache {
         None
@@ -292,7 +316,7 @@ pub(super) fn build_cpp(
             None => atlas_cpp::cache::Cache::open_default()?,
         })
     };
-    index_cpp(options, args, cache.as_ref(), shard, stdout)
+    index_cpp(options, args, cache.as_ref(), shard, progress, stdout)
 }
 
 fn run_estimate(
@@ -365,6 +389,7 @@ fn index_cpp(
     args: BuildArgs,
     cache: Option<&atlas_cpp::cache::Cache>,
     shard: Option<(usize, usize)>,
+    progress: Option<&ProgressSink>,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let out = args.output().to_owned();
@@ -409,6 +434,7 @@ fn index_cpp(
                 reclaim_claims: args.reclaim_claims,
                 shard_gather_out,
                 merge_shards: args.merge_shards,
+                progress,
                 ..cpp_extra(args.cpp, cache, shard)
             };
             if let (Some(_), Some(cache)) = (extra.shard_queue.as_deref(), cache) {
@@ -434,12 +460,12 @@ fn index_cpp(
             (b, t)
         }
         Some(range) => {
-            let outcome =
-                atlas_cpp::history::build_history_owned(atlas_cpp::history::HistoryOptions {
-                    options,
-                    range,
-                    cache,
-                })?;
+            let history = atlas_cpp::history::HistoryOptions {
+                options,
+                range,
+                cache,
+            };
+            let outcome = atlas_cpp::history::build_history_owned_with_progress(history, progress)?;
             match outcome {
                 atlas_cpp::history::Outcome::Built(h) => {
                     let t = atlas_cpp::history::text(&h);
@@ -461,6 +487,7 @@ fn index_cpp(
             }
         }
     };
+    let span = Span::start(progress, "write");
     write_cpp(
         built,
         summary,
@@ -470,7 +497,9 @@ fn index_cpp(
         (report, staged),
         &out,
         stdout,
-    )
+    )?;
+    span.end();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

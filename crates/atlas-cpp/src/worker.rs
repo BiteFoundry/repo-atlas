@@ -1109,7 +1109,6 @@ pub(crate) fn run(
     progress: &mut dyn FnMut(bool),
     progress_sink: Option<&crate::progress::ProgressSink>,
 ) -> anyhow::Result<Ran> {
-    let _ = progress_sink;
     let jobs = jobs.clamp(1, units.len().max(1));
     let need_tu = matches!(out, Out::InOrder(_));
     let build = cached.and_then(|c| c.build());
@@ -1162,7 +1161,7 @@ pub(crate) fn run(
         worker_cap: max_rss.map(|limit| limit / 100 * 40 / jobs as u64),
     };
     match worker {
-        Some(start) => run_workers(&c, start, jobs, out, progress),
+        Some(start) => run_workers(&c, start, jobs, out, progress, progress_sink),
         None => run_here(&c, out, progress),
     }
 }
@@ -1559,6 +1558,7 @@ fn run_workers(
     jobs: usize,
     mut out: Out,
     progress: &mut dyn FnMut(bool),
+    progress_sink: Option<&crate::progress::ProgressSink>,
 ) -> anyhow::Result<Ran> {
     let (plan_units, active, at) = c.pch_units();
     let mut plan_to_shard = vec![None; plan_units.len()];
@@ -1604,6 +1604,7 @@ fn run_workers(
                     worker: Some(start),
                     active: active.as_deref(),
                     warm_only: false,
+                    progress: progress_sink,
                 };
                 pch::build_with(&plan_units, c.scope, &opts, &publish)
             })
