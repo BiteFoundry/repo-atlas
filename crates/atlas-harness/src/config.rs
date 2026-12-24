@@ -183,6 +183,19 @@ pub struct Profile {
     /// Function or command whose subtree the ingested profile is limited to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    /// Several of them, instead of `root`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<String>,
+}
+
+fn roots_of(root: &Option<String>, roots: &[String]) -> Vec<String> {
+    root.iter().chain(roots).cloned().collect()
+}
+
+impl Profile {
+    pub fn effective_roots(&self) -> Vec<String> {
+        roots_of(&self.root, &self.roots)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -200,6 +213,86 @@ pub struct Workload {
     pub oracle: Oracle,
     #[serde(default)]
     pub holdout: bool,
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
+    pub weight: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<Objective>,
+}
+
+fn default_weight() -> f64 {
+    1.0
+}
+fn is_default_weight(w: &f64) -> bool {
+    *w == default_weight()
+}
+fn valid_weight(w: f64) -> bool {
+    w.is_finite() && w > 0.0
+}
+
+/// What the scoring and the gates read of a workload of either version.
+pub(crate) trait WorkloadSpec {
+    fn name(&self) -> &str;
+    fn holdout(&self) -> bool;
+    fn weight(&self) -> f64;
+    fn objective(&self) -> Option<Objective>;
+}
+macro_rules! workload_spec {
+    ($($t:ty),+) => {$(
+        impl WorkloadSpec for $t {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn holdout(&self) -> bool {
+                self.holdout
+            }
+            fn weight(&self) -> f64 {
+                self.weight
+            }
+            fn objective(&self) -> Option<Objective> {
+                self.objective
+            }
+        }
+    )+};
+}
+workload_spec!(Workload, WorkloadV2);
+
+pub(crate) fn workload_weights<W: WorkloadSpec>(workloads: &[W]) -> BTreeMap<String, f64> {
+    let weight = |w: &W| (w.name().to_owned(), w.weight());
+    workloads.iter().map(weight).collect()
+}
+
+/// The workloads that set their own objective.
+pub(crate) fn workload_objectives<W: WorkloadSpec>(workloads: &[W]) -> BTreeMap<String, Objective> {
+    let own = |w: &W| Some((w.name().to_owned(), w.objective()?));
+    workloads.iter().filter_map(own).collect()
+}
+
+/// `train` or `holdout` by name, as the v2 run fingerprint has them.
+#[allow(dead_code, reason = "Wave 2 wires the v1 memory with it")]
+pub(crate) fn workload_roles<W: WorkloadSpec>(workloads: &[W]) -> BTreeMap<String, String> {
+    let role = |w: &W| if w.holdout() { "holdout" } else { "train" };
+    let role = |w: &W| (w.name().to_owned(), role(w).to_owned());
+    workloads.iter().map(role).collect()
+}
+
+/// Keeps the named training workloads. Every holdout stays, as the gate still needs it.
+#[allow(dead_code, reason = "Wave 2 adds the flag")]
+pub(crate) fn select_train_workloads<W: WorkloadSpec>(
+    workloads: &mut Vec<W>,
+    names: &[String],
+) -> Result<()> {
+    for name in names {
+        let found = workloads.iter().find(|w| w.name() == name);
+        let found = found.with_context(|| format!("unknown workload {name:?}"))?;
+        ensure!(!found.holdout(), "workload {name:?} is a holdout");
+    }
+    let named = |w: &W| names.is_empty() || names.iter().any(|n| n == w.name());
+    workloads.retain(|w| w.holdout() || named(w));
+    ensure!(
+        workloads.iter().any(|w| !w.holdout()),
+        "at least one non-holdout workload is required"
+    );
+    Ok(())
 }
 
 pub fn round0_bin(state: &Path) -> PathBuf {
@@ -215,7 +308,7 @@ pub fn verify_fingerprint(cfg: &Config, corpus: &Path) -> String {
         .map(|w| (&w.name, w.holdout, w.oracle, &w.cmd))
         .collect();
     let corpus = corpus.canonicalize().unwrap_or_else(|_| corpus.to_owned());
-    let bytes = serde_json::to_vec(&(
+    let mut bytes = serde_json::to_vec(&(
         cfg.target.objective,
         g.ab_pairs,
         g.time_metric,
@@ -231,6 +324,11 @@ pub fn verify_fingerprint(cfg: &Config, corpus: &Path) -> String {
         workloads,
     ))
     .unwrap();
+    // Appended only when set, so that a manifest without them keeps its fingerprint.
+    let tuned = |w: &&Workload| !is_default_weight(&w.weight) || w.objective.is_some();
+    for w in cfg.workloads.iter().filter(tuned) {
+        bytes.extend(serde_json::to_vec(&(&w.name, w.weight, w.objective)).unwrap());
+    }
     atlas_model::hash::file_hash(&bytes)[..16].to_owned()
 }
 
@@ -381,11 +479,19 @@ pub fn load_config(
         );
         ensure!(names.insert(name), "duplicate workload name {name:?}");
         ensure!(
+            valid_weight(w.weight),
+            "{name}: weight must be a positive number"
+        );
+        ensure!(
             w.oracle != Oracle::FileEqual || w.cmd.contains("{out}"),
             "{name}: file-equal requires {{out}} in cmd"
         );
     }
     let profile = &cfg.profile;
+    ensure!(
+        profile.root.is_none() || profile.roots.is_empty(),
+        "set profile.root or profile.roots, not both"
+    );
     let needs_corpus = |s: &str| s.contains("{corpus}");
     let channel = |cmds: &[String], cpu| {
         !cmds.is_empty()
@@ -843,6 +949,14 @@ pub struct ProfileV2 {
     pub strip_prefix: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<String>,
+}
+impl ProfileV2 {
+    #[allow(dead_code, reason = "Wave 2 passes them to ingest-profile")]
+    pub fn effective_roots(&self) -> Vec<String> {
+        roots_of(&self.root, &self.roots)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -857,6 +971,10 @@ pub struct WorkloadV2 {
     pub comparator_version_cmd: Option<CmdSpec>,
     #[serde(default)]
     pub holdout: bool,
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
+    pub weight: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<Objective>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1090,7 +1208,17 @@ impl ConfigV2 {
                 "provide the custom sandbox wrapper",
             ),
         }
+        require(
+            self.profile.root.is_none() || self.profile.roots.is_empty(),
+            "profile.roots",
+            "set profile.root or profile.roots, not both",
+        );
         for w in &self.workloads {
+            require(
+                valid_weight(w.weight),
+                &format!("workloads.{}.weight", w.name),
+                "use a positive number",
+            );
             if w.oracle == OracleV2::Custom {
                 require(
                     w.comparator.as_ref().is_some_and(CmdSpec::valid),
@@ -1239,6 +1367,119 @@ oracle = "file-equal"
         cfg.workloads[0].holdout = true;
         assert_ne!(verify_fingerprint(&cfg, &repo), key);
         fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn default_weights_and_objectives_keep_the_v070_fingerprint() {
+        let repo = temp("fingerprint-v070");
+        let mut cfg = load(&repo, MANIFEST).unwrap();
+        // the tuple that v0.7.0 hashed
+        let (g, b, w) = (&cfg.gate, &cfg.build, &cfg.workloads[0]);
+        let corpus = repo.canonicalize().unwrap();
+        let old = serde_json::to_vec(&(
+            cfg.target.objective,
+            g.ab_pairs,
+            g.time_metric,
+            g.min_speedup_pct,
+            g.min_rss_reduction_pct,
+            g.max_speed_regression_pct,
+            g.max_rss_regression_pct,
+            corpus.as_os_str().as_encoded_bytes(),
+            &b.release_bin,
+            &b.build_dir,
+            &b.build_cmd,
+            &b.profile_bin,
+            [(&w.name, w.holdout, w.oracle, &w.cmd)],
+        ))
+        .unwrap();
+        let old = atlas_model::hash::file_hash(&old)[..16].to_owned();
+        assert_eq!(verify_fingerprint(&cfg, &repo), old);
+        cfg.workloads[0].weight = 2.0;
+        let weighted = verify_fingerprint(&cfg, &repo);
+        cfg.workloads[0].weight = 1.0;
+        cfg.workloads[0].objective = Some(Objective::Memory);
+        let own = verify_fingerprint(&cfg, &repo);
+        assert!(weighted != old && own != old && own != weighted);
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn workload_tuning_and_roots_parse_and_validate_in_both_versions() {
+        let repo = temp("config-tuning");
+        let tuned = format!("{MANIFEST}weight = 2.5\nobjective = 'memory'");
+        let cfg = load(&repo, &tuned).unwrap();
+        assert_eq!(workload_weights(&cfg.workloads)["one"], 2.5);
+        assert_eq!(
+            workload_objectives(&cfg.workloads)["one"],
+            Objective::Memory
+        );
+        let cfg = load(&repo, MANIFEST).unwrap();
+        assert_eq!(cfg.workloads[0].weight, 1.0);
+        assert!(workload_objectives(&cfg.workloads).is_empty());
+        let v2 = |weight: &str| -> ConfigV2 {
+            let text = format!("[[workloads]]\nname='w'\ncmd='x'\noracle='file-equal'\n{weight}");
+            toml::from_str(&text).unwrap()
+        };
+        let json = serde_json::to_value(v2("")).unwrap();
+        for key in ["weight", "objective"] {
+            assert!(json["workloads"][0].get(key).is_none(), "{key}");
+        }
+        assert!(json["profile"].get("roots").is_none());
+        let fields = |cfg: &ConfigV2| -> Vec<String> {
+            let found = cfg.diagnostics(Path::new("client")).unwrap();
+            found.into_iter().map(|d| d.field).collect()
+        };
+        for weight in ["0.0", "-1.0", "nan", "inf"] {
+            let err = load(&repo, &format!("{MANIFEST}weight = {weight}"));
+            assert!(err.unwrap_err().to_string().contains("weight"), "{weight}");
+            let mut cfg = v2("weight = 3.0");
+            assert!(!fields(&cfg).contains(&"workloads.w.weight".into()));
+            cfg.workloads[0].weight = weight.parse().unwrap();
+            assert!(fields(&cfg).contains(&"workloads.w.weight".into()));
+        }
+
+        let roots = |line: &str| MANIFEST.replace("[profile]", &format!("[profile]\n{line}"));
+        for (line, want) in [
+            ("root = 'a'", &["a"][..]),
+            ("roots = ['a', 'b']", &["a", "b"]),
+            ("", &[]),
+        ] {
+            let cfg = load(&repo, &roots(line)).unwrap();
+            assert_eq!(cfg.profile.effective_roots(), want);
+            let p: ProfileV2 = toml::from_str(line).unwrap();
+            assert_eq!(p.effective_roots(), want);
+        }
+        let both = "root = 'a'\nroots = ['b']";
+        let err = load(&repo, &roots(both)).unwrap_err().to_string();
+        assert!(err.contains("not both"), "{err}");
+        let cfg: ConfigV2 = toml::from_str(&format!("[profile]\n{both}")).unwrap();
+        assert!(fields(&cfg).contains(&"profile.roots".into()));
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn train_selection_keeps_holdouts_and_rejects_bad_names() {
+        let make = || -> Vec<Workload> {
+            let one = |name: &str, holdout| {
+                let text =
+                    format!("name='{name}'\ncmd='x'\noracle='stdout-equal'\nholdout={holdout}");
+                toml::from_str(&text).unwrap()
+            };
+            vec![one("a", false), one("b", false), one("h", true)]
+        };
+        let select = |names: &[&str]| {
+            let mut all = make();
+            let names: Vec<_> = names.iter().map(|n| n.to_string()).collect();
+            select_train_workloads(&mut all, &names)?;
+            Ok::<_, anyhow::Error>(all.into_iter().map(|w| w.name).collect::<Vec<_>>())
+        };
+        assert_eq!(select(&["b"]).unwrap(), ["b", "h"]);
+        assert_eq!(select(&[]).unwrap(), ["a", "b", "h"]);
+        assert!(select(&["x"]).unwrap_err().to_string().contains("unknown"));
+        assert!(select(&["h"]).unwrap_err().to_string().contains("holdout"));
+        let mut only_holdout = make().split_off(2);
+        assert!(select_train_workloads(&mut only_holdout, &[]).is_err());
+        assert_eq!(workload_roles(&make())["h"], "holdout");
     }
 
     #[test]

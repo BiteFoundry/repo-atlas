@@ -48,9 +48,12 @@ pub(crate) struct IngestProfileArgs {
     /// 입력 형식: auto, json, perf, perf-script, folded, dhat, firefox (samply)
     #[arg(long, default_value = "auto")]
     pub format: String,
-    /// 이 함수나 커맨드 아래의 스택만 집계 (함수 id·symbol·이름, 커맨드 id·label)
+    /// 이 함수나 커맨드 아래의 스택만 집계 (함수 id·symbol·이름, 커맨드 id·label, 여러 번 쓸 수 있음)
     #[arg(long, value_name = "ID")]
-    pub root: Option<String>,
+    pub root: Vec<String>,
+    /// --root와 같지만 콜스택이 없는 입력에서는 무시 (여러 번 쓸 수 있음)
+    #[arg(long, value_name = "ID", conflicts_with = "root")]
+    pub root_if_stacks: Vec<String>,
     /// 입력의 경로에서 떼어 내 저장소 기준 경로로 만들 앞부분 (여러 번 쓸 수 있음)
     #[arg(long, value_name = "PREFIX")]
     pub strip_prefix: Vec<String>,
@@ -228,20 +231,57 @@ fn add_cpu(sum: &mut ProfileMetric, m: &ProfileMetric) {
     sum.ambiguous |= m.ambiguous;
 }
 
-fn cpu_rows(rows: Vec<Row<'_>>, totals: HashMap<&str, f64>, stats: &mut MetricsIngestStats) -> Cpu {
+/// A record that names several functions counts for none of them.
+fn cpu_rows(rows: Vec<Row<'_>>, stats: &mut MetricsIngestStats) -> Cpu {
     let mut profile = Cpu::new();
-    for (fns, what, mut m) in rows {
-        tally(stats, !fns.is_empty(), || what);
-        // A record naming several functions counts in full on each of them.
-        m.ambiguous |= fns.len() > 1;
-        for f in fns {
+    for (fns, what, m) in rows {
+        tally_outcome(stats, MatchOutcome::of(&fns), || what);
+        if let [f] = fns[..] {
             add_cpu(profile.entry(f.id.clone()).or_default(), &m);
         }
     }
-    for (id, pct) in totals {
-        profile.entry(id.into()).or_default().total_pct = Some(pct);
-    }
     profile
+}
+
+/// Summed sample weights as percentages of `whole`, divided once.
+fn shares(sums: BTreeMap<&str, ProfileMetric>, whole: f64) -> Cpu {
+    let share = |(id, mut m): (&str, ProfileMetric)| {
+        m.self_pct = m.self_pct / whole * 100.0;
+        m.total_pct = m.total_pct.map(|w| w / whole * 100.0);
+        (id.into(), m)
+    };
+    sums.into_iter().map(share).collect()
+}
+
+/// The functions that stacks are cut to: `--root`, or `--root-if-stacks`, which is looked up only
+/// for an input that has call stacks.
+struct Roots<'a> {
+    atlas: &'a Atlas,
+    ids: BTreeSet<&'a str>,
+    if_stacks: &'a [String],
+}
+
+impl<'a> Roots<'a> {
+    fn new(atlas: &'a Atlas, root: &[String], if_stacks: &'a [String]) -> anyhow::Result<Self> {
+        let ids = root.iter().map(|key| root_function(atlas, key));
+        Ok(Self {
+            atlas,
+            ids: ids.collect::<Result<_, _>>()?,
+            if_stacks,
+        })
+    }
+
+    fn of_input(&self, stacked: bool) -> anyhow::Result<BTreeSet<&'a str>> {
+        if !stacked || self.if_stacks.is_empty() {
+            return Ok(self.ids.clone());
+        }
+        let ids = self.if_stacks.iter();
+        ids.map(|key| root_function(self.atlas, key)).collect()
+    }
+}
+
+fn root_list(roots: &BTreeSet<&str>) -> String {
+    roots.iter().copied().collect::<Vec<_>>().join(", ")
 }
 
 /// The function `--root` names: a function id, a command id or label, a symbol, or a name.
@@ -270,27 +310,32 @@ fn root_function<'a>(atlas: &'a Atlas, key: &str) -> anyhow::Result<&'a str> {
 
 /// An input without records, or without any under `--root`, is an error, so that it does not
 /// replace the profile of a sidecar with nothing.
-fn need_records(path: &Path, records: usize, root: Option<&str>) -> anyhow::Result<()> {
-    match root {
-        _ if records > 0 => Ok(()),
-        Some(root) => Err(anyhow!(
-            "{}: 레코드는 있지만 --root {root}에 맞는 스택 0건",
-            path.display()
-        )),
-        None => Err(anyhow!(
+fn need_records(path: &Path, records: usize, roots: &BTreeSet<&str>) -> anyhow::Result<()> {
+    if records > 0 {
+        return Ok(());
+    }
+    if roots.is_empty() {
+        return Err(anyhow!(
             "{}: 읽은 프로파일 레코드 0건. 입력 내용과 --format을 확인해 주세요",
             path.display()
-        )),
+        ));
     }
+    Err(anyhow!(
+        "{}: 레코드는 있지만 --root {}에 맞는 스택 0건",
+        path.display(),
+        root_list(roots)
+    ))
 }
 
-fn need_stacks(path: &Path, root: Option<&str>) -> anyhow::Result<()> {
-    root.map_or(Ok(()), |root| {
-        Err(anyhow!(
-            "{}: --root {root}에는 콜스택이 있는 입력이 필요 (folded, perf record -g로 기록한 perf script, dhat, firefox)",
-            path.display()
-        ))
-    })
+fn need_stacks(path: &Path, roots: &BTreeSet<&str>) -> anyhow::Result<()> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "{}: --root {}에는 콜스택이 있는 입력이 필요 (folded, perf record -g로 기록한 perf script, dhat, firefox)",
+        path.display(),
+        root_list(roots)
+    ))
 }
 
 /// Each input contributes one workload, regardless of its sample or allocation count.
@@ -304,8 +349,8 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
     let atlas = crate::read_checked_sections(&args.atlas, ReadSections::GRAPH)?;
     let ix = AtlasIndex::build(&atlas);
     let strip = &args.strip_prefix;
-    let root = args.root.as_deref();
-    let root = root.map(|key| root_function(&atlas, key)).transpose()?;
+    let roots = Roots::new(&atlas, &args.root, &args.root_if_stacks)?;
+    let none = BTreeSet::new();
     let mut sidecar = load_metrics(args.merge.as_deref())?;
     let mut sums = MetricsSidecar::default();
     let mut sources = BTreeSet::new();
@@ -321,18 +366,18 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
             .into());
         }
         if format == "dhat" {
-            peaks += usize::from(merge_dhat(&mut sums, input, &ix, strip, root, doc)?);
+            peaks += usize::from(merge_dhat(&mut sums, input, &ix, strip, &roots, doc)?);
             continue;
         }
         let stats = sums.profile_stats.get_or_insert_default();
         let cpu = match format {
-            "firefox" => firefox(&doc, input, &ix, strip, root, stats)?,
+            "firefox" => firefox(&doc, input, &ix, strip, &roots, stats)?,
             "perf" => {
-                let row = |(symbol, m): (&str, _)| (ix.resolve(symbol), symbol.into(), m);
+                let row = |(at, m): (Locator, _)| (ix.find(&at, strip), at.label(), m);
                 let rows: Vec<Row> = text.lines().filter_map(perf_row).map(row).collect();
-                need_records(input, rows.len(), None)?;
-                need_stacks(input, root)?;
-                cpu_rows(rows, HashMap::new(), stats)
+                need_records(input, rows.len(), &none)?;
+                need_stacks(input, &roots.ids)?;
+                cpu_rows(rows, stats)
             }
             "folded" | "perf-script" => {
                 let mut stacks = if format == "folded" {
@@ -341,27 +386,24 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
                     perf_script(&text)
                 };
                 let weighted = |stacks: &[Stack]| stacks.iter().filter(|s| s.1 > 0.0).count();
-                need_records(input, weighted(&stacks), None)?;
-                if let Some(id) = root {
-                    if format == "perf-script" && stacks.iter().all(|s| s.0.len() == 1) {
-                        need_stacks(input, root)?;
-                    }
-                    cut_to_root(&mut stacks, &ix, strip, id);
-                    need_records(input, weighted(&stacks), root)?;
+                need_records(input, weighted(&stacks), &none)?;
+                let stacked = stacks.iter().any(|s| s.0.len() > 1);
+                if format == "perf-script" && !stacked {
+                    need_stacks(input, &roots.ids)?;
                 }
-                let (rows, totals) = stack_rows(&ix, strip, stacks);
-                cpu_rows(rows, totals, stats)
+                let roots = roots.of_input(stacked)?;
+                if !roots.is_empty() {
+                    cut_to_roots(&mut stacks, &ix, strip, &roots);
+                    need_records(input, weighted(&stacks), &roots)?;
+                }
+                stack_shares(&ix, strip, &stacks, stats)
             }
             _ => {
                 let entries: Vec<ProfileEntry> = json_list(doc, "entries")?;
-                need_records(input, entries.len(), None)?;
-                need_stacks(input, root)?;
+                need_records(input, entries.len(), &none)?;
+                need_stacks(input, &roots.ids)?;
                 let row = |e: ProfileEntry| (ix.find(&e.at, strip), e.at.label(), e.metric);
-                cpu_rows(
-                    entries.into_iter().map(row).collect(),
-                    HashMap::new(),
-                    stats,
-                )
+                cpu_rows(entries.into_iter().map(row).collect(), stats)
             }
         };
         for (id, m) in cpu {
@@ -529,9 +571,20 @@ struct Locator {
     line: Option<u32>,
     function: Option<String>,
     count: Option<u64>,
+    /// The executable or library that a `perf` row or frame lies in.
+    #[serde(skip)]
+    object: Option<String>,
 }
 
+/// What tells the frames of a stack apart: function, file, line and object.
+type FrameKey = (Option<String>, Option<String>, Option<u32>, Option<String>);
+
 impl Locator {
+    fn key(&self) -> FrameKey {
+        let (function, file) = (self.function.clone(), self.file.clone());
+        (function, file, self.line, self.object.clone())
+    }
+
     /// What the record named, for the examples of records that matched nothing.
     fn label(&self) -> String {
         let at = (self.file.as_ref()).map(|f| format!("{f}:{}", self.line.unwrap_or(0)));
@@ -564,18 +617,29 @@ struct HistoryEntry {
 type Files = BTreeMap<String, (HistoryFileMetric, BTreeSet<String>)>;
 
 /// A `perf report --stdio` row, `[children%] self% [samples] command object [.] symbol`: the
-/// symbol and its share. Headers, blank lines and call-graph lines give nothing.
-fn perf_row(line: &str) -> Option<(&str, ProfileMetric)> {
+/// symbol in its object, and its share. Headers, blank lines and call-graph lines give nothing.
+fn perf_row(line: &str) -> Option<(Locator, ProfileMetric)> {
     let marks = ["[.]", "[k]", "[g]", "[u]"].map(|m| line.find(m));
     let at = marks.into_iter().flatten().min()?;
     let pct = |w: &str| w.strip_suffix('%')?.parse::<f64>().ok();
-    let mut cols = line[..at].split_whitespace().peekable();
+    let head = line[..at].trim_end();
+    let mut cols = head.split_whitespace().peekable();
     let first = pct(cols.next()?)?;
     let own = cols.next_if(|w| pct(w).is_some()).and_then(pct);
     let mut m = ProfileMetric::default();
     (m.self_pct, m.total_pct) = own.map_or((first, None), |own| (own, Some(first)));
     m.samples = cols.next().and_then(|w| w.parse().ok());
-    Some((line[at + 3..].trim(), m))
+    // perf pads its columns with two spaces, so an object keeps the single spaces in its name.
+    let object = head
+        .rsplit_once("  ")
+        .or_else(|| head.rsplit_once(' '))
+        .map(|(_, object)| object.trim().to_owned());
+    let at = Locator {
+        function: Some(line[at + 3..].trim().into()),
+        object,
+        ..Locator::default()
+    };
+    Some((at, m))
 }
 
 /// A profile record: the functions it names, what it named, its share.
@@ -631,13 +695,24 @@ fn perf_frame(text: &str) -> Option<Locator> {
     let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
     let (_, named) = next_word(text).filter(|(ip, _)| hex(ip))?;
     let named = named.trim();
-    let name = dhat_location(named).map_or(named, |(name, _)| name);
+    let (name, object) = dhat_location(named).map_or((named, None), |(name, dso)| {
+        (name, (dso != "inlined").then(|| dso.into()))
+    });
     let offset = name.rsplit_once("+0x").filter(|(_, offset)| hex(offset));
     let name = offset.map_or(name, |(name, _)| name);
     (!name.is_empty()).then(|| Locator {
         function: Some(name.into()),
+        object,
         ..Locator::default()
     })
+}
+
+/// The `file:line` that `perf script -F +srcline` writes on the line after a frame.
+fn perf_srcline(text: &str) -> Option<(&str, u32)> {
+    let at = text.trim();
+    let at = at.strip_suffix(" (inlined)").unwrap_or(at);
+    let at = at.split(" (discriminator ").next()?;
+    parse_dhat_file_line(at).filter(|(file, _)| *file != "??")
 }
 
 /// The samples of `perf script` that have frames. A header can start with spaces, as perf
@@ -650,7 +725,13 @@ fn perf_script(text: &str) -> Vec<Stack> {
         } else if line.starts_with([' ', '\t'])
             && let Some((frames, ..)) = stacks.last_mut()
         {
-            frames.extend(perf_frame(line));
+            if let Some(at) = perf_frame(line) {
+                frames.push(at);
+            } else if let Some((file, line)) = perf_srcline(line)
+                && let Some(at) = frames.last_mut()
+            {
+                (at.file, at.line) = (Some(file.into()), Some(line));
+            }
         }
     }
     stacks.retain(|(frames, ..)| !frames.is_empty());
@@ -659,13 +740,18 @@ fn perf_script(text: &str) -> Vec<Stack> {
     stacks
 }
 
-/// Keeps the stacks that pass through the function `root`, from its outermost frame inwards.
-fn cut_to_root(stacks: &mut Vec<Stack>, ix: &AtlasIndex<'_>, strip: &[String], root: &str) {
+/// Keeps the stacks that pass through one of `roots`, from its outermost frame inwards.
+fn cut_to_roots(
+    stacks: &mut Vec<Stack>,
+    ix: &AtlasIndex<'_>,
+    strip: &[String],
+    roots: &BTreeSet<&str>,
+) {
     let mut known = HashMap::new();
     stacks.retain_mut(|(frames, ..)| {
         let start = frames.iter().position(|at| {
-            let is_root = || matches!(ix.find(at, strip)[..], [f] if f.id == root);
-            *known.entry(at.label()).or_insert_with(is_root)
+            let is_root = || matches!(ix.find(at, strip)[..], [f] if roots.contains(&*f.id));
+            *known.entry(at.key()).or_insert_with(is_root)
         });
         frames.drain(..start.unwrap_or(0));
         start.is_some()
@@ -850,7 +936,7 @@ fn firefox(
     path: &Path,
     ix: &AtlasIndex<'_>,
     strip: &[String],
-    root: Option<&str>,
+    roots: &Roots<'_>,
     stats: &mut MetricsIngestStats,
 ) -> anyhow::Result<Cpu> {
     let companion = path.with_extension("syms.json");
@@ -864,11 +950,13 @@ fn firefox(
     }
     let symbols = symbol_tables(doc, &precog);
     let mut sums: BTreeMap<&str, ProfileMetric> = BTreeMap::new();
-    // each resolved frame: its label, its function, whether a kept sample has it
-    let mut found: Vec<(String, Option<&str>, bool)> = Vec::new();
+    // each resolved frame: its label, what it matched, whether a kept sample has it
+    let mut found: Vec<(String, Matched, bool)> = Vec::new();
+    // each sample: its frames innermost first, as indices into `found`, and its weight
+    let mut chains: Vec<(Vec<usize>, f64)> = Vec::new();
     let mut symbolic = false;
     let mut whole = 0.0;
-    let (mut parsed, mut kept) = (0, 0);
+    let mut kept = 0;
     for thread in array(&doc["threads"]) {
         let samples = &thread["samples"];
         let stacks = doc["shared"]
@@ -880,9 +968,7 @@ fn firefox(
             if !weight.is_finite() || weight <= 0.0 {
                 continue;
             }
-            parsed += 1;
-            // innermost first, as indices into `found`
-            let mut chain: Vec<usize> = Vec::new();
+            let mut chain = Vec::new();
             let mut stack = index(leaf);
             while let Some(k) = stack {
                 let Some(frame) = index(&stacks["frame"][k]) else {
@@ -898,8 +984,7 @@ fn firefox(
                             .is_some_and(|s| s.bytes().all(|c| c.is_ascii_hexdigit()));
                         symbolic |=
                             !name.is_empty() && !raw || at.file.is_some() && at.line.is_some();
-                        let hit = ix.find_strict(&at, strip);
-                        found.push((at.label(), hit.map(|f| f.id.as_str()), false));
+                        found.push((at.label(), matched(&ix.strict_matches(&at, strip)), false));
                     }
                     first..found.len()
                 });
@@ -911,51 +996,51 @@ fn firefox(
                 }
                 .filter(|&parent| parent < k);
             }
-            if root.is_some() {
-                let Some(k) = chain.iter().rposition(|&n| found[n].1 == root) else {
-                    continue;
-                };
-                chain.truncate(k + 1);
-            }
-            kept += 1;
-            whole += weight;
-            let mut on = BTreeSet::new();
-            for n in chain {
-                found[n].2 = true;
-                if let Some(id) = found[n].1
-                    && on.insert(id)
-                {
-                    let m = sums.entry(id).or_default();
-                    *m.total_pct.get_or_insert(0.0) += weight;
-                    if on.len() == 1 {
-                        m.self_pct += weight;
-                        *m.samples.get_or_insert(0) += 1;
-                    }
-                }
-            }
+            chains.push((chain, weight));
         }
     }
-    need_records(path, parsed, None)?;
+    need_records(path, chains.len(), &BTreeSet::new())?;
     if !symbolic {
         anyhow::bail!(
             "{}: Firefox 심볼 없음. samply record --unstable-presymbolicate 또는 --presymbolicate로 다시 기록해 주세요",
             path.display()
         );
     }
-    need_records(path, kept, root)?;
-    let used = found.into_iter().filter(|f| f.2);
-    let labels: BTreeMap<_, _> = used.map(|(label, hit, _)| (label, hit.is_some())).collect();
-    for (label, mapped) in labels {
-        tally(stats, mapped, || label);
+    let roots = roots.of_input(chains.iter().any(|(chain, _)| chain.len() > 1))?;
+    for (mut chain, weight) in chains {
+        if !roots.is_empty() {
+            let is_root = |&n: &usize| found[n].1.0.is_some_and(|id| roots.contains(id));
+            let Some(k) = chain.iter().rposition(is_root) else {
+                continue;
+            };
+            chain.truncate(k + 1);
+        }
+        kept += 1;
+        whole += weight;
+        let mut on = BTreeSet::new();
+        for n in chain {
+            found[n].2 = true;
+            if let Some(id) = found[n].1.0
+                && on.insert(id)
+            {
+                let m = sums.entry(id).or_default();
+                *m.total_pct.get_or_insert(0.0) += weight;
+                if on.len() == 1 {
+                    m.self_pct += weight;
+                    *m.samples.get_or_insert(0) += 1;
+                }
+            }
+        }
     }
-    Ok(sums
-        .into_iter()
-        .map(|(id, mut m)| {
-            m.self_pct = m.self_pct / whole * 100.0;
-            m.total_pct = m.total_pct.map(|w| w / whole * 100.0);
-            (id.into(), m)
-        })
-        .collect())
+    need_records(path, kept, &roots)?;
+    let used = found.into_iter().filter(|f| f.2);
+    let labels: BTreeMap<_, _> = used
+        .map(|(label, (_, outcome), _)| (label, outcome))
+        .collect();
+    for (label, outcome) in labels {
+        tally_outcome(stats, outcome, || label);
+    }
+    Ok(shares(sums, whole))
 }
 
 /// Valgrind writes file:line, Rust DHAT adds a column. A drive letter may precede either.
@@ -1018,7 +1103,7 @@ fn merge_dhat(
     path: &Path,
     ix: &AtlasIndex<'_>,
     strip: &[String],
-    root: Option<&str>,
+    roots: &Roots<'_>,
     doc: Value,
 ) -> anyhow::Result<bool> {
     #[derive(Deserialize)]
@@ -1045,7 +1130,8 @@ fn merge_dhat(
     }
     let doc: Dhat = serde_json::from_value(doc)
         .context("dhat JSON 형식 오류 (valgrind DHAT v1 'aps' 또는 v2 'pps' 형식 필요)")?;
-    need_records(path, doc.pps.len(), None)?;
+    need_records(path, doc.pps.len(), &BTreeSet::new())?;
+    let roots = roots.of_input(doc.pps.iter().any(|p| p.fs.len() > 1))?;
     // Resolve each table entry once. As with folded stacks, stats count distinct frame labels.
     let mut resolved = HashMap::new();
     let mut used = BTreeSet::new();
@@ -1057,14 +1143,12 @@ fn merge_dhat(
         for &k in &p.fs {
             resolved.entry(k).or_insert_with(|| {
                 let at = dhat_frame(doc.ftbl.get(k).map_or("", String::as_str));
-                (
-                    at.label(),
-                    ix.find_strict(&at, strip).map(|f| f.id.as_str()),
-                )
+                (at.label(), matched(&ix.strict_matches(&at, strip)))
             });
         }
-        if root.is_some() {
-            let Some(k) = p.fs.iter().rposition(|k| resolved[k].1 == root) else {
+        if !roots.is_empty() {
+            let is_root = |k: &usize| resolved[k].1.0.is_some_and(|id| roots.contains(id));
+            let Some(k) = p.fs.iter().rposition(is_root) else {
                 continue;
             };
             p.fs.truncate(k + 1);
@@ -1079,7 +1163,9 @@ fn merge_dhat(
         let mut on = BTreeSet::new();
         for k in p.fs {
             used.insert(k);
-            let Some(id) = resolved[&k].1 else { continue };
+            let Some(id) = resolved[&k].1.0 else {
+                continue;
+            };
             if !on.insert(id) {
                 continue;
             }
@@ -1092,14 +1178,14 @@ fn merge_dhat(
             }
         }
     }
-    need_records(path, kept, root)?;
+    need_records(path, kept, &roots)?;
     let stats = sidecar.memory_stats.get_or_insert_default();
     let labels: BTreeMap<_, _> = used
         .iter()
-        .map(|k| (&resolved[k].0, &resolved[k].1))
+        .map(|k| (&resolved[k].0, resolved[k].1.1))
         .collect();
-    for (label, hit) in labels {
-        tally(stats, hit.is_some(), || label.clone());
+    for (label, outcome) in labels {
+        tally_outcome(stats, outcome, || label.clone());
     }
     let pct = |n: u128, total: u128| n as f64 / total.max(1) as f64 * 100.0;
     for (id, sum) in sums {
@@ -1118,36 +1204,38 @@ fn merge_dhat(
     Ok(peak.is_some())
 }
 
-/// One row per different frame of the stacks, and each function's share of the stacks it is on
-/// anywhere (once per stack, however many of its frames and closures are there). A stack's own
-/// share and samples go to its innermost frame.
-fn stack_rows<'a>(
-    ix: &AtlasIndex<'a>,
+/// Each function's share of the stacks it is on anywhere (once per stack, however many of its
+/// frames and closures are there). A stack's own share and samples go to its innermost frame.
+/// Frames that match no one function count for none, but their stacks stay in the whole.
+fn stack_shares(
+    ix: &AtlasIndex<'_>,
     strip: &[String],
-    stacks: Vec<Stack>,
-) -> (Vec<Row<'a>>, HashMap<&'a str, f64>) {
+    stacks: &[Stack],
+    stats: &mut MetricsIngestStats,
+) -> Cpu {
     let whole: f64 = stacks.iter().map(|s| s.1).sum();
-    let mut frames: BTreeMap<String, (Vec<&Function>, ProfileMetric)> = BTreeMap::new();
-    let mut totals: HashMap<&str, f64> = HashMap::new();
-    for (stack, weight, samples) in &stacks {
-        let pct = weight / whole * 100.0;
-        let (mut own, mut on) = (true, BTreeSet::new());
-        for at in stack.iter().rev() {
-            let found = || (ix.find(at, strip), ProfileMetric::default());
-            let (fns, m) = frames.entry(at.label()).or_insert_with(found);
-            if own {
-                m.self_pct += pct;
-                m.samples = Some(m.samples.unwrap_or(0) + samples);
-                own = false;
+    let mut frames: BTreeMap<FrameKey, (String, Matched)> = BTreeMap::new();
+    let mut sums: BTreeMap<&str, ProfileMetric> = BTreeMap::new();
+    for (stack, weight, samples) in stacks {
+        let mut on = BTreeSet::new();
+        for (depth, at) in stack.iter().rev().enumerate() {
+            let find = || (at.label(), matched(&ix.find(at, strip)));
+            let (_, (hit, _)) = frames.entry(at.key()).or_insert_with(find);
+            let Some(id) = *hit else { continue };
+            let m = sums.entry(id).or_default();
+            if depth == 0 {
+                m.self_pct += weight;
+                *m.samples.get_or_insert(0) += samples;
             }
-            on.extend(fns.iter().map(|f| f.id.as_str()));
-        }
-        for id in on {
-            *totals.entry(id).or_default() += pct;
+            if on.insert(id) {
+                *m.total_pct.get_or_insert(0.0) += weight;
+            }
         }
     }
-    let rows = frames.into_iter().map(|(what, (fns, m))| (fns, what, m));
-    (rows.collect(), totals)
+    for (label, (_, outcome)) in frames.into_values() {
+        tally_outcome(stats, outcome, || label);
+    }
+    shares(sums, whole)
 }
 
 /// `git log --numstat`, headed by `Author:`/`Date:` lines or by `COMMIT|author|date` lines
@@ -1279,11 +1367,13 @@ fn owners_of(root: &Path, dir: &str, memo: &mut HashMap<String, Vec<String>>) ->
 #[derive(Default)]
 struct AtlasIndex<'a> {
     by_id: HashMap<&'a str, &'a Function>,
-    by_symbol: HashMap<&'a str, &'a Function>,
+    by_symbol: HashMap<&'a str, Vec<&'a Function>>,
     /// normalized file -> its functions by first line
     by_file: HashMap<String, Vec<&'a Function>>,
-    /// the [`skeleton`] of each name, and its last `::` part
-    by_name: HashMap<String, Vec<&'a Function>>,
+    /// the [`skeleton`] of each name without `::`
+    by_bare_free: HashMap<String, Vec<&'a Function>>,
+    /// the last `::` part of each other name
+    by_tail: HashMap<String, Vec<&'a Function>>,
     by_qualified: HashMap<String, Vec<&'a Function>>,
     /// normalized file -> the file as the atlas writes it
     atlas_files: HashMap<String, String>,
@@ -1295,7 +1385,7 @@ impl<'a> AtlasIndex<'a> {
         for f in &atlas.base.functions {
             ix.by_id.insert(&f.id, f);
             if let Some(symbol) = &f.symbol {
-                ix.by_symbol.insert(symbol, f);
+                ix.by_symbol.entry(symbol).or_default().push(f);
             }
             let file = norm_path(&f.file, &[]);
             ix.atlas_files
@@ -1313,11 +1403,11 @@ impl<'a> AtlasIndex<'a> {
                     matches.push(f);
                 }
             }
-            let tail = name.rsplit("::").next().unwrap_or_default();
-            if tail != name {
-                ix.by_name.entry(tail.into()).or_default().push(f);
-            }
-            ix.by_name.entry(name).or_default().push(f);
+            let (names, key) = match name.rsplit_once("::") {
+                Some((_, tail)) => (&mut ix.by_tail, tail.into()),
+                None => (&mut ix.by_bare_free, name),
+            };
+            names.entry(key).or_default().push(f);
         }
         ix.by_file
             .values_mut()
@@ -1325,102 +1415,175 @@ impl<'a> AtlasIndex<'a> {
         ix
     }
 
-    /// The narrowest function of `file` whose lines hold `line`; else the nearest function
-    /// without an end line that starts at most two lines away.
-    fn resolve_file_line(&self, file: &str, line: u32) -> Option<&'a Function> {
-        let fns = self.by_file.get(file)?;
-        let end = |f: &Function| f.end_line.unwrap_or(f.line);
-        let holding = fns.iter().filter(|f| f.line <= line && line <= end(f));
-        let near = fns
-            .iter()
-            .filter(|f| f.end_line.is_none() && f.line.abs_diff(line) <= 2);
-        let nearest = || near.min_by_key(|f| f.line.abs_diff(line));
-        holding
-            .min_by_key(|f| end(f) - f.line)
-            .or_else(nearest)
-            .copied()
+    /// The functions of `file` that hold `line` most narrowly, all of them when they tie; else the
+    /// nearest without an end line that start at most two lines away.
+    fn resolve_file_line(&self, file: &str, line: u32) -> Vec<&'a Function> {
+        let Some(fns) = self.by_file.get(file) else {
+            return vec![];
+        };
+        let holding = innermost(fns, line);
+        if !holding.is_empty() {
+            return holding;
+        }
+        let away = |f: &Function| f.line.abs_diff(line);
+        let near = fns.iter().filter(|f| f.end_line.is_none() && away(f) <= 2);
+        let nearest = near.clone().map(|f| away(f)).min();
+        near.filter(|f| Some(away(f)) == nearest).copied().collect()
     }
 
     /// The functions a record names: by id, by symbol, or by file and line, else by its function.
+    /// More than one is a tie that nothing else in the record breaks.
     fn find(&self, at: &Locator, strip: &[String]) -> Vec<&'a Function> {
         let by_id = at.id.as_deref().and_then(|k| self.by_id.get(k));
         let by_symbol = || at.symbol.as_deref().and_then(|k| self.by_symbol.get(k));
-        let by_line = || {
-            let file = norm_path(at.file.as_deref()?, strip);
-            self.resolve_file_line(&file, at.line?)
+        let file = at.file.as_deref().map(|file| norm_path(file, strip));
+        let mut fns = match by_id {
+            Some(f) => vec![*f],
+            None => by_symbol().cloned().unwrap_or_default(),
         };
-        match by_id.or_else(by_symbol).copied().or_else(by_line) {
-            Some(f) => vec![f],
-            None => at
-                .function
-                .as_deref()
-                .map_or_else(Vec::new, |k| self.resolve(k)),
+        if fns.is_empty()
+            && let (Some(file), Some(line)) = (&file, at.line)
+        {
+            fns = self.resolve_file_line(file, line);
         }
+        if fns.is_empty()
+            && let Some(function) = &at.function
+        {
+            fns = self.resolve(function);
+        }
+        if fns.len() > 1
+            && let Some(function) = &at.function
+        {
+            let name = skeleton(function);
+            narrow(&mut fns, |f| is_scoped(f, &name));
+        }
+        if fns.len() > 1
+            && let Some(file) = &file
+        {
+            let path = |f: &Function| norm_path(&f.file, &[]);
+            narrow(&mut fns, |f| path(f) == *file);
+            let near: BTreeSet<_> = fns.iter().map(|f| path(f)).collect();
+            if let Some(only) = unique(near.iter().filter(|p| same_tail(p, file))) {
+                narrow(&mut fns, |f| path(f) == *only);
+            }
+        }
+        if fns.len() > 1
+            && let Some(object) = at.object.as_deref().and_then(object_stem)
+        {
+            narrow(&mut fns, |f| f.krate.replace('-', "_") == object);
+        }
+        fns
     }
 
-    /// dhat shortens paths, while DWARF often has the whole build path.
+    #[cfg(test)]
     fn find_strict(&self, at: &Locator, strip: &[String]) -> Option<&'a Function> {
+        unique(self.strict_matches(at, strip).into_iter())
+    }
+
+    /// The functions of a dhat or Firefox frame, which only one match resolves. dhat shortens
+    /// paths, while DWARF often has the whole build path.
+    fn strict_matches(&self, at: &Locator, strip: &[String]) -> Vec<&'a Function> {
         if let (Some(file), Some(line)) = (&at.file, at.line) {
             let file = norm_path(file, strip);
             let files = self.by_file.get(&file).or_else(|| {
-                let suffix = |a: &str, b: &str| a.strip_suffix(b).is_some_and(|p| p.ends_with('/'));
-                unique(self.by_file.iter().filter_map(|(path, fns)| {
-                    (suffix(path, &file) || suffix(&file, path)).then_some(fns)
-                }))
-            });
-            if let Some(fns) = files {
-                let end = |f: &Function| f.end_line.unwrap_or(f.line);
-                let holding: Vec<_> = fns
+                let near = self
+                    .by_file
                     .iter()
-                    .copied()
-                    .filter(|f| f.line <= line && line <= end(f))
-                    .collect();
-                if holding.len() == 1 {
-                    return Some(holding[0]);
-                }
-                if !holding.is_empty() {
-                    // Only a unique function spanning the intersection can be innermost.
-                    let first = holding.iter().map(|f| f.line).max()?;
-                    let last = holding.iter().map(|f| end(f)).min()?;
-                    return unique(
-                        holding
-                            .into_iter()
-                            .filter(|f| f.line == first && end(f) == last),
-                    );
-                }
+                    .filter(|(path, _)| same_tail(path, &file));
+                unique(near.map(|(_, fns)| fns))
+            });
+            let holding = files.map_or_else(Vec::new, |fns| innermost(fns, line));
+            if !holding.is_empty() {
+                return holding;
             }
         }
-
-        let name = skeleton(at.function.as_deref()?);
+        let name = at.function.as_deref().map(skeleton).unwrap_or_default();
         if !name.contains("::") {
-            return None;
+            return vec![];
         }
-        unique(self.by_qualified.get(&name)?.iter().copied())
+        self.by_qualified.get(&name).cloned().unwrap_or_default()
     }
 
     /// The functions a key names: an id, a symbol, else a (demangled) name.
     fn resolve(&self, key: &str) -> Vec<&'a Function> {
-        match self.by_id.get(key).or_else(|| self.by_symbol.get(key)) {
-            Some(f) => vec![*f],
-            None => self.named(key),
+        if let Some(f) = self.by_id.get(key) {
+            return vec![*f];
         }
+        let symbol = self.by_symbol.get(key).cloned();
+        symbol.unwrap_or_else(|| self.named(key))
     }
 
-    /// The functions with a name, else with its last `::` part; narrowed to those whose id ends
-    /// with the whole name when there are any: `gfx::Widget::draw` keeps
-    /// `app::gfx::Widget::draw(int)`, not `app::gfx::Gadget::draw()`.
+    /// The functions with a name. A qualified one never falls back to its last `::` part, as
+    /// `std::map::find` is not `app::Index::find`; it can leave out the outer scopes of an id
+    /// (`gfx::Widget::draw` is `app::gfx::Widget::draw(int)`). A bare one is a free function
+    /// when there is one, else a method.
     fn named(&self, raw: &str) -> Vec<&'a Function> {
         let name = skeleton(raw);
-        let tail = name.rsplit("::").next().unwrap_or_default();
-        let fns = self.by_name.get(&name).or_else(|| self.by_name.get(tail));
-        let fns = fns.cloned().unwrap_or_default();
-        let scoped = |f: &&&Function| {
-            let id = skeleton(&f.id);
-            id == name || id.ends_with(&format!("::{name}"))
+        let Some((_, tail)) = name.rsplit_once("::") else {
+            let free = self.by_bare_free.get(&name);
+            return free
+                .or_else(|| self.by_tail.get(&name))
+                .cloned()
+                .unwrap_or_default();
         };
-        let narrow: Vec<&Function> = fns.iter().filter(scoped).copied().collect();
-        if narrow.is_empty() { fns } else { narrow }
+        if let Some(fns) = self.by_qualified.get(&name) {
+            return fns.clone();
+        }
+        let tails = [self.by_bare_free.get(tail), self.by_tail.get(tail)];
+        let fns = tails.into_iter().flatten().flatten().copied();
+        fns.filter(|f| is_scoped(f, &name)).collect()
     }
+}
+
+/// Whether the id of `f` is `name` or ends with it after a `::`.
+fn is_scoped(f: &Function, name: &str) -> bool {
+    let id = skeleton(&f.id);
+    id.strip_suffix(name)
+        .is_some_and(|outer| outer.is_empty() || outer.ends_with("::"))
+}
+
+/// Keeps the functions that pass `keep`, when that is some of them.
+fn narrow(fns: &mut Vec<&Function>, keep: impl Fn(&Function) -> bool) {
+    if fns.iter().any(|f| keep(f)) {
+        fns.retain(|f| keep(f));
+    }
+}
+
+/// Whether one path ends with the other, by whole folder names.
+fn same_tail(a: &str, b: &str) -> bool {
+    let ends = |a: &str, b: &str| a.strip_suffix(b).is_some_and(|p| p.ends_with('/'));
+    a == b || ends(a, b) || ends(b, a)
+}
+
+/// The functions that span exactly the lines shared by all that hold `line`; all that hold it when
+/// they overlap without one inside the others.
+fn innermost<'a>(fns: &[&'a Function], line: u32) -> Vec<&'a Function> {
+    let end = |f: &Function| f.end_line.unwrap_or(f.line);
+    let mut holding: Vec<_> = fns.to_vec();
+    holding.retain(|f| f.line <= line && line <= end(f));
+    let first = holding.iter().map(|f| f.line).max();
+    let last = holding.iter().map(|f| end(f)).min();
+    narrow(&mut holding, |f| {
+        (Some(f.line), Some(end(f))) == (first, last)
+    });
+    holding
+}
+
+/// The crate or target an object file is named after: `/usr/lib/libfoo.so.1` -> `foo`. The kernel
+/// and the C library have none.
+fn object_stem(object: &str) -> Option<String> {
+    let path = object.strip_suffix(" (deleted)").unwrap_or(object);
+    let name = path.rsplit(['/', '\\']).next()?;
+    let so = name
+        .match_indices(".so")
+        .find(|(i, _)| matches!(name.as_bytes().get(i + 3), None | Some(b'.')));
+    let stem = so.map_or(name, |(i, _)| &name[..i]);
+    let stem = [".dylib", ".dll", ".exe"]
+        .iter()
+        .find_map(|ext| stem.strip_suffix(ext))
+        .unwrap_or(stem);
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    (!name.starts_with('[') && !(so.is_some() && stem == "c")).then(|| stem.replace('-', "_"))
 }
 
 fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
@@ -1557,18 +1720,67 @@ fn norm_path(raw: &str, strip: &[String]) -> String {
     stripped.unwrap_or(&path).trim_start_matches('/').into()
 }
 
-/// Counts a record, keeping the first 20 different ones that matched nothing as examples.
-fn tally(stats: &mut MetricsIngestStats, mapped: bool, what: impl FnOnce() -> String) {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MatchOutcome {
+    Mapped,
+    Unmapped,
+    Ambiguous,
+}
+
+impl MatchOutcome {
+    fn of(fns: &[&Function]) -> Self {
+        match fns.len() {
+            0 => Self::Unmapped,
+            1 => Self::Mapped,
+            _ => Self::Ambiguous,
+        }
+    }
+}
+
+/// The id of the one function a frame matched, and how it matched.
+type Matched<'a> = (Option<&'a str>, MatchOutcome);
+
+fn matched<'a>(fns: &[&'a Function]) -> Matched<'a> {
+    let only = unique(fns.iter()).map(|f| f.id.as_str());
+    (only, MatchOutcome::of(fns))
+}
+
+/// Counts a record once, keeping the first different ones that matched nothing (20) or several
+/// functions (10) as examples.
+fn tally_outcome(
+    stats: &mut MetricsIngestStats,
+    outcome: MatchOutcome,
+    what: impl FnOnce() -> String,
+) {
     stats.total_records += 1;
-    stats.mapped_records += usize::from(mapped);
-    stats.unmapped_records = stats.total_records - stats.mapped_records;
-    let sample = &mut stats.unmapped_sample;
-    if !mapped && sample.len() < 20 {
+    let (count, sample, limit) = match outcome {
+        MatchOutcome::Mapped => {
+            stats.mapped_records += 1;
+            return;
+        }
+        MatchOutcome::Unmapped => (&mut stats.unmapped_records, &mut stats.unmapped_sample, 20),
+        MatchOutcome::Ambiguous => (
+            &mut stats.ambiguous_records,
+            &mut stats.ambiguous_sample,
+            10,
+        ),
+    };
+    *count += 1;
+    if sample.len() < limit {
         let what = what();
         if !sample.contains(&what) {
             sample.push(what);
         }
     }
+}
+
+fn tally(stats: &mut MetricsIngestStats, mapped: bool, what: impl FnOnce() -> String) {
+    let outcome = if mapped {
+        MatchOutcome::Mapped
+    } else {
+        MatchOutcome::Unmapped
+    };
+    tally_outcome(stats, outcome, what);
 }
 
 /// The text of `path`: UTF-8, with or without a byte order mark, or UTF-16 with its mark, as

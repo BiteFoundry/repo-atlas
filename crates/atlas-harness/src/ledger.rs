@@ -1,8 +1,163 @@
 //! RSI experiment history from the harness log, in append order.
 
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use crate::measure;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+
+/// What a learning row says instead of the text of a holdout or measurement failure.
+pub const HOLDOUT_FAILED: &str = "holdout_failed";
+pub const HOLDOUT_REGRESSION: &str = "holdout_regression";
+pub const MEASUREMENT_FAILED: &str = "measurement_failed";
+
+/// The fields of a row that an agent may learn from. `workloads` and `reason` are projected.
+const LEARNING_KEYS: [&str; 24] = [
+    "run",
+    "round",
+    "attempt",
+    "beam",
+    "slot",
+    "stack",
+    "strategy",
+    "candidate",
+    "file",
+    "kind",
+    "fnHash",
+    "members",
+    "memberFiles",
+    "parentId",
+    "snapshotId",
+    "identity",
+    "changedFiles",
+    "stats",
+    "diffStat",
+    "stage",
+    "graphCheck",
+    "graphPreserved",
+    "outcome",
+    "tainted",
+];
+
+/// The id of a row's candidate, which v1 logs as text and v2 as an object.
+pub fn candidate_id(row: &Value) -> Option<&str> {
+    let c = &row["candidate"];
+    c.as_str().or_else(|| c["id"].as_str())
+}
+
+/// Whether `text` has `name` as a word of its own.
+pub fn mentions(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + name.len()..].chars().next();
+        [before, after]
+            .iter()
+            .flatten()
+            .all(|c| !c.is_alphanumeric())
+    })
+}
+
+fn is_train(roles: &BTreeMap<String, String>, name: &str) -> bool {
+    roles.get(name).is_some_and(|role| role == "train")
+}
+
+/// The reason of a row without any holdout detail. v0.7.0 logged the raw error of whichever
+/// workload failed, so a measurement error is kept only when it is a known training verdict.
+fn learning_reason(row: &Value, reason: &str, roles: &BTreeMap<String, String>) -> String {
+    if [HOLDOUT_FAILED, HOLDOUT_REGRESSION, MEASUREMENT_FAILED].contains(&reason) {
+        return reason.into();
+    }
+    if let Some(detail) = reason.strip_prefix(measure::HOLDOUT_FAILED) {
+        let code = if detail.is_empty() {
+            HOLDOUT_FAILED
+        } else {
+            HOLDOUT_REGRESSION
+        };
+        return code.into();
+    }
+    if (roles.iter()).any(|(name, _)| !is_train(roles, name) && mentions(reason, name)) {
+        return HOLDOUT_FAILED.into();
+    }
+    // A v2 row has its identity before measuring starts and its workloads after all passed.
+    let measuring = !row["identity"].is_null() && row["workloads"].is_null();
+    let regressed = |name: &String| {
+        let detail = reason.strip_prefix(name.as_str());
+        detail.is_some_and(|d| d.starts_with(": ") && d.contains(" regressed by "))
+    };
+    let verdict = reason.starts_with("no ") && reason.contains(" win at p < ")
+        || roles.keys().any(|n| is_train(roles, n) && regressed(n));
+    if measuring && !verdict {
+        return MEASUREMENT_FAILED.into();
+    }
+    reason.into()
+}
+
+/// The rows as an agent, a score or the memory may see them: training workloads only, and no
+/// holdout name, number or error, also for the logs of v0.7.0 that mixed the two.
+pub fn project_v2_rows_for_learning(
+    rows: &[Value],
+    workload_roles: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    let project = |row: &Value| {
+        let mut out = Map::new();
+        for key in LEARNING_KEYS {
+            if let Some(v) = row.get(key) {
+                out.insert(key.into(), v.clone());
+            }
+        }
+        if let Some(all) = row["workloads"].as_array() {
+            let train = |w: &&Value| {
+                w["name"]
+                    .as_str()
+                    .is_some_and(|n| is_train(workload_roles, n))
+            };
+            out.insert(
+                "workloads".into(),
+                all.iter().filter(train).cloned().collect(),
+            );
+        }
+        if let Some(reason) = row["reason"].as_str() {
+            let reason = learning_reason(row, reason, workload_roles);
+            out.insert("reason".into(), json!(reason));
+        }
+        Value::Object(out)
+    };
+    let seen = rows.iter().filter(|r| r["outcome"] != "verify");
+    seen.map(project).collect()
+}
+
+/// The section of a v2 prompt about the failed attempts on a candidate. Unlike a v1 worktree, a
+/// new v2 slot holds none of their edits.
+#[allow(dead_code, reason = "Wave 2 adds it to the v2 prompt")]
+pub fn v2_retry_feedback(
+    rows: &[Value],
+    workload_roles: &BTreeMap<String, String>,
+    run: &str,
+    candidate: &str,
+) -> String {
+    let rows = project_v2_rows_for_learning(rows, workload_roles);
+    let failed = rows.iter().rev().filter(|r| {
+        r["run"] == run
+            && candidate_id(r) == Some(candidate)
+            && matches!(r["outcome"].as_str(), Some("reject" | "fail"))
+    });
+    let mut out = String::new();
+    for row in failed.take(3) {
+        let reason: String = row["reason"]
+            .as_str()
+            .unwrap_or("-")
+            .chars()
+            .take(1000)
+            .collect();
+        let (round, attempt) = (&row["round"], &row["attempt"]);
+        writeln!(out, "- round {round} attempt {attempt}: {}", reason.trim()).unwrap();
+    }
+    if out.is_empty() {
+        return out;
+    }
+    format!(
+        "\n\n## Failed attempts on this candidate\n\nYou start clean from the parent snapshot: the edits of these attempts are not in the folder. Newest first:\n\n{out}"
+    )
+}
 
 pub fn last_run_for_kind(rows: &[Value], rsi: bool) -> Option<&str> {
     rows.iter()
@@ -179,6 +334,86 @@ mod tests {
         assert_eq!(last_run_for_kind(&log, true), Some("r"));
         assert_eq!(resume_round_state(&log, "r", 3).start_round, 1);
         assert_eq!(prompt_section(&log, "r", "final_verify", ""), "");
+    }
+
+    fn roles() -> BTreeMap<String, String> {
+        let role = |(n, r): (&str, &str)| (n.to_string(), r.to_string());
+        [("demo", "train"), ("hidden", "holdout")].map(role).into()
+    }
+
+    #[test]
+    fn v070_rows_lose_every_holdout_name_number_and_error() {
+        let row = |reason: &str, workloads: Value| {
+            let mut row = json!({"run":"r","round":1,"attempt":1,"candidate":{"id":"c"},
+                "identity":{"candidateId":"x"},"outcome":"reject","reason":reason,
+                "holdouts":[{"name":"hidden","speedupPct":-77.25}],"score":77.25});
+            if !workloads.is_null() {
+                row["workloads"] = workloads;
+            }
+            row
+        };
+        let mixed = json!([{"name":"demo","speedupPct":5.0},{"name":"hidden","speedupPct":-77.25},
+                           {"name":"renamed","speedupPct":-77.25}]);
+        let train = "no Runtime win at p < 0.05\ndemo: speedup 1% (need 3%, p=0.5)";
+        let slower = "demo: wall regressed by 9%, limit 2%";
+        for (reason, workloads, want) in [
+            (
+                "holdout check failed: hidden: wall regressed by 77.25%, limit 2%",
+                Value::Null,
+                HOLDOUT_REGRESSION,
+            ),
+            ("holdout check failed", Value::Null, HOLDOUT_FAILED),
+            (
+                "hidden: expected 7725 bytes, got 3 bytes",
+                Value::Null,
+                HOLDOUT_FAILED,
+            ),
+            ("read baseline/hidden.out", mixed.clone(), HOLDOUT_FAILED),
+            // no workload is named, so the error could be the holdout's
+            (
+                "measurement failed (timed out false, exit=Some(1)\nstderr:\n77.25)",
+                Value::Null,
+                MEASUREMENT_FAILED,
+            ),
+            ("custom oracle failed", Value::Null, MEASUREMENT_FAILED),
+            (train, Value::Null, train),
+            (slower, Value::Null, slower),
+            ("test suite failed", mixed.clone(), "test suite failed"),
+        ] {
+            let rows = project_v2_rows_for_learning(&[row(reason, workloads)], &roles());
+            assert_eq!(rows[0]["reason"], want);
+            let text = json!(rows).to_string();
+            assert!(
+                !text.contains("hidden") && !text.contains("77.25"),
+                "{text}"
+            );
+            // projecting again changes nothing
+            assert_eq!(project_v2_rows_for_learning(&rows, &roles()), rows);
+            let feedback = v2_retry_feedback(&[row(reason, Value::Null)], &roles(), "r", "c");
+            assert!(feedback.contains("start clean from the parent snapshot"));
+            assert!(!feedback.contains("hidden") && !feedback.contains("77.25"));
+        }
+        let mut build = row("compile error in a.cc", Value::Null);
+        build["identity"] = Value::Null;
+        let commit = json!({"run":"r","round":1,"candidate":{"id":"c"},"outcome":"commit","workloads":mixed});
+        let verify = json!({"run":"r","outcome":"verify","workloads":[{"name":"hidden"}]});
+        let rows = project_v2_rows_for_learning(&[build, commit, verify], &roles());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["reason"], "compile error in a.cc");
+        assert_eq!(
+            rows[1]["workloads"],
+            json!([{"name":"demo","speedupPct":5.0}])
+        );
+        assert_eq!(v2_retry_feedback(&rows, &roles(), "r", "other"), "");
+        assert_eq!(v2_retry_feedback(&rows, &roles(), "s", "c"), "");
+    }
+
+    #[test]
+    fn a_name_is_mentioned_only_as_a_whole_word() {
+        for text in ["big", "x/big.out", "bench-big:", "a_big_b"] {
+            assert!(mentions(text, "big"), "{text}");
+        }
+        assert!(!mentions("bigger ambig", "big"));
     }
 
     #[test]

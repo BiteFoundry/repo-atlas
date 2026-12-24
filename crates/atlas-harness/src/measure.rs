@@ -1,15 +1,41 @@
 //! Stage 2 checks output bytes before spending time on paired measurements.
 
+use crate::config::WorkloadSpec;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::{env, fs, io};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeasureObjective {
-    Runtime,
-    Memory,
-    Pareto,
+pub use crate::config::Objective as MeasureObjective;
+
+/// The objective of one workload: its own, else that of the run.
+pub fn effective_objective(
+    global: MeasureObjective,
+    own: Option<MeasureObjective>,
+) -> MeasureObjective {
+    own.unwrap_or(global)
+}
+
+/// Objectives of the workloads that set their own, by name.
+pub type WorkloadObjectives = BTreeMap<String, MeasureObjective>;
+
+pub fn requires_rss(objective: MeasureObjective) -> bool {
+    objective != MeasureObjective::Runtime
+}
+
+/// Windows measures no peak RSS, which any selected workload can need.
+#[allow(dead_code, reason = "Wave 2 calls it before a run")]
+pub(crate) fn check_rss_platform<W: WorkloadSpec>(
+    windows: bool,
+    global: MeasureObjective,
+    workloads: &[W],
+) -> Result<(), String> {
+    let needs = |w: &W| requires_rss(effective_objective(global, w.objective()));
+    if windows && workloads.iter().any(needs) {
+        return Err("peak RSS requires Linux/macOS or WSL2".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,17 +663,52 @@ pub fn wilcoxon_p(diffs: &[f64]) -> f64 {
     (2.0 * dp[..=w_obs].iter().sum::<f64>()).min(1.0)
 }
 
-pub fn classify_train_verdict(
+pub fn classify_train_verdict_per_workload(
     objective: MeasureObjective,
+    own: &WorkloadObjectives,
     thresholds: &ParetoThresholds,
     workloads: &[WorkloadBench],
 ) -> Stage2Verdict {
-    match pareto_verdict(objective, thresholds, workloads) {
+    match pareto_verdict_per_workload(objective, own, thresholds, workloads) {
         Ok(()) => Stage2Verdict::Pass,
-        Err(reason) if check_regressions(objective, thresholds, workloads).is_err() => {
+        Err(reason)
+            if check_regressions_per_workload(objective, own, thresholds, workloads).is_err() =>
+        {
             Stage2Verdict::TrainRegression(reason)
         }
         Err(reason) => Stage2Verdict::TrainThreshold(reason),
+    }
+}
+
+/// The measurements of a v2 candidate, kept apart by role from the start.
+#[allow(dead_code, reason = "Wave 2 returns it from the v2 bench")]
+#[derive(Debug, Clone)]
+pub struct MeasuredWorkloads {
+    pub train: Vec<WorkloadBench>,
+    pub holdout: Vec<WorkloadBench>,
+    /// A failure names training workloads only, or is a fixed holdout code.
+    pub verdict: Result<(), String>,
+}
+
+#[allow(dead_code, reason = "Wave 2 returns it from the v2 bench")]
+impl MeasuredWorkloads {
+    pub fn new(
+        objective: MeasureObjective,
+        own: &WorkloadObjectives,
+        thresholds: &ParetoThresholds,
+        train: Vec<WorkloadBench>,
+        holdout: Vec<WorkloadBench>,
+    ) -> Self {
+        let verdict =
+            pareto_verdict_per_workload(objective, own, thresholds, &train).and_then(|()| {
+                check_regressions_per_workload(objective, own, thresholds, &holdout)
+                    .map_err(|_| crate::ledger::HOLDOUT_REGRESSION.into())
+            });
+        Self {
+            train,
+            holdout,
+            verdict,
+        }
     }
 }
 
@@ -656,8 +717,19 @@ pub fn check_regressions(
     thresholds: &ParetoThresholds,
     workloads: &[WorkloadBench],
 ) -> Result<(), String> {
+    check_regressions_per_workload(objective, &BTreeMap::new(), thresholds, workloads)
+}
+
+/// Every objective keeps the limit on a measured RSS regression. Only missing RSS depends on it.
+pub fn check_regressions_per_workload(
+    objective: MeasureObjective,
+    own: &WorkloadObjectives,
+    thresholds: &ParetoThresholds,
+    workloads: &[WorkloadBench],
+) -> Result<(), String> {
     let speed_limit = thresholds.max_speed_regression_pct;
     for w in workloads {
+        let objective = effective_objective(objective, own.get(&w.name).copied());
         let check = |axis: &str, gain: f64, limit: f64| {
             if gain >= -limit {
                 Ok(())
@@ -672,9 +744,7 @@ pub fn check_regressions(
         if w.time_metric == "instructions" {
             check("wall", w.wall_speedup_pct, speed_limit)?;
         }
-        if objective != MeasureObjective::Runtime
-            && (w.rss_reduction_pct.is_none() || w.p_rss.is_none())
-        {
+        if requires_rss(objective) && (w.rss_reduction_pct.is_none() || w.p_rss.is_none()) {
             return Err(format!(
                 "{}: {objective:?} requires peak RSS, use Linux/WSL2 or macOS",
                 w.name
@@ -692,19 +762,30 @@ pub fn pareto_verdict(
     thresholds: &ParetoThresholds,
     workloads: &[WorkloadBench],
 ) -> Result<(), String> {
+    pareto_verdict_per_workload(objective, &BTreeMap::new(), thresholds, workloads)
+}
+
+/// No workload regresses, and at least one wins on its own objective.
+pub fn pareto_verdict_per_workload(
+    objective: MeasureObjective,
+    own: &WorkloadObjectives,
+    thresholds: &ParetoThresholds,
+    workloads: &[WorkloadBench],
+) -> Result<(), String> {
     const P_MAX: f64 = 0.05;
     if workloads.is_empty() {
         return Err("no workloads measured".into());
     }
     let mut won = false;
-    check_regressions(objective, thresholds, workloads)?;
+    let of = |w: &WorkloadBench| effective_objective(objective, own.get(&w.name).copied());
+    check_regressions_per_workload(objective, own, thresholds, workloads)?;
     for w in workloads {
         let runtime_win = w.speedup_pct >= thresholds.min_speedup_pct && w.p_time < P_MAX;
         let memory_win = w
             .rss_reduction_pct
             .is_some_and(|r| r >= thresholds.min_rss_reduction_pct)
             && w.p_rss.is_some_and(|p| p < P_MAX);
-        won |= match objective {
+        won |= match of(w) {
             MeasureObjective::Runtime => runtime_win,
             MeasureObjective::Memory => memory_win,
             MeasureObjective::Pareto => runtime_win || memory_win,
@@ -716,13 +797,13 @@ pub fn pareto_verdict(
     let mut reason = format!("no {objective:?} win at p < {P_MAX}");
     for w in workloads {
         reason.push_str(&format!("\n{}:", w.name));
-        if objective != MeasureObjective::Memory {
+        if of(w) != MeasureObjective::Memory {
             reason.push_str(&format!(
                 " speedup {}% (need {}%, p={})",
                 w.speedup_pct, thresholds.min_speedup_pct, w.p_time
             ));
         }
-        if objective != MeasureObjective::Runtime
+        if requires_rss(of(w))
             && let (Some(r), Some(p)) = (w.rss_reduction_pct, w.p_rss)
         {
             reason.push_str(&format!(
@@ -900,6 +981,8 @@ mod tests {
             cmd: "a".into(),
             oracle: OracleV2::Custom,
             holdout: false,
+            weight: 1.0,
+            objective: None,
             cwd: None,
             comparator: Some(cmd.clone()),
             comparator_version: None,
@@ -966,6 +1049,8 @@ mod tests {
             cmd: "a".into(),
             oracle: OracleV2::Custom,
             holdout: false,
+            weight: 1.0,
+            objective: None,
             cwd: None,
             comparator: Some(CmdSpec::Args(vec!["{workspace}/cmp".into()])),
             comparator_version: Some(" 1 ".into()),
@@ -1334,6 +1419,69 @@ fi
         assert!(pareto_verdict(Pareto, &LIMITS, &fast).is_ok());
         assert!(pareto_verdict(Pareto, &LIMITS, &small).is_ok());
         assert!(pareto_verdict(Runtime, &LIMITS, &[]).is_err());
+    }
+
+    #[test]
+    fn each_workload_is_judged_by_its_own_objective() {
+        let own = |pairs: &[(&str, MeasureObjective)]| -> WorkloadObjectives {
+            pairs.iter().map(|(n, o)| (n.to_string(), *o)).collect()
+        };
+        let fast = bench("fast", sample(100., 90., 100.));
+        let small = bench("small", sample(100., 100., 90.));
+        let same = bench("same", sample(100., 100., 100.));
+        let memory = own(&[("small", Memory)]);
+        let verdict = |own: &WorkloadObjectives, workloads: &[WorkloadBench]| {
+            pareto_verdict_per_workload(Runtime, own, &LIMITS, workloads)
+        };
+        // one win on any workload's own axis is enough, none is not
+        assert!(verdict(&own(&[]), &[small.clone(), same.clone()]).is_err());
+        assert!(verdict(&memory, &[small.clone(), same.clone()]).is_ok());
+        let err = verdict(&own(&[("fast", Memory)]), &[fast.clone(), same.clone()]);
+        let err = err.unwrap_err();
+        assert!(err.contains("fast: RSS reduction 0%"), "{err}");
+        assert!(err.contains("same: speedup 0%"), "{err}");
+
+        // only a workload whose objective reads RSS needs it
+        let mut no_rss = same.clone();
+        (no_rss.rss_reduction_pct, no_rss.p_rss) = (None, None);
+        let holdout = std::slice::from_ref(&no_rss);
+        let check = |global, own: &WorkloadObjectives, w: &[WorkloadBench]| {
+            check_regressions_per_workload(global, own, &LIMITS, w)
+        };
+        assert!(check(Runtime, &own(&[]), holdout).is_ok());
+        assert!(check(Runtime, &own(&[("same", Pareto)]), holdout).is_err());
+        assert!(check(Pareto, &own(&[("same", Runtime)]), holdout).is_ok());
+        // a runtime holdout still may not grow its measured RSS
+        let grown = [bench("same", sample(100., 100., 103.))];
+        let err = check(Memory, &own(&[("same", Runtime)]), &grown).unwrap_err();
+        assert!(err.contains("peak RSS"), "{err}");
+
+        let measured = |hold: &[WorkloadBench]| {
+            let train = vec![fast.clone()];
+            MeasuredWorkloads::new(Runtime, &own(&[]), &LIMITS, train, hold.to_vec())
+        };
+        assert!(measured(holdout).verdict.is_ok());
+        let failed = measured(&grown);
+        assert_eq!(failed.verdict.unwrap_err(), "holdout_regression");
+        assert_eq!((failed.train.len(), failed.holdout.len()), (1, 1));
+        assert!(matches!(
+            classify_train_verdict_per_workload(Runtime, &memory, &LIMITS, &grown),
+            Stage2Verdict::TrainRegression(_)
+        ));
+    }
+
+    #[test]
+    fn windows_rejects_any_selected_workload_that_needs_rss() {
+        let workload = |own: &str| -> crate::config::Workload {
+            toml::from_str(&format!("name='a'\ncmd='x'\noracle='stdout-equal'\n{own}")).unwrap()
+        };
+        let plain = [workload("")];
+        let mixed = [workload(""), workload("holdout=true\nobjective='memory'")];
+        assert!(check_rss_platform(true, Runtime, &plain).is_ok());
+        assert!(check_rss_platform(true, Pareto, &plain).is_err());
+        assert!(check_rss_platform(true, Runtime, &mixed).is_err());
+        assert!(check_rss_platform(true, Memory, &[workload("objective='runtime'")]).is_ok());
+        assert!(check_rss_platform(false, Memory, &mixed).is_ok());
     }
 
     #[test]

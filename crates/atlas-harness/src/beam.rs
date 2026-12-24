@@ -1,5 +1,5 @@
 //! Isolated agent waves with a serial benchmark and promotion barrier.
-use crate::config::Objective;
+use crate::config::{self, Objective};
 use crate::gate::{self, Gate};
 use crate::ratchet::{Evidence, Job, RsiRound, commit_rsi, head_sha, publish, restore, rollback};
 use crate::{
@@ -11,6 +11,7 @@ use atlas_model::Atlas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -220,46 +221,58 @@ struct Stack {
     evidence: Evidence,
 }
 
-fn score(p: &Passed, objective: Objective) -> f64 {
-    score_workloads(&p.evidence.workloads, objective)
-}
-pub fn score_workloads(workloads: &serde_json::Value, objective: Objective) -> f64 {
+pub fn score_workloads(workloads: &Value, objective: Objective) -> f64 {
     score_workloads_weighted(workloads, objective, None)
 }
 
-#[allow(dead_code)]
 pub fn score_workloads_weighted(
-    workloads: &serde_json::Value,
+    workloads: &Value,
     objective: Objective,
-    _weights: Option<&std::collections::BTreeMap<String, f64>>,
+    weights: Option<&BTreeMap<String, f64>>,
 ) -> f64 {
-    workloads
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|w| {
-            let gain = |key: &str, p: &str| {
-                if w[p].as_f64().is_some_and(|x| x < 0.05) {
-                    w[key].as_f64().unwrap_or_default().max(0.)
-                } else {
-                    0.
-                }
-            };
-            let speed = gain("speedupPct", "pTime");
-            let memory = gain("rssReductionPct", "pRss");
-            match objective {
+    score_workloads_weighted_objectives(workloads, objective, weights, None)
+}
+
+/// The weighted mean of the significant gains, each on its workload's own objective. A weight or
+/// an objective comes from the maps, else from the measurement itself, else is 1 or `objective`.
+pub fn score_workloads_weighted_objectives(
+    workloads: &Value,
+    objective: Objective,
+    weights: Option<&BTreeMap<String, f64>>,
+    objectives: Option<&BTreeMap<String, Objective>>,
+) -> f64 {
+    let (mut sum, mut total) = (0., 0.);
+    for w in workloads.as_array().into_iter().flatten() {
+        let name = w["name"].as_str().unwrap_or_default();
+        let weight = weights.and_then(|m| m.get(name).copied());
+        let weight = weight.or_else(|| w["weight"].as_f64()).unwrap_or(1.);
+        let own = objectives.and_then(|m| m.get(name).copied());
+        let own = own.or_else(|| Objective::deserialize(&w["objective"]).ok());
+        let gain = |key: &str, p: &str| {
+            if w[p].as_f64().is_some_and(|x| x < 0.05) {
+                w[key].as_f64().unwrap_or_default().max(0.)
+            } else {
+                0.
+            }
+        };
+        let speed = gain("speedupPct", "pTime");
+        let memory = gain("rssReductionPct", "pRss");
+        sum += weight
+            * match own.unwrap_or(objective) {
                 Objective::Runtime => speed,
                 Objective::Memory => memory,
                 Objective::Pareto => speed + memory,
-            }
-        })
-        .fold(0., f64::max)
+            };
+        total += weight;
+    }
+    if total > 0. { sum / total } else { 0. }
 }
 
-fn rank(passes: &mut [Passed], objective: Objective) {
+fn rank(passes: &mut [Passed], score: impl Fn(&Value) -> f64) {
+    let score = |p: &Passed| score(&p.evidence.workloads);
     passes.sort_by(|a, b| {
-        score(b, objective)
-            .total_cmp(&score(a, objective))
+        score(b)
+            .total_cmp(&score(a))
             .then(a.evidence.changed_loc.cmp(&b.evidence.changed_loc))
             .then(a.beam.cmp(&b.beam))
     });
@@ -549,7 +562,12 @@ impl Batch {
 
     fn promote(&mut self, r: &mut RsiRound, base: &mut Atlas) -> Result<()> {
         let main = r.gate;
-        rank(&mut self.passed, r.cfg.target.objective);
+        let objective = r.cfg.target.objective;
+        let weights = config::workload_weights(&r.cfg.workloads);
+        let own = config::workload_objectives(&r.cfg.workloads);
+        rank(&mut self.passed, |w| {
+            score_workloads_weighted_objectives(w, objective, Some(&weights), Some(&own))
+        });
         self.winner_beam = self
             .winner_beam
             .filter(|i| self.finalized.contains(i) || self.passed.iter().any(|p| p.beam == *i))
@@ -742,10 +760,36 @@ mod tests {
                 json!([{"speedupPct":5,"pTime":0.01,"rssReductionPct":5,"pRss":0.01}]),
             ),
         ];
-        assert_eq!(score(&passes[0], Objective::Runtime), 8.);
-        assert_eq!(score(&passes[0], Objective::Memory), 9.);
-        assert_eq!(score(&passes[0], Objective::Pareto), 9.);
-        rank(&mut passes, Objective::Pareto);
+        // the mean of both workloads, a loss or an insignificant change counting as 0
+        let score = |objective| score_workloads(&passes[0].evidence.workloads, objective);
+        assert_eq!(score(Objective::Runtime), 4.);
+        assert_eq!(score(Objective::Memory), 4.5);
+        assert_eq!(score(Objective::Pareto), 8.5);
+        rank(&mut passes, |w| score_workloads(w, Objective::Pareto));
         assert_eq!(passes.map(|p| p.beam), [3, 1, 2, 0]);
+    }
+
+    #[test]
+    fn scores_weigh_each_workload_on_its_own_objective() {
+        let mut runs = json!([
+            {"name":"a","speedupPct":8,"pTime":0.01,"rssReductionPct":2,"pRss":0.01},
+            {"name":"b","speedupPct":4,"pTime":0.01,"rssReductionPct":20,"pRss":0.01}]);
+        let score = |runs: &Value, weights: &[(&str, f64)], own: &[(&str, Objective)]| {
+            let weights = weights.iter().map(|(n, w)| (n.to_string(), *w)).collect();
+            let own = own.iter().map(|(n, o)| (n.to_string(), *o)).collect();
+            let runtime = Objective::Runtime;
+            score_workloads_weighted_objectives(runs, runtime, Some(&weights), Some(&own))
+        };
+        assert_eq!(score(&runs, &[], &[]), 6.);
+        assert_eq!(score(&runs, &[("a", 3.)], &[]), 7.);
+        assert_eq!(score(&runs, &[("a", 3.)], &[("b", Objective::Memory)]), 11.);
+        // a measurement can carry both itself, the maps come first
+        runs[0]["weight"] = json!(3.);
+        runs[1]["objective"] = json!("memory");
+        assert_eq!(score(&runs, &[], &[]), 11.);
+        assert_eq!(score(&runs, &[("a", 1.)], &[("b", Objective::Runtime)]), 6.);
+        for empty in [json!([]), Value::Null] {
+            assert_eq!(score_workloads(&empty, Objective::Pareto), 0.);
+        }
     }
 }

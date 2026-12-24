@@ -172,7 +172,8 @@ fn profile(
         atlas: dir.join("atlas-data.json"),
         inputs: vec![input.into()],
         format: "auto".into(),
-        root: None,
+        root: Vec::new(),
+        root_if_stacks: Vec::new(),
         strip_prefix: strings(&["/build/ws"]),
         merge,
         out: out.into(),
@@ -209,6 +210,11 @@ fn counts(stats: Option<MetricsIngestStats>) -> (usize, usize, usize, Vec<String
         s.unmapped_records,
         s.unmapped_sample,
     )
+}
+
+fn ambiguous(stats: &Option<MetricsIngestStats>) -> (usize, Vec<String>) {
+    let s = stats.as_ref().expect("stats");
+    (s.ambiguous_records, s.ambiguous_sample.clone())
 }
 
 fn pm(
@@ -395,7 +401,7 @@ fn coverage_refuses_missing_inputs_bad_specs_and_formats() {
 }
 
 #[test]
-fn profile_from_perf_report_sums_rows_and_marks_overloads_ambiguous() {
+fn profile_from_perf_report_sums_rows_and_gives_ambiguous_overloads_nothing() {
     let dir = scratch("perf");
     atlas(&dir);
     let report = "\
@@ -420,22 +426,16 @@ fn profile_from_perf_report_sums_rows_and_marks_overloads_ambiguous() {
             "app::kv::Store::get(const std::string &)".to_string(),
             pm(42.5, None, Some(425), false),
         ),
-        (
-            "app::kv::Store::put(double)".to_string(),
-            pm(25.0, None, Some(250), true),
-        ),
-        (
-            "app::kv::Store::put(int)".to_string(),
-            pm(25.0, None, Some(250), true),
-        ),
         ("app::main".to_string(), pm(5.0, None, Some(50), false)),
     ]);
     assert_eq!(sidecar.profile, want);
     assert_eq!(sidecar.profile_source.as_deref(), Some("perf"));
     let unmapped = strings(&["__memmove_avx_unaligned_erms", "do_syscall_64"]);
-    assert_eq!(counts(sidecar.profile_stats), (6, 4, 2, unmapped));
+    let overloads = strings(&["kv::Store::put"]);
+    assert_eq!(ambiguous(&sidecar.profile_stats), (1, overloads));
+    assert_eq!(counts(sidecar.profile_stats), (6, 3, 2, unmapped));
     assert!(sidecar.history.is_empty() && sidecar.history_source.is_none());
-    assert_eq!(summary["functions"], 4);
+    assert_eq!(summary["functions"], 2);
 
     // `perf report --children`: the share with callees first, then its own
     let children = "\
@@ -623,21 +623,14 @@ fn profile_from_generic_json_replaces_the_profile_and_keeps_the_merged_history()
             "app::kv::Store::get(const std::string &)".to_string(),
             pm(1.0, Some(2.0), None, false),
         ),
-        (
-            "app::kv::Store::put(double)".to_string(),
-            pm(3.0, None, None, true),
-        ),
-        (
-            "app::kv::Store::put(int)".to_string(),
-            pm(3.0, None, None, true),
-        ),
         ("app::main".to_string(), pm(5.5, None, Some(11), false)),
     ]);
     assert_eq!(sidecar.profile, want);
     assert_eq!(sidecar.profile_source.as_deref(), Some("json"));
+    assert_eq!(ambiguous(&sidecar.profile_stats).0, 1);
     assert_eq!(
         counts(sidecar.profile_stats),
-        (5, 4, 1, strings(&["src/ghost.cpp:1 ghost"]))
+        (5, 3, 1, strings(&["src/ghost.cpp:1 ghost"]))
     );
     let kept = BTreeMap::from([(
         "src/store.cpp".to_string(),
@@ -980,7 +973,8 @@ fn dhat_matches_only_unique_paths_lines_and_qualified_names() {
         ],
     });
     let mut sidecar = MetricsSidecar::default();
-    merge_dhat(&mut sidecar, Path::new("heap.json"), &ix, &[], None, dhat).unwrap();
+    let roots = Roots::new(&atlas, &[], &[]).unwrap();
+    merge_dhat(&mut sidecar, Path::new("heap.json"), &ix, &[], &roots, dhat).unwrap();
     assert_eq!(sidecar.memory.len(), 3);
     assert_eq!(sidecar.memory["svc::store::MemStore::put"].alloc_bytes, 10);
     assert_eq!(sidecar.memory["svc::walk"].alloc_bytes, 50);
@@ -1144,7 +1138,7 @@ fn strict_spans_require_a_unique_innermost_match_before_name_lookup() {
 }
 
 #[test]
-fn repeat_cpu_averages_missing_functions_sums_counts_and_keeps_ambiguity() {
+fn repeat_cpu_averages_missing_functions_and_sums_every_count() {
     let dir = scratch("multi-cpu");
     atlas(&dir);
     let perf = put(
@@ -1172,11 +1166,9 @@ fn repeat_cpu_averages_missing_functions_sums_counts_and_keeps_ambiguity() {
         m.profile["app::main"],
         pm(100.0 / 3.0, None, Some(10), false)
     );
-    assert_eq!(
-        m.profile["app::kv::Store::put(int)"],
-        pm(20.0 / 3.0, Some(40.0 / 3.0), None, true)
-    );
-    assert_eq!(counts(m.profile_stats), (8, 5, 3, strings(&["ghost"])));
+    assert_eq!(m.profile.len(), 1);
+    assert_eq!(ambiguous(&m.profile_stats), (2, strings(&["Store::put"])));
+    assert_eq!(counts(m.profile_stats), (8, 3, 3, strings(&["ghost"])));
 }
 
 #[test]
@@ -1550,7 +1542,7 @@ fn firefox_library_identity_requires_two_matching_ids_or_unique_name() {
 fn ingest(dir: &Path, input: &Path, format: &str, root: Option<&str>) -> Result<String, Failure> {
     let mut args = workloads(dir, &[input]);
     args.format = format.into();
-    args.root = root.map(Into::into);
+    args.root = root.map(Into::into).into_iter().collect();
     args.merge = Some(args.out.clone());
     run_ingest_profile(args)
 }
@@ -1992,4 +1984,371 @@ fn profile_never_overwrites_its_atlas_or_inputs() {
     );
     done(run(&merged, &[&raw], Some(&merged)));
     assert!(metrics(&merged).profile.contains_key("app::main"));
+}
+
+/// An atlas of functions given as `(crate, name, file, first line, last line)`; the id is the crate
+/// and the name, with `#n` for the nth function that would repeat an id.
+fn atlas_of(dir: &Path, functions: &[(&str, &str, &str, u32, u32)]) -> Atlas {
+    let mut data = Atlas::from_json(&std::fs::read_to_string(atlas(dir)).unwrap()).unwrap();
+    let template = data.base.functions.pop().unwrap();
+    let library = data.crates.pop().unwrap();
+    data.base.functions.clear();
+    for (krate, name, file, line, end) in functions {
+        let mut id = format!("{krate}::{name}");
+        let same = data
+            .base
+            .functions
+            .iter()
+            .filter(|f| f.name == *name && f.krate == *krate);
+        let n = same.count();
+        if n > 0 {
+            id = format!("{id}#{n}");
+        }
+        if !data.crates.iter().any(|c| c.id == *krate) {
+            let mut c = library.clone();
+            (c.id, c.name) = (krate.to_string(), krate.to_string());
+            data.crates.push(c);
+        }
+        data.base.functions.push(Function {
+            id,
+            krate: krate.to_string(),
+            name: name.to_string(),
+            file: file.to_string(),
+            line: *line,
+            end_line: Some(*end),
+            symbol: None,
+            ..template.clone()
+        });
+    }
+    data.base.commands[0].root = data.base.functions[0].id.clone();
+    std::fs::write(
+        dir.join("atlas-data.json"),
+        serde_json::to_string(&data).unwrap(),
+    )
+    .unwrap();
+    data
+}
+
+fn self_sum(m: &MetricsSidecar) -> f64 {
+    m.profile.values().map(|m| m.self_pct).sum()
+}
+
+#[test]
+fn a_library_method_never_spreads_over_repository_methods_of_its_name() {
+    let dir = scratch("find-spread");
+    atlas_of(
+        &dir,
+        &[
+            ("app", "A::find", "a.cpp", 1, 9),
+            ("app", "B::find", "b.cpp", 1, 9),
+            ("app", "C::find", "c.cpp", 1, 9),
+            ("app", "D::lookup", "d.cpp", 1, 9),
+        ],
+    );
+    let library = "std::_Rb_tree<int, std::pair<int const, int> >::find(int const&)";
+    let folded = format!("D::lookup 100\n{library} 100\n");
+    let report = format!(
+        "50.00%  100  app  app             [.] D::lookup\n50.00%  100  app  libstdc++.so.6  [.] {library}\n"
+    );
+    for (name, text) in [("folded", folded), ("perf", report)] {
+        let input = put(&dir, name, &text);
+        done(ingest(&dir, &input, name, None));
+        let m = metrics(&dir.join("out.json"));
+        assert_eq!(m.profile.len(), 1, "{name}");
+        assert_eq!(m.profile["app::D::lookup"].self_pct, 50.0);
+        assert!(self_sum(&m) <= 100.0 + 1e-6);
+        assert_eq!(ambiguous(&m.profile_stats).0, 0);
+        assert_eq!(
+            counts(m.profile_stats),
+            (2, 1, 1, vec![library.to_string()])
+        );
+    }
+    // the bare name does match all three, so it counts for none
+    let input = put(&dir, "bare.folded", "D::lookup;find 100\n");
+    done(ingest(&dir, &input, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile.len(), 1);
+    assert_eq!(
+        m.profile["app::D::lookup"],
+        pm(0.0, Some(100.0), None, false)
+    );
+    assert_eq!(ambiguous(&m.profile_stats), (1, strings(&["find"])));
+}
+
+#[test]
+fn identical_statics_are_ambiguous_until_the_file_or_object_tells_them_apart() {
+    let dir = scratch("statics");
+    let files: Vec<_> = (0..6).map(|i| format!("src/{i}/util.c")).collect();
+    let crates = ["app", "foo", "bar-x", "a", "b", "c"];
+    let functions: Vec<_> = crates
+        .iter()
+        .zip(&files)
+        .map(|(krate, file)| (*krate, "clamp", file.as_str(), 5, 9))
+        .collect();
+    let data = atlas_of(&dir, &functions);
+    let input = put(&dir, "s.folded", "x::y;clamp 7\n");
+    done(ingest(&dir, &input, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    assert!(m.profile.is_empty());
+    assert_eq!(ambiguous(&m.profile_stats), (1, strings(&["clamp"])));
+
+    let ix = AtlasIndex::build(&data);
+    let find = |file: Option<&str>, object: Option<&str>| -> Vec<&str> {
+        let at = Locator {
+            function: Some("clamp".into()),
+            file: file.map(Into::into),
+            object: object.map(Into::into),
+            ..Locator::default()
+        };
+        ix.find(&at, &[]).iter().map(|f| f.krate.as_str()).collect()
+    };
+    assert_eq!(find(Some("src/2/util.c"), None), ["bar-x"]);
+    assert_eq!(find(Some("/build/src/1/util.c"), None), ["foo"]);
+    assert_eq!(find(Some("util.c"), None).len(), 6);
+    for (object, want) in [
+        ("/opt/my app (x86)/libfoo.so.1", "foo"),
+        ("/x/libbar_x.so (deleted)", "bar-x"),
+        ("app", "app"),
+        (r"C:\out\app.exe", "app"),
+    ] {
+        assert_eq!(find(None, Some(object)), [want], "{object}");
+    }
+    for object in ["[kernel]", "/lib/libc.so.6", "libother.so", "[app]"] {
+        assert_eq!(find(None, Some(object)).len(), 6, "{object}");
+    }
+}
+
+#[test]
+fn functions_on_one_line_tie_until_the_name_or_object_decides() {
+    let dir = scratch("one-line");
+    let data = atlas_of(
+        &dir,
+        &[
+            ("foo", "P::x", "p.h", 4, 4),
+            ("foo", "P::y", "p.h", 4, 4),
+            ("bar", "P::y", "p.h", 4, 4),
+            ("foo", "P", "p.h", 1, 9),
+        ],
+    );
+    let ix = AtlasIndex::build(&data);
+    let find = |function: Option<&str>, object: Option<&str>| -> Vec<&str> {
+        let at = Locator {
+            file: Some("p.h".into()),
+            line: Some(4),
+            function: function.map(Into::into),
+            object: object.map(Into::into),
+            ..Locator::default()
+        };
+        ix.find(&at, &[]).iter().map(|f| f.id.as_str()).collect()
+    };
+    assert_eq!(find(None, None), ["foo::P::x", "foo::P::y", "bar::P::y"]);
+    assert_eq!(find(Some("P::x() const"), None), ["foo::P::x"]);
+    assert_eq!(find(Some("P::y()"), None), ["foo::P::y", "bar::P::y"]);
+    assert_eq!(find(Some("P::y()"), Some("libbar.so")), ["bar::P::y"]);
+    let input = json!([{"file": "p.h", "line": 4, "selfPct": 60.0}, {"file": "p.h", "line": 2, "selfPct": 40.0}]);
+    let input = put(&dir, "lines.json", &input.to_string());
+    done(ingest(&dir, &input, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile.len(), 1);
+    assert_eq!(m.profile["foo::P"].self_pct, 40.0);
+    assert_eq!(ambiguous(&m.profile_stats), (1, strings(&["p.h:4"])));
+}
+
+#[test]
+fn duplicate_symbols_are_kept_as_a_tie() {
+    let dir = scratch("symbols");
+    let mut data = atlas_of(&dir, &[("a", "f", "a.c", 1, 2), ("b", "g", "b.c", 1, 2)]);
+    for f in &mut data.base.functions {
+        f.symbol = Some("sym".into());
+    }
+    let ix = AtlasIndex::build(&data);
+    assert_eq!(ix.resolve("sym").len(), 2);
+}
+
+#[test]
+fn perf_script_objects_and_source_lines_reach_the_match() {
+    let dir = scratch("perf-objects");
+    atlas_of(
+        &dir,
+        &[
+            ("foo", "init", "foo/init.c", 1, 9),
+            ("bar", "init", "bar/init.c", 1, 9),
+            ("bar", "Q::a", "bar/q.h", 3, 3),
+            ("bar", "Q::b", "bar/q.h", 3, 3),
+        ],
+    );
+    // one name in two libraries, whose folders have spaces and nested parentheses
+    let script = "\
+ app 1 1.0: 10 cycles: 
+\t10 init+0x1 (/opt/my (old (v1)) dir/libfoo.so.1)
+
+ app 1 1.1: 30 cycles: 
+\t11 init+0x1 (/opt/my dir/libbar.so (deleted))
+
+ app 1 1.2: 60 cycles: 
+\t12 Q::b+0x1 (/opt/my dir/libbar.so)
+  bar/q.h:3 (discriminator 2)
+\t13 init (inlined)
+  ??:0
+";
+    let stacks = perf_script(script);
+    assert_eq!(
+        stacks[0].0[0].object.as_deref(),
+        Some("/opt/my (old (v1)) dir/libfoo.so.1")
+    );
+    let q = &stacks[2].0[1];
+    assert_eq!((q.file.as_deref(), q.line), (Some("bar/q.h"), Some(3)));
+    let inlined = &stacks[2].0[0];
+    assert_eq!((&inlined.object, &inlined.file), (&None, &None));
+
+    let input = put(&dir, "a.script", script);
+    done(ingest(&dir, &input, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    let own = |id: &str| m.profile[id].self_pct;
+    assert_eq!(m.profile.len(), 3);
+    assert_eq!(own("foo::init"), 10.0);
+    assert_eq!(own("bar::init"), 30.0);
+    assert_eq!(own("bar::Q::b"), 60.0);
+    // the inlined frame has no object, so it stays a tie of its own
+    assert_eq!(ambiguous(&m.profile_stats), (1, strings(&["init"])));
+    assert_eq!(counts(m.profile_stats), (4, 3, 0, Vec::new()));
+    // the cut to a root tells the two apart as well
+    done(ingest(&dir, &input, "auto", Some("bar::init")));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile.len(), 1);
+    assert_eq!(m.profile["bar::init"].self_pct, 100.0);
+    let report = "\
+    70.00%  7  my app   /opt/my dir/libfoo.so.1  [.] init
+    30.00%  3  my app   /opt/my dir/libbar.so    [.] init
+";
+    done(ingest(&dir, &put(&dir, "r.txt", report), "perf", None));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile["foo::init"].self_pct, 70.0);
+    assert_eq!(m.profile["bar::init"].self_pct, 30.0);
+}
+
+#[test]
+fn stack_shares_divide_once_and_keep_unmatched_samples_in_the_whole() {
+    let dir = scratch("single-division");
+    rust_atlas(&dir);
+    // 1/49 rounds, so 49 divided shares do not add up to 100 exactly
+    let mut folded = "svc::run;svc::walk 1\n".repeat(49);
+    let input = put(&dir, "a.folded", &folded);
+    done(ingest(&dir, &input, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(
+        m.profile["svc::walk"],
+        pm(100.0, Some(100.0), Some(49), false)
+    );
+    folded.push_str("svc::run;other::leaf 49\nsvc::run;get 98\n");
+    let input = put(&dir, "b.folded", &folded);
+    done(ingest(&dir, &input, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile["svc::walk"].self_pct, 25.0);
+    assert_eq!(m.profile["svc::run"].total_pct, Some(100.0));
+    assert_eq!(self_sum(&m), 25.0);
+    assert_eq!(ambiguous(&m.profile_stats), (1, strings(&["get"])));
+}
+
+#[test]
+fn several_roots_cut_each_stack_once_at_its_outermost_root() {
+    let dir = scratch("multi-root");
+    rust_atlas(&dir);
+    let run = |inputs: &[&Path], root: &[&str], if_stacks: &[&str]| {
+        let mut args = workloads(&dir, inputs);
+        args.root = strings(root);
+        args.root_if_stacks = strings(if_stacks);
+        run_ingest_profile(args)
+    };
+    let (get, put_id) = ("svc::store::MemStore::get", "svc::store::MemStore::put");
+    let folded = format!("a;svc::run;svc::walk;{get} 30\na;svc::walk;svc::run 10\na;{put_id} 60\n");
+    let folded = put(&dir, "a.folded", &folded);
+    let firefox = json!({"meta": {"preprocessedProfileVersion": 49}, "threads": [{
+        "samples": {"stack": [3, 5, 6], "weight": [30, 10, 60]},
+        "stackTable": {"frame": [0, 1, 2, 3, 2, 1, 4], "prefix": [null, 0, 1, 2, 0, 4, 0]},
+        "frameTable": {"func": [0, 1, 2, 3, 4]},
+        "funcTable": {"name": [0, 1, 2, 3, 4]},
+        "stringArray": ["a", "svc::run", "svc::walk", get, put_id],
+    }]});
+    let firefox = put(&dir, "firefox.json", &firefox.to_string());
+    for input in [&folded, &firefox] {
+        for (root, if_stacks) in [
+            (&["svc::run", "svc::walk"][..], &[][..]),
+            (&[], &["svc", "svc::walk"]),
+        ] {
+            done(run(&[input], root, if_stacks));
+            let m = metrics(&dir.join("out.json"));
+            assert_eq!(m.profile.len(), 3);
+            assert_eq!(m.profile["svc::run"].total_pct, Some(100.0));
+            assert_eq!(m.profile["svc::walk"].total_pct, Some(100.0));
+            assert_eq!(m.profile[get].self_pct, 75.0);
+            assert_eq!(m.profile["svc::run"].self_pct, 25.0);
+        }
+    }
+    let heap = json!({"dhatFileVersion": 2, "ftbl": ["svc::run", "svc::walk", put_id],
+        "pps": [{"tb": 30, "tbk": 1, "fs": [0, 1]}, {"tb": 70, "tbk": 1, "fs": [2]}]});
+    let heap = put(&dir, "heap.json", &heap.to_string());
+    done(run(&[&heap], &[], &["svc::run", "svc::walk"]));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.memory.len(), 2);
+    assert_eq!(m.memory["svc::run"].alloc_pct, 100.0);
+
+    // Without stacks the names are not even looked up. An explicit root still needs stacks.
+    let flat = put(&dir, "flat.txt", "30%  3  app  x  [.] svc::run");
+    let entries = put(
+        &dir,
+        "flat.json",
+        r#"[{"id": "svc::run", "selfPct": 30.0}]"#,
+    );
+    let single = put(
+        &dir,
+        "one.script",
+        " app 1 1.0: 5 cycles: 10 svc::run+0x1 (/svc)\n",
+    );
+    for input in [&flat, &entries, &single] {
+        done(run(&[input], &[], &["ghost"]));
+        assert!(metrics(&dir.join("out.json")).profile["svc::run"].self_pct >= 30.0);
+        assert!(failed(run(&[input], &["svc::run"], &[])).contains("콜스택"));
+    }
+    done(run(&[&flat, &folded], &[], &["svc::run"]));
+    let err = failed(run(&[&folded], &[], &["ghost"]));
+    assert!(err.contains("ghost"), "{err}");
+    let err = failed(run(&[&folded], &[], &["svc::store::DiskStore::get"]));
+    assert!(err.contains("스택 0건"), "{err}");
+}
+
+#[test]
+fn root_flags_repeat_and_exclude_each_other() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: IngestProfileArgs,
+    }
+    let parse = |extra: &[&str]| {
+        let base = ["x", "atlas.json", "--input", "p", "--out", "o"];
+        <Cli as clap::Parser>::try_parse_from(base.iter().chain(extra)).map(|c| c.args)
+    };
+    let args = parse(&["--root", "a", "--root", "b"]).unwrap();
+    assert_eq!(args.root, ["a", "b"]);
+    let args = parse(&["--root-if-stacks", "a", "--root-if-stacks", "b"]).unwrap();
+    assert_eq!(args.root_if_stacks, ["a", "b"]);
+    assert!(parse(&["--root", "a", "--root-if-stacks", "b"]).is_err());
+}
+
+#[test]
+fn strict_frames_count_no_match_and_ties_apart() {
+    let dir = scratch("strict-outcomes");
+    atlas(&dir);
+    let doc = json!({"dhatFileVersion": 2,
+        "ftbl": ["kv::Store::put (???:0)", "malloc (???:0)", "kv::Cache::get (???:0)"],
+        "pps": [{"tb": 10, "tbk": 1, "fs": [1, 0, 2]}]});
+    let input = put(&dir, "heap.json", &doc.to_string());
+    done(ingest(&dir, &input, "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.memory.len(), 1);
+    assert_eq!(
+        ambiguous(&m.memory_stats),
+        (1, strings(&["kv::Store::put"]))
+    );
+    assert_eq!(counts(m.memory_stats), (3, 1, 1, strings(&["malloc"])));
 }
