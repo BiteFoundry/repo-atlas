@@ -3975,4 +3975,79 @@ mod tests {
             atlas_model::hash::file_hash(&std::fs::read(&exe).expect("read"))
         );
     }
+
+    /// A25: forwarded `-include`/`-imacros` commands hash differently from legacy pre-v0.9.0 keys
+    /// while ordinary commands keep identical keys.
+    #[test]
+    fn forwarded_forced_include_distinguishes_legacy_cache_key() {
+        let dir = temp("fwd-key");
+        let src = dir.join("a.c");
+        let hdr = dir.join("cfg.h");
+        std::fs::write(&src, "int main(void) { return 0; }\n").expect("src");
+        std::fs::write(&hdr, "#define OK 1\n").expect("hdr");
+        let cache = Cache::new(dir.join("cache"), "salt".into());
+        let scope = Scope {
+            root: dir.clone(),
+            no_ir: true,
+            ..Scope::default()
+        };
+        let sess = cache.session(&scope, None);
+        let fwd_arg = format!("-Wp,-include,{}", hdr.to_string_lossy());
+        let unit = Unit {
+            file: src.clone(),
+            dir: dir.clone(),
+            args: vec!["cc".into(), fwd_arg, "-c".into(), "a.c".into()],
+            outputs: Vec::new(),
+        };
+        let plain = Unit {
+            file: src,
+            dir: dir.clone(),
+            args: vec!["cc".into(), "-c".into(), "a.c".into()],
+            outputs: Vec::new(),
+        };
+        assert!(crate::parse::has_forwarded_forced_include(
+            &crate::parse::clang_args_for_scope(&unit, &scope)
+        ));
+        assert!(!crate::parse::has_forwarded_forced_include(
+            &crate::parse::clang_args_for_scope(&plain, &scope)
+        ));
+        let legacy_hash = |u: &Unit| -> [u8; 32] {
+            let content = sess.hash(&u.file).expect("hash");
+            let mut h = Sha256::new();
+            let mut put = |s: &str| {
+                h.update(s.as_bytes());
+                h.update([0u8]);
+            };
+            put(&cache.salt);
+            put(&scope.generated.join("\n"));
+            put(&scope.public.join("\n"));
+            put(if scope.symlinks_keep {
+                "keep"
+            } else {
+                "resolve"
+            });
+            put("");
+            put("no_ir");
+            put(&sess.generic(&u.file.to_string_lossy()));
+            put(&sess.generic(&u.dir.to_string_lossy()));
+            for a in crate::parse::clang_args_for_scope(u, &scope) {
+                put(&sess.generic(&a));
+            }
+            for (name, value) in crate::pch::search_env(&u.args) {
+                put(&name);
+                put(&value);
+            }
+            put(&hex(&content));
+            h.finalize().into()
+        };
+        // Ordinary commands remain 100% compatible with legacy pre-v0.9.0 cache keys.
+        assert_eq!(
+            sess.key_for(&plain, true).expect("plain key").hash,
+            legacy_hash(&plain)
+        );
+        // Forwarded `-Wp,-include,<abs>` cannot collide with a legacy pre-v0.9.0 cache entry.
+        let actual = sess.key_for(&unit, true).expect("fwd key");
+        assert_ne!(actual.hash, legacy_hash(&unit));
+        std::fs::remove_dir_all(&dir).expect("rm");
+    }
 }

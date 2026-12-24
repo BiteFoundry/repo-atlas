@@ -675,6 +675,8 @@ struct RootChildren<'tu> {
     decls: Vec<Entity<'tu>>,
     /// a file → what its `#include` directives name (none: not found)
     directives: HashMap<PathBuf, Vec<Option<PathBuf>>>,
+    /// synthetic `<command line>` forced inclusions (`-include`/`-imacros` direct or forwarded)
+    forced_includes: Vec<Option<PathBuf>>,
     /// where a macro written in a repository file starts expanding → its name (A5); the
     /// outermost of nested expansions comes first and is kept
     macro_expansions: FxHashMap<(FileId, u32, u32), String>,
@@ -694,6 +696,9 @@ impl<'tu> RootChildren<'tu> {
                 {
                     let targets = self.directives.entry(source.get_path()).or_default();
                     targets.push(child.get_file().map(|f| f.get_path()));
+                } else {
+                    self.forced_includes
+                        .push(child.get_file().map(|f| f.get_path()));
                 }
             }
             EntityKind::MacroExpansion => self.add_expansion(child, scope),
@@ -791,6 +796,7 @@ fn collect_facts(
     let RootChildren {
         decls,
         directives,
+        forced_includes,
         macro_expansions,
         expansions,
         ..
@@ -849,7 +855,7 @@ fn collect_facts(
     prof.lap("tcl");
     tu.py = crate::py_bridge::collect(&items, scope, &mut bridges);
     prof.lap("py");
-    (tu.includes, tu.missing_include) = includes(parsed, unit, args, directives);
+    (tu.includes, tu.missing_include) = includes(parsed, unit, args, directives, &forced_includes);
     prof.lap("includes");
     callback
 }
