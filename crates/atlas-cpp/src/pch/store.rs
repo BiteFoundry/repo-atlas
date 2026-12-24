@@ -4,8 +4,11 @@
 //! PCH's main file `<salt16>-<group>-<lookup>.h[pp]` stays beside it, where the PCH reads it from.
 use super::{Built, Path, PathBuf, Pch, fs};
 use crate::cache::{
-    Kind, create_tmp, file_hash, hex, is_hex, is_tmp, salt16, salted_kind, split_salt,
+    Kind, create_tmp, file_hash, hex, is_hex, is_tmp, obsolete_salts, real_dir, refuse_links,
+    salt16, salted_kind, scan_files, split_salt, there,
 };
+use crate::cache_ops::{CorruptEntry, ManifestCounts, PchStoreStats};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -34,6 +37,23 @@ struct Manifest {
     deps: Vec<(PathBuf, String)>,
     /// where a new file would be read instead of an input ([`super::SearchDirs::shadows`])
     shadow_paths: Vec<PathBuf>,
+}
+
+impl Manifest {
+    /// The generations it names, its PCH's first; none when one is no generation.
+    fn generations(&self) -> Option<Vec<&str>> {
+        let named = std::iter::once(&self.generation).chain(&self.parent);
+        named.map(|g| is_hex(g, 64).then_some(g.as_str())).collect()
+    }
+}
+
+/// What [`Store::verify_dir`] found.
+#[derive(Default)]
+pub(crate) struct StoreVerify {
+    pub(crate) manifests: usize,
+    /// the PCHs they name
+    pub(crate) pch_files: usize,
+    pub(crate) corrupt: Vec<CorruptEntry>,
 }
 
 /// A stored PCH whose inputs still have their content.
@@ -104,6 +124,109 @@ impl Store {
             _ if (pch || named) && is_tmp(ext) => Kind::Live,
             _ => Kind::Unknown,
         }
+    }
+
+    /// The files of the store beside `cache_dir`, none without its folder; an error when one the
+    /// store names so is a symlink.
+    fn listed(cache_dir: &Path) -> anyhow::Result<Vec<(PathBuf, Kind)>> {
+        let (dir, mut files) = (Self::dir_of(cache_dir), Vec::new());
+        if real_dir(&dir)? {
+            let failed = || format!("{} 읽기 실패", dir.display());
+            let obsolete = obsolete_salts(cache_dir).with_context(failed)?;
+            let kind = |name: &str| Self::file_kind(name, &obsolete);
+            scan_files(&dir, &mut files, kind).with_context(failed)?;
+            refuse_links(&files, |name| kind(name) != Kind::Unknown)?;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        Ok(files)
+    }
+
+    /// The manifest at `path`: none when it is damaged, an error when it cannot be read.
+    fn read_manifest_result(path: &Path) -> io::Result<Option<Manifest>> {
+        Ok(serde_json::from_slice(&fs::read(path)?).ok())
+    }
+
+    /// How much the store beside `cache_dir` holds. A PCH no live manifest names, neither as its own
+    /// nor as the one it builds on, is an orphan.
+    pub(crate) fn scan_stats(cache_dir: &Path) -> anyhow::Result<PchStoreStats> {
+        let mut stats = PchStoreStats::default();
+        let (mut pchs, mut named) = (Vec::new(), BTreeSet::new());
+        for (path, kind) in Self::listed(cache_dir)? {
+            let failed = || format!("{} 읽기 실패", path.display());
+            let Some(meta) = there(fs::symlink_metadata(&path)).with_context(failed)? else {
+                continue;
+            };
+            stats.total_files += 1;
+            stats.total_bytes += meta.len();
+            let ManifestCounts {
+                live,
+                obsolete,
+                corrupt,
+            } = &mut stats.manifests;
+            match (kind, path.extension().and_then(|e| e.to_str())) {
+                (Kind::Live, Some("pch")) => pchs.push((path, meta.len())),
+                (Kind::Live, Some("json")) => {
+                    let read = there(Self::read_manifest_result(&path)).with_context(failed)?;
+                    let Some(manifest) = read else { continue };
+                    match manifest.as_ref().and_then(Manifest::generations) {
+                        Some(generations) => {
+                            *live += 1;
+                            named.extend(generations.into_iter().map(str::to_owned));
+                        }
+                        None => *corrupt += 1,
+                    }
+                }
+                (Kind::LegacyKey | Kind::ObsoleteSalt, Some("json")) => *obsolete += 1,
+                _ => {}
+            }
+        }
+        stats.pch_files = pchs.len();
+        for (path, bytes) in pchs {
+            let stem = path.file_stem().and_then(|s| s.to_str());
+            if stem.is_none_or(|s| !named.contains(s)) {
+                stats.orphan_pch_files += 1;
+                stats.orphan_pch_bytes += bytes;
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Checks the live manifests of the store beside `cache_dir` and that the PCHs they name are
+    /// there.
+    pub(crate) fn verify_dir(cache_dir: &Path) -> anyhow::Result<StoreVerify> {
+        let (dir, mut found) = (Self::dir_of(cache_dir), StoreVerify::default());
+        let mut pchs = BTreeSet::new();
+        for (path, kind) in Self::listed(cache_dir)? {
+            if kind != Kind::Live || path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let failed = || format!("{} 읽기 실패", path.display());
+            let read = there(Self::read_manifest_result(&path)).with_context(failed)?;
+            let Some(manifest) = read else { continue };
+            found.manifests += 1;
+            let mut reason = None;
+            match manifest.as_ref().map(Manifest::generations) {
+                None => reason = Some("badManifest".into()),
+                Some(None) => reason = Some("badGeneration".into()),
+                Some(Some(generations)) => {
+                    for g in generations {
+                        // a symlink was refused with the folder's files
+                        let pch = dir.join(format!("{g}.pch"));
+                        let meta = there(fs::symlink_metadata(&pch)).with_context(failed)?;
+                        if meta.is_some_and(|m| m.is_file()) {
+                            pchs.insert(pch);
+                        } else {
+                            reason = Some(format!("missingPch: {g}.pch"));
+                        }
+                    }
+                }
+            }
+            found
+                .corrupt
+                .extend(reason.map(|reason| CorruptEntry { path, reason }));
+        }
+        found.pch_files = pchs.len();
+        Ok(found)
     }
 
     /// The store of the cache in `cache_dir` whose keys start with `salt` (its format, the
@@ -283,11 +406,11 @@ impl Entry<'_> {
 
 #[allow(clippy::result_large_err)]
 fn read_manifest(path: &Path) -> Result<Manifest, HitOutcome> {
-    let bytes = fs::read(path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => HitOutcome::Missing,
-        _ => HitOutcome::Corrupt,
-    })?;
-    serde_json::from_slice(&bytes).map_err(|_| HitOutcome::Corrupt)
+    match there(Store::read_manifest_result(path)) {
+        Ok(None) => Err(HitOutcome::Missing),
+        Ok(Some(Some(manifest))) => Ok(manifest),
+        _ => Err(HitOutcome::Corrupt),
+    }
 }
 
 /// Writes `path` through a file of its own beside it, renamed into place: a reader sees the old

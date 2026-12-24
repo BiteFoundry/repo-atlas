@@ -1,6 +1,9 @@
 //! The parse cache's names, metadata and `prune_cache`: a build of another executable takes every
 //! entry, opening writes nothing, and only a cache's own files are written over or removed.
 use atlas_common::config::Config;
+use atlas_cpp::cache_ops::{
+    CacheInspectReport, CacheVerifyReport, cache_stats, inspect_cache, verify_cache,
+};
 use atlas_cpp::{Built, Extra, Options, PruneOptions, PruneReport, cache::Cache, prune_cache};
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::{Value, json};
@@ -57,9 +60,14 @@ fn with_options<T>(root: &Path, f: impl FnOnce(&Options) -> T) -> T {
 }
 
 fn build(root: &Path) -> Built {
+    build_keeping(root, false)
+}
+
+fn build_keeping(root: &Path, cache_errors: bool) -> Built {
     let cache = Cache::open(&root.join("cache")).unwrap();
     let extra = Extra {
         cache: Some(&cache),
+        cache_errors,
         ..Extra::default()
     };
     with_options(root, |o| atlas_cpp::build_with(o, &extra)).unwrap()
@@ -501,5 +509,386 @@ fn a_prune_of_no_cache_makes_none() {
     let default = home.join("repo-atlas").join("cpp-cache");
     assert_eq!(report["cacheDir"], default.to_str().unwrap());
     assert!(tree(&root).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn inspect(root: &Path, cache_errors: bool) -> anyhow::Result<CacheInspectReport> {
+    let extra = Extra {
+        cache_errors,
+        ..Extra::default()
+    };
+    let db = root.join("compile_commands.json");
+    let cache = root.join("cache");
+    inspect_cache(root, &db, Some(&cache), &Config::default(), &extra, "prune")
+}
+
+fn verify(root: &Path) -> anyhow::Result<CacheVerifyReport> {
+    verify_cache(Some(&root.join("cache")), true)
+}
+
+/// Why each damaged file is, by its name.
+fn damage(report: &CacheVerifyReport) -> Vec<(String, String)> {
+    let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_owned();
+    (report.corrupt_entries.iter())
+        .map(|c| (name(&c.path), c.reason.clone()))
+        .collect()
+}
+
+/// `a.c`, which finds `h.h` in the second of its two folders.
+fn header_project(tag: &str) -> PathBuf {
+    let root = temp(tag);
+    for dir in ["first", "second"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("a.c"), "#include <h.h>\nint a = H;\n").unwrap();
+    fs::write(root.join("second/h.h"), "#define H 1\n").unwrap();
+    let args = ["clang", "-Ifirst", "-Isecond", "-c", "a.c"];
+    let db = json!([{"directory": root, "file": "a.c", "arguments": args}]);
+    fs::write(root.join("compile_commands.json"), db.to_string()).unwrap();
+    root
+}
+
+fn only_entry(root: &Path) -> PathBuf {
+    let files = tree(&root.join("cache"));
+    let entries: Vec<_> = files.keys().filter(|n| n.ends_with(".r28")).collect();
+    assert_eq!(entries.len(), 1);
+    root.join("cache").join(entries[0])
+}
+
+#[test]
+fn the_reports_tell_what_a_build_left_and_change_nothing() {
+    let root = project("ops");
+    build(&root);
+    let before = tree(&root);
+    let dir = root.join("cache");
+    let salt = meta(&dir)["salt16"].as_str().unwrap().to_owned();
+    let stats = json!(cache_stats(Some(&dir)).unwrap());
+    assert_eq!(stats["exists"], true);
+    assert_eq!(stats["meta"]["valid"], true);
+    assert_eq!(stats["meta"]["salt16"], salt);
+    let entries = &stats["entries"];
+    assert_eq!(entries["totalFiles"], 2);
+    assert_eq!(entries["byKind"]["live"]["files"], 2);
+    let of_salt = &entries["bySalt"][&salt];
+    assert_eq!(
+        (&of_salt["files"], &of_salt["variants"]),
+        (&json!(2), &json!(2))
+    );
+    assert_eq!(of_salt["errorVariants"], 0);
+    let bytes = |key: &str| of_salt[key].as_u64().unwrap();
+    assert!(bytes("rawPayloadBytes") > 0 && bytes("compressedPayloadBytes") < bytes("bytes"));
+
+    for deep in [false, true] {
+        let found = verify_cache(Some(&dir), deep).unwrap();
+        assert_eq!((found.entries, found.variants), (2, 2));
+        assert_eq!(damage(&found), []);
+    }
+    let found = inspect(&root, false).unwrap();
+    assert_eq!((found.total_units, found.hits, found.misses), (2, 2, 0));
+    assert_eq!(found.hit_rate_pct, 100.0);
+    assert_eq!(found.cached_payload_bytes, bytes("compressedPayloadBytes"));
+    assert_eq!(found.cache_overview.active_salt16, salt);
+    assert_eq!(found.cache_overview.other_salt_files, 0);
+    assert!(tree(&root) == before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_reports_of_no_cache_make_none() {
+    let root = project("ops-none");
+    let before = tree(&root);
+    let dir = root.join("cache");
+    assert!(!cache_stats(Some(&dir)).unwrap().exists);
+    let found = verify(&root).unwrap();
+    assert!(!found.exists && found.corrupt_entries.is_empty());
+    let found = inspect(&root, false).unwrap();
+    assert_eq!((found.exists, found.hits), (false, 0));
+    assert_eq!(json!(found.miss_reasons), json!({"noEntry": 2}));
+    assert_eq!(found.cache_overview.active_salt16.len(), 16);
+    assert!(tree(&root) == before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Every result is read where it is in the entry, not where the one before it ended.
+#[test]
+fn a_damaged_result_is_told_by_its_place() {
+    let root = header_project("ops-damage");
+    build(&root);
+    fs::write(root.join("second/h.h"), "#define H 2\n").unwrap();
+    build(&root);
+    let entry = only_entry(&root);
+    let whole = fs::read(&entry).unwrap();
+    let found = verify(&root).unwrap();
+    assert_eq!((found.entries, found.variants), (1, 2));
+    assert_eq!(damage(&found), []);
+
+    let len = |at: usize| u32::from_le_bytes(whole[at..at + 4].try_into().unwrap()) as usize;
+    let first = 12 + len(8);
+    let second = first + 8 + len(first + 4);
+    assert_eq!(second + 8 + len(second + 4), whole.len());
+    let changed = |at: usize| {
+        let mut bytes = whole.clone();
+        bytes[at] ^= 1;
+        bytes
+    };
+    for (bytes, reason, listed) in [
+        (changed(first), "variant 0: badPayload", true),
+        (changed(second), "variant 1: badPayload", true),
+        (whole[..whole.len() - 1].to_vec(), "truncated", true),
+        (changed(0), "badList", false),
+        (whole[..5].to_vec(), "badList", false),
+    ] {
+        fs::write(&entry, bytes).unwrap();
+        let name = entry.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(damage(&verify(&root).unwrap()), [(name, reason.into())]);
+        // the counts need the list alone
+        let stats = cache_stats(Some(&root.join("cache"))).unwrap();
+        assert_eq!(
+            stats.entries.corrupt_files,
+            usize::from(!listed),
+            "{reason}"
+        );
+    }
+    let found = inspect(&root, false).unwrap();
+    assert_eq!(json!(found.miss_reasons), json!({"corruptEntry": 1}));
+    fs::write(root.join("cache/.cache-meta.json"), "{").unwrap();
+    assert!(!cache_stats(Some(&root.join("cache"))).unwrap().meta.valid);
+    let found = verify(&root).unwrap();
+    assert_eq!(
+        damage(&found)[0],
+        (".cache-meta.json".into(), "badMeta".into())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// IR that cannot be read is told, not a panic, and only when it is asked for.
+#[test]
+fn a_deep_check_reads_the_ir_of_a_result() {
+    use atlas_cpp::parse::{Scope, StoredIr, Tu, Unit};
+    let root = temp("ops-ir");
+    let file = root.join("a.c");
+    fs::write(&file, "int a;\n").unwrap();
+    let scope = Scope {
+        root: root.clone(),
+        ..Scope::default()
+    };
+    let unit = Unit {
+        file,
+        dir: root.clone(),
+        args: ["clang", "-c", "a.c"].map(String::from).to_vec(),
+        outputs: Vec::new(),
+    };
+    let good = StoredIr::compress(&Default::default()).unwrap();
+    let bad = |bytes: &[u8]| StoredIr::Compressed {
+        bytes: bytes.to_vec(),
+        has_body_debug: false,
+    };
+    for (ir, whole) in [
+        (good, true),
+        (bad(b""), false),
+        (bad(&[1, 0, 0, 0, 0xf0]), false),
+    ] {
+        let _ = fs::remove_dir_all(root.join("cache"));
+        let cache = Cache::open(&root.join("cache")).unwrap();
+        let mut session = cache.session(&scope, None);
+        let key = session.key(&unit).unwrap();
+        let mut tu = Tu {
+            ir: Some(ir),
+            ..Tu::default()
+        };
+        session.put(&key, &unit, &mut tu);
+        assert_eq!(session.stats.stored, 1);
+        let shallow = verify_cache(Some(&root.join("cache")), false).unwrap();
+        assert_eq!((shallow.variants, damage(&shallow)), (1, vec![]));
+        let deep = damage(&verify(&root).unwrap());
+        assert_eq!(deep.is_empty(), whole, "{deep:?}");
+        assert!(
+            deep.iter()
+                .all(|(_, why)| why.starts_with("variant 0: badIr")),
+            "{deep:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_miss_is_told_with_its_reason() {
+    let root = header_project("ops-miss");
+    build(&root);
+    let header = root.join("second/h.h");
+    let missed = |reason: &str, detail: Option<&Path>| {
+        let found = inspect(&root, false).unwrap();
+        assert_eq!((found.hits, found.misses), (0, 1), "{reason}");
+        let sample = json!(found.miss_samples[0]);
+        assert_eq!(
+            (&sample["unit"], &sample["reason"]),
+            (&json!("a.c"), &json!(reason))
+        );
+        assert_eq!(sample.get("detail"), detail.map(|p| json!(p)).as_ref());
+    };
+    let shadow = root.join("first/h.h");
+    fs::write(&shadow, "").unwrap();
+    missed("shadowed", Some(&shadow));
+    fs::remove_file(&shadow).unwrap();
+    assert_eq!(inspect(&root, false).unwrap().hits, 1);
+    fs::write(&header, "#define H 3\n").unwrap();
+    missed("depModified", Some(&header));
+    fs::remove_file(&header).unwrap();
+    missed("depMissing", Some(&header));
+
+    // the missing header is an error now: its result is read only by a build that keeps such ones
+    fs::remove_dir_all(root.join("cache")).unwrap();
+    build_keeping(&root, true);
+    missed("errorCachedExcluded", None);
+    assert_eq!(inspect(&root, true).unwrap().hits, 1);
+
+    fs::write(root.join("a.c"), "int other;\n").unwrap();
+    missed("noEntry", None);
+    fs::remove_file(root.join("a.c")).unwrap();
+    missed("sourceUnreadable", None);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Only what a program may read is checked: not the older entries, nor a temporary file or header.
+#[test]
+fn the_reports_take_each_file_by_its_name() {
+    let root = temp("ops-kinds");
+    let dir = root.join("cache");
+    mixed(&dir);
+    let key = "ab".repeat(32);
+    let pair = format!("{}-{}", "1".repeat(32), "2".repeat(32));
+    let found = verify(&root).unwrap();
+    assert_eq!((found.entries, found.manifests), (1, 1));
+    assert_eq!(
+        damage(&found),
+        [
+            (format!("{OTHER}-{key}.r28"), "badList".to_owned()),
+            (format!("{OTHER}-{pair}.json"), "badManifest".to_owned()),
+        ]
+    );
+    let stats = cache_stats(Some(&dir)).unwrap();
+    let kinds: Vec<_> = (stats.entries.by_kind.iter())
+        .map(|(kind, n)| (*kind, n.files))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("legacyFormat", 2),
+            ("legacyKey", 1),
+            ("live", 1),
+            ("obsoleteSalt", 1),
+            ("temporary", 2)
+        ]
+    );
+    assert_eq!(
+        json!(stats.pch.manifests),
+        json!({"live": 0, "obsolete": 2, "corrupt": 1})
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_manifest_keeps_its_pch_and_the_one_it_builds_on() {
+    let root = temp("ops-pch");
+    let pch = root.join("cache-pch");
+    let generation = |n: u8| format!("{n:x}").repeat(64);
+    let manifest = |n: u8, parent: Option<String>, generation: String| {
+        let name = format!(
+            "{OTHER}-{}-{}.json",
+            format!("{n:x}").repeat(32),
+            "0".repeat(32)
+        );
+        let text = json!({"kind": "p", "text": "", "parent": parent, "generation": generation,
+            "resource": null, "deps": [], "shadow_paths": []});
+        fs::write(pch.join(&name), text.to_string()).unwrap();
+        name
+    };
+    for n in 1..=3 {
+        put(pch.join(format!("{}.pch", generation(n))));
+    }
+    manifest(1, Some(generation(2)), generation(1));
+    let stats = cache_stats(Some(&root.join("cache"))).unwrap().pch;
+    assert_eq!(
+        (
+            stats.pch_files,
+            stats.orphan_pch_files,
+            stats.orphan_pch_bytes
+        ),
+        (3, 1, 1)
+    );
+    let found = verify(&root).unwrap();
+    assert_eq!((found.manifests, found.pch_files), (1, 2));
+    assert_eq!(damage(&found), []);
+
+    let no_parent = manifest(2, Some(generation(9)), generation(1));
+    let no_generation = manifest(3, None, "x".into());
+    assert_eq!(
+        damage(&verify(&root).unwrap()),
+        [
+            (no_parent, format!("missingPch: {}.pch", generation(9))),
+            (no_generation, "badGeneration".into()),
+        ]
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reports_follow_no_symlink_and_tell_of_what_they_cannot_read() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = header_project("ops-links");
+    build(&root);
+    let dir = root.join("cache");
+    let pch = root.join("cache-pch");
+    let pair = format!("{OTHER}-{}-{}", "1".repeat(32), "2".repeat(32));
+    fs::create_dir_all(&pch).unwrap();
+    let entry = only_entry(&root);
+    let bucket = entry.parent().unwrap().to_path_buf();
+    let away = root.join("away");
+    let refused = |what: &Path, inspected: bool| {
+        assert!(cache_stats(Some(&dir)).is_err(), "{}", what.display());
+        assert!(verify(&root).is_err(), "{}", what.display());
+        assert_eq!(
+            inspect(&root, false).is_err(),
+            inspected,
+            "{}",
+            what.display()
+        );
+    };
+    // what is there is moved away and linked back
+    let meta = dir.join(".cache-meta.json");
+    for (path, inspected) in [
+        (&dir, true),
+        (&pch, true),
+        (&bucket, true),
+        (&entry, true),
+        (&meta, true),
+    ] {
+        fs::rename(path, &away).unwrap();
+        symlink(&away, path).unwrap();
+        refused(path, inspected);
+        fs::remove_file(path).unwrap();
+        fs::rename(&away, path).unwrap();
+    }
+    fs::write(&away, "x").unwrap();
+    for name in [format!("{pair}.json"), format!("{}.pch", "1".repeat(64))] {
+        symlink(&away, pch.join(&name)).unwrap();
+        refused(&pch.join(&name), false);
+        fs::remove_file(pch.join(&name)).unwrap();
+    }
+    assert_eq!(damage(&verify(&root).unwrap()), []);
+
+    let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    mode(&entry, 0o000);
+    // root reads it all the same
+    if fs::read(&entry).is_err() {
+        refused(&entry, true);
+        mode(&entry, 0o600);
+        // a header that is there and closed is no missing one
+        let header = root.join("second/h.h");
+        mode(&header, 0o000);
+        assert!(inspect(&root, false).is_err());
+        mode(&header, 0o600);
+    }
     fs::remove_dir_all(root).unwrap();
 }
