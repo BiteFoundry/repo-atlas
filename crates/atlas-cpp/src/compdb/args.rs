@@ -70,12 +70,19 @@ pub(crate) enum Output<'a> {
     WithNext,
 }
 
+/// `-object-file-name=a.o`: the name debug info gives the object, not an `-o`.
+pub(super) fn names_object(arg: &str) -> bool {
+    arg.starts_with("-object-file-name=")
+}
+
 pub(crate) fn output_option(arg: &str) -> Output<'_> {
     const NEXT: [&str; 4] = ["-o", "-MF", "-MT", "-MQ"];
     if NEXT.contains(&arg) {
         return Output::WithNext;
     }
-    if matches!(arg, "-MD" | "-MMD" | "-MP") || NEXT.iter().any(|f| arg.starts_with(f)) {
+    if matches!(arg, "-MD" | "-MMD" | "-MP")
+        || (NEXT.iter().any(|f| arg.starts_with(f)) && !names_object(arg))
+    {
         return Output::Alone;
     }
     let Some(list) = arg.strip_prefix("-Wp,") else {

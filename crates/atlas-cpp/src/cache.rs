@@ -8,8 +8,9 @@
 //!   written as placeholders, so another checkout of the same commit (a history worktree) hits
 //! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
 //!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
-//!   those hashes and the exclusion status of its checkout dependencies still match
-//! - an entry is `b"AC27"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
+//!   those hashes and the exclusion status of its checkout dependencies still match, and no file
+//!   was added where an `#include` would find it first
+//! - an entry is `b"AC28"`, then LZ4 frames (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the
 //!   variants' read files, ids and heads (`VariantMeta`, postcard) first, then each variant's
 //!   `Tu` in the same order: its distinct strings, then the rest with their places among them
 //!   (postcard, `worker::encode`). A lookup that misses reads only the first frame, a hit
@@ -37,9 +38,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/27";
+const FORMAT: &str = "repo-atlas-cpp-cache/28";
 /// What an entry starts with.
-const MAGIC: &[u8; 4] = b"AC27";
+const MAGIC: &[u8; 4] = b"AC28";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
@@ -61,6 +62,10 @@ type Digest16 = [u8; 16];
 
 /// Content hashes by path; none when the file cannot be read.
 type PathHashes = FxHashMap<PathBuf, Option<Digest16>>;
+
+/// [`crate::pch::SearchDirs::shadows`] of files, with placeholders, by the hash of the search
+/// folders.
+type Shadows = FxHashMap<(u64, PathBuf), Arc<[String]>>;
 
 /// The same in shards: threads hashing other files do not wait on each other.
 struct Hashes(Box<[RwLock<PathHashes>; 16]>);
@@ -99,6 +104,8 @@ struct Seen {
     /// the same by the path as an entry lists it, so that a file already looked up is matched
     /// without writing its path in this checkout again
     listed: FxHashMap<Box<str>, Option<Digest16>>,
+    /// whether there is a file at a path as an entry lists it
+    exists: FxHashMap<Box<str>, bool>,
 }
 
 impl Seen {
@@ -107,6 +114,7 @@ impl Seen {
             self.id = session;
             self.paths.clear();
             self.listed.clear();
+            self.exists.clear();
         }
         self
     }
@@ -228,7 +236,7 @@ impl GatheredTu {
     }
 }
 
-/// Decodes a FORMAT 27 cached [`Tu`] payload without placeholder restoration (for integration tests).
+/// Decodes a FORMAT 28 cached [`Tu`] payload without placeholder restoration (for integration tests).
 #[doc(hidden)]
 pub fn decode_cached_tu(bytes: &[u8]) -> Result<Tu, String> {
     crate::worker::decode_table(bytes, None).map_err(|e| e.to_string())
@@ -238,13 +246,15 @@ pub fn decode_cached_tu(bytes: &[u8]) -> Result<Tu, String> {
 /// after. Its paths are borrowed (`&str`) from the list when read.
 #[derive(Serialize, Deserialize)]
 struct VariantMeta<S = String> {
-    /// SHA-256 of `(deps, excluded_deps)` as postcard: the same read files give the same id
+    /// SHA-256 of `(deps, excluded_deps, shadow_paths)` as postcard: the same read files give the same id
     id: [u8; 32],
     /// what a build counts of the result: a shard hands it on without reading the result
     head: CachedHead,
     /// (file with placeholders, content hash), sorted
     deps: Vec<(S, Digest16)>,
     excluded_deps: Vec<(S, bool)>,
+    /// where a new file would be read instead of one of `deps`, with placeholders, sorted
+    shadow_paths: Vec<S>,
     /// the lengths of the result's frame. Where it starts follows from the frames before it, so
     /// the frames kept are copied as they are when an entry is written again
     payload_lz4_len: u32,
@@ -648,10 +658,66 @@ fn payload(file: &mut File, skip: u64, frame: (u32, u32), packed: &mut Vec<u8>) 
     Some(raw)
 }
 
+/// The default cache's name in its parent.
+const DEFAULT_NAME: &str = "cpp-cache";
+
+/// The program's folder in the user's cache folder, by the environment `var` reads.
+fn default_parent(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let dir = |name| (var(name).map(PathBuf::from)).filter(|p| p.is_absolute());
+    let own = || match cfg!(windows) {
+        true => dir("LOCALAPPDATA"),
+        false => dir("HOME").map(|h| h.join(".cache")),
+    };
+    Some(dir("XDG_CACHE_HOME").or_else(own)?.join("repo-atlas"))
+}
+
+fn temp_parent(n: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("repo-atlas-{}-{n}", std::process::id()))
+}
+
+/// The first [`temp_parent`] that was not there, made: another user may have made one.
+fn new_temp_parent() -> io::Result<PathBuf> {
+    let mut n = 0;
+    loop {
+        let dir = temp_parent(n);
+        match private_dir(&dir, false) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            made => return made.map(|()| dir),
+        }
+    }
+}
+
+/// Makes `dir`, which only the user can read or enter on Unix. Unless `reuse`, one that is there is
+/// an error.
+fn private_dir(dir: &Path, reuse: bool) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(reuse);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
 impl Cache {
-    /// The default folder: `repo-atlas-cpp-cache` in the temporary directory.
+    /// The default folder: `cpp-cache` in the user's cache folder of the program
+    /// (`$XDG_CACHE_HOME/repo-atlas`, `~/.cache/repo-atlas`, `%LOCALAPPDATA%\repo-atlas`), else in
+    /// one of this process in the temporary directory.
     pub fn default_dir() -> PathBuf {
-        std::env::temp_dir().join("repo-atlas-cpp-cache")
+        default_parent(|n| std::env::var_os(n))
+            .unwrap_or_else(|| temp_parent(0))
+            .join(DEFAULT_NAME)
+    }
+
+    /// Opens the default cache. Its parent, which holds the PCHs beside it too, is the user's alone;
+    /// where it cannot be, a new folder in the temporary directory is.
+    pub fn open_default() -> anyhow::Result<Self> {
+        let parent = default_parent(|n| std::env::var_os(n))
+            .filter(|p| private_dir(p, true).is_ok())
+            .map_or_else(new_temp_parent, Ok)
+            .context("기본 캐시 폴더 만들기 실패")?;
+        Self::open(&parent.join(DEFAULT_NAME))
     }
 
     fn new(dir: PathBuf, salt: String) -> Self {
@@ -701,6 +767,7 @@ impl Cache {
             build,
             id: SESSIONS.fetch_add(1, Ordering::Relaxed),
             local: Hashes::default(),
+            shadows: RwLock::default(),
             bufs: Mutex::default(),
             stats: Stats::default(),
         }
@@ -720,6 +787,8 @@ pub struct Session<'a> {
     id: u64,
     /// content hashes of files in the checkout and the build folder
     local: Hashes,
+    /// units mostly read the same headers with the same folders
+    shadows: RwLock<Shadows>,
     /// the buffers no thread uses now: there are as many as threads used at once, which for the
     /// threads that store results is mostly one, however many wait for the next
     bufs: Mutex<Vec<Bufs>>,
@@ -799,6 +868,19 @@ impl Session<'_> {
         })
     }
 
+    /// Whether there is a file at a path an entry lists, with placeholders.
+    fn listed_exists(&self, path: &str) -> bool {
+        SEEN.with_borrow_mut(|seen| {
+            let seen = seen.of(self.id);
+            if let Some(exists) = seen.exists.get(path) {
+                return *exists;
+            }
+            let exists = self.scope.exists(&self.concrete(path));
+            seen.exists.insert(path.into(), exists);
+            exists
+        })
+    }
+
     fn shared_hash(&self, path: &Path) -> Option<Digest16> {
         let inside = path.starts_with(&self.scope.root)
             || self.build.as_ref().is_some_and(|b| path.starts_with(b));
@@ -875,7 +957,7 @@ impl Session<'_> {
         let digest = h.finalize();
         let k = hex(&digest);
         Some(Key {
-            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r27")),
+            path: self.cache.dir.join(&k[..2]).join(format!("{k}.r28")),
             byte: digest[0],
         })
     }
@@ -891,7 +973,7 @@ impl Session<'_> {
     }
 
     /// Whether the session reads `meta`'s result and the files its parse read still have their
-    /// content and exclusion status.
+    /// content and exclusion status, with no file where one would be read instead.
     fn matches(&self, meta: &VariantMeta<&str>) -> bool {
         self.reads(meta)
             && (meta.excluded_deps.iter())
@@ -900,6 +982,7 @@ impl Session<'_> {
                 .deps
                 .iter()
                 .all(|(p, h)| self.listed_hash(p) == Some(*h))
+            && !meta.shadow_paths.iter().any(|p| self.listed_exists(p))
     }
 
     /// The result of `key` that `pick` picks from its entry's list, read past the frames before it.
@@ -997,21 +1080,13 @@ impl Session<'_> {
         &self,
         unit: &Unit,
         includes: &[PathBuf],
+        searched: &crate::pch::SearchDirs,
         error: bool,
     ) -> Option<Vec<(String, Digest16)>> {
         let mut deps: Vec<(String, Digest16)> = Vec::with_capacity(includes.len());
-        let mut dirs = Vec::new();
-        for (i, arg) in unit.args.iter().enumerate().skip(1) {
-            for flag in ["-I", "-iquote", "-isystem", "-idirafter"] {
-                let dir = match arg.strip_prefix(flag) {
-                    Some("") => unit.args.get(i + 1).map(String::as_str),
-                    suffix => suffix,
-                };
-                if let Some(dir) = dir {
-                    dirs.push(self.scope.normalize(&unit.dir.join(dir)));
-                }
-            }
-        }
+        let dirs: Vec<_> = (searched.all().iter())
+            .map(|d| self.scope.normalize(d))
+            .collect();
         for p in includes {
             if *p == unit.file {
                 continue;
@@ -1045,11 +1120,46 @@ impl Session<'_> {
         Some(deps)
     }
 
+    /// Where a new file would be read instead of one the parse read, with placeholders.
+    fn shadow_paths(
+        &self,
+        unit: &Unit,
+        includes: &[PathBuf],
+        dirs: &crate::pch::SearchDirs,
+    ) -> Vec<String> {
+        let searched = FxBuild::default().hash_one(dirs);
+        let mut all = Vec::new();
+        for file in std::iter::once(&unit.file).chain(includes) {
+            let key = (searched, file.clone());
+            // the lock is let go of here: a miss takes it to write
+            let known = {
+                let shadows = self.shadows.read().unwrap_or_else(PoisonError::into_inner);
+                shadows.get(&key).cloned()
+            };
+            let found = known.unwrap_or_else(|| {
+                let found: Arc<[String]> = (dirs.shadows(file, self.scope).iter())
+                    .map(|p| self.generic(&p.to_string_lossy()).into_owned())
+                    .collect();
+                let mut shadows = self.shadows.write().unwrap_or_else(PoisonError::into_inner);
+                shadows.insert(key, found.clone());
+                found
+            });
+            all.extend_from_slice(&found);
+        }
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     fn meta(&self, unit: &Unit, includes: &[PathBuf], error: bool) -> Option<VariantMeta> {
-        let deps = self.dependency_hashes(unit, includes, error)?;
+        let args = crate::parse::clang_args_for_scope(unit, self.scope);
+        let c_mode = crate::parse::is_c(&unit.file, &args);
+        let dirs = crate::pch::search_dirs(&args, &unit.dir, c_mode);
+        let deps = self.dependency_hashes(unit, includes, &dirs, error)?;
+        let shadow_paths = self.shadow_paths(unit, includes, &dirs);
         let mut excluded_deps: Vec<_> = std::iter::once(&unit.file)
             .chain(includes)
-            .filter_map(|p| crate::paths::relative_to(&self.scope.root, p))
+            .filter_map(|p| self.scope.unfiltered_relative(p))
             .map(|rel| {
                 let excluded = self.scope.excluded(&rel);
                 (rel, excluded)
@@ -1057,12 +1167,14 @@ impl Session<'_> {
             .collect();
         excluded_deps.sort_unstable();
         excluded_deps.dedup();
-        let id = Sha256::digest(postcard::to_stdvec(&(&deps, &excluded_deps)).ok()?).into();
+        let id = Sha256::digest(postcard::to_stdvec(&(&deps, &excluded_deps, &shadow_paths)).ok()?)
+            .into();
         Some(VariantMeta {
             id,
             head: CachedHead::default(),
             deps,
             excluded_deps,
+            shadow_paths,
             payload_lz4_len: 0,
             payload_raw_len: 0,
             has_placeholders: false,
@@ -1534,6 +1646,19 @@ pub(crate) fn parse_cached_with_plan(
     Ok(ran.worker_rss)
 }
 
+/// A new file beside `path` to write it through, named by the first number of `next` no file has:
+/// another process or host may have left or be writing one.
+pub(crate) fn create_tmp(path: &Path, next: &AtomicU64) -> io::Result<(PathBuf, File)> {
+    loop {
+        let n = next.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+        match (File::options().write(true).create_new(true)).open(&tmp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            file => return file.map(|f| (tmp, f)),
+        }
+    }
+}
+
 /// Writes the entry at `path`: `new` and its result first, then those of `old` kept.
 fn write_entry(
     path: &Path,
@@ -1545,10 +1670,8 @@ fn write_entry(
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     // a name of its own: other threads and processes may write the same key
-    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-    File::create(&tmp)
-        .and_then(|file| write_frames(file, new, payload, old))
+    let (tmp, file) = create_tmp(path, &NEXT_TMP)?;
+    write_frames(file, new, payload, old)
         .and_then(|()| std::fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
@@ -1826,6 +1949,7 @@ mod tests {
                 ("/usr/x.h".into(), [7; 16]),
             ],
             excluded_deps: vec![(format!("{n}.h"), n == 1)],
+            shadow_paths: vec![format!("\u{1}R/early/{n}.h")],
             payload_lz4_len: 70_000,
             payload_raw_len: 5,
             has_placeholders: n == 2,
@@ -2179,6 +2303,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file another writer has under the next temporary names is left as it is.
+    #[test]
+    fn a_colliding_temporary_file_is_neither_cut_nor_removed() {
+        let dir = temp("collide");
+        let entry = dir.join("k.r28");
+        let next = AtomicU64::new(7);
+        let named = |n: u32| entry.with_extension(format!("tmp.{}.{n}", std::process::id()));
+        for n in [7, 8] {
+            std::fs::write(named(n), "theirs").expect("write");
+        }
+        let (tmp, _) = create_tmp(&entry, &next).expect("the next number");
+        assert_eq!(tmp, named(9));
+        assert_eq!(next.load(Ordering::Relaxed), 10);
+        for n in [7, 8] {
+            assert_eq!(std::fs::read(named(n)).expect("read"), b"theirs");
+        }
+        // an error that is no collision ends it
+        assert!(create_tmp(&dir.join("none").join("k.r28"), &next).is_err());
+        std::fs::remove_dir_all(&dir).expect("rm");
+    }
+
+    #[test]
+    fn the_default_cache_is_in_a_private_folder_of_the_user() {
+        let base = temp("default");
+        let at = |set: &[(&str, &Path)]| {
+            let set: HashMap<_, _> = set.iter().map(|(n, p)| (n.to_string(), *p)).collect();
+            default_parent(|n| set.get(n).map(|p| p.as_os_str().to_owned()))
+        };
+        let (xdg, home) = (base.join("xdg"), base.join("home"));
+        let (var, own) = if cfg!(windows) {
+            ("LOCALAPPDATA", home.join("repo-atlas"))
+        } else {
+            ("HOME", home.join(".cache").join("repo-atlas"))
+        };
+        let both = at(&[("XDG_CACHE_HOME", &xdg), (var, &home)]);
+        assert_eq!(both, Some(xdg.join("repo-atlas")));
+        assert_eq!(at(&[(var, &home)]), Some(own.clone()));
+        let relative = at(&[("XDG_CACHE_HOME", Path::new("rel")), (var, &home)]);
+        assert_eq!(relative, Some(own.clone()));
+        assert_eq!(at(&[]), None);
+        // made again and used again, but not where only a new folder will do
+        private_dir(&own, true).expect("made");
+        private_dir(&own, true).expect("used again");
+        let taken = private_dir(&own, false).expect_err("there");
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        let (one, two) = (
+            new_temp_parent().expect("one"),
+            new_temp_parent().expect("two"),
+        );
+        assert_ne!(one, two);
+        #[cfg(unix)]
+        for dir in [&own, &one] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
+        for dir in [base, one, two] {
+            std::fs::remove_dir_all(dir).expect("rm");
+        }
+    }
+
     /// The matching reads only the first frame; a result is loaded by its id wherever a later
     /// write moved it, and not when it is gone, cut short or does not unpack.
     #[test]
@@ -2208,7 +2396,7 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         let s = c.session(&scope, None);
         let k = s.key(&unit).expect("key");
-        assert_eq!(k.path.extension(), Some("r27".as_ref()));
+        assert_eq!(k.path.extension(), Some("r28".as_ref()));
         assert_eq!(s.get(&k), Some(tu("two")));
         assert_eq!(s.load_variant(&k, &ids[0]), Some(tu("one")), "second now");
         assert_eq!(s.load_variant(&k, &ids[1]), Some(tu("two")));

@@ -67,7 +67,7 @@ fn group_cache_finds_what_each_walk_found() {
         fs::write(root.join(path), text).unwrap();
     }
     let args = ["-isystem", "sys", "-Iinc"].map(String::from);
-    let dirs = search_dirs(&args, &root, &SEARCH);
+    let dirs = search_dirs(&args, &root, false).all;
     let expected: [(&str, &[&str]); 6] = [
         ("cycle_a.cc", &["map", "vector"]),
         ("cycle_b.cc", &["map", "vector"]),
@@ -447,7 +447,7 @@ fn cluster_pch_selects_isolated_headers_and_rejects_macro_leaks_and_undefs() {
     let plans = cluster::select_clusters(
         &units,
         &idx,
-        std::slice::from_ref(&inc),
+        &search_dirs(&args, &scope.root, false),
         &args,
         &scope,
         &BTreeSet::new(),
@@ -560,7 +560,7 @@ fn macro_isolation_repeats_until_nothing_more_leaves() {
     ]
     .concat();
     let (scope, units) = fixture("fixed-point", &files, &tus, &["clang++", "-I", "inc"]);
-    let dirs = [scope.root.join("inc")];
+    let dirs = search_dirs(&units[0].args, &scope.root, false);
     let plans = cluster::select_clusters(
         &units,
         &[0, 1, 2],
@@ -594,7 +594,7 @@ fn clusters_are_filtered_before_the_cluster_limit() {
         }
     }
     let (scope, units) = fixture("truncate", &files, &tus, &["clang++", "-I", "inc"]);
-    let dirs = [scope.root.join("inc")];
+    let dirs = search_dirs(&units[0].args, &scope.root, false);
     let idx: Vec<usize> = (0..units.len()).collect();
     let plans = cluster::select_clusters(
         &units,
@@ -631,7 +631,7 @@ fn cluster_pch_follows_angled_includes_in_include_order() {
     .concat();
     let args = ["clang++", "-iquote", "q", "-I", "inc"];
     let (scope, units) = fixture("angled", &files, &tus, &args);
-    let dirs = [scope.root.join("q"), scope.root.join("inc")];
+    let dirs = search_dirs(&units[0].args, &scope.root, false);
     let plans = cluster::select_clusters(
         &units,
         &[0, 1, 2],
@@ -1124,11 +1124,104 @@ fn a_macro_defined_only_after_the_header_that_tests_it_leaves_the_header_in_the_
     ]);
     let tus = ["a.cc", "b.cc", "c.cc"].map(String::from);
     let (scope, units) = fixture("late-define", &files, &tus, &["clang++", "-I", "inc"]);
-    let inc = [scope.root.join("inc")];
+    let inc = search_dirs(&units[0].args, &scope.root, false);
     let none = BTreeSet::new();
     let plans = cluster::select_clusters(&units, &[0, 1, 2], &inc, &units[0].args, &scope, &none);
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].matches, [0, 1, 2]);
     assert_eq!(plans[0].text, "#include \"api.hpp\"\n");
     fs::remove_dir_all(&scope.root).unwrap();
+}
+
+#[test]
+fn search_folders_come_in_the_order_clang_reads_them() {
+    let root = std::env::temp_dir().join(format!("atlas-search-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let args = [
+        "-idirafter",
+        "after",
+        "-isystem-after",
+        "sysafter",
+        "-isystem-afterjoined",
+        "-isystem",
+        "sys",
+        "-Iinc",
+        "-iquote",
+        "q",
+    ]
+    .map(String::from);
+    let env = |c_mode| {
+        search_dirs_with(&args, &root, c_mode, |name| match name {
+            "CPATH" => Some("cpath".into()),
+            "C_INCLUDE_PATH" => Some("c".into()),
+            "CPLUS_INCLUDE_PATH" => Some("cxx".into()),
+            _ => None,
+        })
+    };
+    for (c_mode, lang) in [(false, "cxx"), (true, "c")] {
+        let order = [
+            "q", "inc", "cpath", "sys", lang, "sysafter", "joined", "after",
+        ];
+        assert_eq!(env(c_mode).all, order.map(|d| root.join(d)));
+        assert_eq!(env(c_mode).of("<x.h>")[0], root.join("inc"));
+    }
+    assert_eq!(
+        search_dirs_with(&args[..2], &root, false, |_| Some(String::new()))
+            .all
+            .len(),
+        1
+    );
+    // one name in several folders: an explicit -isystem wins over the language's variable
+    for dir in ["after", "cxx", "sys", "cpath"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("which.h"), "").unwrap();
+        let dirs = env(false);
+        let found = dirs.places(None, "<which.h>").find(|p| p.is_file());
+        assert_eq!(found, Some(root.join(dir).join("which.h")));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_header_after_an_include_not_found_leaves_the_cluster_when_it_tests_an_open_macro() {
+    let api = |test: &str| format!("#pragma once\n{test}{}", pad(70));
+    let plans = |name: &str, first: &str, test: &str, last: &str, flags: &[&str]| {
+        let mut files = file_set(&[
+            ("inc/api.hpp", api(test)),
+            ("inc/set.hpp", "#pragma once\n#define __SET 1\n".into()),
+        ]);
+        let tus: Vec<String> = (0..4).map(|i| format!("u{i}.cc")).collect();
+        let tu = format!("{first}#include \"api.hpp\"\n{last}");
+        files.extend(tus.iter().map(|t| (t.clone(), tu.clone())));
+        let args = [&["clang++", "-I", "inc"], flags].concat();
+        let (scope, units) = fixture(name, &files, &tus, &args);
+        let dirs = search_dirs(&units[0].args, &scope.root, false);
+        let none = BTreeSet::new();
+        let args = &units[0].args;
+        let plans = cluster::select_clusters(&units, &[0, 1, 2, 3], &dirs, args, &scope, &none);
+        fs::remove_dir_all(&scope.root).unwrap();
+        plans.into_iter().map(|p| p.text).collect::<Vec<_>>()
+    };
+    let (away, flag) = (
+        "#include <not/found.h>\n",
+        "#ifdef __PROJECT_FLAG\n#endif\n",
+    );
+    let kept = ["#include \"api.hpp\"\n"];
+    assert!(plans("open", away, flag, "", &[]).is_empty());
+    assert_eq!(plans("open-after", "", flag, away, &[]), kept);
+    assert_eq!(plans("open-untested", away, "", "", &[]), kept);
+    assert_eq!(
+        plans("open-given", away, flag, "", &["-D__PROJECT_FLAG"]),
+        kept
+    );
+    assert!(plans("open-undef", away, flag, "", &["-U__PROJECT_FLAG"]).is_empty());
+    let cxx = "#ifdef __cplusplus\n#endif\n";
+    assert_eq!(plans("open-cxx", away, cxx, "", &[]), kept);
+    // set by a header of the PCH before it
+    let set = format!("{away}#include \"set.hpp\"\n");
+    let both = ["#include \"set.hpp\"\n#include \"api.hpp\"\n"];
+    assert_eq!(
+        plans("open-set", &set, "#ifdef __SET\n#endif\n", "", &[]),
+        both
+    );
 }

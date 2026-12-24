@@ -3,11 +3,11 @@
 //! the manifest `<group>-<lookup>.json` names it, with the digests of its inputs, and the PCH's
 //! main file `<group>-<lookup>.h[pp]` stays beside it, where the PCH reads it from.
 use super::{Built, Path, PathBuf, Pch, fs};
-use crate::cache::{file_hash, hex};
+use crate::cache::{create_tmp, file_hash, hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicU64;
 
 pub(crate) struct Store {
     dir: PathBuf,
@@ -25,6 +25,8 @@ struct Manifest {
     resource: Option<String>,
     /// each input and its content's digest
     deps: Vec<(PathBuf, String)>,
+    /// where a new file would be read instead of an input ([`super::SearchDirs::shadows`])
+    shadow_paths: Vec<PathBuf>,
 }
 
 /// A stored PCH whose inputs still have their content.
@@ -117,11 +119,12 @@ impl Store {
         found.into_iter().find_map(|(m, path)| self.hit(m, path))
     }
 
-    /// `m`'s PCH when it is there and every input still has its content.
+    /// `m`'s PCH when it is there, every input still has its content and no file shadows one.
     fn hit(&self, m: Manifest, manifest: PathBuf) -> Option<Hit> {
         let generation = unhex(&m.generation)?;
         let path = self.pch_path(&generation);
-        let fresh = (m.deps.iter()).all(|(p, d)| file_hash(p).is_some_and(|h| hex(&h) == *d));
+        let fresh = (m.deps.iter()).all(|(p, d)| file_hash(p).is_some_and(|h| hex(&h) == *d))
+            && !m.shadow_paths.iter().any(|p| p.is_file());
         (fresh && path.exists()).then(|| Hit {
             built: Built {
                 path,
@@ -159,7 +162,7 @@ impl Entry<'_> {
 
     /// Keeps the PCH built at `pch.path` under its generation, then names it in the manifest,
     /// and gives `pch` its generation. Not kept when an input cannot be read.
-    pub(super) fn save(&self, pch: &mut Pch) -> Option<()> {
+    pub(super) fn save(&self, pch: &mut Pch, shadow_paths: Vec<PathBuf>) -> Option<()> {
         let mut deps: Vec<(PathBuf, String)> = (pch.deps.iter())
             .map(|p| Some((p.clone(), hex(&file_hash(p)?))))
             .collect::<Option<_>>()?;
@@ -180,6 +183,7 @@ impl Entry<'_> {
             generation: hex(&generation),
             resource: pch.resource.clone(),
             deps,
+            shadow_paths,
         };
         let manifest = self.manifest();
         let json = serde_json::to_vec(&m).ok()?;
@@ -198,9 +202,17 @@ fn read_manifest(path: &Path) -> Option<Manifest> {
 /// Writes `path` through a file of its own beside it, renamed into place: a reader sees the old
 /// file or the new one, whole.
 fn write_new(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Option<()> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    write_new_from(&NEXT, path, write)
+}
+
+fn write_new_from(
+    next: &AtomicU64,
+    path: &Path,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Option<()> {
+    // reserved, then closed for `write` to fill
+    let (tmp, _) = create_tmp(path, next).ok()?;
     let done = write(&tmp).and_then(|()| fs::rename(&tmp, path));
     if done.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -223,4 +235,30 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
         *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
     }
     (s.len() == 64).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_colliding_temporary_file_is_neither_cut_nor_removed() {
+        let dir = std::env::temp_dir().join(format!("atlas-pch-collide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("g.pch");
+        let next = AtomicU64::new(3);
+        let theirs = path.with_extension(format!("tmp.{}.3", std::process::id()));
+        fs::write(&theirs, "theirs").unwrap();
+        write_new_from(&next, &path, |tmp| fs::write(tmp, "ours")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"ours");
+        // a write that fails takes its own file away only
+        let failed = write_new_from(&next, &path, |_| Err(std::io::ErrorKind::Other.into()));
+        assert!(failed.is_none());
+        assert_eq!(next.load(Ordering::Relaxed), 6);
+        assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
