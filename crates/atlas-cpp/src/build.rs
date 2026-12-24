@@ -1373,7 +1373,7 @@ fn file_hashes(
 
 #[cfg(test)]
 mod tests {
-    use super::{Inputs, estimate_cpp, group_shards};
+    use super::{estimate_cpp, group_shards};
     use crate::cache::Cache;
     use crate::{BuildReport, Extra, Options};
     use atlas_common::config::Config;
@@ -1428,11 +1428,15 @@ mod tests {
 
     fn queue(root: &Path, extra: &Extra) -> anyhow::Result<BuildReport> {
         let dir = root.join("queue");
+        let with_queue = Extra {
+            cache: extra.cache,
+            no_ir: extra.no_ir,
+            shard_queue: Some(dir),
+            reclaim_claims: extra.reclaim_claims,
+            ..Extra::default()
+        };
         with_options(root, |o| {
-            let inputs = Inputs::select(o, extra)?;
-            let cache = extra.cache.expect("a queue has a cache");
-            let built = inputs.queue(o, (&dir, extra.reclaim_claims), cache, None, Vec::new())?;
-            Ok(built.report)
+            crate::build_with(o, &with_queue).map(|b| b.report)
         })
     }
 
