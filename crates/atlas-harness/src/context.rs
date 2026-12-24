@@ -118,14 +118,15 @@ impl<'a> ProfileDiff<'a> {
             .iter()
             .all(|s| s.profile_source.as_deref() != Some("dhat"))
         {
-            diff.cpu = Self::compare(atlas, &prev.profile, &curr.profile, |a, b| {
+            diff.cpu = Self::compare(atlas, &prev.profile, &curr.profile, |a, b, _| {
                 (cpu_share(a), cpu_share(b), None, false)
             });
         }
-        diff.memory = Self::compare(atlas, &prev.memory, &curr.memory, |a, b| {
+        diff.memory = Self::compare(atlas, &prev.memory, &curr.memory, |a, b, gone| {
             let peaks = a.peak_live_pct.zip(b.peak_live_pct);
             let (old, new) = peaks.unwrap_or((a.alloc_pct, b.alloc_pct));
-            let bytes = (a.alloc_bytes > 0)
+            // 0 in a function that is still there: the profile did not tell its bytes
+            let bytes = (a.alloc_bytes > 0 && (gone || b.alloc_bytes > 0))
                 .then(|| (b.alloc_bytes as f64 / a.alloc_bytes as f64 - 1.0) * 100.0);
             (old, new, bytes, peaks.is_some())
         });
@@ -136,7 +137,7 @@ impl<'a> ProfileDiff<'a> {
         atlas: &'a Atlas,
         prev: &'a BTreeMap<String, T>,
         curr: &BTreeMap<String, T>,
-        shares: impl Fn(&T, &T) -> (f64, f64, Option<f64>, bool),
+        shares: impl Fn(&T, &T, bool) -> (f64, f64, Option<f64>, bool),
     ) -> Channel<'a> {
         let mut shifts = Channel::new();
         if prev.is_empty() || curr.is_empty() {
@@ -145,7 +146,7 @@ impl<'a> ProfileDiff<'a> {
         let zero = T::default();
         let mut record = |id: &'a str, a: Option<&T>, b: Option<&T>| {
             let (old, curr, alloc_change, has_peak) =
-                shares(a.unwrap_or(&zero), b.unwrap_or(&zero));
+                shares(a.unwrap_or(&zero), b.unwrap_or(&zero), b.is_none());
             shifts.insert(
                 id,
                 Shift {
@@ -440,18 +441,19 @@ fn macro_with_diff(
     let member_refs: Vec<_> = cluster.members.iter().map(String::as_str).collect();
     let tests = tests_for(atlas, &view, &member_refs, coverage);
     let mut members = Vec::new();
-    let (mut cpu, mut mem, mut u) = (0.0, 0.0, 0.0);
-    let (mut alloc_sum, mut peak_sum) = (0.0, None);
+    let (mut cpu, mut u) = (0.0, 0.0);
+    let (mut alloc_sum, mut peak_sum, mut all_peak) = (0.0, None, true);
     for &id in &member_refs {
         let f = view.snapshot.functions[id];
         let (c, m) = sidecar.map_or((0.0, 0.0), |s| macro_plan::shares(s, f));
         cpu += c;
-        mem += m;
         u += sidecar.map_or(0.0, |s| unattributed_cpu_pct(&view, s, f));
         if let Some(m) = sidecar.and_then(|s| metric(&s.memory, f)) {
             alloc_sum += m.alloc_pct;
             if let Some(p) = m.peak_live_pct {
                 *peak_sum.get_or_insert(0.0) += p;
+            } else {
+                all_peak = false;
             }
         }
         members.push((f, c, m));
@@ -465,9 +467,19 @@ fn macro_with_diff(
         "# {}\n\n- found as: {} ({})\n",
         cluster.id, cluster.kind, cand.reason
     );
-    write!(out, "- combined: CPU {cpu:.2}%, Memory {mem:.2}%")?;
-    if peak_sum.is_some_and(|peak| alloc_sum > peak + 1.0) {
-        write!(out, ", total alloc {alloc_sum:.2}%")?;
+    write!(out, "- combined: CPU {cpu:.2}%, Memory ")?;
+    // Shares of the peak and of all allocations do not add up.
+    match peak_sum {
+        None => write!(out, "{alloc_sum:.2}%")?,
+        Some(peak) if !all_peak => {
+            write!(out, "{alloc_sum:.2}% alloc (partial peak {peak:.2}%)")?;
+        }
+        Some(peak) => {
+            write!(out, "{peak:.2}%")?;
+            if alloc_sum > peak + 1.0 {
+                write!(out, ", total alloc {alloc_sum:.2}%")?;
+            }
+        }
     }
     if u >= 1.0 {
         write!(out, " (+{u:.1}% unexplained inclusive)")?;
@@ -865,6 +877,66 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn bytes_that_one_round_does_not_tell_are_no_change() {
+        let a = atlas(&[("a", 1, ""), ("b", 2, "")], &[], &[], &[]);
+        let side = |memory: &str| {
+            let text = format!(r#"{{"schema":"repo-atlas-metrics/1","memory":{{{memory}}}}}"#);
+            MetricsSidecar::from_json(&text).unwrap()
+        };
+        let prev = side(
+            r#""a":{"allocPct":9,"allocBytes":200},"b":{"allocPct":5},"gone":{"allocPct":2,"allocBytes":7}"#,
+        );
+        let curr = side(r#""a":{"allocPct":9},"b":{"allocPct":5,"allocBytes":100}"#);
+        let diff = ProfileDiff::compute(&a, &prev, &curr);
+        for id in ["a", "b"] {
+            assert_eq!(diff.memory[id].alloc_change, None, "{id}");
+        }
+        assert_eq!(diff.memory["gone"].alloc_change, Some(-100.0));
+        let mut out = String::new();
+        diff.summary(&mut out).unwrap();
+        assert!(
+            out.ends_with("- Memory: -2.0pp `gone` (2.0% -> 0.0%, allocBytes -100%)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_cluster_adds_up_only_shares_of_the_same_whole() {
+        let root = temp("mixed-memory");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "fn a() {}\nfn b() {}").unwrap();
+        let functions = [("a", 1, "fn a() {}"), ("b", 2, "fn b() {}")];
+        let a = atlas(&functions, &[("a", "b", 0)], &[], &[]);
+        let mut cluster = candidate("macro:chain:a");
+        cluster.members = vec!["a".into(), "b".into()];
+        for (memory, want) in [
+            (
+                r#""a":{"peakLivePct":30,"allocPct":4},"b":{"allocPct":9}"#,
+                "Memory 13.00% alloc (partial peak 30.00%)\n",
+            ),
+            (
+                r#""a":{"peakLivePct":30,"allocPct":4},"b":{"peakLivePct":2,"allocPct":9}"#,
+                "Memory 32.00%\n",
+            ),
+            (r#""a":{"peakLivePct":30,"allocPct":4}"#, "Memory 30.00%\n"),
+            (
+                r#""a":{"allocPct":4},"b":{"allocPct":9}"#,
+                "Memory 13.00%\n",
+            ),
+        ] {
+            let text = format!(r#"{{"schema":"repo-atlas-metrics/1","memory":{{{memory}}}}}"#);
+            let s = MetricsSidecar::from_json(&text).unwrap();
+            let pack = pack_with_diff(&a, &root, &cluster, Some(&s), None, "").unwrap();
+            let text = pack.unwrap().text;
+            assert!(
+                text.contains(&format!("- combined: CPU 0.00%, {want}")),
+                "{text}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

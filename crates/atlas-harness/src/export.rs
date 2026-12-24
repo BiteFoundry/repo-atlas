@@ -31,7 +31,7 @@ const FILES: [&str; 5] = [
     "report.md",
     "report.json",
 ];
-const MARK: &str = ".atlas-harness-export.json";
+pub(crate) const MARK: &str = ".atlas-harness-export.json";
 
 fn synced(path: &Path, data: &[u8]) -> Result<()> {
     let mut f = File::create_new(path)?;
@@ -182,27 +182,58 @@ fn mirror(dir: &Path, marker: &ExportMarker, seq: u64) -> Result<()> {
     Ok(())
 }
 
+/// The bundle that `current` points to. None without that link, which only Unix has.
+fn current_bundle(dir: &Path) -> Result<Option<u64>> {
+    if cfg!(not(unix)) {
+        return Ok(None);
+    }
+    let link = match fs::read_link(dir.join("current")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        link => link?,
+    };
+    let seq = link
+        .file_name()
+        .and_then(|n| n.to_str()?.parse().ok())
+        .context("invalid export pointer")?;
+    ensure!(link == bundle_path(seq), "invalid export pointer");
+    Ok(Some(seq))
+}
+
+/// The report of the committed bundle, None before the first one. Nothing is written: the files
+/// next to the marker may still be those of the bundle before it.
+pub(crate) fn committed_report(dir: &Path) -> Result<Option<serde_json::Value>> {
+    let marker = match fs::read(dir.join(MARK)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        data => serde_json::from_slice::<ExportMarker>(&data?).context("invalid export marker")?,
+    };
+    let Some(seq) = current_bundle(dir)?.or(marker.committed_bundle) else {
+        return Ok(None);
+    };
+    let file = dir.join(bundle_path(seq)).join("report.json");
+    ensure!(
+        file.symlink_metadata().is_ok_and(|m| m.is_file()),
+        "invalid export bundle {seq}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(file)?)?;
+    ensure!(
+        report["runId"] == marker.run_id.as_str(),
+        "export bundle {seq} is not of run {}",
+        marker.run_id
+    );
+    Ok(Some(report))
+}
+
 pub fn recover(dir: &Path, run: &str) -> Result<()> {
-    let Some(marker) = inspect(dir, run)? else {
+    let Some(mut marker) = inspect(dir, run)? else {
         return Ok(());
     };
-    #[cfg(unix)]
-    let marker = {
-        let mut m = marker;
-        match fs::read_link(dir.join("current")) {
-            Ok(p) => {
-                let seq = p
-                    .file_name()
-                    .and_then(|n| n.to_str()?.parse().ok())
-                    .context("invalid export pointer")?;
-                ensure!(p == bundle_path(seq), "invalid export pointer");
-                m.committed_bundle = Some(seq);
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && m.committed_bundle.is_none() => (),
-            Err(e) => return Err(e.into()),
-        }
-        m
-    };
+    match current_bundle(dir)? {
+        None => ensure!(
+            cfg!(not(unix)) || marker.committed_bundle.is_none(),
+            "missing export pointer"
+        ),
+        seq => marker.committed_bundle = seq,
+    }
     if let Some(seq) = marker.committed_bundle {
         mirror(dir, &marker, seq)?;
     }

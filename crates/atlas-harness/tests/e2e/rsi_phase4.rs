@@ -158,6 +158,14 @@ fn run(c: &Case, cfg: &str, mode: &str, resume: bool) -> Output {
 }
 
 fn run_in(c: &Case, cfg: &str, mode: &str, resume: bool, target: &Path) -> Output {
+    let mut cmd = command(c, cfg, mode, target);
+    if resume {
+        cmd.arg("--resume");
+    }
+    cmd.output().unwrap()
+}
+
+fn command(c: &Case, cfg: &str, mode: &str, target: &Path) -> Command {
     let file = c.side.join("rsi.toml");
     fs::write(&file, cfg).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atlas-harness"));
@@ -171,10 +179,7 @@ fn run_in(c: &Case, cfg: &str, mode: &str, resume: bool, target: &Path) -> Outpu
         .envs(c.env.iter().cloned())
         .env("SCENARIO", mode)
         .env_remove("CARGO_TARGET_DIR");
-    if resume {
-        cmd.arg("--resume");
-    }
-    cmd.output().unwrap()
+    cmd
 }
 
 fn state(c: &Case) -> PathBuf {
@@ -281,6 +286,29 @@ fn stack_rechecks_holdout_against_winner() {
     assert_eq!(prune["reason"], "stack stage 2: holdout check failed");
     redacted(prune["reason"].as_str().unwrap());
     assert_eq!(read(c.worktree().join("bench.txt")).trim(), "100");
+    fs::remove_dir_all(c.repo.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_stacked_arm_keeps_its_slot_in_the_progress() {
+    let c = setup("slots");
+    let live = c.side.join("live.jsonl");
+    let mut cmd = command(&c, &beam(), "stack", &c.side.join("build"));
+    success(cmd.arg("--progress-jsonl").arg(&live).output().unwrap());
+    let events: Vec<Value> = (read(&live).lines())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let slots = events.iter().filter_map(|e| e["slot"].as_str());
+    assert!(slots.clone().all(|s| s == "b0" || s == "b1"), "{events:?}");
+    // Once the winner is promoted, the other arm is verified on top of it.
+    let won = events
+        .iter()
+        .position(|e| e["event"] == "candidate_promote");
+    let stacked: Vec<_> = (events[won.unwrap()..].iter())
+        .filter(|e| e["event"] == "attempt_stage")
+        .collect();
+    assert!(!stacked.is_empty(), "{events:?}");
+    assert!(stacked.iter().all(|e| e["slot"] == "b1"), "{stacked:?}");
     fs::remove_dir_all(c.repo.parent().unwrap()).unwrap();
 }
 

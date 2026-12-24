@@ -2,7 +2,7 @@
 //! It holds training results only. A run reads it once, into a snapshot that a resume reuses.
 
 use crate::beam::lex_norm;
-use crate::config::{ConfigV2, normalized};
+use crate::config::{ConfigV2, normalized, same_file};
 use crate::ledger;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -317,6 +317,19 @@ fn reject_overlap(memory: &Path, what: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Call before the memory is opened for writing: a run only reads its coverage sidecar.
+pub fn check_coverage(memory: &Path, coverage: Option<&Path>) -> Result<()> {
+    if let Some(coverage) = coverage {
+        ensure!(
+            !same_file(memory, coverage)?,
+            "--memory {} is the coverage sidecar {}",
+            memory.display(),
+            coverage.display()
+        );
+    }
+    Ok(())
+}
+
 /// Call before the baseline is collected: the memory must be no part of any v2 source. `sources` are
 /// the path on the command line, which a prepared copy leaves out, and the root that is analyzed.
 pub fn check_v2_path(memory: &Path, sources: &[&Path], cfg: &ConfigV2) -> Result<()> {
@@ -326,6 +339,7 @@ pub fn check_v2_path(memory: &Path, sources: &[&Path], cfg: &ConfigV2) -> Result
     if let Some(dir) = &cfg.vcs.prepared_dir {
         reject_overlap(memory, "vcs.prepared_dir", dir)?;
     }
+    check_coverage(memory, cfg.rsi.coverage.as_deref())?;
     let ws = &cfg.workspace;
     for (what, paths) in [
         ("workspace.external_inputs", &ws.external_inputs),
@@ -565,6 +579,35 @@ mod tests {
             std::os::unix::fs::symlink(repo.join("src"), dir.join("link")).unwrap();
             assert!(check_v1_path(&dir.join("link/m.jsonl"), &repo).is_err());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_is_not_the_coverage_sidecar() {
+        let dir = temp("memory-coverage");
+        fs::create_dir(dir.join("sub")).unwrap();
+        let coverage = dir.join("cov.json");
+        fs::write(&coverage, "{}").unwrap();
+        let mut same = vec![coverage.clone(), dir.join("sub/../cov.json")];
+        #[cfg(unix)]
+        {
+            fs::hard_link(&coverage, dir.join("hard")).unwrap();
+            std::os::unix::fs::symlink(&coverage, dir.join("link")).unwrap();
+            same.extend([dir.join("hard"), dir.join("link")]);
+        }
+        let mut cfg = ConfigV2::default();
+        cfg.rsi.coverage = Some(coverage.clone());
+        let source = dir.join("client");
+        for memory in same {
+            assert!(check_coverage(&memory, Some(&coverage)).is_err());
+            let e = check_v2_path(&memory, &[&source], &cfg).unwrap_err();
+            assert!(e.to_string().contains("is the coverage sidecar"), "{e}");
+        }
+        let other = dir.join("m.jsonl");
+        check_v2_path(&other, &[&source], &cfg).unwrap();
+        fs::write(&other, "{}").unwrap();
+        check_coverage(&other, Some(&coverage)).unwrap();
+        check_coverage(&coverage, None).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
