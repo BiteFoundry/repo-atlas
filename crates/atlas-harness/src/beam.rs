@@ -175,10 +175,8 @@ fn arm<'a>(main: &'a Gate, wt: &'a Path, state: &'a Path, i: usize) -> Gate<'a> 
 /// Where builds write, in the main worktree and in those of the first `arms` arms.
 pub(crate) fn build_outputs(main: &Gate, build: &config::Build, arms: usize) -> Vec<PathBuf> {
     let of = |g: &Gate| {
-        let profiled = |cpu| {
-            let target = g.target_dir.as_deref();
-            config::resolve_channel_profile_bin(g.wt, g.state, target, build, cpu)
-        };
+        let target = g.target_dir.as_deref();
+        let profiled = |cpu| config::resolve_channel_profile_bin(g.wt, g.state, target, build, cpu);
         let dir = g.resolved_build_dir();
         let mut paths = vec![
             // cmake writes this one, also when another is given
@@ -186,6 +184,8 @@ pub(crate) fn build_outputs(main: &Gate, build: &config::Build, arms: usize) -> 
             dir,
             g.resolved_compile_commands(),
             g.release_bin(build),
+            // workloads may run the shared one, also when both channels have their own
+            config::resolve_profile_bin(g.wt, g.state, target, build),
             profiled(true),
             profiled(false),
         ];

@@ -15,7 +15,7 @@ use crate::{
     memory::{self, MemoryEntry, MemoryPolicy, MemorySnapshot, MemoryView},
     p4::{self, MappingStatus, P4Client, P4Error, P4ErrorKind, ScopeMappingSummary},
     patch::{self, PatchStats, Tree},
-    progress::{Attempt, ProgressWriter},
+    progress::{self, Attempt, ProgressWriter},
     report,
     sandbox::{self, Invocation, Mount, ProtectedContext, RunOutput, SandboxError, Stage},
     test_runner::{self, TestOutcome, TestReport},
@@ -4396,6 +4396,7 @@ fn run_isolated(
     let partial = stop.filter(|stop| stage_run::is_partial_stop(*stop));
     // current.json says that S0 is finished, whatever s0-progress.json has.
     let finished = a.resume && p.join("current.json").is_file();
+    progress::check_ledger(&p.join("log.jsonl"))?;
     if let Some(file) = &a.progress_jsonl {
         let forbidden: [&Path; 6] = [
             &state,

@@ -538,8 +538,20 @@ pub fn is_metric_unsupported_error(stderr: &str) -> bool {
             "eperm",
             "eacces",
         ];
-        let counter = ["pmu", "perf_event", "perf event", "hardware counter"];
+        // Whole words, as the workload may have a file such as pmu.json.
+        let counter = [
+            "pmu",
+            "perf_event",
+            "perf_events",
+            "perf event",
+            "perf events",
+            "hardware counter",
+            "hardware counters",
+            "performance counter",
+            "performance counters",
+        ];
         let metric = ["metric", "metrics", "count instructions"];
+        let count = ["counting instructions", "counter", "counters", "perf"];
         let perf = [
             "perf_event_paranoid",
             "perf_event_open",
@@ -547,12 +559,14 @@ pub fn is_metric_unsupported_error(stderr: &str) -> bool {
             "failed to open perf_event",
             "failed to open perf counter",
         ];
+        let counter = has_words(line, &counter);
+        // The word alone may be the name of a file.
         let instructions = has_word(line, "instructions");
+        let metric = instructions && (counter || has_words(line, &metric));
         has(line, &perf)
-            || has_words(line, &denied) && (instructions || has(line, &counter))
-            || has(line, &refused)
-                && (has_word(line, "--metrics")
-                    || instructions && (has(line, &counter) || has_words(line, &metric)))
+            || has_words(line, &denied)
+                && (counter || metric || instructions && has_words(line, &count))
+            || has(line, &refused) && (has_word(line, "--metrics") || metric)
     })
 }
 
@@ -1291,6 +1305,10 @@ fi
             "Error: cannot count instructions\n\nCaused by:\n    Operation not permitted (os error 1)",
             "hardware counter: EPERM",
             "perf_event: EACCES",
+            "perf_event_paranoid",
+            "PMU: Permission denied (os error 13)",
+            "cannot open the counter 'instructions': Permission denied (os error 13)",
+            "Error: performance counters: Operation not permitted (os error 1)",
             "error: a value is required for '--metrics' but it is invalid",
             "error: invalid --metrics=instructions",
         ] {
@@ -1311,6 +1329,12 @@ fi
             "error: invalid --metrics-file path",
             "cannot count instructions: Cannot allocate memory (os error 12)",
             "cannot open instructions.txt: Permission denied (os error 13)",
+            "bench: cannot open pmu.json: Permission denied (os error 13)",
+            "bench: cannot open data/pmu: Permission denied (os error 13)",
+            "bench: cannot open cpu_pmu-1: Permission denied (os error 13)",
+            "cannot open 'instructions': Permission denied",
+            "bench: cannot open instructions: Permission denied (os error 13)",
+            "bench: invalid instructions in pmu.json",
         ] {
             assert!(!is_metric_unsupported_error(stderr), "{stderr}");
         }
