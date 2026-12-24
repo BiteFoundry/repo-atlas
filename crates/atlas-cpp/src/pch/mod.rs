@@ -343,15 +343,14 @@ pub(crate) struct FileShadows {
 }
 
 fn is_computed_include(line: &str) -> bool {
-    let body = line.trim_start_matches('#').trim_start();
-    let Some(rest) = body.strip_prefix("include") else {
+    let Some(rest) = prefix::directive(line).and_then(|d| d.strip_prefix("include")) else {
         return false;
     };
     let rest = match rest.as_bytes().first() {
-        Some(b' ' | b'\t') => rest.trim_start(),
+        Some(b' ' | b'\t') => rest.trim_ascii_start(),
         _ => return false,
     };
-    !rest.is_empty() && !rest.starts_with('"') && !rest.starts_with('<')
+    !rest.is_empty() && !rest.starts_with(['"', '<'])
 }
 
 impl SearchDirs {
@@ -406,8 +405,8 @@ impl SearchDirs {
     }
 
     /// For a quoted macro `#include F`, Clang searches the including file's parent directory first,
-    /// before `-I`/`-isystem`. Add missing candidates in each `computed_dir` for included files
-    /// resolved from search dirs.
+    /// before `-I`/`-isystem` and default system include dirs. Add missing candidates in each
+    /// `computed_dir` for included files resolved from search dirs or default system dirs.
     pub(crate) fn shadows_for_computed<'a>(
         &self,
         files: impl IntoIterator<Item = &'a Path>,
@@ -416,10 +415,39 @@ impl SearchDirs {
     ) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for file in files {
+            let mut matched = false;
             for dir in &self.all {
                 if let Some(rel) = crate::paths::relative_to(dir, file) {
+                    matched = true;
                     for inc_dir in computed_dirs {
                         let cand = inc_dir.join(&rel);
+                        if !scope.exists(&cand) {
+                            out.push(cand);
+                        }
+                    }
+                }
+            }
+            if !matched {
+                // Default compiler/system header not under any explicit search dir (e.g. iso646.h):
+                // watch its filename and, when nested under an `include/` tree, that relative path.
+                let mut rels: Vec<PathBuf> = Vec::new();
+                if let Some(name) = file.file_name() {
+                    rels.push(PathBuf::from(name));
+                }
+                let comps: Vec<_> = file.components().collect();
+                if let Some(pos) = comps
+                    .iter()
+                    .rposition(|c| c.as_os_str().eq_ignore_ascii_case("include"))
+                    && pos + 1 < comps.len()
+                {
+                    let rel: PathBuf = comps[pos + 1..].iter().collect();
+                    if !rels.contains(&rel) {
+                        rels.push(rel);
+                    }
+                }
+                for rel in &rels {
+                    for inc_dir in computed_dirs {
+                        let cand = inc_dir.join(rel);
                         if !scope.exists(&cand) {
                             out.push(cand);
                         }

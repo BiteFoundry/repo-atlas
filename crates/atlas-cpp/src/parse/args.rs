@@ -519,6 +519,11 @@ pub(super) fn absolute(dir: &Path, p: &str) -> String {
     absolute_in(dir, p, true)
 }
 
+/// Like [`absolute`], collapsing `name/..` pairs only when no folder before a `..` is a symlink.
+pub(crate) fn absolute_resolving_links(dir: &Path, p: &str) -> String {
+    absolute_in(dir, p, false)
+}
+
 /// `p` against `dir`, without `.` folders and, unless `symlinks_keep`, without `name/..` pairs
 /// when no folder before a `..` is a symlink (`link/..` is the parent of the link's target).
 fn absolute_in(dir: &Path, p: &str, symlinks_keep: bool) -> String {
