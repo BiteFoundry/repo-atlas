@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -89,6 +89,9 @@ pub(crate) struct S0Progress {
     pub durations_ms: BTreeMap<S0Stage, u64>,
     pub elapsed_seconds: u64,
     pub test_exit_code: Option<i32>,
+    /// Files under `s0/build` that the `Tests` stage itself created (present only after `Tests` ran).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_added_build_files: Option<BTreeSet<String>>,
 }
 impl S0Progress {
     /// What a finished S0 shows, from the files it keeps. s0-progress.json has no say any more.
@@ -107,6 +110,26 @@ impl S0Progress {
         self.completed_stages.push(stage);
         self.stage_digests.insert(stage, digests);
         self.durations_ms.insert(stage, ms);
+    }
+    /// Records files newly created under `s0/build` by the `Tests` stage so subsequent resumes allow
+    /// only those test outputs while still rejecting arbitrary additions or tampered build artifacts.
+    pub(crate) fn record_test_added_build_files(&mut self, ws: &FsWorkspace) -> Result<()> {
+        let Some(build_digests) = self.stage_digests.get(&S0Stage::Build) else {
+            return Ok(());
+        };
+        let tree = TreeData::read(&ws.s0().work.join("build"))?;
+        let added = self.test_added_build_files.get_or_insert_default();
+        for name in tree
+            .shape
+            .iter()
+            .filter(|(_, (k, _))| k != "dir")
+            .map(|(n, _)| n)
+        {
+            if !build_digests.contains_key(&format!("{BUILD_FILE}{name}")) {
+                added.insert(name.clone());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -184,7 +207,9 @@ pub(crate) fn stage_digests(
         }
         S0Stage::Build => {
             add("release_bin_sha256", digest(&s.bin())?);
-            let tree = TreeData::read(&s.work.join("build"))?;
+            let build_dir = s.work.join("build");
+            add("build_dir_tree_sha256", tree_hash(&build_dir)?);
+            let tree = TreeData::read(&build_dir)?;
             for (name, (kind, bits)) in tree.shape.iter().filter(|(_, (k, _))| k != "dir") {
                 let bytes = tree.files.get(name);
                 let value = bytes.map_or_else(|| kind.clone(), |b| format!("{}:{bits:o}", sha(b)));
@@ -257,9 +282,18 @@ pub(crate) fn verify_completed_stages(
             .with_context(|| format!("S0 stage {name} cannot be verified, {restart}"))?;
         for key in saved.keys().chain(now.keys()) {
             let (old, new) = (saved.get(key), now.get(key));
-            let added = old.is_none() && key.starts_with(BUILD_FILE);
+            let after_tests = *stage == S0Stage::Build && progress.test_added_build_files.is_some();
+            let allowed_tree_shift = after_tests && key == "build_dir_tree_sha256";
+            let allowed_test_addition = after_tests
+                && old.is_none()
+                && key.strip_prefix(BUILD_FILE).is_some_and(|rel| {
+                    progress
+                        .test_added_build_files
+                        .as_ref()
+                        .is_some_and(|added| added.contains(rel))
+                });
             ensure!(
-                added || old == new,
+                allowed_tree_shift || allowed_test_addition || old == new,
                 "S0 stage {name} changed since it completed: {key} was {}, now {}; {restart}",
                 old.map_or("absent", String::as_str),
                 new.map_or("absent", String::as_str)
@@ -746,15 +780,40 @@ mod tests {
     fn the_tests_may_add_files_to_the_build_folder_but_change_none() -> Result<()> {
         let run = Run::new("stage-test-logs")?;
         let build = run.ws.s0().work.join("build");
-        let (app, log) = (build.join("app"), build.join("LastTest.log"));
+        let (app, log, extra) = (
+            build.join("app"),
+            build.join("LastTest.log"),
+            build.join("stray.txt"),
+        );
         #[cfg(unix)]
         std::os::unix::fs::symlink("app", build.join("app.so"))?;
+
+        // Before `Tests` has run, ANY new file in `s0/build` must be rejected by `build_dir_tree_sha256`.
+        let build_only = run.progress(&S0Stage::ALL[..4])?;
+        fs::write(&extra, "injected before tests")?;
+        let e = format!("{:#}", run.verify(&build_only).unwrap_err());
+        assert!(
+            e.contains("\"build\" changed") && e.contains("build_dir_tree_sha256"),
+            "{e}"
+        );
+        fs::remove_file(&extra)?;
+        assert_eq!(run.verify(&build_only)?, S0Stage::ALL[..4]);
+
         for n in [4, 5] {
-            let progress = run.progress(&S0Stage::ALL[..n])?;
+            let mut progress = run.progress(&S0Stage::ALL[..n])?;
+            // Simulate `Tests` creating `LastTest.log` (either before failing at n=4 or completing at n=5).
+            fs::write(&log, "failed")?;
+            progress.record_test_added_build_files(&run.ws)?;
             for text in ["failed", "changed later"] {
                 fs::write(&log, text)?;
                 assert_eq!(run.verify(&progress)?, S0Stage::ALL[..n]);
             }
+            // Arbitrary extra file NOT created by `Tests` is still refused.
+            fs::write(&extra, "stray")?;
+            let e = format!("{:#}", run.verify(&progress).unwrap_err());
+            assert!(e.contains("build_dir/stray.txt was absent"), "{e}");
+            fs::remove_file(&extra)?;
+
             fs::write(&app, "other")?;
             let e = format!("{:#}", run.verify(&progress).unwrap_err());
             assert!(e.contains("\"build\" changed") && e.contains("build_dir/app was"));

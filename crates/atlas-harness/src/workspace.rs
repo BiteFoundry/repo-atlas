@@ -2786,6 +2786,9 @@ impl FsWorkspace {
             }
             save(&summary_file, &summary)?;
             if record {
+                if stage == S0Stage::Tests {
+                    progress.record_test_added_build_files(self)?;
+                }
                 if result.is_ok() {
                     let digests = stage_run::stage_digests(self, inputs, stage)?;
                     progress.complete(stage, digests, ms);
