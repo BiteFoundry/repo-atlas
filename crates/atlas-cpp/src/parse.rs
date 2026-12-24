@@ -21,7 +21,10 @@ pub use args::*;
 pub(crate) use conds::{guards_at, intersect_guards, join_guards, settle_guards};
 pub(crate) use decls::{is_container, is_function, origin, visit_decls};
 pub(crate) use dependent::{class_of, is_class, member_base, member_name};
-pub(crate) use driver::{driver, has_forwarded_forced_include};
+pub(crate) use driver::{
+    driver, forced_include_entries, forwarded_search_dirs, has_forwarded_forced_include,
+    has_relative_forced_include,
+};
 pub use facts::*;
 pub(crate) use templates::peel_type_param_name;
 
@@ -498,11 +501,53 @@ impl Engine<'_> {
         let shown = scope
             .relative(&unit.file)
             .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
-        let args = unit_args(unit, scope, speculative);
+        let mut args = unit_args(unit, scope, speculative);
+        let c = is_c(&unit.file, &args);
         let mut tu = Tu {
             file: shown,
-            c: is_c(&unit.file, &args),
+            c,
             ..Tu::default()
+        };
+        // Row 4 fallback (in-process parse when both a CWD-shadowed relative forced include AND a
+        // relative search env var exist so `-working-directory` cannot be passed): hide only the
+        // shadowed process-CWD files via an ephemeral `-ivfsoverlay` (leaving any file whose
+        // parent is itself an explicit/forwarded/env search directory visible).
+        let _cwd_guard = if !has_explicit_working_directory(&args) && has_relative_search_env(&args)
+        {
+            let env_cwd = std::env::current_dir().unwrap_or_else(|_| unit.dir.clone());
+            let search = crate::pch::search_dirs(&args, &unit.dir, c);
+            let fwd_dirs = forwarded_search_dirs(&args);
+            let search_norms: Vec<PathBuf> = search
+                .all()
+                .iter()
+                .chain(&fwd_dirs)
+                .map(|d| crate::paths::normalize_path(d, scope.symlinks_keep))
+                .collect();
+            let shadowed: Vec<PathBuf> =
+                cwd_shadowed_forced_includes(unit, &args, &env_cwd, scope.symlinks_keep)
+                    .into_iter()
+                    .filter(|p| {
+                        p.parent().is_none_or(|dir| {
+                            let norm = crate::paths::normalize_path(dir, scope.symlinks_keep);
+                            !search_norms.contains(&norm)
+                        })
+                    })
+                    .collect();
+            if shadowed.is_empty() {
+                None
+            } else if let Ok(guard) = crate::vfs::CwdGuardVfs::create(&shadowed) {
+                let base_args = args.clone();
+                args.push("-ivfsoverlay".into());
+                args.push(guard.path().to_string_lossy().into_owned());
+                if !c && scope.vfs_overlay.is_none() && uses_default_cxx_stdlib(&args) {
+                    args.extend(probe_vfs_cxx_tail_with(index, unit, &base_args, &args));
+                }
+                Some(guard)
+            } else {
+                None
+            }
+        } else {
+            None
         };
         if let Some(ext) = self.atlas_ext {
             ext.set_record_ir(opts.records_ir(scope));

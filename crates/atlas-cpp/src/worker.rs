@@ -205,6 +205,32 @@ fn answer_pch_build(req: &[u8], mut output: impl Write) -> anyhow::Result<()> {
     output.flush().context("결과 쓰기")
 }
 
+/// Absolutizes relative entries in Clang's header-search environment variables against the
+/// current working directory so child worker and driver processes keep process-relative env
+/// semantics even when running with `-working-directory <unit.dir>` or `.current_dir(&unit.dir)`.
+pub(crate) fn apply_absolute_search_env(cmd: &mut std::process::Command) {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let mut names: Vec<&str> = vec![
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH",
+    ];
+    if cfg!(windows) {
+        names.extend(["INCLUDE", "EXTERNAL_INCLUDE"]);
+    }
+    for name in names {
+        if let Ok(val) = std::env::var(name)
+            && !val.is_empty()
+        {
+            cmd.env(name, crate::pch::absolutize_env_list(&val, &cwd));
+        }
+    }
+}
+
 /// Compiles a PCH with `libatlas_clang` in a process `start` starts ([`worker_lines`]), so that
 /// what the compile holds goes when the process ends: the PCH's `-resource-dir` and inputs, or why
 /// the compile or the process failed.
@@ -216,7 +242,9 @@ pub(crate) fn run_pch_build(
     dir: &Path,
 ) -> Result<(Option<String>, Vec<PathBuf>), String> {
     let profile = std::env::var_os("ATLAS_CPP_PROFILE").is_some();
-    let mut child = start()
+    let mut cmd = start();
+    apply_absolute_search_env(&mut cmd);
+    let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(if profile {
@@ -316,7 +344,9 @@ fn ask_resource_needs(
     units: &[Unit],
     force_cpp: bool,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut child = start()
+    let mut cmd = start();
+    apply_absolute_search_env(&mut cmd);
+    let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1933,7 +1963,9 @@ impl Process {
     /// build, with the last of its messages: no other would either.
     fn start(start: &WorkerCommand, init: &[u8]) -> anyhow::Result<Self> {
         let profile = std::env::var_os("ATLAS_CPP_PROFILE").is_some();
-        let mut child = start()
+        let mut cmd = start();
+        apply_absolute_search_env(&mut cmd);
+        let mut child = cmd
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(if profile {

@@ -126,6 +126,77 @@ impl Drop for OverlayVfs {
     }
 }
 
+/// Ephemeral `-ivfsoverlay` YAML file that hides specific process-CWD files shadowing relative
+/// forced includes (`-include`/`-imacros`) when relative include env vars prevent passing
+/// `-working-directory`. Removed automatically on drop.
+pub(crate) struct CwdGuardVfs {
+    yaml_path: PathBuf,
+}
+
+impl CwdGuardVfs {
+    pub(crate) fn create(shadowed: &[PathBuf]) -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let absent = crate::paths::simplify(
+            std::env::temp_dir().join(format!("repo-atlas-absent-{}-{n}", std::process::id())),
+        );
+        let mut dirs: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        for (i, path) in shadowed.iter().enumerate() {
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let dir_key = clang_path(parent);
+            let dir_key = if dir_key.len() > 1 {
+                dir_key.trim_end_matches('/').to_owned()
+            } else {
+                dir_key
+            };
+            let ext = clang_path(&absent.join(format!("h{i}")));
+            dirs.entry(dir_key).or_default().push(json!({
+                "name": name,
+                "type": "file",
+                "external-contents": ext,
+            }));
+        }
+        let roots: Vec<_> = dirs
+            .into_iter()
+            .map(|(name, contents)| {
+                json!({
+                    "name": name,
+                    "type": "directory",
+                    "contents": contents,
+                })
+            })
+            .collect();
+        let yaml = json!({
+            "version": 0,
+            "case-sensitive": cfg!(not(windows)),
+            "use-external-names": true,
+            "fallthrough": true,
+            "roots": roots,
+        });
+        let yaml_path = crate::paths::simplify(std::env::temp_dir().join(format!(
+            "repo-atlas-cwd-guard-{}-{n}.yaml",
+            std::process::id()
+        )));
+        std::fs::write(&yaml_path, yaml.to_string())?;
+        Ok(Self { yaml_path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.yaml_path
+    }
+}
+
+impl Drop for CwdGuardVfs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.yaml_path);
+    }
+}
+
 /// Resolves `path` through `overlay` when `path` lies under `root` and an overlaid file exists.
 pub fn resolve_disk_path(root: &Path, overlay: Option<&Path>, path: &Path) -> PathBuf {
     disk_path(root, overlay, path).into_owned()
@@ -295,6 +366,51 @@ mod tests {
         assert_eq!(rel("src/b.cc"), root.join("src/b.cc"));
         assert_eq!(rel("new/n.h"), ov.join("new/n.h"));
         assert_eq!(rel("@ext/e.h"), dir.join("ext/e.h"));
+        std::fs::remove_dir_all(&dir).expect("remove");
+    }
+
+    #[test]
+    fn cwd_guard_vfs_hides_only_listed_shadow_files_in_libclang() {
+        let dir = tree(
+            "cwd-guard",
+            &["poison/h.h", "poison/keep.h", "real/h.h", "src/a.c"],
+        );
+        std::fs::write(dir.join("poison/h.h"), "#error wrong_poison\n").unwrap();
+        std::fs::write(dir.join("poison/keep.h"), "#define KEPT 7\n").unwrap();
+        std::fs::write(dir.join("real/h.h"), "#define REAL 5\n").unwrap();
+        std::fs::write(
+            dir.join("src/a.c"),
+            "#include \"keep.h\"\nint f(void) { return REAL + KEPT; }\n",
+        )
+        .unwrap();
+        let guard = CwdGuardVfs::create(&[dir.join("poison/h.h")]).expect("guard");
+        let _lock = crate::lock();
+        let clang = clang::Clang::new().expect("clang");
+        let index = clang::Index::new(&clang, false, false);
+        let args = vec![
+            "-I".into(),
+            dir.join("poison").to_string_lossy().into_owned(),
+            "-I".into(),
+            dir.join("real").to_string_lossy().into_owned(),
+            "-ivfsoverlay".into(),
+            guard.path().to_string_lossy().into_owned(),
+            "-Wp,-include,h.h".into(),
+        ];
+        let tu = index
+            .parser(dir.join("src/a.c"))
+            .arguments(&args)
+            .parse()
+            .expect("parse");
+        let errs: Vec<_> = tu
+            .get_diagnostics()
+            .into_iter()
+            .filter(|d| d.get_severity() >= clang::diagnostic::Severity::Error)
+            .map(|d| d.get_text())
+            .collect();
+        assert!(errs.is_empty(), "{errs:?}");
+        let yaml_path = guard.path().to_path_buf();
+        drop(guard);
+        assert!(!yaml_path.exists());
         std::fs::remove_dir_all(&dir).expect("remove");
     }
 }

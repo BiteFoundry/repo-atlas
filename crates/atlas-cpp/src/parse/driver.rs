@@ -40,6 +40,7 @@ fn without_profile(args: &[String]) -> Vec<&'static str> {
 fn clang_command(unit: &Unit, args: &[String], driver: &Path) -> Command {
     let mut cmd = Command::new(driver);
     cmd.current_dir(&unit.dir).args(args).stdin(Stdio::null());
+    crate::worker::apply_absolute_search_env(&mut cmd);
     if args.iter().any(|a| a == "-include-pch") {
         cmd.args(["-Xclang", "-detailed-preprocessing-record"]);
     }
@@ -167,7 +168,7 @@ impl Profile {
 /// files of `args`, through each file's `#include` directives; and whether a directive named a
 /// file clang did not find.
 /// Extracts forced-include (`-include`/`-imacros`) paths from `args`, returning `(path, forwarded)`.
-fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
+pub(crate) fn forced_include_entries(args: &[String]) -> Vec<(&str, bool)> {
     const OTHER_VAL_OPTS: [&str; 14] = [
         "-D",
         "-U",
@@ -283,6 +284,80 @@ pub(crate) fn has_forwarded_forced_include(args: &[String]) -> bool {
         .any(|(_, forwarded)| forwarded)
 }
 
+/// Whether `args` contains any relative `-include` or `-imacros` path (direct or forwarded).
+pub(crate) fn has_relative_forced_include(args: &[String]) -> bool {
+    forced_include_entries(args)
+        .into_iter()
+        .any(|(f, _)| Path::new(f).is_relative())
+}
+
+/// Forwarded (`-Xclang`/`-Xpreprocessor`/`-Wp,`) header search directories in `args`, for cache
+/// shadow-path invalidation on relative forced includes.
+pub(crate) fn forwarded_search_dirs(args: &[String]) -> Vec<PathBuf> {
+    const SEARCH: [&str; 5] = ["-iquote", "-I", "-isystem-after", "-isystem", "-idirafter"];
+    const SKIP_VAL: [&str; 7] = [
+        "-D",
+        "-U",
+        "-x",
+        "-include",
+        "-imacros",
+        "-include-pch",
+        "-fmodule-map-file",
+    ];
+    enum State {
+        None,
+        Dir,
+        Skip,
+    }
+    fn step(out: &mut Vec<PathBuf>, word: &str, state: &mut State) {
+        match std::mem::replace(state, State::None) {
+            State::None => {}
+            State::Dir => {
+                if !word.is_empty() && word != "-" && !word.starts_with('=') {
+                    out.push(PathBuf::from(word));
+                }
+                return;
+            }
+            State::Skip => return,
+        }
+        if SEARCH.contains(&word) {
+            *state = State::Dir;
+        } else if SKIP_VAL.contains(&word) {
+            *state = State::Skip;
+        } else if let Some(rest) = SEARCH.iter().find_map(|f| word.strip_prefix(f))
+            && !rest.is_empty()
+            && rest != "-"
+            && !rest.starts_with('=')
+        {
+            out.push(PathBuf::from(rest));
+        }
+    }
+    let mut out = Vec::new();
+    let (mut fe, mut pp) = (State::None, State::None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-Xclang" => {
+                if let Some(w) = it.next() {
+                    step(&mut out, w, &mut fe);
+                }
+            }
+            "-Xpreprocessor" => {
+                if let Some(w) = it.next() {
+                    step(&mut out, w, &mut pp);
+                }
+            }
+            f if f.starts_with("-Wp,") => {
+                for w in f["-Wp,".len()..].split(',') {
+                    step(&mut out, w, &mut pp);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub(super) fn includes(
     parsed: &clang::TranslationUnit,
     unit: &Unit,
@@ -311,8 +386,10 @@ pub(super) fn includes(
             None => missing = true,
         }
     }
+    let forced_entries = forced_include_entries(args);
+    let forced_count = forced_entries.len();
     let mut roots = vec![(unit.file.clone(), false)];
-    for (f, _) in forced_include_entries(args) {
+    for (f, _) in forced_entries {
         roots.push((PathBuf::from(f), true));
     }
     for (r, is_forced) in roots {
@@ -334,9 +411,12 @@ pub(super) fn includes(
             Some(f) => stack.push(f.get_path()),
             None if is_forced
                 && r.is_relative()
-                && resolved_forced
+                && (resolved_forced
                     .iter()
-                    .any(|p| p.ends_with(crate::paths::lexical(&r))) => {}
+                    .any(|p| p.ends_with(crate::paths::lexical(&r)))
+                    || (!forced_includes.is_empty()
+                        && resolved_forced.len() >= forced_count
+                        && !missing)) => {}
             None => missing = true,
         }
     }
