@@ -19,23 +19,43 @@ pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Where a file made at `path` would be, also through links to what is not there yet.
 fn resolved(path: &Path) -> PathBuf {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    for ancestor in abs.ancestors() {
-        if let Ok(mut base) = ancestor.canonicalize() {
-            for part in abs.strip_prefix(ancestor).unwrap().components() {
-                match part {
-                    Component::ParentDir => {
-                        base.pop();
-                    }
-                    Component::Normal(name) => base.push(name),
-                    _ => {}
-                }
-            }
-            return base;
+    let mut abs = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // as many links as Linux follows
+    for _ in 0..40 {
+        match resolve_to_link(&abs) {
+            Ok(done) => return done,
+            Err(target) => abs = target,
         }
     }
     abs
+}
+
+/// The deepest folder of `abs` there is, canonical, with the rest after it; `Err` has the path to
+/// go on with when a part of the rest is a link.
+fn resolve_to_link(abs: &Path) -> Result<PathBuf, PathBuf> {
+    let found = (abs.ancestors()).find_map(|a| Some((a, a.canonicalize().ok()?)));
+    let Some((ancestor, mut base)) = found else {
+        return Ok(abs.to_owned());
+    };
+    let mut rest = abs.strip_prefix(ancestor).unwrap().components();
+    while let Some(part) = rest.next() {
+        match part {
+            Component::ParentDir => {
+                base.pop();
+            }
+            Component::Normal(name) => {
+                let here = base.join(name);
+                if let Ok(target) = fs::read_link(&here) {
+                    return Err(base.join(target).join(rest.as_path()));
+                }
+                base = here;
+            }
+            _ => {}
+        }
+    }
+    Ok(base)
 }
 
 fn protect(dest: &Path, input: &Path) -> Result<()> {
@@ -161,6 +181,10 @@ impl StagedSet {
         loop {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
             let tmp = dest.with_file_name(format!(".atlas-tmp.{}.{seq}", std::process::id()));
+            // an output may have this very name: it would be removed or replaced as the temporary
+            if same_file(&tmp, dest) || self.0.iter().any(|f| same_file(&tmp, &f.dest)) {
+                continue;
+            }
             match OpenOptions::new().create_new(true).write(true).open(&tmp) {
                 Ok(file) => {
                     self.0.push(StagedFile {
@@ -191,11 +215,15 @@ impl StagedSet {
         self.write(dest, |w| w.write_all(bytes))
     }
 
-    pub fn commit(mut self) -> Result<()> {
+    pub fn commit(self) -> Result<()> {
+        self.commit_with(|tmp, dest| fs::rename(tmp, dest))
+    }
+
+    /// [`Self::commit`] with `publish` to move each temporary file to its destination.
+    pub fn commit_with(mut self, publish: impl Fn(&Path, &Path) -> io::Result<()>) -> Result<()> {
         // In the order staged: the report after its data. Drop cleans only unpublished files.
         while let Some(f) = self.0.first() {
-            fs::rename(&f.tmp, &f.dest)
-                .with_context(|| format!("{} 게시 실패", f.dest.display()))?;
+            publish(&f.tmp, &f.dest).with_context(|| format!("{} 게시 실패", f.dest.display()))?;
             self.0.remove(0);
         }
         Ok(())

@@ -17,7 +17,7 @@ use atlas_model::{Atlas, binary::ReadSections, schema::Function};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
@@ -2255,13 +2255,11 @@ fn write_atomic(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
     // a new file, never one that is there: it may be an input. Dropped, it is removed
     let mut staged = StagedSet::default();
-    let (tmp, mut file) = staged.create(out)?;
-    let written = file.write_all(bytes);
-    drop(file);
-    let rename = || std::fs::rename(&tmp, out);
-    let written = written
-        .and_then(|()| rename().or_else(|_| std::fs::remove_file(out).and_then(|()| rename())));
-    written.with_context(|| format!("{} 쓰기 실패", out.display()))
+    staged.bytes(out, bytes)?;
+    staged.commit_with(|tmp, out| {
+        let rename = || std::fs::rename(tmp, out);
+        rename().or_else(|_| std::fs::remove_file(out).and_then(|()| rename()))
+    })
 }
 
 #[cfg(test)]
