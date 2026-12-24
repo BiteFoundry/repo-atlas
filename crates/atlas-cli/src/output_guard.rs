@@ -136,19 +136,19 @@ pub(super) fn check_cdb(
             }
         },
     };
+    if let Some(cc) = cc {
+        for dest in outputs.iter().flatten() {
+            protect(dest, &cc)?;
+        }
+    }
     if explicit.is_none()
         && let Some(dest) = (outputs.iter().flatten())
             .find(|dest| atlas_cpp::compdb::is_searched(root, dest, same_file))
     {
         bail!(
-            "출력 {}은 컴파일 명령을 자동으로 찾는 자리라 쓰지 않음",
+            "출력 {}은 컴파일 명령 입력을 자동으로 찾는 자리라 쓰지 않음",
             dest.display()
         );
-    }
-    if let Some(cc) = cc {
-        for dest in outputs.iter().flatten() {
-            protect(dest, &cc)?;
-        }
     }
     Ok(())
 }
