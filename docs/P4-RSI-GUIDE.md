@@ -39,6 +39,7 @@ v0.6.0부터 설정한 `cpp.gen_cmd`(`generate`), `execution.extra_check`(`extra
 | `sandbox_executable_unreachable` | 링크 대상이나 경로가 샌드박스 안에 없다. 대상의 상위 디렉터리를 단계별 `ro_paths`에 더한다. |
 | `sandbox_executable_not_executable` | 실행 권한이 없거나 일반 파일이 아니다. |
 | `sandbox_interpreter_unreachable` | `#!` 인터프리터가 샌드박스 안에 없다. |
+| `cwd_missing` | 고정 `cwd`가 슬롯에 복사될 파일·디렉터리 집합에 없다. `source_subdir` 안으로 옮기거나 `external_inputs`에 선언한다. |
 
 C/C++ 실행과 재개 시 고정한 제어 바이너리의 `update --help`로 호환성을 확인한다. 0.5.4 이상에서는 `compileConfig.units`가 있는 기준 atlas를 사용한다. 구버전 atlas라면 `repo-atlas migrate`로 채우거나, 0.5.4 이상으로 다시 만들거나, `--atlas`를 생략한다. v2에서는 `--atlas-report`를 함께 주면 그대로 쓸 수 있다(§2.3). `--atlas`나 `cpp.index_cmd`를 쓰면 제어 바이너리는 0.5.7 이상이어야 한다. 0.5.3 이하 도구와 구버전 atlas 조합도 쓸 수 있다. 매 라운드 전체 CDB를 제공한다. 0.5.4부터 승격 시 검증된 보고서에서 번역 단위별 컴파일 구성 수를 갱신한다. 다음 라운드에서 디스크에 남은 파일이나 컴파일 구성이 CDB에서 누락되면 거부된다.
 

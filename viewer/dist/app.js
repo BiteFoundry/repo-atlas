@@ -2298,12 +2298,12 @@
       if (cvm) cvm.nodes.push(cvNode(n, x, y, ty, CRI, sp));
       if (n.kind === "cmd" && n.c) {
         const c = n.c;
-        s += '<g class="gn cmdn' + (c.d ? " d-" + c.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(c.verb + " " + c.label + " · " + c.desc) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text><g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + "</g>";
+        s += '<g class="gn cmdn' + (c.d ? " d-" + c.d : "") + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(c.verb + " " + c.label + " · " + c.desc) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text><g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + "</g>";
       } else if (n.kind !== "fn") {
         s += groupNode(n, x, y, ty, CRI);
       } else {
         const f = F[n.id], st = sp && sp.get(n.id);
-        s += '<g class="gn' + (n.lib ? " lib" : "") + (f.d ? " d-" + f.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(f.name + " · " + (f.lt ? tr("라이브러리가 부르는 구현: ", "Library-called impl: ") + f.lt + " · " : "") + f.sum) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[f.cr] + ')"/>' + (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : "–") + "</text>" : "") + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(n.label) + "</text>" + dmark(f.d, n.w) + "</g>";
+        s += '<g class="gn' + (n.lib ? " lib" : "") + (f.d ? " d-" + f.d : "") + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(f.name + " · " + (f.lt ? tr("라이브러리가 부르는 구현: ", "Library-called impl: ") + f.lt + " · " : "") + f.sum) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="2"/><rect x="5" y="7" width="2" height="' + (n.h - 14) + '" rx="0" style="fill:var(--cr' + CRI[f.cr] + ')"/>' + (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : "–") + "</text>" : "") + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(n.label) + "</text>" + dmark(f.d, n.w) + "</g>";
       }
     }
     return s;
@@ -2578,7 +2578,7 @@
     m.setAttribute("preserveAspectRatio", "xMidYMid meet");
     let s = "";
     for (const c of GL.clusters) for (const [rx, ry, rw, rh] of c.rects) s += '<rect class="mini-cl" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '"/>';
-    for (const n of GL.nodes) s += '<rect class="mini-n" data-id="' + n.id + '" x="' + fx(n.x - n.w / 2) + '" y="' + fx(n.y - n.h / 2) + '" width="' + fx(n.w) + '" height="' + n.h + '" rx="0"/>';
+    for (const n of GL.nodes) s += '<rect class="mini-n" data-id="' + esc(n.id) + '" x="' + fx(n.x - n.w / 2) + '" y="' + fx(n.y - n.h / 2) + '" width="' + fx(n.w) + '" height="' + n.h + '" rx="0"/>';
     m.innerHTML = s + '<rect class="mini-vp" id="minivp"/>';
   }
   var BOX = null;

@@ -294,9 +294,10 @@ fn cpp_head(
     diagnostics_out: Option<&Path>,
 ) -> anyhow::Result<atlas_cpp::Built> {
     let worker = crate::cpp_build::spawn_worker()?;
-    let cache = atlas_cpp::cache::Cache::open(
-        &(a.cache_dir.take()).unwrap_or_else(atlas_cpp::cache::Cache::default_dir),
-    )?;
+    let cache = match a.cache_dir.take() {
+        Some(d) => atlas_cpp::cache::Cache::open(&d)?,
+        None => atlas_cpp::cache::Cache::open_default()?,
+    };
     crate::cpp_snapshot(
         &atlas_cpp::Options {
             dir: a.repo.clone(),

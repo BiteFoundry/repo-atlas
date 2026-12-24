@@ -662,7 +662,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 |---|---|---|
 | atlas-data와 사이드카의 `schema` | `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1` | 이미 있는 필드의 뜻이나 형식을 바꾸거나 필수 필드를 더할 때만. 지금까지 없음 |
 | 묶은 형식(`atlas_model::packed`)의 머리글 | `RATLAS` + 판 4 | 화면(뷰어 엔진)이 읽는 열을 더하거나 바꿀 때만 |
-| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 27, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`, `.r27` 바이너리 배치 `AC27`: 번역 단위의 모든 오류 진단(`DiagRecord`, 19장) + `lz4_flex` + `postcard` 문자열 테이블 + 압축 `StoredIr` + `has_placeholders` 우회) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
+| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 28, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`, `.r28` 바이너리 배치 `AC28`: 번역 단위의 모든 오류 진단(`DiagRecord`, 19장) + 상위 우선순위 헤더 섀도잉 감시 경로(`shadow_paths`) + `lz4_flex` + `postcard` 문자열 테이블 + 압축 `StoredIr` + `has_placeholders` 우회) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
 | 실행 파일 | SemVer `vX.Y.Z`(workspace `Cargo.toml`의 `version`) | 아래 "릴리스" |
 
 **`repo-atlas/1`: 더하기만 함 (additive-optional)**
