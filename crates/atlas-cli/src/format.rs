@@ -2,12 +2,13 @@ use super::{Format, chart, diff};
 use crate::output_guard::{StagedSet, preflight};
 use anyhow::Context;
 use atlas_common::par;
+use atlas_model::binary::{self, BinaryAtlas, ReadSections, Source};
 use atlas_model::validate::{read_validated, validate_atlas};
 use atlas_model::{Atlas, CallGraph, Report, json, validate};
 use atlas_pack as pack;
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -38,6 +39,7 @@ pub(crate) fn read_json(path: &Path) -> anyhow::Result<Value> {
 
 /// Diff needs only the records. Fall back to the value reader for duplicate fields (last
 /// value wins) and to keep syntax errors distinct from schema errors.
+#[cfg(test)]
 pub(crate) fn read_atlas(path: &Path) -> anyhow::Result<Atlas> {
     parse_atlas(path, &read_json_text(path)?)
 }
@@ -59,9 +61,16 @@ pub(crate) fn read_graph_records(path: &Path) -> anyhow::Result<Atlas> {
 }
 
 /// The graph in `path`. A file is decoded while it is read, so its text is never in memory as a
-/// whole. What that refuses, and a pipe, which can be read only once, is read as text first.
-fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
-    if let Some(len) = file_len(path)
+/// whole. What that refuses, and a pipe, which can be read only once, is read as text first. An
+/// `ABIN` file is checked as any other file of records is.
+pub(crate) fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
+    let len = file_len(path);
+    if len.is_some() && binary::is_abin(path) {
+        let atlas = load_validated_result(path, ReadSections::GRAPH, false)?;
+        let atlas = atlas.map_err(|r| data_error(&r).context(path.display().to_string()))?;
+        return Ok(CallGraph::of(&atlas));
+    }
+    if let Some(len) = len
         && let Ok(mut file) = std::fs::File::open(path)
         && let Some(graph) = CallGraph::read(&mut file, len)
     {
@@ -335,15 +344,85 @@ fn passed(report: &Report) -> Result<(), Failure> {
     Err(Failure::Data)
 }
 
+/// The data in `path` when it passes validation, else the report. It has at least `sections`: only
+/// what the cache gives has no more.
+///
+/// With `use_bin_cache`, data that was read and checked before comes from its binary form in the
+/// user's cache, when the file still has the same content; what is read here is kept there. The
+/// cache only saves time, so a failure to write it is no error.
+pub(crate) fn load_validated_result(
+    path: &Path,
+    sections: ReadSections,
+    use_bin_cache: bool,
+) -> anyhow::Result<Result<Atlas, Report>> {
+    let unread = || format!("{} 읽기 실패", path.display());
+    let regular = file_len(path).is_some();
+    if regular && binary::is_abin(path) {
+        let atlas = BinaryAtlas::open(path).and_then(|mut f| f.read_atlas(ReadSections::ALL));
+        let atlas = atlas.with_context(unread)?;
+        let report = validate_atlas(&atlas);
+        return Ok(if report.ok() { Ok(atlas) } else { Err(report) });
+    }
+    let mut file = File::open(path).with_context(unread)?;
+    if regular {
+        let source = |file: &mut File| Source::of(file, env!("CARGO_PKG_VERSION"));
+        let cache = match binary::cache_path(path).filter(|_| use_bin_cache) {
+            Some(kept) => Some((kept, source(&mut file).with_context(unread)?)),
+            None => None,
+        };
+        if let Some((kept, made_from)) = &cache
+            && let Some(atlas) = binary::read_cached(kept, made_from, sections)
+        {
+            return Ok(Ok(atlas));
+        }
+        let len = file.metadata().with_context(unread)?.len();
+        if let Some((mut atlas, report)) = read_validated(&mut file, usize::try_from(len)?) {
+            if !report.ok() {
+                return Ok(Err(report));
+            }
+            // the file may have been written to since its hash was taken
+            if let Some((kept, made_from)) = &cache
+                && source(&mut file).is_ok_and(|now| now == *made_from)
+            {
+                let _ = binary::publish(kept, &mut atlas, made_from);
+            }
+            return Ok(Ok(atlas));
+        }
+        file.rewind().with_context(unread)?;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).with_context(unread)?;
+    let data = parse_json(path, &text)?;
+    drop(text);
+    let report = validate(&data);
+    if !report.ok() {
+        return Ok(Err(report));
+    }
+    Ok(Ok(Atlas::from_value(data).context("데이터 읽기")?))
+}
+
+/// The errors of `report` in one line.
+pub(crate) fn data_error(report: &Report) -> anyhow::Error {
+    let first = report.errors.first();
+    let first = first.map(|e| format!("{}: {}", e.code, e.message));
+    anyhow::anyhow!(
+        "데이터 오류 {}건 ({})",
+        report.errors.len(),
+        first.unwrap_or_default()
+    )
+}
+
 /// The data in `path` when it passes validation; errors go to stderr.
 pub(super) fn read_checked(path: &Path) -> Result<Atlas, Failure> {
-    if let Some((atlas, report)) = read_typed(path) {
+    read_checked_sections(path, ReadSections::ALL)
+}
+
+/// [`read_checked`] for a command that needs only `sections`.
+pub(crate) fn read_checked_sections(path: &Path, sections: ReadSections) -> Result<Atlas, Failure> {
+    load_validated_result(path, sections, true)?.or_else(|report| {
         passed(&report)?;
-        return Ok(atlas);
-    }
-    let data = read_json(path)?;
-    passed(&validate(&data))?;
-    Ok(Atlas::from_value(data).context("데이터 읽기")?)
+        unreachable!("a report without errors comes with the data")
+    })
 }
 
 /// The text report, line for line what the Node validator printed before it was retired.
@@ -681,6 +760,73 @@ fn large_build_output_requires_a_full_match_before_using_typed_validation() {
     assert_eq!(len, serde_json::to_vec(&atlas).unwrap().len());
     assert_eq!(report, validate_atlas(&atlas));
     assert!(check_build_output(text.trim_end(), &atlas).is_none());
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    /// Cold, from the cache, after a replacement of the same size and time, as an `ABIN` file, and
+    /// with errors.
+    #[test]
+    fn data_comes_from_the_cache_only_while_the_file_is_the_same() {
+        let dir = std::env::temp_dir().join(format!("atlas-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.json");
+        let mut atlas =
+            Atlas::from_json(include_str!("../../../fixtures/strata/atlas-data.json")).unwrap();
+        let save = |atlas: &Atlas| write_json_value(File::create(&path).unwrap(), atlas).unwrap();
+        let load = |sections, cache| match load_validated_result(&path, sections, cache).unwrap() {
+            Ok(atlas) => atlas,
+            Err(report) => panic!("{}", data_error(&report)),
+        };
+        save(&atlas);
+        let kept = binary::cache_path(&path).expect("a cache folder");
+        assert!(load(ReadSections::ALL, false) == atlas && !kept.exists());
+        assert!(load(ReadSections::GRAPH, true) == atlas && kept.exists());
+        assert!(load(ReadSections::ALL, true) == atlas);
+        let graph = load(ReadSections::GRAPH, true);
+        assert!(graph.base.functions.iter().all(|f| f.code.is_empty()));
+        assert!(graph.base.edges == atlas.base.edges);
+
+        let modified = path.metadata().unwrap().modified().unwrap();
+        atlas.repo.name = atlas.repo.name.chars().rev().collect();
+        save(&atlas);
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert!(load(ReadSections::ALL, true) == atlas);
+
+        // a given ABIN file is checked whatever it says of itself
+        let source = Source::of(&mut File::open(&path).unwrap(), "x").unwrap();
+        let abin = |atlas: &mut Atlas| {
+            let mut out = Vec::new();
+            binary::write(&mut out, atlas, &source, true).unwrap();
+            std::fs::write(&path, out).unwrap();
+        };
+        abin(&mut atlas);
+        assert!(load(ReadSections::GRAPH, true) == atlas);
+        assert_eq!(
+            read_graph(&path).unwrap().functions.len(),
+            CallGraph::of(&atlas).functions.len()
+        );
+        atlas.base.edges[0].to = "no such function".into();
+        abin(&mut atlas);
+        assert!(
+            load_validated_result(&path, ReadSections::GRAPH, true)
+                .unwrap()
+                .is_err()
+        );
+        assert!(read_graph(&path).is_err());
+        save(&atlas);
+        assert!(
+            load_validated_result(&path, ReadSections::ALL, true)
+                .unwrap()
+                .is_err()
+        );
+        std::fs::remove_file(kept).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

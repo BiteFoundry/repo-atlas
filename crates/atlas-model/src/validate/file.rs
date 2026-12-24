@@ -3,7 +3,7 @@
 
 use super::{Report, beside, validate_atlas};
 use crate::json::{self, read::Reader};
-use crate::schema::{Atlas, Reading};
+use crate::schema::{Atlas, ReadOptions, Reading};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 
 /// How many outer levels the data files have on lines of their own: as `build` writes them, as
@@ -23,7 +23,7 @@ pub fn read_validated<F: Read + Seek + Send>(file: &mut F, len: usize) -> Option
     let atlas: Atlas = {
         let _guard = Reading {
             text_len: len,
-            graph_only: false,
+            options: ReadOptions::default(),
         }
         .enter();
         Reader::new(file).read().ok()?

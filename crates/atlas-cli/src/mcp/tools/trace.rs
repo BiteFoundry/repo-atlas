@@ -27,10 +27,74 @@ pub(super) fn search(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Arg
     Ok(out)
 }
 
+/// The functions of a snapshot by symbol and by name, and those overriding a method by the method's
+/// symbol and name, each list in snapshot order.
+#[derive(Default)]
+pub(crate) struct NameIndex<'a> {
+    by_symbol: FxHashMap<&'a str, Vec<&'a Function>>,
+    by_name: FxHashMap<&'a str, Vec<&'a Function>>,
+    /// a function once per key, with the first of its overrides that has the key
+    overriders_by_base: FxHashMap<&'a str, Vec<(&'a Function, &'a OverrideRef)>>,
+}
+
+fn overrides(f: &Function) -> &[OverrideRef] {
+    let overrides = f.meta.as_ref().and_then(|m| m.overrides.as_deref());
+    overrides.unwrap_or_default()
+}
+
+impl<'a> NameIndex<'a> {
+    fn of(view: &View<'a>) -> Self {
+        let mut index = Self::default();
+        for &f in view.snapshot.functions.values() {
+            if let Some(symbol) = &f.symbol {
+                index.by_symbol.entry(symbol).or_default().push(f);
+            }
+            index.by_name.entry(&f.name).or_default().push(f);
+            for o in overrides(f) {
+                for key in [&o.symbol, &o.name] {
+                    let list = index.overriders_by_base.entry(key).or_default();
+                    if list.last().is_none_or(|(last, _)| !std::ptr::eq(*last, f)) {
+                        list.push((f, o));
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// The functions whose `meta.overrides` has a method with the symbol `base` or, unless
+    /// `symbol_only`, the name `base`; and the first such method.
+    pub(super) fn overriders(
+        &self,
+        base: &str,
+        symbol_only: bool,
+    ) -> (Option<&'a OverrideRef>, Vec<Value>) {
+        let found = self.overriders_by_base.get(base);
+        let (mut method, mut by) = (None, Vec::new());
+        for &(f, o) in found.into_iter().flatten() {
+            if symbol_only && !overrides(f).iter().any(|o| o.symbol == base) {
+                continue;
+            }
+            method.get_or_insert(o);
+            by.push(json!({"id": f.id, "symbol": f.symbol, "name": f.name, "file": f.file, "line": f.line}));
+        }
+        (method, by)
+    }
+}
+
+/// The index in `cell`, made by the first call that needs it.
+pub(super) fn names<'s, 'a>(
+    cell: &'s OnceCell<NameIndex<'a>>,
+    view: &View<'a>,
+) -> &'s NameIndex<'a> {
+    cell.get_or_init(|| NameIndex::of(view))
+}
+
 /// The function `target` names: its id, else the only function with that symbol (USR), else the
 /// only one with that name. None when no function has it; the error lists the functions of one
-/// name.
+/// name. `index` holds the index of `view` once a target is no id.
 pub(crate) fn resolve<'a>(
+    index: &OnceCell<NameIndex<'a>>,
     view: &View<'a>,
     target: &str,
 ) -> Result<Option<(&'a str, &'a Function)>, String> {
@@ -38,26 +102,17 @@ pub(crate) fn resolve<'a>(
     if let Some((&id, &f)) = functions.get_key_value(target) {
         return Ok(Some((id, f)));
     }
-    let having = |is: &dyn Fn(&Function) -> bool| -> Vec<(&'a str, &'a Function)> {
-        (functions
-            .iter()
-            .filter(|(_, f)| is(f))
-            .map(|(&id, &f)| (id, f)))
-        .collect()
-    };
-    let mut found = having(&|f| f.symbol.as_deref() == Some(target));
-    if found.is_empty() {
-        found = having(&|f| f.name == target);
-    }
-    match found.as_slice() {
+    let index = names(index, view);
+    let found = (index.by_symbol.get(target)).or_else(|| index.by_name.get(target));
+    match found.map_or(&[][..], Vec::as_slice) {
         [] => Ok(None),
-        [one] => Ok(Some(*one)),
+        &[f] => Ok(Some((&f.id, f))),
         all => {
             let lines: Vec<String> = all
                 .iter()
-                .map(|(id, f)| {
+                .map(|f| {
                     let signature = signature_of(f);
-                    format!("{id} ({}, {}:{}) {signature}", f.krate, f.file, f.line)
+                    format!("{} ({}, {}:{}) {signature}", f.id, f.krate, f.file, f.line)
                 })
                 .collect();
             Err(format!(
@@ -166,7 +221,8 @@ fn single<'a>(
     command: Option<&str>,
     l: &Listing<'_>,
 ) -> Out {
-    let Some((id, f)) = resolve(view, target).map_err(ToolCallResult::ToolError)? else {
+    let Some((id, f)) = resolve(&r.s.names, view, target).map_err(ToolCallResult::ToolError)?
+    else {
         return Ok(not_found(r.s, r.atlas, target));
     };
     let mut t = r.function(f);
@@ -223,7 +279,7 @@ fn listed(
 fn batch<'a>(r: &Render<'_, 'a>, view: &View<'a>, targets: &[&str], l: &Listing<'_>) -> Out {
     let (mut found, mut missing): (Vec<(&'a str, &'a Function)>, Vec<&str>) = Default::default();
     for &t in targets {
-        match resolve(view, t).map_err(ToolCallResult::ToolError)? {
+        match resolve(&r.s.names, view, t).map_err(ToolCallResult::ToolError)? {
             None => missing.push(t),
             Some(hit) if !found.iter().any(|(id, _)| *id == hit.0) => found.push(hit),
             Some(_) => {}
@@ -367,7 +423,7 @@ pub(super) fn path_tool<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, arg
     let r = Render::new(s, atlas, flag(args, "compact")?);
     let mut found = Vec::with_capacity(2);
     for (end, target) in ends {
-        let Some(hit) = resolve(view, target).map_err(ToolCallResult::ToolError)? else {
+        let Some(hit) = resolve(&s.names, view, target).map_err(ToolCallResult::ToolError)? else {
             let mut out = not_found(s, atlas, target);
             out["missingEnd"] = json!(end);
             return Ok(out);
@@ -428,29 +484,13 @@ fn conditions(view: &View<'_>, edges: &[&Edge]) -> Vec<Value> {
     out
 }
 
-/// The functions whose `meta.overrides` has a method `is` passes, and the first such method.
-pub(super) fn overriders<'a>(
-    view: &View<'a>,
-    is: impl Fn(&OverrideRef) -> bool,
-) -> (Option<&'a OverrideRef>, Vec<Value>) {
-    let (mut method, mut by) = (None, Vec::new());
-    for &f in view.snapshot.functions.values() {
-        let overrides = f.meta.as_ref().and_then(|m| m.overrides.as_deref());
-        if let Some(o) = overrides.unwrap_or_default().iter().find(|o| is(o)) {
-            method.get_or_insert(o);
-            by.push(json!({"id": f.id, "symbol": f.symbol, "name": f.name, "file": f.file, "line": f.line}));
-        }
-    }
-    (method, by)
-}
-
-pub(super) fn symbol(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+pub(super) fn symbol<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, args: &Args) -> Out {
     let target = required(args, "target")?;
     let mut out = head(s, atlas);
     out["found"] = json!(true);
-    let Some((_, f)) = resolve(view, target).map_err(ToolCallResult::ToolError)? else {
+    let Some((_, f)) = resolve(&s.names, view, target).map_err(ToolCallResult::ToolError)? else {
         // a pure virtual or declared-only method has no record, only the overrides naming it
-        let (Some(o), by) = overriders(view, |o| o.symbol == target || o.name == target) else {
+        let (Some(o), by) = names(&s.names, view).overriders(target, false) else {
             return Ok(not_found(s, atlas, target));
         };
         out["declaredOnly"] = json!(true);
@@ -474,8 +514,82 @@ pub(super) fn symbol(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Arg
         record["freshness"] = json!(fresh);
     }
     out["function"] = record;
-    out["overriddenBy"] =
-        Value::Array(overriders(view, |o| Some(&o.symbol) == f.symbol.as_ref()).1);
+    let by = (f.symbol.as_ref()).map(|base| names(&s.names, view).overriders(base, true).1);
+    out["overriddenBy"] = Value::Array(by.unwrap_or_default());
     out["outboundCompleteness"] = json!(completeness(f));
     Ok(out)
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use atlas_model::schema::SymbolMeta;
+
+    /// The index finds what going through all functions does, in the same order.
+    #[test]
+    fn the_index_answers_as_a_scan_does() {
+        let text = include_str!("../../../../../fixtures/extract-svc/atlas-data.json");
+        let mut atlas = Atlas::from_json(text).unwrap();
+        // names, symbols and overridden methods repeat, and some symbols are names elsewhere
+        let method = |i: usize| OverrideRef {
+            symbol: format!("s{}", i % 4),
+            name: format!("s{}", i % 3),
+        };
+        for (i, f) in atlas.base.functions.iter_mut().enumerate() {
+            f.name = format!("n{}", i % 5);
+            f.symbol = (i % 2 == 0).then(|| format!("s{}", i % 6));
+            f.meta = Some(SymbolMeta {
+                access: None,
+                qualifiers: None,
+                decl_site: None,
+                overrides: (i % 3 > 0).then(|| vec![method(i), method(i / 2)]),
+            });
+        }
+        let engine = atlas_engine::Engine::new(&atlas).unwrap();
+        let view = engine.view(engine.history().len() - 1);
+        let functions = || view.snapshot.functions.values().copied();
+        let ids = |by: &[Value]| -> Vec<String> {
+            by.iter()
+                .map(|v| v["id"].as_str().unwrap().into())
+                .collect()
+        };
+        let cell = OnceCell::new();
+        assert!(functions().count() > 6);
+        for key in (0..7).flat_map(|i| [format!("s{i}"), format!("n{i}")]) {
+            for symbol_only in [false, true] {
+                let is = |o: &&OverrideRef| o.symbol == key || (!symbol_only && o.name == key);
+                let want: Vec<_> = functions()
+                    .filter_map(|f| Some((f.id.clone(), overrides(f).iter().find(is)?)))
+                    .collect();
+                let (method, by) = names(&cell, &view).overriders(&key, symbol_only);
+                assert_eq!(
+                    ids(&by),
+                    want.iter().map(|w| w.0.clone()).collect::<Vec<_>>()
+                );
+                if !symbol_only {
+                    assert_eq!(method, want.first().map(|w| w.1), "{key}");
+                }
+            }
+            let mut want: Vec<_> = functions()
+                .filter(|f| f.symbol.as_ref() == Some(&key))
+                .collect();
+            if want.is_empty() {
+                want = functions().filter(|f| f.name == key).collect();
+            }
+            match resolve(&cell, &view, &key) {
+                Ok(found) => assert_eq!(found.map(|(_, f)| f), want.first().copied()),
+                Err(e) => {
+                    let lines: Vec<&str> = e.lines().skip(1).collect();
+                    assert!(want.len() > 1 && lines.len() == want.len(), "{e}");
+                    let in_order = |(l, f): (&&str, &&Function)| l.starts_with(&f.id);
+                    assert!(lines.iter().zip(&want).all(in_order), "{e}");
+                }
+            }
+        }
+        let first = functions().next().unwrap();
+        assert_eq!(
+            resolve(&cell, &view, &first.id),
+            Ok(Some((&*first.id, first)))
+        );
+    }
 }
