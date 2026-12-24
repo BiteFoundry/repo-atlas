@@ -111,7 +111,7 @@ fn analysis_tools(count: &Value) -> [Value; 5] {
         }),
         json!({
             "name": "atlas_tests_for",
-            "description": "The tests that reach one function: statically, from the tests' entry functions over the call graph, and from a coverage sidecar when one is loaded (hasCoverageSidecar). Each test has its source (static, coverage, static+coverage, or file_map: it only shares a file, which proves no execution); zeroTestsReason says why there are none; counts has total, static and coverage; tests are paged by offset/limit. A pure virtual or declared-only method expands to its overriders, as in atlas_impact. target as in atlas_trace.",
+            "description": "The tests that reach one function: statically, from the tests' entry functions over the call graph, and from a coverage sidecar when one is loaded (hasCoverageSidecar). Each test has its source (static, coverage, static+coverage, or file_map: the sidecar only maps the test to the function's file, a shared-file association without evidence that the test ran the function); zeroTestsReason says why there are none; counts has total, static and coverage, and fileMap when total includes file_map tests; tests are paged by offset/limit. A pure virtual or declared-only method expands to its overriders, as in atlas_impact. target as in atlas_trace.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"target": {"type": "string"}, "offset": count, "limit": limit},

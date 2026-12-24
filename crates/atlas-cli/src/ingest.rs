@@ -113,6 +113,18 @@ fn coverage_inputs(args: &IngestCoverageArgs) -> Result<Vec<(Option<&str>, PathB
     Ok(inputs)
 }
 
+/// An error when `out` is one of the files read, however it is spelled.
+fn keep_inputs<'p>(
+    out: &Path,
+    mut inputs: impl Iterator<Item = &'p PathBuf>,
+) -> anyhow::Result<()> {
+    if let Some(input) = inputs.find(|input| same_file(out, input)) {
+        let (out, input) = (out.display(), input.display());
+        return Err(anyhow!("--out {out}이 입력 {input}과 같음"));
+    }
+    Ok(())
+}
+
 fn is_lcov_file(path: &Path) -> bool {
     path.extension().is_some_and(|x| x == "info" || x == "lcov")
 }
@@ -130,15 +142,20 @@ struct CovRecords {
     files: Vec<String>,
 }
 
+/// The files that the functions of an `llvm-cov export` among `functions` are in.
+fn llvm_files(functions: &[CovFunction]) -> impl Iterator<Item = String> {
+    let files = |f: &CovFunction| match f {
+        CovFunction::Llvm { filenames, .. } => filenames.clone(),
+        _ => Vec::new(),
+    };
+    functions.iter().flat_map(files)
+}
+
 impl From<LlvmExport> for CovRecords {
     fn from(export: LlvmExport) -> Self {
         let functions = export.functions.unwrap_or_default();
-        let mut observed: Vec<_> = export.files.into_iter().map(|f| f.filename).collect();
-        for f in &functions {
-            if let CovFunction::Llvm { filenames, .. } = f {
-                observed.extend(filenames.iter().cloned());
-            }
-        }
+        let files = export.files.into_iter().map(|f| f.filename);
+        let observed = files.chain(llvm_files(&functions)).collect();
         Self {
             functions: functions.into_iter().map(CovFunction::locator).collect(),
             observed,
@@ -149,13 +166,13 @@ impl From<LlvmExport> for CovRecords {
 
 impl From<GenericCovDoc> for CovRecords {
     fn from(doc: GenericCovDoc) -> Self {
-        let functions = doc.functions.into_iter().flatten();
+        let functions = doc.functions.unwrap_or_default();
         Self {
             id: doc.id,
             name: doc.name,
             kind: doc.kind,
-            functions: functions.map(CovFunction::locator).collect(),
-            observed: Vec::new(),
+            observed: llvm_files(&functions).collect(),
+            functions: functions.into_iter().map(CovFunction::locator).collect(),
             files: doc.files.unwrap_or_default(),
         }
     }
@@ -300,6 +317,8 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
         f => return Err(anyhow!("--format {f}: auto, json, llvm-cov, lcov 중 하나").into()),
     };
     let inputs = coverage_inputs(&args)?;
+    let read = std::iter::once(&args.atlas).chain(inputs.iter().map(|(_, path)| path));
+    keep_inputs(&args.out, read)?;
     let ix = AtlasIndex::build(&atlas);
     let strip = &args.strip_prefix;
     let atlas_file = |raw: &str| ix.atlas_files.get(&norm_path(raw, strip));
@@ -307,6 +326,8 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
     let mut tests: BTreeMap<String, (CoverageTestEntry, BTreeSet<&str>)> = BTreeMap::new();
     let (mut observed, mut unmapped) = (BTreeSet::<&String>::new(), BTreeSet::<&String>::new());
     let mut zero_candidates: BTreeSet<&str> = BTreeSet::new();
+    // the functions of one file each
+    let mut alone: HashMap<String, AtlasIndex> = HashMap::new();
     for (cli_id, path) in inputs {
         let (source, list) = coverage_records(&path, forced, &ix, strip)?;
         sources.insert(source);
@@ -324,7 +345,17 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
                 test.mapped_files.push(file.clone());
             }
             for at in t.functions {
-                let fns = ix.find(&at, strip);
+                // lcov says which file a function is in: one of its name elsewhere is another
+                let file = at.file.as_deref().map(|raw| norm_path(raw, strip));
+                let known = file.filter(|f| source == "lcov" && ix.by_file.contains_key(f));
+                let fns = match known {
+                    Some(file) => {
+                        let of = |file: &String| AtlasIndex::of(ix.by_file[file].iter().copied());
+                        let ix = alone.entry(file).or_insert_with_key(of);
+                        ix.find(&at, strip)
+                    }
+                    None => ix.find(&at, strip),
+                };
                 let hit = match fns[..] {
                     [f] => Some(f),
                     _ => None,
@@ -605,11 +636,7 @@ fn need_stacks(path: &Path, roots: &BTreeSet<&str>) -> anyhow::Result<()> {
 /// Each input contributes one workload, regardless of its sample or allocation count.
 pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Failure> {
     // `--merge` may be written in place, but not when it is an input too.
-    let mut inputs = std::iter::once(&args.atlas).chain(&args.inputs);
-    if let Some(input) = inputs.find(|input| same_file(&args.out, input)) {
-        let (out, input) = (args.out.display(), input.display());
-        return Err(anyhow!("--out {out}이 입력 {input}과 같음").into());
-    }
+    keep_inputs(&args.out, std::iter::once(&args.atlas).chain(&args.inputs))?;
     let atlas = crate::read_checked_sections(&args.atlas, ReadSections::GRAPH)?;
     let ix = AtlasIndex::build(&atlas);
     let strip = &args.strip_prefix;
@@ -675,7 +702,6 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
         }
     }
     let n = args.inputs.len() as f64;
-    let normalized = !sources.contains("perf") && !sources.contains("json");
     let source = sources.into_iter().collect::<Vec<_>>().join("+");
     let (functions, stats) = if source == "dhat" {
         for m in sums.memory.values_mut() {
@@ -714,10 +740,16 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
             m.external_self_pct = m.external_self_pct.map(|p| p / n).filter(|p| *p > 0.0);
             m.total_pct = m.total_pct.map(|p| p / n);
         }
-        // the percentages of `perf` and `json` are what the input says
-        if normalized {
-            trim_overshoot(sums.profile.values_mut().map(cpu_parts));
+        // `perf` and `json` round each percentage on their own, or have more than one whole
+        let parts = |m: &ProfileMetric| m.self_pct + m.external_self_pct.unwrap_or(0.0);
+        let whole: f64 = sums.profile.values().map(parts).sum();
+        if whole > 100.0 + 1e-6 {
+            for m in sums.profile.values_mut() {
+                m.self_pct *= 100.0 / whole;
+                m.external_self_pct = m.external_self_pct.map(|p| p * (100.0 / whole));
+            }
         }
+        trim_overshoot(sums.profile.values_mut().map(cpu_parts));
         sidecar.profile = sums.profile;
         sidecar.profile_source = Some(source.clone());
         sidecar.profile_stats = sums.profile_stats;
@@ -819,7 +851,7 @@ enum CovFunction {
         name: String,
         count: u64,
         /// `[line, col, end line, end col, count, file, expanded file, kind]`
-        regions: Vec<Vec<u64>>,
+        regions: Option<Vec<Vec<u64>>>,
         filenames: Vec<String>,
     },
     At(Locator),
@@ -841,9 +873,7 @@ impl CovFunction {
                 filenames,
             } => Locator {
                 file: filenames.into_iter().next(),
-                line: regions
-                    .first()
-                    .and_then(|r| u32::try_from(*r.first()?).ok()),
+                line: regions.and_then(|r| u32::try_from(*r.first()?.first()?).ok()),
                 function: Some(name),
                 count: Some(count),
                 ..Locator::default()
@@ -1699,8 +1729,12 @@ struct AtlasIndex<'a> {
 
 impl<'a> AtlasIndex<'a> {
     fn build(atlas: &'a Atlas) -> Self {
+        Self::of(atlas.base.functions.iter())
+    }
+
+    fn of(functions: impl Iterator<Item = &'a Function>) -> Self {
         let mut ix = Self::default();
-        for f in &atlas.base.functions {
+        for f in functions {
             ix.by_id.insert(&f.id, f);
             if let Some(symbol) = &f.symbol {
                 ix.by_symbol.entry(symbol).or_default().push(f);

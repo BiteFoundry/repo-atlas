@@ -103,6 +103,10 @@ struct PchBuildReq {
     dir: PathBuf,
 }
 
+/// The start of a first frame that asks a worker process which units find no builtin headers
+/// ([`resource_needs`]), as [`PCH_BUILD_MAGIC`] does for a PCH: `(Vec<Unit>, force_cpp)` follows.
+const RESOURCE_MAGIC: &[u8; 7] = b"\xff\xff\xff\xffRES";
+
 /// A PCH compiled: its `-resource-dir` and its inputs.
 #[derive(Serialize, Deserialize)]
 struct PchBuildResp {
@@ -132,7 +136,8 @@ pub(super) fn worker_meta(mut output: impl Read) -> Option<u64> {
 /// Writes [`READY_MAGIC`] when it has loaded libclang, then a reply for each unit as soon as it is
 /// parsed, `[u8 1][u32][ReplyHead][u32][Tu]`: the [`Tu`] without `includes`, as [`encode`] writes it. Where peak memory is known (Linux), ends with `[u8 2][u32][WorkerMeta]` (B4).
 /// A first frame of [`PCH_BUILD_MAGIC`] and a [`PchBuildReq`] asks for one PCH instead: the
-/// answer is one frame, `Result<PchBuildResp, String>`, and the process ends.
+/// answer is one frame, `Result<PchBuildResp, String>`, and the process ends. One of
+/// [`RESOURCE_MAGIC`] asks for a byte per unit.
 pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::Result<()> {
     let mut frame = Vec::new();
     if !read_frame(&mut input, &mut frame)? {
@@ -140,6 +145,9 @@ pub fn worker_lines(mut input: impl BufRead, mut output: impl Write) -> anyhow::
     }
     if let Some(req) = frame.strip_prefix(PCH_BUILD_MAGIC) {
         return answer_pch_build(req, output);
+    }
+    if let Some(req) = frame.strip_prefix(RESOURCE_MAGIC) {
+        return answer_resource_needs(req, output);
     }
     let _guard = lock();
     let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
@@ -247,6 +255,78 @@ pub(crate) fn run_pch_build(
         (_, Ok(status)) => Err(format!("PCH 프로세스 실패 ({status})")),
         (_, Err(e)) => Err(format!("PCH 프로세스: {e}")),
     }
+}
+
+/// Writes for each unit `req` has whether it finds no builtin headers, as soon as it is known.
+fn answer_resource_needs(req: &[u8], mut output: impl Write) -> anyhow::Result<()> {
+    let (units, force_cpp): (Vec<Unit>, bool) = postcard::from_bytes(req).context("작업 형식")?;
+    let _guard = lock();
+    let clang = clang::Clang::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    for unit in &units {
+        let needs = parse::needs_resource_dir(&clang, unit, force_cpp);
+        output.write_all(&[u8::from(needs)]).context("결과 쓰기")?;
+        output.flush().context("결과 쓰기")?;
+    }
+    Ok(())
+}
+
+/// [`parse::probe_needs_resource_dir`] of each unit, in processes `worker` starts (none: here), up to
+/// `jobs` at once. None for a unit whose process ended before it answered: libclang crashed on it.
+pub(crate) fn resource_needs(
+    worker: Option<&WorkerCommand>,
+    jobs: usize,
+    units: &[Unit],
+    force_cpp: bool,
+) -> Vec<Option<bool>> {
+    let Some(start) = worker else {
+        let needs = |u| Some(parse::probe_needs_resource_dir(u, force_cpp));
+        return units.iter().map(needs).collect();
+    };
+    let parts: Vec<&[Unit]> = units
+        .chunks(units.len().div_ceil(jobs.max(1)).max(1))
+        .collect();
+    let answers = atlas_common::par::map(
+        parts.len(),
+        |i| parts[i].len(),
+        |i| {
+            let mut out = Vec::new();
+            while out.len() < parts[i].len() {
+                let left = &parts[i][out.len()..];
+                let answered = ask_resource_needs(start, left, force_cpp).unwrap_or_default();
+                let crashed = answered.len() < left.len();
+                out.extend(answered.into_iter().map(|b| Some(b != 0)));
+                // the units after the one it crashed on go to another process
+                out.extend(crashed.then_some(None));
+            }
+            out
+        },
+    );
+    answers.into_iter().flatten().collect()
+}
+
+/// The answers of one process for `units`, as many as it gave.
+fn ask_resource_needs(
+    start: &WorkerCommand,
+    units: &[Unit],
+    force_cpp: bool,
+) -> anyhow::Result<Vec<u8>> {
+    let mut child = start()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let req = postcard::to_extend(&(units, force_cpp), RESOURCE_MAGIC.to_vec())?;
+    // one that ended before it read all of it has no answer to give
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = write_frame(&mut stdin, &req).and_then(|()| Ok(stdin.flush()?));
+    }
+    let mut answers = Vec::new();
+    let read = (child.stdout.take().context("stdout")?)
+        .take(units.len() as u64)
+        .read_to_end(&mut answers);
+    child.wait()?;
+    read?;
+    Ok(answers)
 }
 
 /// The next frame of a worker process's input, `[u32 len][len bytes]`, into `frame`: false at
@@ -2540,6 +2620,29 @@ pub(crate) mod tests {
             c.args(&args).env_remove("ATLAS_CPP_PROFILE");
             c
         }
+    }
+
+    /// A process that ends early costs the answer of the unit it was at, not of those after it.
+    #[test]
+    fn a_unit_libclang_crashes_on_leaves_the_probes_of_the_others() {
+        let dir = std::env::temp_dir();
+        let unit = |arg: &str| Unit {
+            file: dir.join("a.c"),
+            dir: dir.clone(),
+            args: vec!["cc".into(), arg.into()],
+            outputs: Vec::new(),
+        };
+        // the builtin headers are not found, whether this libclang has its own or not
+        let units = ["-nostdinc", "-nostdinc", "-nostdinc"].map(unit);
+        for jobs in [1, 2, 8] {
+            let needs = resource_needs(Some(&worker), jobs, &units, false);
+            assert_eq!(needs, [Some(true); 3], "{jobs}");
+        }
+        assert_eq!(resource_needs(None, 1, &units, false), [Some(true); 3]);
+        assert_eq!(resource_needs(Some(&worker), 1, &[], false), []);
+        let one = |answer: &[u8]| resource_needs(Some(&answering(answer, 9)), 1, &units, false);
+        assert_eq!(one(&[]), [None; 3]);
+        assert_eq!(one(&[1]), [Some(true), None, Some(true)]);
     }
 
     /// A PCH compiled in a process: its answer when the process ends well, else why not, and the

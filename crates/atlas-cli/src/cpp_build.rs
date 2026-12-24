@@ -2,7 +2,7 @@ use super::{BuildArgs, build, chart, format::*, load_config, merge, run_build};
 use crate::output_guard::{StagedSet, check_cdb};
 use anyhow::Context;
 use atlas_common::par;
-use atlas_cpp::progress::{ProgressSink, Span};
+use atlas_cpp::progress::Span;
 use atlas_model::validate::validate_atlas_skip_body_hashes;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -233,7 +233,7 @@ fn history_range(
 /// `build` of a C/C++ repository (docs/PLAN-cpp.md, BUILD-GUIDE 2.8).
 pub(super) fn build_cpp(
     dir: &Path,
-    mut args: BuildArgs,
+    args: BuildArgs,
     shard: Option<(usize, usize)>,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
@@ -254,20 +254,14 @@ pub(super) fn build_cpp(
             args.progress_jsonl.as_deref(),
         ],
     )?;
-    let (progress, overwrite) = (args.progress_jsonl.take(), args.overwrite);
-    if args.estimate {
-        return run_build::with_progress(progress.as_deref(), overwrite, "cpp", |progress| {
-            let span = Span::start(progress, "estimate");
-            run_estimate(dir, args, &config, stdout)?;
-            span.end();
-            Ok(())
-        });
-    }
-    // it may build in another process and not return: the progress file is the builder's to open
+    // it may build in another process and not return: the progress file is the builder's to open.
+    // It returns when there is no libclang at all, which --estimate does without
     rerun_with_found_libclang()?;
-    run_build::with_progress(progress.as_deref(), overwrite, "cpp", |progress| {
-        build_checked(dir, args, &config, shard, progress, stdout)
-    })
+    if args.estimate {
+        run_estimate(dir, args, &config, stdout)
+    } else {
+        build_checked(dir, args, &config, shard, stdout)
+    }
 }
 
 fn build_checked(
@@ -275,7 +269,6 @@ fn build_checked(
     mut args: BuildArgs,
     config: &atlas_common::config::Config,
     shard: Option<(usize, usize)>,
-    progress: Option<&ProgressSink>,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let name = match args.name.take() {
@@ -316,7 +309,7 @@ fn build_checked(
             None => atlas_cpp::cache::Cache::open_default()?,
         })
     };
-    index_cpp(options, args, cache.as_ref(), shard, progress, stdout)
+    index_cpp(options, args, cache.as_ref(), shard, stdout)
 }
 
 fn run_estimate(
@@ -373,15 +366,21 @@ fn run_estimate(
         cost_profile_out,
         ..cpp_extra(args.cpp, cache.as_ref(), None)
     };
-    let est = atlas_cpp::estimate_cpp(&options, &extra)?;
-    if let Some(path) = args.report.as_deref() {
-        write_json(path, &est, false, &mut staged)?;
-    }
-    staged.commit()?;
-    stdout
-        .write_all(est.text().as_bytes())
-        .context("출력 실패")?;
-    Ok(())
+    atlas_cpp::check_options(&options, &extra)?;
+    let progress = args.progress_jsonl.as_deref();
+    run_build::with_progress(progress, args.overwrite, "cpp", |progress| {
+        let span = Span::start(progress, "estimate");
+        let est = atlas_cpp::estimate_cpp(&options, &extra)?;
+        if let Some(path) = args.report.as_deref() {
+            write_json(path, &est, false, &mut staged)?;
+        }
+        staged.commit()?;
+        stdout
+            .write_all(est.text().as_bytes())
+            .context("출력 실패")?;
+        span.end();
+        Ok(())
+    })
 }
 
 fn index_cpp(
@@ -389,10 +388,20 @@ fn index_cpp(
     args: BuildArgs,
     cache: Option<&atlas_cpp::cache::Cache>,
     shard: Option<(usize, usize)>,
-    progress: Option<&ProgressSink>,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let out = args.output().to_owned();
+    let shard_by = match args.shard_by.as_deref() {
+        None | Some("mod") => atlas_cpp::ShardBy::Mod,
+        Some("group") => atlas_cpp::ShardBy::Group,
+        Some("cost") => atlas_cpp::ShardBy::Cost,
+        Some("block") => atlas_cpp::ShardBy::Block,
+        Some(other) => {
+            return Err(Failure::Other(anyhow::anyhow!(
+                "알 수 없는 --shard-by 값: {other} (mod, group, cost, block 중 하나)"
+            )));
+        }
+    };
     let append = args.append;
     let use_bin_cache = !args.no_bin_cache;
     let bin_cache = args.bin_cache;
@@ -409,97 +418,85 @@ fn index_cpp(
     let shard_gather_out = (args.shard_gather_out.as_deref())
         .map(|dest| staged.reserve(dest))
         .transpose()?;
-    let (built, summary) = match range {
-        None => {
-            let shard_by = match args.shard_by.as_deref() {
-                None | Some("mod") => atlas_cpp::ShardBy::Mod,
-                Some("group") => atlas_cpp::ShardBy::Group,
-                Some("cost") => atlas_cpp::ShardBy::Cost,
-                Some("block") => atlas_cpp::ShardBy::Block,
-                Some(other) => {
-                    return Err(Failure::Other(anyhow::anyhow!(
-                        "알 수 없는 --shard-by 값: {other} (mod, group, cost, block 중 하나)"
-                    )));
-                }
-            };
-            let extra = atlas_cpp::Extra {
-                collect_coverage: report.is_some(),
-                diagnostics_out: diagnostics.as_deref(),
-                shard_by,
-                pch_warm: args.pch_warm,
-                no_code: args.no_code,
-                cost_profiles: args.cost_profile,
-                cost_profile_out,
-                shard_queue: args.shard_queue,
-                reclaim_claims: args.reclaim_claims,
-                shard_gather_out,
-                merge_shards: args.merge_shards,
-                progress,
-                ..cpp_extra(args.cpp, cache, shard)
-            };
-            if let (Some(_), Some(cache)) = (extra.shard_queue.as_deref(), cache) {
-                return build_shard(
-                    &options,
-                    &extra,
-                    "shard-queue",
-                    cache,
-                    (report, staged),
-                    stdout,
-                );
-            }
-            if let (Some((k, n)), Some(cache)) = (shard, cache) {
-                let what = format!("shard {k}/{n}");
-                return build_shard(&options, &extra, &what, cache, (report, staged), stdout);
-            }
-            if let (true, Some(cache)) = (extra.pch_warm, cache) {
-                let out = (report, staged);
-                return build_shard(&options, &extra, "pch-warm", cache, out, stdout);
-            }
-            let b = cpp_snapshot(&options, &extra)?;
-            let t = atlas_cpp::text(&b);
-            (b, t)
-        }
-        Some(range) => {
-            let history = atlas_cpp::history::HistoryOptions {
-                options,
-                range,
-                cache,
-            };
-            let outcome = atlas_cpp::history::build_history_owned_with_progress(history, progress)?;
-            match outcome {
-                atlas_cpp::history::Outcome::Built(h) => {
-                    let t = atlas_cpp::history::text(&h);
-                    (h.built, t)
-                }
-                atlas_cpp::history::Outcome::UpToDate { last } => {
-                    return run_build::up_to_date(
-                        append,
-                        args.to.as_deref(),
-                        last,
-                        statechart,
-                        report,
-                        use_bin_cache,
-                        bin_cache,
-                        &out,
-                        stdout,
-                    );
-                }
-            }
-        }
+    let extra = atlas_cpp::Extra {
+        collect_coverage: report.is_some(),
+        diagnostics_out: diagnostics.as_deref(),
+        shard_by,
+        pch_warm: args.pch_warm,
+        no_code: args.no_code,
+        cost_profiles: args.cost_profile,
+        cost_profile_out,
+        shard_queue: args.shard_queue,
+        reclaim_claims: args.reclaim_claims,
+        shard_gather_out,
+        merge_shards: args.merge_shards,
+        ..cpp_extra(args.cpp, cache, shard)
     };
-    let span = Span::start(progress, "write");
-    write_cpp(
-        built,
-        summary,
-        statechart,
-        args.no_code,
-        bin_cache,
-        (report, staged),
-        &out,
-        stdout,
-    )?;
-    span.end();
-    Ok(())
+    atlas_cpp::check_options(&options, &extra)?;
+    if let Some(range) = &range {
+        atlas_cpp::history::check_range(&options.dir, range)?;
+    }
+    let progress = args.progress_jsonl.as_deref();
+    run_build::with_progress(progress, args.overwrite, "cpp", |progress| {
+        let extra = atlas_cpp::Extra { progress, ..extra };
+        let (built, summary) = match range {
+            None => {
+                let only_cache = match (shard, &extra.shard_queue) {
+                    (_, Some(_)) => Some("shard-queue".into()),
+                    (Some((k, n)), None) => Some(format!("shard {k}/{n}")),
+                    (None, None) => extra.pch_warm.then(|| "pch-warm".into()),
+                };
+                if let (Some(what), Some(cache)) = (only_cache, cache) {
+                    let out = (report, staged);
+                    return build_shard(&options, &extra, &what, cache, out, stdout);
+                }
+                let b = cpp_snapshot(&options, &extra)?;
+                let t = atlas_cpp::text(&b);
+                (b, t)
+            }
+            Some(range) => {
+                let history = atlas_cpp::history::HistoryOptions {
+                    options,
+                    range,
+                    cache,
+                };
+                let outcome =
+                    atlas_cpp::history::build_history_owned_with_progress(history, progress)?;
+                match outcome {
+                    atlas_cpp::history::Outcome::Built(h) => {
+                        let t = atlas_cpp::history::text(&h);
+                        (h.built, t)
+                    }
+                    atlas_cpp::history::Outcome::UpToDate { last } => {
+                        return run_build::up_to_date(
+                            append,
+                            args.to.as_deref(),
+                            last,
+                            statechart,
+                            report,
+                            use_bin_cache,
+                            bin_cache,
+                            &out,
+                            stdout,
+                        );
+                    }
+                }
+            }
+        };
+        let span = Span::start(progress, "write");
+        write_cpp(
+            built,
+            summary,
+            statechart,
+            args.no_code,
+            bin_cache,
+            (report, staged),
+            &out,
+            stdout,
+        )?;
+        span.end();
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

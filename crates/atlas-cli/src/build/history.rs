@@ -213,13 +213,8 @@ fn summed(times: Vec<(&'static str, f64)>) -> Vec<(&'static str, f64)> {
     out
 }
 
-pub(super) fn build_range(
-    o: &Options,
-    config: &Config,
-    features: Features,
-    range: &str,
-) -> anyhow::Result<Outcome> {
-    let mut times = Vec::new();
+/// The commits of the range `A..B`, A first.
+pub(super) fn range_commits(o: &Options, range: &str) -> anyhow::Result<Vec<String>> {
     if o.scip.is_some() {
         bail!("--scip은 스냅샷 하나에만 쓸 수 있음. 히스토리는 커밋마다 다시 색인함");
     }
@@ -230,7 +225,17 @@ pub(super) fn build_range(
     let list = first_parent(&o.dir, &base, to)?;
     let mut shas = vec![base];
     shas.extend(list);
-    let (mut list, report, rust_analyzer) = walk(o, config, None, &shas, &mut times)?;
+    Ok(shas)
+}
+
+pub(super) fn build_range(
+    o: &Options,
+    config: &Config,
+    features: Features,
+    shas: &[String],
+) -> anyhow::Result<Outcome> {
+    let mut times = Vec::new();
+    let (mut list, report, rust_analyzer) = walk(o, config, None, shas, &mut times)?;
     let rest = list.split_off(1);
     let first = list.pop().expect("base snapshot");
     let mut atlas = history::assemble(first.atlas, steps(rest));
@@ -245,41 +250,75 @@ pub(super) fn build_range(
     })))
 }
 
+/// The data of `--append` and what it lacks.
+pub(super) enum Append {
+    UpToDate {
+        last: String,
+    },
+    Extend {
+        data: Box<Atlas>,
+        /// the full id of the data's last commit
+        last: String,
+        /// the first-parent commits after it
+        shas: Vec<String>,
+        /// what reading the data took
+        seconds: f64,
+    },
+}
+
+impl Append {
+    pub(super) fn read(o: &Options, config: &Config, path: &Path) -> anyhow::Result<Self> {
+        let t = Instant::now();
+        let (value, data) = read_existing(path)?;
+        // every snapshot of one data is indexed the same way
+        let stored = Features::from_settings(data.index.as_ref());
+        let now = Features::of(config);
+        if stored != now {
+            bail!(
+                "{}: 기존 데이터는 {}로 색인했고 이번 설정은 {}. 같은 feature 옵션(또는 atlas.toml의 [index])으로 이어 붙이거나 --commits로 처음부터 다시 만들 것",
+                path.display(),
+                stored.args(),
+                now.args()
+            );
+        }
+        let Some(last) = data.commits().last().map(|c| c.sha.clone()) else {
+            bail!(
+                "{}에 커밋 히스토리가 없어 이어 붙일 곳을 모름. 처음 한 번은 --commits A..B 또는 --last N으로 만들 것",
+                path.display()
+            );
+        };
+        let end_rev = o.to.as_deref().unwrap_or("HEAD");
+        let last_full = rev_parse(&o.dir, &last)
+            .with_context(|| format!("기존 데이터의 마지막 커밋 {last}을 저장소에서 찾지 못함"))?;
+        let end = rev_parse(&o.dir, end_rev)?;
+        if last_full == end {
+            return Ok(Self::UpToDate { last });
+        }
+        let shas = append_commits(&o.dir, &last, &last_full, end_rev, &end)?;
+        validate_existing(path, &value)?;
+        Ok(Self::Extend {
+            data: Box::new(data),
+            last: last_full,
+            shas,
+            seconds: t.elapsed().as_secs_f64(),
+        })
+    }
+}
+
 /// `--append`: the existing data plus the first-parent commits after its last commit, up to
 /// `--to` (HEAD). The same data as building the whole range with `--commits`.
-pub(super) fn append(o: &Options, config: &Config, path: &Path) -> anyhow::Result<Outcome> {
-    let mut times = Vec::new();
-    let t = Instant::now();
-    let (value, data) = read_existing(path)?;
-    // every snapshot of one data is indexed the same way
-    let stored = Features::from_settings(data.index.as_ref());
-    let now = Features::of(config);
-    if stored != now {
-        bail!(
-            "{}: 기존 데이터는 {}로 색인했고 이번 설정은 {}. 같은 feature 옵션(또는 atlas.toml의 [index])으로 이어 붙이거나 --commits로 처음부터 다시 만들 것",
-            path.display(),
-            stored.args(),
-            now.args()
-        );
-    }
-    let Some(last) = data.commits().last().map(|c| c.sha.clone()) else {
-        bail!(
-            "{}에 커밋 히스토리가 없어 이어 붙일 곳을 모름. 처음 한 번은 --commits A..B 또는 --last N으로 만들 것",
-            path.display()
-        );
+pub(super) fn append(o: &Options, config: &Config, found: Append) -> anyhow::Result<Outcome> {
+    let (data, last_full, list, seconds) = match found {
+        Append::UpToDate { last } => return Ok(Outcome::UpToDate { last }),
+        Append::Extend {
+            data,
+            last,
+            shas,
+            seconds,
+        } => (*data, last, shas, seconds),
     };
-    let end_rev = o.to.as_deref().unwrap_or("HEAD");
-    let last_full = rev_parse(&o.dir, &last)
-        .with_context(|| format!("기존 데이터의 마지막 커밋 {last}을 저장소에서 찾지 못함"))?;
-    let end = rev_parse(&o.dir, end_rev)?;
-    if last_full == end {
-        return Ok(Outcome::UpToDate { last });
-    }
-    let list = append_commits(&o.dir, &last, &last_full, end_rev, &end)?;
-    validate_existing(path, &value)?;
-    drop(value);
+    let mut times = vec![("기존 데이터 읽기", seconds)];
     let prev = history::last_snapshot(&data);
-    times.push(("기존 데이터 읽기", t.elapsed().as_secs_f64()));
     let (atlas, added, report, rust_analyzer) = if history::needs_legacy_test_upgrade(&data) {
         let mut shas = Vec::with_capacity(list.len() + 1);
         shas.push(last_full.clone());
