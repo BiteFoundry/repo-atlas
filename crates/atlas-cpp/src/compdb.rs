@@ -16,6 +16,7 @@ pub(crate) use args::{Output, output_option, program_start};
 pub use args::{
     Syntax, command_syntax, expand_response_files, is_msvc, split_command, split_windows,
 };
+pub(crate) use args::{compiler_syntax, strip_wrappers};
 pub(crate) use file_api::SharedFileApi;
 pub use file_api::{Target, file_api_targets, file_api_targets_with};
 pub use msvc::msvc_to_clang;
@@ -85,6 +86,21 @@ pub fn find(dir: &Path, given: Option<&Path>) -> anyhow::Result<Option<PathBuf>>
                 .join(", ")
         ),
     }
+}
+
+/// Whether `path` is one of the places [`find`] looks for the compile commands of `dir`, whatever is
+/// there now: a file made there would be read instead of those it finds. `same` tells whether two
+/// paths are one file.
+pub fn is_searched(dir: &Path, path: &Path, same: impl Fn(&Path, &Path) -> bool) -> bool {
+    const NAME: &str = "compile_commands.json";
+    let preset = || {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        path.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(NAME))
+            && (path.parent().and_then(Path::parent))
+                .is_some_and(|p| same(p, &dir.join("out/build")))
+    };
+    same(path, &dir.join(NAME)) || same(path, &dir.join("build").join(NAME)) || preset()
 }
 
 /// The build folder for a CMake configure of `dir`: `given`, else a folder in the temporary

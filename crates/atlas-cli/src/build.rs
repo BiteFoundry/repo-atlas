@@ -138,13 +138,39 @@ fn build_config(o: &Options) -> anyhow::Result<(Config, Features)> {
     Ok((config, features))
 }
 
-pub fn run(o: &Options) -> anyhow::Result<Outcome> {
+/// Options that hold ([`check`]) and what was read to tell.
+pub struct Checked {
+    config: Config,
+    features: Features,
+    work: Work,
+}
+
+enum Work {
+    /// the checkout as it is, with the `--scip` index
+    Current(Option<Vec<u8>>),
+    /// the commits of `--commits` or `--last`
+    Range(Vec<String>),
+    Append(history::Append),
+}
+
+/// Every error of the options, the configuration and the files they name, before anything is
+/// written or indexed.
+pub fn check(o: &Options) -> anyhow::Result<Checked> {
     let (config, features) = build_config(o)?;
+    let work = check_work(o, &config)?;
+    Ok(Checked {
+        config,
+        features,
+        work,
+    })
+}
+
+fn check_work(o: &Options, config: &Config) -> anyhow::Result<Work> {
     if let Some(path) = &o.append {
         if o.commits.is_some() || o.last.is_some() || o.scip.is_some() {
             bail!("--append는 --commits, --last, --scip과 함께 쓸 수 없음");
         }
-        return history::append(o, &config, path);
+        return Ok(Work::Append(history::Append::read(o, config, path)?));
     }
     if o.to.is_some() {
         bail!("--to는 --append와 함께만 씀");
@@ -155,18 +181,42 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
         (None, Some(n)) => Some(format!("HEAD~{n}..HEAD")),
         (None, None) => None,
     };
-    match range {
-        Some(range) => history::build_range(o, &config, features, &range),
-        None => build_current(o, &config, features),
+    if let Some(range) = range {
+        return Ok(Work::Range(history::range_commits(o, &range)?));
+    }
+    let scip = (o.scip.as_ref())
+        .map(|p| std::fs::read(p).with_context(|| format!("{} 읽기 실패", p.display())))
+        .transpose()?;
+    // of a history each commit has its own; the snapshot reads the metadata itself
+    let features = Features::of(config);
+    if !features.list.is_empty() {
+        let (_, metadata) = Workspace::load_with_metadata(&o.dir)
+            .with_context(|| format!("{} 의 cargo workspace", o.dir.display()))?;
+        features::check_features(&metadata, &features)?;
+    }
+    Ok(Work::Current(scip))
+}
+
+pub fn run(o: &Options, checked: Checked) -> anyhow::Result<Outcome> {
+    let Checked {
+        config,
+        features,
+        work,
+    } = checked;
+    match work {
+        Work::Current(scip) => build_current(o, &config, features, scip),
+        Work::Range(shas) => history::build_range(o, &config, features, &shas),
+        Work::Append(append) => history::append(o, &config, append),
     }
 }
 
-fn build_current(o: &Options, config: &Config, features: Features) -> anyhow::Result<Outcome> {
+fn build_current(
+    o: &Options,
+    config: &Config,
+    features: Features,
+    scip: Option<Vec<u8>>,
+) -> anyhow::Result<Outcome> {
     let mut times = Vec::new();
-    let scip = match &o.scip {
-        Some(p) => Some(std::fs::read(p).with_context(|| format!("{} 읽기 실패", p.display()))?),
-        None => None,
-    };
     let commit = crate::head_commit(&o.dir);
     let (mut atlas, report, rust_analyzer) = Snapshot {
         dir: &o.dir,
@@ -196,7 +246,7 @@ pub(crate) fn rust_snapshot_for_update(
     config: Option<&Path>,
     no_ir: bool,
 ) -> anyhow::Result<Atlas> {
-    let outcome = run(&Options {
+    let options = Options {
         dir: dir.into(),
         scip: None,
         name: Some(base.repo.name.clone()),
@@ -211,8 +261,8 @@ pub(crate) fn rust_snapshot_for_update(
         features: Some(Features::from_settings(base.index.as_ref())),
         no_ir,
         cache_dir: None,
-    })?;
-    match outcome {
+    };
+    match run(&options, check(&options)?)? {
         Outcome::Built(mut b) => {
             b.atlas.repo.library = base.repo.library;
             Ok(b.atlas)

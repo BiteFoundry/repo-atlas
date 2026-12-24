@@ -488,6 +488,20 @@ fn a_default_prune_needs_a_private_parent() {
     // nor is the mode changed
     let now = fs::metadata(&parent).unwrap().permissions().mode();
     assert_eq!(now & 0o777, 0o755);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let error = run(false)["error"].to_string();
+    assert!(error.contains("0700"), "{error}");
+
+    // a parent with no cache in it is no more to be trusted
+    let empty = root.join("empty");
+    fs::create_dir_all(empty.join("repo-atlas")).unwrap();
+    for (mode, private) in [(0o755, false), (0o500, false), (0o700, true)] {
+        let of = empty.join("repo-atlas");
+        fs::set_permissions(&of, fs::Permissions::from_mode(mode)).unwrap();
+        let vars = [("XDG_CACHE_HOME", empty.as_path())];
+        let (report, _) = run_child(&exe, "prune", &vars);
+        assert_eq!(report["error"].is_null(), private, "{mode:o} {report}");
+    }
 
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(run(false)["removedFiles"], gone.len());
@@ -631,23 +645,43 @@ fn a_damaged_result_is_told_by_its_place() {
         bytes[at] ^= 1;
         bytes
     };
+    let with_list = |list: &[u8], frames: &[u8]| {
+        let packed = lz4_flex::block::compress(list);
+        let lens = [list.len(), packed.len()].map(|n| (n as u32).to_le_bytes());
+        [&whole[..4], &lens.concat(), &packed, frames].concat()
+    };
+    let list = lz4_flex::block::decompress(&whole[12..first], len(4)).unwrap();
+    assert_eq!(list[0], 2);
+    let many = [&[18], &*list[1..].repeat(9)].concat();
     for (bytes, reason, listed) in [
         (changed(first), "variant 0: badPayload", true),
         (changed(second), "variant 1: badPayload", true),
-        (whole[..whole.len() - 1].to_vec(), "truncated", true),
+        (whole[..whole.len() - 1].to_vec(), "truncated", false),
+        ([&whole[..], b"x"].concat(), "trailingBytes", false),
         (changed(0), "badList", false),
         (whole[..5].to_vec(), "badList", false),
+        // no result, and more than a build keeps
+        (with_list(&[0], &[]), "badList", false),
+        (
+            with_list(&many, &whole[first..].repeat(9)),
+            "badList",
+            false,
+        ),
     ] {
         fs::write(&entry, bytes).unwrap();
         let name = entry.file_name().unwrap().to_str().unwrap().to_owned();
         assert_eq!(damage(&verify(&root).unwrap()), [(name, reason.into())]);
-        // the counts need the list alone
+        // the counts need the list and the file's length alone
         let stats = cache_stats(Some(&root.join("cache"))).unwrap();
         assert_eq!(
             stats.entries.corrupt_files,
             usize::from(!listed),
             "{reason}"
         );
+        let found = inspect(&root, false).unwrap();
+        assert_eq!(found.hits, usize::from(listed), "{reason}");
+        let reasons = json!(found.miss_reasons);
+        assert!(listed || reasons == json!({"corruptEntry": 1}), "{reason}");
     }
     let found = inspect(&root, false).unwrap();
     assert_eq!(json!(found.miss_reasons), json!({"corruptEntry": 1}));
@@ -832,6 +866,107 @@ fn a_manifest_keeps_its_pch_and_the_one_it_builds_on() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Metadata whose salts no build writes hides no entry: those of the salt in use are checked.
+#[test]
+fn metadata_with_bad_salts_is_not_believed() {
+    let root = project("ops-salts");
+    build(&root);
+    let dir = root.join("cache");
+    let whole = meta(&dir);
+    let entry = tree(&dir).into_keys().find(|n| n.ends_with(".r28"));
+    let entry = dir.join(entry.unwrap());
+    fs::write(&entry, "x").unwrap();
+    let ours = whole["salt16"].as_str().unwrap();
+    for (salt, obsolete, valid) in [
+        (ours, OBSOLETE, true),
+        (ours, ours, false),
+        (ours, "old", false),
+        (ours, "AAAAAAAAAAAAAAAA", false),
+        ("", ours, false),
+    ] {
+        let mut changed = whole.clone();
+        (changed["salt16"], changed["obsoleteSalts"]) = (json!(salt), json!([obsolete]));
+        fs::write(dir.join(".cache-meta.json"), changed.to_string()).unwrap();
+        assert_eq!(cache_stats(Some(&dir)).unwrap().meta.valid, valid);
+        let found = verify(&root).unwrap();
+        assert_eq!(found.entries, 2, "{salt} {obsolete}");
+        let mut reasons: Vec<_> = damage(&found).into_iter().map(|(_, r)| r).collect();
+        assert_eq!(reasons.pop().unwrap(), "badList");
+        assert_eq!(reasons, if valid { vec![] } else { vec!["badMeta"] });
+        assert_eq!(prune(&dir, true, false).unwrap().removed_files, 0);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Reading a FIFO would wait for a writer that never comes.
+#[cfg(unix)]
+#[test]
+fn the_reports_read_regular_files_alone() {
+    let root = header_project("ops-fifo");
+    build(&root);
+    let dir = root.join("cache");
+    let pch = root.join("cache-pch");
+    fs::create_dir_all(&pch).unwrap();
+    let pair = format!("{OTHER}-{}-{}", "1".repeat(32), "2".repeat(32));
+    for path in [
+        only_entry(&root),
+        dir.join(".cache-meta.json"),
+        pch.join(format!("{pair}.json")),
+        pch.join(format!("{}.pch", "1".repeat(64))),
+    ] {
+        let was = fs::read(&path).ok();
+        let _ = fs::remove_file(&path);
+        for fifo in [true, false] {
+            if fifo {
+                let made = std::process::Command::new("mkfifo").arg(&path).status();
+                assert!(made.unwrap().success());
+            } else {
+                fs::create_dir(&path).unwrap();
+            }
+            let errors = [
+                cache_stats(Some(&dir)).map(drop),
+                verify(&root).map(drop),
+                inspect(&root, false).map(drop),
+            ];
+            for e in errors {
+                let e = format!("{:#}", e.unwrap_err());
+                assert!(e.contains("일반 파일이 아님"), "{}: {e}", path.display());
+            }
+            if fifo {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::remove_dir(&path).unwrap();
+            }
+        }
+        if let Some(was) = was {
+            fs::write(&path, was).unwrap();
+        }
+    }
+    assert_eq!(inspect(&root, false).unwrap().hits, 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A file an older result lists is told from a missing one too, not only the newest result's.
+#[cfg(unix)]
+#[test]
+fn a_closed_header_of_an_older_result_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = header_project("ops-older");
+    build(&root);
+    fs::write(root.join("first/h.h"), "#define H 2\n").unwrap();
+    build(&root);
+    fs::write(root.join("first/h.h"), "#define H 3\n").unwrap();
+    let found = inspect(&root, false).unwrap();
+    assert_eq!(json!(found.miss_reasons), json!({"depModified": 1}));
+    let older = root.join("second/h.h");
+    fs::set_permissions(&older, fs::Permissions::from_mode(0o000)).unwrap();
+    // root reads it all the same
+    if fs::read(&older).is_err() {
+        assert!(inspect(&root, false).is_err());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn the_reports_follow_no_symlink_and_tell_of_what_they_cannot_read() {
@@ -873,7 +1008,7 @@ fn the_reports_follow_no_symlink_and_tell_of_what_they_cannot_read() {
     fs::write(&away, "x").unwrap();
     for name in [format!("{pair}.json"), format!("{}.pch", "1".repeat(64))] {
         symlink(&away, pch.join(&name)).unwrap();
-        refused(&pch.join(&name), false);
+        refused(&pch.join(&name), true);
         fs::remove_file(pch.join(&name)).unwrap();
     }
     assert_eq!(damage(&verify(&root).unwrap()), []);

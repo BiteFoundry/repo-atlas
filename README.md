@@ -79,7 +79,7 @@ repo-atlas build . --no-code --out mycpp.json
 - `cdb generate <폴더> --log <파일|-> --out <파일>`: GNU make `-n` 출력(`-`면 표준 입력)의 컴파일 명령을 `compile_commands.json`으로 씀. `--path-map from=to`, `--arg <인자>`, `--cwd <폴더>`, `--config <atlas.toml>`. `cdb audit <파일> [--dir <폴더>] [--path-map from=to]`는 이미 있는 파일의 경로, 중복, 표준, 없는 파일을 점검함. `--semantic`(v0.9.0)은 나뉜 `-D`, 남은 따옴표, 언어와 표준의 어긋남 같은 함정을 설정마다 몇 개씩 파싱해 확인함
 - `cdb slice <atlas> --command <id|라벨>… --cdb <전체 CDB> --out <부분 CDB>`: 커맨드에서 닿는 함수의 번역 단위만 담은 CDB를 씀. `--depth <N>`은 핸들러에서 N홉까지, `--report <빌드 보고서>`는 닿은 헤더를 포함하는 번역 단위까지, `--include-files <목록 파일>`은 한 줄에 하나씩 적은 파일을 더함. `cdb units <폴더> --compile-commands <CDB>`는 `build`가 고를 번역 단위를 JSON 배열로 출력함
 - `build --diagnostics-out <파일>` / `update --diagnostics-out <파일>`: C/C++의 모든 번역 단위에서 나온 오류를 한 줄에 하나씩 JSON으로 씀. 보고서의 `errors`는 처음 20건만 담음
-- `build --progress-jsonl <파일>`(v0.9.0): 모든 언어의 단계와 파싱 진행을 JSONL로 씀. `--overwrite`를 주어도 진행 기록이 아닌 파일은 덮어쓰지 않음
+- `build --progress-jsonl <파일>`(v0.9.0): 빌드의 진행을 JSONL로 씀. 단계의 시작과 끝, 마지막의 `done`이나 `error`는 모든 언어에서, 파싱한 번역 단위와 PCH의 수(`parse_progress`, `pch_progress`)는 C/C++에서만 나옴. `--overwrite`를 주어도 진행 기록이 아닌 파일은 덮어쓰지 않음
 - `gate <atlas> --report <보고서> --prev-report <이전 보고서> --max-new-unit-errors 0 --max-new-failed-units 0`: 전부터 있던 C/C++ 오류는 두고, 새로 생긴 오류와 파싱 실패만 종료 코드 1로 막음
 - `migrate --atlas <옛 atlas> --report <그 빌드 보고서> --out <파일>`: 0.5.3 이하 C/C++ 데이터에 `update`와 하네스가 쓰는 `compileConfig.units`를 다시 색인하지 않고 채움. 옵션은 `docs/BUILD-GUIDE.md` 2.8
 - `atlas-harness prepare <폴더> --config <v2.toml> --out <사본>`: 저장소 밖을 가리키는 링크가 있는 소스를 `baseline = "prepared"`로 쓸 수 있는 사본으로 만듦. `docs/P4-RSI-GUIDE.md` 2.1

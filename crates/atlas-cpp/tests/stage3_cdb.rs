@@ -409,6 +409,146 @@ fn split_macros_and_left_quotes_are_told_apart_from_stray_inputs() {
     fs::remove_dir_all(&dir).expect("remove");
 }
 
+/// An MSVC command's options are looked at as those of any other, and what a response file says
+/// counts.
+#[test]
+fn msvc_words_and_response_files_are_checked_too() {
+    let dir = tree(
+        "audit-msvc",
+        &[
+            ("a.c", "int a;\n"),
+            ("foo.S", "int s;\n"),
+            ("bar.S", ""),
+            ("opts.rsp", "-x c -DMSG=\"\\\"a b\\\"\""),
+            ("bad.rsp", "\"-DR S=1\""),
+        ],
+    );
+    let report = semantic(
+        &dir,
+        &[
+            (
+                "a.c",
+                json!([
+                    "cl.exe",
+                    "/I\"inc dir\"",
+                    "/FI\"f.h\"",
+                    "/DOK=\"a b\"",
+                    "/c",
+                    "a.c"
+                ]),
+            ),
+            (
+                "a.c",
+                json!(["cl.exe", "/DA B=1", "/D", "C D=x/y", "/c", "a.c"]),
+            ),
+            (
+                "a.c",
+                json!(["cc", "-D\"NAME=1\"", "-DMSG=\"a b\"", "-c", "a.c"]),
+            ),
+            ("a.c", json!(["cc", "@bad.rsp", "-c", "a.c"])),
+            ("foo.S", json!(["cc", "@opts.rsp", "-c", "foo.S"])),
+            ("foo.S", json!("cc @opts.rsp -c foo.S")),
+            ("bar.S", json!(["cc", "-c", "bar.S"])),
+        ],
+        |_| {},
+    );
+    let of = |file: &str, details: &[&str]| -> Vec<(String, String)> {
+        let one = |d: &&str| (file.to_owned(), d.to_string());
+        details.iter().map(one).collect()
+    };
+    assert_eq!(
+        issues(&report, "shell_quote"),
+        of("a.c", &["-D\"NAME=1\"", "/FI\"f.h\"", "/I\"inc dir\""])
+    );
+    assert_eq!(
+        issues(&report, "whitespace_macro"),
+        of("a.c", &["-DR S=1", "/DA B=1", "/DC D=x/y"])
+    );
+    assert_eq!(
+        issues(&report, "non_source_input"),
+        of("bar.S", &["bar.S"]),
+        "{report:#}"
+    );
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+/// The same words in two folders are two configurations when they name a file in the folder.
+#[test]
+fn a_file_of_the_commands_folder_makes_a_configuration_of_its_own() {
+    let dir = tree(
+        "audit-dirs",
+        &[
+            ("one/config.h", "#define N 1\n"),
+            ("two/config.h", "#error two\n"),
+            ("one/a.c", "int a = N;\n"),
+            ("two/b.c", "int b;\n"),
+        ],
+    );
+    for (option, groups) in [("-imacros config.h", 2), ("-Dconfig=h", 1)] {
+        let commands = [("one", "a.c"), ("two", "b.c")]
+            .map(|(d, f)| (f, json!(format!("cc {option} -c {f}")), dir.join(d)));
+        let entries =
+            commands.map(|(f, command, d)| json!({"directory": d, "file": f, "command": command}));
+        let db = dir.join("compile_commands.json");
+        fs::write(&db, json!(entries).to_string()).expect("write");
+        let report = audit_with(&AuditOptions {
+            path: &db,
+            root: None,
+            path_map: &PathMap::default(),
+            semantic: Some(SemanticOptions {
+                scope: Scope {
+                    root: dir.clone(),
+                    no_ir: true,
+                    ..Scope::default()
+                },
+                sample_by_config: 1,
+                max_samples: None,
+                jobs: 1,
+                worker: None,
+            }),
+        });
+        let semantic = report.expect("audit").semantic.expect("semantic");
+        assert_eq!(semantic.config_groups, groups, "{option}");
+    }
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+/// A folder of GCC's headers is only confirmed as the cause of an error that goes without it.
+#[test]
+fn an_error_that_stays_without_the_folder_confirms_no_collision() {
+    let gcc = "lib/gcc/x/13/include";
+    let dir = tree(
+        "audit-suspect",
+        &[
+            (
+                "name.c",
+                "int a = __builtin_not_there;\nint my_openmp_flag = x_openmp;\n",
+            ),
+            ("missing.c", "#include <stddef.h>\n"),
+            ("bad.c", "#include <stddef.h>\n"),
+            ("bad/stddef.h", ""),
+            (&format!("{gcc}/other.h"), ""),
+            (&format!("bad/{gcc}/stddef.h"), "#error of gcc\n"),
+        ],
+    );
+    let audit = |file: &str, options: &str| {
+        let command = json!(format!("cc {options} -c {file}"));
+        let report = semantic(&dir, &[(file, command)], |_| {});
+        assert_eq!(report["semantic"]["errorUnits"], 1, "{report:#}");
+        assert_eq!(issues(&report, "resource_header_collision").len(), 1);
+        assert_eq!(issues(&report, "openmp_issue"), []);
+        confirmed(&report, "resource_header_collision")
+    };
+    assert!(!audit("name.c", &format!("-isystem {gcc}")));
+    // the headers are missing for -nostdinc, with the folder or without
+    assert!(!audit("missing.c", &format!("-nostdinc -isystem {gcc}")));
+    assert!(audit(
+        "bad.c",
+        &format!("-nostdinc -isystem bad/{gcc} -isystem bad")
+    ));
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
 #[test]
 fn standards_builtin_headers_and_openmp_are_checked_by_a_parse() {
     let dir = tree(
