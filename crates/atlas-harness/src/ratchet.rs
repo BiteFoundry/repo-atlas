@@ -8,7 +8,7 @@ use crate::context::{Pack, pack_with_memory_with_coverage};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
 use crate::measure::{self, HOLDOUT_FAILED, Stage2Verdict, WorkloadBench};
 use crate::memory::{self, MemoryPolicy};
-use crate::progress::{Attempt, ProgressWriter};
+use crate::progress::{self, Attempt, ProgressWriter};
 use crate::triage::{
     self, Candidate, ScopeFilter, TriageScope, candidates_with_coverage, rsi_candidates,
 };
@@ -521,6 +521,7 @@ fn rsi_loop(
     }
     let corpus = a.corpus.clone().unwrap_or_else(|| root.join("corpus"));
     let log_file = root.join("log.jsonl");
+    progress::check_ledger(&log_file)?;
     let (earlier, branch) = if a.resume {
         let rows = report::rows(&fs::read_to_string(&log_file).unwrap_or_default());
         let branch = active_run(&root, &rows)?;
