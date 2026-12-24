@@ -190,9 +190,14 @@ fn tools_list_has_ten_tools_with_smells_and_snapshot_param() {
                 "loop_hot_op"
             ])
         );
-        for k in ["offset", "limit"] {
-            assert_eq!(properties[k], json!({"type": "integer", "minimum": 0}));
-        }
+        assert_eq!(
+            properties["offset"],
+            json!({"type": "integer", "minimum": 0})
+        );
+        assert_eq!(
+            properties["limit"],
+            json!({"type": "integer", "minimum": 1})
+        );
         // a snapshot is by name now: the diff needs a base, but not as a path
         let diff = tools
             .iter()

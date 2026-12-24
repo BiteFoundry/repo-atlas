@@ -197,7 +197,7 @@ pub(super) struct BuildArgs {
     /// 기본 feature를 끄고 색인 (cargo --no-default-features)
     #[arg(long)]
     pub(super) no_default_features: bool,
-    /// C/C++: 파싱 결과 캐시 폴더. 기본은 임시 폴더의 repo-atlas-cpp-cache. 컴파일 명령과 읽은 파일이 같은 번역 단위는 다시 파싱하지 않는다. Rust: rust-analyzer SCIP 캐시 폴더. 작업 트리가 커밋과 같을 때만 저장하고 다시 쓴다. 주지 않으면 캐시를 쓰지 않음
+    /// C/C++: 파싱 결과 캐시 폴더. 기본은 사용자 비공개 캐시 폴더(Unix: $XDG_CACHE_HOME 또는 ~/.cache 아래 repo-atlas/cpp-cache, Windows: %LOCALAPPDATA%\repo-atlas\cpp-cache). 컴파일 명령과 읽은 파일이 같은 번역 단위는 다시 파싱하지 않는다. Rust: rust-analyzer SCIP 캐시 폴더. 작업 트리가 커밋과 같을 때만 저장하고 다시 쓴다. 주지 않으면 캐시를 쓰지 않음
     #[arg(long, conflicts_with = "no_cache")]
     pub(super) cache_dir: Option<PathBuf>,
     /// C/C++: 파싱 결과 캐시를 쓰지 않음

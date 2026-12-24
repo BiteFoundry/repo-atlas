@@ -279,11 +279,10 @@ pub(super) fn build_cpp(
         None
     } else {
         atlas_cpp::libclang_available().map_err(|e| anyhow::anyhow!(e))?;
-        let d = args
-            .cache_dir
-            .take()
-            .unwrap_or_else(atlas_cpp::cache::Cache::default_dir);
-        Some(atlas_cpp::cache::Cache::open(&d)?)
+        Some(match args.cache_dir.take() {
+            Some(d) => atlas_cpp::cache::Cache::open(&d)?,
+            None => atlas_cpp::cache::Cache::open_default()?,
+        })
     };
     index_cpp(options, args, cache.as_ref(), shard, stdout)
 }
