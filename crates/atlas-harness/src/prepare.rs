@@ -737,10 +737,12 @@ fn path_maps(cfg: &ConfigV2, root: &Path, repo: &Path) -> Result<(PathMap, Vec<S
 fn prepared_config(
     opts: &PrepareOptions,
     config: &str,
+    state_root: &Path,
     outputs: &Outputs,
     report: &PrepareReport,
 ) -> Result<ConfigV2> {
     let mut cfg: ConfigV2 = toml::from_str(config)?;
+    cfg.workspace.state_root = state_root.into();
     cfg.vcs.baseline = Baseline::Prepared;
     cfg.vcs.prepared_dir = Some(outputs.out.clone());
     cfg.vcs.prepared_manifest = Some(outputs.manifest.clone());
@@ -775,6 +777,11 @@ pub fn run(opts: &PrepareOptions) -> Result<PrepareReport> {
         "prepare requires version = 2"
     );
     let mut cfg: ConfigV2 = toml::from_str(&config).with_context(shown)?;
+    // The generated configuration must name the same folder from any working directory.
+    let state = &mut cfg.workspace.state_root;
+    if !state.as_os_str().is_empty() {
+        *state = text(&config::normalized(state)?).into();
+    }
     cfg.vcs.baseline = match (opts.vcs, cfg.vcs.baseline) {
         (PrepareVcsArg::P4, _) => Baseline::Have,
         (PrepareVcsArg::Prepared, _) => Baseline::Prepared,
@@ -855,6 +862,7 @@ pub fn run(opts: &PrepareOptions) -> Result<PrepareReport> {
     let (map, specs) = path_maps(&cfg, &root, &opts.repo)?;
     let slot = cfg.workspace.state_root.join("plan");
     let paths = cdb.as_ref().map(|input| RemapPaths {
+        response_roots: cdb_remap::static_response_roots(&cfg, &root, input),
         original_root: root.clone(),
         workspace: slot.join("src"),
         gen_dir: slot.join("gen"),
@@ -943,7 +951,8 @@ pub fn run(opts: &PrepareOptions) -> Result<PrepareReport> {
         symlinks.insert(text(path), stored);
     }
 
-    let mut prepared = prepared_config(opts, &config, &outputs, &report)?;
+    let mut prepared =
+        prepared_config(opts, &config, &cfg.workspace.state_root, &outputs, &report)?;
     if let Some(paths) = &paths {
         created.dirs(&paths.cdb_dir)?;
         created.tree = Some(paths.cdb_dir.clone());
@@ -972,6 +981,7 @@ pub fn run(opts: &PrepareOptions) -> Result<PrepareReport> {
             gen_dir: paths.gen_dir.clone(),
             input: input.clone(),
             cdb_dir: slot.join("cdb"),
+            response_roots: cdb_remap::static_response_roots(&prepared, &root, &input),
         };
         cdb_remap::mapped_digest(&prepared, &slot).context("check the prepared database")?;
         report.compile_commands = Some(input);

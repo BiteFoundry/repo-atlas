@@ -18,11 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -561,17 +562,47 @@ fn check_execution(
             && cfg.execution.sandbox == Sandbox::Bwrap
             && sandbox["status"] == "pass"
     });
+    let copied = slot_paths(cfg, full, v);
+    // Whether a slot gets this path of the root, links resolved. Paths outside the root are not copied.
+    let in_slot = |path: &Path| {
+        let (Some(copied), Some(root)) = (&copied, root) else {
+            return true;
+        };
+        let real = path.canonicalize();
+        let real = real.unwrap_or_else(|_| crate::beam::lex_norm(path));
+        real.strip_prefix(root).map_or_else(
+            |_| real.exists(),
+            |rel| copied.contains(&p4::local_key(&string(rel))),
+        )
+    };
     let cmd = |stage: Stage, args: &[String], cwd: Option<&str>, empty: &str| {
         let Some(exe) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             return fail(empty, "empty command", "set an executable", json!({}));
         };
         let mut evidence = json!({"executable":exe,"argv":args});
+        let missing_cwd = |mut evidence: Value| {
+            evidence["cwd"] = json!(cwd.unwrap_or(&cfg.execution.cwd));
+            fail(
+                "cwd_missing",
+                "working folder is not in the workspace copy",
+                "correct cwd or declare its folder in workspace.external_inputs",
+                evidence,
+            )
+        };
         if let Some(root) = preview_root {
-            let inv = preview(cfg, root, stage, exe, cwd);
-            if has_run_time_path(&inv.argv[0])
-                || has_run_time_path(&inv.cwd.to_string_lossy())
-                || !sandbox::preview_cwd_is_dir(&cfg.execution, &inv).unwrap_or(false)
+            let inv = preview(cfg, root, copied.as_ref(), stage, exe, cwd);
+            let known_cwd = !has_run_time_path(&inv.cwd.to_string_lossy());
+            let cwd_is_dir = sandbox::preview_cwd_is_dir(&cfg.execution, &inv);
+            if known_cwd
+                && let (Some(copied), Ok(false)) = (&copied, &cwd_is_dir)
+                // A folder that only restored files have is not on the disk.
+                && !inv.cwd.strip_prefix(&inv.mounts[0].target).is_ok_and(|rel| {
+                    copied.contains(&p4::local_key(&string(&crate::beam::lex_norm(rel))))
+                })
             {
+                return missing_cwd(evidence);
+            }
+            if has_run_time_path(&inv.argv[0]) || !known_cwd || !cwd_is_dir.unwrap_or(false) {
                 let mut item = skip("executable or working folder resolved at run time");
                 item["evidence"] = evidence;
                 return item;
@@ -593,15 +624,21 @@ fn check_execution(
         }
         // Resolve relative program paths against the same cwd as invoke().
         let relative = Path::new(exe).is_relative() && Path::new(exe).components().count() > 1;
-        let cwd = cwd.unwrap_or(&cfg.execution.cwd);
+        let folder = root.map(|root| {
+            let cwd = cwd.unwrap_or(&cfg.execution.cwd);
+            root.join(
+                cwd.replace("{workspace}", &string(root))
+                    .replace('/', std::path::MAIN_SEPARATOR_STR),
+            )
+        });
+        let static_folder = folder
+            .as_ref()
+            .filter(|p| !p.to_string_lossy().contains('{'));
+        if static_folder.is_some_and(|p| !in_slot(p)) {
+            return missing_cwd(evidence);
+        }
         let resolved = if relative {
-            root.map(|root| {
-                let cwd = cwd
-                    .replace("{workspace}", &string(root))
-                    .replace('/', std::path::MAIN_SEPARATOR_STR);
-                root.join(cwd)
-                    .join(exe.replace('/', std::path::MAIN_SEPARATOR_STR))
-            })
+            folder.map(|p| p.join(exe.replace('/', std::path::MAIN_SEPARATOR_STR)))
         } else {
             Some(PathBuf::from(exe))
         };
@@ -610,13 +647,13 @@ fn check_execution(
             item["evidence"] = evidence;
             return item;
         };
-        if executable(cfg, &resolved).is_some() {
+        if executable(cfg, &resolved).is_some_and(|p| !relative || in_slot(&p)) {
             pass(evidence)
         } else {
             fail(
                 "executable_missing",
                 "executable unavailable",
-                "check the path and execute permission",
+                "check the path, execute permission and workspace.external_inputs",
                 evidence,
             )
         }
@@ -661,15 +698,19 @@ fn check_execution(
         && input.is_file()
     {
         if let Some(root) = root {
-            let slot = cfg.workspace.state_root.join("plan");
-            let paths = RemapPaths {
-                original_root: root.into(),
-                workspace: slot.join("src"),
-                gen_dir: slot.join("gen"),
-                cdb_dir: slot.join("cdb"),
-                input: input.clone(),
-            };
-            match cdb_remap::mapped_digest(cfg, &paths) {
+            let mapped = config::normalized(&cfg.workspace.state_root).and_then(|state| {
+                let slot = state.join("plan");
+                let paths = RemapPaths {
+                    original_root: root.into(),
+                    workspace: slot.join("src"),
+                    gen_dir: slot.join("gen"),
+                    cdb_dir: slot.join("cdb"),
+                    input: input.clone(),
+                    response_roots: cdb_remap::static_response_roots(cfg, root, input),
+                };
+                cdb_remap::mapped_digest(cfg, &paths)
+            });
+            match mapped {
                 Ok(digest) => pass(json!({"path":input,"digest":digest})),
                 Err(_) => fail(
                     "cdb_remap_failed",
@@ -787,8 +828,15 @@ fn check_execution(
 }
 
 /// A command as a bwrap stage would start it. The source is mounted where a slot has it, so that a path
-/// into the original fails here too.
-fn preview(cfg: &ConfigV2, root: &Path, stage: Stage, exe: &str, cwd: Option<&str>) -> Invocation {
+/// into the original fails here too. `copied` is what `slot_paths` found.
+fn preview(
+    cfg: &ConfigV2,
+    root: &Path,
+    copied: Option<&Arc<BTreeSet<String>>>,
+    stage: Stage,
+    exe: &str,
+    cwd: Option<&str>,
+) -> Invocation {
     let state = &cfg.workspace.state_root;
     let state = config::normalized(state).unwrap_or_else(|_| state.clone());
     let src = state.join("plan/src");
@@ -802,7 +850,21 @@ fn preview(cfg: &ConfigV2, root: &Path, stage: Stage, exe: &str, cwd: Option<&st
         stdin: vec![],
     };
     bind(&mut inv, root, &src, false);
+    inv.mounts[0].only = copied.cloned();
     inv
+}
+
+/// The `local_key` of every file and link that a full plan found for the slot of a P4 client, and of
+/// the folders above them. None when the whole root is copied or the inspection did not finish.
+fn slot_paths(cfg: &ConfigV2, full: bool, plan: &Value) -> Option<Arc<BTreeSet<String>>> {
+    let baseline = &plan["baseline"];
+    let files = baseline["files"].as_array()?.iter();
+    let files = files.filter_map(|f| f["workspaceRel"].as_str());
+    let links = baseline["symlinks"].as_object()?.keys();
+    let paths = files.chain(links.map(String::as_str));
+    let keys = paths.flat_map(|p| Path::new(p).ancestors());
+    let keys = keys.map(|p| p4::local_key(&string(p))).collect();
+    (full && cfg.vcs.baseline == config::Baseline::Have).then(|| Arc::new(keys))
 }
 
 /// Whether `invoke` or the measurement fills in part of the path.
@@ -1593,6 +1655,7 @@ fn bind(inv: &mut Invocation, src: &Path, dest: &Path, writable: bool) {
         source: src.into(),
         target: dest.into(),
         writable,
+        only: None,
     });
 }
 fn invoke(fs: &FsWorkspace, stage: Stage, cmd: &CmdSpec, v: &Vars) -> Result<Invocation> {
@@ -1697,6 +1760,7 @@ impl FsWorkspace {
             gen_dir: v["gen_dir"].clone(),
             input: v["cdb_out"].clone(),
             cdb_dir: s.cdb(),
+            response_roots: vec![],
         };
         let generated = TreeData::read(&paths.gen_dir)?;
         ensure!(
@@ -1725,10 +1789,20 @@ impl FsWorkspace {
         if let Some(cmd) = &cfg.cpp.cdb_cmd {
             measure::clear_output(&paths.input).map_err(Error::msg)?;
             execute(self, &invoke(self, Stage::Cdb, cmd, &v)?)?;
+            // What the stage itself could read: a candidate can decide what the database names.
+            let slot = ["workspace", "gen_dir", "reports", "tmp"];
+            paths.response_roots = slot.map(|k| v[k].clone()).into();
+            if cfg.execution.sandbox == Sandbox::Bwrap {
+                let stage = cfg.execution.stage.get(&config::StageName::Cdb);
+                let ro = stage.into_iter().flat_map(|s| &s.ro_paths);
+                (paths.response_roots).extend(cfg.execution.ro_paths.iter().chain(ro).cloned());
+            }
         } else {
             paths.input = cfg.cpp.compile_commands.clone().context("missing CDB")?;
+            paths.response_roots =
+                cdb_remap::static_response_roots(cfg, &self.original_root, &paths.input);
         }
-        cdb_remap::remap(cfg, &paths)
+        cdb_remap::remap(cfg, &paths).map_err(|e| anyhow::anyhow!("cdb_remap_failed ({e:#})"))
     }
     fn build(&self, s: &Slot) -> Result<()> {
         let cfg = &self.config;
@@ -2070,6 +2144,7 @@ impl Bench<'_> {
                     source: path,
                     target,
                     writable: false,
+                    only: None,
                 });
             }
         }
@@ -2361,6 +2436,11 @@ impl FsWorkspace {
                         gen_dir: s.work.join("gen"),
                         input: cdb.clone(),
                         cdb_dir: s.cdb(),
+                        response_roots: cdb_remap::static_response_roots(
+                            cfg,
+                            &self.original_root,
+                            cdb,
+                        ),
                     },
                 )?,
             );
@@ -3527,10 +3607,13 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
         gate::resolve_control_bin(a.control_bin.as_deref().unwrap_or(Path::new("repo-atlas")))?;
     let corpus = a.corpus.as_ref().map(fs::canonicalize).transpose()?;
     if let Some(c) = &corpus {
-        ensure!(
-            c.is_dir() && !state.starts_with(c) && !c.starts_with(&runs),
-            "invalid corpus"
-        );
+        ensure!(c.is_dir(), "invalid corpus");
+        sandbox::check_corpus(
+            &config.execution,
+            &protected_context(&config, &a.repo, Some(&original_root)),
+            &original_root.join(&config.workspace.source_subdir),
+            c,
+        )?;
     }
     config.workspace.state_root = state.clone();
     let run_dir = if a.resume {

@@ -1,8 +1,11 @@
-use crate::config::ConfigV2;
+use crate::{
+    config::{ConfigV2, Execution},
+    sandbox::{self, ProtectedContext, ProtectedPath, Stage},
+};
 use anyhow::{Context, Result, ensure};
 use atlas_common::cdb_path::{
-    PathMap, Syntax, command_syntax, compiler_syntax, expand_response_files_strict, split_command,
-    split_windows,
+    PathMap, Syntax, command_syntax, compiler_syntax, expand_response_files_strict_checked,
+    split_command, split_windows,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,7 +24,22 @@ pub struct RemapPaths {
     pub gen_dir: PathBuf,
     pub input: PathBuf,
     pub cdb_dir: PathBuf,
+    /// The folders and files that `@file` arguments may read, nested ones too.
+    pub response_roots: Vec<PathBuf>,
 }
+
+/// `response_roots` of a database that the user supplies. One that a command generated can name any
+/// host file, so its roots are what that command could read.
+pub fn static_response_roots(cfg: &ConfigV2, original_root: &Path, input: &Path) -> Vec<PathBuf> {
+    let ws = &cfg.workspace;
+    let declared = ws.external_inputs.iter().chain(&ws.static_generated_inputs);
+    declared
+        .map(|p| original_root.join(p))
+        .chain([original_root.into()])
+        .chain(input.parent().map(Path::to_owned))
+        .collect()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateIdentity {
@@ -197,6 +215,8 @@ const FLAGS: &[&str] = &[
     "-isysroot",
     "/external:I",
     "/Fo:",
+    // Before its prefix -isystem.
+    "-isystem-after",
     "-isystem",
     "-iquote",
     "-idirafter",
@@ -210,11 +230,45 @@ const FLAGS: &[&str] = &[
     "/Fo",
 ];
 
+/// Long options that only look like `-o` with a joined path.
+const NOT_OUTPUT: &[&str] = &["-openmp", "-object-file-name"];
+
+/// Which response files a database may read.
+struct Responses {
+    roots: Vec<PathBuf>,
+    protected: Vec<ProtectedPath>,
+}
+impl Responses {
+    fn new(execution: &Execution, paths: &RemapPaths) -> Result<Self> {
+        let roots = paths.response_roots.iter();
+        Ok(Self {
+            roots: roots
+                .map(|p| real_path(&std::path::absolute(p)?))
+                .collect::<Result<_>>()?,
+            protected: sandbox::protected_paths(execution, &ProtectedContext::default()),
+        })
+    }
+    fn check(&self, real: &Path) -> std::io::Result<()> {
+        let allowed = self.roots.iter().any(|root| under(real, root))
+            && !sandbox::is_p4_credential(real)
+            && sandbox::validate_path_against_protected(&Stage::Cdb, real, &self.protected, true)
+                .is_ok();
+        if allowed {
+            return Ok(());
+        }
+        Err(std::io::Error::other(format!(
+            "response file outside the allowed inputs: {}",
+            real.display()
+        )))
+    }
+}
+
 struct Database {
     map: PathMap,
     /// `local_key` of each external path with a copy, and where the copy is.
     copied: BTreeMap<String, String>,
     original: Original,
+    responses: Responses,
     dir: PathBuf,
     files: BTreeMap<String, Vec<u8>>,
 }
@@ -278,7 +332,12 @@ impl Database {
             let rsp = arg.starts_with('@') && arg.len() > 1;
             let mut expanded;
             let words = if rsp {
-                expanded = expand_response_files_strict(vec![arg.clone()], &dir, syntax)?;
+                expanded = expand_response_files_strict_checked(
+                    vec![arg.clone()],
+                    &dir,
+                    syntax,
+                    &mut |real| self.responses.check(real),
+                )?;
                 expanded.as_mut_slice()
             } else {
                 std::slice::from_mut(arg)
@@ -290,7 +349,8 @@ impl Database {
                 } else if let Some(flag) = FLAGS
                     .iter()
                     .copied()
-                    .find(|f| word.starts_with(f) && !word.starts_with("-openmp"))
+                    .find(|f| word.starts_with(f))
+                    .filter(|f| *f != "-o" || !NOT_OUTPUT.iter().any(|o| word.starts_with(o)))
                 {
                     let value = &word[flag.len()..];
                     if value.is_empty() {
@@ -351,12 +411,18 @@ fn mapped(config: &ConfigV2, paths: &RemapPaths) -> Result<Database> {
                 .replace("{cdb_out}", &input.to_string_lossy())
         })
         .collect();
-    database(PathMap::parse(&specs)?, BTreeMap::new(), paths)
+    database(
+        PathMap::parse(&specs)?,
+        BTreeMap::new(),
+        &config.execution,
+        paths,
+    )
 }
 
 fn database(
     map: PathMap,
     copied: BTreeMap<String, String>,
+    execution: &Execution,
     paths: &RemapPaths,
 ) -> Result<Database> {
     let input = std::path::absolute(&paths.input)?;
@@ -370,6 +436,7 @@ fn database(
         map,
         copied,
         original: Original::new(paths)?,
+        responses: Responses::new(execution, paths)?,
         dir: std::path::absolute(&paths.cdb_dir)?,
         files: BTreeMap::new(),
     };
@@ -409,7 +476,7 @@ pub fn remap_with_extra_roots(
     copied: &BTreeMap<String, String>,
     write: bool,
 ) -> Result<String> {
-    let db = database(roots.clone(), copied.clone(), paths)?;
+    let db = database(roots.clone(), copied.clone(), &Execution::default(), paths)?;
     if write {
         write_database(db, paths)
     } else {
@@ -686,6 +753,7 @@ pub fn check_coverage_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atlas_common::cdb_path::expand_response_files_strict;
     use serde_json::json;
 
     fn fixture(name: &str) -> Result<RemapPaths> {
@@ -698,6 +766,7 @@ mod tests {
             gen_dir: root.join("gen"),
             input: root.join("raw.json"),
             cdb_dir: root.join("cdb"),
+            response_roots: vec![root],
         })
     }
 
@@ -816,6 +885,115 @@ mod tests {
         }
         fs::write(&header, "#include <vector>\n#include \"relative.h\"")?;
         check_generated(&p, &[header])?;
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn long_clang_options_keep_their_operands() -> Result<()> {
+        let p = fixture("flags")?;
+        let mut cfg = ConfigV2::default();
+        cfg.cpp.path_map = vec![format!("{}={{workspace}}", p.original_root.display())];
+        let args = [
+            "cc",
+            "-isystem-after",
+            "inc",
+            "-isystem-afterinc",
+            "-isysteminc",
+            "-object-file-name=test.o",
+            "-fobjc-arc",
+            "-openmp",
+            "-oout.o",
+        ];
+        let entry = json!([{"directory": "client", "file": "a.cc", "arguments": args}]);
+        fs::write(&p.input, entry.to_string())?;
+        let db = mapped(&cfg, &p)?;
+        let db: Vec<Entry> = serde_json::from_slice(&db.files["compile_commands.json"])?;
+        let got = db[0].arguments.as_ref().unwrap();
+        let inc = p.workspace.join("inc");
+        assert_eq!(got[1], args[1]);
+        assert_eq!(Path::new(&got[2]), inc);
+        for (word, flag) in [(&got[3], "-isystem-after"), (&got[4], "-isystem")] {
+            assert_eq!(Path::new(word.strip_prefix(flag).unwrap()), inc);
+        }
+        assert_eq!(got[5..8], args[5..8]);
+        assert_eq!(Path::new(&got[8][2..]), p.workspace.join("out.o"));
+        fs::remove_dir_all(p.input.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn response_files_stay_inside_their_roots() -> Result<()> {
+        let mut p = fixture("roots")?;
+        let root = p.input.parent().unwrap().to_owned();
+        let mut cfg = ConfigV2::default();
+        cfg.cpp.path_map = vec![format!("{}={{workspace}}", p.original_root.display())];
+        cfg.workspace.external_inputs = vec!["../declared".into()];
+        for dir in ["frozen-src", "reports", "declared", "outside"] {
+            fs::create_dir(root.join(dir))?;
+        }
+        for file in [
+            "client/secret.rsp",
+            "outside/secret.rsp",
+            "declared/ok.rsp",
+            "reports/ok.rsp",
+            "reports/.p4tickets",
+        ] {
+            fs::write(root.join(file), "-DTOP_SECRET")?;
+        }
+        p.input = root.join("reports/raw.json");
+        let run = |p: &RemapPaths, target: &str| -> Result<String> {
+            let target = root.join(target);
+            let shown = target.display();
+            fs::write(root.join("reports/nested.rsp"), format!("'@{shown}'"))?;
+            let mut errors = vec![];
+            for word in [
+                format!("@{shown}"),
+                format!("@{}", root.join("reports/nested.rsp").display()),
+            ] {
+                // The folder the database claims is no reason to trust a file.
+                let entry = json!([{"directory": target.parent(), "file": "/x/a.cc",
+                    "arguments": ["/usr/bin/cc", word]}]);
+                fs::write(&p.input, entry.to_string())?;
+                let _ = fs::remove_dir_all(&p.cdb_dir);
+                if let Err(e) = remap(&cfg, p) {
+                    assert!(!p.cdb_dir.exists());
+                    errors.push(e.to_string());
+                }
+            }
+            assert!(matches!(errors.len(), 0 | 2), "{errors:?}");
+            Ok(errors.join("\n"))
+        };
+        let refused = "response file outside the allowed inputs";
+        // Generated: the slot only.
+        p.response_roots = vec![p.workspace.clone(), root.join("reports")];
+        for target in [
+            "client/secret.rsp",
+            "outside/secret.rsp",
+            "declared/ok.rsp",
+            "reports/.p4tickets",
+        ] {
+            let err = run(&p, target)?;
+            assert!(
+                err.contains(refused) && !err.contains("TOP_SECRET"),
+                "{err}"
+            );
+        }
+        assert_eq!(run(&p, "reports/ok.rsp")?, "");
+        // Supplied by the user: the client, the database's folder and the declared inputs.
+        p.response_roots = static_response_roots(&cfg, &p.original_root, &p.input);
+        for target in ["client/secret.rsp", "declared/ok.rsp", "reports/ok.rsp"] {
+            assert_eq!(run(&p, target)?, "", "{target}");
+        }
+        for target in ["outside/secret.rsp", "reports/.p4tickets"] {
+            assert!(run(&p, target)?.contains(refused), "{target}");
+        }
+        #[cfg(unix)]
+        {
+            let link = root.join("reports/link.rsp");
+            std::os::unix::fs::symlink(root.join("outside/secret.rsp"), link)?;
+            assert!(run(&p, "reports/link.rsp")?.contains(refused));
+        }
         fs::remove_dir_all(root)?;
         Ok(())
     }

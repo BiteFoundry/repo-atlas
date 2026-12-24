@@ -215,6 +215,16 @@ impl Bench {
             rss_pct,
             p_value,
         } = self;
+        // 0 to 0 is NaN, which no comparison refuses.
+        let measured = positive(*before)
+            && positive(*after)
+            && speedup_pct.is_finite()
+            && rss_pct.is_none_or(f64::is_finite);
+        if !measured {
+            return Err(format!(
+                "{metric} went from {before} to {after}: not a positive measurement"
+            ));
+        }
         if *speedup_pct < min_speedup_pct {
             return Err(format!(
                 "{metric} went from {before} to {after}: {speedup_pct:.2}% faster, and {min_speedup_pct}% is needed"
@@ -245,16 +255,36 @@ pub fn parse_hyperfine(json: &str) -> Result<[Sample; 2], String> {
         .into_iter()
         .find(|m| median(0, m).is_some() && median(1, m).is_some())
         .ok_or("hyperfine JSON: no instructions or time_wall_clock summary of two commands")?;
-    Ok([0, 1].map(|i| Sample {
+    let samples = [0, 1].map(|i| Sample {
         metric: metric.to_string(),
         value: median(i, metric).unwrap_or_default(),
         rss: median(i, "memory_peak_resident"),
-    }))
+    });
+    match samples.iter().find(|s| !positive(s.value)) {
+        Some(s) => Err(format!("hyperfine JSON: {metric} median {}", s.value)),
+        None => Ok(samples),
+    }
+}
+
+fn positive(v: f64) -> bool {
+    v.is_finite() && v > 0.0
 }
 
 /// The last number in a bench command's output; a unit may follow it (`12.5ms`).
 pub fn last_number(text: &str) -> Option<f64> {
-    let number = |w: &str| w.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok();
+    let number = |w: &str| {
+        let mut start = w.find(|c: char| c.is_ascii_digit())?;
+        let end = w.rfind(|c: char| c.is_ascii_digit())? + 1;
+        for c in ['.', '-'] {
+            // Not the hyphen or the dot of a name (`run-5`, `v.5`) or of `--5` and `...5`.
+            if let Some(rest) = w[..start].strip_suffix(c)
+                && !rest.ends_with(|p: char| p.is_alphanumeric() || p == c)
+            {
+                start = rest.len();
+            }
+        }
+        w[start..end].parse().ok()
+    };
     text.split_whitespace().filter_map(number).next_back()
 }
 
@@ -845,7 +875,15 @@ impl Gate<'_> {
 
     fn bench_number(&self, cmd: &str) -> Result<f64, String> {
         let out = run(&mut self.at(shell(cmd)))?;
-        last_number(&out).ok_or_else(|| format!("--bench-cmd printed no number:\n{out}"))
+        let n =
+            last_number(&out).ok_or_else(|| format!("--bench-cmd printed no number:\n{out}"))?;
+        if positive(n) {
+            Ok(n)
+        } else {
+            Err(format!(
+                "--bench-cmd printed {n}, not a positive number:\n{out}"
+            ))
+        }
     }
 
     /// Ten runs of each binary without a shell between (the instruction counter needs that). Peak
@@ -2593,6 +2631,51 @@ mod tests {
         assert_eq!(last_number("instructions 1e3 (total)"), Some(1000.0));
         assert_eq!(last_number("100\r\n"), Some(100.0));
         assert_eq!(last_number("no digits here"), None);
+        for (text, want) in [
+            (".5ms", 0.5),
+            ("-5", -5.0),
+            ("time:-.5ms", -0.5),
+            ("1e3", 1000.0),
+            ("2.5e-3s", 0.0025),
+            ("run-5", 5.0),
+            ("took...5", 5.0),
+        ] {
+            assert_eq!(last_number(text), Some(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_positive_finite_measurements_pass() {
+        let sample = |value, rss| Sample {
+            metric: "m".into(),
+            value,
+            rss,
+        };
+        let verdict = |b, a, rss: Option<(f64, f64)>, max| {
+            let (rb, ra) = rss.unzip();
+            Bench::new(&sample(b, rb), &sample(a, ra)).verdict(5.0, max)
+        };
+        for (b, a) in [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (-10.0, -20.0),
+            (10.0, -5.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+        ] {
+            let e = verdict(b, a, None, None).unwrap_err();
+            assert!(e.ends_with("not a positive measurement"), "{b} {a}: {e}");
+        }
+        assert!(
+            verdict(10.0, 10.0, None, None)
+                .unwrap_err()
+                .contains("0.00% faster")
+        );
+        assert!(verdict(10.0, 5.0, Some((0.0, 0.0)), Some(1.0)).is_err());
+        // Less memory is no growth.
+        assert_eq!(verdict(10.0, 5.0, Some((200.0, 100.0)), Some(1.0)), Ok(()));
+        let negative = WINDOWS.replace("0.49", "-0.49");
+        assert!(parse_hyperfine(&negative).unwrap_err().contains("-0.49"));
     }
 
     #[test]

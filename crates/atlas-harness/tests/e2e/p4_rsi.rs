@@ -3035,3 +3035,152 @@ fn a04_v2_rechecks_pinned_control_before_transition() {
         "baseline_only"
     );
 }
+
+#[test]
+fn v061_prepared_config_works_from_another_folder() {
+    let mut p = Project::new("plan");
+    p.prepared();
+    fs::remove_file(p.root.join(".p4config")).unwrap();
+    let state = format!("state_root=\"{}/state\"", slash(&p.dir));
+    p.config = p.config.replace(&state, "state_root=\"../state2\"");
+    fs::create_dir(p.dir.join("proj2")).unwrap();
+    let args = ["--out", "../copy/ws", "--config-out", "../prepared.toml"];
+    // `cmd` names cfg.toml from the folder it runs in.
+    let mut cmd = p.cmd("prepare", &args);
+    fs::copy(p.dir.join("cfg.toml"), p.dir.join("proj2/cfg.toml")).unwrap();
+    cmd.current_dir(p.dir.join("proj2"));
+    success(p.execute(cmd));
+    p.config = read(p.dir.join("prepared.toml"));
+    let v = p.plan(CHECK, true);
+    assert_eq!(v["readiness"]["cdb"]["status"], "pass", "{v}");
+    let scope = v["writeScope"][0].as_str().unwrap().to_lowercase();
+    let want = slash(&p.dir.join("state2")).to_lowercase();
+    assert_eq!(scope, want);
+    assert!(!p.dir.join("state2").exists());
+}
+
+#[test]
+fn v061_corpus_stays_out_of_protected_folders() {
+    let mut p = Project::new("plan");
+    let corpus = p.root.join("tools/corpus");
+    let tickets = p.dir.join("tickets");
+    let plain = p.dir.join("corpus");
+    for dir in [&corpus, &tickets.join("sub"), &plain] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("data"), "1").unwrap();
+    }
+    fs::write(tickets.join("sub/.p4tickets"), "private").unwrap();
+    let run = |p: &Project, corpus: &Path| {
+        let corpus = corpus.to_str().unwrap();
+        p.execute(p.cmd("run", &["--baseline-only", "--corpus", corpus]))
+    };
+    let why = "--corpus overlaps protected";
+    let (root, home) = (p.root.clone(), p.dir.join("home"));
+    for dir in [
+        &root,
+        &root.join("product"),
+        &corpus,
+        &tickets,
+        &home,
+        &p.dir,
+    ] {
+        failure(run(&p, dir), why);
+    }
+    success(run(&p, &plain));
+
+    p.prepared();
+    p.config = p.config.replace("/export\"", "/export2\"");
+    for dir in [&root, &root.join("product"), &tickets, &p.dir] {
+        failure(run(&p, dir), why);
+    }
+    success(run(&p, &corpus));
+}
+
+#[test]
+fn v061_generated_database_reads_no_response_file_of_the_host() {
+    let mut p = Project::new("plan");
+    let tool = slash(&p.dir.join("bin").join(exe("fixture")));
+    let cdb = format!("[cpp]\ncdb_cmd=[\"{tool}\",\"cdb\",\"{{cdb_out}}\"]");
+    p.config = p.config.replace("[cpp]", &cdb);
+    let db = p.dir.join("compile_commands.json");
+    let mut entries = value(&db);
+    for secret in [p.root.join("secret.rsp"), p.dir.join("secret.rsp")] {
+        fs::write(&secret, "-DTOP_SECRET").unwrap();
+        entries[0]["arguments"] = json!(["clang++", "-c", format!("@{}", slash(&secret)), SOURCE]);
+        fs::write(&db, entries.to_string()).unwrap();
+        let out = p.execute(p.cmd("run", &["--baseline-only"]));
+        failure(out, "cdb_remap_failed (CDB entry 0: response file outside");
+    }
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        let items = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        let (dirs, mut found): (Vec<_>, Vec<_>) = items.partition(|p| p.is_dir());
+        found.extend(dirs.iter().flat_map(|d| files(d)));
+        found
+    }
+    for file in files(&p.dir.join("state")) {
+        assert_ne!(file.extension().unwrap_or_default(), "rsp", "{file:?}");
+    }
+}
+
+#[test]
+fn v061_full_plan_checks_what_a_slot_of_the_client_gets() {
+    let bwrap = cfg!(target_os = "linux")
+        && Command::new("bwrap")
+            .args(["--unshare-net", "--unshare-pid", "--ro-bind", "/", "/"])
+            .arg("/bin/true")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    for sandbox in ["custom", "bwrap"] {
+        if sandbox == "bwrap" && !bwrap {
+            eprintln!("bwrap unavailable");
+            continue;
+        }
+        let mut p = Project::new("plan");
+        let name = exe("local-build");
+        fs::create_dir(p.root.join("tools")).unwrap();
+        fs::copy(
+            p.dir.join("bin").join(exe("fixture")),
+            p.root.join("tools").join(&name),
+        )
+        .unwrap();
+        let config = p.config.replace(
+            "sandbox=\"custom\"",
+            &format!("sandbox=\"{sandbox}\"\nenv={{PATH=\"/usr/bin:/bin\"}}"),
+        );
+        let with = |argv: &str, cwd: &str| {
+            let line = config.lines().find(|l| l.starts_with("build=")).unwrap();
+            config.replace(
+                line,
+                &format!("build={{argv=[\"{argv}\",\"build\"],cwd=\"{cwd}\"}}"),
+            )
+        };
+        let tool = slash(&p.dir.join("bin").join(exe("fixture")));
+        let missing = if bwrap && sandbox == "bwrap" {
+            "sandbox_executable_unreachable"
+        } else {
+            "executable_missing"
+        };
+        for (build, code) in [
+            (with(&format!("./tools/{name}"), "{workspace}"), missing),
+            (with(&tool, "{workspace}/tools"), "cwd_missing"),
+            (with(&tool, "tools"), "cwd_missing"),
+        ] {
+            p.config = build;
+            let v = p.plan(CHECK, false);
+            assert_eq!(v["readiness"]["build"]["code"], code, "{sandbox}: {v}");
+            assert_eq!(v["readiness"]["test"]["status"], "pass", "{sandbox}: {v}");
+            p.plan(&["--full", "--check-execution", "--redact"], false);
+            p.config = p
+                .config
+                .replace("[\"shared/support\"]", "[\"shared/support\",\"tools\"]");
+            let v = p.plan(CHECK, true);
+            assert_eq!(v["readiness"]["build"]["status"], "pass", "{sandbox}: {v}");
+        }
+        // What only a run makes stays unchecked.
+        p.config = with(&tool, "{build_dir}/sub");
+        let status = &p.plan(CHECK, true)["readiness"]["build"]["status"];
+        if sandbox == "bwrap" {
+            assert_eq!(status, "not_checked");
+        }
+    }
+}
