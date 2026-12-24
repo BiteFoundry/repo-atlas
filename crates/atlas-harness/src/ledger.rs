@@ -127,7 +127,6 @@ pub fn project_v2_rows_for_learning(
 
 /// The section of a v2 prompt about the failed attempts on a candidate. Unlike a v1 worktree, a
 /// new v2 slot holds none of their edits.
-#[allow(dead_code, reason = "Wave 2 adds it to the v2 prompt")]
 pub fn v2_retry_feedback(
     rows: &[Value],
     workload_roles: &BTreeMap<String, String>,

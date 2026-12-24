@@ -25,7 +25,6 @@ pub fn requires_rss(objective: MeasureObjective) -> bool {
 }
 
 /// Windows measures no peak RSS, which any selected workload can need.
-#[allow(dead_code, reason = "Wave 2 calls it before a run")]
 pub(crate) fn check_rss_platform<W: WorkloadSpec>(
     windows: bool,
     global: MeasureObjective,
@@ -88,7 +87,6 @@ impl RunMetrics {
 pub use v2::*;
 
 // The v2 driver supplies sandbox invocations with the trial's mounts and rendered paths.
-#[allow(dead_code, reason = "v2 orchestration lands in W4")]
 mod v2 {
     use super::*;
     use crate::config::{CmdSpec, OracleV2, WorkloadV2};
@@ -681,7 +679,6 @@ pub fn classify_train_verdict_per_workload(
 }
 
 /// The measurements of a v2 candidate, kept apart by role from the start.
-#[allow(dead_code, reason = "Wave 2 returns it from the v2 bench")]
 #[derive(Debug, Clone)]
 pub struct MeasuredWorkloads {
     pub train: Vec<WorkloadBench>,
@@ -690,7 +687,6 @@ pub struct MeasuredWorkloads {
     pub verdict: Result<(), String>,
 }
 
-#[allow(dead_code, reason = "Wave 2 returns it from the v2 bench")]
 impl MeasuredWorkloads {
     pub fn new(
         objective: MeasureObjective,
@@ -710,14 +706,6 @@ impl MeasuredWorkloads {
             verdict,
         }
     }
-}
-
-pub fn check_regressions(
-    objective: MeasureObjective,
-    thresholds: &ParetoThresholds,
-    workloads: &[WorkloadBench],
-) -> Result<(), String> {
-    check_regressions_per_workload(objective, &BTreeMap::new(), thresholds, workloads)
 }
 
 /// Every objective keeps the limit on a measured RSS regression. Only missing RSS depends on it.
@@ -755,14 +743,6 @@ pub fn check_regressions_per_workload(
         }
     }
     Ok(())
-}
-
-pub fn pareto_verdict(
-    objective: MeasureObjective,
-    thresholds: &ParetoThresholds,
-    workloads: &[WorkloadBench],
-) -> Result<(), String> {
-    pareto_verdict_per_workload(objective, &BTreeMap::new(), thresholds, workloads)
 }
 
 /// No workload regresses, and at least one wins on its own objective.
@@ -821,6 +801,14 @@ mod tests {
     use super::MeasureTimeMetric::{Instructions, Wall};
     use super::*;
     use crate::fixture::temp;
+
+    fn pareto_verdict(
+        objective: MeasureObjective,
+        thresholds: &ParetoThresholds,
+        workloads: &[WorkloadBench],
+    ) -> Result<(), String> {
+        pareto_verdict_per_workload(objective, &BTreeMap::new(), thresholds, workloads)
+    }
 
     #[test]
     fn strict_metrics_check_both_sides_and_enforce_preflight() {

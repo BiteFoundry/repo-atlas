@@ -3,18 +3,20 @@
 //! worktree's branch) it belongs to: what `--resume` continues and `report` sums up.
 
 use crate::beam;
-use crate::config::{self, Config, Objective};
-use crate::context::{Pack, pack, pack_with_diff};
+use crate::config::{self, Config};
+use crate::context::{Pack, pack, pack_with_memory};
 use crate::gate::{self, Before, Gate, NO_BENCH, shell};
-use crate::measure::{HOLDOUT_FAILED, Stage2Verdict, WorkloadBench};
+use crate::measure::{self, HOLDOUT_FAILED, Stage2Verdict, WorkloadBench};
+use crate::memory::{self, MemoryPolicy};
 use crate::triage::{self, Candidate, ScopeFilter, TriageScope, candidates, rsi_candidates};
+use crate::workspace::{self, Learning};
 use crate::{Mode, Queue, RunArgs, agent, cpp, ledger, load_atlas, report};
 use anyhow::{Context as _, Error};
 use atlas_engine::MetricsSidecar;
 use atlas_model::Atlas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -477,11 +479,25 @@ fn cpp_language(cmd: &str) -> bool {
 }
 
 pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
-    if cfg!(windows) && matches!(cfg.target.objective, Objective::Memory | Objective::Pareto) {
-        anyhow::bail!("peak RSS requires Linux/macOS or WSL2");
-    }
+    // The roles of all workloads, whichever of them this run selects.
+    let roles: BTreeMap<_, _> = cfg
+        .workloads
+        .iter()
+        .map(|w| (w.name.clone(), w.holdout))
+        .collect();
+    config::select_train_workloads(&mut cfg.workloads, &a.workload)?;
+    measure::check_rss_platform(cfg!(windows), cfg.target.objective, &cfg.workloads)
+        .map_err(Error::msg)?;
     let repo = std::path::absolute(&a.repo)?;
     let root = repo.join(".atlas-harness");
+    let policy = MemoryPolicy {
+        enabled: !a.memory.no_memory,
+        retry_memory: a.retry_memory,
+    };
+    let memory_file = memory::resolve_path(a.memory.memory.as_deref(), &root)?;
+    if policy.enabled {
+        memory::check_v1_path(&memory_file, &repo)?;
+    }
     let corpus = a.corpus.clone().unwrap_or_else(|| root.join("corpus"));
     let log_file = root.join("log.jsonl");
     let (earlier, branch) = if a.resume {
@@ -499,15 +515,21 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     let base_file = state.join("base.json");
     let before = config::before_bin(&state);
     let roles_file = state.join("workloads.json");
-    let roles: BTreeMap<_, _> = cfg
-        .workloads
-        .iter()
-        .map(|w| (w.name.clone(), w.holdout))
-        .collect();
+    let selected_file = state.join("workload-selection.json");
+    let selected: BTreeSet<String> = a.workload.iter().cloned().collect();
     let control = if a.resume {
         anyhow::ensure!(
             wt.join(".git").is_file() && Gate::control_bin_exe(&state).is_file(),
             NO_RESUME
+        );
+        let saved: BTreeSet<String> = if selected_file.is_file() {
+            serde_json::from_slice(&fs::read(&selected_file)?)?
+        } else {
+            BTreeSet::new()
+        };
+        anyhow::ensure!(
+            saved == selected,
+            "--resume needs the --workload options the run started with: {saved:?}"
         );
         let mut pinned: BTreeMap<String, bool> = if roles_file.is_file() {
             serde_json::from_slice(&fs::read(&roles_file)?)?
@@ -546,8 +568,16 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
         state.join("control-bin")
     } else {
         add_worktree(&repo, &branch, &wt)?;
-        Gate::freeze_control_bin(&state, a.control_bin.as_deref()).map_err(Error::msg)?
+        let control = Gate::freeze_control_bin(&state, a.control_bin.as_deref());
+        if !selected.is_empty() {
+            fs::write(&selected_file, serde_json::to_vec(&selected)?)?;
+        }
+        control.map_err(Error::msg)?
     };
+    let learning = Learning::open(&state, policy, memory_file, a.resume, &cfg.workloads)?;
+    // What an interrupted run logged last may not be in the memory yet.
+    let own = earlier.iter().filter(|r| r["run"] == branch).cloned();
+    learning.remember(&own.collect::<Vec<_>>())?;
     let setup = Gate {
         control_bin_dir: Some(control),
         submodules: &[],
@@ -659,9 +689,13 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
         fs::write(root.join("runs/latest-rsi"), &branch)?;
     }
     gate.cpp = cpp::is_cpp(&base);
+    let roots_file = state.join("metrics.roots");
+    let roots_hash = |roots: &[String]| workspace::sha(json!(roots).to_string().as_bytes());
+    let roots = roots_hash(&cfg.profile.effective_roots());
     let reprofile = || {
         gate.run_rsi_profile(&cfg, &corpus, &before)
-            .map_err(Error::msg)
+            .map_err(Error::msg)?;
+        anyhow::Ok(fs::write(&roots_file, &roots)?)
     };
     if !a.resume {
         reprofile()?;
@@ -690,7 +724,9 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
         if profile {
             let head = gate.git(&["rev-parse", "HEAD"]).map_err(Error::msg)?;
             let recorded = fs::read_to_string(state.join("metrics.head")).unwrap_or_default();
-            if !metrics.is_file() || recorded.trim() != head.trim() {
+            // A run from before v0.8.0 did not record its roots.
+            let profiled = fs::read_to_string(&roots_file).unwrap_or_else(|_| roots_hash(&[]));
+            if !metrics.is_file() || recorded.trim() != head.trim() || profiled != roots {
                 reprofile()?;
             }
         }
@@ -718,6 +754,7 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
             },
             rows,
             log: &mut log,
+            learning: &learning,
         };
         if let Some(active) = batch.take() {
             active.resume(&mut current, &mut base, &mut slots)?;
@@ -856,6 +893,7 @@ pub struct RsiRound<'a> {
     prev_sidecar: Option<MetricsSidecar>,
     pub rows: Vec<Value>,
     log: &'a mut File,
+    learning: &'a Learning,
 }
 
 impl RsiRound<'_> {
@@ -877,7 +915,7 @@ impl RsiRound<'_> {
         let mut skip = resume.completed_in_round;
         let mut pending = Vec::new();
         let pick = |queue: &Queue, skip: &HashSet<String>, id: Option<&str>| {
-            triage::rsi_candidates_scoped(
+            triage::rsi_candidates_scoped_with_memory(
                 base,
                 queue,
                 target.objective,
@@ -889,6 +927,7 @@ impl RsiRound<'_> {
                 target.scope,
                 self.gate.wt,
                 &scope,
+                Some(&self.learning.memory),
             )
         };
         if let Some((id, attempt)) = resume.interrupted {
@@ -1143,13 +1182,16 @@ impl RsiRound<'_> {
         if self.gate.cpp {
             task.push_str("Avoid C/C++ undefined behavior (out-of-bounds access, uninitialized reads, strict aliasing violations, memory leaks) and keep public header/ABI compatibility with callers.\n");
         }
-        let Some(pack) = pack_with_diff(
+        let (sidecar, wt) = (self.sidecar.as_ref(), self.gate.wt);
+        triage::attach_briefs(base, std::slice::from_mut(&mut cand), sidecar, Some(wt))?;
+        let Some(pack) = pack_with_memory(
             base,
-            self.gate.wt,
+            wt,
             &cand,
-            self.sidecar.as_ref(),
+            sidecar,
             self.prev_sidecar.as_ref(),
             &history,
+            self.learning.lessons(&r.id),
         )?
         else {
             return Ok(None);
@@ -1341,6 +1383,7 @@ impl RsiRound<'_> {
             fields.remove("memberFiles");
         }
         writeln!(self.log, "{row}")?;
+        self.learning.remember(std::slice::from_ref(&row))?;
         self.rows.push(row);
         Ok(())
     }
@@ -1469,6 +1512,9 @@ mod tests {
             cpp: false,
         };
         let mut log = File::create(dir.join("log")).unwrap();
+        let memory = dir.join("memory.jsonl");
+        let none: [config::Workload; 0] = [];
+        let learning = Learning::open(&dir, Default::default(), memory, false, &none).unwrap();
         for (seed, want) in [("a", [("a", 2), ("b", 1)]), ("c", [("c", 1), ("d", 1)])] {
             let cfg: Config = toml::from_str(&format!(
                 "version = 1\n[build]\nrelease_bin = 'x'\n[target]\nobjective = 'runtime'\ncandidates_per_round = 2\nseed = ['{seed}']"
@@ -1486,6 +1532,7 @@ mod tests {
                     json!({"run":"run","round":1,"candidate":"a","kind":"profile","fnHash":"a","attempt":1}),
                 ],
                 log: &mut log,
+                learning: &learning,
             };
             let resume = ledger::RoundResume {
                 interrupted: Some(("a".into(), 1)),

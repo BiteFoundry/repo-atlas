@@ -120,6 +120,7 @@ fn run_data(command: Command, stdout: &mut impl std::io::Write) -> Result<(), Fa
         Command::IngestCoverage(args) => print_summary(ingest::run_ingest_coverage(args)?, stdout),
         Command::IngestProfile(args) => print_summary(ingest::run_ingest_profile(args)?, stdout),
         Command::IngestHistory(args) => print_summary(ingest::run_ingest_history(args)?, stdout),
+        Command::Cache(args) => cache_cmd::run(args, stdout),
         Command::Update(args) => update::run(args, stdout),
         Command::Migrate(args) => migrate::run(&args, stdout),
         Command::Gate(args) => gate::run(&args, stdout),

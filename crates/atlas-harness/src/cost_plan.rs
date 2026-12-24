@@ -1,5 +1,4 @@
 //! Upper bounds on what a run costs, for `plan`.
-#![allow(dead_code)] // Wave 2 calls these from the plan command.
 use crate::config::ConfigV2;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};

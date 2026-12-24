@@ -95,6 +95,8 @@ pub(super) enum Command {
     IngestProfile(crate::ingest::IngestProfileArgs),
     /// 파일 단위 변경 이력(커밋, 줄 수, 작성자, OWNERS)을 지표 사이드카(repo-atlas-metrics/1)로 쓴다. mcp --metrics가 읽음
     IngestHistory(crate::ingest::IngestHistoryArgs),
+    /// 빌드 사이에 디스크에 남는 C/C++ 파싱 캐시를 정리한다
+    Cache(crate::cache_cmd::CacheArgs),
     /// 기준 atlas-data와 지금의 Rust나 C/C++ 작업 트리를 비교해 delta(repo-atlas-delta/1)를 쓴다. mcp --delta가 읽음
     Update(update::UpdateArgs),
     /// 옛 버전이 만든 C/C++ atlas-data에 지금 필요한 compileConfig.units와 snapshot.id를 채우고, 지금의 저장소와 얼마나 같은지 보고한다

@@ -1,5 +1,4 @@
 //! How a supplied `--atlas` compares with S0, and what each `cpp.atlas_mode` does with it.
-#![allow(dead_code)] // Wave 2 calls these from workspace.rs.
 use crate::{
     baseline::{Manifest, matches_path_prefix},
     cdb_remap::{self, Coverage},
@@ -253,7 +252,7 @@ pub(crate) fn analyze_adopt_diff(
 
 impl AdoptDiff {
     /// What `strict` refuses, one line each.
-    fn problems(&self) -> Vec<String> {
+    pub(crate) fn problems(&self) -> Vec<String> {
         let (u, h) = (&self.units, &self.file_hashes);
         let mut out = Vec::new();
         if !self.snapshot_id_match {

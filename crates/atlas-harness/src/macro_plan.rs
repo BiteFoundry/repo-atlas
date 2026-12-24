@@ -323,12 +323,7 @@ pub fn rust_definitions(atlas: &Atlas, root: &Path) -> BTreeMap<String, (String,
 }
 
 /// Rank only surviving candidates. Compute full reach counts for the chosen clusters.
-#[allow(dead_code)]
-pub fn select(atlas: &Atlas, view: &View<'_>, raw: Vec<Candidate>, limit: usize) -> Vec<Candidate> {
-    select_with_memory(atlas, view, raw, limit, None)
-}
-
-/// Rank surviving macro candidates, optionally demoting memory-flagged clusters before `limit`.
+/// A cluster that failed in earlier runs comes last.
 pub fn select_with_memory(
     atlas: &Atlas,
     view: &View<'_>,
@@ -433,7 +428,7 @@ mod tests {
         found[0].members.push("c".into());
         found.insert(0, other);
         let engine = atlas_engine::Engine::new(&a).unwrap();
-        let selected = select(&a, &engine.view(0), found, 2);
+        let selected = select_with_memory(&a, &engine.view(0), found, 2, None);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "macro:chain:a");
     }

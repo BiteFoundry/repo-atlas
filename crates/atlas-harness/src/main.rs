@@ -46,6 +46,7 @@ use atlas_engine::MetricsSidecar;
 use atlas_model::Atlas;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
+use workspace::stage_run::StageStop;
 
 #[derive(Clone, Copy, ValueEnum)]
 enum PlanFormat {
@@ -56,6 +57,11 @@ enum PlanFormat {
 enum ReportFormat {
     Md,
     Json,
+}
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum TriageFormat {
+    Json,
+    Markdown,
 }
 
 #[derive(Parser)]
@@ -90,6 +96,12 @@ enum Cmd {
         direction: triage::SeedDirection,
         #[arg(long, value_name = "SECS")]
         time_budget: Option<u64>,
+        /// 후보마다 근거, 가설, 부수 효과, 테스트를 붙인다
+        #[arg(long)]
+        brief: bool,
+        /// markdown은 --brief를 포함한다
+        #[arg(long, value_enum, default_value = "json")]
+        format: TriageFormat,
     },
     /// Run in a Git worktree (version = 1) or without Git using Perforce have or prepared files (version = 2).
     ///
@@ -119,6 +131,17 @@ enum Cmd {
         /// Replace identifying paths and names in plan output and diagnostics
         #[arg(long)]
         redact: bool,
+        /// Atlas of an earlier build, for the cost estimate
+        #[arg(long, value_name = "PATH")]
+        atlas: Option<PathBuf>,
+        /// Cost profile of an earlier build (repo-atlas build --cost-profile-out)
+        #[arg(long, value_name = "PATH")]
+        cost_profile: Option<PathBuf>,
+        /// Plan with this training workload only, and every holdout. Repeatable
+        #[arg(long, value_name = "NAME")]
+        workload: Vec<String>,
+        #[command(flatten)]
+        memory: MemoryFile,
     },
     /// Copy the baseline and what its links reach outside it to a folder for baseline = "prepared".
     ///
@@ -222,13 +245,62 @@ impl Queue {
 
 const DEFAULT_ATLAS_CMD: &str = "repo-atlas build .";
 
+/// The stage after which a version 2 run stops. One flag at most.
+#[derive(Args)]
+#[group(id = "stage_stop", multiple = false)]
+pub struct StageFlags {
+    /// Copy and index S0, then stop (v2). --resume goes on from there
+    #[arg(long)]
+    index_only: bool,
+    /// Stop once S0 is built (v2)
+    #[arg(long)]
+    build_only: bool,
+    /// Stop once the tests of S0 ran (v2)
+    #[arg(long)]
+    test_only: bool,
+    /// Stop once S0 is measured (v2)
+    #[arg(long)]
+    benchmark_only: bool,
+    /// Build, test and measure S0, then stop before optimization (v2).
+    #[arg(long)]
+    baseline_only: bool,
+}
+
+impl StageFlags {
+    pub(crate) fn stop(&self) -> Option<StageStop> {
+        [
+            (self.index_only, StageStop::IndexOnly),
+            (self.build_only, StageStop::BuildOnly),
+            (self.test_only, StageStop::TestOnly),
+            (self.benchmark_only, StageStop::BenchmarkOnly),
+            (self.baseline_only, StageStop::BaselineOnly),
+        ]
+        .into_iter()
+        .find_map(|(on, stop)| on.then_some(stop))
+    }
+}
+
+#[derive(Args)]
+pub struct MemoryFile {
+    /// What earlier RSI runs learned (default rsi-memory.jsonl in the state folder)
+    #[arg(long, value_name = "PATH")]
+    pub memory: Option<PathBuf>,
+    /// Neither read nor write the memory of earlier RSI runs
+    #[arg(long, conflicts_with = "memory")]
+    pub no_memory: bool,
+}
+
+fn atlas_mode(name: &str) -> Result<config::AtlasMode, String> {
+    serde_json::from_value(name.into())
+        .map_err(|_| "expected strict, partial or candidates-only".into())
+}
+
 #[derive(Args)]
 pub struct RunArgs {
     /// Git repository (v1) or analysis path for a Perforce have or prepared snapshot (v2)
     pub repo: PathBuf,
-    /// Build, test and measure S0, then stop before optimization (v2).
-    #[arg(long)]
-    pub baseline_only: bool,
+    #[command(flatten)]
+    pub stage: StageFlags,
     /// RSI TOML configuration. Use version = 1 for Git worktrees or version = 2 for isolated copies
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -255,6 +327,20 @@ pub struct RunArgs {
     /// Build report of the --atlas file (v2). Overrides [cpp].base_report
     #[arg(long, value_name = "PATH", requires = "atlas")]
     pub atlas_report: Option<PathBuf>,
+    /// How to use an --atlas that differs from S0 (v2): strict, partial or candidates-only. Overrides [cpp].atlas_mode
+    #[arg(long, value_name = "MODE", value_parser = atlas_mode, requires = "atlas")]
+    pub atlas_mode: Option<config::AtlasMode>,
+    /// Prefix to strip from the paths of --atlas (v2). Overrides [cpp].atlas_strip_prefix
+    #[arg(long, value_name = "PREFIX", requires = "atlas")]
+    pub atlas_strip_prefix: Option<String>,
+    /// Optimize for this training workload only. Holdouts are always checked. Repeatable
+    #[arg(long, value_name = "NAME", requires = "config")]
+    pub workload: Vec<String>,
+    #[command(flatten)]
+    pub memory: MemoryFile,
+    /// Do not hold back candidates that failed in earlier RSI runs
+    #[arg(long, conflicts_with = "no_memory")]
+    pub retry_memory: bool,
     /// Limit RSI candidates to what this command or function reaches. Repeatable
     #[arg(long, value_name = "ID", requires = "config")]
     pub seed: Vec<String>,
@@ -274,11 +360,11 @@ pub struct RunArgs {
         long,
         value_enum,
         conflicts_with = "agent_cmd",
-        required_unless_present_any = ["agent_cmd", "baseline_only"]
+        required_unless_present_any = ["agent_cmd", "stage_stop"]
     )]
     pub agent: Option<AgentPreset>,
     /// 에이전트 명령. 셸(sh -c, Windows는 cmd /C)로 worktree에서 실행하고 프롬프트를 표준 입력으로 준다: "claude -p", "codex exec -"
-    #[arg(long, conflicts_with = "agent", required_unless_present_any = ["agent", "baseline_only"])]
+    #[arg(long, conflicts_with = "agent", required_unless_present_any = ["agent", "stage_stop"])]
     pub agent_cmd: Option<String>,
     /// --agent 프리셋에 넘길 모델 이름
     // clap drops a requirement whose target conflicts with what was given, so both are said
@@ -479,10 +565,15 @@ fn main() -> anyhow::Result<()> {
             depth,
             direction,
             time_budget,
+            brief,
+            format,
         } => {
             queue.mode = mode;
-            // nothing the candidates of `pick_scoped` come from reads the reference index
-            let atlas = read_atlas(&atlas, true)?;
+            let markdown = format == TriageFormat::Markdown;
+            let brief = brief || markdown;
+            // only a brief reads the reference index
+            let atlas = read_atlas(&atlas, !brief)?;
+            let sidecar = queue.sidecar()?;
             let mut scope = triage::TriageScope {
                 include_prefix,
                 seeds: seed,
@@ -504,9 +595,16 @@ fn main() -> anyhow::Result<()> {
                     .map(str::to_owned)
                     .collect();
             }
-            match triage::pick_scoped(&atlas, &queue, queue.sidecar()?.as_ref(), &[], &scope)? {
-                triage::TriageOutcome::Complete(found) => {
-                    println!("{}", serde_json::to_string_pretty(&found)?)
+            match triage::pick_scoped(&atlas, &queue, sidecar.as_ref(), &[], &scope)? {
+                triage::TriageOutcome::Complete(mut found) => {
+                    if brief {
+                        triage::attach_briefs(&atlas, &mut found, sidecar.as_ref(), None)?;
+                    }
+                    if markdown {
+                        print!("{}", triage::format_markdown(&found));
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&found)?);
+                    }
                 }
                 triage::TriageOutcome::TimedOut(info) => {
                     println!("{}", serde_json::to_string(&info)?);
@@ -552,11 +650,17 @@ fn main() -> anyhow::Result<()> {
                     return workspace::run_v2(args, cfg);
                 }
             }
-            anyhow::ensure!(!args.baseline_only, "--baseline-only requires version = 2");
-            anyhow::ensure!(
-                args.atlas_report.is_none(),
-                "--atlas-report requires version = 2"
-            );
+            if let Some(stop) = args.stage.stop() {
+                let flag = workspace::stage_run::stage_stop_reason(stop).replace('_', "-");
+                anyhow::bail!("--{flag} requires version = 2");
+            }
+            for (given, flag) in [
+                (args.atlas_report.is_some(), "atlas-report"),
+                (args.atlas_mode.is_some(), "atlas-mode"),
+                (args.atlas_strip_prefix.is_some(), "atlas-strip-prefix"),
+            ] {
+                anyhow::ensure!(!given, "--{flag} requires version = 2");
+            }
             if let Some(cfg) = args.load_config(m)? {
                 return ratchet::run_rsi(args, cfg);
             }
@@ -571,6 +675,10 @@ fn main() -> anyhow::Result<()> {
             redact,
             check_execution,
             external_links_out,
+            atlas,
+            cost_profile,
+            workload,
+            memory,
         } => workspace::run_plan(
             &path,
             &config,
@@ -581,6 +689,10 @@ fn main() -> anyhow::Result<()> {
                 redact,
                 check_execution,
                 external_links_out,
+                atlas,
+                cost_profile,
+                workload,
+                memory,
             },
         ),
         Cmd::Prepare {

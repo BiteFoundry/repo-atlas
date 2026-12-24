@@ -57,9 +57,9 @@ C/C++ 실행과 재개 시 고정한 제어 바이너리의 `update --help`로 �
 | v2, have | p4 | P4 있음 | 상위 .git 유무와 무관하게 P4 실행 |
 | v2, have | auto·p4 | P4 없음·연결 실패 | 중단. Git 자동 전환 없음 |
 
-`plan`은 `--config`로 v2 파일을 지정한다. `--format text|json`을 지원한다. `--baseline-only` 생략 시 `run`은 `--agent claude|codex|agy`와 `--agent-cmd` 중 하나를 받는다. `--model`은 프리셋 전용이다. 사용자 에이전트는 소스 루트에서 프롬프트를 표준 입력으로 받는다. Unix는 `sh -c`, Windows는 `cmd /S /C`로 실행한다.
+`plan`은 `--config`로 v2 파일을 지정한다. `--format text|json`을 지원한다. S0까지만 실행하는 플래그(§4)가 없으면 `run`은 `--agent claude|codex|agy`와 `--agent-cmd` 중 하나를 받는다. `--model`은 프리셋 전용이다. 사용자 에이전트는 소스 루트에서 프롬프트를 표준 입력으로 받는다. Unix는 `sh -c`, Windows는 `cmd /S /C`로 실행한다.
 
-명시한 `--beam-width`, `--scope`, `--limit`, `--max-attempts`가 각각 rsi의 beam_width, scope, candidates_per_round, max_attempts를 덮어쓴다. `--readonly-prefix`는 금지 목록에 추가한다. `--exclude-prefix`는 후보에서 제외하며 `--target`은 함수 ID 하나를 지정한다. `--metrics`는 프로파일 sidecar, `--atlas`는 S0와 snapshot.id가 일치하는 atlas JSON이며 S0 재색인을 생략한다. `--atlas-report`는 그 atlas를 만든 빌드 보고서다(§2.3). `--seed`, `--seed-direction`, `--seed-depth`, `--include-prefix`는 rsi의 같은 이름 필드를 덮어쓴다. `--corpus` 생략 시 빈 전용 디렉터리를 쓴다.
+명시한 `--beam-width`, `--scope`, `--limit`, `--max-attempts`가 각각 rsi의 beam_width, scope, candidates_per_round, max_attempts를 덮어쓴다. `--readonly-prefix`는 금지 목록에 추가한다. `--exclude-prefix`는 후보에서 제외하며 `--target`은 함수 ID 하나를 지정한다. `--metrics`는 프로파일 sidecar, `--atlas`는 S0와 snapshot.id가 일치하는 atlas JSON이며 S0 재색인을 생략한다. `--atlas-report`는 그 atlas를 만든 빌드 보고서다. `--atlas-mode`와 `--atlas-strip-prefix`는 S0와 다른 atlas의 쓰임을 정한다(§2.3). `--seed`, `--seed-direction`, `--seed-depth`, `--include-prefix`는 rsi의 같은 이름 필드를 덮어쓴다. `--workload <NAME>`은 그 train 워크로드만 쓰며 여러 번 줄 수 있다. holdout은 항상 검사한다. `--corpus` 생략 시 빈 전용 디렉터리를 쓴다.
 
 v2에서 `--mode`, `--bench-bin`, `--bench-args`, `--bench-cmd`, `--gbench`, `--min-speedup-pct`, `--max-rss-pct`, `--build-cmd`, `--build-dir`, `--compile-commands`, `--target-dir`, `--test-cmd`, `--extra-check`, `--atlas-cmd`를 명시하면 충돌한다. 해당 항목은 TOML에 둔다.
 
@@ -70,9 +70,10 @@ v2에서 `--mode`, `--bench-bin`, `--bench-args`, `--bench-cmd`, `--gbench`, `--
 | `plan` | 설정, 경로, P4 info/client/where/opened/changes 또는 prepared 트리 | stdout과 오류 진단만. state, 캐시 생성 없음 |
 | `plan --full` | 추가로 have/files/fstat/where, reconcile 미리보기, 파일 검사. 복원용 print와 빌드 생략 | 빠른 계획과 동일 |
 | `plan --check-execution` | 도구·샌드박스와 CDB 점검 | 기본 계획과 동일 |
+| `plan --atlas <PATH> --cost-profile <PATH>` | atlas와 `build --cost-profile-out` 파일로 비용 추정을 보탠다 | 기본 계획과 동일 |
 | `plan --external-links-out <PATH>` | 링크 검사 완료 시 위반 내역 수집 | 지정 JSONL 파일 교체 |
 | `prepare` | 설정, 소스 트리, 링크 대상, CDB, P4 have 상태와 필요 시 print | `--out`, manifest, `--config-out`. `--dry-run`은 stdout만 |
-| `run --vcs p4` + have | 위 검사와 필요 시 print, 사후 재검사, 격리 실행 | state_root와 지정 export. 원본과 서버에 변경 명령 없음 |
+| `run --vcs p4` + have | 위 검사와 필요 시 print, 사후 재검사, 격리 실행 | state_root, 지정 export와 `--memory` 파일. 원본과 서버에 변경 명령 없음 |
 | `run` + prepared | 로컬 파일과 선택 manifest 검사, 격리 실행 | 같은 전용 경로. P4 호출 없음 |
 | `report` | state_root, report.json, log.jsonl 또는 기존 Git 저장소 조회 | stdout만 |
 
@@ -146,6 +147,7 @@ atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 \
 | workspace | `state_root` 필수, `source_subdir="."` | 원본 밖 실행 상태, 원본 루트 기준 분석 디렉터리 |
 | workspace | `editable` 필수, `readonly` | 분석 루트 기준 접두사 배열. 금지 규칙 우선 |
 | workspace | `external_inputs`, `static_generated_inputs` | workspace 루트 기준 실제 경로. 고정 의존성과 미리 생성한 입력을 복사·해시하고 읽기 전용으로 유지 |
+| workspace | `new_files="reject"` | 에이전트가 만든 새 파일을 거부한다. discard는 지우고 계속한다(§3) |
 | cpp | `compile_commands`, `cdb_cmd` | 하나 이상 필수. 둘 다 있으면 후보별 cdb_cmd 산출물 사용 |
 | cpp | `gen_cmd` | CDB보다 먼저 실행하는 헤더 생성 CmdSpec |
 | cpp | `path_map`, `include_roots` | `"/work/dev={workspace}"`, `"support={workspace}/shared/support"` 같은 매핑 문자열 배열 |
@@ -153,22 +155,24 @@ atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 \
 | cpp | `allowed_external_prefixes` | SDK 경로 배열. 원본 경로 예외나 샌드박스 마운트 권한을 주지 않는다 |
 | cpp | `jobs`, `cache_dir`, `fast_pch=false`, `pch_warm=false`, `cache_errors=false`, `max_rss` | 색인 자원과 캐시(§2.3) |
 | cpp | `base_report`, `index_cmd`, `allow_full_reindex=true` | S0 보고서, 외부 S0 색인 CmdSpec, 라운드 중 전체 재색인 허용(§2.3) |
+| cpp | `atlas_mode="strict"`, `atlas_strip_prefix` | S0와 다른 `--atlas`의 쓰임과 그 경로에서 뗄 접두사(§2.3) |
 | execution | `cwd="{workspace}"`, `env={}` | 기본 작업 경로와 문자열 환경변수 맵. P4로 시작하는 키 금지 |
 | execution | `sandbox="bwrap"`, `sandbox_cmd`, `ro_paths` | bwrap 또는 custom. custom은 격리 CmdSpec 필수. ro_paths는 bwrap의 추가 절대 경로 |
 | execution.stage.<name> | `network=false`, `ro_paths` | bwrap의 단계별 네트워크와 추가 읽기 전용 경로(§2.4) |
 | execution | `build`, `release_bin` | 필수 CmdSpec과 새 실행 파일 경로 |
-| execution | `test`, `test_format`, `extra_check` | 필수 테스트 CmdSpec과 json/junit/ctest. 선택 검사 CmdSpec을 먼저 실행 |
+| execution | `test`, `test_format`, `extra_check` | 필수 테스트 CmdSpec과 json/junit/ctest/exit-code. 선택 검사 CmdSpec을 먼저 실행 |
 | execution | `benchmark`, `command_timeout_seconds=600` | 측정 CmdSpec 생략 시 hyperfine. 명령별 제한 시간 |
 | rsi | `objective="runtime"`, `scope="micro"` | runtime/memory/pareto, micro/macro/hybrid |
 | rsi | `beam_width=1`, `max_rounds=2`, `candidates_per_round=2`, `max_attempts=1`, `max_wall_seconds=3600` | 병렬 폭, 라운드, 후보 수, 시도 수, 누적 시간 예산 |
 | rsi | `seed`, `seed_direction`, `seed_depth`, `include_prefix` | 후보 범위: 시드 배열, callees/callers/both, 홉 수, 파일 접두사 배열(§2.5) |
 | profile | `cpu_cmd`, `mem_cmd`, `strip_prefix` | 채널별 CmdSpec 배열과 프로파일 경로에서 제거할 접두사 배열 |
-| profile | `root` | 집계할 하위 트리의 함수나 커맨드. `ingest-profile --root`로 전달(§2.5) |
+| profile | `root`, `roots` | 집계할 하위 트리의 함수나 커맨드, 또는 그 배열. `ingest-profile --root`로 전달(§2.5) |
 | gate | `time_metric="instructions"`, `ab_pairs=8`, `final_verify=false` | instructions/wall, A/B 쌍 수, 마지막 S0 대 Sn 재검증 |
 | gate | `min_speedup_pct=3.0`, `min_rss_reduction_pct=3.0` | 목적별 최소 개선율(%) |
 | gate | `max_speed_regression_pct=2.0`, `max_rss_regression_pct=2.0` | 허용하는 최악의 회귀율(%) |
 | gate.complexity | `max_changed_loc`, `max_macro_changed_loc`, `max_fn_lines`, `max_fn_cyclomatic`, `max_fn_nesting` | 선택 정수 한도. 변경 줄, macro 변경 줄, 함수 줄, 순환 복잡도, 중첩 |
 | [[workloads]] | `name`, `cmd`, `oracle` 필수, `cwd` 선택, `holdout=false` | 고유한 단일 파일명, 직접 실행할 명령 문자열, 출력 비교 방식과 역할 |
+| [[workloads]] | `weight=1.0`, `objective` | 후보 점수의 가중치와 이 워크로드만의 목적. 생략하면 `rsi.objective` |
 | [[workloads]] | `comparator`, `comparator_version`, `comparator_version_cmd` | custom 비교기와 버전 문자열 또는 버전 CmdSpec |
 | output | `directory` 필수 | 예를 들어 `"{state}/export"`. runs 하위 금지 |
 
@@ -257,6 +261,16 @@ atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 \
 
 harness는 `snapshot.id`, `compileConfig.units`와 제어 바이너리의 `repo-atlas cdb units` 결과, `fileHashes`와 S0 파일 해시를 차례로 대조하고 하나라도 다르면 중단한다. `cdb units`가 필요하므로 `--control-bin`은 0.5.7 이상이어야 한다. 통과하면 `baseline-summary.json`에 `indexSkipped=true`, `indexSource="supplied"`, `durationsMs.index=0`이 남는다.
 
+v0.8.0부터 대조 결과 전체를 표로 stderr에 쓰고 `baseline-summary.json`의 `atlasAdopt`에 남긴다. 다른 atlas를 버리지 않으려면 `--atlas-mode`(`[cpp].atlas_mode`)를 고른다.
+
+| 값 | S0와 다를 때 |
+|---|---|
+| `strict` | 기본값. 중단한다 |
+| `partial` | S0 전체를 색인한다. `cache_dir`에 같은 번역 단위가 있으면 다시 파싱하지 않으며 실패한 파싱은 캐시에서 읽지 않는다. CDB의 `directory`가 `source_subdir` 밖이면 캐시 열쇠에 실행별 경로가 들어가 다른 실행과 공유되지 않는다 |
+| `candidates-only` | S0 전체를 색인하고 후보만 이 atlas에서 고른다. 파일과 심볼(없으면 이름)이 현재 부모의 함수 하나에만 맞는 후보만 남는다 |
+
+strict가 아니면 atlas 경로 앞의 폴더를 자동으로 떼어 맞춘다. 후보가 여럿이면 `--atlas-strip-prefix`로 지정한다.
+
 보고서는 `--atlas-report`, `[cpp].base_report` 순으로 고른다. `--shard`나 `--pch-warm`이 만든 부분 보고서는 거부한다. 둘 다 없으면 `compileConfig.units`로 포함 헤더 정보 없는 coverage를 만들고 모든 구성에 오류가 없었다고 본다. S0에 이미 오류가 있으면 보고서를 함께 준다.
 
 0.5.3 이하 atlas에는 `compileConfig.units`가 없다. 그 빌드의 전체 보고서를 `--atlas-report`로 주면 보고서의 번역 단위를 위와 같은 방법으로 대조한 뒤 S0에 채운다(v0.6.0). `snapshot.id`가 없거나 다르면 `repo-atlas migrate --atlas old.json --repo <폴더> --snapshot-id <S0_ID> --report old-report.json --out s0-atlas.json`으로 붙인다. S0 ID는 `plan --full`의 `baseline.snapshotId`다.
@@ -326,7 +340,7 @@ root = "report_timing"
 
 `run --seed report_timing`처럼 명령줄로도 준다. `run`에서 `seed`만 주면 방향은 `callees`, 깊이는 무제한이다. micro 후보는 시드 범위와 `include_prefix`를 모두 만족해야 한다. macro 후보는 모든 멤버와 편집할 정의 파일이 범위 안에 있어야 한다. 범위 밖 `--target`은 오류이고 재개한 후보에도 같은 범위를 적용한다. v1 설정에서는 `[target]`에 같은 네 필드를 쓴다.
 
-`profile.root`는 그 함수 아래의 호출 사슬만 남겨 비율을 다시 계산한다. `folded`, `perf script`, `firefox`, `dhat` 형식에서 쓴다. CDB 자체를 줄이려면 `repo-atlas cdb slice`를 쓴다.
+`profile.root`는 그 함수 아래의 호출 사슬만 남겨 비율을 다시 계산한다. `folded`, `perf script`, `firefox`, `dhat` 형식에서 쓴다. CDB 자체를 줄이려면 `repo-atlas cdb slice`를 쓴다. `profile.roots`로 여러 개를 준다. 둘 다 없고 `seed`가 있으면(방향 callees) 시드를 root로 쓰되 호출 사슬이 없는 프로파일에는 적용하지 않는다. `roots`를 여러 개 쓰려면 `--control-bin`이 0.8.0 이상이어야 한다.
 
 ## 3. 래퍼 계약
 
@@ -342,6 +356,8 @@ root = "report_timing"
 4. 분석은 실행 시작 시 복사한 `repo-atlas`로 수행한다. build와 update에 `--no-git --no-cmake --report`를 전달한다. 변경 목록은 `--changed-files-json` 문자열 배열로 보낸다. S0와 부모에 모두 있던 번역 단위의 오류와 파싱 실패는 허용한다. 새 오류나 실패, 후보가 영향을 준 TU의 파싱 실패는 재색인 없이 기각한다(v0.6.0). 기존 실패를 허용하려면 제어 바이너리가 0.6.0 이상이어야 한다. 수정 TU 또는 헤더 영향 TU가 coverage에서 빠졌으면 전체 분석을 재시도한다. `cpp.allow_full_reindex=false`면 재시도 없이 그 시도를 기각한다. 누락·실패가 계속되거나 그래프 검사가 실패하면 승격하지 않는다.
 5. 프로파일 명령은 `{profile_bin}` 또는 `{bin}`으로 현재 실행 파일을 사용하고 `{profile_out}` 또는 `{out}`에 `repo-atlas ingest-profile --input`이 읽을 프로파일을 쓴다. CPU와 메모리 채널을 함께 주면 합친다. 채널마다 유효한 기록이나 매핑된 함수가 0건이면 프로파일 오류로 중단한다. 후보가 없으면 보고서의 `no_candidates`, 분석 범위, 프로파일과 함수 ID를 확인한다.
 
+에이전트는 기존 파일의 내용만 바꿀 수 있다. 추가, 삭제, 링크와 권한 변경은 종류와 경로를 적어 기각한다. `workspace.new_files="discard"`면 새 일반 파일만 지우고 검증을 계속하며 지운 경로를 `log.jsonl` 행의 `discardedFiles`에 남긴다. 나머지 변경은 그대로 기각한다.
+
 ### 전체 테스트
 
 `extra_check`가 있으면 먼저 실행한다. 테스트 래퍼는 매번 `{test_report}`에 새 일반 파일을 작성한다. `test_format="json"`의 최소 형태는 아래와 같다.
@@ -350,7 +366,7 @@ root = "report_timing"
 {"tests":[{"suite":"math","classname":"Compute","name":"T1","status":"pass"}]}
 ```
 
-`suite`와 `classname`은 생략하면 빈 문자열이다. `name`은 공백일 수 없다. 상태는 `pass`, `fail`, `timeout`, `error`, `skip`, `disabled` 중 하나다. 빈 배열, 중복 (suite, classname, name), 파싱 실패, 누락된 보고서, 프로세스 신호 종료는 실행 오류다. 비0 종료라도 유효한 보고서에 fail/timeout/error가 있으면 해당 결과를 수집한다. 기존 실패를 포함한 S0도 이 방식으로 기록한다. 종료 코드만 쓰는 `exit-code`는 허용하지 않는다.
+`suite`와 `classname`은 생략하면 빈 문자열이다. `name`은 공백일 수 없다. 상태는 `pass`, `fail`, `timeout`, `error`, `skip`, `disabled` 중 하나다. 빈 배열, 중복 (suite, classname, name), 파싱 실패, 누락된 보고서, 프로세스 신호 종료는 실행 오류다. 비0 종료라도 유효한 보고서에 fail/timeout/error가 있으면 해당 결과를 수집한다. 기존 실패를 포함한 S0도 이 방식으로 기록한다. 보고서를 만들 수 없으면 `test_format="exit-code"`(v0.8.0)를 쓴다. 명령 전체를 테스트 하나로 보고 종료 코드 0만 통과로 친다. 어느 테스트가 새로 실패했는지는 구분하지 못한다.
 
 `junit`과 `ctest`는 JUnit XML을 읽는다. CTest라면 `ctest --test-dir "{build_dir}" --output-junit "{test_report}"`를 argv로 전달한다. 예시는 다음과 같다.
 
@@ -389,7 +405,7 @@ comparator_version_cmd = ["/opt/tools/check", "--version"]
 
 `time_wall_clock`(초)은 필수다. `instructions`는 명령어 수, `memory_peak_resident`는 최대 RSS(바이트)다. memory와 pareto는 RSS가 필요하다. 모든 제공 수치는 유한한 양수여야 하며 빠진 선택 지표는 키를 생략한다. 기본 hyperfine 경로는 `--shell=none --runs 1 --metrics ... --export-json`을 사용하고 `results[0].measurements[0].time_wall_clock.value` 등 지표별 value를 읽는다. 이 형식을 지원하지 않는 환경에서는 측정기를 지정한다.
 
-S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정된다. instructions로 고정한 뒤에는 누락 시 기각한다. A/B 쌍은 개선율과 양측 Wilcoxon 부호순위 검정에 사용한다. train에서 목적에 맞는 개선이 하나 이상이고 p < 0.05여야 한다. `ab_pairs`는 6 이상을 권장한다. holdout은 승자를 고르는 점수에 넣지 않고 회귀 한도를 검사한다. instructions 기준이어도 wall 회귀를 함께 본다.
+S0 사전 측정에 instructions가 없으면 그 워크로드는 wall로 고정된다. instructions로 고정한 뒤에는 누락 시 기각한다. A/B 쌍은 개선율과 양측 Wilcoxon 부호순위 검정에 사용한다. train에서 목적에 맞는 개선이 하나 이상이고 p < 0.05여야 한다. `ab_pairs`는 6 이상을 권장한다. 점수는 train 개선율의 `weight` 가중 평균이다. holdout은 train을 모두 잰 뒤에 재고 점수에 넣지 않으며 회귀 한도를 검사한다. 이름과 수치는 `log.jsonl`의 `holdouts`에만 남고 기각 사유는 `holdout_regression`이나 `holdout_failed`다. instructions 기준이어도 wall 회귀를 함께 본다.
 
 ### 샌드박스
 
@@ -407,6 +423,10 @@ atlas-harness run /work/dev/product --config atlas-rsi.toml --vcs p4 --resume --
 ```
 
 첫 명령은 수집·CDB 생성·인덱싱·빌드·테스트·측정 후 `stopReason="baseline_only"`로 종료한다. `private/baseline-summary.json`과 `report.json`의 `baselineSummary`에 단계별 시간(ms), 테스트 통과·실패 수, 지표·첫 측정값·oracle 해시가 남는다. 개별 실패는 비교 기준에 포함한다. 빌드·테스트 실행기·측정 실패 시 중단되며 비공개 요약에서 `failedPhase`와 종료 코드·출력 끝부분을 담은 `failedDetail`(v0.6.0)을 확인한다. 두 번째 명령은 S0 설정과 입력을 그대로 유지한 채 1라운드부터 시작하고 누적 시간을 이어 간다. 한 번 기록된 에이전트, 모델과 대상은 재개할 때도 같아야 한다.
+
+S0를 나눠 실행하려면(v0.8.0, v2 전용) `--index-only`, `--build-only`, `--test-only`, `--benchmark-only` 중 하나를 주고 다음 단계를 `--resume`과 함께 실행한다. 앞의 셋은 요약 JSON을 표준 출력에 쓰고 결과를 내보내지 않는다. `--test-only`의 `testExitCode`는 테스트 명령의 실제 종료 코드다. 진행 상황은 `private/s0-progress.json`에 남는다. 끝난 단계는 입력과 산출물의 해시를 확인한 뒤 건너뛰고, 달라졌으면 중단한다. `--benchmark-only`는 `--baseline-only`와 같은 지점에서 멈추며, 그 뒤 플래그 없는 `--resume`이 1라운드를 시작한다.
+
+시도 결과는 `state_root/rsi-memory.jsonl`(v1은 `.atlas-harness/rsi-memory.jsonl`)에 쌓인다. 다음 실행은 이 기록의 교훈을 프롬프트에 넣고 두 라운드 이상 통과하지 못한 후보를 큐 뒤로 보낸다. `--memory <PATH>`로 원본 밖의 다른 파일을 쓰고, `--no-memory`는 읽지도 쓰지도 않으며, `--retry-memory`는 순서를 미루지 않는다. 실행을 시작할 때의 기록을 `memory-snapshot.json`에 고정하므로 재개할 때는 같은 옵션을 준다. holdout의 이름과 수치는 기록하지 않는다.
 
 후보를 따로 좁혀 볼 때는 `atlas-harness triage base.json --mode struct --include-prefix core/ --seed main --direction callees --depth 2`를 쓴다. 반복한 접두사와 `--files-from <PATH>`의 파일 목록을 합친 뒤 시드 탐색 결과와 교차한다. `-`는 표준 입력이며 빈 줄과 `#` 주석은 무시한다. 시드는 여러 개 지정할 수 있고 기본 방향은 `both`, 깊이는 1이다. `--time-budget <초>` 초과 시 `incomplete=true` 객체 하나를 출력하고 코드 1로 종료한다.
 

@@ -2,12 +2,16 @@
 pub(crate) mod adopt;
 pub(crate) mod stage_run;
 use crate::{
-    PlanFormat, RunArgs, agent,
+    MemoryFile, PlanFormat, RunArgs, agent,
     baseline::{self, BaselineError, Manifest},
     cdb_remap::{self, CandidateIdentity, Coverage, CoverageError, RemapPaths},
-    config::{self, CmdSpec, ConfigDiagnostic, ConfigV2, OracleV2, Sandbox, VcsArg, WorkloadV2},
-    context, cpp, export, gate, load_atlas,
-    measure::{self, MeasureTimeMetric, WorkloadBench},
+    config::{
+        self, AtlasMode, CmdSpec, ConfigDiagnostic, ConfigV2, NewFilesPolicy, OracleV2, Sandbox,
+        VcsArg, WorkloadV2,
+    },
+    context, cost_plan, cpp, export, gate, ledger, load_atlas,
+    measure::{self, MeasureTimeMetric, MeasuredWorkloads, WorkloadBench},
+    memory::{self, MemoryEntry, MemoryPolicy, MemorySnapshot, MemoryView},
     p4::{self, MappingStatus, P4Client, P4Error, P4ErrorKind, ScopeMappingSummary},
     patch::{self, PatchStats, Tree},
     report,
@@ -15,10 +19,12 @@ use crate::{
     test_runner::{self, TestOutcome, TestReport},
     triage::{self, Candidate},
 };
+use adopt::AtlasUse;
 use anyhow::{Context, Error, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use stage_run::{S0Progress, S0Stage, StageClock, StageInputs, StageStop};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -28,6 +34,9 @@ use std::{
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// In S0 of `--atlas-mode candidates-only`: the supplied atlas, which candidates are picked from.
+const TRIAGE_ATLAS: &str = "triage-atlas.json";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,17 +61,14 @@ pub struct Current {
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Budget {
-    pub elapsed_seconds: u64,
-}
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct FsWorkspace {
     pub run_dir: PathBuf,
     /// The path given on the command line. A prepared copy is analyzed in original_root instead.
     pub cli_root: PathBuf,
     pub original_root: PathBuf,
     pub config: ConfigV2,
+    /// What earlier runs learned. None with --no-memory.
+    pub memory_file: Option<PathBuf>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,14 +150,24 @@ fn cache_dirs(cfg: &ConfigV2) -> Vec<PathBuf> {
     vec![dir.clone(), pch.into()]
 }
 
-fn protected_context(cfg: &ConfigV2, cli: &Path, root: Option<&Path>) -> ProtectedContext {
+/// The memory of earlier runs that the options name.
+fn memory_file(cfg: &ConfigV2, options: &MemoryFile) -> Result<PathBuf> {
+    memory::resolve_path(options.memory.as_deref(), &cfg.workspace.state_root)
+}
+
+fn protected_context(
+    cfg: &ConfigV2,
+    cli: &Path,
+    root: Option<&Path>,
+    memory_file: Option<&Path>,
+) -> ProtectedContext {
     let prepared = cfg.vcs.baseline == config::Baseline::Prepared;
     ProtectedContext {
         original: root.filter(|_| !prepared).unwrap_or(cli).into(),
         prepared_dir: cfg.vcs.prepared_dir.clone().filter(|_| prepared),
         runs_dir: cfg.workspace.state_root.join("runs"),
         extra_private: None,
-        memory_file: None,
+        memory_file: memory_file.map(Into::into),
     }
 }
 
@@ -359,6 +375,10 @@ pub(crate) struct PlanOptions {
     pub redact: bool,
     pub check_execution: bool,
     pub external_links_out: Option<PathBuf>,
+    pub atlas: Option<PathBuf>,
+    pub cost_profile: Option<PathBuf>,
+    pub workload: Vec<String>,
+    pub memory: MemoryFile,
 }
 
 pub(crate) fn run_plan(
@@ -373,12 +393,19 @@ pub(crate) fn run_plan(
         redact,
         check_execution: check,
         external_links_out,
+        atlas,
+        cost_profile,
+        workload,
+        memory,
     } = options;
     let mut display = redact.then(Redactor::default);
     let mut parsed = None;
     let mut discovered = None;
     let mut links = None;
+    let mut memory_path = None;
+    let mut cost = None;
     let mut errors = vec![];
+    let invalid = |field: &str, fix: &str| Error::from(ConfigDiagnostic::invalid(field, fix));
     let plan = (|| -> Result<Value, PlanFailure> {
         let cfg = parsed.insert(parse_plan_config(file)?);
         resolve_cpp_paths(cfg, file)?;
@@ -386,7 +413,15 @@ pub(crate) fn run_plan(
             eprintln!("--external-links-out requires --full for P4");
             std::process::exit(2);
         }
+        if !memory.no_memory {
+            memory_path = Some(memory_file(cfg, &memory)?);
+        }
         if let Some(r) = &mut display {
+            // ahead of the state root, which it may lie in
+            if let Some(path) = &memory_path {
+                r.roots
+                    .push((p4::slash(&string(path)), "<MEMORY_FILE>".into()));
+            }
             let state = p4::slash(&string(&cfg.workspace.state_root));
             let output = p4::slash(&cfg.output.directory.replace("{state}", &state));
             r.register_output(state, output);
@@ -394,6 +429,10 @@ pub(crate) fn run_plan(
                 r.id("wl", &w.name);
             }
         }
+        config::select_train_workloads(&mut cfg.workloads, &workload)
+            .map_err(|_| invalid("--workload", "name training workloads of the configuration"))?;
+        measure::check_rss_platform(cfg!(windows), cfg.rsi.objective, &cfg.workloads)
+            .map_err(|why| invalid("rsi.objective", &why))?;
         errors = plan_diagnostics(cfg, path, vcs, check)?;
         if errors
             .iter()
@@ -414,7 +453,20 @@ pub(crate) fn run_plan(
             r.roots
                 .push((p4::slash(&string(root)), "<CLIENT_ROOT>".into()));
         }
-        let mut result = baseline::snapshot(
+        if let Some(file) = &memory_path {
+            memory::check_v2_path(file, root, cfg)
+                .map_err(|_| invalid("--memory", "choose a file outside the sources"))?;
+        }
+        let atlas = atlas.as_deref().map(|p| {
+            anyhow::Ok(cost_plan::AtlasSummary {
+                file_bytes: p.metadata()?.len(),
+                functions: Some(crate::read_atlas(p, true)?.base.functions.len()),
+            })
+        });
+        let atlas = atlas.transpose().context("--atlas")?;
+        let index = cost_profile.as_deref().map(cost_plan::read_cost_profile);
+        let index = index.transpose()?;
+        let mut result = baseline::snapshot_with_bytes(
             cfg,
             client.as_ref(),
             None,
@@ -422,13 +474,30 @@ pub(crate) fn run_plan(
             external_links_out.is_some(),
         );
         links = match &mut result {
-            Ok(m) => m.link_outcome.take(),
+            Ok((m, _)) => m.link_outcome.take(),
             Err(e) => e
                 .downcast_mut::<BaselineError>()
                 .and_then(BaselineError::links)
                 .and_then(Option::take),
         };
-        Ok(inspect_baseline(cfg, root, client.as_ref(), full, result?))
+        let (manifest, workspace_bytes) = result?;
+        let estimate = cost.insert(cost_plan::estimate(
+            cfg,
+            cost_plan::CostInputs {
+                workspace_bytes,
+                available_bytes: cost_plan::available_bytes(&cfg.workspace.state_root),
+                atlas,
+                index,
+            },
+        ));
+        let mut v = inspect_baseline(cfg, root, client.as_ref(), full, manifest);
+        v["costEstimate"] = json!(estimate);
+        if let Some(file) = &memory_path
+            && !file.starts_with(config::normalized(&cfg.workspace.state_root)?)
+        {
+            v["writeScope"].as_array_mut().unwrap().push(json!(file));
+        }
+        Ok(v)
     })();
     let (mut v, mut stderr) = match plan {
         Ok(plan) => (plan, None),
@@ -445,7 +514,8 @@ pub(crate) fn run_plan(
     if let Some(cfg) = parsed {
         let root = discovered.as_ref().map(|(p, _)| p.as_path());
         if check {
-            check_execution(&cfg, root, path, full, &mut v, &mut errors);
+            let memory = memory_path.as_deref();
+            check_execution(&cfg, root, path, memory, full, &mut v, &mut errors);
         }
         if let (Some(out), Some(root), Some(scan)) =
             (external_links_out, root, links.filter(|l| l.completed))
@@ -494,7 +564,10 @@ pub(crate) fn run_plan(
         PlanFormat::Json => println!("{}", serde_json::to_string_pretty(&v)?),
         PlanFormat::Text => {
             for (k, x) in v.as_object().unwrap() {
-                println!("{k} = {x}");
+                match &cost {
+                    Some(cost) if k == "costEstimate" => print!("{k}:\n{cost}"),
+                    _ => println!("{k} = {x}"),
+                }
             }
         }
     }
@@ -541,6 +614,7 @@ fn check_execution(
     cfg: &ConfigV2,
     root: Option<&Path>,
     path: &Path,
+    memory: Option<&Path>,
     full: bool,
     v: &mut Value,
     errors: &mut Vec<ConfigDiagnostic>,
@@ -549,7 +623,7 @@ fn check_execution(
     let skip =
         |reason: &str| json!({"status":"not_checked","reason":reason,"fix":"","evidence":{}});
     let fail = |code: &str, reason: &str, fix: &str, e: Value| json!({"status":"fail","code":code,"reason":reason,"fix":fix,"evidence":e});
-    let protected = protected_context(cfg, path, root);
+    let protected = protected_context(cfg, path, root, memory);
     let sandbox = match preflight(cfg, &protected) {
         Ok(()) => pass(json!({"sandbox":cfg.execution.sandbox})),
         Err(e) => {
@@ -1351,7 +1425,7 @@ fn is_standard_p4_file_type(s: &str) -> bool {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn sha(data: &[u8]) -> String {
+pub(crate) fn sha(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 fn digest(path: &Path) -> Result<String> {
@@ -1510,7 +1584,12 @@ impl FsWorkspace {
     fn protected(&self) -> ProtectedContext {
         ProtectedContext {
             extra_private: Some(self.private()),
-            ..protected_context(&self.config, &self.cli_root, Some(&self.original_root))
+            ..protected_context(
+                &self.config,
+                &self.cli_root,
+                Some(&self.original_root),
+                self.memory_file.as_deref(),
+            )
         }
     }
     fn slot(&self, id: &str, attempt: u32) -> Result<Slot> {
@@ -1542,21 +1621,28 @@ impl FsWorkspace {
         slot: &Slot,
         baseline: &Manifest,
     ) -> Result<FrozenSource> {
-        self.freeze(parent, slot, baseline, false)
+        self.freeze(parent, slot, baseline, false, &mut vec![])
     }
+    /// `discarded` gets the new files that workspace.new_files = "discard" removed, on an error too.
     fn freeze(
         &self,
         parent: &Current,
         slot: &Slot,
         m: &Manifest,
         is_macro: bool,
+        discarded: &mut Vec<String>,
     ) -> Result<FrozenSource> {
         let mut base = TreeData::read(&self.snapshot(parent).join("src"))?;
-        let edited = TreeData::read(&slot.work.join("src"))?;
-        ensure!(
-            base.shape == edited.shape,
-            "creation, deletion, link, type or executable bit changed"
-        );
+        let src = slot.work.join("src");
+        let mut edited = TreeData::read(&src)?;
+        if self.config.workspace.new_files == NewFilesPolicy::Discard {
+            *discarded = stage_run::discard_new_files(&src, &base.shape, &edited.shape)?;
+            if !discarded.is_empty() {
+                edited = TreeData::read(&src)?;
+            }
+        }
+        let diff = stage_run::diff_shape(&base.shape, &edited.shape);
+        ensure!(diff.is_empty(), stage_run::format_shape_rejection(&diff));
         let allowed = baseline::editable_baseline_files(&self.config, m)?;
         let mut changed_files = Vec::new();
         for (name, bytes) in &edited.files {
@@ -1882,28 +1968,15 @@ impl FsWorkspace {
         fs::copy(bin, s.bin())?;
         permissions(&s.bin(), 0o555)
     }
-    fn tests(&self, s: &Slot, summary: Option<&mut Value>) -> Result<TestReport> {
+    /// The exit code of the test command and what it reported.
+    fn tests(&self, s: &Slot) -> Result<(Option<i32>, TestOutcome)> {
         let cfg = &self.config;
         let v = s.vars();
         if let Some(cmd) = &cfg.execution.extra_check {
             execute(self, &invoke(self, Stage::Test, cmd, &v)?)?;
         }
         let inv = invoke(self, Stage::Test, cfg.execution.test.as_ref().unwrap(), &v)?;
-        match test_runner::run(&cfg.execution, &self.protected(), &inv, &v["test_report"])? {
-            TestOutcome::Completed(t) => {
-                if let Some(v) = summary {
-                    let count = |status| t.tests.iter().filter(|t| t.status == status).count();
-                    v["tests"] = json!({"outcome":"completed","pass":count(test_runner::TestStatus::Pass),"fail":count(test_runner::TestStatus::Fail)});
-                }
-                Ok(t)
-            }
-            TestOutcome::RunnerError(e) => {
-                if let Some(v) = summary {
-                    v["tests"] = json!({"outcome":"runnerError","reason":e});
-                }
-                bail!("{e}")
-            }
-        }
+        test_runner::run_detailed(&cfg.execution, &self.protected(), &inv, &v["test_report"])
     }
     fn check_base(&self, base: &atlas_model::Atlas) -> Result<()> {
         if cpp::is_cpp(base) {
@@ -1937,6 +2010,7 @@ impl FsWorkspace {
         id: &str,
         parent: Option<&Path>,
         is_s0: bool,
+        cache_errors: bool,
     ) -> Result<(PathBuf, Coverage)> {
         let cfg = &self.config.cpp;
         let v = s.vars();
@@ -1968,7 +2042,7 @@ impl FsWorkspace {
                 c.arg("build")
                     .arg(src)
                     .args(["--lang", "cpp", "--snapshot-id", id]);
-                if cfg.cache_errors {
+                if cache_errors {
                     c.arg("--cache-errors");
                 }
             }
@@ -2064,77 +2138,115 @@ impl FsWorkspace {
         }
         let mut base = load_atlas(out)?;
         self.check_base(&base)?;
-        let cov = self.adopt(s, m, &mut base, has_report.then_some(report))?;
+        let report = has_report.then_some(report.as_path());
+        let diff = self.compare_atlas(s, m, &base, report, AtlasMode::Strict)?;
+        let problems = diff.problems();
+        ensure!(problems.is_empty(), "{}", problems.join("\n"));
+        let cov = adopt_atlas(&mut base, report, diff)?;
         Ok((base, cov))
     }
-    /// Check that an atlas made outside this run describes S0. Returns its coverage. The report fills
-    /// in the compileConfig.units that an atlas from 0.5.3 lacks.
-    fn adopt(
+    /// Compare an atlas made outside this run with S0.
+    fn compare_atlas(
         &self,
         s: &Slot,
         m: &Manifest,
-        base: &mut atlas_model::Atlas,
+        base: &atlas_model::Atlas,
         report: Option<&Path>,
-    ) -> Result<Coverage> {
-        check_snapshot(base, m)?;
-        let mut legacy = None;
-        if cpp::is_cpp(base)
-            && cpp::base_units(base).is_empty()
-            && let Some(path) = report
-        {
-            let (coverage, mut units) = cdb_remap::load_full_report_legacy(path, base)?;
-            units.sort();
-            base.compile_config.get_or_insert_default().units = units;
-            legacy = Some(coverage);
-        }
-        let base = &*base;
+        mode: AtlasMode,
+    ) -> Result<adopt::AdoptDiff> {
+        let cfg = &self.config;
+        let mut units: Vec<String> = vec![];
         if cpp::is_cpp(base) {
             let mut c = self.control_cmd();
             c.args(["cdb", "units"])
-                .arg(s.src().join(&self.config.workspace.source_subdir))
+                .arg(s.src().join(&cfg.workspace.source_subdir))
                 .arg("--compile-commands")
                 .arg(s.cdb().join("compile_commands.json"));
             self.scope_args(&mut c, &s.vars());
-            let units = gate::run(&mut c).map_err(|e| {
+            let out = gate::run(&mut c).map_err(|e| {
                 Error::msg(format!(
                     "upgrade --control-bin to 0.5.7+ to verify supplied/index_cmd compile units: {e}"
                 ))
             })?;
-            let units: Vec<String> = serde_json::from_str(&units).context("cdb units output")?;
-            let mut counts = BTreeMap::<&str, i64>::new();
-            for unit in &units {
-                *counts.entry(unit).or_default() += 1;
-            }
-            for unit in cpp::base_units(base) {
-                *counts.entry(unit).or_default() -= 1;
-            }
-            let sample = |sign: i64| -> Vec<&str> {
-                let odd = counts.iter().filter(|(_, n)| n.signum() == sign);
-                odd.map(|(unit, _)| *unit).take(5).collect()
-            };
-            let (missing, extra) = (sample(1), sample(-1));
-            ensure!(
-                missing.is_empty() && extra.is_empty(),
-                "S0 compileConfig.units mismatch: missing {missing:?}, extra {extra:?}"
-            );
+            units = serde_json::from_str(&out).context("cdb units output")?;
         }
-        let entries: BTreeMap<_, _> = (m.files.iter())
-            .filter(|e| !m.symlinks.contains_key(&e.workspace_rel))
-            .filter_map(|e| Some((e.analysis_rel.as_deref()?, e)))
-            .collect();
-        for (rel, hash) in base.file_hashes.iter().flatten() {
-            if let Some(entry) = entries.get(rel.as_str()) {
-                ensure!(
-                    hash.len() == 32 && entry.sha256.get(..32) == Some(hash.as_str()),
-                    "S0 atlas file hash mismatch: {rel}"
-                );
+        let strip = adopt::resolve_strip_prefix(
+            mode,
+            cfg.cpp.atlas_strip_prefix.as_deref(),
+            &cfg.workspace.source_subdir,
+            base,
+            m,
+        );
+        Ok(adopt::analyze_adopt_diff(base, report, m, &units, strip))
+    }
+    /// S0's atlas and its coverage. `supplied` is --atlas.
+    fn index_s0(
+        &self,
+        a: &RunArgs,
+        m: &Manifest,
+        supplied: Option<atlas_model::Atlas>,
+        summary: &mut Value,
+    ) -> Result<(atlas_model::Atlas, Coverage)> {
+        let (s, cfg) = (self.s0(), &self.config.cpp);
+        let mut cache_errors = cfg.cache_errors;
+        summary["indexSource"] = json!("builtin");
+        if let Some(mut atlas) = supplied {
+            let report = self.supplied_report(a);
+            let diff = self.compare_atlas(&s, m, &atlas, report, cfg.atlas_mode)?;
+            eprint!("{}", adopt::format_adopt_diff_table(&diff));
+            summary["atlasAdopt"] = json!(diff);
+            // An atlas without units takes them from the report.
+            if cfg.atlas_mode == AtlasMode::Strict
+                && !(cpp::base_units(&atlas).is_empty() && report.is_some())
+            {
+                self.check_base(&atlas)?;
             }
+            let used = adopt::decide_atlas_use(cfg.atlas_mode, &diff)?;
+            summary["indexSkipped"] = json!(used == AtlasUse::Adopt);
+            match used {
+                AtlasUse::Adopt => {
+                    summary["indexSource"] = json!("supplied");
+                    let cov = adopt_atlas(&mut atlas, report, diff)?;
+                    return Ok((atlas, cov));
+                }
+                AtlasUse::IndexS0 => (),
+                AtlasUse::IndexS0AndTriage => save(
+                    &s.work.join(TRIAGE_ATLAS),
+                    &adopt::normalize_triage_atlas(atlas, &diff.strip_prefix)?,
+                )?,
+            }
+            cache_errors = used.cache_errors(cache_errors);
+        } else if let Some(cmd) = &cfg.index_cmd {
+            summary["indexSource"] = json!("index_cmd");
+            return self.index_external(&s, m, cmd);
         }
-        match (legacy, report) {
-            (Some(coverage), _) => Ok(coverage),
-            (None, Some(path)) => cdb_remap::load_full_report(path, base),
-            (None, None) => Ok(cpp::assumed_coverage(base)),
-        }
+        let (built, cov) = self.index(&s, &m.snapshot_id, None, true, cache_errors)?;
+        let base = load_atlas(&built)?;
+        self.check_base(&base)?;
+        check_snapshot(&base, m)?;
+        Ok((base, cov))
+    }
+}
+/// The coverage of an atlas that describes S0. The report fills in the compileConfig.units that an
+/// atlas from 0.5.3 lacks.
+fn adopt_atlas(
+    base: &mut atlas_model::Atlas,
+    report: Option<&Path>,
+    diff: adopt::AdoptDiff,
+) -> Result<Coverage> {
+    if let Some((coverage, units)) = diff.legacy {
+        base.compile_config.get_or_insert_default().units = units;
+        return Ok(coverage);
+    }
+    match report {
+        Some(path) => cdb_remap::load_full_report(path, base),
+        None => Ok(cpp::assumed_coverage(base)),
+    }
+}
+fn completed(outcome: TestOutcome) -> Result<TestReport> {
+    match outcome {
+        TestOutcome::Completed(t) => Ok(t),
+        TestOutcome::RunnerError(e) => bail!("{e}"),
     }
 }
 fn check_snapshot(base: &atlas_model::Atlas, m: &Manifest) -> Result<()> {
@@ -2156,6 +2268,10 @@ struct Bench<'a> {
     clock: Option<&'a Clock>,
 }
 impl Bench<'_> {
+    fn requires_rss(&self, w: &WorkloadV2) -> bool {
+        let global = self.fs.config.rsi.objective;
+        measure::requires_rss(measure::effective_objective(global, w.objective))
+    }
     fn trial(
         &self,
         w: &WorkloadV2,
@@ -2256,7 +2372,7 @@ impl Bench<'_> {
             return Ok(None);
         }
         measure::write_workload_argv_json(&json, &argv)?;
-        let rss = cfg.rsi.objective != config::Objective::Runtime;
+        let rss = self.requires_rss(w);
         let output = (w.oracle != OracleV2::StdoutEqual).then_some(out.as_path());
         let m = if let Some(cmd) = &cfg.execution.benchmark {
             measure::run_custom_measure_trial(&metrics, output, metric, rss, || {
@@ -2312,45 +2428,54 @@ impl Bench<'_> {
         Ok(trials)
     }
 
-    fn measure(&self) -> Result<Vec<WorkloadBench>> {
+    fn pairs(&self, w: &WorkloadV2, instructions: bool) -> Result<WorkloadBench> {
+        let lock = if instructions {
+            MeasureTimeMetric::Instructions
+        } else {
+            MeasureTimeMetric::Wall
+        };
+        self.trial(w, true, 0, Some(lock))?;
+        let mut seq = 0;
+        let pairs = self.fs.config.gate.ab_pairs;
+        measure::measure_pairs(&w.name, lock, pairs, self.requires_rss(w), |after| {
+            seq += 1;
+            self.trial(w, after, seq, Some(lock))
+                .map(Option::unwrap)
+                .map_err(|e| format!("{e:#}"))
+        })
+        .map_err(Error::msg)
+    }
+    /// Measures the training workloads into `row["workloads"]`, then the holdouts into
+    /// `row["holdouts"]`, the only place that names a holdout or its error.
+    fn measure(&self, row: &mut Value) -> Result<()> {
         let cfg = &self.fs.config;
         let locks: BTreeMap<String, bool> = load(&self.fs.private().join("baseline/metrics.json"))?;
-        let (obj, t) = gate::thresholds(cfg.rsi.objective, &cfg.gate);
-        let mut train = Vec::new();
-        let mut hold = Vec::new();
-        for w in &cfg.workloads {
-            let lock = if locks[&w.name] {
-                MeasureTimeMetric::Instructions
-            } else {
-                MeasureTimeMetric::Wall
-            };
-            self.trial(w, true, 0, Some(lock))?;
-            let mut seq = 0;
-            let b = measure::measure_pairs(
-                &w.name,
-                lock,
-                cfg.gate.ab_pairs,
-                obj != measure::MeasureObjective::Runtime,
-                |after| {
-                    seq += 1;
-                    self.trial(w, after, seq, Some(lock))
-                        .map(Option::unwrap)
-                        .map_err(|e| format!("{e:#}"))
-                },
-            )
-            .map_err(Error::msg)?;
-            if w.holdout {
-                hold.push(b);
-            } else {
-                train.push(b);
+        let of = |holdout| cfg.workloads.iter().filter(move |w| w.holdout == holdout);
+        let train: Vec<_> = of(false)
+            .map(|w| self.pairs(w, locks[&w.name]))
+            .collect::<Result<_>>()?;
+        let mut holdout = Vec::new();
+        for w in of(true) {
+            match self.pairs(w, locks[&w.name]) {
+                Ok(b) => holdout.push(b),
+                Err(e) => {
+                    let mut all = json!(holdout);
+                    let failed = json!({"name":w.name,"error":format!("{e:#}")});
+                    all.as_array_mut().unwrap().push(failed);
+                    row["workloads"] = json!(train);
+                    row["holdouts"] = all;
+                    bail!(ledger::HOLDOUT_FAILED);
+                }
             }
         }
-        measure::pareto_verdict(obj, &t, &train).map_err(Error::msg)?;
-        measure::check_regressions(obj, &t, &hold)
-            .map_err(Error::msg)
-            .context("holdout check failed")?;
-        train.extend(hold);
-        Ok(train)
+        let (obj, limits) = gate::thresholds(cfg.rsi.objective, &cfg.gate);
+        let own = config::workload_objectives(&cfg.workloads);
+        let measured = MeasuredWorkloads::new(obj, &own, &limits, train, holdout);
+        row["workloads"] = json!(measured.train);
+        if !measured.holdout.is_empty() {
+            row["holdouts"] = json!(measured.holdout);
+        }
+        measured.verdict.map_err(Error::msg)
     }
 }
 
@@ -2358,10 +2483,13 @@ fn tree_hash(dir: &Path) -> Result<String> {
     TreeData::read(dir)?.hash()
 }
 fn tuple(dir: &Path) -> Result<Value> {
-    Ok(
-        json!({"source":tree_hash(&dir.join("src"))?,"gen":tree_hash(&dir.join("gen"))?,"cdb":tree_hash(&dir.join("cdb"))?,
-        "binary":digest(&dir.join("release-bin"))?,"atlas":digest(&dir.join("base.json"))?,"coverage":digest(&dir.join("coverage.json"))?,"tests":digest(&dir.join("tests.json"))?}),
-    )
+    let mut v = json!({"source":tree_hash(&dir.join("src"))?,"gen":tree_hash(&dir.join("gen"))?,"cdb":tree_hash(&dir.join("cdb"))?,
+        "binary":digest(&dir.join("release-bin"))?,"atlas":digest(&dir.join("base.json"))?,"coverage":digest(&dir.join("coverage.json"))?,"tests":digest(&dir.join("tests.json"))?});
+    let triage = dir.join(TRIAGE_ATLAS);
+    if triage.try_exists()? {
+        v["triageAtlas"] = json!(digest(&triage)?);
+    }
+    Ok(v)
 }
 fn program(name: &Path) -> Result<PathBuf> {
     if name.is_file() {
@@ -2546,7 +2674,7 @@ impl FsWorkspace {
             s0_snapshot_id: baseline::s0_snapshot_id(m)?,
             baseline_json_sha256: digest(&self.private().join("baseline.json"))?,
             s0_config_sha256: sha(&serde_json::to_vec(&settings)?),
-            agent_config_sha256: (!a.baseline_only)
+            agent_config_sha256: (a.stage.stop().is_none())
                 .then(|| sha(json!(agent).to_string().as_bytes())),
             cdb_and_rsp_sha256: tree_hash(&s.cdb())?,
             generated_inputs_sha256: tree_hash(&s.work.join("gen"))?,
@@ -2560,15 +2688,9 @@ impl FsWorkspace {
         a.atlas.as_ref()?;
         (a.atlas_report.as_deref()).or(self.config.cpp.base_report.as_deref())
     }
-    fn initialize(
-        &self,
-        a: &RunArgs,
-        client: Option<&P4Client>,
-        control: &gate::ResolvedControl,
-        corpus: &Path,
-    ) -> Result<()> {
+    /// The folders of a new run and its copy of the control binary.
+    fn create(&self, control: &gate::ResolvedControl) -> Result<()> {
         let p = self.private();
-        let s = self.s0();
         fs::create_dir_all(p.join("baseline"))?;
         fs::create_dir_all(p.join("control-bin"))?;
         fs::create_dir(self.run_dir.join("work"))?;
@@ -2577,85 +2699,153 @@ impl FsWorkspace {
         if let Some(lib) = &control.libclang_path {
             fs::write(p.join("control-bin/libclang.path"), string(lib))?;
         }
-        let mut summary = json!({"durationsMs":{}});
-        let summary_file = p.join("baseline-summary.json");
-        macro_rules! timed {
-            ($name:literal, $work:expr) => {{
-                let start = Instant::now();
-                let result = $work;
-                summary["durationsMs"][$name] = json!(start.elapsed().as_millis());
-                if let Err(err) = &result {
-                    summary["failedPhase"] = json!($name);
-                    summary["failedDetail"] = json!(format!("{err:#}"));
-                    save(&summary_file, &summary)?;
-                }
-                result?
-            }};
+        Ok(())
+    }
+    /// The stages of an interrupted S0 that need not run again, ready for the next one.
+    fn resume_s0(&self, inputs: &StageInputs) -> Result<S0Progress> {
+        let progress = stage_run::load_progress(self)?.context(
+            "the last run ended in S0 and recorded no stages, start a new run without --resume",
+        )?;
+        let done = stage_run::verify_completed_stages(self, inputs, &progress)?;
+        if let Some(next) = S0Stage::ALL.get(done.len()) {
+            stage_run::cleanup_failed_stage_artifacts(self, *next)?;
         }
-        let supplied = a.atlas.as_deref().map(load_atlas).transpose()?;
-        // `adopt` takes missing units from the report.
-        if let Some(base) = &supplied
-            && !(cpp::base_units(base).is_empty() && self.supplied_report(a).is_some())
-        {
-            self.check_base(base)?;
-        }
-        let m = timed!(
-            "collect_s0",
-            baseline::collect(&self.config, client, &s.src())
-        );
-        save(&p.join("baseline.json"), &m)?;
-        let tree = TreeData::read(&s.src())?;
-        for file in tree.files.keys() {
-            let path = s.src().join(file);
-            let mut perm = path.metadata()?.permissions();
-            perm.set_readonly(true);
-            fs::set_permissions(path, perm)?;
-        }
-        tree.seal_dirs(&s.src())?;
-        drop(tree);
-        s.init()?;
-        timed!("generate_cdb", self.generate(&s));
-        let source;
-        let (base, cov) = if let Some(mut base) = supplied {
-            source = "supplied";
-            let cov = timed!(
-                "index",
-                self.adopt(&s, &m, &mut base, self.supplied_report(a))
-            );
-            summary["durationsMs"]["index"] = json!(0);
-            summary["indexSkipped"] = json!(true);
-            (base, cov)
-        } else if let Some(cmd) = &self.config.cpp.index_cmd {
-            source = "index_cmd";
-            timed!("index", self.index_external(&s, &m, cmd))
-        } else {
-            source = "builtin";
-            let (built, cov) = timed!("index", self.index(&s, &m.snapshot_id, None, true));
-            let base = load_atlas(&built)?;
-            self.check_base(&base)?;
-            check_snapshot(&base, &m)?;
-            (base, cov)
-        };
-        summary["indexSource"] = json!(source);
-        save(&s.work.join("base.json"), &base)?;
-        save(&s.work.join("coverage.json"), &cov)?;
-        timed!("build", self.build(&s));
-        let tests = timed!("tests", self.tests(&s, Some(&mut summary)));
-        save(&s.work.join("tests.json"), &tests)?;
-        save(&p.join("baseline/tests.json"), &tests)?;
-        let workloads = timed!(
-            "measure_baseline",
-            Bench {
-                clock: None,
-                fs: self,
-                slot: &s,
-                before: s.bin(),
-                corpus,
+        // The first command of a run opens its folders again when it fails.
+        let s = self.s0();
+        for (stage, dir) in [
+            (S0Stage::CollectS0, s.src()),
+            (S0Stage::GenerateCdb, s.work.join("gen")),
+        ] {
+            if done.contains(&stage) {
+                TreeData::read(&dir)?.seal_dirs(&dir)?;
             }
-            .measure_baseline()
-        );
-        summary["workloads"] = json!(workloads);
-        save(&summary_file, &summary)?;
+        }
+        Ok(progress)
+    }
+    /// Runs the stages of S0 that `progress` lacks, through the last one that the options ask for.
+    /// Only a run of single stages, or one resumed from it, records them: that hashes the build folder.
+    fn run_s0(
+        &self,
+        inputs: &StageInputs,
+        client: Option<&P4Client>,
+        clock: &StageClock,
+        progress: &mut S0Progress,
+    ) -> Result<()> {
+        let a = inputs.args;
+        let stop = a.stage.stop();
+        let last = stop.map_or(S0Stage::MeasureBaseline, |stop| stop.last_stage());
+        let record = a.resume || stop.is_some();
+        let summary_file = self.private().join("baseline-summary.json");
+        let mut summary = json!({"durationsMs":{}});
+        if summary_file.is_file() {
+            summary = load(&summary_file)?;
+            let fields = summary
+                .as_object_mut()
+                .context("invalid baseline summary")?;
+            fields.retain(|k, _| !k.starts_with("failed"));
+        }
+        if record {
+            stage_run::save_progress(self, progress)?;
+        }
+        let pending =
+            |stage: &S0Stage| *stage <= last && !progress.completed_stages.contains(stage);
+        let stages: Vec<_> = S0Stage::ALL.into_iter().filter(pending).collect();
+        let mut supplied = None;
+        if stages.contains(&S0Stage::Index) {
+            supplied = a.atlas.as_deref().map(load_atlas).transpose()?;
+        }
+        for stage in stages {
+            let start = Instant::now();
+            let result =
+                self.s0_stage(stage, inputs, client, &mut supplied, &mut summary, progress);
+            let mut ms = start.elapsed().as_millis() as u64;
+            if stage == S0Stage::Index && summary["indexSkipped"] == true {
+                ms = 0;
+            }
+            let name = json!(stage);
+            summary["durationsMs"][name.as_str().unwrap()] = json!(ms);
+            if let Err(err) = &result {
+                summary["failedPhase"] = name;
+                summary["failedDetail"] = json!(format!("{err:#}"));
+            }
+            save(&summary_file, &summary)?;
+            if record {
+                if result.is_ok() {
+                    let digests = stage_run::stage_digests(self, inputs, stage)?;
+                    progress.complete(stage, digests, ms);
+                }
+                progress.elapsed_seconds = clock.elapsed();
+                stage_run::save_progress(self, progress)?;
+            }
+            result?;
+        }
+        Ok(())
+    }
+    fn s0_stage(
+        &self,
+        stage: S0Stage,
+        inputs: &StageInputs,
+        client: Option<&P4Client>,
+        supplied: &mut Option<atlas_model::Atlas>,
+        summary: &mut Value,
+        progress: &mut S0Progress,
+    ) -> Result<()> {
+        let (s, p) = (self.s0(), self.private());
+        match stage {
+            S0Stage::CollectS0 => {
+                let m = baseline::collect(&self.config, client, &s.src())?;
+                save(&p.join("baseline.json"), &m)?;
+                let tree = TreeData::read(&s.src())?;
+                for file in tree.files.keys() {
+                    let path = s.src().join(file);
+                    let mut perm = path.metadata()?.permissions();
+                    perm.set_readonly(true);
+                    fs::set_permissions(path, perm)?;
+                }
+                tree.seal_dirs(&s.src())?;
+                s.init()
+            }
+            S0Stage::GenerateCdb => self.generate(&s).map(drop),
+            S0Stage::Index => {
+                let m = load(&p.join("baseline.json"))?;
+                let (base, cov) = self.index_s0(inputs.args, &m, supplied.take(), summary)?;
+                save(&s.work.join("base.json"), &base)?;
+                save(&s.work.join("coverage.json"), &cov)
+            }
+            S0Stage::Build => self.build(&s),
+            S0Stage::Tests => {
+                let (code, outcome) = self.tests(&s)?;
+                progress.test_exit_code = code;
+                summary["tests"] = match &outcome {
+                    TestOutcome::Completed(t) => {
+                        use test_runner::TestStatus::{Fail, Pass};
+                        let count = |status| t.tests.iter().filter(|t| t.status == status).count();
+                        json!({"outcome":"completed","pass":count(Pass),"fail":count(Fail)})
+                    }
+                    TestOutcome::RunnerError(e) => json!({"outcome":"runnerError","reason":e}),
+                };
+                let tests = completed(outcome)?;
+                save(&s.work.join("tests.json"), &tests)?;
+                save(&p.join("baseline/tests.json"), &tests)
+            }
+            S0Stage::MeasureBaseline => {
+                let bench = Bench {
+                    clock: None,
+                    fs: self,
+                    slot: &s,
+                    before: s.bin(),
+                    corpus: inputs.corpus,
+                };
+                summary["workloads"] = json!(bench.measure_baseline()?);
+                Ok(())
+            }
+        }
+    }
+    /// Makes a measured S0 the current snapshot. current.json comes last: without it, a resumed run
+    /// does all of this again.
+    fn finish_s0(&self, inputs: &StageInputs, clock: &StageClock) -> Result<()> {
+        let (s, p, a) = (self.s0(), self.private(), inputs.args);
+        let m: Manifest = load(&p.join("baseline.json"))?;
         let meta = s.work.join("meta.json");
         save(
             &meta,
@@ -2663,10 +2853,16 @@ impl FsWorkspace {
         )?;
         save(
             &p.join("run_fingerprint.json"),
-            &self.fingerprint(a, &m, &control.bin, corpus)?,
+            &self.fingerprint(a, &m, inputs.control, inputs.corpus)?,
         )?;
-        save(&p.join("budget.json"), &Budget { elapsed_seconds: 0 })?;
-        self.append(&json!({"run":self.id(),"outcome":"baseline","snapshotId":m.snapshot_id}))?;
+        let budget = match a.stage.stop() {
+            Some(stop) => clock.budget(stop),
+            None => json!({"elapsedSeconds":clock.elapsed()}),
+        };
+        save(&p.join("budget.json"), &budget)?;
+        if !self.log_rows()?.iter().any(|r| r["outcome"] == "baseline") {
+            self.append(&json!({"run":self.id(),"outcome":"baseline","snapshotId":m.snapshot_id}))?;
+        }
         save(
             &p.join("current.json"),
             &Current {
@@ -2676,6 +2872,13 @@ impl FsWorkspace {
                 meta_sha256: digest(&meta)?,
             },
         )
+    }
+    fn log_rows(&self) -> Result<Vec<Value>> {
+        match fs::read_to_string(self.private().join("log.jsonl")) {
+            Ok(text) => Ok(report::rows(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e.into()),
+        }
     }
     // The chain is durable before appending the ledger. Resume can replay the last record.
     pub fn promote(&self, parent: &Current, s: &Slot, id: &CandidateIdentity) -> Result<Current> {
@@ -2840,8 +3043,51 @@ impl FsWorkspace {
     }
 }
 
+/// What a run learns from earlier ones, and what it leaves for later ones.
+pub(crate) struct Learning {
+    pub memory: MemoryView,
+    roles: BTreeMap<String, String>,
+    file: Option<PathBuf>,
+}
+impl Learning {
+    /// The snapshot in `dir`, which a new run takes of the memory `file`.
+    pub(crate) fn open<W: config::WorkloadSpec>(
+        dir: &Path,
+        policy: MemoryPolicy,
+        file: PathBuf,
+        resume: bool,
+        workloads: &[W],
+    ) -> Result<Self> {
+        let snapshot =
+            MemorySnapshot::open(&dir.join(memory::SNAPSHOT_FILE), policy, &file, resume)?;
+        let roles = config::workload_roles(workloads);
+        let memory = MemoryView::new(&snapshot, &roles);
+        let file = memory.policy.enabled.then_some(file);
+        Ok(Self {
+            memory,
+            roles,
+            file,
+        })
+    }
+    /// Adds the finished arms among the log's rows to the memory, which takes each of them once.
+    pub(crate) fn remember(&self, rows: &[Value]) -> Result<()> {
+        if let Some(file) = &self.file {
+            let entries = rows
+                .iter()
+                .filter_map(|r| MemoryEntry::from_row(r, &self.roles));
+            memory::append(file, &entries.collect::<Vec<_>>())?;
+        }
+        Ok(())
+    }
+    pub(crate) fn lessons(&self, candidate: &str) -> &[String] {
+        let hint = self.memory.hint_for(candidate);
+        hint.map_or(&[], |h| &h.lessons)
+    }
+}
+
 struct Round<'a> {
     fs: &'a FsWorkspace,
+    learning: &'a Learning,
     args: &'a RunArgs,
     manifest: &'a Manifest,
     parent: &'a Current,
@@ -2858,6 +3104,41 @@ struct Pass {
     agent_log: Option<String>,
 }
 impl Round<'_> {
+    /// What the run has tried so far, for the prompt of `c`: its own failures, then the rest.
+    fn history(&self, c: &Candidate) -> Result<String> {
+        let (fs, roles) = (self.fs, &self.learning.roles);
+        let rows = fs.log_rows()?;
+        let retry = ledger::v2_retry_feedback(&rows, roles, fs.id(), &c.id);
+        let mut rows = ledger::project_v2_rows_for_learning(&rows, roles);
+        rows.retain(|r| r["outcome"] != "reject" || ledger::candidate_id(r) != Some(&c.id));
+        // The section reads the columns of a version 1 log.
+        for row in &mut rows {
+            let of = row["candidate"].take();
+            for (key, from) in [
+                ("candidate", "id"),
+                ("file", "file"),
+                ("members", "members"),
+            ] {
+                row[key] = of[from].clone();
+            }
+            if row["outcome"] == "reject" {
+                row["outcome"] = json!("fail");
+                let verifying = !row["identity"].is_null();
+                row["stage"] = json!(if verifying { "verify" } else { "prepare" });
+            }
+            if let stats @ Value::Object(_) = &row["stats"] {
+                row["diffStat"] = json!(format!("+{} -{}", stats["added"], stats["deleted"]));
+            }
+        }
+        let ids: Vec<&str> = std::iter::once(&c.id)
+            .chain(&c.members)
+            .map(String::as_str)
+            .collect();
+        let others = ledger::prompt_section_for_cluster(&rows, fs.id(), &ids, &[&c.file]);
+        Ok(format!("{}\n{others}", retry.trim_start())
+            .trim_start()
+            .into())
+    }
     /// Under the run folder, where no sandbox stage can change it.
     fn agent_log(&self, s: &Slot) -> String {
         let slot = s.work.file_name().unwrap().to_string_lossy();
@@ -2868,19 +3149,32 @@ impl Round<'_> {
         let src = s.work.join("src");
         let parent = self.fs.snapshot(self.parent);
         let base = load_atlas(&parent.join("base.json"))?;
-        let mut queue = self.args.queue.clone();
-        let profile = self
-            .fs
-            .private()
-            .join(format!("metrics-{}.json", self.round));
-        if profile.is_file() {
-            queue.metrics = Some(profile);
-        }
-        let pack = context::pack(
+        let profile = |round: u32| {
+            let mut queue = self.args.queue.clone();
+            let file = self.fs.private().join(format!("metrics-{round}.json"));
+            let measured = file.is_file();
+            if measured {
+                queue.metrics = Some(file);
+            }
+            anyhow::Ok((queue.sidecar()?, measured))
+        };
+        let (sidecar, measured) = profile(self.round)?;
+        let previous = match self.round.checked_sub(1) {
+            Some(round) if measured => profile(round)?,
+            _ => (None, false),
+        };
+        let root = parent.join("src").join(&cfg.workspace.source_subdir);
+        let mut briefed = c.clone();
+        let briefs = std::slice::from_mut(&mut briefed);
+        triage::attach_briefs(&base, briefs, sidecar.as_ref(), Some(&root))?;
+        let pack = context::pack_with_memory(
             &base,
-            &parent.join("src").join(&cfg.workspace.source_subdir),
-            c,
-            queue.sidecar()?.as_ref(),
+            &root,
+            &briefed,
+            sidecar.as_ref(),
+            previous.0.as_ref().filter(|_| previous.1),
+            &self.history(c)?,
+            self.learning.lessons(&c.id),
         )?;
         let mut prompt = format!(
             "Optimize {:?} in {} {}:{} (analysis root {}). Preserve behavior, calls and tests. Edit existing writable files only. Arm {}.\n{}",
@@ -3006,6 +3300,7 @@ impl Round<'_> {
         s: &Slot,
         c: &Candidate,
         patch: Option<&[u8]>,
+        discarded: &mut Vec<String>,
     ) -> Result<(FrozenSource, CandidateIdentity)> {
         s.init()?;
         if let Some(diff) = patch {
@@ -3019,9 +3314,8 @@ impl Round<'_> {
         } else {
             self.agent(s, c)?;
         }
-        let frozen = self
-            .fs
-            .freeze(self.parent, s, self.manifest, !c.members.is_empty())?;
+        let is_macro = !c.members.is_empty();
+        let frozen = (self.fs).freeze(self.parent, s, self.manifest, is_macro, discarded)?;
         self.clock.check(self.fs)?;
         let cdb = self.fs.generate(s)?;
         let generated = tree_hash(&s.work.join("gen"))?;
@@ -3052,9 +3346,9 @@ impl Round<'_> {
             before: p.join("release-bin"),
             corpus: self.corpus,
         };
-        row["workloads"] = json!(bench.measure()?);
+        bench.measure(row)?;
         self.clock.check(self.fs)?;
-        let tests = self.fs.tests(s, None)?;
+        let tests = completed(self.fs.tests(s)?.1)?;
         test_runner::compare(
             &load(&self.fs.private().join("baseline/tests.json"))?,
             &load(&p.join("tests.json"))?,
@@ -3068,7 +3362,7 @@ impl Round<'_> {
         let parent = load(&p.join("coverage.json"))?;
         let check =
             |cov: &Coverage| cdb_remap::check_coverage_v2(&s0, &parent, cov, &frozen.changed_files);
-        let (delta, mut cov) = self.fs.index(s, &id.candidate_id, Some(&p), false)?;
+        let (delta, mut cov) = self.fs.index(s, &id.candidate_id, Some(&p), false, false)?;
         let mut head = match check(&cov) {
             Ok(()) => cpp::apply_update(&base, &crate::read(&delta)?, &cov).map_err(Error::msg)?,
             // The same sources fail the same way in a full index.
@@ -3078,7 +3372,8 @@ impl Round<'_> {
                     self.fs.config.cpp.allow_full_reindex,
                     "incomplete update coverage (cpp.allow_full_reindex = false): {e}"
                 );
-                let full = self.fs.index(s, &id.candidate_id, None, false)?;
+                let cache_errors = self.fs.config.cpp.cache_errors;
+                let full = (self.fs).index(s, &id.candidate_id, None, false, cache_errors)?;
                 cov = full.1;
                 check(&cov)?;
                 load_atlas(&full.0)?
@@ -3119,13 +3414,14 @@ impl Round<'_> {
                 .zip(jobs)
                 .map(|(s, c)| {
                     scope.spawn(move || {
-                        let result = self.prepare(&s, c, patch);
-                        (s, c, result)
+                        let mut discarded = vec![];
+                        let result = self.prepare(&s, c, patch, &mut discarded);
+                        (s, c, discarded, result)
                     })
                 })
                 .collect::<Vec<_>>();
             for thread in threads {
-                let (mut s, c, prepared) = thread
+                let (mut s, c, discarded, prepared) = thread
                     .join()
                     .map_err(|_| Error::msg("beam worker panicked"))?;
                 let mut row = json!({
@@ -3141,6 +3437,9 @@ impl Round<'_> {
                 if let Some(log) = &agent_log {
                     row["agentLog"] = json!(log);
                 }
+                if !discarded.is_empty() {
+                    row["discardedFiles"] = json!(discarded);
+                }
                 let result = prepared.and_then(|(f, id)| {
                     row["identity"] = json!(id);
                     row["snapshotId"] = json!(id.candidate_id);
@@ -3151,9 +3450,12 @@ impl Round<'_> {
                 });
                 match result {
                     Ok((f, id)) => {
-                        let score = crate::beam::score_workloads(
+                        let cfg = &self.fs.config;
+                        let score = crate::beam::score_workloads_weighted_objectives(
                             &row["workloads"],
-                            self.fs.config.rsi.objective,
+                            cfg.rsi.objective,
+                            Some(&config::workload_weights(&cfg.workloads)),
+                            Some(&config::workload_objectives(&cfg.workloads)),
                         );
                         row["outcome"] = json!("pass");
                         save(&s.attempt().join("row.json"), &row)?;
@@ -3168,7 +3470,8 @@ impl Round<'_> {
                     }
                     Err(e) => {
                         let reason = format!("{e:#}");
-                        s.tainted |= reason.contains("timed out");
+                        let holdouts = row["holdouts"].to_string();
+                        s.tainted |= [&reason, &holdouts].iter().any(|t| t.contains("timed out"));
                         row["tainted"] = json!(s.tainted);
                         row["outcome"] = json!("reject");
                         row["reason"] = json!(reason);
@@ -3180,6 +3483,7 @@ impl Round<'_> {
             Ok(())
         })?;
         passes.sort_by(|a, b| b.score.total_cmp(&a.score));
+        self.learning.remember(&self.fs.log_rows()?)?;
         Ok(passes)
     }
 }
@@ -3236,8 +3540,34 @@ impl Clock {
     }
 }
 impl FsWorkspace {
+    /// The root options of ingest-profile: the profile's own roots, else the seeds that candidates
+    /// are reached from.
+    fn profile_roots(&self) -> Result<Vec<String>> {
+        let (explicit, rsi) = (self.config.profile.effective_roots(), &self.config.rsi);
+        let callees = !matches!(rsi.seed_direction, Some(d) if d != triage::SeedDirection::Callees);
+        let seeds = if callees { rsi.seed.as_slice() } else { &[] };
+        let (flag, roots) = match explicit.as_slice() {
+            [] if seeds.is_empty() => return Ok(vec![]),
+            [_] => ("--root", explicit.as_slice()),
+            roots => {
+                let several = gate::Gate::control_bin_supports_multi_root(&self.control())?;
+                match (roots, several) {
+                    ([], true) => ("--root-if-stacks", seeds),
+                    ([], false) if seeds.len() == 1 => ("--root", seeds),
+                    ([], false) => return Ok(vec![]),
+                    (_, true) => ("--root", roots),
+                    (_, false) => {
+                        bail!("upgrade --control-bin to 0.8.0+ for several profile.roots")
+                    }
+                }
+            }
+        };
+        let args = roots.iter().flat_map(|r| [flag.to_owned(), r.clone()]);
+        Ok(args.collect())
+    }
     fn queue(
         &self,
+        learning: &Learning,
         a: &RunArgs,
         m: &Manifest,
         parent: &Current,
@@ -3305,9 +3635,7 @@ impl FsWorkspace {
             ingest
                 .arg("--strip-prefix")
                 .arg(p.join("src").join(&self.config.workspace.source_subdir));
-            if let Some(root) = &profile.root {
-                ingest.arg("--root").arg(root);
-            }
+            ingest.args(self.profile_roots()?);
             if merge {
                 ingest.arg("--merge").arg(&out);
             }
@@ -3327,8 +3655,16 @@ impl FsWorkspace {
             );
         }
         let r = &self.config.rsi;
-        triage::rsi_candidates_scoped(
-            &atlas,
+        // A target is a function of the parent.
+        let supplied = self.s0().work.join(TRIAGE_ATLAS);
+        let supplied = (a.target.is_none() && supplied.is_file()).then_some(supplied);
+        let supplied = supplied.as_deref().map(load_atlas).transpose()?;
+        let limit = queue.limit;
+        if supplied.is_some() {
+            queue.limit = usize::MAX;
+        }
+        let mut found = triage::rsi_candidates_scoped_with_memory(
+            supplied.as_ref().unwrap_or(&atlas),
             &queue,
             r.objective,
             queue.sidecar()?.as_ref(),
@@ -3339,19 +3675,32 @@ impl FsWorkspace {
             r.scope,
             &p.join("src").join(&self.config.workspace.source_subdir),
             &triage::run_scope(&r.seed, r.seed_direction, r.seed_depth, &r.include_prefix),
-        )
+            Some(&learning.memory),
+        )?;
+        if let Some(supplied) = &supplied {
+            let raw = Default::default();
+            found = adopt::map_triage_candidates_to_parent(supplied, &atlas, found, &raw);
+            // The memory knows the ids of the parent.
+            found.sort_by_key(|c| learning.memory.is_demoted(&c.id));
+            found.truncate(limit);
+        }
+        Ok(found)
     }
     fn optimize(
         &self,
+        learning: &Learning,
         a: &RunArgs,
         m: &Manifest,
         current: &mut Current,
         corpus: &Path,
         clock: &Clock,
-        first: u32,
     ) -> Result<&'static str> {
         let r = &self.config.rsi;
+        let budget: Value = load(&self.private().join("budget.json"))?;
+        let first = budget["round"].as_u64().unwrap_or(1) as u32;
         let expired = || clock.elapsed() >= r.max_wall_seconds;
+        // What an interrupted run logged last may not be in the memory yet.
+        learning.remember(&self.log_rows()?)?;
         for round in first..=r.max_rounds {
             clock.save(self, round)?;
             if expired() {
@@ -3361,7 +3710,7 @@ impl FsWorkspace {
             let candidates: Vec<Candidate> = if path.is_file() {
                 load(&path)?
             } else {
-                let list = self.queue(a, m, current, corpus, round)?;
+                let list = self.queue(learning, a, m, current, corpus, round)?;
                 save(&path, &list)?;
                 list
             };
@@ -3395,6 +3744,7 @@ impl FsWorkspace {
                     let ctx = Round {
                         clock,
                         fs: self,
+                        learning,
                         args: a,
                         manifest: m,
                         parent: current,
@@ -3412,6 +3762,7 @@ impl FsWorkspace {
                         return Ok("max_wall_seconds");
                     }
                     *current = self.promote(current, &best.slot, &best.identity)?;
+                    learning.remember(&self.log_rows()?)?;
                     won = true;
                     if !tournament {
                         for next in passes {
@@ -3421,6 +3772,7 @@ impl FsWorkspace {
                             let ctx = Round {
                                 clock,
                                 fs: self,
+                                learning,
                                 args: a,
                                 manifest: m,
                                 parent: current,
@@ -3435,6 +3787,7 @@ impl FsWorkspace {
                                     return Ok("max_wall_seconds");
                                 }
                                 *current = self.promote(current, &pass.slot, &pass.identity)?;
+                                learning.remember(&self.log_rows()?)?;
                             }
                         }
                     }
@@ -3454,7 +3807,7 @@ impl FsWorkspace {
         }
         Ok("max_rounds")
     }
-    fn final_verify(&self, current: &Current, corpus: &Path) -> Result<Vec<WorkloadBench>> {
+    fn final_verify(&self, current: &Current, corpus: &Path, row: &mut Value) -> Result<()> {
         let dir = self.private().join("final-verify");
         if dir.exists() {
             remove_tree(&dir)?;
@@ -3496,7 +3849,7 @@ impl FsWorkspace {
                     before,
                     corpus,
                 }
-                .measure();
+                .measure(row);
             }
             before = s.bin();
         }
@@ -3603,6 +3956,16 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
     if let Some(file) = &a.config {
         resolve_cpp_paths(&mut config, file)?;
     }
+    // From here on, also in the fingerprints, the configuration has what the options override.
+    if let Some(mode) = a.atlas_mode {
+        config.cpp.atlas_mode = mode;
+    }
+    if let Some(prefix) = &a.atlas_strip_prefix {
+        config.cpp.atlas_strip_prefix = Some(prefix.clone());
+    }
+    config::select_train_workloads(&mut config.workloads, &a.workload)?;
+    measure::check_rss_platform(cfg!(windows), config.rsi.objective, &config.workloads)
+        .map_err(Error::msg)?;
     for arg in [&a.target, &a.agent_cmd, &a.model].into_iter().flatten() {
         ensure!(
             !arg.trim().is_empty(),
@@ -3610,6 +3973,21 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
         );
     }
     let (original_root, client) = discover_root(&config, &a.repo, a.vcs, false)?;
+    let policy = MemoryPolicy {
+        enabled: !a.memory.no_memory,
+        retry_memory: a.retry_memory,
+    };
+    let memory_path = memory_file(&config, &a.memory)?;
+    if policy.enabled {
+        memory::check_v2_path(&memory_path, &original_root, &config)?;
+    }
+    let memory_file = policy.enabled.then(|| memory_path.clone());
+    let protected = protected_context(
+        &config,
+        &a.repo,
+        Some(&original_root),
+        memory_file.as_deref(),
+    );
     let r = &config.rsi;
     ensure!(
         r.beam_width > 0
@@ -3635,10 +4013,7 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
             w.name
         );
     }
-    preflight(
-        &config,
-        &protected_context(&config, &a.repo, Some(&original_root)),
-    )?;
+    preflight(&config, &protected)?;
     let state = config::normalized(&config.workspace.state_root)?;
     let output = config::normalized(Path::new(
         &config
@@ -3658,7 +4033,7 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
         ensure!(c.is_dir(), "invalid corpus");
         sandbox::check_corpus(
             &config.execution,
-            &protected_context(&config, &a.repo, Some(&original_root)),
+            &protected,
             &original_root.join(&config.workspace.source_subdir),
             c,
         )?;
@@ -3678,6 +4053,7 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
         cli_root: a.repo.clone(),
         config,
         original_root,
+        memory_file,
     };
     let p = ws.private();
     for dir in [
@@ -3696,14 +4072,36 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
         );
     }
     let corpus = corpus.unwrap_or_else(|| p.join("corpus"));
-    let current_path = p.join("current.json");
-    let mut current;
-    if a.resume {
+    let inputs = StageInputs {
+        args: &a,
+        control: &control.bin,
+        corpus: &corpus,
+    };
+    let stop = a.stage.stop();
+    let partial = stop.filter(|stop| stage_run::is_partial_stop(*stop));
+    // current.json says that S0 is finished, whatever s0-progress.json has.
+    let finished = a.resume && p.join("current.json").is_file();
+    export::recover(&output, ws.id())?;
+    if !a.resume {
+        fs::create_dir_all(&runs)?;
+        fs::create_dir(&ws.run_dir)?;
+        fs::create_dir(&p)?;
+        if a.corpus.is_none() {
+            fs::create_dir(&corpus)?;
+        }
+    }
+    let workloads = &ws.config.workloads;
+    let learning = Learning::open(&p, policy, memory_path, a.resume, workloads)?;
+    let mut previous = 0;
+    if finished {
         let m = load(&p.join("baseline.json"))?;
         let mut budget: Value = load(&p.join("budget.json"))?;
-        let transition = budget["stopReason"] == "baseline_only" && !a.baseline_only;
+        let measured = [StageStop::BaselineOnly, StageStop::BenchmarkOnly]
+            .map(stage_run::stage_stop_reason)
+            .contains(&budget["stopReason"].as_str().unwrap_or_default());
+        let transition = measured && stop.is_none();
         let fingerprint = ws.fingerprint(&a, &m, &control.bin, &corpus)?;
-        current = ws.resume(&fingerprint, transition)?;
+        let current = ws.resume(&fingerprint, transition)?;
         ws.check_base(&load_atlas(&ws.snapshot(&current).join("base.json"))?)?;
         if transition {
             save(&p.join("run_fingerprint.json"), &fingerprint)?;
@@ -3711,56 +4109,77 @@ fn run_isolated(a: RunArgs, mut config: ConfigV2) -> Result<()> {
             budget["round"] = json!(1);
             save(&p.join("budget.json"), &budget)?;
         }
-        export::recover(&output, ws.id())?;
-    } else {
-        export::recover(&output, ws.id())?;
-        fs::create_dir_all(&runs)?;
-        fs::create_dir(&ws.run_dir)?;
-        fs::create_dir(&p)?;
-        if a.corpus.is_none() {
-            fs::create_dir(&corpus)?;
-        }
-        if let Err(e) = ws.initialize(&a, client.as_ref(), &control, &corpus) {
-            let _ = unseal_tree(&ws.run_dir);
-            return Err(e);
-        }
-        current = load(&current_path)?;
-    }
-    let budget: Value = load(&p.join("budget.json"))?;
-    let clock = Clock {
-        start,
-        previous: budget["elapsedSeconds"]
+        previous = budget["elapsedSeconds"]
             .as_u64()
-            .context("invalid budget")?,
-    };
+            .context("invalid budget")?;
+    }
+    if !finished || partial.is_some() {
+        let mut progress = if finished {
+            stage_run::load_progress(&ws)?
+                .context("S0 is finished, resume without a flag for one of its stages")?
+        } else if a.resume {
+            ws.resume_s0(&inputs)?
+        } else {
+            S0Progress::default()
+        };
+        let clock = StageClock::from_elapsed(progress.elapsed_seconds, start);
+        if !finished {
+            let mut run = || {
+                if !a.resume {
+                    ws.create(&control)?;
+                }
+                ws.run_s0(&inputs, client.as_ref(), &clock, &mut progress)?;
+                if partial.is_none() {
+                    ws.finish_s0(&inputs, &clock)?;
+                }
+                Ok(())
+            };
+            if let Err(e) = run() {
+                // A resumed run keeps the finished stages sealed.
+                if !a.resume {
+                    let _ = unseal_tree(&ws.run_dir);
+                }
+                return Err(e);
+            }
+            // Not the total just saved, which has the time since `start`.
+            previous = clock.prior();
+        }
+        if let Some(stop) = partial {
+            let tests = (stop == StageStop::TestOnly)
+                .then(|| load(&ws.s0().work.join("tests.json")))
+                .transpose()?;
+            let summary = stage_run::partial_summary(&ws, stop, &progress, tests.as_ref());
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            return Ok(());
+        }
+    }
+    let mut current = load(&p.join("current.json"))?;
+    let budget: Value = load(&p.join("budget.json"))?;
+    let clock = Clock { start, previous };
     let m = load(&p.join("baseline.json"))?;
-    let reason = if a.baseline_only {
-        "baseline_only".to_owned()
+    let reason = if let Some(stop) = stop {
+        stage_run::stage_stop_reason(stop).to_owned()
     } else if let Some(reason) = budget["stopReason"].as_str() {
         reason.to_owned()
     } else {
-        ws.optimize(
-            &a,
-            &m,
-            &mut current,
-            &corpus,
-            &clock,
-            budget["round"].as_u64().unwrap_or(1) as u32,
-        )?
-        .into()
+        ws.optimize(&learning, &a, &m, &mut current, &corpus, &clock)?
+            .into()
     };
     let mut budget: Value = load(&p.join("budget.json"))?;
     budget["stopReason"] = json!(reason);
     budget["elapsedSeconds"] = json!(clock.elapsed());
     save(&p.join("budget.json"), &budget)?;
-    let verify = if !a.baseline_only && ws.config.gate.final_verify {
+    let verify = if stop.is_none() && ws.config.gate.final_verify {
         if current.chain.len() <= 1 {
             json!({"passed":null,"skipped":true,"reason":"no_winner"})
         } else {
-            match ws.final_verify(&current, &corpus) {
-                Ok(w) => json!({"passed":true,"workloads":w}),
-                Err(e) => json!({"passed":false,"reason":format!("{e:#}")}),
+            let mut v = json!({});
+            let result = ws.final_verify(&current, &corpus, &mut v);
+            v["passed"] = json!(result.is_ok());
+            if let Err(e) = result {
+                v["reason"] = json!(format!("{e:#}"));
             }
+            v
         }
     } else {
         Value::Null
@@ -3984,6 +4403,7 @@ mod tests {
             original_root: run_dir.join("original"),
             run_dir,
             config,
+            memory_file: None,
         };
         let s = ws.s0();
         fs::create_dir_all(s.src().join("product/core"))?;

@@ -268,7 +268,6 @@ pub(crate) fn workload_objectives<W: WorkloadSpec>(workloads: &[W]) -> BTreeMap<
 }
 
 /// `train` or `holdout` by name, as the v2 run fingerprint has them.
-#[allow(dead_code, reason = "Wave 2 wires the v1 memory with it")]
 pub(crate) fn workload_roles<W: WorkloadSpec>(workloads: &[W]) -> BTreeMap<String, String> {
     let role = |w: &W| if w.holdout() { "holdout" } else { "train" };
     let role = |w: &W| (w.name().to_owned(), role(w).to_owned());
@@ -276,7 +275,6 @@ pub(crate) fn workload_roles<W: WorkloadSpec>(workloads: &[W]) -> BTreeMap<Strin
 }
 
 /// Keeps the named training workloads. Every holdout stays, as the gate still needs it.
-#[allow(dead_code, reason = "Wave 2 adds the flag")]
 pub(crate) fn select_train_workloads<W: WorkloadSpec>(
     workloads: &mut Vec<W>,
     names: &[String],
@@ -953,7 +951,6 @@ pub struct ProfileV2 {
     pub roots: Vec<String>,
 }
 impl ProfileV2 {
-    #[allow(dead_code, reason = "Wave 2 passes them to ingest-profile")]
     pub fn effective_roots(&self) -> Vec<String> {
         roots_of(&self.root, &self.roots)
     }

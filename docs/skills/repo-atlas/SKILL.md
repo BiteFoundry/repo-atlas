@@ -19,11 +19,11 @@ repo-atlas mcp atlas-data.json --repo .                                         
 - 사이드카: `--delta`는 `repo-atlas update`가 만든 개인 작업 공간, `--coverage`는 `ingest-coverage`, `--metrics`는 `ingest-profile`과 `ingest-history`의 출력. 파일이 바뀌면 다음 호출부터 다시 읽음
 - `--data NAME=PATH`를 되풀이하면 도구의 `snapshot` 인자로 슬롯을 고름(없으면 첫 슬롯). 사이드카와 `--repo`는 첫 슬롯에만 적용됨
 - `--repo <폴더>`: 지금 체크아웃과 데이터의 `fileHashes`를 호출마다 비교해 함수마다 `freshness`(`unchanged`, `modified`, `unknown`)를 붙임. `modified`인 파일의 줄 번호와 호출은 소스로 다시 확인한다
-- `build --no-code`로 만든 본문 없는 데이터도 그대로 됨. `atlas_symbol`의 시그니처와 `atlas_hotspots`의 지표는 저장된 값을 쓰고, 본문을 읽는 `atlas_smells`의 `loop_hot_op`만 비어 있음
+- `build --no-code`로 만든 본문 없는 데이터도 그대로 됨. `atlas_symbol`의 시그니처와 `atlas_hotspots`의 지표는 저장된 값을 쓰고, 본문을 읽는 `atlas_smells`의 `loop_hot_op`과 `redundant_call`만 비어 있음
 
 ## 리팩터링 순서
 
-1. 후보 선정: `atlas_hotspots`, `atlas_smells`. `atlas_smells`는 `kind`와 `scope_prefix`로 좁혀서 부른다. `kind`는 여덟 가지: `god_function`, `hub`, `module_cycle`, `duplicate`, `unreached`, `global_state`, `nested_loop`(루프 안에서 부른 함수가 또 루프를 돎), `loop_hot_op`(루프 안의 힙 할당·clone, 락, 블로킹 파일 I/O)
+1. 후보 선정: `atlas_hotspots`, `atlas_smells`. `atlas_smells`는 `kind`와 `scope_prefix`로 좁혀서 부른다. `kind`는 아홉 가지: `god_function`, `hub`, `module_cycle`, `duplicate`, `unreached`, `global_state`, `nested_loop`(루프 안에서 부른 함수가 또 루프를 돎), `loop_hot_op`(루프 안의 힙 할당·clone, 락, 블로킹 파일 I/O), `redundant_call`(같은 인자로 다시 부르거나 비싼 호출의 반환값을 버림. 부수 효과는 직접 확인)
 2. 영향·계약·테스트 파악: `atlas_impact`(`target`, `change`)는 기본 `section: "summary"`의 `counts`와 `risk`를 먼저 보고, 필요한 `section`만 `nextOffset`을 따라 넘긴다. 함수 레코드는 `atlas_symbol`, 타입·필드·전역·매크로를 쓰는 함수는 `atlas_refs`(`access: "may_write"`는 주소를 넘겨 쓸 수도 있는 함수), 다시 돌릴 테스트는 `atlas_tests_for`. 여러 함수의 이웃은 `atlas_trace`의 `targets`로 한 번에(이웃마다 한 행, `direction`, `file_prefix`, `compact`), 두 함수 사이의 경로와 그 길의 분기 조건은 `atlas_path`
 3. 코드 수정
 4. 개인 작업 공간 반영(Rust, C/C++): `repo-atlas update <base.json> <repo> --out <delta.json>`. `--no-ir`은 기준을 만든 `build`와 같게 준다(기준이 `build --no-ir`이면 `update --no-ir`, 아니면 없이). 서버를 `mcp --delta <delta.json>`으로 띄워 두었으면 다음 호출부터 답에 반영되고, 답의 `snapshot.overlay.applied`로 확인한다
@@ -51,7 +51,7 @@ atlas-harness report <repo>                                                     
 ```
 
 - `ingest-profile`에는 `perf.data`가 아니라 `perf script -i perf.data`의 출력을 준다. 유효한 기록이 0건이면 종료 코드 2. `--root`는 호출 사슬이 있는 형식(`folded`, `perf script`, `firefox`, `dhat`)에만 쓴다
-- `triage --mode struct`는 `god_function`, `hub`, `duplicate` 스멜과 hotspot 상위, `--mode perf`는 프로파일 상위 함수와 `nested_loop`, `loop_hot_op` 스멜을 후보로 냄
+- `triage --mode struct`는 `god_function`, `hub`, `duplicate` 스멜과 hotspot 상위, `--mode perf`는 프로파일 상위 함수와 `nested_loop`, `loop_hot_op`, `redundant_call` 스멜을 후보로 냄. `--brief`를 더하면 후보마다 근거와 가설, 부수 효과, 테스트가 붙음
 - `run`은 후보마다 git worktree에서 에이전트를 돌리고 게이트를 통과한 변경만 커밋함. `--agent`는 `claude`, `codex`, `agy` 중 하나이고 `claude`와 `codex`에는 `repo-atlas mcp`가 자동으로 붙음. 다른 에이전트는 `--agent-cmd "<명령>"`(프롬프트를 표준 입력으로 받음)
 - `report`는 `<repo>/.atlas-harness/log.jsonl`에서 후보별 결과를 Markdown 표로 냄
 

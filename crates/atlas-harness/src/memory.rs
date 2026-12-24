@@ -1,8 +1,6 @@
 //! Cross-run learning memory: what earlier runs tried on each candidate, one JSON line per arm.
 //! It holds training results only. A run reads it once, into a snapshot that a resume reuses.
 
-#![allow(dead_code)] // Wave 2 wires the runs to it.
-
 use crate::beam::lex_norm;
 use crate::config::{ConfigV2, normalized};
 use crate::ledger;
