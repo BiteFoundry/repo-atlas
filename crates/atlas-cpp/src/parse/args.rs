@@ -778,13 +778,15 @@ pub(crate) fn probe_vfs_cxx_tail(clang: &Clang, sample: &Unit, scope: &Scope) ->
     )
 }
 
-/// Rewrites any search-directory operand in `args` (direct or forwarded) that resolves to
-/// `env_cwd` to `alias`, and preserves `CPATH` / `C_INCLUDE_PATH` / `CPLUS_INCLUDE_PATH` ordering
-/// when one of their entries resolves to `env_cwd` while `CwdGuardVfs` hides shadowed CWD files.
+/// Rewrites any search-directory or `-resource-dir` operand in `args` (direct or forwarded) that
+/// resolves to `env_cwd` (or whose `include/` subdir is `env_cwd`) to the VFS alias, and preserves
+/// `CPATH` / `C_INCLUDE_PATH` / `CPLUS_INCLUDE_PATH` ordering when one of their entries resolves
+/// to `env_cwd` while `CwdGuardVfs` hides shadowed CWD files (A14, A33).
 pub(crate) fn apply_cwd_alias(
     args: &mut Vec<String>,
     env_cwd: &Path,
     alias: &Path,
+    alias_res_dir: &Path,
     c_mode: bool,
     symlinks_keep: bool,
 ) {
@@ -801,6 +803,7 @@ pub(crate) fn apply_cwd_alias(
     ];
     let cwd_norm = crate::paths::normalize_path(env_cwd, symlinks_keep);
     let alias_str = alias.to_string_lossy().into_owned();
+    let alias_res_str = alias_res_dir.to_string_lossy().into_owned();
     let maybe_alias = |raw: &str| -> Option<String> {
         if raw.is_empty() || raw == "-" || raw.starts_with('=') {
             return None;
@@ -808,6 +811,15 @@ pub(crate) fn apply_cwd_alias(
         let abs = absolute_in(env_cwd, raw, symlinks_keep);
         (crate::paths::normalize_path(Path::new(&abs), symlinks_keep) == cwd_norm)
             .then(|| alias_str.clone())
+    };
+    let maybe_alias_res = |raw: &str| -> Option<String> {
+        if raw.is_empty() {
+            return None;
+        }
+        let abs = absolute_in(env_cwd, raw, symlinks_keep);
+        let inc = Path::new(&abs).join("include");
+        (crate::paths::normalize_path(&inc, symlinks_keep) == cwd_norm)
+            .then(|| alias_res_str.clone())
     };
     enum Expect {
         None,
@@ -868,6 +880,12 @@ pub(crate) fn apply_cwd_alias(
                     out.push(format!("-Wp,{}", words.join(",")));
                 }
             }
+            "-resource-dir" => {
+                out.push(a);
+                if let Some(d) = it.next() {
+                    out.push(maybe_alias_res(&d).unwrap_or(d));
+                }
+            }
             _ if SEARCH_FLAGS.contains(&f) => {
                 out.push(a);
                 if let Some(d) = it.next() {
@@ -879,7 +897,11 @@ pub(crate) fn apply_cwd_alias(
                 out.extend(it.next());
             }
             _ => {
-                if let Some((flag, rest)) = attached(f, &SEARCH_FLAGS)
+                if let Some(rest) = f.strip_prefix("-resource-dir=")
+                    && let Some(rep) = maybe_alias_res(rest)
+                {
+                    out.push(format!("-resource-dir={rep}"));
+                } else if let Some((flag, rest)) = attached(f, &SEARCH_FLAGS)
                     && let Some(rep) = maybe_alias(rest)
                 {
                     out.push(format!("{flag}{rep}"));
@@ -920,14 +942,18 @@ pub(crate) fn apply_cwd_alias(
             ]);
         }
     }
-    let (lang_var, lang_flag) = if c_mode {
-        ("C_INCLUDE_PATH", "-c-isystem")
+    // A14: `-Xclang -isystem` sits strictly after all earlier explicit `-isystem` / `-Xclang -isystem`
+    // flags and strictly BEFORE the process's competing `C_INCLUDE_PATH` / `CPLUS_INCLUDE_PATH`
+    // (staying active even under `-nostdinc`/`-nostdlibinc`/`-nostdinc++`), so `.:/other` keeps
+    // `env_cwd` ahead of `/other`.
+    let lang_var = if c_mode {
+        "C_INCLUDE_PATH"
     } else {
-        ("CPLUS_INCLUDE_PATH", "-cxx-isystem")
+        "CPLUS_INCLUDE_PATH"
     };
     if let Some(lang_dirs) = env_entries(lang_var) {
         for d in lang_dirs {
-            out.extend(["-Xclang".into(), lang_flag.into(), "-Xclang".into(), d]);
+            out.extend(["-Xclang".into(), "-isystem".into(), "-Xclang".into(), d]);
         }
     }
     *args = out;

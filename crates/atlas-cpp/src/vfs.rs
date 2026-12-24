@@ -133,6 +133,7 @@ impl Drop for OverlayVfs {
 pub(crate) struct CwdGuardVfs {
     yaml_path: PathBuf,
     alias_dir: PathBuf,
+    alias_resource_dir: PathBuf,
 }
 
 impl CwdGuardVfs {
@@ -158,7 +159,9 @@ impl CwdGuardVfs {
                 crate::paths::simplify(tmp_dir.join(format!("repo-atlas-absent-{pid}-{n}")));
             let alias_cand =
                 crate::paths::simplify(tmp_dir.join(format!("repo-atlas-cwd-alias-{pid}-{n}")));
-            if absent_cand.exists() || alias_cand.exists() {
+            let alias_res_cand =
+                crate::paths::simplify(tmp_dir.join(format!("repo-atlas-cwd-res-{pid}-{n}")));
+            if absent_cand.exists() || alias_cand.exists() || alias_res_cand.exists() {
                 continue;
             }
             match std::fs::File::options()
@@ -174,6 +177,8 @@ impl CwdGuardVfs {
         let absent = crate::paths::simplify(tmp_dir.join(format!("repo-atlas-absent-{pid}-{n}")));
         let alias_dir =
             crate::paths::simplify(tmp_dir.join(format!("repo-atlas-cwd-alias-{pid}-{n}")));
+        let alias_resource_dir =
+            crate::paths::simplify(tmp_dir.join(format!("repo-atlas-cwd-res-{pid}-{n}")));
         let mut dirs: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
         for (i, path) in shadowed.iter().enumerate() {
             let Some(parent) = path.parent() else {
@@ -210,6 +215,11 @@ impl CwdGuardVfs {
             "type": "directory-remap",
             "external-contents": clang_path(env_cwd),
         }));
+        roots.push(json!({
+            "name": clang_path(&alias_resource_dir.join("include")),
+            "type": "directory-remap",
+            "external-contents": clang_path(env_cwd),
+        }));
         let yaml = json!({
             "version": 0,
             "case-sensitive": cfg!(not(windows)),
@@ -228,6 +238,7 @@ impl CwdGuardVfs {
         Ok(Self {
             yaml_path,
             alias_dir,
+            alias_resource_dir,
         })
     }
 
@@ -237,6 +248,10 @@ impl CwdGuardVfs {
 
     pub(crate) fn alias(&self) -> &Path {
         &self.alias_dir
+    }
+
+    pub(crate) fn alias_resource_dir(&self) -> &Path {
+        &self.alias_resource_dir
     }
 }
 

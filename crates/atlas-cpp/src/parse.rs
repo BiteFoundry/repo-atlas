@@ -509,8 +509,11 @@ impl Engine<'_> {
         };
         // Row 4 fallback (in-process parse when both a CWD-shadowed relative forced include AND a
         // relative search env var exist so `-working-directory` cannot be passed): hide the
-        // shadowed process-CWD files via an ephemeral `-ivfsoverlay` and alias legitimate
-        // search-dir / `CPATH=.` references to `env_cwd` at their native search precedence (A14).
+        // shadowed process-CWD files via an ephemeral `-ivfsoverlay`, alias legitimate search-dir,
+        // resource-dir, and `CPATH=.`/`C*_INCLUDE_PATH=.` references at native precedence (A14),
+        // and parse source files located under `env_cwd` through the alias directory so ordinary
+        // source-relative `#include "..."` directives still find sibling files (A33).
+        let mut parse_file = unit.file.clone();
         let _cwd_guard = if !has_explicit_working_directory(&args) && has_relative_search_env(&args)
         {
             let env_cwd = std::env::current_dir().unwrap_or_else(|_| unit.dir.clone());
@@ -525,8 +528,20 @@ impl Engine<'_> {
                         return tu;
                     }
                 };
+                if let Some(rel) = crate::paths::relative_to(&env_cwd, &unit.file)
+                    && !rel.is_empty()
+                {
+                    parse_file = guard.alias().join(rel);
+                }
                 let base_args = args.clone();
-                apply_cwd_alias(&mut args, &env_cwd, guard.alias(), c, scope.symlinks_keep);
+                apply_cwd_alias(
+                    &mut args,
+                    &env_cwd,
+                    guard.alias(),
+                    guard.alias_resource_dir(),
+                    c,
+                    scope.symlinks_keep,
+                );
                 args.push("-ivfsoverlay".into());
                 args.push(guard.path().to_string_lossy().into_owned());
                 if !c && scope.vfs_overlay.is_none() && uses_default_cxx_stdlib(&args) {
@@ -544,7 +559,7 @@ impl Engine<'_> {
         // libclang reads them against the process's, so the unit is parsed by absolute paths
         let parsed = self.parse_file(|| {
             index
-                .parser(&unit.file)
+                .parser(&parse_file)
                 .ignore_non_errors_from_included_files(true)
                 .arguments(&args)
                 .keep_going(!speculative)

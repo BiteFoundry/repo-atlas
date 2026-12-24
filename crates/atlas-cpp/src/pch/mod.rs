@@ -438,6 +438,8 @@ pub(crate) struct SearchDirs {
     quote: usize,
     /// where the `-I` and `CPATH` folders after those end
     user: usize,
+    /// where `-isystem-after`/`-idirafter` begin (host default system dirs sit here)
+    after: usize,
 }
 
 pub(crate) fn search_dirs(args: &[String], cwd: &Path, c_mode: bool) -> SearchDirs {
@@ -498,21 +500,26 @@ fn search_dirs_in(
         "-cxx-isystem",
     ];
     let mut iquote = Vec::new();
-    let mut iquote_fwd = Vec::new();
+    let mut iquote_pp = Vec::new();
+    let mut iquote_fe = Vec::new();
     let mut inc = Vec::new();
     let mut inc_pp = Vec::new();
     let mut inc_fe = Vec::new();
     let mut isys = Vec::new();
-    let mut isys_fwd = Vec::new();
+    let mut isys_pp = Vec::new();
+    let mut isys_fe = Vec::new();
     let mut lang_fwd = Vec::new();
     let mut internal_isys = Vec::new();
     let mut sysafter = Vec::new();
-    let mut sysafter_fwd = Vec::new();
+    let mut sysafter_pp = Vec::new();
+    let mut sysafter_fe = Vec::new();
     let mut after = Vec::new();
-    let mut after_fwd = Vec::new();
+    let mut after_pp = Vec::new();
+    let mut after_fe = Vec::new();
     let mut resource_dir: Option<PathBuf> = None;
     let mut sysroot: Option<PathBuf> = None;
     let mut isysroot: Option<PathBuf> = None;
+    let mut target_triple: Option<String> = None;
     let mut no_std_inc = false;
     let mut no_builtin_inc = false;
 
@@ -521,66 +528,69 @@ fn search_dirs_in(
         Flag(&'static str),
         Skip,
     }
+    #[allow(clippy::too_many_arguments)]
     let push_fwd = |flag: &str,
                     raw: &str,
                     is_fe: bool,
-                    iquote_fwd: &mut Vec<PathBuf>,
+                    iquote_pp: &mut Vec<PathBuf>,
+                    iquote_fe: &mut Vec<PathBuf>,
                     inc_pp: &mut Vec<PathBuf>,
                     inc_fe: &mut Vec<PathBuf>,
-                    isys_fwd: &mut Vec<PathBuf>,
+                    isys_pp: &mut Vec<PathBuf>,
+                    isys_fe: &mut Vec<PathBuf>,
                     lang_fwd: &mut Vec<PathBuf>,
                     internal_isys: &mut Vec<PathBuf>,
-                    sysafter_fwd: &mut Vec<PathBuf>,
-                    after_fwd: &mut Vec<PathBuf>| {
+                    sysafter_pp: &mut Vec<PathBuf>,
+                    sysafter_fe: &mut Vec<PathBuf>,
+                    after_pp: &mut Vec<PathBuf>,
+                    after_fe: &mut Vec<PathBuf>| {
         if raw.is_empty() || raw == "-" || raw.starts_with('=') {
             return;
         }
         let p = cwd.join(raw);
         match flag {
-            "-iquote" => iquote_fwd.push(p),
+            "-iquote" if is_fe => iquote_fe.push(p),
+            "-iquote" => iquote_pp.push(p),
             "-I" if is_fe => inc_fe.push(p),
             "-I" => inc_pp.push(p),
-            "-isystem" => isys_fwd.push(p),
+            "-isystem" if is_fe => isys_fe.push(p),
+            "-isystem" => isys_pp.push(p),
             "-c-isystem" if c_mode => lang_fwd.push(p),
             "-cxx-isystem" if !c_mode => lang_fwd.push(p),
             "-internal-isystem" | "-internal-externc-isystem" => internal_isys.push(p),
-            "-isystem-after" => sysafter_fwd.push(p),
-            "-idirafter" => after_fwd.push(p),
+            "-isystem-after" if is_fe => sysafter_fe.push(p),
+            "-isystem-after" => sysafter_pp.push(p),
+            "-idirafter" if is_fe => after_fe.push(p),
+            "-idirafter" => after_pp.push(p),
             _ => {}
         }
     };
-    let mut observe_fwd = |word: &str,
-                           is_fe: bool,
-                           state: &mut Pending,
-                           no_std_inc: &mut bool,
-                           no_builtin_inc: &mut bool| {
+    // A29: driver-generated `-resource-dir` and `--sysroot` directories are NOT suppressed by
+    // forwarded `-Xclang -nobuiltininc` / `-nostdsysteminc`; only driver flags disable them.
+    let mut observe_fwd = |word: &str, is_fe: bool, state: &mut Pending| {
         match std::mem::replace(state, Pending::None) {
             Pending::Flag(flag) => {
                 push_fwd(
                     flag,
                     word,
                     is_fe,
-                    &mut iquote_fwd,
+                    &mut iquote_pp,
+                    &mut iquote_fe,
                     &mut inc_pp,
                     &mut inc_fe,
-                    &mut isys_fwd,
+                    &mut isys_pp,
+                    &mut isys_fe,
                     &mut lang_fwd,
                     &mut internal_isys,
-                    &mut sysafter_fwd,
-                    &mut after_fwd,
+                    &mut sysafter_pp,
+                    &mut sysafter_fe,
+                    &mut after_pp,
+                    &mut after_fe,
                 );
                 return;
             }
             Pending::Skip => return,
             Pending::None => {}
-        }
-        if word == "-nobuiltininc" {
-            *no_builtin_inc = true;
-            return;
-        }
-        if word == "-nostdsysteminc" {
-            *no_std_inc = true;
-            return;
         }
         if let Some(&flag) = FWD_SEARCH.iter().find(|&&f| f == word) {
             *state = Pending::Flag(flag);
@@ -598,14 +608,18 @@ fn search_dirs_in(
                     flag,
                     rest,
                     is_fe,
-                    &mut iquote_fwd,
+                    &mut iquote_pp,
+                    &mut iquote_fe,
                     &mut inc_pp,
                     &mut inc_fe,
-                    &mut isys_fwd,
+                    &mut isys_pp,
+                    &mut isys_fe,
                     &mut lang_fwd,
                     &mut internal_isys,
-                    &mut sysafter_fwd,
-                    &mut after_fwd,
+                    &mut sysafter_pp,
+                    &mut sysafter_fe,
+                    &mut after_pp,
+                    &mut after_fe,
                 );
                 break;
             }
@@ -618,17 +632,17 @@ fn search_dirs_in(
         match f {
             "-Xclang" => {
                 if let Some(w) = it.next() {
-                    observe_fwd(w, true, &mut fe, &mut no_std_inc, &mut no_builtin_inc);
+                    observe_fwd(w, true, &mut fe);
                 }
             }
             "-Xpreprocessor" => {
                 if let Some(w) = it.next() {
-                    observe_fwd(w, false, &mut pp, &mut no_std_inc, &mut no_builtin_inc);
+                    observe_fwd(w, false, &mut pp);
                 }
             }
             _ if f.starts_with("-Wp,") => {
                 for w in f["-Wp,".len()..].split(',') {
-                    observe_fwd(w, false, &mut pp, &mut no_std_inc, &mut no_builtin_inc);
+                    observe_fwd(w, false, &mut pp);
                 }
             }
             "-nostdinc" => {
@@ -637,6 +651,13 @@ fn search_dirs_in(
             }
             "-nostdlibinc" => no_std_inc = true,
             "-nobuiltininc" => no_builtin_inc = true,
+            "-target" => {
+                if let Some(t) = it.next()
+                    && !t.is_empty()
+                {
+                    target_triple = Some(t.to_ascii_lowercase());
+                }
+            }
             "-resource-dir" => {
                 if let Some(d) = it.next()
                     && !d.is_empty()
@@ -662,7 +683,9 @@ fn search_dirs_in(
                 let _ = it.next();
             }
             _ => {
-                if let Some(d) = f.strip_prefix("-resource-dir=").filter(|d| !d.is_empty()) {
+                if let Some(t) = f.strip_prefix("--target=").filter(|t| !t.is_empty()) {
+                    target_triple = Some(t.to_ascii_lowercase());
+                } else if let Some(d) = f.strip_prefix("-resource-dir=").filter(|d| !d.is_empty()) {
                     resource_dir = Some(cwd.join(d));
                 } else if let Some(d) = f.strip_prefix("--sysroot=").filter(|d| !d.is_empty()) {
                     sysroot = Some(cwd.join(d));
@@ -694,58 +717,108 @@ fn search_dirs_in(
             }
         }
     }
-    let mut all = Vec::new();
-    all.extend(iquote);
-    all.extend(iquote_fwd);
-    let quote = all.len();
-    all.extend(inc);
-    all.extend(inc_pp);
-    if let Some(list) = get("CPATH").filter(|l| !l.is_empty()) {
-        all.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
-    }
-    all.extend(inc_fe);
-    let user = all.len();
-    all.extend(isys);
-    all.extend(isys_fwd);
+    let mut system_before_after = Vec::new();
+    system_before_after.extend(isys);
+    system_before_after.extend(isys_pp);
+    system_before_after.extend(isys_fe);
     let lang_env = if c_mode {
         get("C_INCLUDE_PATH")
     } else {
         get("CPLUS_INCLUDE_PATH")
     };
     if let Some(list) = lang_env.filter(|l| !l.is_empty()) {
-        all.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
+        system_before_after.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
     }
-    all.extend(lang_fwd);
+    system_before_after.extend(lang_fwd);
     if !no_builtin_inc && let Some(res) = resource_dir {
-        all.push(res.join("include"));
+        system_before_after.push(res.join("include"));
     }
-    all.extend(internal_isys);
-    if !no_std_inc && let Some(sr) = isysroot.or(sysroot) {
-        all.push(sr.join("usr").join("local").join("include"));
-        let usr_inc = sr.join("usr").join("include");
-        #[cfg(target_os = "linux")]
-        {
-            let multiarch = match std::env::consts::ARCH {
-                "aarch64" => Some("aarch64-linux-gnu"),
-                "x86_64" => Some("x86_64-linux-gnu"),
-                "arm" => Some("arm-linux-gnueabihf"),
+    system_before_after.extend(internal_isys);
+    // A34: Linux uses `--sysroot` (while Darwin/macOS uses `-isysroot`), and multiarch subdirs
+    // follow the effective target triple (or host Linux arch) even before the dir exists on disk.
+    let darwin_target = target_triple
+        .as_deref()
+        .map_or(cfg!(target_os = "macos"), |t| {
+            t.split('-')
+                .any(|p| p.starts_with("darwin") || p == "macos")
+        });
+    let linux_multiarch: Option<&str> = match target_triple.as_deref() {
+        Some(t) if t.split('-').any(|p| p == "linux") => {
+            let arch = t.split('-').next().unwrap_or_default();
+            match arch {
+                "aarch64" | "arm64" => Some("aarch64-linux-gnu"),
+                "x86_64" | "amd64" => Some("x86_64-linux-gnu"),
+                "arm" | "armv7" | "armv7l" => Some("arm-linux-gnueabihf"),
                 "riscv64" => Some("riscv64-linux-gnu"),
+                "i386" | "i686" => Some("i386-linux-gnu"),
                 _ => None,
-            };
-            if let Some(ma) = multiarch {
-                let ma_dir = usr_inc.join(ma);
-                if ma_dir.is_dir() {
-                    all.push(ma_dir);
-                }
             }
         }
-        all.push(usr_inc);
+        Some(_) => None,
+        None if cfg!(target_os = "linux") => match std::env::consts::ARCH {
+            "aarch64" => Some("aarch64-linux-gnu"),
+            "x86_64" => Some("x86_64-linux-gnu"),
+            "arm" => Some("arm-linux-gnueabihf"),
+            "riscv64" => Some("riscv64-linux-gnu"),
+            "x86" => Some("i386-linux-gnu"),
+            _ => None,
+        },
+        None => None,
+    };
+    let active_sysroot = if darwin_target {
+        isysroot.or(sysroot)
+    } else {
+        sysroot.or(isysroot)
+    };
+    if !no_std_inc && let Some(sr) = active_sysroot {
+        system_before_after.push(sr.join("usr").join("local").join("include"));
+        let usr_inc = sr.join("usr").join("include");
+        if let Some(ma) = linux_multiarch {
+            system_before_after.push(usr_inc.join(ma));
+        }
+        system_before_after.push(usr_inc);
     }
-    all.extend(sysafter);
-    all.extend(sysafter_fwd);
-    all.extend(after);
-    all.extend(after_fwd);
-    SearchDirs { all, quote, user }
+    let mut after_all = Vec::new();
+    after_all.extend(sysafter);
+    after_all.extend(sysafter_pp);
+    after_all.extend(sysafter_fe);
+    after_all.extend(after);
+    after_all.extend(after_pp);
+    after_all.extend(after_fe);
+    // Match Clang's `InitHeaderSearch::RemoveDuplicates`: angled dirs duplicated in a system tier
+    // are removed from the angled tier so shadow ordering matches Clang's effective precedence.
+    let system_keys: std::collections::HashSet<PathBuf> = system_before_after
+        .iter()
+        .chain(&after_all)
+        .map(|d| crate::paths::normalize_path(d, false))
+        .collect();
+    let mut all = Vec::new();
+    all.extend(iquote);
+    all.extend(iquote_pp);
+    all.extend(iquote_fe);
+    let quote = all.len();
+    let mut angled = Vec::new();
+    angled.extend(inc);
+    angled.extend(inc_pp);
+    if let Some(list) = get("CPATH").filter(|l| !l.is_empty()) {
+        angled.extend(std::env::split_paths(&list).map(|d| env_cwd.join(d)));
+    }
+    angled.extend(inc_fe);
+    for d in angled {
+        if !system_keys.contains(&crate::paths::normalize_path(&d, false)) {
+            all.push(d);
+        }
+    }
+    let user = all.len();
+    all.extend(system_before_after);
+    let after_idx = all.len();
+    all.extend(after_all);
+    SearchDirs {
+        all,
+        quote,
+        user,
+        after: after_idx,
+    }
 }
 
 /// Whether `CPATH` or the language's `C*_INCLUDE_PATH` contains any relative directory entry.
@@ -900,18 +973,68 @@ impl SearchDirs {
         out
     }
 
-    /// Missing higher-priority search-directory candidates for relative forced includes
-    /// (`-include`/`-imacros` direct or forwarded), shared by TU and persistent PCH caches (A29).
-    pub(crate) fn shadows_for_forced(&self, args: &[String], scope: &Scope) -> Vec<PathBuf> {
+    /// Missing higher-priority search-directory candidates capable of superseding each relative
+    /// forced include (`-include`/`-imacros` direct or forwarded), accounting for `#include_next`
+    /// chains without falsely watching lower-priority directories (A29, A36).
+    pub(crate) fn shadows_for_forced(
+        &self,
+        args: &[String],
+        includes: &[PathBuf],
+        scope: &Scope,
+    ) -> Vec<PathBuf> {
+        let has_include_next = |file: &Path| {
+            let text = fs::read(scope.resolve_disk_path(file)).unwrap_or_default();
+            cluster::directive_lines(&String::from_utf8_lossy(&text))
+                .into_iter()
+                .any(|line| {
+                    prefix::directive(&line)
+                        .and_then(|d| d.strip_prefix("include_next"))
+                        .is_some_and(|rest| {
+                            rest.is_empty()
+                                || matches!(rest.as_bytes()[0], b' ' | b'\t' | b'"' | b'<')
+                        })
+                })
+        };
+        let norm_includes: Vec<(&Path, PathBuf)> = includes
+            .iter()
+            .map(|p| (p.as_path(), scope.normalize(p)))
+            .collect();
         let mut out = Vec::new();
         for (raw, _) in crate::parse::forced_include_entries(args) {
             let rel = Path::new(raw);
-            if rel.is_relative() {
-                for dir in &self.all {
-                    let cand = dir.join(rel);
-                    if !scope.exists(&cand) {
-                        out.push(cand);
+            if !rel.is_relative() {
+                continue;
+            }
+            // Find every search directory whose `dir/rel` actually participated in `includes`
+            // (a single entry normally, or multiple entries along an `#include_next` chain).
+            let mut matched: Vec<(usize, &Path)> = Vec::new();
+            for (i, dir) in self.all.iter().enumerate() {
+                let cand_norm = scope.normalize(&dir.join(rel));
+                if let Some((orig, _)) = norm_includes.iter().find(|(_, n)| *n == cand_norm) {
+                    matched.push((i, orig));
+                }
+            }
+            let watch_limit = match matched.last() {
+                Some(&(last_i, last_file)) => {
+                    if has_include_next(last_file) {
+                        // `#include_next` chained beyond `last_i` into a host/system dir outside
+                        // `self.all`: watch dirs before `-idirafter` (or past `last_i` if already
+                        // in the `-idirafter` tier).
+                        self.after.max(last_i)
+                    } else {
+                        last_i
                     }
+                }
+                None => {
+                    // Resolved in a host/default system directory not listed in `self.all`:
+                    // only directories before `-idirafter` can supersede it.
+                    self.after
+                }
+            };
+            for dir in &self.all[..watch_limit] {
+                let cand = dir.join(rel);
+                if !scope.exists(&cand) {
+                    out.push(cand);
                 }
             }
         }
@@ -1223,7 +1346,9 @@ impl Lot<'_> {
 
     /// The leading prefix of the units `of`; `<x.h>` finds a project header in a `-I` folder.
     fn leading_prefix(&self, of: &[usize], scope: &Scope) -> Option<prefix::PrefixMatch> {
-        let SearchDirs { all, quote, user } = &self.dirs;
+        let SearchDirs {
+            all, quote, user, ..
+        } = &self.dirs;
         prefix::select_leading_prefix(self.units, of, all, &all[*quote..*user], scope)
     }
 
@@ -1627,7 +1752,7 @@ impl Group<'_> {
                 std::iter::once(hpp.as_path()).chain(pch.deps.iter().map(PathBuf::as_path)),
                 self.scope,
             );
-            shadows.extend(dirs.shadows_for_forced(self.args, self.scope));
+            shadows.extend(dirs.shadows_for_forced(self.args, &pch.deps, self.scope));
             shadows.sort_unstable();
             shadows.dedup();
             entry.save(&mut pch, shadows);
