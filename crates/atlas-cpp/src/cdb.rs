@@ -997,13 +997,14 @@ fn check_units(
     };
     let heads = opts.parse(&sampled, &needs, active.as_deref())?;
     let mut suspects = Vec::new();
+    let mut sources = SourceLines::new();
     for (k, (&(_, i), head)) in picked.iter().zip(heads).enumerate() {
         let name = &names[i];
         let said = said(&head);
         let mut issues = semantic_issues(&said);
         if issues.iter().all(|(c, _)| *c != IssueClass::OpenmpIssue) {
             let mut errors = head.diagnostics.iter();
-            let of_directive = errors.find(|d| in_openmp_directive(scope, d));
+            let of_directive = errors.find(|d| of_openmp_directive(scope, d, &mut sources));
             issues.extend(of_directive.map(|d| (IssueClass::OpenmpIssue, &*d.message)));
         }
         for (class, text) in issues {
@@ -1149,7 +1150,7 @@ fn semantic_issues(said: &[Said]) -> Vec<(IssueClass, &str)> {
     static OPENMP: LazyLock<Regex> = LazyLock::new(|| {
         // clang writes OpenMP so; a name in the code may have it in any other case
         Regex::new(
-            "'omp\\.h' file not found|unsupported (option|argument) .*[-/ ]f?openmp|#pragma omp\\b|\\bOpenMP (directive|clause|construct|region|loop|version|executable|target|offloading)",
+            "'omp\\.h' file not found|unsupported (option|argument) .*[-/ ]f?openmp|#pragma omp\\b|'omp [a-z]|\\bOpenMP (directive|clause|construct|region|loop|version|executable|target|offloading|for loop|simd region|structured block)|\\bthe statement for 'atomic\\b|\\bmust have explicitly specified data sharing attributes\\b",
         )
         .expect("regex")
     });
@@ -1166,29 +1167,60 @@ fn semantic_issues(said: &[Said]) -> Vec<(IssueClass, &str)> {
         .collect()
 }
 
+/// The lines of the files that errors are in, each file read once; none of one that cannot be read.
+type SourceLines = HashMap<PathBuf, Option<Vec<String>>>;
+
 /// Whether an error is in a `#pragma omp` line, for those whose message does not say OpenMP
-/// (`argument to 'num_threads' clause must be …`). A name that the code does not have is no matter
-/// of OpenMP's there either.
-fn in_openmp_directive(scope: &Scope, d: &parse::DiagRecord) -> bool {
+/// (`argument to 'num_threads' clause must be …`), or about the form of the statement after it. A
+/// name that the code does not have is no matter of OpenMP's there either.
+fn of_openmp_directive(scope: &Scope, d: &parse::DiagRecord, sources: &mut SourceLines) -> bool {
     static DIRECTIVE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\s*#\s*pragma\s+omp\b").expect("regex"));
+    // what clang says of a loop's variable for a directive alone
+    static STATEMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("^variable must be of integer or (pointer|random access iterator) type")
+            .expect("regex")
+    });
     if d.category != "other" || d.file.is_empty() {
         return false;
     }
     let (overlay, roots) = (scope.overlay.as_deref(), &scope.include_roots);
     let file = crate::vfs::resolve_relative(&scope.root, overlay, roots, &d.file);
-    let text = std::fs::read(file).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let lines: Vec<&str> = text.lines().take(d.line as usize).collect();
-    let Some((_, before)) = lines
-        .split_last()
-        .filter(|_| lines.len() == d.line as usize)
+    let lines = sources.entry(file).or_insert_with_key(|file| {
+        let text = std::fs::read(file).ok()?;
+        let text = String::from_utf8_lossy(&text);
+        Some(text.lines().map(str::to_owned).collect())
+    });
+    let Some(lines) = lines else { return false };
+    let Some(at) = (d.line as usize)
+        .checked_sub(1)
+        .filter(|&i| i < lines.len())
     else {
         return false;
     };
-    // the directive may go on over lines that end with a `\`
-    let ended = before.iter().rposition(|l| !l.trim_end().ends_with('\\'));
-    DIRECTIVE.is_match(lines[ended.map_or(0, |i| i + 1)])
+    let directive = |at: usize| {
+        // the directive may go on over lines that end with a `\`
+        let ended = (lines[..at].iter()).rposition(|l| !l.trim_end().ends_with('\\'));
+        DIRECTIVE.is_match(&lines[ended.map_or(0, |i| i + 1)])
+    };
+    directive(at) || STATEMENT.is_match(&d.message) && code_before(lines, at).is_some_and(directive)
+}
+
+/// The last line before `at` that is neither blank nor a comment.
+fn code_before(lines: &[String], mut at: usize) -> Option<usize> {
+    while at > 0 {
+        at -= 1;
+        let line = lines[at].trim();
+        if line.ends_with("*/") {
+            at = lines[..=at].iter().rposition(|l| l.contains("/*"))?;
+            if !lines[at].trim_start().starts_with("/*") {
+                return Some(at);
+            }
+        } else if !line.is_empty() && !line.starts_with("//") {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// The errors that the builtin headers in `dirs`, not those of the clang that parses, may be the
@@ -1239,6 +1271,12 @@ mod tests {
             "unexpected OpenMP clause 'private' in directive '#pragma omp barrier'",
             "expected an OpenMP directive",
             "statement after '#pragma omp for' must be a for loop",
+            "increment expression must cause 'i' to increase on each iteration of OpenMP for loop",
+            "'break' statement cannot be used in OpenMP simd region",
+            "the statement for 'atomic' must be an expression statement of form '++x;'",
+            "the statement for 'atomic capture' must be a compound statement of form '{v = x;}'",
+            "statement in 'omp sections' directive must be enclosed into a section region",
+            "variable 'x' must have explicitly specified data sharing attributes",
         ] {
             assert!(openmp(m), "{m}");
         }
@@ -1247,9 +1285,47 @@ mod tests {
             "use of undeclared identifier 'openmp'",
             "'openmp.h' file not found",
             "unknown type name 'OpenMP'",
+            "GCC does not allow variable declarations in for loop initializers before C99",
+            "address argument to atomic operation must be a pointer to _Atomic type",
+            // of a directive only on the line after one
+            "variable must be of integer or pointer type",
         ] {
             assert!(!openmp(m), "{m}");
         }
+    }
+
+    /// Each file is read for its first error only.
+    #[test]
+    fn the_lines_of_a_file_are_read_once() {
+        let text = "#pragma omp parallel num_threads(0)\n{ int x = 1; }\n";
+        let dir = temp("omp-lines", &[("a.c", text)]);
+        let scope = Scope {
+            root: dir.clone(),
+            ..Scope::default()
+        };
+        let error = |file: &str, line| parse::DiagRecord {
+            file: file.into(),
+            line,
+            category: "other".into(),
+            ..Default::default()
+        };
+        let mut sources = SourceLines::new();
+        assert!(!of_openmp_directive(
+            &scope,
+            &error("gone.c", 1),
+            &mut sources
+        ));
+        assert!(of_openmp_directive(&scope, &error("a.c", 1), &mut sources));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(of_openmp_directive(&scope, &error("a.c", 1), &mut sources));
+        for line in [0, 2, 3] {
+            assert!(!of_openmp_directive(
+                &scope,
+                &error("a.c", line),
+                &mut sources
+            ));
+        }
+        assert_eq!(sources.len(), 2);
     }
 
     #[test]

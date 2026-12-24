@@ -701,6 +701,49 @@ fn build_progress_never_takes_the_place_of_the_compile_commands() {
     );
 }
 
+/// A link to commands not made yet: a log made where it points would be read through it.
+#[cfg(unix)]
+#[test]
+fn build_progress_never_fills_a_dangling_link_to_the_compile_commands() {
+    use std::os::unix::fs::symlink;
+    let w = c_repo("v090-progress-dangling");
+    let at = |path: &str| w.0.join(path);
+    fs::create_dir(at("repo/build")).unwrap();
+    fs::rename(at("cdb.json"), at("repo/build/compile_commands.json")).unwrap();
+    fs::create_dir(at("repo/alt")).unwrap();
+    let (link, sink) = (
+        at("repo/compile_commands.json"),
+        at("repo/alt/compile_commands.json"),
+    );
+    let mut args = vec!["build", "repo", "--lang", "cpp", "--no-git", "--no-cmake"];
+    args.extend(["--library", "--jobs", "1", "--no-cache", "--out", "o.json"]);
+    args.extend(["--progress-jsonl", "repo/alt/compile_commands.json"]);
+    let absolute = sink.to_str().unwrap();
+    for target in [
+        "alt/compile_commands.json",
+        "build/../alt/compile_commands.json",
+        "hop.json",
+        absolute,
+    ] {
+        symlink(target, &link).unwrap();
+        if target == "hop.json" {
+            symlink("alt/compile_commands.json", at("repo/hop.json")).unwrap();
+        }
+        for more in [&[][..], &["--overwrite"]] {
+            let text = w.cli(&[&args[..], more].concat(), 2);
+            assert!(text.contains("자동으로 찾는 자리"), "{target}: {text}");
+            assert!(sink.symlink_metadata().is_err(), "{target}");
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
+            assert!(!at("o.json").exists());
+        }
+        fs::remove_file(&link).unwrap();
+    }
+    // links that go round are no path of the log
+    symlink("compile_commands.json", &link).unwrap();
+    w.cli(&args, 0);
+    events(&w, "repo/alt/compile_commands.json", "cpp");
+}
+
 /// The folder of a Visual Studio preset may be a link, and CMake may be told where to build.
 #[test]
 fn build_progress_never_takes_the_place_of_commands_cmake_writes() {

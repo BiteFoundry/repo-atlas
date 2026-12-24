@@ -539,6 +539,8 @@ fn a_file_of_the_commands_folder_makes_a_configuration_of_its_own() {
         &[
             ("one/config.h", "#define N 1\n"),
             ("two/config.h", "#error two\n"),
+            ("one/inc/found.h", "#define N 1\n"),
+            ("two/inc/found.h", "#error found\n"),
             ("one/module.modulemap", "module One {}\n"),
             ("two/module.modulemap", "module Two {\n"),
             ("one/a.c", "int a = N;\n"),
@@ -546,12 +548,33 @@ fn a_file_of_the_commands_folder_makes_a_configuration_of_its_own() {
         ],
     );
     let modules = "-DN=1 -fmodules -fmodule-map-file=module.modulemap";
+    let forwarded_modules = "-DN=1 -fmodules -Xclang -fmodule-map-file=module.modulemap";
+    let two = Some("two/config.h:1: two");
     for (option, groups, error) in [
         ("-imacros config.h", 2, Some("two/config.h:1: two")),
         ("-imacrosconfig.h", 2, Some("two/config.h:1: two")),
         ("-include config.h", 2, Some("two/config.h:1: two")),
         (modules, 2, Some("two/module.modulemap:2: ")),
+        ("-Wp,-imacros,config.h", 2, two),
+        ("-Wp,-include,config.h", 2, two),
+        ("-Wp,-imacrosconfig.h", 2, two),
+        ("-Xpreprocessor -imacros -Xpreprocessor config.h", 2, two),
+        ("-Xclang -imacros -Xclang config.h", 2, two),
+        ("-Xclang -include -Xclang config.h", 2, two),
+        (forwarded_modules, 2, Some("two/module.modulemap:2: ")),
+        // from the search folder, given either way
+        (
+            "-Wp,-I,inc -Wp,-imacros,found.h",
+            2,
+            Some("two/inc/found.h:1: found"),
+        ),
+        (
+            "-Xclang -Iinc -Xclang -imacros -Xclang found.h",
+            2,
+            Some("two/inc/found.h:1: found"),
+        ),
         ("-DN=1 -Dconfig=h", 1, None),
+        ("-Wp,-DN=1 -Xclang -Dconfig=h", 1, None),
     ] {
         let commands = [("one", "a.c"), ("two", "b.c")]
             .map(|(d, f)| (f, json!(format!("cc {option} -c {f}")), dir.join(d)));
@@ -687,6 +710,68 @@ fn an_error_in_an_openmp_directive_is_an_openmp_issue() {
         if *openmp {
             assert_eq!(found[0].0, *file);
             assert!(!found[0].1.to_lowercase().contains("openmp"), "{found:?}");
+            assert!(confirmed(&report, "openmp_issue"));
+        }
+    }
+    fs::remove_dir_all(&dir).expect("remove");
+}
+
+/// An error of the statement a directive governs is on the line of the statement.
+#[test]
+fn an_error_of_the_statement_after_an_openmp_directive_is_an_openmp_issue() {
+    let body = |code: &str| format!("void f(void) {{\n  int x = 0;\n{code}\n}}\n");
+    let files = [
+        (
+            "loop.c",
+            body("#pragma omp parallel for\n  for (int i = 0; i < x; i--) {}"),
+            Some("increment expression must cause 'i' to increase"),
+        ),
+        (
+            "atomic.c",
+            body("#pragma omp atomic\n  x = 1;"),
+            Some("the statement for 'atomic' must be"),
+        ),
+        // no word of OpenMP's, and not on the next line
+        (
+            "type.c",
+            body(
+                "#pragma omp parallel \\\n  for\n\n  // one\n  /* two\n     three */\n  for (float i = 0; i < 9; i++) {}",
+            ),
+            Some("variable must be of integer or"),
+        ),
+        (
+            "undeclared.c",
+            body("#pragma omp parallel\n  undeclared_var = 1;"),
+            None,
+        ),
+        (
+            "undeclared_loop.c",
+            body("#pragma omp parallel for\n  for (int i = 0; i < my_openmp_flag; i++) {}"),
+            None,
+        ),
+        (
+            "ordinary.c",
+            body("#pragma omp atomic\n  x += (int *)1.5;"),
+            None,
+        ),
+        // a statement further on
+        (
+            "later.c",
+            body("#pragma omp parallel\n  { x = 1; }\n  int *p = 1.5;"),
+            None,
+        ),
+    ];
+    let texts: Vec<(&str, &str)> = files.iter().map(|(f, t, _)| (*f, &**t)).collect();
+    let dir = tree("audit-omp-statement", &texts);
+    for (file, _, openmp) in &files {
+        let command = json!(["cc", "-fopenmp", "-c", file]);
+        let report = semantic(&dir, &[(file, command)], |_| {});
+        assert_eq!(report["semantic"]["errorUnits"], 1, "{report:#}");
+        let found = issues(&report, "openmp_issue");
+        assert_eq!(found.len(), usize::from(openmp.is_some()), "{report:#}");
+        if let Some(text) = openmp {
+            assert_eq!(found[0].0, *file);
+            assert!(found[0].1.starts_with(text), "{found:?}");
             assert!(confirmed(&report, "openmp_issue"));
         }
     }
