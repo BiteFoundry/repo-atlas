@@ -1205,14 +1205,29 @@ fn of_openmp_directive(scope: &Scope, d: &parse::DiagRecord, sources: &mut Sourc
     };
     directive(at)
         || STATEMENT.is_match(&d.message)
-            && enclosing_for_header(lines, at)
-                .and_then(|header| code_before(lines, header))
-                .is_some_and(directive)
+            && (code_before(lines, at).is_some_and(directive)
+                || enclosing_for_header(lines, at)
+                    .and_then(|header| code_before(lines, header))
+                    .is_some_and(directive))
 }
 
-/// Whether `line` starts a `for` loop header (`for (...)` or multiline `for\n(`).
+/// Strips leading whitespace and inline `/* ... */` block comments from a single line.
+fn strip_leading_block_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(rest) = s.strip_prefix("/*") else {
+            return s;
+        };
+        let Some(end) = rest.find("*/") else {
+            return s;
+        };
+        s = &rest[end + 2..];
+    }
+}
+
+/// Whether `line` starts a `for` loop header (`for (...)`, `/* ... */ for (...)`, or multiline `for\n(`).
 fn is_for_start(line: &str) -> bool {
-    let trimmed = line.trim_start();
+    let trimmed = strip_leading_block_comments(line);
     trimmed.strip_prefix("for").is_some_and(|rest| {
         rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == '(')
     })
@@ -1412,7 +1427,7 @@ mod tests {
         let unit = |name: &str| Unit {
             file: dir.join(name),
             dir: dir.clone(),
-            args: vec!["cc".into()],
+            args: vec!["cc".into(), "-nostdlibinc".into()],
             outputs: Vec::new(),
         };
         let options = SemanticOptions {

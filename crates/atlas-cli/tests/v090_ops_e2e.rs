@@ -426,17 +426,17 @@ fn cdb_audit_finds_traps_only_when_asked_and_only_where_they_are() {
 fn cdb_audit_forwarded_headers_ignore_process_cwd_shadow() {
     let w = Workspace::new("v090-audit-cwd-shadow");
     w.write("poison_cwd/config.h", "#error from_process_cwd\n");
-    w.write("repo/build/inc/config.h", "#define N 7\n");
-    w.write("repo/build/a.c", "int a = N;\n");
-    w.write("repo/build/b.c", "int b = N;\n");
-    w.write("repo/build/c.c", "int c = N;\n");
-    w.write("repo/build/d.c", "int d = N;\n");
-    let build_dir = w.0.join("repo/build");
+    w.write("repo/sub/inc/config.h", "#define N 7\n");
+    w.write("repo/sub/a.c", "int main(void) { return N; }\n");
+    w.write("repo/sub/b.c", "int fb(void) { return N; }\n");
+    w.write("repo/sub/c.c", "int fc(void) { return N; }\n");
+    w.write("repo/sub/d.c", "int fd(void) { return N; }\n");
+    let sub_dir = w.0.join("repo/sub");
     let entries = json!([
-        {"directory": &build_dir, "file": "a.c", "command": "cc -Wp,-I,inc -Wp,-imacros,config.h -c a.c"},
-        {"directory": &build_dir, "file": "b.c", "command": "cc -Xclang -Iinc -Xclang -imacros -Xclang config.h -c b.c"},
-        {"directory": &build_dir, "file": "c.c", "command": "cc -Wp,-I,inc -Wp,-include,config.h -c c.c"},
-        {"directory": &build_dir, "file": "d.c", "command": "cc -Xclang -Iinc -Xclang -include -Xclang config.h -c d.c"}
+        {"directory": &sub_dir, "file": "a.c", "command": "cc -Wp,-I,inc -Wp,-imacros,config.h -c a.c"},
+        {"directory": &sub_dir, "file": "b.c", "command": "cc -Xclang -Iinc -Xclang -imacros -Xclang config.h -c b.c"},
+        {"directory": &sub_dir, "file": "c.c", "command": "cc -Wp,-I,inc -Wp,-include,config.h -c c.c"},
+        {"directory": &sub_dir, "file": "d.c", "command": "cc -Xclang -Iinc -Xclang -include -Xclang config.h -c d.c"}
     ]);
     w.write("cdb.json", entries.to_string());
 
@@ -464,6 +464,133 @@ fn cdb_audit_forwarded_headers_ignore_process_cwd_shadow() {
     assert_eq!(report["semantic"]["sampledUnits"], 4, "{report:#}");
     assert_eq!(report["semantic"]["cleanUnits"], 4, "{report:#}");
     assert_eq!(report["semantic"]["errorUnits"], 0, "{report:#}");
+
+    // A25: cached build from poison_cwd uses inc/config.h and invalidates when sub/config.h shadows it
+    let cache = w.0.join("cache");
+    let build_from = |out_name: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+            .current_dir(w.0.join("poison_cwd"))
+            .args([
+                "build",
+                w.0.join("repo").to_str().unwrap(),
+                "--lang",
+                "cpp",
+                "--compile-commands",
+                w.0.join("cdb.json").to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--out",
+                w.0.join(out_name).to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    build_from("atlas1.json");
+    let inspect_from = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+            .current_dir(w.0.join("poison_cwd"))
+            .args([
+                "cache",
+                "inspect",
+                w.0.join("repo").to_str().unwrap(),
+                "--compile-commands",
+                w.0.join("cdb.json").to_str().unwrap(),
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let hit = inspect_from();
+    assert_eq!(hit["hits"], 4, "{hit:#}");
+    // Creating repo/sub/config.h shadows inc/config.h -> stable cache key changes -> miss!
+    w.write("repo/sub/config.h", "#define N 9\n");
+    let after_shadow = inspect_from();
+    assert_eq!(after_shadow["hits"], 0, "{after_shadow:#}");
+    assert_eq!(after_shadow["misses"], 4, "{after_shadow:#}");
+}
+
+#[test]
+fn relative_resource_dir_and_cpath_stay_process_relative() {
+    let w = Workspace::new("v090-rel-res-cpath");
+    w.write(
+        "rel_res/include/stddef.h",
+        "typedef unsigned long my_res_size_t;\n",
+    );
+    w.write("rel_cpath/env_hdr.h", "#define ENV_OK 1\n");
+    w.write(
+        "repo/sub/u.c",
+        "#include <stddef.h>\n#include <env_hdr.h>\nint main(void) { my_res_size_t x = ENV_OK; return (int)x; }\n",
+    );
+    let sub = w.0.join("repo/sub");
+    w.write(
+        "cdb.json",
+        json!([{"directory": &sub, "file": "u.c", "command": "cc -nostdlibinc -c u.c"}])
+            .to_string(),
+    );
+
+    // Relative --clang-resource-dir and relative CPATH both resolve against the process CWD
+    let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .env("CPATH", "rel_cpath")
+        .args([
+            "cdb",
+            "audit",
+            "cdb.json",
+            "--dir",
+            "repo",
+            "--semantic",
+            "--clang-resource-dir",
+            "rel_res",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["semantic"]["cleanUnits"], 1, "{report:#}");
+    assert_eq!(report["semantic"]["errorUnits"], 0, "{report:#}");
+
+    let build = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .env("CPATH", "rel_cpath")
+        .args([
+            "build",
+            "repo",
+            "--lang",
+            "cpp",
+            "--compile-commands",
+            "cdb.json",
+            "--cache-dir",
+            "cache",
+            "--clang-resource-dir",
+            "rel_res",
+            "--out",
+            "out.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        build.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
 }
 
 /// [`log_events`] of a build that succeeded.

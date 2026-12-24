@@ -745,6 +745,22 @@ fn an_error_of_the_statement_after_an_openmp_directive_is_an_openmp_issue() {
             Some("variable must be of integer or"),
         ),
         (
+            "commented_loop.c",
+            body("#pragma omp parallel for\n  /* outer */ for (float i = 0; i < 9; i++) {}"),
+            Some("variable must be of integer or"),
+        ),
+        (
+            "commented_multiline_loop.c",
+            body("#pragma omp parallel for\n  /* outer */ for (\n    float i = 0; i < 9; i++) {}"),
+            Some("variable must be of integer or"),
+        ),
+        (
+            "macro_loop.c",
+            "#define MY_FOR(init) for (init; i < 9; i++)\n".to_owned()
+                + &body("#pragma omp parallel for\n  MY_FOR(float i = 0) {}"),
+            Some("variable must be of integer or"),
+        ),
+        (
             "undeclared.c",
             body("#pragma omp parallel\n  undeclared_var = 1;"),
             None,
