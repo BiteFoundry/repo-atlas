@@ -339,6 +339,8 @@ mod tests {
                 comparator_version: None,
                 comparator_version_cmd: None,
                 holdout,
+                weight: 1.0,
+                objective: None,
             })
             .collect();
         cfg

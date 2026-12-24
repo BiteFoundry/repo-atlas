@@ -553,6 +553,8 @@ mod tests {
                 comparator_version: None,
                 comparator_version_cmd: None,
                 holdout: true,
+                weight: 1.0,
+                objective: None,
             }];
             let ws = FsWorkspace {
                 cli_root: run_dir.join("original"),
