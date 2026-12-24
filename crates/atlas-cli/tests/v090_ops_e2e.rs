@@ -567,6 +567,7 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
     w.write("rel_cpath/conf.h", "#define OK 1\n");
     w.write("sdk/include/sdkconf.h", "#define SDK_OK 1\n");
     w.write("repo/ord/first/sdkconf.h", "#error wrong_after\n");
+    w.write("repo/ord/internal/sdkconf.h", "#error wrong_internal\n");
     w.write("poison_cwd/sdkconf.h", "#error wrong_cwd\n");
     w.write("repo/ord/a.c", "int fa(void) { return OK; }\n");
     w.write("repo/ord/b.c", "int fb(void) { return OK; }\n");
@@ -575,8 +576,14 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
     w.write("repo/ord/e.c", "int fe(void) { return OK; }\n");
     w.write("repo/ord/f.c", "int ff(void) { return SDK_OK; }\n");
     w.write("repo/ord/g.c", "int fg(void) { return SDK_OK; }\n");
+    w.write("repo/ord/h.c", "int fh(void) { return SDK_OK; }\n");
+    w.write("repo/ord/i.c", "int fi(void) { return SDK_OK; }\n");
     let ord_dir = w.0.join("repo/ord");
     let sdk_str = w.0.join("sdk").to_string_lossy().replace('\\', "/");
+    let int_str =
+        w.0.join("repo/ord/internal")
+            .to_string_lossy()
+            .replace('\\', "/");
     let ord_cdb = json!([
         {"directory": &ord_dir, "file": "a.c", "command": "cc -Wp,-I,first -Isecond -Wp,-imacros,conf.h -c a.c"},
         {"directory": &ord_dir, "file": "b.c", "command": "cc -Xclang -I -Xclang first -Isecond -Xclang -imacros -Xclang conf.h -c b.c"},
@@ -584,12 +591,14 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
         {"directory": &ord_dir, "file": "d.c", "command": "cc -Xclang -Ifirst -Wp,-imacros,conf.h -c d.c"},
         {"directory": &ord_dir, "file": "e.c", "command": "cc -Ifirst -Isecond -isystem first -Wp,-imacros,conf.h -c e.c"},
         {"directory": &ord_dir, "file": "f.c", "command": format!("cc -resource-dir {sdk_str} -idirafter first -Wp,-imacros,sdkconf.h -c f.c")},
-        {"directory": &ord_dir, "file": "g.c", "command": format!("cc -resource-dir {sdk_str} -Wp,-imacros,sdkconf.h -c g.c")}
+        {"directory": &ord_dir, "file": "g.c", "command": format!("cc -resource-dir {sdk_str} -Wp,-imacros,sdkconf.h -c g.c")},
+        {"directory": &ord_dir, "file": "h.c", "command": format!("cc -resource-dir {sdk_str} -Xclang -internal-isystem -Xclang {int_str} -Wp,-imacros,sdkconf.h -c h.c")},
+        {"directory": &ord_dir, "file": "i.c", "command": format!("cc -resource-dir {sdk_str} -Xclang -internal-externc-isystem -Xclang {int_str} -Wp,-imacros,sdkconf.h -c i.c")}
     ]);
     w.write("ord.json", ord_cdb.to_string());
     let ord_out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
         .current_dir(w.0.join("poison_cwd"))
-        .env("CPATH", w.0.join("rel_cpath"))
+        .env("CPATH", "../rel_cpath")
         .args([
             "cdb",
             "audit",
@@ -598,7 +607,7 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
             w.0.join("repo").to_str().unwrap(),
             "--semantic",
             "--sample-by-config",
-            "7",
+            "9",
             "--format",
             "json",
         ])
@@ -611,7 +620,7 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
         String::from_utf8_lossy(&ord_out.stderr)
     );
     let ord_rep: Value = serde_json::from_slice(&ord_out.stdout).unwrap();
-    assert_eq!(ord_rep["semantic"]["cleanUnits"], 7, "{ord_rep:#}");
+    assert_eq!(ord_rep["semantic"]["cleanUnits"], 9, "{ord_rep:#}");
     assert_eq!(ord_rep["semantic"]["errorUnits"], 0, "{ord_rep:#}");
 
     // A24: C_INCLUDE_PATH under -nostdinc / -nostdlibinc and CPLUS_INCLUDE_PATH under -nostdinc++
@@ -771,6 +780,206 @@ fn unresolved_env_absolute_and_ordered_forced_headers_match_clang() {
     let mod2 = inspect_env();
     assert_eq!(mod2["hits"], 0, "{mod2:#}");
     assert_eq!(mod2["missReasons"], json!({"depModified": 1}), "{mod2:#}");
+
+    // A27: freestanding cross-target must NOT pick up host system headers (`stdc-predef.h` / `errno.h`).
+    w.write("repo/target/wasm.c", "int w_fn(void) { return 0; }\n");
+    let target_dir = w.0.join("repo/target");
+    let host_hdr = if cfg!(target_os = "linux") {
+        "stdc-predef.h"
+    } else {
+        "errno.h"
+    };
+    let wasm_cdb = json!([
+        {
+            "directory": &target_dir,
+            "file": "wasm.c",
+            "command": format!("cc --target=wasm32-unknown-unknown -Wp,-imacros,{host_hdr} -c wasm.c")
+        }
+    ]);
+    w.write("wasm.json", wasm_cdb.to_string());
+    let wasm_out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(&w.0)
+        .args([
+            "cdb",
+            "audit",
+            "wasm.json",
+            "--dir",
+            "repo",
+            "--semantic",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wasm_out.status.code(), Some(0));
+    let wasm_rep: Value = serde_json::from_slice(&wasm_out.stdout).unwrap();
+    assert_eq!(wasm_rep["semantic"]["cleanUnits"], 0, "{wasm_rep:#}");
+    assert_eq!(wasm_rep["semantic"]["errorUnits"], 1, "{wasm_rep:#}");
+
+    // A27 (Linux): `--sysroot=/` resolves multiarch `/usr/include/<arch>-linux-gnu/bits/wordsize.h`
+    // ahead of `-idirafter fallback`.
+    #[cfg(target_os = "linux")]
+    {
+        w.write(
+            "repo/target/fallback/bits/wordsize.h",
+            "#error wrong_fallback\n",
+        );
+        w.write(
+            "repo/target/multiarch.c",
+            "int ma_fn(void) { return __WORDSIZE; }\n",
+        );
+        let ma_cdb = json!([
+            {
+                "directory": &target_dir,
+                "file": "multiarch.c",
+                "command": "cc --sysroot=/ -idirafter fallback -Wp,-imacros,bits/wordsize.h -c multiarch.c"
+            }
+        ]);
+        w.write("multiarch.json", ma_cdb.to_string());
+        let ma_out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+            .current_dir(&w.0)
+            .args([
+                "cdb",
+                "audit",
+                "multiarch.json",
+                "--dir",
+                "repo",
+                "--semantic",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ma_out.status.code(), Some(0));
+        let ma_rep: Value = serde_json::from_slice(&ma_out.stdout).unwrap();
+        assert_eq!(ma_rep["semantic"]["cleanUnits"], 1, "{ma_rep:#}");
+        assert_eq!(ma_rep["semantic"]["errorUnits"], 0, "{ma_rep:#}");
+    }
+
+    // A28: `#include_next` inside both `-I` and `-resource-dir` forced-header wrappers works
+    // (definitions from wrapper + next header compile cleanly, even under conflicting `poison_cwd`
+    // and relative `CPATH`, both with workers and `--jobs 1` in-process), and modifying the
+    // `#include_next` target invalidates the cache.
+    w.write(
+        "repo/next/wrap/wrap_chain.h",
+        "#ifndef WRAP_CHAIN\n#define WRAP_CHAIN 10\n#include_next <wrap_chain.h>\n#endif\n",
+    );
+    w.write("repo/next/real/wrap_chain.h", "#define NEXT_CHAIN 20\n");
+    w.write(
+        "sdk_next/include/res_chain.h",
+        "#ifndef RES_WRAP\n#define RES_WRAP 30\n#include_next <res_chain.h>\n#endif\n",
+    );
+    w.write("repo/next/next_sys/res_chain.h", "#define RES_NEXT 40\n");
+    w.write("poison_cwd/wrap_chain.h", "#error poison_wrap\n");
+    w.write("poison_cwd/res_chain.h", "#error poison_res\n");
+    w.write(
+        "repo/next/a.c",
+        "int main(void) { return WRAP_CHAIN + NEXT_CHAIN; }\n",
+    );
+    w.write(
+        "repo/next/b.c",
+        "int next_b(void) { return RES_WRAP + RES_NEXT; }\n",
+    );
+    let next_dir = w.0.join("repo/next");
+    let sdk_next_str = w.0.join("sdk_next").to_string_lossy().replace('\\', "/");
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut next_entries = vec![
+        json!({
+            "directory": &next_dir,
+            "file": "a.c",
+            "command": "cc -Iwrap -Ireal -Wp,-include,wrap_chain.h -c a.c"
+        }),
+        json!({
+            "directory": &next_dir,
+            "file": "b.c",
+            "command": format!("cc -resource-dir {sdk_next_str} -idirafter next_sys -Wp,-include,res_chain.h -c b.c")
+        }),
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        w.write(
+            "sdk_next/include/stdc-predef.h",
+            "#ifndef SDK_STDC_WRAP\n#define SDK_STDC_WRAP 1\n#include_next <stdc-predef.h>\n#endif\n",
+        );
+        w.write("poison_cwd/stdc-predef.h", "#error poison_stdc\n");
+        w.write(
+            "repo/next/c.c",
+            "int next_c(void) { return SDK_STDC_WRAP + __STDC_IEC_559__ * 0; }\n",
+        );
+        next_entries.push(json!({
+            "directory": &next_dir,
+            "file": "c.c",
+            "command": format!("cc -resource-dir {sdk_next_str} -Wp,-include,stdc-predef.h -c c.c")
+        }));
+    }
+    let expected_next = next_entries.len();
+    w.write("next.json", Value::Array(next_entries).to_string());
+    // Run from `poison_cwd` with relative `CPATH=../rel_cpath` and `--jobs 1` (exercises in-process
+    // Row 4 CwdGuardVfs as well as A28 `#include_next`!)
+    let next_build = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .current_dir(w.0.join("poison_cwd"))
+        .env("CPATH", "../rel_cpath")
+        .args([
+            "build",
+            w.0.join("repo").to_str().unwrap(),
+            "--lang",
+            "cpp",
+            "--jobs",
+            "1",
+            "--compile-commands",
+            w.0.join("next.json").to_str().unwrap(),
+            "--cache-dir",
+            w.0.join("next-cache").to_str().unwrap(),
+            "--out",
+            w.0.join("next-out.json").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        next_build.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&next_build.stdout),
+        String::from_utf8_lossy(&next_build.stderr)
+    );
+    let next_out_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(w.0.join("next-out.json")).unwrap()).unwrap();
+    assert_eq!(
+        next_out_json["stats"]["errorUnits"].as_u64().unwrap_or(0),
+        0,
+        "{next_out_json:#}"
+    );
+    let inspect_next = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+            .current_dir(w.0.join("poison_cwd"))
+            .env("CPATH", "../rel_cpath")
+            .args([
+                "cache",
+                "inspect",
+                w.0.join("repo").to_str().unwrap(),
+                "--compile-commands",
+                w.0.join("next.json").to_str().unwrap(),
+                "--cache-dir",
+                w.0.join("next-cache").to_str().unwrap(),
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(inspect_next()["hits"], expected_next);
+    // Modifying the `#include_next` target headers (not the wrappers!) invalidates their cached entries.
+    w.write("repo/next/real/wrap_chain.h", "#define NEXT_CHAIN 21\n");
+    w.write("repo/next/next_sys/res_chain.h", "#define RES_NEXT 41\n");
+    let next_after = inspect_next();
+    assert_eq!(next_after["misses"], 2, "{next_after:#}");
+    assert_eq!(
+        next_after["missReasons"],
+        json!({"depModified": 2}),
+        "{next_after:#}"
+    );
 }
 
 #[test]

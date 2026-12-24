@@ -339,22 +339,24 @@ fn has_relative_path_arg(args: &[String]) -> bool {
             "-Bstatic" | "-Bdynamic" | "-Bsymbolic" | "-Bsymbolic-functions"
         )
     };
-    args.iter()
-        .enumerate()
-        .filter(|(_, a)| !linker_mode(a))
-        .any(|(i, a)| {
-            a.starts_with('@')
-                || flags.into_iter().chain(SEARCH).any(|flag| {
-                    let Some(value) = option_value(a, flag) else {
-                        return false;
-                    };
-                    if value.is_empty() {
-                        args.get(i + 1).is_none_or(|v| Path::new(v).is_relative())
-                    } else {
-                        Path::new(value.strip_prefix('=').unwrap_or(value)).is_relative()
-                    }
-                })
-        })
+    crate::parse::has_relative_forced_include(args)
+        || args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !linker_mode(a))
+            .any(|(i, a)| {
+                a.starts_with('@')
+                    || flags.into_iter().chain(SEARCH).any(|flag| {
+                        let Some(value) = option_value(a, flag) else {
+                            return false;
+                        };
+                        if value.is_empty() {
+                            args.get(i + 1).is_none_or(|v| Path::new(v).is_relative())
+                        } else {
+                            Path::new(value.strip_prefix('=').unwrap_or(value)).is_relative()
+                        }
+                    })
+            })
 }
 
 fn is_in_scope(path: &Path, scope: &Scope) -> bool {
@@ -370,7 +372,7 @@ fn is_in_scope(path: &Path, scope: &Scope) -> bool {
 
 /// Absolutizes relative entries in a path-list environment variable against `base`, matching
 /// libclang's resolution against the process working directory.
-fn absolutize_env_list(value: &str, base: &Path) -> String {
+pub(crate) fn absolutize_env_list(value: &str, base: &Path) -> String {
     if value.is_empty() {
         return String::new();
     }

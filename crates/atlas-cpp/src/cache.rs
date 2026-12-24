@@ -1272,9 +1272,12 @@ impl Session<'_> {
             put(&self.generic(a));
         }
         // A25: pre-v0.9.0 entries omitted forwarded `-Xclang`/`-Xpreprocessor`/`-Wp,`
-        // `-include`/`-imacros` files from `meta.deps`; distinguish only commands that use them
-        // so legacy entries cannot reuse without re-tracking forced-header dependencies.
-        if crate::parse::has_forwarded_forced_include(&clang_args) {
+        // `-include`/`-imacros` files from `meta.deps` and could read process-CWD shadows for
+        // relative forced includes; distinguish only affected commands so ordinary commands keep
+        // legacy AC28 cache keys untouched.
+        if crate::parse::has_forwarded_forced_include(&clang_args)
+            || crate::parse::has_relative_forced_include(&clang_args)
+        {
             put("forwarded_forced_inc_v1");
         }
         // the header search environment clang reads besides its arguments
@@ -1583,6 +1586,7 @@ impl Session<'_> {
     fn shadow_paths(
         &self,
         unit: &Unit,
+        args: &[String],
         includes: &[PathBuf],
         dirs: &crate::pch::SearchDirs,
     ) -> Vec<String> {
@@ -1611,6 +1615,26 @@ impl Session<'_> {
                 computed_dirs.insert(parent);
             }
         }
+        // Relative forced includes (`-include`/`-imacros`) stay relative to preserve Clang's
+        // search-directory position for `#include_next`; record nonexistent search-dir candidates
+        // (direct, env, and forwarded `-Wp,`/`-Xpreprocessor`/`-Xclang`) so creating a shadowing
+        // header invalidates the cached entry.
+        let rel_forced: Vec<&Path> = crate::parse::forced_include_entries(args)
+            .into_iter()
+            .map(|(raw, _)| Path::new(raw))
+            .filter(|p| p.is_relative())
+            .collect();
+        if !rel_forced.is_empty() {
+            let fwd_dirs = crate::parse::forwarded_search_dirs(args);
+            for rel in rel_forced {
+                for dir in dirs.all().iter().chain(&fwd_dirs) {
+                    let cand = dir.join(rel);
+                    if !self.scope.exists(&cand) {
+                        all.push(self.generic(&cand.to_string_lossy()).into_owned());
+                    }
+                }
+            }
+        }
         if !computed_dirs.is_empty() {
             let extra = dirs.shadows_for_computed(
                 std::iter::once(&unit.file)
@@ -1635,7 +1659,7 @@ impl Session<'_> {
         let c_mode = crate::parse::is_c(&unit.file, &args);
         let dirs = crate::pch::search_dirs(&args, &unit.dir, c_mode);
         let deps = self.dependency_hashes(unit, includes, &dirs, error)?;
-        let shadow_paths = self.shadow_paths(unit, includes, &dirs);
+        let shadow_paths = self.shadow_paths(unit, &args, includes, &dirs);
         let mut excluded_deps: Vec<_> = std::iter::once(&unit.file)
             .chain(includes)
             .filter_map(|p| self.scope.unfiltered_relative(p))
