@@ -7,7 +7,6 @@
 //! A file is `b"SG01"`, `[u32 version]`, then LZ4 frames as a cache entry's
 //! (`[u32 raw_len][u32 lz4_len][lz4]`, little-endian): the [`Header`], then the
 //! [`ShardGatherDisk`] in pieces of [`PIECE`] bytes, both postcard.
-#![allow(dead_code)] // `build.rs` calls it in Wave 2 (`--shard-gather-out`, `--merge-shards`)
 
 use crate::cache::{self, GatheredTu, ParseRun, PchPlan, Session};
 use crate::gather::{self, Gather, Shown, Witnesses, members};

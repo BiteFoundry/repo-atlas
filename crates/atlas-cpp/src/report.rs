@@ -318,6 +318,17 @@ pub struct PchKindStats {
     pub total_bytes: u64,
 }
 
+impl PchKindStats {
+    fn merge_from(&mut self, other: &Self) {
+        self.store_hits += other.store_hits;
+        self.compiled += other.compiled;
+        self.compile_failed += other.compile_failed;
+        self.skipped_low_active += other.skipped_low_active;
+        self.compile_wall_ms += other.compile_wall_ms;
+        self.total_bytes += other.total_bytes;
+    }
+}
+
 /// One PCH planned for units of the same command, but one not compiled as too few units needed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -363,6 +374,32 @@ pub struct PchStats {
     pub fallback_reasons: std::collections::BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<PchGroupStat>,
+}
+
+impl PchStats {
+    /// Accumulates another parse batch's PCH telemetry into `self` (used across dynamic queue
+    /// batches and shard regather runs).
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        self.groups_total = self.groups_total.max(other.groups_total);
+        self.groups_active = self.groups_active.max(other.groups_active);
+        self.groups_singleton = self.groups_singleton.max(other.groups_singleton);
+        self.groups_succeeded += other.groups_succeeded;
+        self.groups_failed += other.groups_failed;
+        self.groups_unused += other.groups_unused;
+        self.prefix.merge_from(&other.prefix);
+        self.cluster.merge_from(&other.cluster);
+        self.chained_cluster.merge_from(&other.chained_cluster);
+        self.system.merge_from(&other.system);
+        self.units_with_pch += other.units_with_pch;
+        self.units_without_pch += other.units_without_pch;
+        self.retries_failed += other.retries_failed;
+        self.retries_speculative += other.retries_speculative;
+        self.manifests_invalidated += other.manifests_invalidated;
+        for (reason, count) in other.fallback_reasons {
+            *self.fallback_reasons.entry(reason).or_default() += count;
+        }
+        self.groups.extend(other.groups);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -732,7 +769,7 @@ fn backend(r: &BuildReport, bundled: impl FnOnce() -> Option<std::path::PathBuf>
 }
 
 /// What the PCHs did, in a line, and in another what did not pay off.
-fn pch_text(p: &PchStats) -> String {
+pub fn pch_text(p: &PchStats) -> String {
     let kinds = [&p.prefix, &p.cluster, &p.chained_cluster, &p.system];
     let sum = |of: fn(&PchKindStats) -> usize| kinds.iter().map(|k| of(k)).sum::<usize>();
     let wall: u64 = kinds.iter().map(|k| k.compile_wall_ms).sum();

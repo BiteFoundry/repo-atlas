@@ -414,7 +414,30 @@ pub(crate) fn data_error(report: &Report) -> anyhow::Error {
 
 /// The data in `path` when it passes validation; errors go to stderr.
 pub(super) fn read_checked(path: &Path) -> Result<Atlas, Failure> {
-    read_checked_sections(path, ReadSections::ALL)
+    read_checked_with_cache(path, true)
+}
+
+/// [`read_checked`] with explicit control over binary cache (`ABIN`) use.
+pub(super) fn read_checked_with_cache(path: &Path, use_bin_cache: bool) -> Result<Atlas, Failure> {
+    load_validated_result(path, ReadSections::ALL, use_bin_cache)?.or_else(|report| {
+        passed(&report)?;
+        unreachable!("a report without errors comes with the data")
+    })
+}
+
+/// Publishes the validated `atlas` written to `out` into the user's `ABIN` cache (`--bin-cache`).
+/// Best-effort: failure to populate the cache never fails the build.
+pub(super) fn publish_bin_cache(out: &Path, atlas: &mut Atlas) {
+    let Some(kept) = binary::cache_path(out) else {
+        return;
+    };
+    let Ok(mut file) = File::open(out) else {
+        return;
+    };
+    let Ok(source) = Source::of(&mut file, env!("CARGO_PKG_VERSION")) else {
+        return;
+    };
+    let _ = binary::publish(&kept, atlas, &source);
 }
 
 /// [`read_checked`] for a command that needs only `sections`.

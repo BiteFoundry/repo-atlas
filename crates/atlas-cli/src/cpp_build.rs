@@ -189,6 +189,7 @@ fn history_range(
     last: Option<usize>,
     append: &Option<PathBuf>,
     to: &Option<String>,
+    use_bin_cache: bool,
 ) -> Result<Option<atlas_cpp::history::Range>, Failure> {
     let range = match (commits, last, append) {
         (Some(_), Some(_), _) => {
@@ -199,7 +200,7 @@ fn history_range(
         (Some(r), None, None) => Some(atlas_cpp::history::Range::Commits(r)),
         (None, Some(n), None) => Some(atlas_cpp::history::Range::Last(n)),
         (None, None, Some(path)) => {
-            let data = read_checked(path)?;
+            let data = read_checked_with_cache(path, use_bin_cache)?;
             if !data.repo.lang().is_c_family() {
                 return Err(Failure::Other(anyhow::anyhow!(
                     "{}는 Rust 데이터임. C/C++ 데이터에만 이어 붙임",
@@ -235,16 +236,23 @@ pub(super) fn build_cpp(
 ) -> Result<(), Failure> {
     check_cpp_options(&args)?;
     let config = load_config(dir, args.config.as_deref())?;
+    let writes_atlas =
+        shard.is_none() && args.shard_queue.is_none() && !args.pch_warm && !args.estimate;
     check_cdb(
         dir,
         args.compile_commands.as_deref(),
         &config,
         &[
-            (shard.is_none() && !args.pch_warm).then(|| args.output()),
+            writes_atlas.then(|| args.output()),
             args.report.as_deref(),
             args.diagnostics_out.as_deref(),
+            args.cost_profile_out.as_deref(),
+            args.shard_gather_out.as_deref(),
         ],
     )?;
+    if args.estimate {
+        return run_estimate(dir, args, &config, stdout);
+    }
     rerun_with_found_libclang()?;
     let name = match args.name.take() {
         Some(n) => n,
@@ -287,6 +295,72 @@ pub(super) fn build_cpp(
     index_cpp(options, args, cache.as_ref(), shard, stdout)
 }
 
+fn run_estimate(
+    dir: &Path,
+    mut args: BuildArgs,
+    config: &atlas_common::config::Config,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let name = match args.name.take() {
+        Some(n) => n,
+        None => std::path::absolute(dir)
+            .context("폴더 경로")?
+            .file_name()
+            .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned()),
+    };
+    let commit = run_build::head_commit_if(dir, args.cpp.no_git);
+    let jobs = args.jobs.map_or_else(
+        || std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
+        usize::from,
+    );
+    let options = atlas_cpp::Options {
+        dir: dir.to_path_buf(),
+        compile_commands: args.compile_commands.take(),
+        jobs,
+        worker: None,
+        repo: atlas_model::schema::Repo {
+            name,
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+            library: (args.library || config.repo.library).then_some(true),
+        },
+        commit,
+        config,
+    };
+    // Probe cache metadata only when an explicit cache directory already exists and libclang is
+    // loadable in this environment; never fail --estimate for a missing libclang.
+    let cache = if !args.no_cache
+        && let Some(d) = args.cache_dir.as_deref()
+        && d.is_dir()
+        && atlas_cpp::libclang_available().is_ok()
+    {
+        atlas_cpp::cache::Cache::open(d).ok()
+    } else {
+        None
+    };
+    let mut staged = StagedSet::default();
+    let cost_profile_out = (args.cost_profile_out.as_deref())
+        .map(|dest| staged.reserve(dest))
+        .transpose()?;
+    let extra = atlas_cpp::Extra {
+        cost_profiles: args.cost_profile,
+        cost_profile_out,
+        estimate: true,
+        ..cpp_extra(args.cpp, cache.as_ref(), None)
+    };
+    let est = atlas_cpp::estimate_cpp(&options, &extra)?;
+    if let Some(path) = args.report.as_deref() {
+        write_json(path, &est, false, &mut staged)?;
+    }
+    staged.commit()?;
+    stdout
+        .write_all(est.text().as_bytes())
+        .context("출력 실패")?;
+    Ok(())
+}
+
 fn index_cpp(
     options: atlas_cpp::Options<'_>,
     args: BuildArgs,
@@ -296,26 +370,58 @@ fn index_cpp(
 ) -> Result<(), Failure> {
     let out = args.output().to_owned();
     let append = args.append;
-    let range = history_range(args.commits, args.last, &append, &args.to)?;
+    let use_bin_cache = !args.no_bin_cache;
+    let bin_cache = args.bin_cache;
+    let range = history_range(args.commits, args.last, &append, &args.to, use_bin_cache)?;
     let report = args.report.as_deref();
     let statechart = args.statechart.as_deref();
     let mut staged = StagedSet::default();
     let diagnostics = (args.diagnostics_out.as_deref())
         .map(|dest| staged.reserve(dest))
         .transpose()?;
+    let cost_profile_out = (args.cost_profile_out.as_deref())
+        .map(|dest| staged.reserve(dest))
+        .transpose()?;
+    let shard_gather_out = (args.shard_gather_out.as_deref())
+        .map(|dest| staged.reserve(dest))
+        .transpose()?;
     let (built, summary) = match range {
         None => {
+            let shard_by = match args.shard_by.as_deref() {
+                None | Some("mod") => atlas_cpp::ShardBy::Mod,
+                Some("group") => atlas_cpp::ShardBy::Group,
+                Some("cost") => atlas_cpp::ShardBy::Cost,
+                Some("block") => atlas_cpp::ShardBy::Block,
+                Some(other) => {
+                    return Err(Failure::Other(anyhow::anyhow!(
+                        "알 수 없는 --shard-by 값: {other} (mod, group, cost, block 중 하나)"
+                    )));
+                }
+            };
             let extra = atlas_cpp::Extra {
                 collect_coverage: report.is_some(),
                 diagnostics_out: diagnostics.as_deref(),
-                shard_by: match args.shard_by.as_deref() {
-                    Some("group") => atlas_cpp::ShardBy::Group,
-                    _ => atlas_cpp::ShardBy::Mod,
-                },
+                shard_by,
                 pch_warm: args.pch_warm,
                 no_code: args.no_code,
+                cost_profiles: args.cost_profile,
+                cost_profile_out,
+                shard_queue: args.shard_queue,
+                reclaim_claims: args.reclaim_claims,
+                shard_gather_out,
+                merge_shards: args.merge_shards,
                 ..cpp_extra(args.cpp, cache, shard)
             };
+            if let (Some(_), Some(cache)) = (extra.shard_queue.as_deref(), cache) {
+                return build_shard(
+                    &options,
+                    &extra,
+                    "shard-queue",
+                    cache,
+                    (report, staged),
+                    stdout,
+                );
+            }
             if let (Some((k, n)), Some(cache)) = (shard, cache) {
                 let what = format!("shard {k}/{n}");
                 return build_shard(&options, &extra, &what, cache, (report, staged), stdout);
@@ -347,6 +453,7 @@ fn index_cpp(
                         last,
                         statechart,
                         report,
+                        use_bin_cache,
                         &out,
                         stdout,
                     );
@@ -359,17 +466,20 @@ fn index_cpp(
         summary,
         statechart,
         args.no_code,
+        bin_cache,
         (report, staged),
         &out,
         stdout,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_cpp(
     mut built: atlas_cpp::Built,
     summary: String,
     statechart: Option<&Path>,
     no_code: bool,
+    bin_cache: bool,
     (report, mut staged): (Option<&Path>, StagedSet),
     out: &Path,
     stdout: &mut impl Write,
@@ -398,7 +508,11 @@ fn write_cpp(
     if let Some(c) = &chart_report {
         s.push_str(&chart::text(c));
     }
-    staged.finish(&checked, s, stdout)
+    staged.finish(&checked, s, stdout)?;
+    if bin_cache {
+        publish_bin_cache(out, &mut built.atlas);
+    }
+    Ok(())
 }
 
 fn write_cpp_report(
@@ -518,6 +632,11 @@ fn build_shard(
         cache.dir().display()
     )
     .context("출력 실패")?;
+    if let Some(p) = &shard_report.pch {
+        stdout
+            .write_all(atlas_cpp::pch_text(p).as_bytes())
+            .context("출력 실패")?;
+    }
     Ok(())
 }
 

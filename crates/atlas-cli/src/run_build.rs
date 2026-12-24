@@ -53,8 +53,25 @@ impl BuildArgs {
             .scip
             .iter()
             .chain(&self.compile_commands)
+            .chain(&self.cost_profile)
             .cloned()
             .collect();
+        for p in &self.merge_shards {
+            inputs.push(p.clone());
+            if p.is_dir()
+                && let Ok(entries) = std::fs::read_dir(p)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("sg01"))
+                    {
+                        inputs.push(path);
+                    }
+                }
+            }
+        }
         if let Some(dir) = &self.dir {
             inputs.push(
                 self.config
@@ -76,6 +93,8 @@ impl BuildArgs {
             &[
                 ("--report", self.report.as_deref().filter(|_| report)),
                 ("--diagnostics-out", self.diagnostics_out.as_deref()),
+                ("--cost-profile-out", self.cost_profile_out.as_deref()),
+                ("--shard-gather-out", self.shard_gather_out.as_deref()),
             ],
             self.append.as_deref().or(self.data.as_deref()),
             &inputs,
@@ -86,7 +105,20 @@ impl BuildArgs {
 
 /// `repo-atlas build`: index the repository, validate and publish data and report.
 pub(super) fn run_build(mut args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
+    let has_cpp_mode = args.shard.is_some()
+        || args.shard_queue.is_some()
+        || args.pch_warm
+        || args.estimate
+        || !args.merge_shards.is_empty()
+        || !args.cost_profile.is_empty()
+        || args.cost_profile_out.is_some()
+        || args.shard_gather_out.is_some();
     if let Some(data) = &args.data {
+        if has_cpp_mode {
+            return Err(Failure::Other(anyhow::anyhow!(
+                "--data는 --shard, --shard-queue, --pch-warm, --estimate, --merge-shards, --cost-profile, --cost-profile-out, --shard-gather-out과 함께 쓸 수 없음"
+            )));
+        }
         args.check_outputs(true, true)?;
         let sc = args.statechart.as_deref().context("--statechart")?;
         return chart_onto(
@@ -108,10 +140,33 @@ pub(super) fn run_build(mut args: BuildArgs, stdout: &mut impl Write) -> Result<
             "--diagnostics-out은 C/C++ 빌드(--lang cpp)에만 씀"
         )));
     }
+    if args.shard_gather_out.is_some() && args.shard_by.as_deref() != Some("block") {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--shard-gather-out은 --shard-by block과 함께만 씀"
+        )));
+    }
+    if args.shard_queue.is_some() && args.cache_dir.is_none() {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--shard-queue는 공유 --cache-dir <DIR> 지정이 필요함"
+        )));
+    }
     // the builds that only fill the cache
-    let cache_only = (shard.map(|_| "--shard는")).or(args.pch_warm.then_some("--pch-warm은"));
-    check_snapshot_options(lang, history, cache_only, args.no_cache, &args.cpp)?;
-    args.check_outputs(cache_only.is_none(), matches!(lang, Lang::Rust | Lang::Cpp))?;
+    let cache_only = shard
+        .map(|_| "--shard는")
+        .or_else(|| args.shard_queue.as_ref().map(|_| "--shard-queue는"))
+        .or(args.pch_warm.then_some("--pch-warm은"));
+    let cache_cpp_mode =
+        cache_only.or((!args.merge_shards.is_empty()).then_some("--merge-shards는"));
+    check_snapshot_options(lang, history, cache_cpp_mode, args.no_cache, &args.cpp)?;
+    if (args.estimate || !args.cost_profile.is_empty() || args.cost_profile_out.is_some())
+        && (lang != Lang::Cpp || history)
+    {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--estimate, --cost-profile, --cost-profile-out은 히스토리 없는 C/C++ 빌드(--lang cpp)에만 씀"
+        )));
+    }
+    let writes_atlas = cache_only.is_none() && !args.estimate;
+    args.check_outputs(writes_atlas, matches!(lang, Lang::Rust | Lang::Cpp))?;
     let dir = args.dir.take().unwrap();
     match lang {
         Lang::Cpp => cpp_build::build_cpp(&dir, args, shard, stdout),
@@ -179,6 +234,8 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
         cache_dir,
         no_cache,
         no_code,
+        bin_cache,
+        no_bin_cache,
         cpp,
         ..
     } = args;
@@ -219,20 +276,23 @@ fn build_rust(dir: PathBuf, args: BuildArgs, stdout: &mut impl Write) -> Result<
                 last,
                 statechart.as_deref(),
                 report.as_deref(),
+                !no_bin_cache,
                 &out,
                 stdout,
             );
         }
     };
-    write_rust(built, statechart, no_code, out, report, stdout)
+    write_rust(built, statechart, no_code, bin_cache, out, report, stdout)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn up_to_date(
     append: Option<PathBuf>,
     to: Option<&str>,
     last: String,
     statechart: Option<&Path>,
     report: Option<&Path>,
+    use_bin_cache: bool,
     out: &Path,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
@@ -247,7 +307,7 @@ pub(super) fn up_to_date(
     );
     if !same_file(&from, out) {
         // Rust history skips validation when there is no new commit.
-        read_checked(&from)?;
+        read_checked_with_cache(&from, use_bin_cache)?;
         let mut staged = StagedSet::default();
         staged.write(out, |w| {
             std::io::copy(&mut std::fs::File::open(&from)?, w).map(|_| ())
@@ -263,6 +323,7 @@ fn write_rust(
     mut built: Box<build::Built>,
     statechart: Option<PathBuf>,
     no_code: bool,
+    bin_cache: bool,
     out: PathBuf,
     report: Option<PathBuf>,
     stdout: &mut impl Write,
@@ -283,12 +344,16 @@ fn write_rust(
     if let Some(path) = report {
         write_rust_report(&built, chart_report.as_ref(), &path, &mut staged)?;
     }
-    let shown = std::path::absolute(&out).unwrap_or(out);
+    let shown = std::path::absolute(&out).unwrap_or_else(|_| out.clone());
     let mut s = format!("{}\n{}", shown.display(), build::text(&built));
     if let Some(c) = &chart_report {
         s.push_str(&chart::text(c));
     }
-    staged.finish(&checked, s, stdout)
+    staged.finish(&checked, s, stdout)?;
+    if bin_cache {
+        publish_bin_cache(&out, &mut built.atlas);
+    }
+    Ok(())
 }
 
 fn write_rust_report(

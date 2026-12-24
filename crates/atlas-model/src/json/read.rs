@@ -411,8 +411,8 @@ impl<'de> de::Deserializer<'de> for &mut Reader<'_> {
         visitor.visit_bytes(&self.text.as_bytes()[self.at - len - 1..][..len])
     }
 
-    /// Only `refs` is ever passed over like this. Its records nest four levels deep; a value could
-    /// be nested without an end.
+    /// Skips an opaque JSON value with bounded nesting depth so deeply nested input cannot blow
+    /// the stack (`refs` and `tests` use schema-validating skip visitors instead).
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         self.skip_value(16)?;
         visitor.visit_unit()

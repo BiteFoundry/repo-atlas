@@ -70,13 +70,14 @@ use report::phase;
 
 pub use report::{
     Adapters, BuildReport, CallSites, IncludePath, IrSkipped, Laps, PchGroupStat, PchKindStats,
-    PchStats, PhaseTiming, UnitCoverage, parse_proc_status_vmhwm, text,
+    PchStats, PhaseTiming, UnitCoverage, parse_proc_status_vmhwm, pch_text, text,
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use targets::Targets;
 
-pub use build::selected_compile_units;
+pub use build::{estimate_cpp, selected_compile_units};
+pub use cost::EstimateReport;
 pub use worker::worker_lines;
 
 /// Starts one worker process: a command that runs [`worker_lines`] on its stdin and stdout
@@ -379,7 +380,19 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let t = Instant::now();
     let inputs = build::Inputs::select(o, extra)?;
     phase(&mut timings, "compdb", t.elapsed());
+    if let (Some(dir), Some(cache)) = (extra.shard_queue.as_deref(), extra.cache) {
+        return inputs.queue(
+            o,
+            (dir, extra.reclaim_claims),
+            cache,
+            extra.diagnostics_out,
+            timings,
+        );
+    }
     if let (Some((k, n)), Some(cache)) = (extra.shard, extra.cache) {
+        if let Some(gather_out) = extra.shard_gather_out.as_deref() {
+            return inputs.warm_gather(o, (k, n), extra, cache, gather_out, timings);
+        }
         return inputs.warm(
             o,
             (k, n, extra.shard_by),

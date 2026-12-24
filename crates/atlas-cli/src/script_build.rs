@@ -94,7 +94,16 @@ pub(super) fn build_script_lang(
     };
     let missing = add_commands(&mut atlas.base, configured);
     (atlas.policy, atlas.couplings, atlas.ui) = (policy, couplings, ui);
-    write_script(atlas, files, display, args.no_code, &missing, &out, stdout)
+    write_script(
+        atlas,
+        files,
+        display,
+        args.no_code,
+        args.bin_cache,
+        &missing,
+        &out,
+        stdout,
+    )
 }
 
 /// Adds atlas.toml's commands after the ones found, whose ids win. Gives those whose root function
@@ -110,11 +119,13 @@ fn add_commands(base: &mut Base, configured: Vec<Command>) -> Vec<String> {
     shown.collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_script(
     mut atlas: atlas_model::Atlas,
     files: usize,
     display: &str,
     no_code: bool,
+    bin_cache: bool,
     missing: &[String],
     out: &Path,
     stdout: &mut impl Write,
@@ -138,7 +149,11 @@ fn write_script(
             missing.join(", ")
         ));
     }
-    staged.finish(&checked, s, stdout)
+    staged.finish(&checked, s, stdout)?;
+    if bin_cache {
+        crate::format::publish_bin_cache(out, &mut atlas);
+    }
+    Ok(())
 }
 
 #[test]

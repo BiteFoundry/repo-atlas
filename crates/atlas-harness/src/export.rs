@@ -61,6 +61,31 @@ pub(crate) fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     sync_dir(dir)
 }
 
+pub(crate) fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
+    let dir = dst.parent().context("missing parent")?;
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos(),
+        dst.file_name().unwrap().to_string_lossy()
+    ));
+    let copy_res = (|| -> Result<()> {
+        let mut reader = File::open(src)?;
+        let mut writer = File::create_new(&tmp)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, dst)?;
+    sync_dir(dir)
+}
+
 fn inspect(dir: &Path, run: &str) -> Result<Option<ExportMarker>> {
     let mut occupied = false;
     let mut marker = None;

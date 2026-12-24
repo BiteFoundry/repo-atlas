@@ -633,6 +633,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `unitCoverage` | `[{unit, status, includes}]`. 컴파일 구성마다 한 행이라 같은 `unit`이 여러 번 나올 수 있음. `status`는 `ok`, `error`, `failed`. `includes`는 저장소, `--include-root`, 그 밖의 프로젝트 헤더이고, 저장소와 `--include-root` 밖의 시스템 헤더(`/usr/include` 등)와 컴파일러 헤더는 v0.6.0부터 뺌 |
 | `libclangPath` | 실제로 로드된 `libclang` 라이브러리 경로 |
 | `libclangAbi` | `libatlas_clang` 확장 ABI 판(번들 사이드카는 `3`, 호스트 `libclang` 2-pass IR 경로는 `0`) |
+| `pch` | `PchStats` (v0.7.0). 그룹 수, 종류별(`prefix`/`cluster`/`chainedCluster`/`system`) 재사용·컴파일·실패·소요 시간·용량, `unitsWithPch`/`unitsWithoutPch`, 재시도·폴백 사유, 그룹별 `inefficient` 플래그 |
 
 - 메모리 값은 Linux에서만 있음(`/proc/self/status`의 `VmHWM`). Windows와 macOS에서는 필드가 없음
 - `repo-atlas mcp --report`의 `atlas_coverage`가 `peakRssBytes`, `workerPeakRssBytes`를 있을 때 그대로 보임 (16장)
@@ -683,8 +684,9 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 - `N`은 캐시 열쇠의 소금에 들어가므로, 올리면 옛 항목은 맞는 것이 없어 다시 파싱됨. 캐시 폴더를 지울 필요는 없고 결과 데이터도 캐시 유무와 상관없이 같음
 - 올리는 때: 저장하는 파싱 결과(`Tu`)의 필드나 직렬화가 바뀔 때, 열쇠에 넣는 것의 뜻이 바뀔 때, 같은 입력에서 추출기가 다른 결과를 내게 될 때(추출 규칙 수정). 헷갈리면 올림: 안 올려서 생기는 것은 조용히 틀린 데이터이고, 올려서 드는 것은 한 번의 다시 파싱
-- `build --shard K/N`으로 나눠 채우는 러너들은 같은 판의 실행 파일을 써야 함. 판이 다르면 서로의 항목을 못 씀. 기본 분배는 `mod`(`i % N == K`)이며 `--shard-by group`으로 PCH 그룹 단위 분배도 가능함
+- `build --shard K/N`으로 나눠 채우는 러너들은 같은 판의 실행 파일을 써야 함. 판이 다르면 서로의 항목을 못 씀. 분배는 `mod`(기본, `i % N == K`), `group`(PCH 그룹), `cost`(비용 프로파일 LPT), `block`(비용 프로파일 연속 구간)을 지원하며, `block`과 `--shard-gather-out`으로 `SG01` 부분 병합 파일을 만든 뒤 `--merge-shards`로 합칠 수 있음. 동적 작업 분배는 `--shard-queue <폴더>`(+ 오프라인 복구 `--reclaim-claims`)를 씀
 - 영구 PCH 저장소는 `build --cache-dir` 경로의 하위 디렉터리가 아니라 형제 디렉터리 `<cache_dir>-pch`(`pch-cache/1`)에 둠(`--no-cache`·`--overlay`에서는 비활성). `--pch-warm`으로 공유 PCH를 먼저 채울 수 있음
+- 대용량 조회 가속 캐시(`ABIN` v1, 매직 `ABIN\x01\x00`, v0.7.0): 검증 통과한 `atlas-data.json`의 무손실 4-섹션(`Header`, `Graph`, `Refs`, `Code`) LZ4 캐시. 사용자 캐시 폴더(`$XDG_CACHE_HOME/repo-atlas/atlas-bin` / `%LOCALAPPDATA%\repo-atlas\atlas-bin`)에 원본 전체 SHA-256·길이·도구 버전·섹션 해시와 함께 보관되며, 원본이 바뀌면 자동 무효화됨. `repo-atlas validate`는 캐시를 거치지 않고 원본을 직접 검사함
 
 **릴리스**
 

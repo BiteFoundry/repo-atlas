@@ -240,11 +240,27 @@ fn initial_atlas(gate: &Gate, base_file: &Path) -> anyhow::Result<Atlas> {
         }
         Some(path) => {
             // base.json is the atlas of the last commit: what repo-atlas update compares with
-            let bytes = crate::read(path)?;
-            let base = Atlas::from_json(&bytes).with_context(|| path.display().to_string())?;
-            gate.check_base(&base)?;
-            crate::export::atomic(base_file, bytes.as_bytes())?;
-            Ok(base)
+            if atlas_model::binary::is_abin(path) {
+                let base = load_atlas(path)?;
+                let report = atlas_model::validate::validate_atlas(&base);
+                anyhow::ensure!(
+                    report.ok(),
+                    "{}: invalid atlas ({} errors)",
+                    path.display(),
+                    report.errors.len()
+                );
+                gate.check_base(&base)?;
+                let mut bytes = Vec::new();
+                atlas_model::json::write(&mut bytes, &base, 4)?;
+                bytes.push(b'\n');
+                crate::export::atomic(base_file, &bytes)?;
+                Ok(base)
+            } else {
+                let base = load_atlas(path)?;
+                gate.check_base(&base)?;
+                crate::export::atomic_copy(path, base_file)?;
+                Ok(base)
+            }
         }
         None => gate.snapshot(base_file).map_err(Error::msg),
     }
@@ -572,7 +588,9 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     };
     let hint = saved.as_ref().map(cpp::is_cpp).or_else(|| {
         if a.resume && base_file.is_file() {
-            load_atlas(&base_file).ok().as_ref().map(cpp::is_cpp)
+            atlas_model::header::read_repo_only(&base_file)
+                .ok()
+                .map(|r| r.lang().is_c_family())
         } else {
             None
         }
@@ -584,7 +602,10 @@ pub fn run_rsi(mut a: RunArgs, mut cfg: Config) -> anyhow::Result<()> {
     let cpp = if let Some(cpp) = hint {
         cpp
     } else if let Some(path) = &a.atlas {
-        cpp::is_cpp(&load_atlas(path)?)
+        atlas_model::header::read_repo_only(path)
+            .with_context(|| path.display().to_string())?
+            .lang()
+            .is_c_family()
     } else {
         cpp_language(&a.atlas_cmd)
             || cfg.build.compile_commands.is_some()
