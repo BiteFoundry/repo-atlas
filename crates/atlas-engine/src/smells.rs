@@ -541,11 +541,12 @@ struct Written<'c> {
 
 impl<'c> Written<'c> {
     fn new(
+        code: &'c str,
         blank: &str,
         callees: &BTreeMap<&'c str, Callee>,
         place: impl Fn(usize, usize) -> Place,
     ) -> Self {
-        let mut by_line: BTreeMap<_, Vec<Place>> = BTreeMap::new();
+        let mut by_line: BTreeMap<_, Vec<(Place, Option<&'c str>)>> = BTreeMap::new();
         let body = blank.find('{').unwrap_or(blank.len());
         for (k, word) in words(&blank[body..]) {
             let (start, after) = (body + k, blank[body + k + word.len()..].trim_start());
@@ -553,16 +554,22 @@ impl<'c> Written<'c> {
             let Some((&name, _)) = callees.get_key_value(word).filter(|_| called) else {
                 continue;
             };
-            let from = path_start(blank.as_bytes(), start).unwrap_or(start);
-            let at = place(from, start);
+            let from = path_start(blank.as_bytes(), start);
+            let path = from.map(|f| &code[f..start + word.len()]);
+            let at = place(from.unwrap_or(start), start);
             for line in BTreeSet::from(at.map(|(line, _)| line)) {
-                by_line.entry((name, line)).or_default().push(at);
+                by_line.entry((name, line)).or_default().push((at, path));
             }
         }
         let mut votes: BTreeMap<u32, u32> = BTreeMap::new();
         for (&name, callee) in callees {
             for &(line, col) in callee.sites.iter().flatten() {
-                let here = by_line.get(&(name, line)).into_iter().flatten().flatten();
+                let here = by_line
+                    .get(&(name, line))
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, path)| may_name(*path, callee.f))
+                    .flat_map(|(at, _)| at.iter());
                 let indents: BTreeSet<u32> = here
                     .filter(|at| at.0 == line)
                     .filter_map(|at| col?.checked_sub(at.1))
@@ -574,11 +581,11 @@ impl<'c> Written<'c> {
         }
         let most = votes.values().max().copied();
         votes.retain(|_, n| Some(*n) == most);
-        let mut indents: Vec<u32> = votes.into_keys().collect();
-        // most functions are not indented, and another indent seldom comes out as 0
-        if indents.first() == Some(&0) {
-            indents.truncate(1);
-        }
+        let indents: Vec<u32> = votes.into_keys().collect();
+        let by_line = by_line
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().map(|(at, _)| at).collect()))
+            .collect();
         Self { by_line, indents }
     }
 
@@ -761,7 +768,7 @@ impl<'a> Cx<'_, 'a> {
                 (line(&at), (at - before.map_or(0, |k| k + 1)) as u32 + 1)
             })
         };
-        let written = Written::new(&blank, callees, place);
+        let written = Written::new(&caller.code, &blank, callees, place);
         for (
             name,
             Callee {

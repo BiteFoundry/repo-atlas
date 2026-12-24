@@ -102,18 +102,30 @@ fn tests_may_write_into_the_build_folder() {
     let config = p.config.clone();
     p.config = config.replace(TEST, &TEST.replace("]", ", \"{build_dir}/test.log\"]"));
     assert_ne!(p.config, config);
+    // Before tests run, an arbitrary file added into `s0/build` must fail resume verification.
+    success(p.cmd("run", &["--build-only"]));
+    let build = p.private().join("snapshots/s0/build");
+    fs::write(build.join("stray.txt"), "injected").unwrap();
+    failure(
+        p.cmd("run", &["--test-only", "--resume"]),
+        "build_dir_tree_sha256",
+    );
+    fs::remove_file(build.join("stray.txt")).unwrap();
+
     p.env.push(("TEST", "fail".into()));
-    failure(p.cmd("run", &["--test-only"]), "exit");
+    failure(p.cmd("run", &["--test-only", "--resume"]), "exit");
     p.env.clear();
     let v = summary(p.cmd("run", &["--test-only", "--resume"]));
     assert_eq!(v["verdict"], "pass");
-    let build = p.private().join("snapshots/s0/build");
     fs::write(build.join("test.log"), "changed").unwrap();
     let app = read(build.join("app"));
     fs::write(build.join("app"), "changed").unwrap();
     let go_on = || p.cmd("run", &["--benchmark-only", "--resume"]);
     failure(go_on(), "build_dir/app was");
     fs::write(build.join("app"), app).unwrap();
+    fs::write(build.join("stray.txt"), "injected after tests").unwrap();
+    failure(go_on(), "build_dir/stray.txt was absent");
+    fs::remove_file(build.join("stray.txt")).unwrap();
     success(go_on());
     assert_eq!(p.control("build").len(), 1);
 }

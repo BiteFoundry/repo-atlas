@@ -839,28 +839,33 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
     let mut line = base_line;
     let mut out = Vec::new();
     let mut reserved: Vec<Reserved> = Vec::new();
-    let mut blank = Vec::new();
+    let has_reserve = code.contains(".reserve(");
+    let blank = if has_reserve {
+        Code::at(s, 0).collect()
+    } else {
+        Vec::new()
+    };
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
         if c == b'.' || is_ident(c) || (c == b'#' && !rust) {
             // what came after the header's name was in its statement too
-            if let Some(gone) = reserved.iter().position(|r| r.end <= i) {
-                reserved.truncate(gone);
-            }
+            reserved.retain(|r| r.end > i);
             let loop_depth = state.hot_op_depth(rust);
             let receiver =
                 || Some(&s[path_start(s, word_start(s, i))?..i]).filter(|r| !r.is_empty());
             if s[i..].starts_with(b".reserve(")
                 && let Some(r) = receiver()
             {
-                if blank.is_empty() {
-                    blank = Code::at(s, 0).collect();
-                }
+                let end = reserved
+                    .iter()
+                    .rev()
+                    .find(|v| v.outside.is_none() && v.name == first_name(r))
+                    .map_or(usize::MAX, |v| v.end);
                 reserved.push(Reserved {
                     name: r,
                     depth: state.depth,
-                    end: usize::MAX,
+                    end,
                     outside: Some(loop_depth),
                 });
             }
@@ -896,9 +901,7 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
         if is_ident(c) {
             let start = i;
             let word = state.word(s, &mut i);
-            if reserved.iter().any(|r| first_name(r.name) == word)
-                && let Some(end) = declared_until(&blank, start, i)
-            {
+            if has_reserve && let Some(end) = declared_until(&blank, start, i) {
                 reserved.push(Reserved {
                     name: word,
                     depth: state.depth,
@@ -1612,6 +1615,16 @@ mod tests {
         }
         let through = "void f() { p->v.reserve(8); { P *p = g(); for (;;) p->v.push_back(1); } }";
         assert_eq!(hot(through, "a.cc").len(), 1);
+        for code in [
+            "void f(std::vector<int>& alt) { std::vector<int> v; \
+             if (auto& v = alt; v.empty()) v.reserve(8); \
+             for (int i = 0; i < 8; ++i) v.push_back(i); }",
+            "void f() { std::vector<int> v; \
+             for (auto& v : vs) v.reserve(8); \
+             for (int i = 0; i < 8; ++i) v.push_back(i); }",
+        ] {
+            assert_eq!(hot(code, "a.cc").len(), 1, "{code}");
+        }
     }
 
     #[test]

@@ -498,14 +498,19 @@ fn redundant_call_is_at_the_column_of_its_site_not_around_or_beside_it() {
         // which of the two is not told
         (json!([{"line": 2}]), "app::cost(x); obj.cost(x);"),
         (json!([{"line": 2}]), "app::cost<int>(x); obj.cost(x);"),
+        // without another site to anchor the indent, col 14 can be obj.cost at indent 9 or app::cost at 0
+        (
+            json!([{"line": 2, "col": 14}]),
+            "obj.cost(x); app::cost(x);",
+        ),
     ] {
         assert_eq!(found(cost(sites.clone()), body), [], "{sites} {body}");
     }
     for (sites, body) in [
         (json!([{"line": 2, "col": 1}]), "app::cost(x); obj.cost(x);"),
         (
-            json!([{"line": 2, "col": 14}]),
-            "obj.cost(x); app::cost(x);",
+            json!([{"line": 2, "col": 17}]),
+            "other::cost(x); app::cost(x);",
         ),
         (json!([{"line": 2, "col": 6}]), "app::cost(x); obj.cost(x);"),
         (json!([{"line": 2}]), "app::cost(x);"),
@@ -522,6 +527,12 @@ fn redundant_call_is_at_the_column_of_its_site_not_around_or_beside_it() {
     assert_eq!(found(indented(13), &format!("{beside}{load}")), []);
     let first = format!("app::cost(x); obj.cost(x);{load}");
     assert_eq!(found(indented(5), &first), hit(json!([2])));
+    // tied indent candidates (e.g. 0 vs 8) must never arbitrarily prefer 0
+    for stripped in [0u32, 4, 8, 9] {
+        let body = "    int a = cost(); obj.cost();";
+        let sites = cost(json!([{"line": 2, "col": 13 + stripped}]));
+        assert_eq!(found(sites, body), [], "stripped={stripped}");
+    }
     // nothing else tells the indent: 1 puts the site on the first call, 8 on the second
     let close = "cost(x+cost(x));";
     assert_eq!(found(cost(json!([{"line": 2, "col": 9}])), close), []);
