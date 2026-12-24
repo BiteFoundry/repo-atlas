@@ -463,8 +463,9 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **만드는 법**
 
-- `repo-atlas ingest-profile <atlas 파일> --input <파일>… [--format auto|json|perf|perf-script|folded|dhat|firefox] [--strip-prefix <앞부분>]… [--root <함수 또는 커맨드>] [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`/`profileSource`/`profileStats`(CPU) 또는 `memory`/`memorySource`/`memoryStats`(DHAT 힙)를 씀. `--input`은 여러 번 줄 수 있으며(gzip 지원) 같은 채널의 여러 입력은 같은 비중으로 평균함. `perf`는 `perf report --stdio` 또는 `perf script` 출력(`perf-script`는 `perf script`만), `--root`는 그 함수나 커맨드 아래의 호출 스택만 집계(`folded`·`perf script`·`firefox`·`dhat`), `folded`는 한 줄이 `바깥;안쪽;리프 샘플수`인 folded stacks(`inferno-collapse-*`, `cargo flamegraph`의 중간 출력 등), `firefox`는 `samply` 등이 쓰는 Firefox Profiler JSON, `dhat`은 `dhat-rs`·Valgrind DHAT JSON
+- `repo-atlas ingest-profile <atlas 파일> --input <파일>… [--format auto|json|perf|perf-script|folded|dhat|firefox] [--strip-prefix <앞부분>]… [--root <함수 또는 커맨드>]… [--root-if-stacks <함수 또는 커맨드>]… [--merge <metrics.json>] -o <metrics.json>`: 프로파일을 atlas 함수에 맞춰 `profile`/`profileSource`/`profileStats`(CPU) 또는 `memory`/`memorySource`/`memoryStats`(DHAT 힙)를 씀. `--input`은 여러 번 줄 수 있으며(gzip 지원) 같은 채널의 여러 입력은 같은 비중으로 평균함. `perf`는 `perf report --stdio` 또는 `perf script` 출력(`perf-script`는 `perf script`만), `--root`는 그 함수나 커맨드 아래의 호출 스택만 집계(`folded`·`perf script`·`firefox`·`dhat`). 여러 번 주면 스택마다 가장 바깥쪽 것에서 한 번 자름(v0.8.0). `--root-if-stacks`는 스택이 없는 입력에서 오류 대신 무시되고 `--root`와 함께 쓸 수 없음, `folded`는 한 줄이 `바깥;안쪽;리프 샘플수`인 folded stacks(`inferno-collapse-*`, `cargo flamegraph`의 중간 출력 등), `firefox`는 `samply` 등이 쓰는 Firefox Profiler JSON, `dhat`은 `dhat-rs`·Valgrind DHAT JSON
   - Rust 심볼은 끝의 해시(`::h…`)와 클로저(`::{{closure}}`)를 떼어 바깥 함수에 맞추고, `<T as Trait>::f`는 `T::f`로 맞춤
+  - `클래스::이름`처럼 한정된 이름은 끝 이름만 같은 함수에 맞추지 않음. 여러 함수에 맞으면 어느 쪽에도 주지 않고 `ambiguousRecords`와 `ambiguousSample`에 셈(v0.8.0)
   - `folded`·`firefox`: 리프 프레임에 `selfPct`와 `samples`를 주고, `totalPct`는 스택에 그 함수가 몇 번 나오든(재귀, 클로저) 스택마다 한 번만 더함. `profileStats`의 레코드는 서로 다른 프레임 하나씩
   - `dhat`: 할당 지점의 리프는 표준 라이브러리이므로, 리프에서 거슬러 올라가 처음 나오는 atlas 함수에 `allocBytes`/`allocPct`/`peakLiveBytes`/`blocks`를 주고, 스택 전체에 `totalAllocPct`를 집계함. `profile`이 비어 있거나 이전 `dhat` 값만 있으면 하위 호환을 위해 `profile`에도 미러링함
 - `repo-atlas ingest-history <atlas 파일> --input <파일> [--format auto|json|git|p4] [--strip-prefix <앞부분>]… [--owners-root <폴더>] [--merge <metrics.json>] -o <metrics.json>`: 파일별 변경 이력을 `history`, `historySource`, `historyGranularity`, `historyStats`로 씀. `--input`은 실제 파일 경로(stdin `-` 미지원). `git`은 `git log --numstat` 출력, `p4`는 `p4 filelog` 출력(리비전 수·고유 작성자 수·최근 날짜를 읽고 증감 줄 수는 0), `json`은 배열 또는 `{"files": [{"file": "src/a.cc", "commits": 3, "linesAdded": 10, "linesDeleted": 2, "authors": 2, "lastChanged": "2026-12-01", "owners": ["alice"]}]}`(필수 `file`·`commits`, 나머지 선택). `--owners-root`를 주면 `owners`가 비어 있는 파일에 폴더별 `OWNERS` 파일을 찾아 채움
@@ -534,7 +535,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 **`atlas_smells`**
 
-- 인자(모두 선택): `kind`(아래 여덟 중 하나만), `scope_prefix`(이 경로 아래 파일의 것만), `crate`(한 crate만), `offset`, `limit`
+- 인자(모두 선택): `kind`(아래 아홉 중 하나만), `scope_prefix`(이 경로 아래 파일의 것만), `crate`(한 crate만), `offset`, `limit`
 - 답: `counts`(종류마다 찾은 수), `total`(행 수), `smells`(`offset`, `limit`으로 나눈 행)
 - `smells`의 행: `{kind, severity, score, target, file?, line?, crate?, reason, metrics}`. `severity`는 `high`, `medium`, `low`, `target`은 그 스멜이 가리키는 것(함수 id 등), `reason`은 사람용 문장이라 바뀔 수 있고, `metrics`는 그 판정의 근거가 된 수치
 
@@ -548,6 +549,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `global_state` | 여러 함수가 함께 쓰는 전역 상태. `Atlas.refs`(17장)가 있으면 그것을 먼저 쓰고, 없으면 `couplings`(7장)와 `surfaces`의 `app_var`(13장)로 대신함 |
 | `nested_loop` | 루프 안에서 직접 부르는(`call`, `conf` 없음) 함수가 자기도 루프를 돌거나 자기를 다시 부르는 곳. 한 단계만 봄. `target`은 부르는 함수, `line`은 그 호출 줄, `metrics`는 `callerLoopDepth`(호출 지점의 `sites[].loopDepth` 중 가장 큰 값), `calleeLoopDepth`(부른 함수의 `loopDepth`, 재귀면 1 이상), `callee`, `callLine`. 두 깊이의 합이 `score`이고 3 이상이면 `high`, 2면 `medium`. 루프는 `for`/`while`/`loop`/`do` 문만 세므로 이터레이터 체인(`.iter().map(…)`)과 중괄호 본문이 없는 Python 루프는 들지 않고, `sites[].loopDepth`가 있는 데이터(Rust, C/C++)에서만 나옴 |
 | `loop_hot_op` | 함수 자신의 루프 안에 적힌 힙 할당, 락, 블로킹 파일 I/O. 함수마다 한 행. 엔진이 `Function.code`를 읽어 찾으므로 데이터 형식(`repo-atlas/1`)에 더한 필드가 없고, 본문이 없는 `build --no-code` 데이터에서는 나오지 않음. 언어는 파일 확장자로 정함: `.rs`는 Rust, `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hh`, `.hpp`, `.hxx`는 C/C++, 그 밖은 보지 않음. 찾는 것(주석과 문자열 안은 뺌): Rust는 `alloc`(`.clone(`, `.to_string(`, `.to_owned(`, `format!(`, `vec![`, `Vec::new(`, `Vec::with_capacity(`, `String::new(`, `String::from(`, `Box::new(`), `lock`(`.lock(`, `.try_lock(`), `io`(`File::open(`, `File::create(`, `fs::read(`, `fs::read_to_string(`, `fs::write(`, `OpenOptions::new(`). C/C++는 `alloc`(`malloc(`, `calloc(`, `realloc(`, `strdup(`, 타입 앞의 `new`(placement `new (`는 뺌), `make_shared<`, `make_unique<`), `lock`(`pthread_mutex_lock(`, `pthread_rwlock_rdlock(`, `pthread_rwlock_wrlock(`, `lock_guard<`, `unique_lock<`, `scoped_lock<`, `.lock(`), `io`(`fopen(`, `fread(`, `fwrite(`, `fsync(`, `fdatasync(`). Rust `for`의 머리(`in` 뒤의 식)와 C `for (…)`의 머리는 루프 안으로 치지 않고, `while`의 조건은 침. `line`은 가장 깊은(같으면 가장 앞선) 것의 줄. `metrics`는 `maxLoopDepth`(가장 깊은 것의 루프 수), `count`(찾은 수), `byKind`(`{alloc, lock, io}` 종류별 수), `ops`(깊은 것부터 10개까지 `{kind, op, line, loopDepth}`). `score`는 찾은 것마다 루프 수에 무게(`alloc` 1, `lock`과 `io` 3)를 곱해 더한 값. `maxLoopDepth`가 2 이상이거나 `lock`이나 `io`가 하나라도 있으면 `high`, 아니면 `medium` |
+| `redundant_call` | 헛일일 수 있는 직접 호출(v0.8.0). 같은 인자로 다시 부르는데 그 사이에 인자가 바뀐 흔적이 없거나, 20줄 이상이거나 루프가 있는 함수의 반환값을 버리는 곳. 부르는 함수의 본문 글자만 보는 추정이라 `--no-code` 데이터에서는 나오지 않고 호출의 부수 효과는 확인하지 않음. `target`은 부르는 함수, `line`은 첫 해당 호출. `metrics`는 `callee`, `calleeLines`, `calleeLoopDepth`, `repeatedLines`, `discardedLines`. 비싼 함수를 되풀이해 부르면 `medium`, 나머지는 `low` |
 
 - 판정은 스냅샷의 그래프, 함수 본문, 정적 지표(`atlas_hotspots`와 같은 것), `refs`만 보므로 같은 데이터면 같은 답. 사이드카(`--coverage`, `--metrics`)는 읽지 않음
 - `unreached`와 `global_state`는 색인한 범위 안에서 본 것: 색인 밖에서 부르거나 참조하는 것은 보이지 않음
@@ -616,7 +618,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | 엣지의 `cond`, `sites[].cond` | 그대로. 소스에 적힌 조건 글자가 남음 |
 
 - `validate`: `noCode: true`이고 `code`가 `""`이면 `hash`의 형식만 봄(5장의 `fn_hash_mismatch`). 그 밖의 검사는 같음
-- MCP: `atlas_symbol`의 `function.signature`와 이름이 겹칠 때의 후보 목록은 저장된 `signature`를, `atlas_hotspots`의 `metrics`는 저장된 `metrics`와 `endLine`을 씀. 본문을 읽지 않는 `atlas_search`, `atlas_trace`, `atlas_impact`, `atlas_tests_for`, `atlas_refs`는 전과 같음. `atlas_smells`의 `loop_hot_op`은 본문을 읽으므로 `counts.loop_hot_op`이 0이고 행이 없음
+- MCP: `atlas_symbol`의 `function.signature`와 이름이 겹칠 때의 후보 목록은 저장된 `signature`를, `atlas_hotspots`의 `metrics`는 저장된 `metrics`와 `endLine`을 씀. 본문을 읽지 않는 `atlas_search`, `atlas_trace`, `atlas_impact`, `atlas_tests_for`, `atlas_refs`는 전과 같음. `atlas_smells`의 `loop_hot_op`은 본문을 읽으므로 `counts.loop_hot_op`이 0이고 행이 없음. `redundant_call`도 같음
 - `update`: 기준이 `noCode: true`면 작업 트리 쪽도 같은 방법으로 지운 뒤 비교함 (12장)
 - `pack`, `tui`: 그대로 열리고 코드 칸만 비어 보임. 본문 없는 데이터용 화면은 따로 없음
 - `signature`에는 선언부(매개변수 이름과 타입)가 남음. 파일 단위 의사 함수(Python `<module>`, Tcl `<init>` 등)는 첫 `{` 앞의 최상위 문장이 `signature`에 들어갈 수 있음. `summary`, `doc`, `keywords`, 파일 경로, 함수 이름도 그대로 남으므로 파일 권한은 소스와 같은 기준으로 둘 것

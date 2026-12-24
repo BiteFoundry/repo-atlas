@@ -1046,7 +1046,6 @@ const BRIEF_ITEMS: usize = 8;
 /// Fills in the `brief` of each candidate the atlas still has: what was seen, what may be done about
 /// it and what to check. `root`, the checkout, is where a benchmark folder or a type definition is
 /// looked for.
-#[allow(dead_code)] // Wave 2 calls it for `triage --format markdown` and the agent's context.
 pub fn attach_briefs(
     atlas: &Atlas,
     candidates: &mut [Candidate],
@@ -1252,7 +1251,6 @@ pub fn brief_markdown(brief: &CandidateBrief) -> String {
 }
 
 /// The candidates as a Markdown report, each with its brief when it has one.
-#[allow(dead_code)] // Wave 2 calls it for `triage --format markdown`.
 pub fn format_markdown(candidates: &[Candidate]) -> String {
     let mut out = String::from("# Triage candidates\n");
     for (n, c) in candidates.iter().enumerate() {

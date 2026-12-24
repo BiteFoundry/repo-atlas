@@ -221,18 +221,6 @@ struct Stack {
     evidence: Evidence,
 }
 
-pub fn score_workloads(workloads: &Value, objective: Objective) -> f64 {
-    score_workloads_weighted(workloads, objective, None)
-}
-
-pub fn score_workloads_weighted(
-    workloads: &Value,
-    objective: Objective,
-    weights: Option<&BTreeMap<String, f64>>,
-) -> f64 {
-    score_workloads_weighted_objectives(workloads, objective, weights, None)
-}
-
 /// The weighted mean of the significant gains, each on its workload's own objective. A weight or
 /// an objective comes from the maps, else from the measurement itself, else is 1 or `objective`.
 pub fn score_workloads_weighted_objectives(
@@ -738,6 +726,10 @@ mod tests {
         );
         assert_eq!(batch.winner_beam, None);
         Ok(())
+    }
+
+    fn score_workloads(workloads: &Value, objective: Objective) -> f64 {
+        score_workloads_weighted_objectives(workloads, objective, None, None)
     }
 
     #[test]

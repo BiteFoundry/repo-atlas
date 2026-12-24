@@ -1309,7 +1309,7 @@ fn a09_oracle_holdout_and_strict_measurement() {
         ("file-equal", "first difference"),
         ("stdout-equal", "first difference"),
         ("custom", "Compare failed"),
-        ("holdout", "holdout check failed"),
+        ("holdout", "holdout_regression"),
         ("no-ins", "missing locked instructions"),
         ("no-wall", "missing time_wall_clock"),
         ("negative", "invalid time_wall_clock"),

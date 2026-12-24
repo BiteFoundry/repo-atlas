@@ -1,5 +1,4 @@
 //! Partial S0 runs and their resume, and what a candidate changed besides file contents.
-#![allow(dead_code)] // Wave 2 calls these from workspace.rs and main.rs.
 use super::{
     FsWorkspace, Vars, cdb_remap, digest, executable, invoke, load, remove_tree, save, sha,
     tree_hash, unseal_tree,
@@ -561,6 +560,7 @@ mod tests {
                 original_root: run_dir.join("original"),
                 run_dir: run_dir.clone(),
                 config,
+                memory_file: None,
             };
             let (s, p) = (ws.s0(), ws.private());
             for dir in [

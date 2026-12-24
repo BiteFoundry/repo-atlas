@@ -1118,7 +1118,6 @@ impl Gate<'_> {
 
     /// Whether `ingest-profile` of a frozen binary takes several roots. It has since v0.8.0,
     /// with `--root-if-stacks`.
-    #[allow(dead_code, reason = "Wave 2 checks it before a run")]
     pub(crate) fn control_bin_supports_multi_root(control_bin: &Path) -> anyhow::Result<bool> {
         run(Command::new(control_bin).args(["ingest-profile", "--help"]))
             .map(|help| help.contains("--root-if-stacks"))

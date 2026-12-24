@@ -38,7 +38,6 @@ pub enum CacheCommand {
     },
 }
 
-#[allow(dead_code)] // called by `main.rs` once `args.rs` has the command
 pub(crate) fn run(args: CacheArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let CacheCommand::Prune {
         cache_dir,

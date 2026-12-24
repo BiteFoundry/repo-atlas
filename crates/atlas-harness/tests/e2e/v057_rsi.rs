@@ -45,6 +45,9 @@ fn control(args: &[String]) {
         eprintln!("error: unrecognized subcommand 'units'");
         exit(2);
     }
+    if mode == "one-root" && args[0] == "ingest-profile" && args[1] == "--help" {
+        return;
+    }
     let status = real().args(args).status().unwrap();
     if let Some(state) = mode.strip_prefix("update-") && args[0] == "update" && args[1] != "--help" {
         let at = args.iter().position(|a| a == "--report").unwrap();
@@ -71,6 +74,7 @@ fn main() {
         "agent" => {
             let mut prompt = String::new();
             std::io::stdin().read_to_string(&mut prompt).unwrap();
+            log("prompts.log", &prompt);
             println!("agent says hello");
             eprintln!("agent warns");
             if env::var("AGENT").is_ok_and(|v| v == "fail") {
@@ -80,6 +84,9 @@ fn main() {
             let file = sources[usize::from(first.contains("other.cc"))];
             let code = read(file) + " // gain";
             fs::write(file, code).unwrap();
+            if let Ok(script) = env::var("AGENT_SH") {
+                assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
+            }
         }
         "gen" => fs::write(&a[2], "// generated").unwrap(),
         "cdb" => drop(fs::copy(fixture("compile_commands.json"), &a[2]).unwrap()),
@@ -94,14 +101,28 @@ fn main() {
             exit(status.code().unwrap());
         }
         "build" => {
+            if env::var("BUILD").is_ok_and(|v| v == "fail") {
+                exit(4);
+            }
             let gains: usize = sources.iter().map(|s| read(s).matches("// gain").count()).sum();
             fs::write(&a[2], (100 - 20 * gains).to_string()).unwrap();
         }
         "test" => fs::write(&a[2], r#"{"tests":[{"name":"T","status":"pass"}]}"#).unwrap(),
+        "exit-test" => exit(if sources.iter().any(|s| read(s).contains("// gain")) { 7 } else { 0 }),
         "oracle" => fs::write(&a[2], "ok").unwrap(),
         "compare" => assert_eq!(read(&a[2]), read(&a[3])),
         "measure" => {
-            let cost = read(&a[2]);
+            let mut cost = read(&a[2]);
+            if cost != "100" && a.get(5).is_some_and(|w| w == "secretcase") {
+                match env::var("HOLDOUT").as_deref() {
+                    Ok("slow") => cost = "987654".into(),
+                    Ok("crash") => {
+                        eprintln!("secretcase broke");
+                        exit(5);
+                    }
+                    _ => (),
+                }
+            }
             fs::write(&a[3], "ok").unwrap();
             let metrics = format!(r#"{{"time_wall_clock":{cost},"instructions":{cost}}}"#);
             fs::write(&a[4], metrics).unwrap();
@@ -147,26 +168,26 @@ cmd = '"@T" oracle "{out}"'
 oracle = "file-equal"
 "#;
 
-fn read(p: impl AsRef<Path>) -> String {
+pub(super) fn read(p: impl AsRef<Path>) -> String {
     fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.as_ref().display()))
 }
-fn value(p: impl AsRef<Path>) -> Value {
+pub(super) fn value(p: impl AsRef<Path>) -> Value {
     serde_json::from_str(&read(p)).unwrap()
 }
 fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
-fn exe(name: &str) -> String {
+pub(super) fn exe(name: &str) -> String {
     format!("{name}{}", env::consts::EXE_SUFFIX)
 }
-fn text(out: &Output) -> String {
+pub(super) fn text(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
 }
-fn success(out: Output) {
+pub(super) fn success(out: Output) {
     assert!(out.status.success(), "{}", text(&out));
 }
 #[track_caller]
-fn failure(out: Output, why: &str) {
+pub(super) fn failure(out: Output, why: &str) {
     let text = text(&out);
     assert!(
         !out.status.success() && text.contains(why),
@@ -174,14 +195,14 @@ fn failure(out: Output, why: &str) {
     );
 }
 
-struct Project {
-    dir: PathBuf,
-    config: String,
-    env: Vec<(&'static str, String)>,
+pub(super) struct Project {
+    pub dir: PathBuf,
+    pub config: String,
+    pub env: Vec<(&'static str, String)>,
 }
 
 impl Project {
-    fn new() -> Self {
+    pub fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         static TOOL_BIN: OnceLock<Vec<u8>> = OnceLock::new();
         let raw = env::temp_dir().join(format!(
@@ -254,19 +275,19 @@ impl Project {
         }
     }
     /// Add a line at the start of a configuration table.
-    fn set(&mut self, table: &str, line: &str) {
+    pub fn set(&mut self, table: &str, line: &str) {
         let head = format!("[{table}]\n");
         if !self.config.contains(&head) {
             self.config.push_str(&head);
         }
         self.config = self.config.replace(&head, &format!("{head}{line}\n"));
     }
-    fn tool(&self, args: &str) -> String {
+    pub fn tool(&self, args: &str) -> String {
         let bin = slash(&self.dir.join("bin").join(exe("fixture")));
         let args = args.split(' ').map(|a| format!(", \"{a}\""));
         format!("[\"{bin}\"{}]", args.collect::<String>())
     }
-    fn cmd(&self, action: &str, args: &[&str]) -> Output {
+    pub fn cmd(&self, action: &str, args: &[&str]) -> Output {
         // The verbatim paths of a Windows run take no forward slash.
         let sep = if cfg!(windows) { r"}\\" } else { "}/" };
         fs::write(self.dir.join("cfg.toml"), self.config.replace("}/", sep)).unwrap();
@@ -292,7 +313,7 @@ impl Project {
             .envs(self.env.iter().map(|(k, v)| (k, v)));
         c.output().unwrap()
     }
-    fn plan(&self, args: &[&str]) -> Value {
+    pub fn plan(&self, args: &[&str]) -> Value {
         let out = self.cmd("plan", &[&["--format", "json"], args].concat());
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", text(&out)))
     }
@@ -300,17 +321,17 @@ impl Project {
         let runs = fs::read_dir(self.dir.join("state/runs")).unwrap();
         runs.map(|e| e.unwrap().path()).max().unwrap()
     }
-    fn private(&self) -> PathBuf {
+    pub fn private(&self) -> PathBuf {
         self.run_dir().join("private")
     }
-    fn log(&self) -> Vec<Value> {
+    pub fn log(&self) -> Vec<Value> {
         let log = read(self.private().join("log.jsonl"));
         log.lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
     /// The logged command lines of the control binary, without --help probes.
-    fn control(&self, command: &str) -> Vec<String> {
+    pub fn control(&self, command: &str) -> Vec<String> {
         let log = fs::read_to_string(self.dir.join("control.log")).unwrap_or_default();
         log.lines()
             .filter(|l| l.starts_with(command) && !l.contains("--help"))
@@ -318,7 +339,7 @@ impl Project {
             .collect()
     }
     /// Index S0 once, keep its atlas and report as atlas.json and report.json, and start over.
-    fn indexed() -> Self {
+    pub fn indexed() -> Self {
         let p = Self::new();
         success(p.cmd("run", &["--baseline-only"]));
         let private = p.private();
@@ -339,7 +360,7 @@ impl Project {
         p.reset();
         p
     }
-    fn reset(&self) {
+    pub fn reset(&self) {
         for name in ["state", "export"] {
             unseal(&self.dir.join(name));
             fs::remove_dir_all(self.dir.join(name)).unwrap();

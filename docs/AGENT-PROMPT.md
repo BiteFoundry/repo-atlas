@@ -16,7 +16,7 @@ MCP `initialize` 답의 `instructions`를 모델에 전달하지 않는 하네�
 - `atlas_tests_for`(`target`): 그 함수에 닿는 테스트. 행마다 `source`가 static, coverage, static+coverage 중 하나
 - `atlas_refs`(`target`, `kind`, `access`): C/C++의 타입, 필드, 전역, 열거자, 매크로를 참조하는 함수. `access`는 all | read | write
 - `atlas_hotspots`(`scope_prefix`, `crate`, `min_lines`, `sort_by`, `weights`): 먼저 리팩터링할 함수 순위와 점수의 근거
-- `atlas_smells`(`kind`, `scope_prefix`, `crate`): 구조적 스멜 여덟 가지 god_function, hub, module_cycle, duplicate, unreached, global_state, nested_loop, loop_hot_op. `loop_hot_op`은 함수 자신의 루프 안에 적힌 힙 할당과 clone, 락, 블로킹 파일 I/O이고 `--no-code` 데이터에서는 나오지 않는다
+- `atlas_smells`(`kind`, `scope_prefix`, `crate`): 구조적 스멜 아홉 가지 god_function, hub, module_cycle, duplicate, unreached, global_state, nested_loop, loop_hot_op, redundant_call. `redundant_call`은 같은 인자로 다시 부르거나 비싼 호출의 반환값을 버리는 곳이며, 호출의 부수 효과는 직접 확인한다. `loop_hot_op`은 함수 자신의 루프 안에 적힌 힙 할당과 clone, 락, 블로킹 파일 I/O이고 `--no-code` 데이터에서는 나오지 않는다
 - `atlas_graph_diff`(`basePath` 또는 `baseSnapshot`, `headPath` 또는 `headSnapshot`, `renames`, `expect`): 두 스냅샷의 함수, 엣지, 커맨드 도달 차이
 - `atlas_coverage`(`section`: summary | unresolved): 그래프 합계와 풀리지 않은 호출 지점
 
@@ -43,7 +43,7 @@ MCP `initialize` 답의 `instructions`를 모델에 전달하지 않는 하네�
 ## 성능 후보와 자동 실행 (atlas-harness)
 
 - 프로파일 넣기: `repo-atlas ingest-profile <atlas.json> --input <파일> --format folded|dhat -o <metrics.json>`. `folded`는 folded stacks(CPU), `dhat`은 `dhat-heap.json`(할당 바이트). 서버를 `mcp --metrics <metrics.json>`으로 띄우면 `atlas_hotspots`의 `sort_by: "profile"`이 쓴다
-- 후보 큐: `atlas-harness triage <atlas.json> --mode struct|perf [--metrics <metrics.json>]`. `perf`는 프로파일 상위 함수와 `nested_loop`, `loop_hot_op` 스멜
+- 후보 큐: `atlas-harness triage <atlas.json> --mode struct|perf [--metrics <metrics.json>]`. `perf`는 프로파일 상위 함수와 `nested_loop`, `loop_hot_op`, `redundant_call` 스멜. `--brief --format markdown`은 후보별 근거와 가설, 부수 효과, 테스트를 붙인다
 - 자동 실행: `atlas-harness run <repo> --mode struct|perf --agent claude|codex|agy [--atlas <atlas.json>]`. 후보마다 git worktree에서 에이전트를 돌리고 게이트(빌드와 선택 테스트, perf는 벤치, 그래프 불변식, 전체 테스트)를 통과한 변경만 커밋한다. 끊긴 실행은 같은 명령에 `--resume`
 - 결과: `atlas-harness report <repo>`가 마지막 실행의 후보별 표를 Markdown으로 낸다
 
