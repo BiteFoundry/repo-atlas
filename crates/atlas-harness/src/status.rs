@@ -88,19 +88,20 @@ pub(crate) fn show(path: &Path, run: Option<&str>, format: StatusFormat) -> Resu
 /// v2 state root, run folder or export folder.
 pub(crate) fn inspect(path: &Path, run: Option<&str>) -> Result<StatusReport> {
     let look = || {
-        // first: a repository may have folders of the other names itself
+        // first: an export says whose it is, and may lie next to others of the names below
+        let marker = json(&path.join(EXPORT_MARK)).unwrap_or_default();
+        if let Some(id) = string(&marker["runId"]) {
+            // the output of a run may be its state root itself
+            return if path.join("runs").join(id).join("private").is_dir() {
+                inspect_state(path, run)
+            } else {
+                inspect_export(path, run)
+            };
+        }
+        // before the rest: a repository may have folders of the other names itself
         let state = path.join(".atlas-harness");
         if state.is_dir() {
             return inspect_state(&state, run);
-        }
-        // before the folders of a run: an export may lie next to others of those names
-        let marker = json(&path.join(EXPORT_MARK))?;
-        if !marker.is_null() {
-            let id = marker["runId"].as_str().unwrap_or_default();
-            // the output of a run may be its state root itself
-            if !path.join("runs").join(id).join("private").is_dir() {
-                return inspect_export(path, run);
-            }
         }
         if path.join("private").is_dir() {
             return inspect_run(path, run);
@@ -599,7 +600,7 @@ mod tests {
         for (name, data) in &old[usize::from(cfg!(not(unix)))..] {
             fs::write(dir.join(name), data).unwrap();
         }
-        for other in ["private", "runs/other/private"] {
+        for other in [".atlas-harness", "private", "runs/other/private"] {
             fs::create_dir_all(dir.join(other)).unwrap();
         }
         let s = inspect(&dir, None).unwrap();
@@ -609,11 +610,24 @@ mod tests {
 
         put(dir.join(".bundles/2/report.json"), &j!({"runId": "other"}));
         assert!(inspect(&dir, None).is_err());
-        // a state root that is its own output
-        fs::remove_dir(dir.join("private")).unwrap();
-        fs::create_dir_all(dir.join("runs/r/private")).unwrap();
-        assert_eq!(inspect(&dir, Some("r")).unwrap().layout, "v2");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn status_of_a_state_root_that_is_its_own_export() {
+        let (root, p) = v2("status-own-export");
+        put(p.join("current.json"), &j!({"snapshotId": "a"}));
+        put(p.join("budget.json"), &j!({"round": 3}));
+        put(root.join(EXPORT_MARK), &j!({"runId": RUN}));
+        // not of the run
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::create_dir_all(root.join(".atlas-harness")).unwrap();
+        for run in [None, Some(RUN)] {
+            let s = inspect(&root, run).unwrap();
+            assert_eq!((s.layout, s.state), ("v2", "in_progress_rsi"));
+            assert_eq!((s.run_id.as_deref(), s.round), (Some(RUN), Some(3)));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
