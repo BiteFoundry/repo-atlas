@@ -359,7 +359,7 @@ fn measure(f: &Function) -> (StaticMetrics, bool) {
     (metrics, loops)
 }
 
-fn is_ident(c: u8) -> bool {
+pub(crate) fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
@@ -415,6 +415,11 @@ impl Iterator for Code<'_> {
             c
         })
     }
+}
+
+/// `code` with its comments and literals blanked out, every byte at its old place.
+pub(crate) fn blanked(code: &str) -> String {
+    String::from_utf8_lossy(&Code::at(code.as_bytes(), 0).collect::<Vec<_>>()).into_owned()
 }
 
 /// The end (exclusive) of the string literal whose opening quote is at `q`: past the closing
@@ -631,6 +636,7 @@ const RUST_HOT_OPS: &HotOps = &[
             "String::new(",
             "String::from(",
             "Box::new(",
+            "Regex::new(",
         ],
     ),
     ("lock", &[".lock(", ".try_lock("]),
@@ -688,6 +694,8 @@ const C_FREE_OPS: &HotOps = &[
             "gzread(",
             "uncompress(",
             "inflate(",
+            "realpath(",
+            "unzOpen(",
         ],
     ),
 ];
@@ -704,10 +712,19 @@ const CPP_HOT_OPS: &HotOps = &[
             "std::to_string(",
             "std::ostringstream",
             "std::stringstream",
+            "std::regex",
         ],
     ),
     ("lock", &["lock_guard<", "unique_lock<", "scoped_lock<"]),
-    ("io", &["ifstream(", "ofstream("]),
+    (
+        "io",
+        &[
+            "ifstream(",
+            "ofstream(",
+            "std::filesystem::exists(",
+            "std::filesystem::status(",
+        ],
+    ),
 ];
 
 /// The hot operation that starts at `i`, a `.` or the first byte of a word. In C/C++ that is also
@@ -756,19 +773,58 @@ fn hot_op(s: &[u8], i: usize, rust: bool) -> Option<(&'static str, &'static str)
     })
 }
 
+/// Where the path `a.b->c::name` starts, `k` being the start of its last name. None when it hangs on
+/// something that is no name (`f().name`, `v[i].name`).
+pub(crate) fn path_start(s: &[u8], mut k: usize) -> Option<usize> {
+    loop {
+        let before = &s[..k];
+        let scope = before.ends_with(b"::");
+        let end = match k {
+            _ if scope || before.ends_with(b"->") => k - 2,
+            _ if before.ends_with(b".") => k - 1,
+            _ => return Some(k),
+        };
+        k = word_start(s, end);
+        if k == end {
+            return scope.then_some(end);
+        }
+    }
+}
+
+fn word_start(s: &[u8], end: usize) -> usize {
+    end - s[..end].iter().rev().take_while(|&&c| is_ident(c)).count()
+}
+
+/// Whether the directive at the `#` at `i` is `#pragma omp critical`.
+fn omp_critical(s: &[u8], i: usize) -> bool {
+    let line = s[i + 1..].split(|&c| c == b'\n').next().unwrap_or_default();
+    let mut words = (line.split(|&c| !is_ident(c))).filter(|w| !w.is_empty());
+    [&b"pragma"[..], b"omp", b"critical"]
+        .iter()
+        .all(|w| words.next() == Some(w))
+}
+
+/// Whether `file` is Rust (true) or C/C++ (false) by its extension; None for any other language.
+pub(crate) fn is_rust(file: &str) -> Option<bool> {
+    let ext = Path::new(file).extension().and_then(|e| e.to_str());
+    match ext.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "rs" => Some(true),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => Some(false),
+        _ => None,
+    }
+}
+
 /// The heap allocations, locks and blocking file I/O written inside the loops of `code`, in source
 /// order, each with its line (`base_line` is the first line's) and how many loops are around it.
 /// The language is read from the extension of `file`: Rust or C/C++, nothing for any other.
 ///
 /// A loop's body is found as in [`branches_and_nesting`]. What runs on every pass is inside too:
 /// a `while` condition, and the single statement after a C `for (…)`. A Rust `for` header runs
-/// once and a C `for (…)` header is left out whole.
+/// once and a C `for (…)` header is left out whole. Growing `v` is left out where `v.reserve(…)`
+/// stands before the loop, in a block around it.
 pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<LoopHotOp> {
-    let ext = Path::new(file).extension().and_then(|e| e.to_str());
-    let rust = match ext.unwrap_or_default().to_ascii_lowercase().as_str() {
-        "rs" => true,
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => false,
-        _ => return Vec::new(),
+    let Some(rust) = is_rust(file) else {
+        return Vec::new();
     };
     // Not `loop_depth`, which is 0 for `while (p) q = p ? new T : r;`: only the count ends a loop at
     // the `:`. Without any of the keywords there is no loop for either.
@@ -782,13 +838,34 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
     let mut state = Loops::default();
     let mut line = base_line;
     let mut out = Vec::new();
+    // What `.reserve(` was called on in the blocks still open, with the brace and loop depths there.
+    let mut reserved: Vec<(&[u8], u32, u32)> = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
-        if c == b'.' || is_ident(c) {
+        if c == b'.' || is_ident(c) || (c == b'#' && !rust) {
             let loop_depth = state.hot_op_depth(rust);
+            let receiver =
+                || Some(&s[path_start(s, word_start(s, i))?..i]).filter(|r| !r.is_empty());
+            if s[i..].starts_with(b".reserve(")
+                && let Some(r) = receiver()
+            {
+                reserved.push((r, state.depth, loop_depth));
+            }
+            let grown = |op| {
+                matches!(op, ".push_back" | ".emplace_back" | ".insert")
+                    && receiver().is_some_and(|r| {
+                        (reserved.iter()).any(|&(v, _, outside)| v == r && outside < loop_depth)
+                    })
+            };
+            let found = if c == b'#' {
+                omp_critical(s, i).then_some(("lock", "#pragma omp critical"))
+            } else {
+                hot_op(s, i, rust)
+            };
             if loop_depth > 0
-                && let Some((kind, op)) = hot_op(s, i, rust)
+                && let Some((kind, op)) = found
+                && !grown(op)
             {
                 out.push(LoopHotOp {
                     kind,
@@ -811,6 +888,9 @@ pub(crate) fn scan_loop_hot_ops(code: &str, base_line: u32, file: &str) -> Vec<L
             line += 1;
         }
         state.punctuation(c);
+        if c == b'}' {
+            reserved.retain(|r| r.1 <= state.depth);
+        }
         i += 1;
     }
     out
@@ -856,7 +936,7 @@ fn params(s: &[u8], body: usize, name: &str) -> u32 {
 /// Where the parameter list opens in the signature `head` (the code before the body's `{`): the
 /// first `(` after the function's name, or after `operator` and its symbol, outside `<…>` and
 /// `[…]` (template arguments, a lambda's captures); from the start when the name is not there.
-fn list_start(head: &[u8], name: &str) -> Option<usize> {
+pub(crate) fn list_start(head: &[u8], name: &str) -> Option<usize> {
     let is_operator = name.contains("operator")
         && (0..name.len()).any(|k| word_at(name.as_bytes(), k, b"operator"));
     if is_operator && let Some(mut code) = after_word(head, b"operator") {
@@ -910,7 +990,7 @@ fn word_at(s: &[u8], k: usize, word: &[u8]) -> bool {
 }
 
 /// The bare name: `ns::Cache<K>::get(const K &)` -> `get`, `Foo::~Foo` -> `Foo`.
-fn base_name(name: &str) -> &str {
+pub(crate) fn base_name(name: &str) -> &str {
     let name = name.find('(').map_or(name, |k| &name[..k]);
     let last = name.rsplit([':', '.']).next().unwrap_or(name);
     last.trim_start_matches('~')
@@ -1131,6 +1211,8 @@ mod tests {
                     "gzread",
                     "uncompress",
                     "inflate",
+                    "realpath",
+                    "unzOpen",
                 ],
             ),
         ] {
@@ -1159,6 +1241,15 @@ mod tests {
             ("std::stringstream{};", ("alloc", "std::stringstream")),
             ("std::ifstream(p) >> x;", ("io", "ifstream")),
             ("std::ofstream(p) << x;", ("io", "ofstream")),
+            ("std::regex re(p);", ("alloc", "std::regex")),
+            (
+                "if (std::filesystem::exists(p)) g();",
+                ("io", "std::filesystem::exists"),
+            ),
+            (
+                "s = std::filesystem::status(p);",
+                ("io", "std::filesystem::status"),
+            ),
         ] {
             assert_eq!(ops(line), [want], "{line}");
         }
@@ -1168,8 +1259,65 @@ mod tests {
             "p->make_shared<T>();",
             "p.lock_guard<T>();",
             "struct stat st;",
+            "std::regex_match(s, re);",
         ] {
             assert_eq!(ops(line), [], "{line}");
+        }
+    }
+
+    fn hot(code: &str, file: &str) -> Vec<(&'static str, &'static str, u32, u32)> {
+        let ops = scan_loop_hot_ops(code, 1, file);
+        (ops.iter())
+            .map(|o| (o.kind, o.op, o.line, o.loop_depth))
+            .collect()
+    }
+
+    #[test]
+    fn a_regex_built_in_a_rust_loop_is_an_allocation() {
+        let code = "fn f() { loop { let r = regex::Regex::new(p); } }";
+        assert_eq!(hot(code, "a.rs"), [("alloc", "Regex::new", 1, 1)]);
+    }
+
+    #[test]
+    fn omp_critical_is_a_lock_inside_a_loop_only() {
+        let critical = ("lock", "#pragma omp critical", 3, 1);
+        let code = "void f() {\n for (;;) {\n #pragma omp critical\n { g(); }\n }\n}";
+        assert_eq!(hot(code, "a.cc"), [critical]);
+        let named = "void f() {\n while (p)\n #  pragma omp critical(q)\n g();\n}";
+        assert_eq!(hot(named, "a.cc"), [critical]);
+        for code in [
+            "void f() {\n#pragma omp critical\n for (;;) { g(); }\n}",
+            "void f() { for (;;) {\n#pragma omp atomic\n x++; } }",
+            "void f() { for (;;) {\n// #pragma omp critical\n g(); } }",
+        ] {
+            assert_eq!(hot(code, "a.cc"), [], "{code}");
+        }
+        let rust = "fn f() { loop {\n#pragma omp critical\n } }";
+        assert_eq!(hot(rust, "a.rs"), []);
+    }
+
+    #[test]
+    fn a_reserve_before_the_loop_leaves_out_what_grows_the_same_receiver() {
+        let grown = |code: &str| hot(code, "a.cc").len();
+        for code in [
+            "void f() { v.reserve(n); for (;;) { v.push_back(1); v.emplace_back(2); v.insert(e); } }",
+            "void f() { p->v.reserve(n); for (;;) p->v.push_back(1); }",
+            "void f() { for (;;) { v.reserve(n); while (q) { v.push_back(1); } } }",
+        ] {
+            assert_eq!(grown(code), 0, "{code}");
+        }
+        for code in [
+            // another receiver, too late, in the loop itself, in a block closed before the loop
+            "void f() { w.reserve(n); for (;;) { v.push_back(1); } }",
+            "void f() { p->v.reserve(n); for (;;) { q->v.push_back(1); } }",
+            "void f() { for (;;) { v.push_back(1); } v.reserve(n); }",
+            "void f() { for (;;) { v.reserve(n); v.push_back(1); } }",
+            "void f() { { v.reserve(n); } for (;;) { v.push_back(1); } }",
+            // no name to compare, and an operation a reserve does not pay for
+            "void f() { v[i].reserve(n); for (;;) { v[j].push_back(1); } }",
+            "void f() { v.reserve(n); for (;;) { v.resize(9); } }",
+        ] {
+            assert_eq!(grown(code), 1, "{code}");
         }
     }
 

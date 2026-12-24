@@ -76,6 +76,7 @@ impl Server {
         let instructions = init["result"]["instructions"].as_str().unwrap();
         for word in [
             "atlas_smells",
+            "redundant_call",
             "--data NAME=PATH",
             "snapshot.name",
             "baseSnapshot",
@@ -187,7 +188,8 @@ fn tools_list_has_ten_tools_with_smells_and_snapshot_param() {
                 "unreached",
                 "global_state",
                 "nested_loop",
-                "loop_hot_op"
+                "loop_hot_op",
+                "redundant_call"
             ])
         );
         assert_eq!(
@@ -363,11 +365,12 @@ fn atlas_smells_params_and_envelope() {
         json!({}),
         json!({"kind": "unreached", "scope_prefix": "src/", "crate": "app"}),
         json!({"kind": "god_function", "offset": 1, "limit": 1}),
+        json!({"kind": "redundant_call"}),
     ] {
         let out = s.tool("atlas_smells", args.clone());
         assert_eq!(out["project"], "multi", "{out}");
         assert!(out["snapshot"].get("name").is_none(), "{out}");
-        assert!(out["counts"].is_object(), "{out}");
+        assert_eq!(out["counts"].as_object().unwrap().len(), 9, "{out}");
         for (kind, n) in out["counts"].as_object().unwrap() {
             assert!(n.is_u64(), "counts.{kind}: {out}");
         }

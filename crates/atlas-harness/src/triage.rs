@@ -6,14 +6,16 @@ use crate::{
     macro_plan,
 };
 use atlas_engine::{
-    Engine, HotspotOptions, HotspotSort, HotspotsResult, MetricsSidecar, Node, Reached, SmellKind,
-    SmellOptions, SmellsResult, StaticTestReach, View, compute_static_metrics,
-    static_test_count_for,
+    Engine, HotspotOptions, HotspotSort, HotspotsResult, MetricsSidecar, Node, Reached, RefsIndex,
+    SmellItem, SmellKind, SmellOptions, SmellsResult, StaticMetricsIndex, StaticTestReach, View,
+    build_refs_index, compute_static_metrics, static_test_count_for, tests_for,
 };
 use atlas_model::{Atlas, History, fx::FxHashSet, schema::Function};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
@@ -418,7 +420,7 @@ fn normalize(path: &str) -> Cow<'_, str> {
 
 /// At most `limit` functions, each once. `struct`: god_function, then hub, then duplicate smells, then
 /// the top hotspots; functions a command reaches come first, then those a test reaches. `perf`: the
-/// sidecar's profiled functions by self time, then nested_loop and loop_hot_op smells in turn; functions a
+/// sidecar's profiled functions by [`composite`] score, then the [`PERF_SMELLS`] in turn; functions a
 /// command reaches come first. Within that the engine's order stays.
 pub fn candidates(
     atlas: &Atlas,
@@ -562,18 +564,47 @@ pub fn rsi_candidates_with_scope(
     )
 }
 
+/// The smells `perf` ranks after the profile, in the order they take turns.
+const PERF_SMELLS: [SmellKind; 3] = [
+    SmellKind::NestedLoop,
+    SmellKind::LoopHotOp,
+    SmellKind::RedundantCall,
+];
+
+/// The score of a measured function: its share, up to half as much again for the kinds of
+/// [`PERF_SMELLS`] it has.
+fn composite(share: f64, smells: Option<&HashSet<SmellKind>>) -> f64 {
+    let smell_bonus = smells.map_or(0, HashSet::len) as f64;
+    share * (1.0 + 0.25 * smell_bonus.min(2.0))
+}
+
+fn smell_kinds(smells: &[SmellItem]) -> HashMap<String, HashSet<SmellKind>> {
+    let mut kinds: HashMap<_, HashSet<_>> = HashMap::new();
+    for i in smells.iter().filter(|i| PERF_SMELLS.contains(&i.kind)) {
+        kinds.entry(i.target.clone()).or_default().insert(i.kind);
+    }
+    kinds
+}
+
+/// Best first: by score, then fan-in, then id.
+fn by_score(a: (f64, u32, &str), b: (f64, u32, &str)) -> Ordering {
+    (b.0.total_cmp(&a.0))
+        .then(b.1.cmp(&a.1))
+        .then_with(|| a.2.cmp(b.2))
+}
+
 /// Lists that take turns, one tier after the other.
 type Tiers<T> = Vec<Vec<std::vec::IntoIter<T>>>;
 
 /// `rows` with `key` (not reached by a command, kind) as tiers: what a command reaches first, and
-/// in each half the other kinds before nested_loop and loop_hot_op, whose scores do not compare.
+/// in each half the other kinds before the [`PERF_SMELLS`], whose scores do not compare.
 fn loop_tiers<T>(rows: impl IntoIterator<Item = T>, key: impl Fn(&T) -> (bool, &str)) -> Tiers<T> {
-    let mut tiers: [[Vec<T>; 2]; 4] = Default::default();
+    let mut tiers: [[Vec<T>; 3]; 4] = Default::default();
     for row in rows {
         let (unreached, kind) = key(&row);
-        let hot_op = kind == SmellKind::LoopHotOp.as_str();
-        let smell = hot_op || kind == SmellKind::NestedLoop.as_str();
-        tiers[2 * usize::from(unreached) + usize::from(smell)][usize::from(hot_op)].push(row);
+        let smell = PERF_SMELLS.iter().position(|k| k.as_str() == kind);
+        tiers[2 * usize::from(unreached) + usize::from(smell.is_some())][smell.unwrap_or(0)]
+            .push(row);
     }
     tiers.map(|lists| lists.map(Vec::into_iter).into()).into()
 }
@@ -586,9 +617,11 @@ fn in_turn<K: Eq + std::hash::Hash, T>(
     let mut seen = HashSet::new();
     std::iter::from_fn(move || {
         tiers.iter_mut().find_map(|lists| {
-            let mut unseen = lists.iter_mut();
-            let next = unseen.find_map(|list| list.find(|row| seen.insert(id(row))))?;
-            lists.rotate_left(1);
+            let mut unseen = lists.iter_mut().enumerate();
+            let (k, next) =
+                unseen.find_map(|(k, list)| Some((k, list.find(|row| seen.insert(id(row)))?)))?;
+            // an exhausted list gives up its turn
+            lists.rotate_left(k + 1);
             Some(next)
         })
     })
@@ -650,6 +683,7 @@ pub fn rsi_candidates_scoped_with_memory(
         SmellKind::Duplicate,
         SmellKind::NestedLoop,
         SmellKind::LoopHotOp,
+        SmellKind::RedundantCall,
     ];
     let kinds = if with_macros { &kinds } else { &kinds[3..] };
     let options = SmellOptions::default();
@@ -671,8 +705,11 @@ pub fn rsi_candidates_scoped_with_memory(
             return Ok(macros);
         }
     }
-    loops.retain(|i| matches!(i.kind, SmellKind::NestedLoop | SmellKind::LoopHotOp));
+    loops.retain(|i| PERF_SMELLS.contains(&i.kind));
     loops.sort_by_key(|i| i.kind);
+    let smells = smell_kinds(&loops);
+    // of the smells only an allocation in a loop says something about memory
+    let hot_op = HashSet::from([SmellKind::LoopHotOp]);
 
     let rank = |memory: bool| {
         let mut rows = Vec::new();
@@ -680,7 +717,10 @@ pub fn rsi_candidates_scoped_with_memory(
         if let Some(s) = sidecar {
             for &f in view.snapshot.functions.values() {
                 let id = f.id.as_str();
+                let kinds = smells.get(id);
                 if memory {
+                    let kinds = kinds.filter(|k| k.contains(&SmellKind::LoopHotOp));
+                    let kinds = kinds.map(|_| &hot_op);
                     let Some(m) = metric(&s.memory, f) else {
                         continue;
                     };
@@ -697,7 +737,7 @@ pub fn rsi_candidates_scoped_with_memory(
                     if let Some(t) = m.total_alloc_pct.filter(|&t| t > m.alloc_pct + 1.0) {
                         reason.push_str(&format!(", totalAllocPct={t:.1}"));
                     }
-                    let score = m.peak_live_pct.unwrap_or(m.alloc_pct);
+                    let score = composite(m.peak_live_pct.unwrap_or(m.alloc_pct), kinds);
                     rows.push((f, "memory", score, m.alloc_pct, reason));
                 } else if s.profile_source.as_deref() != Some("dhat")
                     && let Some(p) = metric(&s.profile, f)
@@ -716,9 +756,10 @@ pub fn rsi_candidates_scoped_with_memory(
                         ));
                     }
                     if p.self_pct > 0.0 {
-                        rows.push((f, "profile", p.self_pct, unattr, reason));
+                        rows.push((f, "profile", composite(p.self_pct, kinds), 0.0, reason));
                     } else {
-                        unattributed_rows.push((f, "profile", unattr, 0.0, reason));
+                        let score = composite(unattr, kinds);
+                        unattributed_rows.push((f, "profile", score, 0.0, reason));
                     }
                 }
             }
@@ -732,9 +773,11 @@ pub fn rsi_candidates_scoped_with_memory(
         }
         for group in [&mut rows, &mut unattributed_rows] {
             group.sort_by(|a, b| {
-                b.2.total_cmp(&a.2)
-                    .then_with(|| b.3.total_cmp(&a.3))
-                    .then_with(|| a.0.id.cmp(&b.0.id))
+                let fan_in = |f: &Function| index.by_id[f.id.as_str()].fan_in;
+                // two equal peaks: the larger share of all allocations first
+                (b.2.total_cmp(&a.2).then(b.3.total_cmp(&a.3))).then_with(|| {
+                    by_score((0.0, fan_in(a.0), &a.0.id), (0.0, fan_in(b.0), &b.0.id))
+                })
             });
         }
         for group in [&mut rows, &mut unattributed_rows, &mut smell_rows] {
@@ -764,7 +807,10 @@ pub fn rsi_candidates_scoped_with_memory(
             vec![vec![cpu_prof, mem_prof], vec![cpu_smells, mem_smells]]
         }
     };
-    let micro = in_turn(tiers, |(f, ..)| f.id.as_str())
+    let demoted = |id: &str| target.is_none() && memory.is_some_and(|m| m.is_demoted(id));
+    let mut ranked: Vec<_> = in_turn(tiers, |(f, ..)| f.id.as_str()).collect();
+    ranked.sort_by_key(|(f, ..)| demoted(&f.id));
+    let micro = (ranked.into_iter())
         .take(queue.limit)
         .map(|(f, kind, score, _, reason)| candidate(atlas, &view, f, kind.into(), score, reason));
     if macros.is_empty() {
@@ -774,7 +820,7 @@ pub fn rsi_candidates_scoped_with_memory(
     let mut macros = macros.into_iter();
     let mut micro_turn = true;
     let mut seen = HashSet::new();
-    Ok(std::iter::from_fn(|| {
+    let mut mixed: Vec<_> = std::iter::from_fn(|| {
         let mut unique = |c: &Candidate| seen.insert(c.id.clone());
         let next = if micro_turn {
             micro.find(&mut unique).or_else(|| macros.find(unique))
@@ -784,8 +830,11 @@ pub fn rsi_candidates_scoped_with_memory(
         micro_turn = !micro_turn;
         next
     })
-    .take(queue.limit)
-    .collect())
+    .take(memory.map_or(queue.limit, |_| usize::MAX))
+    .collect();
+    mixed.sort_by_key(|c| demoted(&c.id));
+    mixed.truncate(queue.limit);
+    Ok(mixed)
 }
 
 fn candidate(
@@ -884,10 +933,7 @@ fn ranked_candidates(
             &[SmellKind::GodFunction, SmellKind::Hub, SmellKind::Duplicate],
             HotspotSort::Score,
         ),
-        Mode::Perf => (
-            &[SmellKind::NestedLoop, SmellKind::LoopHotOp],
-            HotspotSort::Profile,
-        ),
+        Mode::Perf => (&PERF_SMELLS, HotspotSort::Profile),
     };
     // the kinds in the order above (their scores do not compare), each in the engine's order
     let options = SmellOptions::default();
@@ -896,6 +942,7 @@ fn ranked_candidates(
         return timeout(scanned, 0);
     }
     smelly.sort_by_key(|i| kinds.iter().position(|k| *k == i.kind));
+    let smells = smell_kinds(&smelly);
     let smelly = smelly.into_iter();
     // a duplicate names its hash: its first function stands for the group
     let smelly = smelly.map(|i| {
@@ -919,20 +966,27 @@ fn ranked_candidates(
     }
     let rows = hot.into_iter().filter_map(|r| {
         let m = r.metrics;
+        let row = |kind, score, reason| Some((r.id, m.fan_in, kind, score, reason));
         match (mode, &r.profile) {
             (Mode::Perf, Some(p)) if p.self_pct > 0.0 => {
                 let reason = format!("selfPct={}, loopDepth={}", p.self_pct, m.loop_depth);
-                Some((Cow::Borrowed(r.id), "profile", p.self_pct, reason))
+                row("profile", composite(p.self_pct, smells.get(r.id)), reason)
             }
             (Mode::Perf, _) => None,
             (Mode::Struct, _) => {
                 let (lines, cyc, fan_in, fan_out) = (m.lines, m.cyclomatic, m.fan_in, m.fan_out);
                 let reason =
                     format!("lines={lines}, cyclomatic={cyc}, fanIn={fan_in}, fanOut={fan_out}");
-                Some((Cow::Borrowed(r.id), "hotspot", r.score, reason))
+                row("hotspot", r.score, reason)
             }
         }
     });
+    let mut rows: Vec<_> = rows.collect();
+    if mode == Mode::Perf {
+        rows.sort_by(|a, b| by_score((a.3, a.1, a.0), (b.3, b.1, b.0)));
+    }
+    let rows = (rows.into_iter())
+        .map(|(id, _, kind, score, reason)| (Cow::Borrowed(id), kind, score, reason));
     let found: Box<dyn Iterator<Item = _>> = match mode {
         Mode::Struct => Box::new(smelly.chain(rows)),
         Mode::Perf => Box::new(rows.chain(smelly)),
@@ -984,6 +1038,242 @@ fn ranked_candidates(
         return timeout(scanned, scored);
     }
     select_target(atlas, view, winners, excluded, &filter, target).map(TriageOutcome::Complete)
+}
+
+/// The longest list in a brief.
+const BRIEF_ITEMS: usize = 8;
+
+/// Fills in the `brief` of each candidate the atlas still has: what was seen, what may be done about
+/// it and what to check. `root`, the checkout, is where a benchmark folder or a type definition is
+/// looked for.
+#[allow(dead_code)] // Wave 2 calls it for `triage --format markdown` and the agent's context.
+pub fn attach_briefs(
+    atlas: &Atlas,
+    candidates: &mut [Candidate],
+    sidecar: Option<&MetricsSidecar>,
+    root: Option<&Path>,
+) -> anyhow::Result<()> {
+    let view = base_view(atlas)?;
+    let index = compute_static_metrics(atlas, &view);
+    let options = SmellOptions::default();
+    let smells = SmellsResult::of_kinds(&PERF_SMELLS, atlas, &view, &index, None, &options).items;
+    let refs = build_refs_index(atlas);
+    for c in candidates {
+        if let Some(r) = resolve_candidate(atlas, c) {
+            let mut brief = brief(atlas, &view, &index, &smells, &refs, sidecar, c, &r);
+            if let Some(root) = root {
+                let def = r
+                    .type_def
+                    .or_else(|| resolve_macro_type_def(atlas, root, &c.id));
+                if let Some((file, line)) = def {
+                    brief.evidence.push(format!("shared type at {file}:{line}"));
+                }
+                if let Some(dir) = benchmarks(root, &r.member_files[0]) {
+                    brief.suggested_benchmark = Some(format!("the benchmarks in `{dir}`"));
+                }
+            }
+            c.brief = Some(brief);
+        }
+    }
+    Ok(())
+}
+
+/// The benchmark folder nearest to `file`, from its own folder up to `root`.
+fn benchmarks(root: &Path, file: &str) -> Option<String> {
+    let file = slashes(file);
+    let folders = Path::new(&*file).ancestors().skip(1);
+    folders
+        .flat_map(|d| ["benches", "bench", "benchmarks"].map(|name| d.join(name)))
+        .find(|d| root.join(d).is_dir())
+        .map(|d| slashes(&d.to_string_lossy()).into_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn brief(
+    atlas: &Atlas,
+    view: &View<'_>,
+    index: &StaticMetricsIndex,
+    smells: &[SmellItem],
+    refs: &RefsIndex,
+    sidecar: Option<&MetricsSidecar>,
+    c: &Candidate,
+    r: &ResolvedCandidate,
+) -> CandidateBrief {
+    let ids: Vec<&str> = r.members.iter().map(String::as_str).collect();
+    let mut evidence = vec![format!("{}: {}", c.kind, c.reason)];
+    let mut measured = false;
+    for &id in &ids {
+        let (f, m) = (view.snapshot.functions[id], index.by_id[id]);
+        let mut line = format!(
+            "`{id}`: lines={}, cyclomatic={}, loopDepth={}, fanIn={}, fanOut={}",
+            m.lines, m.cyclomatic, m.loop_depth, m.fan_in, m.fan_out
+        );
+        if let Some(s) = sidecar {
+            let (cpu, mem) = macro_plan::shares(s, f);
+            for (label, share) in [("cpu", cpu), ("memory", mem)] {
+                if share > 0.0 {
+                    let _ = write!(line, ", {label} {share:.1}%");
+                }
+            }
+            let ambiguous = metric(&s.profile, f).is_some_and(|p| p.ambiguous)
+                || metric(&s.memory, f).is_some_and(|m| m.ambiguous);
+            measured |= !ambiguous && cpu.max(mem) >= 1.0;
+        }
+        evidence.push(line);
+    }
+    let own = smells.iter().filter(|i| {
+        ids.contains(&i.target.as_str()) && (i.kind.as_str(), &i.reason) != (&c.kind, &c.reason)
+    });
+    evidence.extend(own.take(BRIEF_ITEMS).map(|i| {
+        let line = i.line.unwrap_or_default();
+        format!(
+            "{} in `{}` at line {line}: {}",
+            i.kind.as_str(),
+            i.target,
+            i.reason
+        )
+    }));
+
+    let outside = |users: &mut dyn Iterator<Item = &String>| {
+        let users = users.filter(|u| !ids.contains(&u.as_str()));
+        users.collect::<BTreeSet<_>>().len()
+    };
+    let mut side_effects = BTreeSet::new();
+    if let Some(all) = &atlas.refs {
+        for u in ids.iter().filter_map(|&id| all.by_fn.get(id)).flatten() {
+            let Some(s) = all
+                .symbols
+                .get(u.sym as usize)
+                .filter(|_| u.access & 6 != 0)
+            else {
+                continue;
+            };
+            side_effects.insert(format!(
+                "{} {} `{}`; other functions using it: {}",
+                if u.access & 2 != 0 {
+                    "writes"
+                } else {
+                    "may write"
+                },
+                s.kind.as_str(),
+                s.name,
+                outside(&mut refs.by_sym[u.sym as usize].iter().map(|user| &user.0))
+            ));
+        }
+    }
+    for shared in atlas.couplings.iter().flatten() {
+        if shared.functions.iter().any(|f| ids.contains(&f.as_str())) {
+            let others = outside(&mut shared.functions.iter());
+            side_effects.insert(format!(
+                "shares `{}`; other functions: {others}",
+                shared.label
+            ));
+        }
+    }
+
+    let tests = tests_for(atlas, view, &ids, None).tests;
+    let commands: BTreeSet<_> = (ids.iter().flat_map(|id| view.kinship(id)))
+        .map(|k| k.command.id.clone())
+        .collect();
+    let confidence = match (measured, !tests.is_empty()) {
+        (true, true) => Confidence::High,
+        (false, false) => Confidence::Low,
+        // read off the text alone
+        (false, true) if c.kind == SmellKind::RedundantCall.as_str() => Confidence::Low,
+        _ => Confidence::Medium,
+    };
+    CandidateBrief {
+        evidence,
+        hypothesis: hypothesis(&c.kind).into(),
+        side_effects: side_effects.into_iter().take(BRIEF_ITEMS).collect(),
+        confidence,
+        relevant_tests: (tests.into_iter().map(|t| t.name))
+            .take(BRIEF_ITEMS)
+            .collect(),
+        suggested_benchmark: (commands.first())
+            .map(|c| format!("command `{c}`, timed before and after")),
+        affected_commands: commands.into_iter().take(BRIEF_ITEMS).collect(),
+    }
+}
+
+fn hypothesis(kind: &str) -> &'static str {
+    match kind {
+        "nested_loop" => {
+            "The callee loops on every pass of the caller's loop: hoisting, batching or caching the call may cut the multiplied work."
+        }
+        "loop_hot_op" => {
+            "The loop allocates, locks or does I/O on every pass: reusing a buffer or moving the operation out of the loop may save it."
+        }
+        "redundant_call" => {
+            "A call may be repeated or its result unused (a heuristic): keep one result if the call turns out to have no side effects that matter."
+        }
+        "profile" => {
+            "The function takes a measured share of CPU time: less work here should show in the total."
+        }
+        "memory" => {
+            "The function holds or allocates a measured share of memory: fewer or smaller allocations here should show in the total."
+        }
+        "duplicate" => "The same body exists more than once: one shared function would do.",
+        "god_function" | "hub" => {
+            "The function does or connects too much: splitting it along its branches may make it simpler."
+        }
+        k if k.starts_with("macro_") => {
+            "The members work on the same data or path: a change across them may save what no single one can."
+        }
+        _ => {
+            "The function ranks high on size, branches and connections: simplifying it may pay off."
+        }
+    }
+}
+
+/// `brief` as a Markdown list.
+pub fn brief_markdown(brief: &CandidateBrief) -> String {
+    let mut out = format!("- hypothesis: {}\n", brief.hypothesis);
+    let confidence = match brief.confidence {
+        Confidence::High => "high",
+        Confidence::Medium => "medium",
+        Confidence::Low => "low",
+    };
+    let _ = writeln!(out, "- confidence: {confidence}");
+    for (label, items) in [
+        ("evidence", &brief.evidence),
+        ("side effects", &brief.side_effects),
+        ("tests", &brief.relevant_tests),
+        ("commands", &brief.affected_commands),
+    ] {
+        if !items.is_empty() {
+            let _ = writeln!(out, "- {label}:\n  - {}", items.join("\n  - "));
+        }
+    }
+    if let Some(benchmark) = &brief.suggested_benchmark {
+        let _ = writeln!(out, "- benchmark: {benchmark}");
+    }
+    out
+}
+
+/// The candidates as a Markdown report, each with its brief when it has one.
+#[allow(dead_code)] // Wave 2 calls it for `triage --format markdown`.
+pub fn format_markdown(candidates: &[Candidate]) -> String {
+    let mut out = String::from("# Triage candidates\n");
+    for (n, c) in candidates.iter().enumerate() {
+        let _ = write!(
+            out,
+            "\n## {}. `{}`\n\n- {} (score {:.2}): {}\n- at {}:{}, reached by {} commands and {} tests\n",
+            n + 1,
+            c.id,
+            c.kind,
+            c.score,
+            c.reason,
+            c.file,
+            c.line,
+            c.commands,
+            c.tests
+        );
+        if let Some(brief) = &c.brief {
+            out.push_str(&brief_markdown(brief));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1936,6 +2226,201 @@ mod tests {
                 .iter()
                 .all(|c| c.kind == "hotspot")
         );
+    }
+
+    const CLONING: &str =
+        "fn f(v: &[String]) {\n    for x in v {\n        let a = x.clone();\n    }\n}";
+
+    #[test]
+    fn cli_and_rsi_rank_a_profile_by_the_same_score_with_fan_in_and_id_breaking_ties() {
+        let a = atlas(
+            &[
+                ("busy", 1, CLONING),
+                ("plain", 10, "fn plain() {}"),
+                ("x1", 11, "fn x1() {}"),
+                ("x2", 12, "fn x2() {}"),
+                ("x3", 13, "fn x3() {}"),
+            ],
+            &[("plain", "x3", 0)],
+            &[],
+            &[],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profile":{"busy":{"selfPct":9},
+            "plain":{"selfPct":10},"x1":{"selfPct":5},"x2":{"selfPct":5},"x3":{"selfPct":5}}}"#,
+        )
+        .unwrap();
+        let cli = triage(&a, Mode::Perf, Some(&s), 10).unwrap();
+        let rows: Vec<_> = cli.iter().map(|c| (c.id.as_str(), c.score)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("busy", 11.25),
+                ("plain", 10.0),
+                ("x3", 5.0),
+                ("x1", 5.0),
+                ("x2", 5.0)
+            ]
+        );
+        assert_eq!(ranked(&a, &s, Objective::Runtime, 10), cli);
+        assert!(cli.iter().all(|c| c.brief.is_none()));
+        let all = HashSet::from(PERF_SMELLS);
+        assert_eq!(composite(8.0, Some(&all)), 12.0);
+    }
+
+    #[test]
+    fn a_redundant_call_is_a_perf_candidate_and_takes_its_turn() {
+        let twice = "fn f(x: u32) {\n    let a = cost(x);\n    let b = cost(x);\n}";
+        let a = atlas(
+            &[("f", 1, twice), ("cost", 9, "fn cost(x: u32) -> u32 { x }")],
+            &[("f", "cost", 0)],
+            &[],
+            &[],
+        );
+        let none = MetricsSidecar::from_json(r#"{"schema":"repo-atlas-metrics/1"}"#).unwrap();
+        for found in [
+            triage(&a, Mode::Perf, None, 9).unwrap(),
+            ranked(&a, &none, Objective::Runtime, 9),
+        ] {
+            assert_eq!(ids(&found), [("f", "redundant_call")]);
+            assert!(found[0].reason.starts_with("heuristic: "));
+        }
+        let rows = [
+            (1, "nested_loop"),
+            (2, "nested_loop"),
+            (3, "nested_loop"),
+            (4, "loop_hot_op"),
+            (5, "redundant_call"),
+            (6, "redundant_call"),
+        ];
+        let tiers = loop_tiers(rows, |r| (false, r.1));
+        let order: Vec<_> = in_turn(tiers, |r| r.0).map(|r| r.0).collect();
+        assert_eq!(order, [1, 4, 5, 2, 6, 3]);
+    }
+
+    #[test]
+    fn memory_puts_demoted_candidates_last_before_the_limit() {
+        use crate::memory::{MemoryHint, MemoryView};
+        let (a, s) = paired();
+        let pick = |memory: Option<&MemoryView>, scope, limit, target| -> Vec<String> {
+            let mut q = crate::fixture::run_args(&[]).queue;
+            q.limit = limit;
+            let found = rsi_candidates_scoped_with_memory(
+                &a,
+                &q,
+                Objective::Runtime,
+                Some(&s),
+                &[],
+                &HashSet::new(),
+                &HashSet::new(),
+                target,
+                scope,
+                Path::new("."),
+                &TriageScope::default(),
+                memory,
+            );
+            found.unwrap().into_iter().map(|c| c.id).collect()
+        };
+        let mut memory = MemoryView::default();
+        let hint = MemoryHint {
+            demote: true,
+            ..MemoryHint::default()
+        };
+        memory.by_candidate.insert("a".into(), hint);
+        assert_eq!(pick(None, Scope::Micro, 1, None), ["a"]);
+        assert_eq!(pick(Some(&memory), Scope::Micro, 1, None), ["b"]);
+        assert_eq!(
+            pick(Some(&memory), Scope::Micro, 9, None),
+            ["b", "c", "d", "a"]
+        );
+        // an explicit target is taken whatever is remembered of it
+        assert_eq!(pick(Some(&memory), Scope::Micro, 1, Some("a")), ["a"]);
+        let hybrid = pick(Some(&memory), Scope::Hybrid, 9, None);
+        assert_eq!(hybrid.len(), pick(None, Scope::Hybrid, 9, None).len());
+        assert_eq!(hybrid.last().unwrap(), "a");
+        assert_eq!(pick(Some(&memory), Scope::Hybrid, 5, None), hybrid[..5]);
+        memory.policy.retry_memory = true;
+        assert_eq!(pick(Some(&memory), Scope::Micro, 1, None), ["a"]);
+    }
+
+    #[test]
+    fn briefs_are_attached_on_demand_and_shown_as_markdown() {
+        let root = crate::fixture::temp("brief");
+        std::fs::create_dir_all(root.join("benches")).unwrap();
+        let mut a = atlas(
+            &[
+                ("a", 1, CLONING),
+                ("b", 9, "fn b() {}"),
+                ("gone", 10, "fn gone() {}"),
+            ],
+            &[("a", "b", 0)],
+            &["a"],
+            &["a"],
+        );
+        a.refs = Some(
+            serde_json::from_value(serde_json::json!({
+                "symbols": [{"symbol": "g", "name": "g", "kind": "global", "file": "g.h", "line": 1},
+                    {"symbol": "k", "name": "k", "kind": "global", "file": "g.h", "line": 2}],
+                "byFn": {"a": [{"sym": 0, "access": 3}, {"sym": 1, "access": 1}],
+                    "b": [{"sym": 0, "access": 1}]}
+            }))
+            .unwrap(),
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profile":{"a":{"selfPct":8},"b":{"selfPct":0.5}}}"#,
+        )
+        .unwrap();
+        let mut found = triage(&a, Mode::Perf, Some(&s), 9).unwrap();
+        assert!(found.iter().all(|c| c.brief.is_none()));
+        let plain = format_markdown(&found);
+        assert!(plain.contains("## 1. `a`\n\n- profile (score 10.00): selfPct=8, loopDepth=1\n"));
+        assert!(!plain.contains("hypothesis"));
+
+        found[1].members = vec!["a".into(), "b".into()];
+        let mut gone = found[0].clone();
+        gone.id = "no::such".into();
+        found.push(gone);
+        attach_briefs(&a, &mut found, Some(&s), Some(&root)).unwrap();
+        let brief = found[0].brief.as_ref().unwrap();
+        assert_eq!(brief.confidence, Confidence::High);
+        assert_eq!(brief.evidence[0], "profile: selfPct=8, loopDepth=1");
+        assert!(brief.evidence[1].ends_with("cpu 8.0%"), "{brief:?}");
+        assert!(brief.evidence[2].starts_with("loop_hot_op in `a` at line 3: "));
+        // what is only read is no side effect
+        assert_eq!(
+            brief.side_effects,
+            ["writes global `g`; other functions using it: 1"]
+        );
+        assert_eq!(brief.relevant_tests, ["tests::a"]);
+        assert_eq!(brief.affected_commands, ["a"]);
+        assert_eq!(
+            brief.suggested_benchmark.as_deref(),
+            Some("the benchmarks in `benches`")
+        );
+        let cluster = found[1].brief.as_ref().unwrap();
+        assert_eq!(
+            cluster.side_effects,
+            ["writes global `g`; other functions using it: 0"]
+        );
+        assert!(found[2].brief.is_none());
+        let shown = format_markdown(&found);
+        for want in [
+            "- hypothesis: The function takes",
+            "- confidence: high\n- evidence:\n  - profile: ",
+            "- side effects:\n  - writes global `g`",
+            "- tests:\n  - tests::a\n",
+            "- benchmark: the benchmarks in `benches`\n",
+        ] {
+            assert!(shown.contains(want), "{want} missing in {shown}");
+        }
+        attach_briefs(&a, &mut found, None, None).unwrap();
+        let brief = found[0].brief.as_ref().unwrap();
+        assert_eq!(brief.confidence, Confidence::Medium);
+        assert_eq!(
+            brief.suggested_benchmark.as_deref(),
+            Some("command `a`, timed before and after")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -270,14 +270,14 @@ fn only_commandless_libraries_skip_unreached() {
 }
 
 #[test]
-fn counts_name_all_eight_kinds_and_items_come_most_severe_first() {
+fn counts_name_all_nine_kinds_and_items_come_most_severe_first() {
     let a = mixed();
     let all = run(&a, &SmellOptions::default());
     assert_eq!(all, run(&a, &SmellOptions::default()));
     assert_eq!(
         serde_json::to_value(&all.counts).expect("json"),
         json!({"duplicate": 1, "global_state": 0, "god_function": 2, "hub": 1,
-            "loop_hot_op": 0, "module_cycle": 1, "nested_loop": 0, "unreached": 21})
+            "loop_hot_op": 0, "module_cycle": 1, "nested_loop": 0, "redundant_call": 0, "unreached": 21})
     );
     assert_eq!(all.total, all.items.len());
     assert_eq!(all.total, 26);
@@ -317,7 +317,8 @@ fn kind_scope_and_crate_narrow_the_answer() {
         };
         let r = run(&a, &opts);
         assert!(r.items.iter().all(|i| i.kind == kind), "{kind:?}");
-        assert_eq!(r.counts.len(), 8);
+        assert_eq!(r.counts.len(), 9);
+        assert_eq!(SmellKind::parse(kind.as_str()), Some(kind));
         assert_eq!(r.counts[kind.as_str()], r.total);
     }
     let gods = |scope_prefix: Option<&str>, krate: Option<&str>| {

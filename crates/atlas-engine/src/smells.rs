@@ -1,9 +1,15 @@
 //! Deterministic structural code smell detectors (`god_function`, `hub`, `module_cycle`,
-//! `duplicate`, `unreached`, `global_state`, `nested_loop`, `loop_hot_op`) (C10).
+//! `duplicate`, `unreached`, `global_state`, `nested_loop`, `loop_hot_op`, `redundant_call`) (C10).
 //! Implemented in Wave 3C Track 3C-1.
 
-use crate::hotspots::{map_functions, norm_path, scan_loop_hot_ops};
-use crate::{NowhereReach, RefsIndex, StaticMetrics, StaticMetricsIndex, View, build_refs_index};
+use crate::hotspots::{
+    base_name, blanked, is_ident, is_rust, list_start, map_functions, norm_path, path_start,
+    scan_loop_hot_ops,
+};
+use crate::{
+    NowhereReach, RefsIndex, StaticMetrics, StaticMetricsIndex, View, build_refs_index,
+    extract_signature,
+};
 use atlas_model::fx::FxHashSet;
 use atlas_model::schema::{Atlas, EdgeKind, Function, RefKind};
 use serde::{Deserialize, Serialize};
@@ -21,10 +27,11 @@ pub enum SmellKind {
     GlobalState,
     NestedLoop,
     LoopHotOp,
+    RedundantCall,
 }
 
 impl SmellKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::GodFunction,
         Self::Hub,
         Self::ModuleCycle,
@@ -33,6 +40,7 @@ impl SmellKind {
         Self::GlobalState,
         Self::NestedLoop,
         Self::LoopHotOp,
+        Self::RedundantCall,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -45,6 +53,7 @@ impl SmellKind {
             Self::GlobalState => "global_state",
             Self::NestedLoop => "nested_loop",
             Self::LoopHotOp => "loop_hot_op",
+            Self::RedundantCall => "redundant_call",
         }
     }
 
@@ -58,6 +67,7 @@ impl SmellKind {
             "global_state" => Some(Self::GlobalState),
             "nested_loop" => Some(Self::NestedLoop),
             "loop_hot_op" => Some(Self::LoopHotOp),
+            "redundant_call" => Some(Self::RedundantCall),
             _ => None,
         }
     }
@@ -104,7 +114,7 @@ pub struct SmellsResult {
 }
 
 /// Detects structural smells across the active snapshot: every kind, or only `opts.kind`.
-/// Items come most severe first, then by score; `counts` always has all eight kinds.
+/// Items come most severe first, then by score; `counts` always has all nine kinds.
 pub fn smells(
     atlas: &Atlas,
     view: &View<'_>,
@@ -154,6 +164,7 @@ impl SmellsResult {
                 SmellKind::GlobalState => cx.global_state(refs_index, &mut items),
                 SmellKind::NestedLoop => cx.nested_loops(&mut items),
                 SmellKind::LoopHotOp => cx.loop_hot_ops(&mut items),
+                SmellKind::RedundantCall => cx.redundant_calls(&mut items),
             }
         }
         fn rest(i: &SmellItem) -> (&str, &str, Option<&str>, Option<u32>) {
@@ -265,6 +276,199 @@ fn loop_hot_op(f: &Function) -> Option<SmellItem> {
         line: Some(best.line),
         ..item
     })
+}
+
+/// Whether the declaration of `f` names a type it returns. False for `void`, `()`, `!`, constructors
+/// and destructors, and for what cannot be read: no declaration, `auto` without a trailing type.
+fn returns_value(f: &Function) -> bool {
+    let sig = match &f.signature {
+        Some(sig) => sig.clone(),
+        None => extract_signature(&f.code),
+    };
+    let (Some(rust), Some(open)) = (is_rust(&f.file), list_start(sig.as_bytes(), &f.name)) else {
+        return false;
+    };
+    let sig = blanked(&sig);
+    let Some(close) = closing(&sig, open) else {
+        return false;
+    };
+    let after = sig[close..].trim_start();
+    if rust {
+        let returned = after.strip_prefix("->").map_or("", str::trim_start);
+        let none = ["()", "!", "Self"].iter().any(|t| returned.starts_with(t));
+        return !returned.is_empty() && !none && base_name(&f.name) != "new";
+    }
+    let mut scopes = f.name.split('(').next().unwrap_or_default().rsplit("::");
+    let (name, class) = (scopes.next(), scopes.next());
+    let constructor = class.is_some_and(|c| c.split('<').next() == name);
+    if constructor || f.name.contains('~') {
+        return false;
+    }
+    const QUALIFIERS: [&str; 9] = [
+        "static",
+        "inline",
+        "virtual",
+        "constexpr",
+        "consteval",
+        "explicit",
+        "extern",
+        "friend",
+        "nodiscard",
+    ];
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':' | '~');
+    let before = sig[..open].trim_end().trim_end_matches(in_name);
+    let returned = if words(before).any(|(_, w)| w == "auto") {
+        after.split_once("->").map_or("", |(_, t)| t)
+    } else {
+        before
+    };
+    // `void *` is a value, also behind a macro (`API void *f()`)
+    let void = words(returned).any(|(k, w)| w == "void" && !returned[k..].contains('*'));
+    !void && words(returned).any(|(_, w)| !QUALIFIERS.contains(&w))
+}
+
+/// The identifiers and numbers of `text` with where each starts.
+fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.split(move |c| !ident(c))
+        .filter(|w| !w.is_empty())
+        .map(|w| (w.as_ptr() as usize - text.as_ptr() as usize, w))
+}
+
+/// Past the `)` that closes the `(` at `open`.
+fn closing(blank: &str, open: usize) -> Option<usize> {
+    let mut depth = 0;
+    blank[open..]
+        .bytes()
+        .position(|c| {
+            depth += i32::from(c == b'(') - i32::from(c == b')');
+            depth == 0
+        })
+        .map(|k| open + k + 1)
+}
+
+/// A call as it is written: `ns::name(args)`.
+struct Call<'c> {
+    name: &'c str,
+    /// The name with what is before it, unless that is more than names.
+    path: Option<&'c str>,
+    /// The arguments when there are some and each is one identifier or literal.
+    args: Option<Vec<&'c str>>,
+    start: usize,
+    end: usize,
+}
+
+/// The calls in the body of `code` to the names `named` takes; `blank` is `code` [`blanked`].
+fn calls<'c>(code: &'c str, blank: &str, named: impl Fn(&str) -> bool) -> Vec<Call<'c>> {
+    let body = blank.find('{').unwrap_or(blank.len());
+    let mut out = Vec::new();
+    for (k, word) in words(&blank[body..]) {
+        let (start, after) = (body + k, body + k + word.len());
+        let open = after + (blank[after..].len() - blank[after..].trim_start().len());
+        if !blank[open..].starts_with('(') || !named(word) {
+            continue;
+        }
+        let Some(end) = closing(blank, open) else {
+            continue;
+        };
+        let from = path_start(blank.as_bytes(), start);
+        let mut at = open + 1;
+        let args = blank[at..end - 1].split(',').map(|part| {
+            let raw = code[at..at + part.len()].trim();
+            at += part.len() + 1;
+            simple_argument(raw, part.trim()).then_some(raw)
+        });
+        out.push(Call {
+            name: &code[start..after],
+            path: from.map(|from| &code[from..after]),
+            args: args.collect(),
+            start: from.unwrap_or(start),
+            end,
+        });
+    }
+    out
+}
+
+/// Whether the argument `raw` (`blank` without comments and literals) is an identifier or a literal.
+fn simple_argument(raw: &str, blank: &str) -> bool {
+    if blank.is_empty() {
+        return raw.len() > 1 && raw.starts_with(['"', '\'']) && raw.ends_with(['"', '\'']);
+    }
+    let number = blank
+        .trim_start_matches('-')
+        .starts_with(|c: char| c.is_ascii_digit());
+    let digits = |c: char| c.is_alphanumeric() || c == '_' || (number && matches!(c, '.' | '-'));
+    raw == blank && blank.chars().all(digits)
+}
+
+/// Whether `second` runs after `first` with the arguments unchanged as far as `blank`, the code, shows:
+/// the block of `first` is still open, no jump or other branch is in between, and nothing there
+/// assigns an argument, takes its address, declares it anew or reaches into it.
+fn repeats(blank: &str, first: &Call<'_>, second: &Call<'_>) -> bool {
+    const JUMPS: [&str; 9] = [
+        "else",
+        "case",
+        "default",
+        "return",
+        "break",
+        "continue",
+        "goto",
+        "throw",
+        "co_return",
+    ];
+    if second.start < first.end {
+        return false;
+    }
+    let between = &blank[first.end..second.start];
+    let mut depth = 0;
+    let closed = between.bytes().any(|c| {
+        depth += i32::from(c == b'{') - i32::from(c == b'}');
+        depth < 0
+    });
+    if closed || between.contains("=>") {
+        return false;
+    }
+    // from the start of the statement: `x = f(x);` assigns after the call
+    let statement = blank[..first.start]
+        .rfind([';', '{', '}'])
+        .map_or(0, |k| k + 1);
+    let seen = if between.contains(';') {
+        &blank[statement..second.start]
+    } else if between.replace("::", "").contains(':') {
+        return false; // the two sides of a `?:`
+    } else {
+        between
+    };
+    let changed = |arg: &&str| {
+        words(seen).any(|(k, w)| w == *arg && changes(&seen[..k], &seen[k + w.len()..]))
+    };
+    let jump = between.contains(';') && words(seen).any(|(_, w)| JUMPS.contains(&w));
+    !jump && !second.args.iter().flatten().any(changed)
+}
+
+/// Whether a variable written between `before` and `after` may get another value there.
+fn changes(before: &str, after: &str) -> bool {
+    let (before, after) = (before.trim_end(), after.trim_start());
+    let rest = after.trim_start_matches(|c| "+-*/%&|^<>".contains(c));
+    let compared = matches!(&after[..after.len() - rest.len()], "<" | ">");
+    let assigned = rest.starts_with('=') && !rest.starts_with("==") && !compared;
+    let address = before.ends_with('&') && !before.ends_with("&&");
+    let declared = before.bytes().last().is_some_and(is_ident);
+    let step = |s: &str| ["++", "--"].map(|op| (s.starts_with(op), s.ends_with(op)));
+    assigned
+        || address
+        || declared
+        || before.ends_with(">>")
+        || step(after).iter().any(|s| s.0)
+        || step(before).iter().any(|s| s.1)
+        || ["->", ".", "["].iter().any(|m| after.starts_with(m))
+}
+
+/// Whether the call is a statement of its own: `f(x);`.
+fn discarded(blank: &str, call: &Call<'_>) -> bool {
+    call.path.is_some()
+        && blank[call.end..].trim_start().starts_with(';')
+        && blank[..call.start].trim_end().ends_with([';', '{', '}'])
 }
 
 struct Cx<'v, 'a> {
@@ -380,6 +584,105 @@ impl<'a> Cx<'_, 'a> {
             .filter(|f| self.in_scope(f) && !self.metrics.loopless.contains(f.id.as_str()))
             .collect();
         out.extend(map_functions(&looping, loop_hot_op).into_iter().flatten());
+    }
+
+    /// Direct calls whose work may be wasted: the same call written again with nothing seen to change
+    /// its arguments, or the value of a long or looping callee dropped. Both are read off the text of
+    /// the caller, so `--no-code` data has none.
+    fn redundant_calls(&self, out: &mut Vec<SmellItem>) {
+        let functions = self.view.snapshot.functions.values().copied();
+        for caller in functions.filter(|f| !f.code.is_empty() && self.in_scope(f)) {
+            // by the name written at the call; not where that name may be another function too
+            let mut callees: BTreeMap<&str, (&Function, bool)> = BTreeMap::new();
+            for e in (self.view.snapshot.edges.get(caller.id.as_str()).into_iter()).flatten() {
+                if let Some(g) = self.function(&e.to) {
+                    let direct = e.kind == EdgeKind::Call && e.conf.is_none();
+                    let known = callees.entry(base_name(&g.name)).or_insert((g, direct));
+                    known.1 &= direct && known.0.id == g.id;
+                }
+            }
+            callees.retain(|_, (_, direct)| *direct);
+            if !callees.is_empty() {
+                self.redundant_calls_of(caller, &callees, out);
+            }
+        }
+    }
+
+    fn redundant_calls_of(
+        &self,
+        caller: &Function,
+        callees: &BTreeMap<&str, (&Function, bool)>,
+        out: &mut Vec<SmellItem>,
+    ) {
+        let blank = blanked(&caller.code);
+        let calls = calls(&caller.code, &blank, |name| callees.contains_key(name));
+        for (name, (callee, _)) in callees {
+            let m = self.measure(callee);
+            let expensive = m.lines >= 20 || m.loop_depth > 0;
+            let (mut repeated, mut again, mut dropped) = (BTreeSet::new(), Vec::new(), Vec::new());
+            let mut last = BTreeMap::new();
+            for call in calls.iter().filter(|c| c.name == *name) {
+                if expensive && discarded(&blank, call) {
+                    dropped.push(call.start);
+                }
+                // a method may change its receiver, which the text does not show
+                if let (Some(path), Some(args)) = (call.path, &call.args)
+                    && !path.contains(['.', '>'])
+                    && let Some(first) = last.insert((path, args), call)
+                    && repeats(&blank, first, call)
+                {
+                    repeated.extend([first.start, call.start]);
+                    again.push(call.start);
+                }
+            }
+            let line = |&at: &usize| caller.line + blank[..at].matches('\n').count() as u32;
+            let Some(at) = again.first().or(dropped.first()).map(line) else {
+                continue;
+            };
+            if !returns_value(callee) {
+                continue;
+            }
+            let repeated: Vec<u32> = repeated.iter().map(line).collect();
+            let dropped: Vec<u32> = dropped.iter().map(line).collect();
+            let mut seen = Vec::new();
+            if !again.is_empty() {
+                seen.push(format!(
+                    "calls {name} again with the same arguments, no change to them seen in between (x{})",
+                    again.len()
+                ));
+            }
+            if !dropped.is_empty() {
+                seen.push(format!(
+                    "drops the value {name} returns (x{}; {} lines, loop depth {})",
+                    dropped.len(),
+                    m.lines,
+                    m.loop_depth
+                ));
+            }
+            let wasted = again.len() + dropped.len();
+            let weight = 1.0 + f64::from(m.lines) / 20.0 + f64::from(m.loop_depth);
+            let item = fn_item(
+                SmellKind::RedundantCall,
+                if expensive && !repeated.is_empty() {
+                    SmellSeverity::Medium
+                } else {
+                    SmellSeverity::Low
+                },
+                wasted as f64 * weight,
+                caller,
+                format!(
+                    "heuristic: {}; side effects of the call are not checked",
+                    seen.join("; ")
+                ),
+                json!({"callee": callee.id, "calleeLines": m.lines,
+                    "calleeLoopDepth": m.loop_depth, "repeatedLines": repeated,
+                    "discardedLines": dropped}),
+            );
+            out.push(SmellItem {
+                line: Some(at),
+                ..item
+            });
+        }
     }
 
     fn hubs(&self, out: &mut Vec<SmellItem>) {

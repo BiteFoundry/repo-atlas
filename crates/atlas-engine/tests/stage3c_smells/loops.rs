@@ -271,3 +271,198 @@ fn loop_hot_op_in_a_nested_loop_is_high() {
     );
     assert_eq!(items[0].metrics["maxLoopDepth"], json!(2));
 }
+
+/// The redundant calls of `caller` (at line 10 of `file`), which calls each of `callees` directly.
+fn redundant(file: &str, caller: &str, callees: &[(&str, Value)]) -> Vec<SmellItem> {
+    let mut functions = vec![body("caller", file, 10, caller)];
+    functions.extend(callees.iter().map(|(id, f)| func(id, file, f.clone())));
+    let edges = callees.iter().map(|(id, _)| call("caller", id)).collect();
+    only(&plain(functions, edges), SmellKind::RedundantCall)
+}
+
+fn declared(signature: &str) -> Value {
+    json!({"code": "", "signature": signature, "endLine": 30})
+}
+
+#[test]
+fn redundant_call_takes_a_repeated_call_and_a_dropped_value() {
+    let caller = "int caller(int x) {
+  int a = cost(x, 3);
+  int b = cost(x, 3);
+  refresh(a);
+  return a + b;
+}";
+    let refresh = "int refresh(int a) { while (a) a--; return a; }";
+    let items = redundant(
+        "src/a.cpp",
+        caller,
+        &[
+            (
+                "cost",
+                json!({"code": "int cost(int x, int k) { return x * k; }"}),
+            ),
+            ("refresh", json!({"code": refresh})),
+        ],
+    );
+    let got: Vec<_> = (items.iter())
+        .map(|i| (i.target.as_str(), i.severity, i.line, &i.metrics))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "caller",
+                LOW,
+                Some(13),
+                &json!({"callee": "refresh", "calleeLines": 1, "calleeLoopDepth": 1,
+                    "repeatedLines": [], "discardedLines": [13]})
+            ),
+            (
+                "caller",
+                LOW,
+                Some(12),
+                &json!({"callee": "cost", "calleeLines": 1, "calleeLoopDepth": 0,
+                    "repeatedLines": [11, 12], "discardedLines": []})
+            ),
+        ]
+    );
+    for i in &items {
+        assert!(i.reason.starts_with("heuristic: "), "{}", i.reason);
+        assert!(i.reason.contains("side effects"), "{}", i.reason);
+    }
+}
+
+#[test]
+fn redundant_call_reads_the_declaration_of_a_stripped_callee_but_no_stripped_caller() {
+    let caller = "int caller(int x) { return cost(x) + cost(x); }";
+    let sig = declared("int cost(int x)");
+    let items = redundant("src/a.cpp", caller, &[("cost", sig.clone())]);
+    assert_eq!(targets(&items), ["caller"]);
+    assert_eq!(items[0].severity, MEDIUM);
+    // the signature is read before the code, and without either nothing is known
+    let void = json!({"signature": "void cost(int x)", "code": "int cost(int x) {}"});
+    let bare = json!({"code": "", "endLine": 30});
+    for callee in [void, bare] {
+        assert!(redundant("src/a.cpp", caller, &[("cost", callee)]).is_empty());
+    }
+    assert!(redundant("src/a.cpp", "", &[("cost", sig)]).is_empty());
+}
+
+#[test]
+fn redundant_call_needs_a_returned_type() {
+    let cpp = "int caller(int x) { cost(x); cost(x); return 0; }";
+    let rust = "fn caller(x: u32) { cost(x); cost(x); }";
+    let found = |file: &str, name: &str, sig: &str| {
+        let mut callee = declared(sig);
+        callee["name"] = json!(name);
+        let caller = if file.ends_with(".rs") { rust } else { cpp };
+        !redundant(file, caller, &[("cost", callee)]).is_empty()
+    };
+    for sig in [
+        "int cost(int x)",
+        "static inline const std::vector<int> &ns::cost(int x)",
+        "void *cost(int x)",
+        "[[nodiscard]] bool cost(int x)",
+        "auto cost(int x) -> int",
+        "template <class T> T cost(T x)",
+    ] {
+        assert!(found("src/a.cpp", "cost", sig), "{sig}");
+    }
+    for sig in [
+        "void cost(int x)",
+        "static inline void cost(int x)",
+        "virtual void S::cost(int x) const",
+        "constexpr void cost(int x)",
+        "API void cost(int x)",
+        "auto cost(int x) -> void",
+        "auto cost(int x)",
+        "explicit cost(int x)",
+        "cost(int x)",
+        "COST_IMPL",
+    ] {
+        assert!(!found("src/a.cpp", "cost", sig), "{sig}");
+    }
+    assert!(!found("src/a.cpp", "cost::cost", "API cost::cost(int x)"));
+    assert!(!found("src/a.cpp", "cost::~cost", "API cost::~cost()"));
+    for sig in [
+        "fn cost(x: u32) -> u32",
+        "pub fn cost<F: Fn(u32) -> u32>(x: F) -> Result<(), E>",
+    ] {
+        assert!(found("src/a.rs", "cost", sig), "{sig}");
+    }
+    for sig in [
+        "fn cost(x: u32)",
+        "fn cost(x: u32) -> ()",
+        "fn cost(x: u32) -> !",
+        "fn cost(x: u32) -> Self",
+        "fn cost(x: impl Fn(u32) -> u32)",
+    ] {
+        assert!(!found("src/a.rs", "cost", sig), "{sig}");
+    }
+    assert!(!found("tools/a.py", "cost", "int cost(int x)"));
+}
+
+#[test]
+fn redundant_call_skips_changed_arguments_other_branches_and_guessed_edges() {
+    // short and without a loop: only a repeated call counts
+    let cost = json!({"code": "int cost(int x) { return x; }"});
+    let found = |body: &str| {
+        let caller = format!("int caller(int x, int y) {{ {body} }}");
+        !redundant("src/a.cpp", &caller, &[("cost", cost.clone())]).is_empty()
+    };
+    for body in [
+        "a = cost(x); b = cost(x);",
+        "while (y) { a = cost(x); if (a) { b = cost(x); } y--; }",
+        "a = cost(\"k\"); b = cost(\"k\");",
+        "a = ns::cost(x); y = 2; if (x == 3 && x <= y) g(); b = ns::cost(x);",
+    ] {
+        assert!(found(body), "{body}");
+    }
+    for body in [
+        "a = cost(x); b = cost(y);",
+        "a = cost(\"k\"); b = cost(\"m\");",
+        "a = cost(x); x = 2; b = cost(x);",
+        "a = cost(x); x += 2; b = cost(x);",
+        "a = cost(x); x++; b = cost(x);",
+        "a = cost(x); --x; b = cost(x);",
+        "a = cost(x); set(&x); b = cost(x);",
+        "a = cost(x); x.clear(); b = cost(x);",
+        "x = cost(x); b = cost(x);",
+        "for (int x : v) cost(x); for (int x : w) cost(x);",
+        "if (y) { a = cost(x); } else { a = cost(x); }",
+        "if (y) a = cost(x); else a = cost(x);",
+        "if (y) return cost(x); g(); return cost(x);",
+        "switch (y) { case 1: a = cost(x); break; case 2: a = cost(x); }",
+        "a = y ? cost(x) : cost(x);",
+        "a = cost(x + 1); b = cost(x + 1);",
+        "a = cost(); b = cost();",
+        "a = p->cost(x); b = p->cost(x);",
+        "// cost(x); cost(x);",
+        "(void)cost(x);",
+    ] {
+        assert!(!found(body), "{body}");
+    }
+
+    let caller = body(
+        "caller",
+        "src/a.cpp",
+        1,
+        "void caller(int x) { cost(x); cost(x); }",
+    );
+    let twin = |id: &str| {
+        let mut f = declared("int cost(int x)");
+        f["name"] = json!("cost");
+        func(id, "src/a.cpp", f)
+    };
+    let functions = vec![caller, twin("cost"), twin("cost#2")];
+    let of = |edges: Vec<Value>| only(&plain(functions.clone(), edges), SmellKind::RedundantCall);
+    assert_eq!(of(vec![call("caller", "cost")]).len(), 1);
+    let mut guessed = call("caller", "cost");
+    guessed["conf"] = json!("inferred");
+    assert!(of(vec![guessed]).is_empty());
+    let mut dynamic = call("caller", "cost");
+    dynamic["kind"] = json!("dyn");
+    assert!(of(vec![dynamic]).is_empty());
+    // the name may be either overload
+    assert!(of(vec![call("caller", "cost"), call("caller", "cost#2")]).is_empty());
+}
