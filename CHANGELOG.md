@@ -2,6 +2,42 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.8.0 (2026-12-24)
+
+RSI 후보 지능·단계별 S0 실행·교차 실행 장기 학습 메모리·워크로드별 목표 세분화(Phase 2)와 대형 C/C++ 현장 피드백 5건(F1–F5: 버전 독립 캐시 키·`cache prune`, `--atlas` 부분 캐시 재사용/`candidates-only`, 새 파일 기각 사유/`new_files = "discard"`, `ingest-profile` 한정자 매칭·모호 집계, `test_format = "exit-code"`)을 통합한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `ABIN` v1 **유지**
+- **`repo-atlas-metrics/1` 선택 통계 필드 추가 (`MetricsIngestStats`)**: `ambiguousRecords`·`ambiguousSample` 추가(0/빈 배열 시 직렬화 생략). `v0.8.0`은 구버전 사이드카를 모두 읽고, `ambiguousRecords == 0`인 파일은 `v0.7.x`도 읽을 수 있다. `ambiguousRecords > 0`인 파일은 `deny_unknown_fields` 때문에 `v0.8.0+` 리더가 필요하다.
+- **신규 선택 보고서 필드**: C/C++ `build --report` JSON `cache`에 선택 필드 `obsoleteEntries` 추가(0일 때 생략)
+- **파싱 캐시 1회 전환 (`EXTRACT_VERSION = 1`, `repo-atlas-cpp-cache/28` / `AC28` 유지)**:
+  - 캐시 키에서 실행 파일 바이너리 해시(`current_exe()`)를 제거하고 `EXTRACT_VERSION` + `FORMAT` + `libclang` 버전 + ABI를 사용한다. TU 경로는 `<2hex>/<salt16>-<64hex>.r28`, PCH 매니페스트는 `<salt16>-<group>-<lookup>.json`으로 저장한다.
+  - **`v0.7.x` 이하 캐시는 `v0.8.0` 첫 실행에서 1회 전환**되며(기존 `--shard-queue`는 새 큐 디렉터리, 구 `SG01` 샤드 파일은 재생성 필요), **`v0.8.0` 이후 버전 업그레이드에서는 `EXTRACT_VERSION`/`FORMAT`/`libclang`/ABI가 같은 한 캐시를 100% 재사용**한다. 구 항목은 `repo-atlas cache prune`으로 안전하게 정리할 수 있다.
+- **묶은 형식(`packed`)**: 판 **4 유지**(`atlas-engine` 변경에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.8.0`**로 동기화
+
+### 주요 변경 사항
+
+- **[F1] 버전 독립 C++ 캐시 키 & 안전한 `repo-atlas cache prune` (`crates/atlas-cpp/src/{cache,pch/store,report,build,history}.rs`, `crates/atlas-cli/src/cache_cmd.rs`)**:
+  - `EXTRACT_VERSION = 1` 도입으로 패치·마이너 업그레이드 시 대형 저장소 캐시 전체 무효화 제거. `Cache::open()`을 완전 읽기 전용(디렉터리·파일 무생성)으로 전환하고, `.cache-meta.json`의 `"schema": "repo-atlas-cpp-cache-meta/1"` 소유권 검사와 구 캐시 관찰 안내(`obsoleteEntries` 및 히스토리 합산) 추가
+  - `repo-atlas cache prune [--cache-dir <DIR>] [--dry-run] [--all] [--format text|json]` 추가: 심볼릭 링크 비추적(기본 부모 포함), 미래 포맷(`.r29+`)·타 `libclang` 캐시·사용자 파일·진행 중 `.tmp.<pid>.<n>`·기본 모드 `.pch` 보존 및 `--all` 사전 양쪽 디렉터리 검증
+- **[F4] `ingest-profile` 정확도 수정 & 다중 `--root` / `--root-if-stacks` (`crates/atlas-cli/src/ingest.rs`, `crates/atlas-engine/src/sidecar.rs`)**:
+  - 한정 이름(`::` 포함 및 `(anonymous namespace)::`)의 끝부분 `tail` 폴백을 원천 제거해 외부 라이브러리(`std::_Rb_tree<...>::find` 등)의 오귀속 차단
+  - `resolve_file_line` 동률 후보 유지 + `Locator.object`(DSO) 및 파일 경로 축소 + 3-way `tally_outcome`(`Mapped`/`Unmapped`/`Ambiguous`)으로 동명 `static`·오버로드 모호 후보의 중복 배분(합계 >100%) 제거, 보상 합산 및 정규화 백분율 최종 반올림 보정(`<= 100.0_f64.next_up()`) 적용
+  - 반복 가능한 `--root`와 콜스택이 있는 입력에만 적용되는 `--root-if-stacks` 추가
+- **[F2] `--atlas` 불일치 비교표·`partial` 캐시 재사용·`candidates-only` (`crates/atlas-harness/src/workspace/{adopt,mod}.rs`)**:
+  - 조기 반환 전 전체 비교(`snapshot.id`, `compileConfig.units` 멀티셋, `fileHashes`)를 수집해 stderr 표와 `baseline-summary.json["atlasAdopt"]`에 기록
+  - `--atlas-mode strict|partial|candidates-only` 및 `--atlas-strip-prefix` 추가: `partial`은 공유 `.r28` 정상 캐시(`cache_errors=false`)를 활용해 S0 전체를 정확 재조립하고, `candidates-only`는 양방향 `ParentMap`으로 시드·메트릭·강등·후보를 `parent/base.json` 유일 함수에 매핑
+- **[F3/F5] 새 파일 기각 사유/`new_files = "discard"` & `test_format = "exit-code"` (`crates/atlas-harness/src/{workspace/stage_run,test_runner,config}.rs`)**:
+  - `freeze()` 기각 사유에 변경 종류와 경로(최대 5개 + 총 건수, 예: `created: src/main.c.probe`)를 명시하고, `[workspace] new_files = "discard"` 설정 시 에이전트가 만든 신규 일반 파일(심볼릭 링크 비추적)과 빈 신규 폴더만 삭제 후 재판정(실패 경로도 `discardedFiles` 기록)
+  - 명시적 `execution.test_format = "exit-code"` 허용(`0`=Pass, 비0=Fail, timeout/signal=`RunnerError`, 기존 S0 대비 회귀 판정 유지) 및 `run_detailed`로 실제 `testExitCode` 보존
+- **부분 S0 5단계 실행·비용 예측·장기 RSI 학습 메모리·목표 세분화·정적 지능 (`crates/atlas-engine/src/{hotspots,smells}.rs`, `crates/atlas-harness/src/{cost_plan,memory,ledger,measure,beam,gate,triage,context,ratchet,workspace/*}.rs`)**:
+  - `--index-only`/`--build-only`/`--test-only`/`--benchmark-only`/`--baseline-only` 단계별 실행·멱등 재개(`s0-progress.json`, `build_dir_tree_sha256` + `test_added_build_files`, `current.json` 단일 확정, `Clock` 비중복)와 `plan`의 `costEstimate`(`--atlas`, `--cost-profile`, 디스크 여유 공간 진단) 추가
+  - v2 train 선측정·holdout 완전 분리·과거 `v0.7.0` 로그 train 투영, OS `File::lock` 기반 교차 실행 `rsi-memory.jsonl` + `memory-snapshot.json` + 2회 실패 강등/`--retry-memory`, 워크로드별 `weight`/`objective` 5단계 전파 + 가중 평균 `beam` 점수, `--workload` 필터, 다중 `profile.roots` + 구 `control-bin` 기능 프로브 추가
+  - `atlas-engine` 정적 패턴(`#pragma omp critical`, `std::filesystem::*`/`std::regex`/`Regex::new`/`realpath`/`unzOpen`, 섀도잉 인식 `reserve` 억제), 9번째 스멜 `redundant_call`(직접 호출·`CallSite` 행/열·반환형 제외·MCP 9종 동기화), CLI/RSI 통합 랭킹, `triage --brief`/`--format markdown`, `context.rs` 대상 시작부+브리프+메모리 교훈 예산 배분 추가
+
 ## v0.7.0 (2026-12-24)
 
 대규모 상용 C/C++ 분산 인덱싱(불변 비용 프로파일·결정적 `--shard-by cost|block`·공유 FS 동적 큐 `--shard-queue`·`SG01` 분산 부분 병합·`--estimate`·PCH 실효성 리포트)과 대형 아틀라스 고속 질의(`ABIN` v1 무손실 섹션 시크 바이너리 캐시·스키마 검증 선택 스트리밍·MCP 대형 인덱스 최적화)를 일괄 도입한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 그대로 유지한다.
