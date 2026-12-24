@@ -275,7 +275,10 @@ fn sweep(parent: &Path, current: &Path, age: Duration) {
     #[cfg(unix)]
     let owner = {
         use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(current).ok().map(|m| m.uid())
+        let Ok(meta) = std::fs::symlink_metadata(current) else {
+            return;
+        };
+        meta.uid()
     };
     for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
         if !is_session_name(&entry.file_name()) {
@@ -294,7 +297,7 @@ fn sweep(parent: &Path, current: &Path, age: Duration) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if owner.is_some_and(|uid| meta.uid() != uid) {
+            if meta.uid() != owner {
                 continue;
             }
         }

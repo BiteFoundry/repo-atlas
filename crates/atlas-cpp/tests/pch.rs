@@ -1223,5 +1223,81 @@ fn macro_quoted_include_shadow_invalidates_tu_and_pch_caches() {
     let pchs = build("pchs");
     assert!(calls(&pchs, "::which", "::from_inc"));
     assert!(!calls(&pchs, "::which", "::from_late"));
+
+    // Indented computed include resolving to a default compiler system header (`iso646.h`)
+    // must also invalidate both TU and persistent PCH caches when shadowed beside the includer.
+    let sys_dir = project(
+        "macro-sys-shadow",
+        &[
+            (
+                "inc/wrap.h",
+                "#pragma once\n#define SYS_F \"iso646.h\"\n  #include SYS_F\ninline void wrap_call() {}\n".into(),
+            ),
+            (
+                "a.cc",
+                "#include \"wrap.h\"\nint a() { wrap_call(); return 0; }\n".into(),
+            ),
+            (
+                "b.cc",
+                "#include \"wrap.h\"\nint b() { wrap_call(); return 0; }\n".into(),
+            ),
+        ],
+    );
+    let build_sys = |cache: &str| {
+        let cache = Cache::open(&sys_dir.join(cache)).unwrap();
+        let extra = Extra {
+            cache: Some(&cache),
+            ..Extra::default()
+        };
+        build_flat(
+            &sys_dir,
+            (&["a.cc", "b.cc"], &["-Iinc"]),
+            &Config::default(),
+            &extra,
+        )
+    };
+    for cache in ["units", "pchs"] {
+        let cold = build_sys(cache);
+        assert!(
+            !cold
+                .atlas
+                .base
+                .functions
+                .iter()
+                .any(|f| f.name == "shadowed_iso646")
+        );
+        assert_eq!(hits(&build_sys(cache)), 2);
+    }
+    fs::write(
+        sys_dir.join("inc/iso646.h"),
+        "#pragma once\ninline void shadowed_iso646() {}\n",
+    )
+    .unwrap();
+    let units = build_sys("units");
+    assert_eq!(hits(&units), 0);
+    assert!(
+        units
+            .atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.name == "shadowed_iso646")
+    );
+    for n in ["a", "b"] {
+        fs::write(
+            sys_dir.join(format!("{n}.cc")),
+            format!("// edited\n#include \"wrap.h\"\nint {n}() {{ wrap_call(); return 0; }}\n"),
+        )
+        .unwrap();
+    }
+    let pchs = build_sys("pchs");
+    assert!(
+        pchs.atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.name == "shadowed_iso646")
+    );
+    fs::remove_dir_all(sys_dir).unwrap();
     fs::remove_dir_all(dir).unwrap();
 }

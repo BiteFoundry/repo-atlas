@@ -204,7 +204,13 @@ pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
         };
     }
     if let Some(ts) = &delta.tests {
-        out.tests = (!ts.is_empty()).then(|| ts.clone());
+        let mut next: Vec<Test> = ts.clone();
+        if base.commits.as_ref().is_some_and(|c| !c.is_empty()) {
+            for t in &mut next {
+                t.since = None;
+            }
+        }
+        out.tests = (!next.is_empty()).then_some(next);
         // the snapshot's own list is the base's: left there, it would be read before this one
         out.base.tests = None;
     }
@@ -229,9 +235,17 @@ fn at_tip(base: &Atlas, was: &DeltaBase) -> Option<Atlas> {
     if was.functions != tip.functions.len() || was.edges != tip.edges.len() {
         return None;
     }
-    let Cow::Owned(tip) = tip else {
+    let Cow::Owned(mut tip) = tip else {
         return Some(base.clone());
     };
+    let clear_since = |tests: &mut Option<Vec<Test>>| {
+        for t in tests.iter_mut().flatten() {
+            t.since = None;
+        }
+    };
+    clear_since(&mut tip.tests);
+    let mut tests = base.tests.clone();
+    clear_since(&mut tests);
     Some(Atlas {
         schema: base.schema.clone(),
         repo: base.repo.clone(),
@@ -245,7 +259,7 @@ fn at_tip(base: &Atlas, was: &DeltaBase) -> Option<Atlas> {
         crates: base.crates.clone(),
         base: tip,
         commits: None,
-        tests: base.tests.clone(),
+        tests,
         couplings: base.couplings.clone(),
         policy: base.policy.clone(),
         ui: base.ui.clone(),
@@ -633,6 +647,38 @@ mod tests {
         assert_eq!(sorted(out.clone()), sorted(head));
         let report = atlas_model::validate(&serde_json::to_value(&out).expect("json"));
         assert!(report.ok(), "{report:?}");
+
+        // History s0(abc) -> s1(def, adds test T) -> s2(ghi, keeps T): flattening commits drops s1,
+        // so `since = Some("def")` must be cleared or validate() reports `test_since_unknown`.
+        let mut with_t = with_commit();
+        with_t.base.tests = Some(vec![]);
+        let mut t_s1 = test("t_since", "c");
+        t_s1.since = Some("def".into());
+        with_t.tests = Some(vec![t_s1]);
+        with_t.commits.as_mut().unwrap()[0]
+            .delta
+            .as_mut()
+            .unwrap()
+            .tests =
+            Some(serde_json::from_value(json!({"added": [test("t_since", "c")]})).unwrap());
+        with_t
+            .commits
+            .as_mut()
+            .unwrap()
+            .push(serde_json::from_value(json!({"sha": "ghi", "delta": {}})).unwrap());
+        let mut head_same = with_t.clone();
+        head_same.commits = None;
+        head_same.base.commit.sha = "ghi".into();
+        head_same.base.tests = None;
+        head_same.tests = Some(vec![test("t_since", "c")]);
+        let d_same = compute_delta(&with_t, &head_same, None);
+        assert_eq!(d_same.tests, None);
+        let out_same = applied(&with_t, &d_same);
+        assert_eq!(out_same.tests.as_ref().unwrap()[0].since, None);
+        assert_eq!(out_same.base.tests.as_ref().unwrap()[0].since, None);
+        let report = atlas_model::validate(&serde_json::to_value(&out_same).expect("json"));
+        assert!(report.ok(), "{report:?}");
+
         // the base without the commit is another snapshot
         assert!(matches!(
             apply_delta(&super::tests::base(), &d),

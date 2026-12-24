@@ -688,9 +688,10 @@ fn new_temp_parent() -> io::Result<PathBuf> {
 }
 
 /// Makes `dir`, which only the user can read or enter on Unix. Unless `reuse`, one that is there is
-/// an error. A symlink at `dir` is never reused or re-permissioned.
+/// an error (`AlreadyExists` so callers can retry with the next name). A symlink at `dir` is never
+/// reused or re-permissioned.
 fn private_dir(dir: &Path, reuse: bool) -> io::Result<()> {
-    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink() || !m.is_dir()) {
+    if reuse && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink() || !m.is_dir()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "cache parent is not a private directory",
@@ -2403,6 +2404,20 @@ mod tests {
             let link = base.join("linked-repo-atlas");
             symlink(&target, &link).expect("symlink");
             assert!(private_dir(&link, true).is_err());
+            assert_eq!(
+                private_dir(&link, false)
+                    .expect_err("link collision")
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            let file = base.join("existing-file");
+            std::fs::write(&file, "x").expect("file");
+            assert_eq!(
+                private_dir(&file, false)
+                    .expect_err("file collision")
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
             let target_mode = std::fs::metadata(&target)
                 .expect("meta")
                 .permissions()

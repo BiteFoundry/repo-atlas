@@ -286,37 +286,41 @@ fn is_abs_str(p: &str) -> bool {
         || (p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':')
 }
 
-fn lex_join(base: &str, rel: &str) -> String {
-    let joined = format!(
-        "{}/{}",
-        base.replace('\\', "/").trim_end_matches('/'),
-        rel.replace('\\', "/")
-    );
-    let (prefix, rest) = if let Some(rest) = joined.strip_prefix("//") {
-        ("//", rest)
-    } else if let Some(rest) = joined.strip_prefix('/') {
-        ("/", rest)
-    } else if joined.len() >= 3 && joined.as_bytes()[1] == b':' && joined.as_bytes()[2] == b'/' {
-        (&joined[..3], &joined[3..])
-    } else {
-        ("", joined.as_str())
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for part in rest.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if !parts.is_empty() && *parts.last().unwrap() != ".." {
-                    parts.pop();
-                } else if prefix.is_empty() {
-                    parts.push("..");
-                }
-            }
-            p => parts.push(p),
-        }
-    }
-    format!("{prefix}{}", parts.join("/"))
+/// Resolves relative `rel` against `base` while preserving `..` past symlinks.
+fn resolve_rel(base: &str, rel: &str) -> String {
+    crate::parse::absolute_resolving_links(Path::new(base), rel).replace('\\', "/")
 }
+
+/// Options that take a path either as the next argument or directly attached.
+const PATH_OPTS: [&str; 24] = [
+    "-isystem-after",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "--sysroot",
+    "-resource-dir",
+    "-isysroot",
+    "-ivfsoverlay",
+    "-include-pch",
+    "-include",
+    "-imacros",
+    "-imsvc",
+    "/imsvc",
+    "/external:I",
+    "-I",
+    "/I",
+    "-F",
+    "/FI",
+    "-FI",
+    "-B",
+    "-L",
+    "-o",
+    "-MF",
+    "/Fo",
+];
+
+/// Options that take a path after `=`.
+const EQ_PATH_OPTS: [&str; 2] = ["--sysroot=", "-resource-dir="];
 
 /// The paths of `entries` under `root` moved under `wt_s`, but those under a command's folder that
 /// actually exists in `root`, is not among `tracked`, and is not a folder of the historical `wt_s`
@@ -358,7 +362,7 @@ fn remap_entries(
                 let mapped = if let Some(base) = kept_dir
                     && !is_abs_str(s)
                 {
-                    let resolved = lex_join(base, s);
+                    let resolved = resolve_rel(base, s);
                     let moved = map.apply_str(&resolved);
                     if moved != resolved {
                         moved
@@ -395,7 +399,7 @@ fn remap_entries(
                     let mapped = if let Some(base) = kept_dir
                         && !is_abs_str(s)
                     {
-                        let resolved = lex_join(base, s);
+                        let resolved = resolve_rel(base, s);
                         let moved = map.apply_str(&resolved);
                         if moved != resolved {
                             moved
@@ -406,7 +410,7 @@ fn remap_entries(
                         map_argument(&map, s, kept_dir, idx)
                     };
                     *a = mapped.into();
-                } else if SEPARATE_PATH_OPTS.contains(&s) {
+                } else if PATH_OPTS.contains(&s) {
                     expect_path = true;
                 } else {
                     *a = map_argument(&map, s, kept_dir, idx).into();
@@ -416,61 +420,14 @@ fn remap_entries(
     }
 }
 
-const SEPARATE_PATH_OPTS: [&str; 22] = [
-    "-isystem-after",
-    "-isystem",
-    "-iquote",
-    "-idirafter",
-    "-isysroot",
-    "-ivfsoverlay",
-    "-include-pch",
-    "-include",
-    "-imacros",
-    "-imsvc",
-    "/imsvc",
-    "/external:I",
-    "-I",
-    "/I",
-    "-F",
-    "/FI",
-    "-FI",
-    "-B",
-    "-L",
-    "-o",
-    "-MF",
-    "/Fo",
-];
-
 /// `arg` with the path it is, or has after its option or `=`, mapped: `/repo/a.cc`, `-I/repo/inc`,
 /// `-DDIR="/repo/data"`. When `kept_dir` is set, relative paths that escape the kept build folder
 /// into `root` are resolved against `kept_dir` before mapping.
 fn map_argument(map: &PathMap, arg: &str, kept_dir: Option<&str>, idx: usize) -> String {
-    const JOINED: [&str; 23] = [
-        "-isystem-after",
-        "-isystem",
-        "-iquote",
-        "-idirafter",
-        "-isysroot",
-        "-ivfsoverlay",
-        "-include-pch",
-        "-include",
-        "-imacros",
-        "-imsvc",
-        "/imsvc",
-        "/external:I",
-        "-I",
-        "/I",
-        "-F",
-        "/FI",
-        "-FI",
-        "-B",
-        "-L",
-        "-o",
-        "-MF",
-        "/Fo",
-        "@",
-    ];
-    let joined = (JOINED.iter()).filter_map(|o| arg.starts_with(o).then_some(o.len()));
+    let joined = PATH_OPTS
+        .iter()
+        .chain(std::iter::once(&"@"))
+        .filter_map(|o| arg.starts_with(o).then_some(o.len()));
     let value = ["=", "=\""].map(|eq| arg.find(eq).map(|at| at + eq.len()));
     for at in std::iter::once(0)
         .chain(joined.clone())
@@ -488,10 +445,14 @@ fn map_argument(map: &PathMap, arg: &str, kept_dir: Option<&str>, idx: usize) ->
         }
     }
     if let Some(base) = kept_dir {
-        for at in joined {
+        let rel_prefixes = EQ_PATH_OPTS
+            .iter()
+            .filter_map(|o| arg.starts_with(o).then_some(o.len()))
+            .chain(joined);
+        for at in rel_prefixes {
             let (option, path) = arg.split_at(at);
             if !path.is_empty() && !is_abs_str(path) {
-                let resolved = lex_join(base, path);
+                let resolved = resolve_rel(base, path);
                 let mapped = map.apply_str(&resolved);
                 if mapped != resolved {
                     return format!("{option}{mapped}");
@@ -499,7 +460,7 @@ fn map_argument(map: &PathMap, arg: &str, kept_dir: Option<&str>, idx: usize) ->
             }
         }
         if idx > 0 && !arg.starts_with('-') && !is_abs_str(arg) {
-            let resolved = lex_join(base, arg);
+            let resolved = resolve_rel(base, arg);
             let mapped = map.apply_str(&resolved);
             if mapped != resolved {
                 return mapped;
@@ -902,6 +863,8 @@ mod tests {
                     "-I../include",
                     "-I",
                     "../inc2",
+                    "--sysroot=../sdk",
+                    "-resource-dir=../res",
                     "-c",
                     "../src/a.c",
                 ]
@@ -926,12 +889,28 @@ mod tests {
                 format!("-I{wt_s}/include"),
                 "-I",
                 format!("{wt_s}/inc2"),
+                format!("--sysroot={wt_s}/sdk"),
+                format!("-resource-dir={wt_s}/res"),
                 "-c",
                 format!("{wt_s}/src/a.c"),
             ])
         );
         assert_eq!(entries[1]["directory"], format!("{wt_s}/legacy"));
         assert_eq!(entries[1]["file"], format!("{wt_s}/legacy/old.c"));
+        #[cfg(unix)]
+        {
+            // A `..` past a symlink (`../link/../include`) must not be collapsed into `wt`.
+            let sdk = base.join("sdk/sub");
+            std::fs::create_dir_all(&sdk).expect("sdk");
+            std::os::unix::fs::symlink(&sdk, root.join("link")).expect("symlink");
+            let mut linked = vec![serde_json::json!({
+                "directory": format!("{root_s}/build"),
+                "file": format!("{root_s}/src/a.c"),
+                "arguments": ["cc", "-I../link/../include", "-c", "../src/a.c"]
+            })];
+            remap_entries(&mut linked, &root_s, &wt_s, &tracked);
+            assert_eq!(linked[0]["arguments"][1], "-I../link/../include");
+        }
         std::fs::remove_dir_all(&base).expect("rm");
 
         // Unrelated sibling prefix and repo root itself still behave properly.
