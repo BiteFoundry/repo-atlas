@@ -226,6 +226,44 @@ fn defines_or_undefs(args: &[String], name: &str) -> bool {
     false
 }
 
+/// Stray positional non-flag arguments in `unit` after skipping the compiler, known option
+/// operands (`TAKES_VALUE`, `DIR_OPTS`, `PATH_OPTS`, `output_option`), noise flags, and
+/// `unit.file` itself — used by `cdb audit` to flag extra objects/archives/split args accurately.
+#[allow(dead_code)]
+pub(crate) fn extra_positionals_for_audit(unit: &Unit) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = unit.args.iter().skip(1).peekable();
+    let same_file = |a: &str| {
+        let p = Path::new(a);
+        let p = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            unit.dir.join(p)
+        };
+        p == unit.file
+            || crate::paths::normalize_path(&p, false)
+                == crate::paths::normalize_path(&unit.file, false)
+    };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-c" | "--" => {}
+            f if TAKES_VALUE.contains(&f) || DIR_OPTS.contains(&f) || PATH_OPTS.contains(&f) => {
+                let _ = it.next();
+            }
+            f if NOISE.contains(&f) || f.starts_with("-fdiagnostics-color=") => {}
+            _ if !a.starts_with('-') && same_file(a) => {}
+            f => match crate::compdb::output_option(f) {
+                Output::No(_) if !a.starts_with('-') => out.push(a.clone()),
+                Output::No(_) | Output::Alone => {}
+                Output::WithNext => {
+                    let _ = it.next();
+                }
+            },
+        }
+    }
+    out
+}
+
 fn frontend_args(unit: &Unit) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = unit.args.iter().skip(1).peekable();

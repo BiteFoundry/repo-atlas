@@ -58,7 +58,7 @@ pub use sidecar::{
 pub use smells::{SmellItem, SmellKind, SmellOptions, SmellSeverity, SmellsResult, smells};
 pub use statechart::{ChartReport, OffPath, chart_report};
 pub use tests_for::{
-    StaticTestReach, TestMatch, TestsForResult, functions_reached_by_any_test,
+    StaticTestReach, TestMatch, TestsForResult, ZeroTestsReason, functions_reached_by_any_test,
     static_test_count_for, static_test_counts_batch, tests_for,
 };
 pub use view::{Kin, NowhereReach, Reached, Unreached, View};

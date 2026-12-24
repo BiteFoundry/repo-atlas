@@ -306,6 +306,10 @@ pub struct WorkloadBench {
     pub before_time: f64,
     pub after_time: f64,
     pub speedup_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_speedup_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_speedup_pct: Option<f64>,
     pub p_time: f64,
     pub before_wall: f64,
     pub after_wall: f64,
@@ -313,6 +317,10 @@ pub struct WorkloadBench {
     pub before_rss: Option<f64>,
     pub after_rss: Option<f64>,
     pub rss_reduction_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rss_reduction_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rss_reduction_pct: Option<f64>,
     pub p_rss: Option<f64>,
 }
 
@@ -614,6 +622,8 @@ pub fn summarize_workload_strict(
         before_time,
         after_time,
         speedup_pct,
+        min_speedup_pct: None,
+        max_speedup_pct: None,
         p_time: paired_p(time),
         before_wall,
         after_wall,
@@ -621,6 +631,8 @@ pub fn summarize_workload_strict(
         before_rss,
         after_rss,
         rss_reduction_pct,
+        min_rss_reduction_pct: None,
+        max_rss_reduction_pct: None,
         p_rss,
     })
 }
@@ -685,6 +697,9 @@ pub struct MeasuredWorkloads {
     pub holdout: Vec<WorkloadBench>,
     /// A failure names training workloads only, or is a fixed holdout code.
     pub verdict: Result<(), String>,
+    /// True only when train failed its gate while holdout independently passed and train is non-empty.
+    #[allow(dead_code)]
+    pub carry_over_eligible: bool,
 }
 
 impl MeasuredWorkloads {
@@ -695,15 +710,17 @@ impl MeasuredWorkloads {
         train: Vec<WorkloadBench>,
         holdout: Vec<WorkloadBench>,
     ) -> Self {
-        let verdict =
-            pareto_verdict_per_workload(objective, own, thresholds, &train).and_then(|()| {
-                check_regressions_per_workload(objective, own, thresholds, &holdout)
-                    .map_err(|_| crate::ledger::HOLDOUT_REGRESSION.into())
-            });
+        let train_verdict = pareto_verdict_per_workload(objective, own, thresholds, &train);
+        let holdout_verdict = check_regressions_per_workload(objective, own, thresholds, &holdout)
+            .map_err(|_| crate::ledger::HOLDOUT_REGRESSION.into());
+        let carry_over_eligible =
+            train_verdict.is_err() && holdout_verdict.is_ok() && !train.is_empty();
+        let verdict = train_verdict.and(holdout_verdict);
         Self {
             train,
             holdout,
             verdict,
+            carry_over_eligible,
         }
     }
 }

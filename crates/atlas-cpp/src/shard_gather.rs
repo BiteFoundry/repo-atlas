@@ -96,20 +96,34 @@ pub(crate) fn context_hash(
 
 /// Gathers units `lo..hi` of `units`, the build's, into `gather` (an empty one of all the units):
 /// the run, its units' stamps and what the parse tells. The PCHs are planned over all the units.
+#[allow(dead_code)]
 pub(crate) fn gather_slice(
+    session: &mut Session,
+    scope: &Scope,
+    units_and_skip: (&[Unit], &[bool]),
+    exec: (usize, Option<&crate::WorkerCommand>, Option<u64>),
+    range: (usize, usize),
+    gather: Gather,
+) -> anyhow::Result<(Gather, Vec<UnitStamp>, ParseRun)> {
+    gather_slice_with_progress(session, scope, units_and_skip, exec, range, gather, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_slice_with_progress(
     session: &mut Session,
     scope: &Scope,
     (units, skip_ir): (&[Unit], &[bool]),
     (jobs, worker, max_rss): (usize, Option<&crate::WorkerCommand>, Option<u64>),
     (lo, hi): (usize, usize),
     gather: Gather,
+    progress: Option<&crate::progress::ProgressSink>,
 ) -> anyhow::Result<(Gather, Vec<UnitStamp>, ParseRun)> {
     let to_plan: Vec<usize> = (lo..hi).collect();
     let coverage = session.collect_coverage;
     let parse = |take: cache::Done<'_, GatheredTu>| {
         let mut order = cache::InOrder::new(take);
         order.collect_coverage = coverage;
-        cache::parse_cached_with_plan(
+        cache::parse_cached_with_plan_with_progress(
             Some(&mut *session),
             scope,
             &units[lo..hi],
@@ -122,6 +136,7 @@ pub(crate) fn gather_slice(
             }),
             max_rss,
             Out::InOrder(&mut order),
+            progress,
         )
     };
     let (gathered, run, _) = gather::one_run(gather.starting_at(lo), parse)?;

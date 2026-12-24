@@ -32,9 +32,11 @@ mod memory;
 pub mod p4;
 pub mod patch;
 pub mod prepare;
+mod progress;
 mod ratchet;
 mod report;
 pub mod sandbox;
+mod status;
 pub mod test_runner;
 mod triage;
 pub mod workspace;
@@ -224,6 +226,9 @@ pub struct Queue {
     /// 프로파일 사이드카 (repo-atlas ingest가 만든 repo-atlas-metrics/1 JSON)
     #[arg(long)]
     pub metrics: Option<PathBuf>,
+    /// 테스트 커버리지 사이드카 (repo-atlas ingest-coverage가 만든 repo-atlas-coverage/1 JSON)
+    #[arg(long)]
+    pub coverage: Option<PathBuf>,
     /// 후보 수
     #[arg(long, default_value_t = 10)]
     pub limit: usize,

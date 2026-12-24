@@ -1,5 +1,6 @@
 //! Version 2 RSI. Candidates work on copies. Only the host can advance current.json.
 pub(crate) mod adopt;
+pub(crate) mod retry;
 pub(crate) mod stage_run;
 use crate::{
     MemoryFile, PlanFormat, RunArgs, agent,

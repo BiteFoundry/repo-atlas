@@ -61,6 +61,8 @@ pub struct Target {
     pub seed_depth: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include_prefix: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<PathBuf>,
 }
 
 impl Default for Target {
@@ -78,6 +80,7 @@ impl Default for Target {
             seed_direction: None,
             seed_depth: None,
             include_prefix: Vec::new(),
+            coverage: None,
         }
     }
 }
@@ -913,6 +916,8 @@ pub struct Rsi {
     pub seed_depth: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include_prefix: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<PathBuf>,
 }
 impl Rsi {
     fn override_scope(&mut self, m: &ArgMatches) {
@@ -940,6 +945,7 @@ impl Default for Rsi {
             seed_direction: None,
             seed_depth: None,
             include_prefix: Vec::new(),
+            coverage: None,
         }
     }
 }

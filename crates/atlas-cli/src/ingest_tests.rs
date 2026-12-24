@@ -225,6 +225,7 @@ fn pm(
 ) -> ProfileMetric {
     ProfileMetric {
         self_pct,
+        external_self_pct: None,
         total_pct,
         samples,
         ambiguous,
@@ -259,6 +260,7 @@ fn test_entry(
         name: name.map(Into::into),
         kind: kind.map(Into::into),
         symbol_indices: indices.to_vec(),
+        mapped_files: Vec::new(),
     }
 }
 

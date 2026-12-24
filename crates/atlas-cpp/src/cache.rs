@@ -1789,8 +1789,26 @@ pub(crate) fn parse_cached_with_plan(
     max_rss: Option<u64>,
     out: crate::worker::Out,
 ) -> anyhow::Result<ParseRun> {
+    parse_cached_with_plan_with_progress(
+        session, scope, units, skip_ir, jobs, worker, plan, max_rss, out, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_cached_with_plan_with_progress(
+    session: Option<&mut Session>,
+    scope: &Scope,
+    units: &[Unit],
+    skip_ir: &[bool],
+    jobs: usize,
+    worker: Option<&crate::WorkerCommand>,
+    plan: Option<PchPlan>,
+    max_rss: Option<u64>,
+    out: crate::worker::Out,
+    progress_sink: Option<&crate::progress::ProgressSink>,
+) -> anyhow::Result<ParseRun> {
     use crate::worker::run;
-    let mut progress = progress(units.len());
+    let mut progress = crate::progress::parse_ticker(units.len(), progress_sink);
     let Some(session) = session else {
         let ran = run(
             scope,
@@ -1803,6 +1821,7 @@ pub(crate) fn parse_cached_with_plan(
             max_rss,
             out,
             &mut progress,
+            progress_sink,
         )?;
         return Ok(parse_run(ran, plan));
     };
@@ -1853,6 +1872,7 @@ pub(crate) fn parse_cached_with_plan(
         max_rss,
         out,
         &mut progress,
+        progress_sink,
     )?;
     session.drop_bufs();
     let stats = &mut session.stats;

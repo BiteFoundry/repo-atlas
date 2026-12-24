@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod cache_ops;
 pub mod cdb;
 pub mod cli;
 pub mod compdb;
@@ -32,6 +33,7 @@ pub mod parse;
 pub mod paths;
 mod pch;
 pub mod poly;
+pub mod progress;
 pub mod py_bridge;
 mod refs;
 mod sfinae;
@@ -347,6 +349,8 @@ pub struct Extra<'a> {
     pub shard_gather_out: Option<PathBuf>,
     /// Merge pre-gathered `SG01` shard files or directories (`--merge-shards`).
     pub merge_shards: Vec<PathBuf>,
+    /// Live JSONL progress event sink (`--progress-jsonl`).
+    pub progress: Option<&'a progress::ProgressSink>,
 }
 
 /// Per-TU measured timing collected during parse/cache execution (global TU index side-channel).
@@ -385,6 +389,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
             (dir, extra.reclaim_claims),
             cache,
             extra.diagnostics_out,
+            extra.progress,
             timings,
         );
     }
@@ -397,11 +402,12 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
             (k, n, extra.shard_by),
             cache,
             extra.diagnostics_out,
+            extra.progress,
             timings,
         );
     }
     if let (true, Some(cache)) = (extra.pch_warm, extra.cache) {
-        return inputs.pch_warm(o, cache, timings);
+        return inputs.pch_warm(o, cache, extra.progress, timings);
     }
     inputs.finish(o, extra, t, timings)
 }
