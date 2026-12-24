@@ -316,6 +316,7 @@ pub fn protected_paths(execution: &Execution, ctx: &ProtectedContext) -> Vec<Pro
     ];
     paths.extend(ctx.prepared_dir.clone().map(|p| ("prepared", p)));
     paths.extend(ctx.extra_private.clone().map(|p| ("private", p)));
+    paths.extend(ctx.memory_file.clone().map(|p| ("memory_file", p)));
     for key in ["HOME", "P4TICKETS"] {
         let configured = execution.env.get(key).map(OsString::from);
         for path in env::var_os(key).into_iter().chain(configured) {
@@ -1750,8 +1751,10 @@ mod tests {
             prepared_dir: Some(at("prepared")),
             runs_dir: at("state/runs"),
             extra_private: Some(at("state/runs/1/private")),
-            memory_file: None,
+            memory_file: Some(at("lessons/rsi-memory.jsonl")),
         };
+        fs::create_dir_all(at("lessons/other"))?;
+        fs::write(at("lessons/rsi-memory.jsonl"), "")?;
         // The host's own HOME also holds the temporary folder on Windows.
         let mut protected = protected_paths(&exec, &ctx);
         protected.retain(|p| p.raw.starts_with(&f.0));
@@ -1765,6 +1768,13 @@ mod tests {
             ("state", Some("runs"), Some("runs")),
             ("state/runs/1/private", Some("private"), Some("private")),
             ("tickets", Some("P4TICKETS"), Some("P4TICKETS")),
+            (
+                "lessons/rsi-memory.jsonl",
+                Some("memory_file"),
+                Some("memory_file"),
+            ),
+            ("lessons", Some("memory_file"), Some("memory_file")),
+            ("lessons/other", None, None),
         ] {
             for (allow_home, want) in [(false, global), (true, stage)] {
                 let result = validate_ro(&Stage::Agent, &[at(path)], &protected, allow_home);

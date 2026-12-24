@@ -46,11 +46,6 @@ pub fn thresholds(
     objective: Objective,
     g: &crate::config::Gate,
 ) -> (MeasureObjective, ParetoThresholds) {
-    let objective = match objective {
-        Objective::Runtime => MeasureObjective::Runtime,
-        Objective::Memory => MeasureObjective::Memory,
-        Objective::Pareto => MeasureObjective::Pareto,
-    };
     (
         objective,
         ParetoThresholds {
@@ -1121,6 +1116,15 @@ impl Gate<'_> {
             .join(format!("repo-atlas{}", env::consts::EXE_SUFFIX))
     }
 
+    /// Whether `ingest-profile` of a frozen binary takes several roots. It has since v0.8.0,
+    /// with `--root-if-stacks`.
+    #[allow(dead_code, reason = "Wave 2 checks it before a run")]
+    pub(crate) fn control_bin_supports_multi_root(control_bin: &Path) -> anyhow::Result<bool> {
+        run(Command::new(control_bin).args(["ingest-profile", "--help"]))
+            .map(|help| help.contains("--root-if-stacks"))
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn freeze_control_bin(state: &Path, control_bin: Option<&Path>) -> Result<PathBuf, String> {
         let dest = Self::control_bin_exe(state);
         let dir = state.join("control-bin");
@@ -1342,9 +1346,7 @@ impl Gate<'_> {
         before_bin: &Path,
         after_bin: &Path,
     ) -> Result<(Vec<WorkloadBench>, Result<(), String>), String> {
-        if cfg!(windows) && cfg.target.objective != Objective::Runtime {
-            return Err("peak RSS requires Linux/macOS or WSL2".into());
-        }
+        measure::check_rss_platform(cfg!(windows), cfg.target.objective, &cfg.workloads)?;
         self.verify_rsi_stage2a_oracle(cfg, corpus, after_bin)?;
         self.verify_rsi_stage2b_bench(cfg, corpus, before_bin, after_bin)
     }
@@ -1389,7 +1391,8 @@ impl Gate<'_> {
     ) -> Result<(Vec<WorkloadBench>, Result<(), String>), String> {
         let benches = self.bench_group(cfg, corpus, before_bin, after_bin, false)?;
         let (objective, thresholds) = bench_limits(cfg);
-        let verdict = measure::pareto_verdict(objective, &thresholds, &benches);
+        let own = config::workload_objectives(&cfg.workloads);
+        let verdict = measure::pareto_verdict_per_workload(objective, &own, &thresholds, &benches);
         Ok((benches, verdict))
     }
 
@@ -1495,9 +1498,15 @@ impl Gate<'_> {
         let (workloads, train) =
             self.verify_rsi_stage2b_bench(cfg, corpus, before_bin, after_bin)?;
         let (objective, thresholds) = bench_limits(cfg);
+        let own = config::workload_objectives(&cfg.workloads);
         let verdict = match train {
             Ok(()) => Stage2Verdict::Pass,
-            Err(_) => measure::classify_train_verdict(objective, &thresholds, &workloads),
+            Err(_) => measure::classify_train_verdict_per_workload(
+                objective,
+                &own,
+                &thresholds,
+                &workloads,
+            ),
         };
         let mut result = Stage2Bench {
             workloads,
@@ -1510,7 +1519,13 @@ impl Gate<'_> {
                 Err(_) => result.verdict = Stage2Verdict::Holdout,
                 Ok(holdouts) => {
                     if !matches!(result.verdict, Stage2Verdict::TrainRegression(_))
-                        && measure::check_regressions(objective, &thresholds, &holdouts).is_err()
+                        && measure::check_regressions_per_workload(
+                            objective,
+                            &own,
+                            &thresholds,
+                            &holdouts,
+                        )
+                        .is_err()
                     {
                         result.verdict = Stage2Verdict::Holdout;
                     }
@@ -1603,7 +1618,7 @@ impl Gate<'_> {
             {
                 ingest.arg("--strip-prefix").arg(source.trim());
             }
-            if let Some(root) = &p.root {
+            for root in p.effective_roots() {
                 ingest.arg("--root").arg(root);
             }
             if merge {
@@ -1691,6 +1706,24 @@ mod tests {
             .arg(&bin))
         .unwrap();
         bin
+    }
+
+    #[test]
+    fn multi_root_support_is_read_from_the_help() {
+        let dir = temp("multi-root-probe");
+        let probe = |help: &str| {
+            let source = format!(
+                r#"fn main() {{
+                    assert!(std::env::args().skip(1).eq(["ingest-profile", "--help"]));
+                    println!("{help}");
+                }}"#
+            );
+            Gate::control_bin_supports_multi_root(&mock_tool(&dir, "control", &source)).unwrap()
+        };
+        assert!(!probe("--root <ID>"));
+        assert!(probe("--root <ID> --root-if-stacks <ID>"));
+        assert!(Gate::control_bin_supports_multi_root(&dir.join("absent")).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1995,6 +2028,8 @@ mod tests {
             holdout: true,
             oracle: Oracle::FileEqual,
             cmd: cfg.workloads[1].cmd.clone(),
+            weight: 1.0,
+            objective: None,
         };
         assert!(
             matches!(verify(&cfg).unwrap().verdict, Stage2Verdict::Oracle(r) if r.contains("file.out"))
@@ -2073,6 +2108,10 @@ mod tests {
         cfg.target.objective = Objective::Pareto;
         let missing_rss = gate.verify_rsi_final(&cfg, &dir, &before, &after).unwrap();
         assert_eq!(missing_rss.verdict, Stage2Verdict::Holdout);
+        // The holdout has no RSS, which its own objective does not need.
+        cfg.workloads[0].objective = Some(Objective::Runtime);
+        let own = gate.verify_rsi_final(&cfg, &dir, &before, &after).unwrap();
+        assert_eq!(own.verdict, Stage2Verdict::Pass);
         assert_eq!(missing_rss.holdouts[0].rss_reduction_pct, None);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2283,8 +2322,8 @@ mod tests {
                 assert_eq!(std::path::Path::new(&a[i+1]), std::env::current_dir().unwrap());
                 assert_eq!(a[i+2..i+4], ["--strip-prefix", "gone-arm"]);
                 i += 4;
-                if std::path::Path::new("root").exists() {
-                    assert_eq!(a[i..i+2], ["--root", "handler"]);
+                for root in std::fs::read_to_string("root").unwrap_or_default().lines() {
+                    assert_eq!(a[i..i+2], ["--root", root]);
                     i += 2;
                 }
                 let out = a.last().unwrap();
@@ -2387,8 +2426,8 @@ mod tests {
         mapped("cpushared", "memshared");
 
         // Each channel must map a function by itself. An empty CPU channel stops before mem_cmd.
-        fs::write(dir.join("root"), "").unwrap();
-        cfg.profile.root = Some("handler".into());
+        fs::write(dir.join("root"), "handler\nother\n").unwrap();
+        cfg.profile.roots = vec!["handler".into(), "other".into()];
         cfg.profile.mem_cmd = vec![r#"echo ran > mem-ran && echo mem unmapped> "{out}""#.into()];
         assert!(!dir.join("mem-ran").exists());
         for (cpu, channel) in [("cpu unmapped", "cpu"), ("cpu", "mem")] {

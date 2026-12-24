@@ -35,6 +35,13 @@ fn workloads(row: &Value) -> impl Iterator<Item = &Value> {
     row["workloads"].as_array().into_iter().flatten()
 }
 
+/// The measurements of a row with their roles, training first.
+fn by_role(row: &Value) -> impl Iterator<Item = (&'static str, &Value)> {
+    let holdouts = row["holdouts"].as_array().into_iter().flatten();
+    let train = workloads(row).map(|w| ("train", w));
+    train.chain(holdouts.map(|w| ("holdout", w)))
+}
+
 fn workload_table<'a>(
     out: &mut String,
     rows: impl Iterator<Item = &'a Value>,
@@ -47,13 +54,7 @@ fn workload_table<'a>(
         |---:|{divider}---|---|---|---|---:|---:|---:|---:|---:|"
     )?;
     for row in rows {
-        let train = workloads(row).map(|w| ("train", w));
-        let holdouts = row["holdouts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|w| ("holdout", w));
-        for (role, w) in train.chain(holdouts) {
+        for (role, w) in by_role(row) {
             let pct = |k: &str| w[k].as_f64().map_or("-".into(), |p| format!("{p:+.2}%"));
             let prob = |k: &str| w[k].as_f64().map_or("-".into(), |p| p.to_string());
             let mut metric = w["timeMetric"].as_str().unwrap_or("-").to_owned();
@@ -326,10 +327,11 @@ pub fn markdown(data: &Value) -> String {
         } else if row["workloads"].is_array() {
             md.push_str("\n## Cumulative measurements\n");
         }
-        for w in workloads(row) {
+        for (role, w) in by_role(row) {
+            let role = if role == "holdout" { " (holdout)" } else { "" };
             let _ = writeln!(
                 md,
-                "  - {} · {}% speedup ({}, p = {})",
+                "  - {}{role} · {}% speedup ({}, p = {})",
                 text(&w["name"]),
                 w["speedupPct"],
                 text(&w["timeMetric"]),
