@@ -69,6 +69,7 @@ struct Pass {
 struct Log {
     /// the groups of units of one command: all, those with an active unit, those of one unit
     groups: [usize; 3],
+    active_group_ids: BTreeSet<String>,
     passes: Vec<Pass>,
     invalid: BTreeMap<&'static str, usize>,
 }
@@ -100,6 +101,11 @@ impl GroupPch<'_> {
     pub(crate) fn loaded_pp_mode(&self, i: usize) -> LoadedPpMode {
         parse_opts(self.pch(i), false).loaded_pp
     }
+    /// Identifiers of command groups that had at least one active unit in this parse batch.
+    pub(crate) fn active_groups(&self) -> BTreeSet<String> {
+        self.log.lock().unwrap().active_group_ids.clone()
+    }
+
     /// What the PCHs did for the `parsed` units of a parse that has ended; for none
     /// (`--pch-warm`), what they are there for.
     pub(crate) fn stats(&self, parsed: Option<usize>) -> PchStats {
@@ -813,11 +819,24 @@ pub(crate) fn build_with<'a>(
         }
     }
     let any_active = |of: &[usize]| of.iter().any(|&i| is_active(opts.active, i));
-    result.log.get_mut().unwrap().groups = [
+    let log_init = result.log.get_mut().unwrap();
+    log_init.groups = [
         groups.len(),
         groups.values().filter(|g| any_active(g)).count(),
         groups.values().filter(|g| g.len() == 1).count(),
     ];
+    for ((c_mode, cwd, args), indices) in &groups {
+        if any_active(indices) {
+            let mode = if *c_mode { "c" } else { "cxx" };
+            let cwd_s = cwd.map(|p| p.to_string_lossy()).unwrap_or_default();
+            let id = crate::records::hex16(
+                [mode, cwd_s.as_ref()]
+                    .into_iter()
+                    .chain(args.iter().map(String::as_str)),
+            );
+            log_init.active_group_ids.insert(id);
+        }
+    }
     let mut groups: Vec<_> = groups
         .into_iter()
         // the store may hold a PCH for a unit alone

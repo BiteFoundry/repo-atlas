@@ -854,6 +854,7 @@ pub(crate) struct ParseRun {
     pub hit_variants: Vec<Option<[u8; 32]>>,
     pub stored_variants: Vec<Option<[u8; 32]>>,
     pub pch_stats: Option<crate::PchStats>,
+    pub pch_active_groups: std::collections::BTreeSet<String>,
 }
 
 impl Session<'_> {
@@ -1043,7 +1044,10 @@ impl Session<'_> {
             let meta = &entry.metas[i];
             let places = meta.has_placeholders.then_some(&self.places);
             let raw = RawTu::new(bytes, places, meta.head.bad());
-            raw.decode().ok()?;
+            let tu = raw.decode().ok()?;
+            if !crate::shard_gather::check_tu_owners(&tu) {
+                return None;
+            }
             Some(meta.id)
         })
     }
@@ -1789,6 +1793,7 @@ fn parse_run(ran: crate::worker::Ran, plan: Option<PchPlan>) -> ParseRun {
         hit_variants: placed(ran.hit_ids, plan),
         stored_variants: placed(ran.stored_ids, plan),
         pch_stats: ran.pch,
+        pch_active_groups: ran.pch_active_groups,
     }
 }
 

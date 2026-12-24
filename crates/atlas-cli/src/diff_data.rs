@@ -115,7 +115,11 @@ pub(crate) fn run(
     };
     let (base, head) = match delta {
         Some(delta) => {
-            let base = ManuallyDrop::new(read_graph_records(base)?);
+            let base = if atlas_model::binary::is_abin(base) {
+                ManuallyDrop::new(crate::read_checked(base)?)
+            } else {
+                ManuallyDrop::new(read_graph_records(base)?)
+            };
             let head = ManuallyDrop::new(apply(&base, delta)?);
             (CallGraph::of(&base), CallGraph::of(&head))
         }

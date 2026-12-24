@@ -102,6 +102,47 @@ pub fn content_hash(file: &mut File) -> io::Result<([u8; 32], u64)> {
     Ok((hash.finalize().into(), len))
 }
 
+/// Wraps a writer and computes the SHA-256 digest and byte length of everything written through it.
+pub struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    len: u64,
+}
+
+impl<W> HashingWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            len: 0,
+        }
+    }
+
+    pub fn into_source(self, tool_version: &str) -> (W, Source) {
+        (
+            self.inner,
+            Source {
+                sha256: self.hasher.finalize().into(),
+                len: self.len,
+                tool_version: tool_version.into(),
+            },
+        )
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[derive(Serialize)]
 struct GraphRef<'a> {
     base: &'a Base,

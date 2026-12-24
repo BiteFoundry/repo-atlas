@@ -62,7 +62,8 @@ pub(crate) fn read_graph_records(path: &Path) -> anyhow::Result<Atlas> {
 
 /// The graph in `path`. A file is decoded while it is read, so its text is never in memory as a
 /// whole. What that refuses, and a pipe, which can be read only once, is read as text first. An
-/// `ABIN` file is checked as any other file of records is.
+/// `ABIN` file is checked as any other file of records is, and a regular JSON file reuses its
+/// validated `ABIN` cache when present and matching.
 pub(crate) fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
     let len = file_len(path);
     if len.is_some() && binary::is_abin(path) {
@@ -72,9 +73,17 @@ pub(crate) fn read_graph(path: &Path) -> anyhow::Result<CallGraph> {
     }
     if let Some(len) = len
         && let Ok(mut file) = std::fs::File::open(path)
-        && let Some(graph) = CallGraph::read(&mut file, len)
     {
-        return Ok(graph);
+        if let Some(kept) = binary::cache_path(path)
+            && kept.is_file()
+            && let Ok(source) = Source::of(&mut file, env!("CARGO_PKG_VERSION"))
+            && let Some(atlas) = binary::read_cached(&kept, &source, ReadSections::GRAPH)
+        {
+            return Ok(CallGraph::of(&atlas));
+        }
+        if let Some(graph) = CallGraph::read(&mut file, len) {
+            return Ok(graph);
+        }
     }
     Ok(CallGraph::of(&read_graph_records(path)?))
 }
@@ -366,9 +375,13 @@ pub(crate) fn load_validated_result(
     let mut file = File::open(path).with_context(unread)?;
     if regular {
         let source = |file: &mut File| Source::of(file, env!("CARGO_PKG_VERSION"));
-        let cache = match binary::cache_path(path).filter(|_| use_bin_cache) {
-            Some(kept) => Some((kept, source(&mut file).with_context(unread)?)),
-            None => None,
+        let cache = if use_bin_cache {
+            match binary::cache_path(path) {
+                Some(kept) => Some((kept, source(&mut file).with_context(unread)?)),
+                None => None,
+            }
+        } else {
+            None
         };
         if let Some((kept, made_from)) = &cache
             && let Some(atlas) = binary::read_cached(kept, made_from, sections)
@@ -425,19 +438,23 @@ pub(super) fn read_checked_with_cache(path: &Path, use_bin_cache: bool) -> Resul
     })
 }
 
-/// Publishes the validated `atlas` written to `out` into the user's `ABIN` cache (`--bin-cache`).
+/// Publishes the validated `atlas` written to `out` into the user's `ABIN` cache (`--bin-cache`),
+/// only if `out` still matches the `expected` source digest produced while staging `atlas`.
 /// Best-effort: failure to populate the cache never fails the build.
-pub(super) fn publish_bin_cache(out: &Path, atlas: &mut Atlas) {
+pub(super) fn publish_bin_cache(out: &Path, atlas: &mut Atlas, expected: &Source) {
     let Some(kept) = binary::cache_path(out) else {
         return;
     };
     let Ok(mut file) = File::open(out) else {
         return;
     };
-    let Ok(source) = Source::of(&mut file, env!("CARGO_PKG_VERSION")) else {
+    let Ok(actual) = Source::of(&mut file, &expected.tool_version) else {
         return;
     };
-    let _ = binary::publish(&kept, atlas, &source);
+    if actual != *expected {
+        return;
+    }
+    let _ = binary::publish(&kept, atlas, expected);
 }
 
 /// [`read_checked`] for a command that needs only `sections`.
@@ -523,8 +540,16 @@ pub(super) fn write_json_value<T: serde::Serialize + ?Sized>(
 }
 
 impl StagedSet {
-    pub(super) fn atlas(&mut self, out: &Path, atlas: &Atlas) -> anyhow::Result<()> {
-        self.write(out, |w| write_json_value(w, atlas).map(|_| ()))
+    pub(super) fn atlas(&mut self, out: &Path, atlas: &Atlas) -> anyhow::Result<Source> {
+        let mut source = None;
+        self.write(out, |w| {
+            let mut hw = binary::HashingWriter::new(w);
+            write_json_value(&mut hw, atlas)?;
+            let (_, s) = hw.into_source(env!("CARGO_PKG_VERSION"));
+            source = Some(s);
+            Ok(())
+        })?;
+        Ok(source.expect("written above"))
     }
 
     pub(super) fn finish(
@@ -554,9 +579,11 @@ pub(super) fn chart_onto(
     dir: &Path,
     out: Option<&Path>,
     report: Option<&Path>,
+    use_bin_cache: bool,
+    bin_cache: bool,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
-    let mut atlas = read_checked(data)?;
+    let mut atlas = read_checked_with_cache(data, use_bin_cache)?;
     chart::attach(&mut atlas, dir)?;
     let chart_report = chart::report(&atlas)?.context("상태 차트")?;
     let mut text = pretty_bytes(&atlas).context("데이터 직렬화")?;
@@ -564,7 +591,14 @@ pub(super) fn chart_onto(
     let checked = validate_atlas(&atlas);
     let out = out.unwrap_or(data);
     let mut staged = StagedSet::default();
-    staged.bytes(out, &text)?;
+    let mut written_source = None;
+    staged.write(out, |w| {
+        let mut hw = binary::HashingWriter::new(w);
+        hw.write_all(&text)?;
+        let (_, s) = hw.into_source(env!("CARGO_PKG_VERSION"));
+        written_source = Some(s);
+        Ok(())
+    })?;
     if let Some(path) = report {
         let r = serde_json::to_string_pretty(&serde_json::json!({ "statechart": chart_report }))
             .context("보고서 직렬화")?;
@@ -572,7 +606,11 @@ pub(super) fn chart_onto(
     }
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let s = format!("{}\n{}", shown.display(), chart::text(&chart_report));
-    staged.finish(&checked, s, stdout)
+    staged.finish(&checked, s, stdout)?;
+    if bin_cache && let Some(src) = &written_source {
+        publish_bin_cache(out, &mut atlas, src);
+    }
+    Ok(())
 }
 
 /// Writes the summary JSON an `ingest-*` command returns.

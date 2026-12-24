@@ -73,9 +73,14 @@ fn claims(dir: &Path) -> PathBuf {
 }
 
 /// Clears what stopped builds left (`--reclaim-claims`): their claims, and the lock of a plan none
-/// of them published. For when no build works on the queue.
-pub(crate) fn reclaim(dir: &Path) -> anyhow::Result<()> {
-    if !dir.join("plan.json").exists() {
+/// of them published. When a plan is already published, validates its fingerprint and unit-order
+/// permutation against `expected_plan` BEFORE removing any claim. For when no build works on the
+/// queue.
+pub(crate) fn reclaim(dir: &Path, expected_plan: &Plan) -> anyhow::Result<()> {
+    let published = dir.join("plan.json");
+    if published.exists() {
+        read_plan(&published, expected_plan)?;
+    } else {
         for name in ["plan.lock", "plan.tmp"] {
             let path = dir.join(name);
             if path.exists() {
@@ -161,7 +166,37 @@ fn read_plan(published: &Path, own: &Plan) -> anyhow::Result<Vec<usize>> {
             );
         }
     }
+    check_order(published, &plan.order, own.order.len())?;
     Ok(plan.order)
+}
+
+/// Verifies that `order` is an exact permutation of `0..expected_len`.
+fn check_order(published: &Path, order: &[usize], expected_len: usize) -> anyhow::Result<()> {
+    if order.len() != expected_len {
+        bail!(
+            "작업 큐 {}의 order 길이({})가 번역 단위 수({})와 다름",
+            published.display(),
+            order.len(),
+            expected_len
+        );
+    }
+    let mut seen = vec![false; expected_len];
+    for &idx in order {
+        let Some(slot) = seen.get_mut(idx) else {
+            bail!(
+                "작업 큐 {}의 order에 범위 밖 인덱스 {idx}가 있음 (총 {expected_len})",
+                published.display()
+            );
+        };
+        if *slot {
+            bail!(
+                "작업 큐 {}의 order에 중복 인덱스 {idx}가 있음",
+                published.display()
+            );
+        }
+        *slot = true;
+    }
+    Ok(())
 }
 
 /// Parses the units of `order` no build has done or claimed: a heavy one alone, others a few at a
@@ -318,7 +353,7 @@ mod tests {
         assert_eq!(left(&dir), ["3.claim", "6.claim"]);
 
         // with the claims of the stopped builds cleared, what is missing is parsed
-        reclaim(&dir).unwrap();
+        reclaim(&dir, &plan(&[7, 0, 1, 2, 3, 4, 5, 6, 8])).unwrap();
         assert!(left(&dir).is_empty() && dir.join("plan.json").exists());
         let again = drain(&dir, &order, |_| false, &mut fake(&shared)).unwrap();
         assert_eq!((again.completed, again.skipped, again.failed), (1, 7, 1));
@@ -399,9 +434,33 @@ mod tests {
         }
         let e = join_within(&dir, plan(&[0]), Duration::from_millis(120)).unwrap_err();
         assert!(e.to_string().contains("--reclaim-claims"), "{e}");
-        reclaim(&dir).unwrap();
+        reclaim(&dir, &plan(&[0])).unwrap();
         assert!(!dir.join("plan.lock").exists() && !dir.join("plan.tmp").exists());
         assert_eq!(join(&dir, plan(&[0])).unwrap(), [0]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reclaim_refuses_mismatched_plan_without_deleting_claims_and_checks_order() {
+        let dir = temp("reclaim-guard");
+        join(&dir, plan(&[0, 1, 2])).unwrap();
+        create_new(&claims(&dir).join("1.claim")).unwrap();
+        let mut wrong = plan(&[0, 1, 2]);
+        wrong.options_hash = "different".into();
+        let err = reclaim(&dir, &wrong).unwrap_err().to_string();
+        assert!(err.contains("optionsHash"), "{err}");
+        // claims must stay untouched when fingerprint mismatches
+        assert_eq!(left(&dir), ["1.claim"]);
+
+        // corrupted order permutations in plan.json are rejected
+        for bad_order in [vec![0, 0, 1], vec![0, 1, 9], vec![0, 1]] {
+            let mut bad = plan(&[0, 1, 2]);
+            bad.order = bad_order;
+            std::fs::write(dir.join("plan.json"), serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(join(&dir, plan(&[0, 1, 2])).is_err());
+            assert!(reclaim(&dir, &plan(&[0, 1, 2])).is_err());
+            assert_eq!(left(&dir), ["1.claim"]);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

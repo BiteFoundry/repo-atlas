@@ -398,9 +398,27 @@ pub fn load_atlas(path: &Path) -> anyhow::Result<Atlas> {
     read_atlas(path, false)
 }
 
+/// Loads `staged` (guaranteed immutable local temp file) while optionally accelerating via the
+/// validated `ABIN` cache keyed by `cache_hint` (checked strictly against `staged`'s own content
+/// digest so memory and disk bytes are guaranteed identical).
+pub(crate) fn load_atlas_with_cache_hint(
+    staged: &Path,
+    cache_hint: Option<&Path>,
+) -> anyhow::Result<Atlas> {
+    read_atlas_inner(staged, false, cache_hint)
+}
+
 /// The atlas in the file, read in pieces (or directly from `ABIN` / its validated binary cache).
-/// With `skip_refs` its `refs` is absent.
+/// Explicit `.abin` inputs always run full `validate_atlas` before honoring `skip_refs`.
 fn read_atlas(path: &Path, skip_refs: bool) -> anyhow::Result<Atlas> {
+    read_atlas_inner(path, skip_refs, Some(path))
+}
+
+fn read_atlas_inner(
+    path: &Path,
+    skip_refs: bool,
+    cache_hint: Option<&Path>,
+) -> anyhow::Result<Atlas> {
     let sections = atlas_model::binary::ReadSections {
         graph: true,
         refs: !skip_refs,
@@ -413,12 +431,24 @@ fn read_atlas(path: &Path, skip_refs: bool) -> anyhow::Result<Atlas> {
         if atlas_model::binary::is_abin(path) {
             let mut bin = atlas_model::binary::BinaryAtlas::open(path)
                 .with_context(|| path.display().to_string())?;
-            return bin
-                .read_atlas(sections)
-                .with_context(|| path.display().to_string());
+            let mut atlas = bin
+                .read_atlas(atlas_model::binary::ReadSections::ALL)
+                .with_context(|| path.display().to_string())?;
+            let report = atlas_model::validate::validate_atlas(&atlas);
+            anyhow::ensure!(
+                report.ok(),
+                "{}: invalid atlas ({} errors)",
+                path.display(),
+                report.errors.len()
+            );
+            if skip_refs {
+                atlas.refs = None;
+            }
+            return Ok(atlas);
         }
         if let Ok(mut file) = std::fs::File::open(path) {
-            if let Some(kept) = atlas_model::binary::cache_path(path)
+            if let Some(hint) = cache_hint
+                && let Some(kept) = atlas_model::binary::cache_path(hint)
                 && kept.is_file()
                 && let Ok(source) =
                     atlas_model::binary::Source::of(&mut file, env!("CARGO_PKG_VERSION"))
@@ -704,26 +734,41 @@ mod tests {
         without_refs.refs = None;
         assert_eq!(read_atlas(&path, true).unwrap(), without_refs);
 
-        // Explicit ABIN file is read with and without refs
+        // Explicit ABIN file is validated with ReadSections::ALL (both skip_refs=false and true)
+        let mut valid_atlas = atlas.clone();
+        valid_atlas.base.functions[0].hash =
+            atlas_model::hash::body_hash(&valid_atlas.base.functions[0].code);
+        fs::write(&path, serde_json::to_string(&valid_atlas).unwrap()).unwrap();
         let abin_path = dir.join("atlas.abin");
         let source = atlas_model::binary::Source::of(
             &mut std::fs::File::open(&path).unwrap(),
             env!("CARGO_PKG_VERSION"),
         )
         .unwrap();
-        let mut copy = atlas.clone();
+        let mut copy = valid_atlas.clone();
         let mut abin_bytes = Vec::new();
         atlas_model::binary::write(&mut abin_bytes, &mut copy, &source, true).unwrap();
         fs::write(&abin_path, &abin_bytes).unwrap();
-        assert_eq!(load_atlas(&abin_path).unwrap(), atlas);
-        assert_eq!(read_atlas(&abin_path, true).unwrap(), without_refs);
+        assert_eq!(load_atlas(&abin_path).unwrap(), valid_atlas);
+        let mut valid_without_refs = valid_atlas.clone();
+        valid_without_refs.refs = None;
+        assert_eq!(read_atlas(&abin_path, true).unwrap(), valid_without_refs);
+
+        // Invalid explicit ABIN (bad body hash) is rejected even with skip_refs=true
+        let bad_abin = dir.join("bad.abin");
+        let mut bad_copy = atlas.clone(); // hash is "a", not body_hash("fn a() {}")
+        let mut bad_bytes = Vec::new();
+        atlas_model::binary::write(&mut bad_bytes, &mut bad_copy, &source, true).unwrap();
+        fs::write(&bad_abin, &bad_bytes).unwrap();
+        assert!(load_atlas(&bad_abin).is_err());
+        assert!(read_atlas(&bad_abin, true).is_err());
 
         // Validated ABIN cache is used transparently for JSON inputs
         if let Some(kept) = atlas_model::binary::cache_path(&path) {
-            let mut copy = atlas.clone();
+            let mut copy = valid_atlas.clone();
             atlas_model::binary::publish(&kept, &mut copy, &source).unwrap();
-            assert_eq!(load_atlas(&path).unwrap(), atlas);
-            assert_eq!(read_atlas(&path, true).unwrap(), without_refs);
+            assert_eq!(load_atlas(&path).unwrap(), valid_atlas);
+            assert_eq!(read_atlas(&path, true).unwrap(), valid_without_refs);
             let _ = fs::remove_file(&kept);
         }
 

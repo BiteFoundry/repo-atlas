@@ -242,23 +242,20 @@ fn initial_atlas(gate: &Gate, base_file: &Path) -> anyhow::Result<Atlas> {
             // base.json is the atlas of the last commit: what repo-atlas update compares with
             if atlas_model::binary::is_abin(path) {
                 let base = load_atlas(path)?;
-                let report = atlas_model::validate::validate_atlas(&base);
-                anyhow::ensure!(
-                    report.ok(),
-                    "{}: invalid atlas ({} errors)",
-                    path.display(),
-                    report.errors.len()
-                );
                 gate.check_base(&base)?;
-                let mut bytes = Vec::new();
-                atlas_model::json::write(&mut bytes, &base, 4)?;
-                bytes.push(b'\n');
-                crate::export::atomic(base_file, &bytes)?;
+                crate::export::StagedTemp::from_writer(base_file, |w| {
+                    atlas_model::json::write(w, &base, 4)?;
+                    w.write_all(b"\n")
+                })?
+                .commit(base_file)?;
                 Ok(base)
             } else {
-                let base = load_atlas(path)?;
+                // Stage a streaming copy first and load from that exact temp file so memory and
+                // disk bytes cannot diverge even if `path` is concurrently replaced.
+                let staged = crate::export::StagedTemp::from_copy(path, base_file)?;
+                let base = crate::load_atlas_with_cache_hint(staged.path(), Some(path))?;
                 gate.check_base(&base)?;
-                crate::export::atomic_copy(path, base_file)?;
+                staged.commit(base_file)?;
                 Ok(base)
             }
         }

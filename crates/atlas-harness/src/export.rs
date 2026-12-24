@@ -61,29 +61,74 @@ pub(crate) fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     sync_dir(dir)
 }
 
-pub(crate) fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
-    let dir = dst.parent().context("missing parent")?;
-    let tmp = dir.join(format!(
-        ".tmp-{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos(),
-        dst.file_name().unwrap().to_string_lossy()
-    ));
-    let copy_res = (|| -> Result<()> {
+pub(crate) struct StagedTemp {
+    tmp: Option<PathBuf>,
+}
+
+impl Drop for StagedTemp {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+impl StagedTemp {
+    fn create(dst: &Path) -> Result<(PathBuf, File)> {
+        let dir = dst.parent().context("missing parent")?;
+        let name = dst
+            .file_name()
+            .context("missing file name")?
+            .to_string_lossy();
+        let mut seq = 0u64;
+        loop {
+            let tmp = dir.join(format!(
+                ".tmp-{}-{}-{seq}-{name}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos(),
+            ));
+            match File::create_new(&tmp) {
+                Ok(file) => return Ok((tmp, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seq += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub(crate) fn from_copy(src: &Path, dst: &Path) -> Result<Self> {
+        let (tmp, mut writer) = Self::create(dst)?;
+        let staged = Self { tmp: Some(tmp) };
         let mut reader = File::open(src)?;
-        let mut writer = File::create_new(&tmp)?;
         io::copy(&mut reader, &mut writer)?;
         writer.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+        Ok(staged)
     }
-    fs::rename(&tmp, dst)?;
-    sync_dir(dir)
+
+    pub(crate) fn from_writer(
+        dst: &Path,
+        write: impl FnOnce(&mut io::BufWriter<File>) -> io::Result<()>,
+    ) -> Result<Self> {
+        let (tmp, file) = Self::create(dst)?;
+        let staged = Self { tmp: Some(tmp) };
+        let mut w = io::BufWriter::with_capacity(256 * 1024, file);
+        write(&mut w)?;
+        w.flush()?;
+        w.into_inner()?.sync_all()?;
+        Ok(staged)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.tmp.as_deref().expect("staged temp exists")
+    }
+
+    pub(crate) fn commit(mut self, dst: &Path) -> Result<()> {
+        let dir = dst.parent().context("missing parent")?;
+        let tmp = self.tmp.take().context("already committed")?;
+        fs::rename(&tmp, dst)?;
+        sync_dir(dir)
+    }
 }
 
 fn inspect(dir: &Path, run: &str) -> Result<Option<ExportMarker>> {

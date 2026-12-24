@@ -137,7 +137,7 @@ fn write_script(
     let (functions, edges, commands) = (b.functions.len(), b.edges.len(), b.commands.len());
     let checked = validate_atlas(&atlas);
     let mut staged = StagedSet::default();
-    staged.atlas(out, &atlas)?;
+    let written_source = staged.atlas(out, &atlas)?;
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let mut s = format!(
         "{}\n{display} 파일 {files}개, 함수 {functions}개, 엣지 {edges}개, 커맨드 {commands}개\n",
@@ -151,7 +151,7 @@ fn write_script(
     }
     staged.finish(&checked, s, stdout)?;
     if bin_cache {
-        crate::format::publish_bin_cache(out, &mut atlas);
+        crate::format::publish_bin_cache(out, &mut atlas, &written_source);
     }
     Ok(())
 }

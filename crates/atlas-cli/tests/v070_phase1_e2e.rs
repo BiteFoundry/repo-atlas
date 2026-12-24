@@ -549,6 +549,30 @@ fn v070_cli_mode_exclusions_and_output_guards() {
             ],
             "입력",
         ),
+        (
+            &[
+                "--shard-queue",
+                "q",
+                "--cache-dir",
+                "c",
+                "--report",
+                "q/plan.json",
+                "--overwrite",
+            ],
+            "입력",
+        ),
+        (
+            &[
+                "--shard-queue",
+                "q",
+                "--cache-dir",
+                "c",
+                "--report",
+                "q/claims/0.claim",
+                "--overwrite",
+            ],
+            "claims",
+        ),
     ];
     for (extra, needle) in cases {
         let err = w.cli(&[&base[..], extra].concat(), 2);
