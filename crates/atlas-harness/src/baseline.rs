@@ -531,6 +531,8 @@ struct Snapshot<'a> {
     reconcile: Vec<String>,
     links: LinkCollector,
     rejected: Option<BaselineError>,
+    /// The size of the workspace files that `materialize` met.
+    bytes: u64,
     m: Manifest,
 }
 
@@ -601,6 +603,17 @@ pub(crate) fn snapshot(
     full: bool,
     collect_all: bool,
 ) -> Result<Manifest> {
+    snapshot_with_bytes(cfg, client, dest, full, collect_all).map(|(m, _)| m)
+}
+
+/// `snapshot` and the total size of the workspace files. None when a fast plan did not scan them.
+pub fn snapshot_with_bytes(
+    cfg: &ConfigV2,
+    client: Option<&P4Client>,
+    dest: Option<&Path>,
+    full: bool,
+    collect_all: bool,
+) -> Result<(Manifest, Option<u64>)> {
     snapshot_inner(cfg, client, dest, full, collect_all)
         .map_err(|e| with_mapping(e, None, "validate_root"))
 }
@@ -662,6 +675,7 @@ fn open<'a>(
             ..Default::default()
         },
         rejected: None,
+        bytes: 0,
         files: BTreeMap::new(),
         by_depot: BTreeMap::new(),
         restore: BTreeMap::new(),
@@ -685,14 +699,14 @@ fn snapshot_inner(
     dest: Option<&Path>,
     full: bool,
     collect_all: bool,
-) -> Result<Manifest> {
+) -> Result<(Manifest, Option<u64>)> {
     let client = client.filter(|_| cfg.vcs.baseline == Baseline::Have);
     let mut s = open(cfg, client, collect_all)?;
     if let Some(c) = client {
         s.have(c, full)
             .map_err(|e| with_mapping(e, s.m.mapping.clone(), s.stage))?;
         if !full {
-            return Ok(s.m);
+            return Ok((s.m, None));
         }
     }
     let declared = s.inputs.len();
@@ -722,7 +736,7 @@ fn snapshot_inner(
             dir.display()
         );
     }
-    result
+    result.map(|(m, bytes)| (m, Some(bytes)))
 }
 
 /// The files and links of a baseline for `prepare`, with the contents `restore-have` restores.
@@ -1678,8 +1692,12 @@ impl Snapshot<'_> {
         Ok(())
     }
 
-    fn materialize(mut self, dest: Option<&Path>, client: Option<&P4Client>) -> Result<Manifest> {
-        self.materialize_inner(dest, client).map_err(|e| {
+    fn materialize(
+        mut self,
+        dest: Option<&Path>,
+        client: Option<&P4Client>,
+    ) -> Result<(Manifest, u64)> {
+        let m = self.materialize_inner(dest, client).map_err(|e| {
             let mut e = with_mapping(e, self.m.mapping.clone(), self.stage);
             if let Some(slot) = e
                 .downcast_mut::<BaselineError>()
@@ -1689,7 +1707,8 @@ impl Snapshot<'_> {
                 *slot = self.m.link_outcome.take();
             }
             e
-        })
+        })?;
+        Ok((m, self.bytes))
     }
     fn materialize_inner(
         &mut self,
@@ -1730,6 +1749,8 @@ impl Snapshot<'_> {
             let restored = self.restore.contains_key(&path);
             let data = if let Some(spec) = self.restore.get(&path) {
                 if dest.is_none() {
+                    // Not printed: the opened file is about as large.
+                    self.bytes += src.symlink_metadata().map_or(0, |m| m.len());
                     self.m.files.push(entry);
                     continue;
                 }
@@ -1745,6 +1766,7 @@ impl Snapshot<'_> {
                 fs::read(&src)?
             };
             entry.sha256 = sha(&data);
+            self.bytes += data.len() as u64;
             if dest.is_some() && !restored && !self.m.symlinks.contains_key(&rel) {
                 disk.insert(src.clone(), entry.sha256.clone());
             }
@@ -1974,6 +1996,7 @@ mod tests {
             excluded: BTreeSet::new(),
             reconcile: vec![],
             rejected: None,
+            bytes: 0,
             links: LinkCollector::default(),
             m: Manifest {
                 client: Some(P4Client {
@@ -2066,6 +2089,7 @@ mod tests {
             stage: "collect_reconcile",
             by_local_key: BTreeMap::new(),
             cfg: &cfg,
+            bytes: 0,
             source: "product".into(),
             external: vec![],
             scan: None,
@@ -2239,6 +2263,13 @@ mod tests {
         assert_eq!(m.files.len(), 3);
         assert!(!cfg.workspace.state_root.exists());
         let id = m.snapshot_id.clone();
+        let (sized, bytes) = snapshot_with_bytes(&cfg, None, None, true, false)?;
+        assert_eq!(
+            (&sized.snapshot_id, s0_snapshot_id(&sized)?),
+            (&id, id.clone())
+        );
+        let files = "header".len() + "generated".len() + "source".len();
+        assert_eq!(bytes, Some(files as u64));
         m.snapshot_id.clear();
         m.created_at.clear();
         assert_eq!(s0_snapshot_id(&m)?, id);
