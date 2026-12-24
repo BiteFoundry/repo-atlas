@@ -93,14 +93,28 @@ pub fn find(dir: &Path, given: Option<&Path>) -> anyhow::Result<Option<PathBuf>>
 /// paths are one file.
 pub fn is_searched(dir: &Path, path: &Path, same: impl Fn(&Path, &Path) -> bool) -> bool {
     const NAME: &str = "compile_commands.json";
+    let presets = dir.join("out/build");
+    // a preset's folder may be a link: what is made where it points is found through it
+    let linked = || {
+        let mut found = std::fs::read_dir(&presets).into_iter().flatten().flatten();
+        found.any(|e| same(path, &e.path().join(NAME)))
+    };
     let preset = || {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         path.file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case(NAME))
-            && (path.parent().and_then(Path::parent))
-                .is_some_and(|p| same(p, &dir.join("out/build")))
+            && (path.parent().and_then(Path::parent)).is_some_and(|p| same(p, &presets))
     };
-    same(path, &dir.join(NAME)) || same(path, &dir.join("build").join(NAME)) || preset()
+    same(path, &dir.join(NAME)) || same(path, &dir.join("build").join(NAME)) || preset() || linked()
+}
+
+/// The compile commands a CMake configure of `dir` into `build` ([`build_dir`]) writes, there or
+/// not; none when `dir` is no CMake repository.
+pub fn cmake_output(dir: &Path, build: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    if !dir.join("CMakeLists.txt").is_file() {
+        return Ok(None);
+    }
+    Ok(Some(build_dir(dir, build)?.join("compile_commands.json")))
 }
 
 /// The build folder for a CMake configure of `dir`: `given`, else a folder in the temporary

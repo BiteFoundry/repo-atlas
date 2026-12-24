@@ -40,6 +40,14 @@ pub(super) fn head_commit_if(dir: &Path, no_git: bool) -> atlas_model::schema::B
     }
 }
 
+/// Whether `dest` is a `.sg01` file right in `dir`, however either is spelled.
+fn is_shard_of(dest: &Path, dir: &Path) -> bool {
+    let dest = std::path::absolute(dest).unwrap_or_else(|_| dest.to_path_buf());
+    dest.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("sg01"))
+        && dest.parent().is_some_and(|parent| same_file(parent, dir))
+}
+
 impl BuildArgs {
     pub(super) fn output(&self) -> &Path {
         self.out
@@ -59,6 +67,17 @@ impl BuildArgs {
             .collect();
         for p in &self.merge_shards {
             inputs.push(p.clone());
+            // it is made before the folder is listed, which would take it for a shard
+            if let Some(dest) = &self.progress_jsonl
+                && p.is_dir()
+                && is_shard_of(dest, p)
+            {
+                anyhow::bail!(
+                    "--progress-jsonl {}이 --merge-shards 폴더 {}의 샤드 입력으로 읽힘. 다른 폴더나 확장자를 쓸 것",
+                    dest.display(),
+                    p.display()
+                );
+            }
             if p.is_dir()
                 && let Ok(entries) = std::fs::read_dir(p)
             {

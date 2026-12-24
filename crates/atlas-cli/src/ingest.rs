@@ -3,7 +3,10 @@
 //! files, and write them as `repo-atlas-coverage/1` / `repo-atlas-metrics/1` files, so that
 //! telemetry stays out of `atlas-data.json`.
 
-use crate::{Failure, output_guard::same_file};
+use crate::{
+    Failure,
+    output_guard::{StagedSet, same_file},
+};
 use anyhow::{Context, anyhow};
 use atlas_common::history::unquote_git_path;
 use atlas_engine::{
@@ -14,7 +17,7 @@ use atlas_model::{Atlas, binary::ReadSections, schema::Function};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
@@ -345,16 +348,17 @@ pub(crate) fn run_ingest_coverage(args: IngestCoverageArgs) -> Result<String, Fa
                 test.mapped_files.push(file.clone());
             }
             for at in t.functions {
-                // lcov says which file a function is in: one of its name elsewhere is another
-                let file = at.file.as_deref().map(|raw| norm_path(raw, strip));
-                let known = file.filter(|f| source == "lcov" && ix.by_file.contains_key(f));
-                let fns = match known {
-                    Some(file) => {
-                        let of = |file: &String| AtlasIndex::of(ix.by_file[file].iter().copied());
-                        let ix = alone.entry(file).or_insert_with_key(of);
-                        ix.find(&at, strip)
+                let fns = match &at.file {
+                    // lcov says which file a function is in: one of its name elsewhere is another,
+                    // also when the atlas does not have that file
+                    Some(raw) if source == "lcov" => {
+                        let file = norm_path(raw, strip);
+                        ix.by_file.get(&file).map_or_else(Vec::new, |fns| {
+                            let of = || AtlasIndex::of(fns.iter().copied());
+                            alone.entry(file).or_insert_with(of).find(&at, strip)
+                        })
                     }
-                    None => ix.find(&at, strip),
+                    _ => ix.find(&at, strip),
                 };
                 let hit = match fns[..] {
                     [f] => Some(f),
@@ -530,6 +534,19 @@ fn cpu_parts(m: &mut ProfileMetric) -> (&mut f64, Option<&mut f64>) {
     (&mut m.self_pct, m.external_self_pct.as_mut())
 }
 
+/// Scales the shares of a workload that add up to more than 100% to that: `perf` and `json` round
+/// each percentage on their own, or have more than one whole.
+fn scale_to_whole(cpu: &mut Cpu) {
+    let parts = |m: &ProfileMetric| m.self_pct + m.external_self_pct.unwrap_or(0.0);
+    let whole: f64 = cpu.values().map(parts).sum();
+    if whole > 100.0 + 1e-6 {
+        for m in cpu.values_mut() {
+            m.self_pct *= 100.0 / whole;
+            m.external_self_pct = m.external_self_pct.map(|p| p * (100.0 / whole));
+        }
+    }
+}
+
 /// Summed sample weights as percentages of `whole`, divided once.
 fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
     let pct = |w: Sum| w.get() / whole.get() * 100.0;
@@ -661,7 +678,7 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
             continue;
         }
         let stats = sums.profile_stats.get_or_insert_default();
-        let cpu = match format {
+        let mut cpu = match format {
             "firefox" => firefox(&doc, input, &ix, strip, &roots, stats)?,
             "perf" => {
                 let row = |(at, m): (Locator, _)| (ix.find(&at, strip), at.label(), m);
@@ -697,6 +714,8 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
                 cpu_rows(entries.into_iter().map(row).collect(), stats)
             }
         };
+        // before the average, so that each workload weighs the same in it
+        scale_to_whole(&mut cpu);
         for (id, m) in cpu {
             add_cpu(sums.profile.entry(id).or_default(), &m);
         }
@@ -739,15 +758,6 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
             m.self_pct /= n;
             m.external_self_pct = m.external_self_pct.map(|p| p / n).filter(|p| *p > 0.0);
             m.total_pct = m.total_pct.map(|p| p / n);
-        }
-        // `perf` and `json` round each percentage on their own, or have more than one whole
-        let parts = |m: &ProfileMetric| m.self_pct + m.external_self_pct.unwrap_or(0.0);
-        let whole: f64 = sums.profile.values().map(parts).sum();
-        if whole > 100.0 + 1e-6 {
-            for m in sums.profile.values_mut() {
-                m.self_pct *= 100.0 / whole;
-                m.external_self_pct = m.external_self_pct.map(|p| p * (100.0 / whole));
-            }
         }
         trim_overshoot(sums.profile.values_mut().map(cpu_parts));
         sidecar.profile = sums.profile;
@@ -2243,13 +2253,14 @@ fn write_atomic(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("{} 만들기 실패", dir.display()))?;
     }
-    let tmp = out.with_extension(format!("tmp{}", std::process::id()));
+    // a new file, never one that is there: it may be an input. Dropped, it is removed
+    let mut staged = StagedSet::default();
+    let (tmp, mut file) = staged.create(out)?;
+    let written = file.write_all(bytes);
+    drop(file);
     let rename = || std::fs::rename(&tmp, out);
-    let written = std::fs::write(&tmp, bytes)
+    let written = written
         .and_then(|()| rename().or_else(|_| std::fs::remove_file(out).and_then(|()| rename())));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
     written.with_context(|| format!("{} 쓰기 실패", out.display()))
 }
 

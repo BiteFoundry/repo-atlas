@@ -2193,6 +2193,70 @@ fn an_lcov_function_is_only_looked_for_in_its_file() {
     }
 }
 
+/// A function of a file that the atlas does not have is none of the atlas, run or not.
+#[test]
+fn an_lcov_function_of_an_unknown_file_is_unmapped() {
+    let dir = scratch("lcov-unknown");
+    let data = atlas_of(&dir, &[("app", "init", "src/a.c", 1, 9)]);
+    put(
+        &dir,
+        "atlas-data.json",
+        &serde_json::to_string(&data).unwrap(),
+    );
+    for count in [1, 0] {
+        let text = format!("SF:vendor/unindexed.c\nFN:80,init\nFNDA:{count},init\nend_of_record\n");
+        let trace = put(&dir, "t.info", &text);
+        let (_, sidecar) = coverage(&dir, &[], Some(trace), &[]);
+        assert_eq!(sidecar.symbols, strings(&[]));
+        assert_eq!(sidecar.measured_zero_symbols, strings(&[]));
+        assert_eq!(sidecar.observed_files, strings(&[]));
+        let stats = sidecar.stats.expect("stats");
+        assert_eq!((stats.mapped_records, stats.unmapped_records), (0, count));
+    }
+}
+
+/// The file written first, beside the output, is never one that is there: it may be an input.
+#[test]
+fn the_temporary_file_never_replaces_another() {
+    let dir = scratch("temporary");
+    let data = atlas(&dir);
+    let trace = "SF:src/cache.cpp\nDA:6,1\nend_of_record\n";
+    let pid = std::process::id();
+    let input = put(&dir, &format!("coverage.tmp{pid}"), trace);
+    let taken: Vec<PathBuf> = (0..500)
+        .map(|n| put(&dir, &format!(".atlas-tmp.{pid}.{n}"), trace))
+        .collect();
+    let out = dir.join("coverage.json");
+    let names = || {
+        let entries = std::fs::read_dir(&dir).unwrap().flatten();
+        entries.map(|e| e.file_name()).collect::<BTreeSet<_>>()
+    };
+    let mut expected = names();
+    expected.insert("coverage.json".into());
+    for _ in 0..2 {
+        done(run_ingest_coverage(IngestCoverageArgs {
+            atlas: data.clone(),
+            tests: vec![
+                format!("t={}", input.display()),
+                format!("u={}", taken[0].display()),
+            ],
+            input: None,
+            format: "auto".into(),
+            strip_prefix: Vec::new(),
+            out: out.clone(),
+        }));
+        for path in taken.iter().chain([&input]) {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), trace);
+        }
+        assert_eq!(names(), expected);
+    }
+    // nothing is left of one that fails
+    std::fs::remove_file(&out).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    assert!(write_atomic(&out, b"x").is_err());
+    assert_eq!(names(), expected);
+}
+
 /// An export without regions still says which files a function is in and whether it ran.
 #[test]
 fn an_llvm_function_without_regions_keeps_its_name_and_files() {
@@ -2256,6 +2320,21 @@ fn shares_that_inputs_rounded_do_not_exceed_the_whole() {
         assert!(sum > 100.0 - 1e-9, "{sum} {inputs:?}");
         assert!(m.profile.values().all(|m| m.self_pct >= 0.0));
     }
+
+    // the 240% of the one weigh as much as the 100% of the other
+    done(run_ingest_profile(workloads(&dir, &[&threads, &external])));
+    let m = metrics(&dir.join("out.json"));
+    assert_eq!(m.profile.len(), 3);
+    let own = [("a", 125.0 / 6.0), ("b", 125.0 / 6.0), ("c", 50.0 / 6.0)];
+    for (name, pct) in own {
+        let got = m.profile[&format!("app::{name}")].self_pct;
+        assert!((got - pct).abs() < 1e-9, "{name}: {got}");
+    }
+    let own: f64 = m.profile.values().map(|m| m.self_pct).sum();
+    assert!((own - 50.0).abs() < 1e-9, "{own}");
+    let external = |name: &str| m.profile[&format!("app::{name}")].external_self_pct;
+    assert!((external("a").unwrap() - 50.0).abs() < 1e-9);
+    assert_eq!((external("b"), external("c")), (None, None));
 }
 
 /// An atlas of functions given as `(crate, name, file, first line, last line)`; the id is the crate
