@@ -5,13 +5,36 @@ use crate::{AgentPreset, RunArgs};
 use serde_json::json;
 use std::path::Path;
 
+/// What a run adds to the agent's command line and to its MCP server.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AgentOptions<'a> {
+    /// The agent prints its turns as JSON lines, for a caller that reads its standard output.
+    pub stream_json: bool,
+    /// The sidecars of `repo-atlas mcp --metrics` and `--coverage`, as the MCP server reads them.
+    pub metrics: Option<&'a Path>,
+    pub coverage: Option<&'a Path>,
+}
+
+/// The arguments of the repo_atlas MCP server: the atlas, and the sidecars there are.
+pub fn mcp_args(base_json: &Path, metrics: Option<&Path>, coverage: Option<&Path>) -> Vec<String> {
+    let mut args = vec!["mcp".to_owned(), base_json.display().to_string()];
+    for (flag, path) in [("--metrics", metrics), ("--coverage", coverage)] {
+        if let Some(path) = path {
+            args.extend([flag.to_owned(), path.display().to_string()]);
+        }
+    }
+    args
+}
+
 /// Goes into the prompt of an agent that was given the repo_atlas MCP server.
 pub const MCP_GUIDE: &str = "\n\n## repo_atlas MCP tools\n\n\
     - The `repo_atlas` MCP server answers from the atlas of the last commit; ask it before reading many files.\n\
     - `atlas_trace`: a function's callers, callees and the command path to it; `direct_only: true` leaves inferred edges out.\n\
     - `atlas_impact`: what a rename, signature, body, delete or move of a function touches, with a risk score.\n\
     - `atlas_tests_for`: the tests that reach a function. `atlas_refs`: the functions that use a C/C++ type, field, global or macro.\n\
-    - Caller and reference lists are lower bounds: a caller that is not listed may still exist.\n";
+    - Caller and reference lists are lower bounds: a caller that is not listed may still exist.\n\
+    - `atlas_hotspots`: the functions to work on first; with the run's profile attached it ranks by CPU share and change history too, \
+    and with its test coverage attached `atlas_tests_for` and `atlas_impact` also count the tests that coverage saw.\n";
 
 /// Whether the preset's agent gets the repo_atlas MCP server, and with it [`MCP_GUIDE`].
 pub fn has_mcp(preset: Option<AgentPreset>) -> bool {
@@ -20,10 +43,13 @@ pub fn has_mcp(preset: Option<AgentPreset>) -> bool {
 
 /// The shell command of the agent, and whether it reads the prompt on standard input. `state` (the
 /// harness's folder, where `base.json` and `prompt.md` are) and `wt` are absolute.
+// The runs call command_with_options; the tests keep the signatures from here to it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn command(a: &RunArgs, state: &Path, wt: &Path) -> std::io::Result<(String, bool)> {
     command_with_control(a, state, wt, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_with_control(
     a: &RunArgs,
     state: &Path,
@@ -32,6 +58,7 @@ pub fn command_with_control(
 ) -> std::io::Result<(String, bool)> {
     command_paths(a, state, wt, control_repo_atlas, state)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_paths(
     a: &RunArgs,
     state: &Path,
@@ -42,6 +69,7 @@ pub fn command_paths(
     command_paths_for_sandbox(a, state, wt, control_repo_atlas, host, false)
 }
 /// `inside_bwrap`: the stage's own bwrap confines the agent. Codex cannot nest its sandbox in it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_paths_for_sandbox(
     a: &RunArgs,
     state: &Path,
@@ -64,6 +92,30 @@ pub fn command_paths_for_sandbox_with_base(
     host: &Path,
     inside_bwrap: bool,
 ) -> std::io::Result<(String, bool)> {
+    let opts = AgentOptions::default();
+    command_with_options(
+        a,
+        state,
+        wt,
+        control_repo_atlas,
+        base_json,
+        host,
+        inside_bwrap,
+        opts,
+    )
+}
+/// As [`command_paths_for_sandbox_with_base`], with the sidecars and the output format of `opts`.
+#[allow(clippy::too_many_arguments)]
+pub fn command_with_options(
+    a: &RunArgs,
+    state: &Path,
+    wt: &Path,
+    control_repo_atlas: Option<&Path>,
+    base_json: &Path,
+    host: &Path,
+    inside_bwrap: bool,
+    opts: AgentOptions<'_>,
+) -> std::io::Result<(String, bool)> {
     let Some(preset) = a.agent else {
         // the command line has --agent-cmd whenever it has no --agent
         return Ok((a.agent_cmd.clone().unwrap_or_default(), true));
@@ -74,14 +126,20 @@ pub fn command_paths_for_sandbox_with_base(
     // codex reads these as TOML literal strings ('...'), where a backslash would be kept as written
     // but a forward slash needs no thought at all, in cmd /S /C as in sh -c
     let slash = |p: &Path| p.display().to_string().replace('\\', "/");
+    let mcp = mcp_args(base_json, opts.metrics, opts.coverage);
     Ok(match preset {
         AgentPreset::Claude => {
             let cfg = state.join("mcp-config.json");
             let servers = json!({"mcpServers": {"repo_atlas":
-                {"command": control, "args": ["mcp", base_json.display().to_string()]}}});
+                {"command": control, "args": mcp}}});
             std::fs::write(host.join("mcp-config.json"), servers.to_string())?;
+            let stream = if opts.stream_json {
+                " --output-format stream-json --verbose"
+            } else {
+                ""
+            };
             let cmd = format!(
-                "claude -p --permission-mode bypassPermissions --no-session-persistence \
+                "claude -p{stream} --permission-mode bypassPermissions --no-session-persistence \
                  --strict-mcp-config --mcp-config \"{}\"{}",
                 cfg.display(),
                 model("--model")
@@ -94,13 +152,17 @@ pub fn command_paths_for_sandbox_with_base(
             } else {
                 "workspace-write"
             };
+            let json = if opts.stream_json { " --json" } else { "" };
+            let mcp: Vec<_> = (mcp.iter())
+                .map(|arg| format!("'{}'", arg.replace('\\', "/")))
+                .collect();
             let cmd = format!(
-                "codex exec --sandbox {sandbox} --skip-git-repo-check -C \"{}\" \
+                "codex exec{json} --sandbox {sandbox} --skip-git-repo-check -C \"{}\" \
                  -c \"mcp_servers.repo_atlas.command='{}'\" \
-                 -c \"mcp_servers.repo_atlas.args=['mcp','{}']\"{} -",
+                 -c \"mcp_servers.repo_atlas.args=[{}]\"{} -",
                 slash(wt),
                 slash(control),
-                slash(base_json),
+                mcp.join(","),
                 model("-m")
             );
             (cmd, true)
@@ -241,6 +303,103 @@ mod tests {
         std::fs::remove_dir_all(state).unwrap();
     }
 
+    fn with(name: &str, host: &Path, base: &Path, opts: AgentOptions) -> String {
+        let (a, wt) = (args(&["--agent", name]), host.join("wt-1"));
+        let made = command_with_options(&a, host, &wt, None, base, host, false, opts);
+        made.unwrap().0
+    }
+
+    #[test]
+    fn stream_json_is_asked_of_claude_and_codex_only_by_the_option() {
+        let state = temp("agent-stream");
+        let (wt, base) = (state.join("wt-1"), state.join("base.json"));
+        let stream = AgentOptions {
+            stream_json: true,
+            ..Default::default()
+        };
+        for (name, plain, asked) in [
+            (
+                "claude",
+                "claude -p --permission-mode",
+                "claude -p --output-format stream-json --verbose --permission-mode",
+            ),
+            (
+                "codex",
+                "codex exec --sandbox",
+                "codex exec --json --sandbox",
+            ),
+        ] {
+            let off = with(name, &state, &base, AgentOptions::default());
+            let (v1, _) = command(&args(&["--agent", name]), &state, &wt).unwrap();
+            assert!(off == v1 && off.starts_with(plain), "{off}");
+            assert_eq!(
+                with(name, &state, &base, stream),
+                off.replacen(plain, asked, 1)
+            );
+        }
+        // agy has neither a JSON stream nor an MCP server to give sidecars to
+        let all = AgentOptions {
+            stream_json: true,
+            metrics: Some(Path::new("m.json")),
+            coverage: Some(Path::new("c.json")),
+        };
+        let (agy, _) = command(&args(&["--agent", "agy"]), &state, &wt).unwrap();
+        assert_eq!(with("agy", &state, &base, all), agy);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn sidecars_reach_the_mcp_server_each_only_when_given_and_codex_reads_them_slashed() {
+        let host = temp("agent-sidecars");
+        let base = Path::new(r"C:\run").join("base.json");
+        let native = base.display().to_string();
+        let m = Path::new(r"C:\run\metrics.json");
+        let c = Path::new(r"C:\run\cov\coverage.json");
+        for (metrics, coverage, claude, codex) in [
+            (
+                None,
+                None,
+                json!(["mcp", native]),
+                "'mcp','C:/run/base.json'",
+            ),
+            (
+                Some(m),
+                None,
+                json!(["mcp", native, "--metrics", m]),
+                "'mcp','C:/run/base.json','--metrics','C:/run/metrics.json'",
+            ),
+            (
+                None,
+                Some(c),
+                json!(["mcp", native, "--coverage", c]),
+                "'mcp','C:/run/base.json','--coverage','C:/run/cov/coverage.json'",
+            ),
+            (
+                Some(m),
+                Some(c),
+                json!(["mcp", native, "--metrics", m, "--coverage", c]),
+                "'mcp','C:/run/base.json','--metrics','C:/run/metrics.json',\
+                 '--coverage','C:/run/cov/coverage.json'",
+            ),
+        ] {
+            let opts = AgentOptions {
+                stream_json: false,
+                metrics,
+                coverage,
+            };
+            assert_eq!(json!(mcp_args(&base, metrics, coverage)), claude);
+            with("claude", &host, &base, opts);
+            let written: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(host.join("mcp-config.json")).unwrap())
+                    .unwrap();
+            assert_eq!(written["mcpServers"]["repo_atlas"]["args"], claude);
+            let cmd = with("codex", &host, &base, opts);
+            let want = format!("-c \"mcp_servers.repo_atlas.args=[{codex}]\" -");
+            assert!(cmd.ends_with(&want), "{cmd}");
+        }
+        std::fs::remove_dir_all(host).unwrap();
+    }
+
     #[test]
     fn agy_is_pointed_at_the_prompt_file_and_reads_no_stdin() {
         let state = Path::new("/r").join(".atlas-harness");
@@ -272,6 +431,7 @@ mod tests {
             "atlas_refs",
             "direct_only: true",
             "lower bounds",
+            "atlas_hotspots",
         ] {
             assert!(MCP_GUIDE.contains(tool), "{tool}");
         }
