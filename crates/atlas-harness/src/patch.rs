@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::path::Path;
 
 pub type Tree = BTreeMap<String, Vec<u8>>;
 type Line<'a> = &'a [u8];
@@ -286,9 +287,86 @@ pub fn apply_patch(base: &Tree, patch: &[u8]) -> Result<Tree> {
     Ok(result)
 }
 
+/// `apply_patch` on a folder, of which it reads only the files that the patch names. Returns the
+/// files that the patch changed or made: one that it deleted is not among them.
+#[allow(dead_code)] // Wave 2 applies a patch to a slot with it.
+pub fn apply_patch_to_dir(src_dir: &Path, unified_diff: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut base = Tree::new();
+    for line in lines(unified_diff) {
+        // A line of a hunk may look like a header. Then it names a file that stays as it is.
+        let named = (header(line, b"--- ", "a/").ok().flatten())
+            .or_else(|| header(line, b"+++ ", "b/").ok().flatten());
+        if let Some(rel) = named {
+            let path = src_dir.join(&rel);
+            if !base.contains_key(&rel) && path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                base.insert(rel, std::fs::read(path)?);
+            }
+        }
+    }
+    let mut patched = apply_patch(&base, unified_diff)?;
+    patched.retain(|rel, bytes| base.get(rel) != Some(bytes));
+    Ok(patched.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_patched_as_a_tree_is_but_only_the_named_files_are_read() -> Result<()> {
+        use std::fs;
+        let dir = crate::fixture::temp("patch-dir");
+        let old = Tree::from([
+            ("a b.cc".into(), b"1\r\n2\r\n3\r\n".to_vec()),
+            ("gone".into(), b"bye\n".to_vec()),
+            ("sub/c.cc".into(), b"abc\n".to_vec()),
+            ("untouched.bin".into(), b"\0\xff".to_vec()),
+        ]);
+        fs::create_dir(dir.join("sub"))?;
+        for (rel, bytes) in &old {
+            fs::write(dir.join(rel), bytes)?;
+        }
+        let mut new = old.clone();
+        new.insert("a b.cc".into(), b"1\r\n2\r\n4\r\n".to_vec());
+        new.insert("sub/c.cc".into(), b"abc".to_vec());
+        new.insert("sub/made".into(), b"new\n".to_vec());
+        new.remove("gone");
+        let (patch, _) = diff_trees(&old, &new)?;
+        assert_eq!(apply_patch(&old, &patch)?, new);
+
+        // No other program can open the file now, or nobody but root can read it.
+        let untouched = dir.join("untouched.bin");
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&untouched)?
+        };
+        #[cfg(windows)]
+        assert!(fs::read(&untouched).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&untouched, fs::Permissions::from_mode(0o000))?;
+        }
+        let changed = apply_patch_to_dir(&dir, &patch)?;
+        let want: Vec<_> = new
+            .into_iter()
+            .filter(|(k, v)| old.get(k) != Some(v))
+            .collect();
+        assert_eq!(changed, want);
+        assert_eq!(changed.len(), 3);
+        // A file that is not there is a conflict, as it is for a tree without it.
+        fs::remove_file(dir.join("sub/c.cc"))?;
+        let e = apply_patch_to_dir(&dir, &patch).unwrap_err();
+        assert!(e.to_string().contains("sub/c.cc:1: file presence conflict"));
+        #[cfg(windows)]
+        drop(lock);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 
     #[test]
     fn multi_hunk_round_trip() -> Result<()> {
