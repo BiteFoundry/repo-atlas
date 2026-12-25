@@ -891,9 +891,21 @@ pub struct Execution {
     pub extra_check: Option<CmdSpec>,
     #[serde(default = "timeout")]
     pub command_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_timeout_seconds: Option<u64>,
     pub env: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub stage: BTreeMap<StageName, StageSandboxPolicy>,
+}
+impl Execution {
+    pub fn timeout_seconds(&self, stage: &crate::sandbox::Stage) -> u64 {
+        if matches!(stage, crate::sandbox::Stage::Agent) {
+            self.agent_timeout_seconds
+                .unwrap_or(self.command_timeout_seconds)
+        } else {
+            self.command_timeout_seconds
+        }
+    }
 }
 fn workspace_cwd() -> String {
     "{workspace}".into()
@@ -928,6 +940,8 @@ pub struct Rsi {
     pub carry_over_on_error: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub reprofile_on_promote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
 }
 impl Rsi {
     fn override_scope(&mut self, m: &ArgMatches) {
@@ -959,6 +973,7 @@ impl Default for Rsi {
             build_concurrency: None,
             carry_over_on_error: false,
             reprofile_on_promote: false,
+            max_cost_usd: None,
         }
     }
 }
@@ -1233,6 +1248,18 @@ impl ConfigV2 {
             self.rsi.build_concurrency != Some(0),
             "rsi.build_concurrency",
             "use a positive integer",
+        );
+        require(
+            e.agent_timeout_seconds != Some(0),
+            "execution.agent_timeout_seconds",
+            "use a positive integer",
+        );
+        require(
+            self.rsi
+                .max_cost_usd
+                .is_none_or(|c| c.is_finite() && c > 0.0),
+            "rsi.max_cost_usd",
+            "use a positive number",
         );
         require(
             !e.release_bin.trim().is_empty(),
@@ -1640,8 +1667,11 @@ oracle = "file-equal"
                 "cpp",
                 "jobs cache_dir fast_pch pch_warm cache_errors max_rss base_report index_cmd allow_full_reindex",
             ),
-            ("execution", "stage"),
-            ("rsi", "seed seed_direction seed_depth include_prefix"),
+            ("execution", "stage agent_timeout_seconds"),
+            (
+                "rsi",
+                "seed seed_direction seed_depth include_prefix max_cost_usd",
+            ),
             ("profile", "root"),
         ] {
             for key in keys.split(' ') {
@@ -1701,6 +1731,51 @@ oracle = "file-equal"
             "[rsi]\nseed_direction = 'up'",
         ] {
             assert!(toml::from_str::<ConfigV2>(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn agent_timeout_and_max_cost_usd_validate_and_resolve() {
+        use crate::sandbox::Stage;
+        let default_cfg: ConfigV2 = toml::from_str("[execution]\n").unwrap();
+        assert_eq!(default_cfg.execution.timeout_seconds(&Stage::Agent), 600);
+        assert_eq!(default_cfg.execution.timeout_seconds(&Stage::Build), 600);
+
+        let cfg: ConfigV2 = toml::from_str(
+            "[execution]\ncommand_timeout_seconds = 600\nagent_timeout_seconds = 180\n[rsi]\nmax_cost_usd = 2.5\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.execution.timeout_seconds(&Stage::Agent), 180);
+        assert_eq!(cfg.execution.timeout_seconds(&Stage::Build), 600);
+        assert_eq!(cfg.rsi.max_cost_usd, Some(2.5));
+        let fields = |c: &ConfigV2| -> Vec<String> {
+            c.diagnostics(Path::new("client"))
+                .unwrap()
+                .into_iter()
+                .map(|d| d.field)
+                .collect()
+        };
+        assert!(!fields(&cfg).iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "execution.agent_timeout_seconds" | "rsi.max_cost_usd"
+            )
+        }));
+        for (bad_toml, expected) in [
+            (
+                "[execution]\nagent_timeout_seconds = 0\n",
+                "execution.agent_timeout_seconds",
+            ),
+            ("[rsi]\nmax_cost_usd = 0.0\n", "rsi.max_cost_usd"),
+            ("[rsi]\nmax_cost_usd = -1.5\n", "rsi.max_cost_usd"),
+            ("[rsi]\nmax_cost_usd = nan\n", "rsi.max_cost_usd"),
+        ] {
+            let bad: ConfigV2 = toml::from_str(bad_toml).unwrap();
+            assert!(
+                fields(&bad).iter().any(|f| f == expected),
+                "{bad_toml} -> {:?}",
+                fields(&bad)
+            );
         }
     }
 

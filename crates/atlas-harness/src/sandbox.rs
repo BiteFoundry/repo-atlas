@@ -724,6 +724,8 @@ fn build_bwrap_args(inv: &Invocation, root: &Root, masks: &[PathBuf]) -> Result<
                             "/atlas/base.json"
                                 | "/atlas/bin/repo-atlas"
                                 | "/atlas/mcp-config.json"
+                                | "/atlas/metrics.json"
+                                | "/atlas/coverage.json"
                                 | "/bench/before-bin"
                                 | "/bench/after-bin"
                         )
@@ -1285,7 +1287,7 @@ fn custom(execution: &Execution, inv: &Invocation) -> Result<Command> {
                 .is_some_and(|name| names.iter().any(|n| name == *n))
         })
     };
-    let workspace = target(&["src", "frozen-src"]).unwrap_or(&inv.cwd);
+    let workspace = target(&["src", "edit-src", "frozen-src"]).unwrap_or(&inv.cwd);
     let slot = workspace.parent().unwrap_or(workspace);
     for arg in &args[1..] {
         cmd.arg(
@@ -1390,7 +1392,7 @@ pub fn run_with_context(
         .stderr(Stdio::piped())
         .spawn()?;
     let start = Instant::now();
-    let timeout = Duration::from_secs(execution.command_timeout_seconds);
+    let timeout = Duration::from_secs(execution.timeout_seconds(&inv.stage));
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
     let mut pipe = child.stdin.take().unwrap();
