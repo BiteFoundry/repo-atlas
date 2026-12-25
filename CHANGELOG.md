@@ -2,6 +2,45 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.12.0 (2026-12-25)
+
+`atlas-harness` 실전 마찰 제거(준비 워크스페이스 `.git/` 전 깊이 격리), 에이전트 추론 강도·토큰 예산 제어(`--effort`, `rsi.max_tokens`, `--agent agy` 예산 거부, 예산 상향 `--resume`), 그리고 교차 라운드·재시도 학습 루프 고도화(diff-digest `edit` 메모리, train 오라클 불일치 복원, 빌드 실패 통계 기록, v2 `exhausted` 회피 및 토너먼트 전략 순환)를 통합한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1`, `ABIN` v1, `atlas-harness-progress/1`, `atlas-harness-status/1` **유지** (`log.jsonl`, `report.json`, `rsi-memory.jsonl`은 기존 스키마에 선택 키 `edit`, `fnHash`, `strategy` 및 v2 빌드 실패 행의 `changedFiles`/`stats`만 추가되어 하위 호환 유지)
+- **v2 설정 지문 & `--resume` 호환성**:
+  - 예산 상향 `--resume`을 지원하기 위해 `rsi.max_cost_usd`와 `rsi.max_tokens`를 `s0_config_sha256`과 `agent_config_sha256` 양쪽에서 제외했다. `v0.11.0`에서 `max_cost_usd`를 설정해 중단된 실행은 `v0.11.0`으로 마무리해야 한다(`max_cost_usd` 미설정 실행과 `--baseline-only` 후 전환은 지문이 바이트 단위로 동일하다).
+  - `max_cost_usd` 또는 `max_tokens`로 중단된 실행의 상한을 높이거나 제거하고 `--resume`하면 `stopReason`을 초기화하면서 누적 라운드·경과 시간·사용량을 보존한 채 이어서 실행한다(상한을 유지한 채 재개하면 에이전트 호출 0회로 즉시 동일 사유 종료).
+  - `--agent agy`는 토큰·비용을 보고하지 않으므로 `rsi.max_cost_usd` 또는 `rsi.max_tokens`와 함께 지정하면 시작 시 오류로 거부한다.
+  - `--effort`는 지정된 경우에만 `agent_config_sha256`에 포함된다(미지정 시 `v0.11.0`과 동일).
+- **`.git/` 격리 주의 사항**:
+  - 전 깊이 `.git` 생략이 `p4_have` `external_inputs` 워크에도 적용되므로 외부 입력 폴더 안에 `.git`을 둔 경우 `snapshotId`가 달라진다.
+  - 빌드 스크립트가 후보 슬롯 안에서 `git describe`/`git rev-parse` 등을 호출하면 `.git`이 생략되어 저장소를 찾지 못한다.
+  - `v0.11.0`에서 `.git`을 포함한 `prepared` 실행을 `v0.12.0`으로 `--resume`하면 `originalClientDrifted`가 보고되므로 새 실행으로 시작해야 한다(v1 Git 워크트리 동작은 무영향).
+- **파싱 캐시 (`EXTRACT_VERSION = 1`, `repo-atlas-cpp-cache/28` / `AC28` 유지)**: `v0.11.0`에서 생성한 `.r28` TU/PCH 캐시를 100% 재사용한다.
+- **묶은 형식(`packed`)**: 판 **4 유지**(`v0.12.0` 버전 동기화에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.12.0`**으로 동기화
+
+### 주요 변경 사항
+
+- **준비 워크스페이스 `.git/` 전 깊이 격리 (`crates/atlas-harness/src/{baseline.rs, prepare.rs}`)**:
+  - `prepared` 트리 워크, `prepare`(루트 및 링크된 외부 입력 폴더), `p4_have` `external_inputs` 워크에서 모든 깊이의 `.git` 항목(디렉터리, 워크트리/서브모듈 파일, 심볼릭 링크)을 일관 생략해 원본 Git 저장소의 거대한 `.git/`이 후보 슬롯 복사·해시·동결로 유입되는 문제를 제거
+  - `verify_prepared`는 구버전 `v0.11.0` `prepared_manifest`의 `.git` 경로 구성요소를 포함한 레거시 파일 행을 건너뛰도록 호환 처리(v1 Git 워크트리 미변경)
+- **에이전트 추론 강도(`--effort`) · 토큰 예산(`rsi.max_tokens`) · 예산 상향 `--resume` (`crates/atlas-harness/src/{main.rs, agent.rs, config.rs, usage.rs, workspace.rs, workspace/round.rs}`)**:
+  - `atlas-harness run`에 `--effort <low|medium|high|xhigh|max>`(`requires = "agent"`, `conflicts_with = "agent_cmd"`)를 추가해 `claude`(`--effort`), `codex`(`-c model_reasoning_effort=...`, 후행 `-` 앞), `agy`(`--effort`) 프리셋에 전달
+  - `[rsi] max_tokens`(`> 0`)를 추가해 `AgentUsage::total_tokens()`(`input + output + cache_read + cache_write`) 기준으로 라운드 시작 및 새 에이전트 배치 직전에 검사하고 초과 시 `stopReason = "max_tokens"`로 정상 중단(Claude·Codex 모두 지원, `--agent agy`는 시작 시 거부)
+  - `max_cost_usd`·`max_tokens`를 설정 지문에서 분리하고 예산 도달 종료 상태의 `--resume` 시 `stopReason`만 초기화해 S0 재실행 없이 예산 증액 재개 지원
+- **Diff-Digest 학습 메모리 · train 오라클 복원 · 빌드 실패 통계 (`crates/atlas-harness/src/{patch.rs, gate.rs, ratchet.rs, ledger.rs, memory.rs, context.rs, workspace/round.rs}`)**:
+  - `patch::digest(patch)`(최대 400자, 헝크 줄 수 추적으로 `--- `/`+++ ` 본문 라인 오인 방지)를 도입해 v1(`git -c core.quotepath=false diff --cached --no-ext-diff --no-color -U0`)과 v2 로그 행에 선택적 `edit` 요약을 기록하고, v2 빌드 실패 행에도 `changedFiles`·`stats`·`edit`를 기록하며 `CarryOver.diff_stat`에 `edit`을 덧붙여 동일 기각 편집 반복을 차단
+  - `project_v2_rows_for_learning` 및 v1 프롬프트 빌더가 holdout 사유 행의 `edit`을 항상 제거해 holdout 정보 유출을 원천 차단하고, `MemoryView::new`는 holdout 역할 필터를 `e.lesson`에만 적용하며 `lesson + edit` 조합으로 중복 제거(기존 `edit` 미포함 프롬프트는 바이트 단위 동일 유지)
+  - `ledger::learning_reason`이 train 접두 오라클 불일치(`{train}: expected ... first difference at byte offset ...`)를 `measurement_failed`로 뭉개지 않고 보존해 다음 시도가 정확한 바이트 불일치 위치를 학습하도록 개선
+- **v2 `exhausted` 필터링 · 토너먼트 전략 순환 & 문서 동기화 (`crates/atlas-harness/src/{ledger.rs, triage.rs, beam.rs, workspace/adopt.rs, workspace/round.rs}`, `docs/P4-RSI-GUIDE.md`, `docs/skills/repo-atlas/SKILL.md`, `README.md`)**:
+  - v2 로그 행에 `fnHash`를 기록하고 `ledger::exhausted`를 v2로 확장(`stack == true` 재적용 행·`fnHash` 없는 구 행 제외, `ParentMap::{parent_fn_key, parent_candidate_key}`로 `--atlas-mode candidates-only` 마이크로·매크로 키 일치)해 `FsWorkspace::queue`가 실제 소진된 함수를 `triage`에서 회피
+  - `beam::strategy_for_arm(tournament, arm_index)`로 단일 후보 토너먼트(`group.len() == 1 && beam_width > 1`)에서 `beam::STRATEGIES`를 arm별로 순환 주입하고 `row["strategy"]`에 기록(`beam_width == 1`은 변화 없음)
+  - `docs/P4-RSI-GUIDE.md`, `docs/skills/repo-atlas/SKILL.md`, `README.md`를 `v0.12.0` 계약으로 동기화
+
 ## v0.11.0 (2026-12-25)
 
 `v0.10.0` `yaml-cpp` 실전 Live RSI Dogfood에서 확인한 6건의 현장 결함(GoogleTest `DISABLED_*` 오기각, 타임아웃 시 0바이트 `agent.log` 및 에이전트 자체 빌드·벤치마크 낭비, S0→slot 1 `ccache` 경로 불일치, `final_verify` clean build 캐시 유출, GCC `[abi:...]` 인제스트 미매핑, 밀봉 `0o555` 후보 슬롯 잔존)을 해소하고, 에이전트 운영·비용 제어(`execution.agent_timeout_seconds`, `rsi.max_cost_usd`, 스트리밍 `agent.log` + 토큰·비용/`$/win` 표출), MCP `--metrics`/`--coverage` 사이드카 자동 연동, `atlas-harness init` v2 스캐폴딩, 그리고 `SKILL.md`·`AGENT-PROMPT.md` 최신화를 통합한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
