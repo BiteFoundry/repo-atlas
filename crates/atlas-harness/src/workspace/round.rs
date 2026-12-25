@@ -10,9 +10,7 @@ use crate::{
     baseline::{self, Manifest},
     cdb_remap::{self, CandidateIdentity, Coverage, CoverageError},
     config::{self, CmdSpec, Sandbox},
-    context, cpp, gate, ledger, load_atlas,
-    measure::WorkloadBench,
-    patch,
+    context, cpp, gate, ledger, load_atlas, patch,
     progress::{Attempt, ProgressWriter},
     report,
     sandbox::{self, Stage},
@@ -20,14 +18,80 @@ use crate::{
     triage::{self, Candidate},
 };
 use anyhow::{Context, Error, Result, ensure};
-use retry::{CarryOver, CarryOverMap};
+use atlas_engine::{MetricsSidecar, TestMatch};
+use atlas_model::Atlas;
+use retry::{CarryOver, CarryOverKind, CarryOverMap};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Lets `max_builds` slots build at once, and none while a benchmark is measured or waits to be:
+/// a build would take the processors from the pair that is timed.
+struct BuildGate {
+    state: Mutex<GateState>,
+    cv: Condvar,
+}
+#[derive(Default)]
+struct GateState {
+    active_builds: usize,
+    bench_waiting: bool,
+    bench_active: bool,
+    max_builds: usize,
+}
+struct BuildPermit<'a>(&'a BuildGate);
+struct BenchPermit<'a>(&'a BuildGate);
+impl BuildGate {
+    fn new(max_builds: usize) -> Self {
+        let state = GateState {
+            max_builds,
+            ..Default::default()
+        };
+        Self {
+            state: Mutex::new(state),
+            cv: Condvar::new(),
+        }
+    }
+    // The counters are whole between two statements: a worker that panicked broke none of them.
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn acquire_build(&self) -> BuildPermit<'_> {
+        let busy = |g: &mut GateState| {
+            g.bench_active || g.bench_waiting || g.active_builds >= g.max_builds
+        };
+        let waited = self.cv.wait_while(self.lock(), busy);
+        waited.unwrap_or_else(PoisonError::into_inner).active_builds += 1;
+        BuildPermit(self)
+    }
+    /// For the one thread that measures.
+    fn acquire_bench(&self) -> BenchPermit<'_> {
+        let mut state = self.lock();
+        state.bench_waiting = true;
+        let waited = self.cv.wait_while(state, |g| g.active_builds > 0);
+        waited.unwrap_or_else(PoisonError::into_inner).bench_active = true;
+        BenchPermit(self)
+    }
+}
+impl Drop for BuildPermit<'_> {
+    fn drop(&mut self) {
+        self.0.lock().active_builds -= 1;
+        self.0.cv.notify_all();
+    }
+}
+impl Drop for BenchPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        (state.bench_active, state.bench_waiting) = (false, false);
+        drop(state);
+        self.0.cv.notify_all();
+    }
+}
 
 struct Round<'a> {
     fs: &'a FsWorkspace,
@@ -39,6 +103,11 @@ struct Round<'a> {
     clock: &'a Clock,
     round: u32,
     progress: Option<&'a ProgressWriter>,
+    /// The atlas of `parent`, read once for every slot and round on it.
+    base: Arc<Atlas>,
+    /// The profile that the agents of this round read, and the one of the round before it.
+    sidecar: Option<&'a MetricsSidecar>,
+    previous: Option<&'a MetricsSidecar>,
 }
 /// Tells `progress` of what `candidate` did in `round` and the slot `s`.
 fn tell(
@@ -65,20 +134,65 @@ struct Pass {
     candidate: Candidate,
     score: f64,
     agent_log: Option<String>,
+    arm_index: usize,
+}
+/// What a worker's `prepare` leaves besides its result, also when it fails.
+#[derive(Default)]
+struct Byproducts {
+    /// The new files that workspace.new_files = "discard" removed.
+    discarded: Vec<String>,
+    /// The tests that reach the candidate: what the fast test runs.
+    selected: Vec<TestMatch>,
+    /// The frozen edits and the error of a build that failed, but not by its time limit.
+    build_fail: Option<(FrozenSource, String)>,
+}
+/// Best first, and of two that score the same the arm that comes first: workers finish in any
+/// order.
+fn rank(passes: &mut [Pass]) {
+    passes.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.arm_index.cmp(&b.arm_index))
+    });
+}
+/// Gives `log` the rejects among the finished positions that come next in the batch's order.
+/// `pending` has none for a position that passed.
+fn flush_in_order(
+    pending: &mut BTreeMap<usize, Option<Value>>,
+    next_flush_pos: &mut usize,
+    mut log: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    while let Some(entry) = pending.remove(next_flush_pos) {
+        if let Some(row) = entry {
+            log(row)?;
+        }
+        *next_flush_pos += 1;
+    }
+    Ok(())
 }
 impl Round<'_> {
     /// What the run has tried so far, for the prompt of `c`: its own failures, then the rest.
-    /// The edits of the failure in `carried` are in the slot.
-    fn history(&self, c: &Candidate, carried: Option<&CarryOver>) -> Result<String> {
+    /// The edits of the failure in `carried` are in the slot. `rows` is the log.
+    fn history(&self, c: &Candidate, carried: Option<&CarryOver>, rows: &[Value]) -> String {
         let (fs, roles) = (self.fs, &self.learning.roles);
-        let rows = fs.log_rows()?;
-        let retry = match carried {
-            Some(carry) => {
-                ledger::v2_cumulative_retry_feedback(carry, &rows, roles, fs.id(), &c.id)
+        let retry = match carried.map(|carry| (carry, &carry.kind)) {
+            Some((carry, CarryOverKind::Bench(_))) => {
+                ledger::v2_cumulative_retry_feedback(carry, rows, roles, fs.id(), &c.id)
             }
-            None => ledger::v2_retry_feedback(&rows, roles, fs.id(), &c.id),
+            Some((carry, CarryOverKind::Error { stage, detail })) => {
+                ledger::v2_error_carry_over_feedback(
+                    carry,
+                    stage,
+                    detail,
+                    rows,
+                    roles,
+                    fs.id(),
+                    &c.id,
+                )
+            }
+            None => ledger::v2_retry_feedback(rows, roles, fs.id(), &c.id),
         };
-        let mut rows = ledger::project_v2_rows_for_learning(&rows, roles);
+        let mut rows = ledger::project_v2_rows_for_learning(rows, roles);
         rows.retain(|r| r["outcome"] != "reject" || ledger::candidate_id(r) != Some(&c.id));
         // The section reads the columns of a version 1 log.
         for row in &mut rows {
@@ -104,54 +218,48 @@ impl Round<'_> {
             .map(String::as_str)
             .collect();
         let others = ledger::prompt_section_for_cluster(&rows, fs.id(), &ids, &[&c.file]);
-        Ok(format!("{}\n{others}", retry.trim_start())
+        format!("{}\n{others}", retry.trim_start())
             .trim_start()
-            .into())
+            .into()
+    }
+    /// The error of a failed `stage` for the next attempt to fix, when the run carries errors over.
+    fn error_kind(&self, stage: &'static str, detail: String) -> Option<CarryOverKind> {
+        let on = self.fs.config.rsi.carry_over_on_error;
+        on.then(|| CarryOverKind::error(stage, detail, &self.learning.roles))
+            .flatten()
     }
     /// Under the run folder, where no sandbox stage can change it.
     fn agent_log(&self, s: &Slot) -> String {
         format!("reports/{}/attempt-{}/agent.log", s.name(), s.attempt)
     }
-    fn agent(&self, s: &Slot, c: &Candidate, carried: Option<&CarryOver>) -> Result<()> {
+    /// The tests that reach `c`, by the context that the agent was given.
+    fn agent(
+        &self,
+        s: &Slot,
+        c: &Candidate,
+        carried: Option<&CarryOver>,
+        rows: &[Value],
+    ) -> Result<Vec<TestMatch>> {
         let cfg = &self.fs.config;
         let src = s.work.join("src");
         let parent = self.fs.snapshot(self.parent);
-        let base = load_atlas(&parent.join("base.json"))?;
-        let profile = |round: u32| {
-            let mut queue = self.args.queue.clone();
-            let file = self.fs.private().join(format!("metrics-{round}.json"));
-            let measured = file.is_file();
-            if measured {
-                queue.metrics = Some(file);
-            }
-            anyhow::Ok((queue.sidecar()?, measured))
-        };
-        let (sidecar, measured) = profile(self.round)?;
-        let previous = match self.round.checked_sub(1) {
-            Some(round) if measured => profile(round)?,
-            _ => (None, false),
-        };
+        let base = &*self.base;
         let root = parent.join("src").join(&cfg.workspace.source_subdir);
         let mut briefed = c.clone();
         let briefs = std::slice::from_mut(&mut briefed);
         let coverage = self.fs.coverage.as_ref().map(|(sidecar, _)| sidecar);
-        triage::attach_briefs_with_coverage(
-            &base,
-            briefs,
-            sidecar.as_ref(),
-            Some(&root),
-            coverage,
-        )?;
+        triage::attach_briefs_with_coverage(base, briefs, self.sidecar, Some(&root), coverage)?;
         let pack = context::pack_with_memory_with_coverage(
-            &base,
+            base,
             &root,
             &briefed,
-            sidecar.as_ref(),
-            previous.0.as_ref().filter(|_| previous.1),
-            &self.history(c, carried)?,
+            self.sidecar,
+            self.previous,
+            &self.history(c, carried, rows),
             self.learning.lessons(&c.id),
             coverage,
         )?;
+        let (text, selected) = pack.map(|p| (p.text, p.tests)).unwrap_or_default();
         let mut prompt = format!(
             "Optimize {:?} in {} {}:{} (analysis root {}). Preserve behavior, calls and tests. Edit existing writable files only. Arm {}.\n{}",
             cfg.rsi.objective,
@@ -160,30 +268,29 @@ impl Round<'_> {
             c.line,
             cfg.workspace.source_subdir.display(),
             s.name(),
-            pack.map(|p| p.text).unwrap_or_default()
+            text
         );
         let host = s.attempt();
-        let inside = if cfg.execution.sandbox == Sandbox::Bwrap {
-            Path::new("/atlas")
+        let bwrap = cfg.execution.sandbox == Sandbox::Bwrap;
+        let inside = if bwrap { Path::new("/atlas") } else { &host };
+        // Outside bwrap the MCP server runs the control binary and reads the parent's atlas where
+        // they are: a copy would cost the time, and on Windows the binary its suffix.
+        let (bin, base_json) = if bwrap {
+            (inside.join("bin/repo-atlas"), inside.join("base.json"))
         } else {
-            &host
+            (self.fs.control(), parent.join("base.json"))
         };
-        let bin = inside.join("bin/repo-atlas");
         if agent::has_mcp(self.args.agent) {
             prompt.push_str(agent::MCP_GUIDE);
-            if inside == host {
-                fs::create_dir(host.join("bin"))?;
-                fs::copy(self.fs.control(), &bin)?;
-                fs::copy(parent.join("base.json"), host.join("base.json"))?;
-            }
         }
-        let (cmd, stdin) = agent::command_paths_for_sandbox(
+        let (cmd, stdin) = agent::command_paths_for_sandbox_with_base(
             self.args,
             inside,
             &src,
             Some(&bin),
+            &base_json,
             &host,
-            cfg.execution.sandbox == Sandbox::Bwrap,
+            bwrap,
         )?;
         #[cfg(unix)]
         let argv = vec!["sh".into(), "-c".into(), cmd];
@@ -213,12 +320,12 @@ impl Round<'_> {
             if !config.exists() {
                 save(
                     &config,
-                    &json!({"mcpServers":{"repo_atlas":{"command":bin,"args":["mcp",inside.join("base.json")]}}}),
+                    &json!({"mcpServers":{"repo_atlas":{"command":bin,"args":["mcp",base_json]}}}),
                 )?;
             }
             for (from, to) in [
                 (self.fs.control(), bin),
-                (parent.join("base.json"), inside.join("base.json")),
+                (parent.join("base.json"), base_json),
                 (config, inside.join("mcp-config.json")),
             ] {
                 bind(&mut inv, &from, &to, false);
@@ -269,15 +376,18 @@ impl Round<'_> {
             &out.stderr,
         ];
         fs::write(log, parts.concat())?;
-        check_exit(&inv.stage, &out)
+        check_exit(&inv.stage, &out)?;
+        Ok(selected)
     }
+    /// `rows` is the log as it was before the batch, and `builds` what its builds wait at.
     fn prepare(
         &self,
         s: &Slot,
         c: &Candidate,
         patch: Option<&[u8]>,
         carried: Option<&CarryOver>,
-        discarded: &mut Vec<String>,
+        (rows, builds): (&[Value], &BuildGate),
+        left: &mut Byproducts,
     ) -> Result<(FrozenSource, CandidateIdentity)> {
         s.init()?;
         if let Some(diff) = patch {
@@ -290,16 +400,27 @@ impl Round<'_> {
             }
         } else {
             self.stage(s, c, "agent");
-            self.agent(s, c, carried)?;
+            left.selected = self.agent(s, c, carried, rows)?;
         }
         let is_macro = !c.members.is_empty();
+        let discarded = &mut left.discarded;
         let frozen = (self.fs).freeze(self.parent, s, self.manifest, is_macro, discarded)?;
         self.clock.check(self.fs)?;
         let cdb = self.fs.generate(s)?;
         let generated = tree_hash(&s.work.join("gen"))?;
         self.clock.check(self.fs)?;
+        let permit = builds.acquire_build();
         self.stage(s, c, "build");
-        self.fs.build(s)?;
+        let built = self.fs.build(s);
+        // Before the result is sent: the thread that measures waits for no build that is over.
+        drop(permit);
+        if let Err(e) = built {
+            let detail = format!("{e:#}");
+            if !detail.contains("timed out") {
+                left.build_fail = Some((frozen, detail));
+            }
+            return Err(e);
+        }
         let id = CandidateIdentity::compute(
             &self.parent.snapshot_id,
             &frozen.source_sha256,
@@ -313,18 +434,29 @@ impl Round<'_> {
         let event = |p: &ProgressWriter, a: &Attempt| p.attempt_stage(a, name);
         tell(self.progress, self.round, s, &c.id, event);
     }
-    /// `missed` gets the training measurements of a change that only they reject: the next attempt
-    /// may go on from it.
+    /// `missed` gets what the next attempt may go on from: the training measurements of a change
+    /// that only they reject, or the error of its tests. `selected` is for the fast test, none for
+    /// a reapplied pass: only all the tests tell of it on its new parent.
     fn verify(
         &self,
         s: &Slot,
         c: &Candidate,
         (frozen, id): (&FrozenSource, &CandidateIdentity),
         row: &mut Value,
-        missed: &mut Option<Vec<WorkloadBench>>,
+        (builds, selected): (&BuildGate, Option<&[TestMatch]>),
+        missed: &mut Option<CarryOverKind>,
     ) -> Result<()> {
         let p = self.fs.snapshot(self.parent);
         let host = s.attempt();
+        if let Some(selected) = selected {
+            if self.fs.config.execution.fast_test.is_some() {
+                self.stage(s, c, "fast_test");
+            }
+            if let Some(failed) = self.fs.fast_test(s, selected)? {
+                *missed = self.error_kind("fast_test", failed.clone());
+                return Err(Error::msg(failed));
+            }
+        }
         let bench = Bench {
             clock: Some(self.clock),
             fs: self.fs,
@@ -334,31 +466,43 @@ impl Round<'_> {
             wall_only: Cell::default(),
         };
         self.stage(s, c, "benchmark");
-        let measured = bench.measure(row)?;
+        let measured = {
+            // Only the pairs are timed: the other checks may share the processors with builds.
+            let _alone = builds.acquire_bench();
+            bench.measure(row)?
+        };
         if measured.carry_over_eligible {
-            *missed = Some(measured.train);
+            *missed = Some(CarryOverKind::Bench(measured.train));
         }
         measured.verdict.map_err(Error::msg)?;
         self.clock.check(self.fs)?;
         self.stage(s, c, "tests");
-        let tests = completed(self.fs.tests(s)?.1)?;
-        test_runner::compare(
-            &load(&self.fs.private().join("baseline/tests.json"))?,
-            &load(&p.join("tests.json"))?,
-            &tests,
-        )?;
+        let (_, outcome, tail) = self.fs.tests_with_output(s)?;
+        let s0 = load(&self.fs.private().join("baseline/tests.json"))?;
+        let before = load(&p.join("tests.json"))?;
+        let tests = completed(outcome).and_then(|tests| {
+            test_runner::compare(&s0, &before, &tests)?;
+            Ok(tests)
+        });
+        let tests = tests.inspect_err(|e| {
+            let mut detail = format!("{e:#}");
+            if !tail.is_empty() && !detail.contains(&tail) {
+                detail = format!("{detail}\n{tail}");
+            }
+            *missed = self.error_kind("tests", detail);
+        })?;
         save(&host.join("tests.json"), &tests)?;
         save(&host.join("changed-files.json"), &frozen.changed_files)?;
         self.clock.check(self.fs)?;
         self.stage(s, c, "index");
-        let base = load_atlas(&p.join("base.json"))?;
+        let base = &*self.base;
         let s0 = load(&self.fs.s0().work.join("coverage.json"))?;
         let parent = load(&p.join("coverage.json"))?;
         let check =
             |cov: &Coverage| cdb_remap::check_coverage_v2(&s0, &parent, cov, &frozen.changed_files);
         let (delta, mut cov) = self.fs.index(s, &id.candidate_id, Some(&p), false, false)?;
         let mut head = match check(&cov) {
-            Ok(()) => cpp::apply_update(&base, &crate::read(&delta)?, &cov).map_err(Error::msg)?,
+            Ok(()) => cpp::apply_update(base, &crate::read(&delta)?, &cov).map_err(Error::msg)?,
             // The same sources fail the same way in a full index.
             Err(e @ CoverageError::Regression(_)) => return Err(e.into()),
             Err(e) => {
@@ -379,15 +523,17 @@ impl Round<'_> {
             tool_version: None,
         });
         row["graphCheck"] = json!("verified");
-        gate::graph_gate(&base, &head, true).map_err(Error::msg)?;
+        gate::graph_gate(base, &head, true).map_err(Error::msg)?;
         row["graphPreserved"] = json!(true);
         if let Some(limits) = &self.fs.config.gate.complexity {
-            gate::complexity_gate(&base, &head, limits).map_err(Error::msg)?;
+            gate::complexity_gate(base, &head, limits).map_err(Error::msg)?;
         }
         save(&host.join("base.json"), &head)?;
         save(&host.join("coverage.json"), &cov)
     }
-    // Build in parallel, then measure one pair at a time to avoid competing benchmarks.
+    // Each worker sends its slot as soon as it is built, and this thread checks them as they come,
+    // measuring one pair at a time while no build runs. The log and the passes keep the order of
+    // the jobs all the same.
     // `reapply` puts an earlier pass on the current parent instead of calling the agent.
     // Each job has its arm of the group. One with a carry-over starts from what its last attempt
     // left. Returned with the passes: what this attempt leaves for the next one.
@@ -418,27 +564,37 @@ impl Round<'_> {
             slots.push(s);
         }
         disjoint(&slots)?;
+        // Read here once: no worker reads the log while this thread appends to it.
+        let base_rows = self.fs.log_rows()?;
+        let max_builds = self.fs.config.rsi.build_concurrency;
+        let builds = BuildGate::new(max_builds.unwrap_or(jobs.len()).max(1));
         let mut passes = Vec::new();
         let mut rejected = Vec::new();
         let mut kept = Vec::new();
+        let mut pending_rejects = BTreeMap::new();
+        let mut next_flush_pos = 0;
         std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = mpsc::channel();
+            let shared = (base_rows.as_slice(), &builds);
             let threads = slots
                 .into_iter()
                 .zip(jobs)
                 .enumerate()
-                .map(|(i, (s, (arm, c)))| {
+                .map(|(pos, (s, (arm, c)))| {
+                    let tx = tx.clone();
                     scope.spawn(move || {
                         let start = Instant::now();
-                        let mut discarded = vec![];
-                        let result = self.prepare(&s, c, patch, carry(i), &mut discarded);
-                        (s, *arm, c, discarded, result, start.elapsed())
+                        let mut left = Byproducts::default();
+                        let result = self.prepare(&s, c, patch, carry(pos), shared, &mut left);
+                        // No one listens after an error that ends the batch.
+                        let _ = tx.send((pos, s, *arm, c, left, result, start.elapsed()));
                     })
                 })
                 .collect::<Vec<_>>();
-            for thread in threads {
-                let (mut s, arm_index, c, discarded, prepared, preparing) = thread
-                    .join()
-                    .map_err(|_| Error::msg("beam worker panicked"))?;
+            // Else the loop waits for a sender that sends nothing.
+            drop(tx);
+            let drained = rx.into_iter().try_for_each(|msg| -> Result<()> {
+                let (pos, mut s, arm_index, c, left, prepared, preparing) = msg;
                 let mut row = json!({
                     "run":self.fs.id(),"round":self.round,"attempt":attempt,"candidate":c,
                     "parentId":self.parent.snapshot_id,"graphCheck":"unverified",
@@ -452,18 +608,23 @@ impl Round<'_> {
                 if let Some(log) = &agent_log {
                     row["agentLog"] = json!(log);
                 }
-                if !discarded.is_empty() {
-                    row["discardedFiles"] = json!(discarded);
+                if !left.discarded.is_empty() {
+                    row["discardedFiles"] = json!(left.discarded);
                 }
                 let verifying = Instant::now();
                 let (mut missed, mut diff_stat) = (None, String::new());
+                if let Some((f, detail)) = left.build_fail {
+                    diff_stat = retry::format_patch_stats(&f.stats);
+                    missed = self.error_kind("build", detail);
+                }
+                let selected = reapply.is_none().then_some(left.selected.as_slice());
                 let result = prepared.and_then(|(f, id)| {
                     row["identity"] = json!(id);
                     row["snapshotId"] = json!(id.candidate_id);
                     row["changedFiles"] = json!(f.changed_files);
                     row["stats"] = json!(f.stats);
                     diff_stat = retry::format_patch_stats(&f.stats);
-                    self.verify(&s, c, (&f, &id), &mut row, &mut missed)?;
+                    self.verify(&s, c, (&f, &id), &mut row, (&builds, selected), &mut missed)?;
                     Ok((f, id))
                 });
                 row["ts"] = json!(utc_now());
@@ -487,7 +648,9 @@ impl Round<'_> {
                             candidate: c.clone(),
                             score,
                             agent_log,
+                            arm_index,
                         });
+                        pending_rejects.insert(pos, None);
                     }
                     Err(e) => {
                         let reason = format!("{e:#}");
@@ -496,11 +659,8 @@ impl Round<'_> {
                         row["tainted"] = json!(s.tainted);
                         row["outcome"] = json!("reject");
                         row["reason"] = json!(reason);
-                        self.fs.append(&row)?;
                         done(&s, c, &row);
-                        rejected.push(row);
-                        if let Some(workloads) = missed.filter(|_| !s.tainted && reapply.is_none())
-                        {
+                        if let Some(kind) = missed.filter(|_| !s.tainted && reapply.is_none()) {
                             kept.push(CarryOver {
                                 parent_id: self.parent.snapshot_id.clone(),
                                 round: self.round,
@@ -509,16 +669,27 @@ impl Round<'_> {
                                 attempt,
                                 frozen_src: s.src(),
                                 diff_stat,
-                                kind: retry::CarryOverKind::Bench(workloads),
+                                kind,
                             });
                         }
+                        pending_rejects.insert(pos, Some(row));
                     }
                 }
-                self.clock.save(self.fs, self.round)?;
-            }
+                // What an error leaves unlogged, a resumed run tries again.
+                flush_in_order(&mut pending_rejects, &mut next_flush_pos, |row| {
+                    self.fs.append(&row)?;
+                    rejected.push(row);
+                    Ok(())
+                })?;
+                self.clock.save(self.fs, self.round)
+            });
+            // Every one of them, also after an error: the scope would panic for one left unjoined.
+            let panicked = threads.into_iter().filter_map(|t| t.join().err()).count();
+            drained?;
+            ensure!(panicked == 0, "beam worker panicked");
             Ok(())
         })?;
-        passes.sort_by(|a, b| b.score.total_cmp(&a.score));
+        rank(&mut passes);
         self.learning.remember_new(&rejected)?;
         Ok((passes, kept))
     }
@@ -607,17 +778,18 @@ impl FsWorkspace {
         let args = roots.iter().flat_map(|r| [flag.to_owned(), id(r)]);
         Ok(args.collect())
     }
+    #[allow(clippy::too_many_arguments)]
     fn queue(
         &self,
         learning: &Learning,
         a: &RunArgs,
         m: &Manifest,
         parent: &Current,
+        atlas: &Arc<Atlas>,
         corpus: &Path,
         round: u32,
     ) -> Result<Vec<Candidate>> {
         let p = self.snapshot(parent);
-        let atlas = load_atlas(&p.join("base.json"))?;
         let allowed = baseline::editable_baseline_files(&self.config, m)?;
         let files = allowed
             .values()
@@ -639,7 +811,7 @@ impl FsWorkspace {
             .extend(excluded.into_iter().map(str::to_owned));
         let supplied = self.s0().work.join(TRIAGE_ATLAS);
         let supplied = (supplied.is_file().then(|| load_atlas(&supplied))).transpose()?;
-        let map = (supplied.as_ref()).map(|s| adopt::ParentMap::new(s, &atlas));
+        let map = (supplied.as_ref()).map(|s| adopt::ParentMap::new(s, atlas));
         let profile = &self.config.profile;
         let mut roots = vec![];
         if !(profile.cpu_cmd.is_empty() && profile.mem_cmd.is_empty()) {
@@ -724,7 +896,7 @@ impl FsWorkspace {
             supplied
                 .as_ref()
                 .filter(|_| chosen.is_some())
-                .unwrap_or(&atlas),
+                .unwrap_or(atlas),
             &queue,
             r.objective,
             sidecar.as_ref(),
@@ -743,6 +915,43 @@ impl FsWorkspace {
             Some(map) => found.into_iter().filter_map(|c| map.candidate(c)).collect(),
             None => found,
         })
+    }
+    /// The atlas of the snapshot `of`. `last` keeps the one read last: it is read again only for
+    /// another parent, which a promotion makes.
+    fn parent_atlas(
+        &self,
+        last: &mut Option<(String, Arc<Atlas>)>,
+        of: &Current,
+    ) -> Result<Arc<Atlas>> {
+        if let Some((_, atlas)) = last.as_ref().filter(|(id, _)| *id == of.snapshot_id) {
+            return Ok(atlas.clone());
+        }
+        let atlas = Arc::new(load_atlas(&self.snapshot(of).join("base.json"))?);
+        *last = Some((of.snapshot_id.clone(), atlas.clone()));
+        Ok(atlas)
+    }
+    /// What the agents of `round` read of its profile, else of the one given to the run, and of
+    /// the round before when both were measured.
+    fn round_profiles(
+        &self,
+        a: &RunArgs,
+        round: u32,
+    ) -> Result<(Option<MetricsSidecar>, Option<MetricsSidecar>)> {
+        let profile = |round: u32| {
+            let mut queue = a.queue.clone();
+            let file = self.private().join(format!("metrics-{round}.json"));
+            let measured = file.is_file();
+            if measured {
+                queue.metrics = Some(file);
+            }
+            anyhow::Ok((queue.sidecar()?, measured))
+        };
+        let (sidecar, measured) = profile(round)?;
+        let previous = match round.checked_sub(1) {
+            Some(round) if measured => profile(round)?,
+            _ => (None, false),
+        };
+        Ok((sidecar, previous.0.filter(|_| previous.1)))
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn optimize(
@@ -763,6 +972,9 @@ impl FsWorkspace {
         learning.remember(&self.log_rows()?)?;
         // Of this process alone: a resumed run starts every attempt from the parent.
         let mut kept = CarryOverMap::default();
+        let mut parent_atlas = None;
+        let profile = &self.config.profile;
+        let has_profile = !(profile.cpu_cmd.is_empty() && profile.mem_cmd.is_empty());
         for round in first..=r.max_rounds {
             clock.save(self, round)?;
             if expired() {
@@ -772,7 +984,8 @@ impl FsWorkspace {
             let candidates: Vec<Candidate> = if path.is_file() {
                 load(&path)?
             } else {
-                let list = self.queue(learning, a, m, current, corpus, round)?;
+                let base = self.parent_atlas(&mut parent_atlas, current)?;
+                let list = self.queue(learning, a, m, current, &base, corpus, round)?;
                 save(&path, &list)?;
                 list
             };
@@ -787,7 +1000,13 @@ impl FsWorkspace {
             if let Some(p) = progress {
                 p.round_start(round, candidates.len());
             }
+            let (sidecar, previous) = self.round_profiles(a, round)?;
             for group in candidates.chunks(r.beam_width) {
+                // The next round profiles what was promoted and chooses its candidates by that,
+                // in a run that goes on as well as in one resumed after the promotion.
+                if r.reprofile_on_promote && has_profile && promoted > 0 && round < r.max_rounds {
+                    break;
+                }
                 for attempt in 1..=r.max_attempts {
                     let jobs = pending_arms(group, r.beam_width, &rows, round, attempt);
                     if jobs.is_empty() {
@@ -806,6 +1025,9 @@ impl FsWorkspace {
                         corpus,
                         round,
                         progress,
+                        base: self.parent_atlas(&mut parent_atlas, current)?,
+                        sidecar: sidecar.as_ref(),
+                        previous: previous.as_ref(),
                     };
                     let parent = current.snapshot_id.clone();
                     let carried: Vec<_> = (jobs.iter())
@@ -849,6 +1071,9 @@ impl FsWorkspace {
                                 corpus,
                                 round,
                                 progress,
+                                base: self.parent_atlas(&mut parent_atlas, current)?,
+                                sidecar: sidecar.as_ref(),
+                                previous: previous.as_ref(),
                             };
                             let job = [(0, next.candidate.clone())];
                             if let Some(pass) = ctx.batch(&job, attempt, Some(&next), &[])?.0.pop()
@@ -885,5 +1110,113 @@ impl FsWorkspace {
             }
         }
         Ok("max_rounds")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_gate_caps_the_builds_and_a_benchmark_runs_with_none() {
+        let gate = &BuildGate::new(2);
+        let state = || {
+            let s = gate.lock();
+            (s.active_builds, s.bench_waiting, s.bench_active)
+        };
+        // A wait this long without an answer is one that blocks. A slow host only makes it pass.
+        let blocked = Duration::from_millis(50);
+        let soon = Duration::from_secs(30);
+        std::thread::scope(|scope| {
+            let (first, second) = (gate.acquire_build(), gate.acquire_build());
+            let (built, third_built) = mpsc::channel();
+            let (release, third_release) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                let _permit = gate.acquire_build();
+                built.send(()).unwrap();
+                third_release.recv().unwrap();
+            });
+            assert!(third_built.recv_timeout(blocked).is_err());
+            drop(first);
+            third_built.recv_timeout(soon).unwrap();
+            assert_eq!(state(), (2, false, false));
+
+            let (measuring, bench_measuring) = mpsc::channel();
+            let (finish, bench_finish) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                let _permit = gate.acquire_bench();
+                measuring.send(()).unwrap();
+                bench_finish.recv().unwrap();
+            });
+            let waiting = Instant::now();
+            while !state().1 {
+                assert!(waiting.elapsed() < soon);
+                std::thread::yield_now();
+            }
+            // One build is over, and still none may start: the benchmark waits for the other.
+            drop(second);
+            let (built, fourth_built) = mpsc::channel();
+            scope.spawn(move || {
+                let _permit = gate.acquire_build();
+                built.send(()).unwrap();
+            });
+            assert!(fourth_built.recv_timeout(blocked).is_err());
+            assert!(bench_measuring.try_recv().is_err());
+            assert_eq!(state(), (1, true, false));
+
+            release.send(()).unwrap();
+            bench_measuring.recv_timeout(soon).unwrap();
+            assert_eq!(state(), (0, true, true));
+            assert!(fourth_built.recv_timeout(blocked).is_err());
+            finish.send(()).unwrap();
+            fourth_built.recv_timeout(soon).unwrap();
+        });
+        assert_eq!(state(), (0, false, false));
+    }
+
+    #[test]
+    fn passes_and_rejects_keep_the_order_of_the_jobs_whoever_finishes_first() -> Result<()> {
+        let pass = |arm_index: usize, score: f64| -> Result<Pass> {
+            Ok(Pass {
+                slot: Slot {
+                    work: PathBuf::new(),
+                    host: PathBuf::new(),
+                    attempt: 1,
+                    tainted: false,
+                },
+                identity: CandidateIdentity::compute("p", "s", "g", "c", "b"),
+                patch: vec![],
+                candidate: serde_json::from_value(json!({"id":"c","kind":"profile","file":"f",
+                    "line":1,"score":1.0,"reason":"","commands":0,"tests":0}))?,
+                score,
+                agent_log: None,
+                arm_index,
+            })
+        };
+        // As the workers finished: the last arm first.
+        let mut passes = vec![pass(2, 1.0)?, pass(1, 3.0)?, pass(0, 1.0)?, pass(3, 3.0)?];
+        rank(&mut passes);
+        let arms: Vec<_> = passes.iter().map(|p| p.arm_index).collect();
+        assert_eq!(arms, [1, 3, 0, 2]);
+
+        let mut pending = BTreeMap::new();
+        let (mut next, mut logged) = (0, Vec::<Value>::new());
+        for (pos, reject, want) in [
+            (2, true, vec![]),
+            (1, false, vec![]),
+            (0, true, vec!["slot-0-", "slot-2-"]),
+            (4, true, vec!["slot-0-", "slot-2-"]),
+            (3, true, vec!["slot-0-", "slot-2-", "slot-3-", "slot-4-"]),
+        ] {
+            pending.insert(pos, reject.then(|| json!(format!("slot-{pos}-"))));
+            flush_in_order(&mut pending, &mut next, |row| {
+                logged.push(row);
+                Ok(())
+            })?;
+            assert_eq!(logged, want, "{pos}");
+        }
+        assert!(pending.is_empty() && next == 5);
+        Ok(())
     }
 }
