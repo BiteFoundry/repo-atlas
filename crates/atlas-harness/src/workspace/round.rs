@@ -102,6 +102,7 @@ struct Round<'a> {
     corpus: &'a Path,
     clock: &'a Clock,
     round: u32,
+    tournament: bool,
     progress: Option<&'a ProgressWriter>,
     /// The atlas of `parent`, read once for every slot and round on it.
     base: Arc<Atlas>,
@@ -172,6 +173,14 @@ fn flush_in_order(
     }
     Ok(())
 }
+fn format_carry_diff(stats: &patch::PatchStats, edit: &str) -> String {
+    let mut out = retry::format_patch_stats(stats);
+    if !edit.is_empty() {
+        out.push('\n');
+        out.push_str(edit);
+    }
+    out
+}
 impl Round<'_> {
     /// What the run has tried so far, for the prompt of `c`: its own failures, then the rest.
     /// The edits of the failure in `carried` are in the slot. `rows` is the log.
@@ -239,6 +248,7 @@ impl Round<'_> {
         &self,
         s: &Slot,
         c: &Candidate,
+        strategy: Option<&str>,
         carried: Option<&CarryOver>,
         rows: &[Value],
         usage_out: &mut Option<crate::usage::AgentUsage>,
@@ -263,8 +273,9 @@ impl Round<'_> {
             coverage,
         )?;
         let (text, selected) = pack.map(|p| (p.text, p.tests)).unwrap_or_default();
+        let hint = strategy.map_or(String::new(), |s| format!(" {s}"));
         let mut prompt = format!(
-            "Optimize {:?} in {} {}:{} (analysis root {}). Preserve behavior, calls and tests. Edit existing writable files only. Arm {}.\n\
+            "Optimize {:?} in {} {}:{} (analysis root {}). Preserve behavior, calls and tests. Edit existing writable files only. Arm {}.{hint}\n\
              The harness builds, runs tests, checks oracles, and runs A/B benchmarks after you exit. Do not run CMake, full builds, test suites, or benchmarks yourself; make focused edits to existing writable files and exit.\n{}",
             cfg.rsi.objective,
             c.id,
@@ -420,7 +431,7 @@ impl Round<'_> {
     fn prepare(
         &self,
         s: &Slot,
-        c: &Candidate,
+        (c, strategy): (&Candidate, Option<&str>),
         patch: Option<&[u8]>,
         carried: Option<&CarryOver>,
         (rows, builds): (&[Value], &BuildGate),
@@ -434,7 +445,7 @@ impl Round<'_> {
             }
         } else {
             self.stage(s, c, "agent");
-            left.selected = self.agent(s, c, carried, rows, &mut left.usage)?;
+            left.selected = self.agent(s, c, strategy, carried, rows, &mut left.usage)?;
         }
         let is_macro = !c.members.is_empty();
         let discarded = &mut left.discarded;
@@ -625,7 +636,9 @@ impl Round<'_> {
                     scope.spawn(move || {
                         let start = Instant::now();
                         let mut left = Byproducts::default();
-                        let result = self.prepare(&s, c, patch, carry(pos), shared, &mut left);
+                        let strategy = crate::beam::strategy_for_arm(self.tournament, *arm);
+                        let result =
+                            self.prepare(&s, (c, strategy), patch, carry(pos), shared, &mut left);
                         // No one listens after an error that ends the batch.
                         let _ = tx.send((pos, s, *arm, c, left, result, start.elapsed()));
                     })
@@ -640,6 +653,12 @@ impl Round<'_> {
                     "parentId":self.parent.snapshot_id,"graphCheck":"unverified",
                     "graphPreserved":false,"stack":patch.is_some(),"slot":s.name()
                 });
+                if let Some(resolved) = triage::resolve_candidate(&self.base, c) {
+                    row["fnHash"] = json!(resolved.fn_hash);
+                }
+                if let Some(strategy) = crate::beam::strategy_for_arm(self.tournament, arm_index) {
+                    row["strategy"] = json!(strategy);
+                }
                 let log = self.agent_log(&s);
                 let agent_log = match reapply {
                     Some(pass) => pass.agent_log.clone(),
@@ -658,7 +677,13 @@ impl Round<'_> {
                 let verifying = Instant::now();
                 let (mut missed, mut diff_stat) = (None, String::new());
                 if let Some((f, detail)) = left.build_fail {
-                    diff_stat = retry::format_patch_stats(&f.stats);
+                    row["changedFiles"] = json!(f.changed_files);
+                    row["stats"] = json!(f.stats);
+                    let edit = patch::digest(&f.unified_diff);
+                    if !edit.is_empty() {
+                        row["edit"] = json!(edit);
+                    }
+                    diff_stat = format_carry_diff(&f.stats, &edit);
                     missed = self.error_kind("build", detail);
                 }
                 let selected = reapply.is_none().then_some(left.selected.as_slice());
@@ -667,7 +692,11 @@ impl Round<'_> {
                     row["snapshotId"] = json!(id.candidate_id);
                     row["changedFiles"] = json!(f.changed_files);
                     row["stats"] = json!(f.stats);
-                    diff_stat = retry::format_patch_stats(&f.stats);
+                    let edit = patch::digest(&f.unified_diff);
+                    if !edit.is_empty() {
+                        row["edit"] = json!(edit);
+                    }
+                    diff_stat = format_carry_diff(&f.stats, &edit);
                     self.verify(&s, c, (&f, &id), &mut row, (&builds, selected), &mut missed)?;
                     Ok((f, id))
                 });
@@ -754,7 +783,7 @@ pub(super) fn pending_arms(
     let width = if tournament { beam_width } else { group.len() };
     let tried = |arm: usize, c: &Candidate| {
         // Only the arms of a tournament share a candidate. A reapplied pass has another's slot.
-        let same_arm = |v: &Value| !tournament || slot_arm(v).is_none_or(|a| a == arm);
+        let same_arm = |v: &Value| !tournament || ledger::slot_arm(v).is_none_or(|a| a == arm);
         rows.iter().any(|v| {
             v["round"] == round
                 && v["candidate"]["id"] == c.id
@@ -765,11 +794,6 @@ pub(super) fn pending_arms(
     arms.filter(|(arm, c)| !tried(*arm, c))
         .map(|(arm, c)| (arm, c.clone()))
         .collect()
-}
-/// The arm in the name of a log row's slot, `slot-<arm>-<time>`.
-fn slot_arm(row: &Value) -> Option<usize> {
-    let name = row["slot"].as_str()?.strip_prefix("slot-")?;
-    name.split('-').next()?.parse().ok()
 }
 pub(super) fn disjoint(slots: &[Slot]) -> Result<()> {
     let mut paths = Vec::new();
@@ -938,6 +962,7 @@ impl FsWorkspace {
         if let Some(map) = chosen {
             coverage = coverage.map(|c| map.coverage(c));
         }
+        let exhausted = ledger::exhausted(&self.log_rows()?, self.id(), r.max_attempts);
         let found = triage::rsi_candidates_scoped_with_memory_with_coverage(
             supplied
                 .as_ref()
@@ -947,7 +972,7 @@ impl FsWorkspace {
             r.objective,
             sidecar.as_ref(),
             &[],
-            &Default::default(),
+            &exhausted,
             &Default::default(),
             a.target.as_deref(),
             r.scope,
@@ -1047,6 +1072,9 @@ impl FsWorkspace {
             if usage.cost_exceeded(r.max_cost_usd) {
                 return Ok("max_cost_usd");
             }
+            if usage.tokens_exceeded(r.max_tokens) {
+                return Ok("max_tokens");
+            }
             let path = self.private().join(format!("round-{round}.json"));
             let candidates: Vec<Candidate> = if path.is_file() {
                 load(&path)?
@@ -1085,6 +1113,9 @@ impl FsWorkspace {
                     if usage.cost_exceeded(r.max_cost_usd) {
                         return Ok("max_cost_usd");
                     }
+                    if usage.tokens_exceeded(r.max_tokens) {
+                        return Ok("max_tokens");
+                    }
                     let ctx = Round {
                         clock,
                         fs: self,
@@ -1094,6 +1125,7 @@ impl FsWorkspace {
                         parent: current,
                         corpus,
                         round,
+                        tournament: group.len() == 1 && r.beam_width > 1,
                         progress,
                         base: self.parent_atlas(&mut parent_atlas, current)?,
                         sidecar: sidecar.as_ref(),
@@ -1142,6 +1174,7 @@ impl FsWorkspace {
                                 parent: current,
                                 corpus,
                                 round,
+                                tournament: false,
                                 progress,
                                 base: self.parent_atlas(&mut parent_atlas, current)?,
                                 sidecar: sidecar.as_ref(),

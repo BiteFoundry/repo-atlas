@@ -22,6 +22,8 @@ mod rsi_phase4;
 mod v010_harness_perf;
 #[path = "e2e/v011_dogfood_ops.rs"]
 mod v011_dogfood_ops;
+#[path = "e2e/v012_harness_polish.rs"]
+mod v012_harness_polish;
 #[path = "e2e/v057_rsi.rs"]
 mod v057_rsi;
 #[path = "e2e/v080_phase2.rs"]
