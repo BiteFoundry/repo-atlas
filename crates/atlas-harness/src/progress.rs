@@ -163,6 +163,19 @@ impl ProgressWriter {
         row: &Value,
         roles: &BTreeMap<String, String>,
     ) {
+        self.attempt_done_with_usage(attempt, row, roles, None);
+    }
+
+    /// As [`Self::attempt_done`], with the cost and the tokens of the attempt's agent when it told
+    /// them. They are the agent's own, and tell of no workload.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn attempt_done_with_usage(
+        &self,
+        attempt: &Attempt,
+        row: &Value,
+        roles: &BTreeMap<String, String>,
+        usage: Option<&crate::usage::AgentUsage>,
+    ) {
         let mut fields = attempt.fields();
         let seen = ledger::project_v2_rows_for_learning(std::slice::from_ref(row), roles);
         if let Some(row) = seen.first() {
@@ -170,6 +183,14 @@ impl ProgressWriter {
             if let Some(reason) = row["reason"].as_str() {
                 let reason: String = reason.chars().take(REASON_CHARS).collect();
                 fields["reason"] = json!(reason);
+            }
+        }
+        if let Some(usage) = usage {
+            if let Some(cost) = usage.cost_usd {
+                fields["costUsd"] = json!(cost);
+            }
+            if usage.total_tokens() > 0 {
+                fields["tokens"] = json!(usage.total_tokens());
             }
         }
         self.emit("attempt_done", fields);
@@ -373,6 +394,63 @@ mod tests {
         assert_eq!(got[8]["reason"], "the build failed");
         assert_eq!(got[13]["stopReason"], "error");
         assert_eq!(got[14]["stopReason"], "max_rounds");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_attempt_tells_what_its_agent_used_and_still_no_holdout() {
+        use crate::usage::AgentUsage;
+        let dir = fixture::temp("progress-usage");
+        let path = dir.join("p.jsonl");
+        let p = ProgressWriter::open(&path, "r1", false, &[]).unwrap();
+        let roles = [("SECRET_HOLDOUT".to_owned(), "holdout".to_owned())].into();
+        let row = json!({"outcome": "reject", "reason": "SECRET_HOLDOUT: exit 1, 12.5% slower",
+            "agentUsage": {"costUsd": 77.25},
+            "holdouts": [{"name": "SECRET_HOLDOUT", "speedupPct": -12.5}]});
+        let claude = AgentUsage {
+            cost_usd: Some(0.25),
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 3,
+            ..AgentUsage::default()
+        };
+        let codex = AgentUsage {
+            cost_usd: None,
+            ..claude.clone()
+        };
+        let timed_out = AgentUsage::default();
+        p.attempt_done(&ARM, &row, &roles);
+        for usage in [None, Some(&claude), Some(&codex), Some(&timed_out)] {
+            p.attempt_done_with_usage(&ARM, &row, &roles, usage);
+        }
+
+        let text = fs::read_to_string(&path).unwrap();
+        for secret in ["SECRET_HOLDOUT", "12.5", "speedup", "holdouts", "77.25"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+        let got = lines(&path);
+        let told: Vec<_> = (got[1..].iter())
+            .map(|v| {
+                assert_eq!(v["event"], "attempt_done");
+                assert_eq!(v["reason"], ledger::HOLDOUT_FAILED);
+                assert_eq!(
+                    v.as_object().unwrap().len(),
+                    9 + v.get("costUsd").iter().len() + v.get("tokens").iter().len()
+                );
+                (v.get("costUsd").cloned(), v.get("tokens").cloned())
+            })
+            .collect();
+        let tokens = Some(json!(123));
+        assert_eq!(
+            told,
+            [
+                (None, None),
+                (None, None),
+                (Some(json!(0.25)), tokens.clone()),
+                (None, tokens),
+                (None, None)
+            ]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

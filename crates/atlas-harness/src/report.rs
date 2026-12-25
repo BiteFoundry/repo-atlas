@@ -430,6 +430,26 @@ fn baseline_line(summary: &Value) -> String {
     line
 }
 
+/// What the agents used, of `agentUsage` in report.json: the cost when one was told, per win when
+/// there was one, and the tokens.
+pub(crate) fn usage_line(usage: &Value) -> String {
+    let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let mut parts = Vec::new();
+    if let Some(cost) = usage["costUsd"].as_f64() {
+        let per_win = usage["costPerWinUsd"].as_f64();
+        let per_win = per_win.map(|c| format!(" (${c:.4}/win)"));
+        parts.push(format!("${cost:.4}{}", per_win.unwrap_or_default()));
+    }
+    parts.push(format!("in {}", n("inputTokens")));
+    parts.push(format!("out {}", n("outputTokens")));
+    parts.push(format!("cacheRead {}", n("cacheReadTokens")));
+    if n("cacheWriteTokens") > 0 {
+        parts.push(format!("cacheWrite {}", n("cacheWriteTokens")));
+    }
+    parts.push(format!("calls {}", n("agentCalls")));
+    parts.join(" · ")
+}
+
 pub fn markdown(data: &Value) -> String {
     let text = |key: &str| data[key].as_str().unwrap_or_default();
     let final_check = &data["finalVerify"];
@@ -482,6 +502,9 @@ pub fn markdown(data: &Value) -> String {
         ]
         .map(|key| format!("{key} {}", plain(&data["memory"][key])));
         let _ = writeln!(md, "- memory: {}", fields.join(" · "));
+    }
+    if data["agentUsage"].is_object() {
+        let _ = writeln!(md, "- agentUsage: {}", usage_line(&data["agentUsage"]));
     }
     let lead = |row: &Value| {
         let id = crate::ledger::candidate_id(row).unwrap_or("-");
@@ -923,5 +946,46 @@ not json
         }
         let long = "é".repeat(201);
         assert_eq!(short(&json!(long)), format!("{}…", "é".repeat(200)));
+    }
+
+    #[test]
+    fn v2_markdown_has_a_line_of_what_the_agents_used() {
+        use crate::usage::AgentUsage;
+        let line = |usage: &AgentUsage, wins| {
+            let data = json!({"runId":"r","memory":{},"agentUsage":usage.to_report_json(wins)});
+            let md = markdown(&data);
+            let (before, after) = md.split_once("- agentUsage: ").unwrap();
+            // right after the memory
+            assert!(before.ends_with(" · demotedCandidates -\n"), "{md}");
+            after.to_owned()
+        };
+        let mut claude = AgentUsage {
+            cost_usd: Some(0.5),
+            input_tokens: 1200,
+            output_tokens: 340,
+            cache_read_tokens: 5000,
+            cache_write_tokens: 60,
+            agent_calls: 4,
+            ..AgentUsage::default()
+        };
+        assert_eq!(
+            line(&claude, 3),
+            "$0.5000 ($0.1667/win) · in 1200 · out 340 · cacheRead 5000 · cacheWrite 60 · calls 4\n"
+        );
+        assert_eq!(
+            line(&claude, 0),
+            "$0.5000 · in 1200 · out 340 · cacheRead 5000 · cacheWrite 60 · calls 4\n"
+        );
+        // Codex tells tokens alone
+        (claude.cost_usd, claude.cache_write_tokens) = (None, 0);
+        assert_eq!(
+            line(&claude, 3),
+            "in 1200 · out 340 · cacheRead 5000 · calls 4\n"
+        );
+        // no agent told anything: report.json has no agentUsage, or a null one
+        for none in [json!({"runId":"r"}), json!({"runId":"r","agentUsage":null})] {
+            assert_eq!(markdown(&none), markdown(&json!({"runId":"r"})));
+            assert!(!markdown(&none).contains("agentUsage"));
+        }
     }
 }

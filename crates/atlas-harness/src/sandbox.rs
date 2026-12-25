@@ -8,7 +8,7 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::{OsStr, OsString},
-    fs,
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -1358,12 +1358,39 @@ fn terminate(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+/// Reads the pipe to its end. `sink` gets each chunk as it comes, so that a run that is killed
+/// leaves what it printed, and comes back for what follows the output.
+fn drain_to(
+    mut pipe: impl Read + Send + 'static,
+    mut sink: Option<File>,
+) -> thread::JoinHandle<io::Result<(Vec<u8>, Option<File>)>> {
     thread::spawn(move || {
         let mut buf = Vec::new();
-        pipe.read_to_end(&mut buf)?;
-        Ok(buf)
+        let mut chunk = [0; 8192];
+        loop {
+            let n = match pipe.read(&mut chunk) {
+                Ok(0) => return Ok((buf, sink)),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(file) = &mut sink {
+                file.write_all(&chunk[..n])?;
+                file.flush()?;
+            }
+        }
     })
+}
+
+fn start_log(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut file = File::create(path)?;
+    file.write_all(b"== stdout ==\n")?;
+    file.flush()?;
+    Ok(file)
 }
 
 pub fn run(execution: &Execution, invocation: &Invocation) -> Result<RunOutput> {
@@ -1374,6 +1401,17 @@ pub fn run_with_context(
     execution: &Execution,
     ctx: &ProtectedContext,
     inv: &Invocation,
+) -> Result<RunOutput> {
+    run_with_context_to_log(execution, ctx, inv, None)
+}
+
+/// As [`run_with_context`], and writes `log_path` as `== stdout ==\n…\n== stderr ==\n…`: stdout
+/// while the command runs, stderr at its end, also when it timed out.
+pub fn run_with_context_to_log(
+    execution: &Execution,
+    ctx: &ProtectedContext,
+    inv: &Invocation,
+    log_path: Option<&Path>,
 ) -> Result<RunOutput> {
     ensure!(!inv.argv.is_empty(), "empty sandbox invocation");
     let mut cmd = match execution.sandbox {
@@ -1393,8 +1431,17 @@ pub fn run_with_context(
         .spawn()?;
     let start = Instant::now();
     let timeout = Duration::from_secs(execution.timeout_seconds(&inv.stage));
-    let stdout = drain(child.stdout.take().unwrap());
-    let stderr = drain(child.stderr.take().unwrap());
+    let start_log = |path: &Path| start_log(path).with_context(|| path.display().to_string());
+    let log = match log_path.map(start_log).transpose() {
+        Ok(log) => log,
+        Err(e) => {
+            // the command runs already, and nothing else would end it
+            let _ = terminate(&mut child);
+            return Err(e);
+        }
+    };
+    let stdout = drain_to(child.stdout.take().unwrap(), log);
+    let stderr = drain_to(child.stderr.take().unwrap(), None);
     let mut pipe = child.stdin.take().unwrap();
     let input = inv.stdin.clone();
     let writer = thread::spawn(move || pipe.write_all(&input));
@@ -1418,10 +1465,18 @@ pub fn run_with_context(
     {
         return Err(e.into());
     }
+    let exit_code = child.wait()?.code();
+    let (stdout, log) = stdout.join().unwrap()?;
+    let (stderr, _) = stderr.join().unwrap()?;
+    if let Some(mut file) = log {
+        file.write_all(b"\n== stderr ==\n")?;
+        file.write_all(&stderr)?;
+        file.flush()?;
+    }
     Ok(RunOutput {
-        exit_code: child.wait()?.code(),
-        stdout: stdout.join().unwrap()?,
-        stderr: stderr.join().unwrap()?,
+        exit_code,
+        stdout,
+        stderr,
         timed_out,
     })
 }
@@ -2304,6 +2359,74 @@ mod tests {
         let out = run(&exec, &inv)?;
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(12));
+        Ok(())
+    }
+
+    #[test]
+    fn the_agent_stage_has_its_own_timeout() -> Result<()> {
+        let mut exec = custom_execution();
+        exec.agent_timeout_seconds = Some(1);
+        #[cfg(windows)]
+        let two_seconds = "ping -n 3 127.0.0.1 >NUL";
+        #[cfg(not(windows))]
+        let two_seconds = "sleep 2";
+        let run_as = |exec: &Execution, stage| {
+            let mut inv = invocation(&[two_seconds]);
+            inv.stage = stage;
+            run(exec, &inv)
+        };
+        assert!(run_as(&exec, Stage::Agent)?.timed_out);
+        let out = run_as(&exec, Stage::Test)?;
+        assert_eq!((out.timed_out, out.exit_code), (false, Some(0)));
+        // without one it is that of every command
+        exec.agent_timeout_seconds = None;
+        assert!(!run_as(&exec, Stage::Agent)?.timed_out);
+        Ok(())
+    }
+
+    #[test]
+    fn a_log_has_the_output_of_a_command_that_ends_or_is_killed() -> Result<()> {
+        let dir = env::temp_dir().join(format!("atlas-sandbox-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut exec = custom_execution();
+        exec.command_timeout_seconds = 1;
+        #[cfg(windows)]
+        let (print, wait) = ("echo partial& echo oops>&2", "& ping -n 30 127.0.0.1 >NUL");
+        #[cfg(not(windows))]
+        let (print, wait) = ("echo partial; echo oops >&2", "; sleep 30");
+        for (name, script, timed_out) in [
+            ("ended/agent.log", print.to_owned(), false),
+            ("killed/agent.log", format!("{print}{wait}"), true),
+        ] {
+            let log = dir.join(name);
+            let inv = invocation(&[&script]);
+            let ctx = ProtectedContext::default();
+            let out = run_with_context_to_log(&exec, &ctx, &inv, Some(&log))?;
+            assert_eq!(out.timed_out, timed_out);
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+            assert_eq!(text(&out.stdout), "partial");
+            assert_eq!(text(&out.stderr), "oops");
+            let parts: [&[u8]; 4] = [
+                b"== stdout ==\n",
+                &out.stdout,
+                b"\n== stderr ==\n",
+                &out.stderr,
+            ];
+            assert_eq!(fs::read(&log)?, parts.concat(), "{name}");
+        }
+        // a log that cannot be made ends the command it was for
+        #[cfg(windows)]
+        let late = "ping -n 2 127.0.0.1 >NUL& echo late>marker";
+        #[cfg(not(windows))]
+        let late = "sleep 1; echo late >marker";
+        let mut inv = invocation(&[late]);
+        inv.cwd = dir.clone();
+        let ctx = ProtectedContext::default();
+        let taken = dir.join("ended/agent.log/below");
+        assert!(run_with_context_to_log(&exec, &ctx, &inv, Some(&taken)).is_err());
+        thread::sleep(Duration::from_millis(2500));
+        assert!(!dir.join("marker").exists());
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

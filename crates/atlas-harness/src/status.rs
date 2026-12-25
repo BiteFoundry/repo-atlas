@@ -4,6 +4,7 @@
 use crate::{
     export::{self, MARK as EXPORT_MARK},
     ledger, progress, report,
+    usage::AgentUsage,
     workspace::stage_run::S0Stage,
 };
 use anyhow::{Context, Result, ensure};
@@ -60,6 +61,9 @@ pub(crate) struct StatusReport {
     pub unrecorded_slots: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<BatchStatus>,
+    /// What the agents used so far, of a run whose agents tell
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_usage: Option<AgentUsage>,
 }
 
 /// What may be shown of v1's `beam/batch.json`, whose `passed` holds holdout measurements.
@@ -144,6 +148,11 @@ fn string(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// The usage in budget.json, or in `agentUsage` of report.json, when it says something.
+fn usage(v: &Value) -> Option<AgentUsage> {
+    Some(AgentUsage::from_budget_json(v)).filter(|u| !u.is_empty())
+}
+
 fn new(layout: &'static str) -> StatusReport {
     StatusReport {
         schema: "atlas-harness-status/1",
@@ -185,6 +194,7 @@ fn inspect_run(dir: &Path, run: Option<&str>) -> Result<StatusReport> {
         snapshot_id: string(&current["snapshotId"]),
         round: budget["round"].as_u64(),
         elapsed_seconds: budget["elapsedSeconds"].as_u64(),
+        agent_usage: usage(&budget),
         ..new("v2")
     };
     count(&mut s, &rows);
@@ -290,6 +300,7 @@ fn inspect_export(dir: &Path, run: Option<&str>) -> Result<StatusReport> {
         stop_reason: string(&report["stopReason"]),
         snapshot_id: string(&report["snapshotId"]),
         final_verify_passed: report["finalVerify"]["passed"].as_bool(),
+        agent_usage: usage(&report["agentUsage"]),
         ..new("export")
     };
     count(&mut s, report["rows"].as_array().into_iter().flatten());
@@ -391,6 +402,10 @@ fn text(s: &StatusReport) -> Result<String> {
         ("snapshot", s.snapshot_id.clone()),
         ("round", number(s.round)),
         ("elapsed seconds", number(s.elapsed_seconds)),
+        (
+            "usage",
+            (s.agent_usage.as_ref()).map(|u| report::usage_line(&serde_json::json!(u))),
+        ),
         ("completed stages", list(&s.completed_stages)),
         ("failed stage", s.failed_phase.clone()),
         ("failure", s.failed_detail.clone()),
@@ -538,6 +553,57 @@ mod tests {
         assert!(!serde_json::to_string(&s).unwrap().contains("SECRET"));
         assert!(inspect(&root, Some("other")).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn status_tells_what_the_agents_used_when_they_told() {
+        let (root, p) = v2("status-usage");
+        put(p.join("current.json"), &j!({"snapshotId": "a"}));
+        let report = j!({"runId": RUN, "snapshotId": "a", "stopReason": "max_cost_usd",
+            "agentUsage": {"costUsd": 9.0, "costPerWinUsd": 9.0},
+            "finalVerify": {"passed": false, "reason": "SECRET_HOLDOUT: 12.5% slower"},
+            "rows": [{"outcome": "commit", "holdouts": [{"name": "SECRET_HOLDOUT"}]}]});
+        put(p.join("report.json"), &report);
+        let shown = |dir: &Path| {
+            let s = inspect(dir, None).unwrap();
+            let shown = (serde_json::to_value(&s).unwrap(), text(&s).unwrap());
+            for secret in ["SECRET", "12.5", "slower", "holdout"] {
+                assert!(!format!("{} {}", shown.0, shown.1).contains(secret));
+            }
+            shown
+        };
+        // a run of before, or one whose agents tell nothing
+        for budget in [j!({"round": 2, "elapsedSeconds": 5}), j!({"agentCalls": 0})] {
+            put(p.join("budget.json"), &budget);
+            let (json, text) = shown(&root);
+            assert!(json.get("agentUsage").is_none() && !text.contains("usage"));
+        }
+        let budget = j!({"round": 2, "elapsedSeconds": 5, "stopReason": "max_cost_usd",
+            "costUsd": 0.75, "inputTokens": 1200, "outputTokens": 340, "cacheReadTokens": 5000,
+            "agentCalls": 3});
+        put(p.join("budget.json"), &budget);
+        let (json, text) = shown(&root);
+        assert_eq!(json["state"], "completed");
+        // the run's own total, not what its report says of the cost of a win
+        let usage = j!({"costUsd": 0.75, "inputTokens": 1200, "outputTokens": 340,
+            "cacheReadTokens": 5000, "agentCalls": 3});
+        assert_eq!(json["agentUsage"], usage);
+        let line = "\nusage: $0.7500 · in 1200 · out 340 · cacheRead 5000 · calls 3\n";
+        assert!(text.contains(line), "{text}");
+
+        // an export has the total in its report
+        let dir = fixture::temp("status-usage-export");
+        put(dir.join("report.json"), &report);
+        let (json, text) = shown(&dir);
+        assert_eq!(json["agentUsage"], j!({"costUsd": 9.0}));
+        assert!(text.contains("\nusage: $9.0000 · in 0 · out 0 · cacheRead 0 · calls 0\n"));
+        let mut report = report;
+        report.as_object_mut().unwrap().remove("agentUsage");
+        put(dir.join("report.json"), &report);
+        let (json, text) = shown(&dir);
+        assert!(json.get("agentUsage").is_none() && !text.contains("usage"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
