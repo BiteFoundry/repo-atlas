@@ -391,14 +391,8 @@ impl Clock {
         );
         Ok(())
     }
-    pub(crate) fn save(&self, ws: &FsWorkspace, round: u32) -> Result<()> {
-        save(
-            &ws.private().join("budget.json"),
-            &json!({"elapsedSeconds":self.elapsed(),"round":round}),
-        )
-    }
-    /// As [`Self::save`], with what the agents used. The file is the same while they told nothing.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Saves elapsed time, round, and cumulative agent usage. Identical to the 2-key shape while
+    /// agents told nothing.
     pub(crate) fn save_with_usage(
         &self,
         ws: &FsWorkspace,
@@ -1007,11 +1001,7 @@ mod tests {
         let file = run.ws.private().join("budget.json");
         // far from the next second
         let clock = Clock::from_elapsed(7, Instant::now());
-        clock.save(&run.ws, 3)?;
-        let plain = fs::read(&file)?;
-        fs::remove_file(&file)?;
         clock.save_with_usage(&run.ws, 3, &AgentUsage::default())?;
-        assert_eq!(fs::read(&file)?, plain);
         assert_eq!(
             load::<Value>(&file)?,
             json!({"elapsedSeconds": 7, "round": 3})

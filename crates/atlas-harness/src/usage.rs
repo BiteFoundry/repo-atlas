@@ -142,11 +142,17 @@ pub fn parse_usage(stdout: &[u8]) -> Option<AgentUsage> {
                 let id = message["id"].as_str().unwrap_or_default().to_owned();
                 messages.insert(id, tokens(&message["usage"], CLAUDE.0, CLAUDE.1));
             }
-            Some("turn.completed") => turns.push(tokens(
-                &v["usage"],
-                "cached_input_tokens",
-                "cache_write_input_tokens",
-            )),
+            Some("turn.completed") => {
+                // Codex's `input_tokens` includes `cached_input_tokens`; store the uncached part in
+                // `input_tokens` so `total_tokens()` matches Claude without double counting.
+                let mut turn = tokens(
+                    &v["usage"],
+                    "cached_input_tokens",
+                    "cache_write_input_tokens",
+                );
+                turn.input_tokens = turn.input_tokens.saturating_sub(turn.cache_read_tokens);
+                turns.push(turn);
+            }
             _ => {}
         }
     }
@@ -214,12 +220,13 @@ mod tests {
         let start =
             "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"turn.started\"}\n";
         let one = format!("{start}{}", turn(900, 800, 40));
-        let want = usage(None, [900, 40, 800, 0], Some(1));
-        assert_eq!(parse_usage(one.as_bytes()), Some(want));
+        let want = usage(None, [100, 40, 800, 0], Some(1));
+        assert_eq!(parse_usage(one.as_bytes()), Some(want.clone()));
+        assert_eq!(want.total_tokens(), 940);
         let written =
             "  {\"type\":\"turn.completed\",\"usage\":{\"cache_write_input_tokens\":5}}\r\n";
         let two = format!("{one}{}{written}", turn(100, 50, 2));
-        let want = usage(None, [1000, 42, 850, 5], Some(3));
+        let want = usage(None, [150, 42, 850, 5], Some(3));
         assert_eq!(parse_usage(two.as_bytes()), Some(want));
     }
 

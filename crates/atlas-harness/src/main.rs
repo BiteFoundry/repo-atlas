@@ -27,7 +27,6 @@ mod cost_plan;
 mod cpp;
 pub mod export;
 mod gate;
-#[cfg_attr(not(test), allow(dead_code))]
 mod init;
 mod ledger;
 mod macro_plan;
@@ -44,7 +43,6 @@ mod status;
 pub mod test_runner;
 #[cfg_attr(not(test), allow(dead_code))] // as in context
 mod triage;
-#[cfg_attr(not(test), allow(dead_code))]
 mod usage;
 pub mod workspace;
 
@@ -206,6 +204,8 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = status::StatusFormat::Text)]
         format: status::StatusFormat,
     },
+    /// Inspect a repository read-only and emit a starter version-2 atlas-rsi.toml and tools/
+    Init(init::InitArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
@@ -781,6 +781,10 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Report { path, run, format } => report::show(&path, run.as_deref(), format),
         Cmd::Status { path, run, format } => status::show(&path, run.as_deref(), format),
+        Cmd::Init(args) => {
+            println!("{}", init::run(&args)?);
+            Ok(())
+        }
     }
 }
 

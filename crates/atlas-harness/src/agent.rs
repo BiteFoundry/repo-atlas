@@ -83,6 +83,7 @@ pub fn command_paths_for_sandbox(
 }
 /// As [`command_paths_for_sandbox`], for an MCP server that reads the atlas at `base_json` where
 /// it is, not a copy of it in `state`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn command_paths_for_sandbox_with_base(
     a: &RunArgs,
     state: &Path,
