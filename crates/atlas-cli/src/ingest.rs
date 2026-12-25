@@ -554,6 +554,7 @@ fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
         let metric = ProfileMetric {
             self_pct: pct(w.own),
             external_self_pct: Some(pct(w.ext_own)).filter(|p| *p > 0.0),
+            external_callees: Vec::new(),
             total_pct: Some(pct(w.total)),
             samples: w.samples,
             ambiguous: false,
@@ -743,6 +744,7 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
                     ProfileMetric {
                         self_pct: m.alloc_pct,
                         external_self_pct: None,
+                        external_callees: Vec::new(),
                         total_pct: m.total_alloc_pct,
                         samples: m.blocks,
                         ambiguous: m.ambiguous,

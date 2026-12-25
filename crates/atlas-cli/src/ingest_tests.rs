@@ -226,6 +226,7 @@ fn pm(
     ProfileMetric {
         self_pct,
         external_self_pct: None,
+        external_callees: Vec::new(),
         total_pct,
         samples,
         ambiguous,

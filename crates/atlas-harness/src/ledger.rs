@@ -61,9 +61,18 @@ fn is_train(roles: &BTreeMap<String, String>, name: &str) -> bool {
     roles.get(name).is_some_and(|role| role == "train")
 }
 
+/// Shared prefix for `execution.fast_test` failure reasons so `learning_reason` distinguishes
+/// them from benchmark measurement failures.
+#[allow(dead_code)]
+pub(crate) const FAST_TEST_FAIL_PREFIX: &str = "fast_test ";
+
 /// The reason of a row without any holdout detail. v0.7.0 logged the raw error of whichever
 /// workload failed, so a measurement error is kept only when it is a known training verdict.
-fn learning_reason(row: &Value, reason: &str, roles: &BTreeMap<String, String>) -> String {
+pub(crate) fn learning_reason(
+    row: &Value,
+    reason: &str,
+    roles: &BTreeMap<String, String>,
+) -> String {
     if [HOLDOUT_FAILED, HOLDOUT_REGRESSION, MEASUREMENT_FAILED].contains(&reason) {
         return reason.into();
     }
@@ -213,7 +222,11 @@ pub fn v2_cumulative_retry_feedback(
         write!(out, "\nKept edits:\n{}\n", carry.diff_stat).unwrap();
     }
     let train = |w: &&measure::WorkloadBench| is_train(workload_roles, &w.name);
-    let train: Vec<_> = carry.workloads.iter().filter(train).collect();
+    let workloads = match &carry.kind {
+        crate::workspace::retry::CarryOverKind::Bench(w) => w.as_slice(),
+        crate::workspace::retry::CarryOverKind::Error { .. } => &[],
+    };
+    let train: Vec<_> = workloads.iter().filter(train).collect();
     if !train.is_empty() {
         out.push_str("\nTrain measurements:\n");
         for w in train {
@@ -520,7 +533,7 @@ mod tests {
             attempt: 2,
             frozen_src: "src".into(),
             diff_stat: "1 file +3 -1".into(),
-            workloads: mixed.to_vec(),
+            kind: crate::workspace::retry::CarryOverKind::Bench(mixed.to_vec()),
         };
         let kept = v2_cumulative_retry_feedback(&carry, &rows, &roles(), "r", "c");
         for part in [
@@ -545,7 +558,9 @@ mod tests {
         }
 
         carry.diff_stat.clear();
-        carry.workloads.remove(0);
+        if let crate::workspace::retry::CarryOverKind::Bench(w) = &mut carry.kind {
+            w.remove(0);
+        }
         let bare = v2_cumulative_retry_feedback(&carry, &[], &roles(), "r", "c");
         for absent in ["Kept edits", "Train measurements", "Earlier attempts"] {
             assert!(!bare.contains(absent), "{absent}: {bare}");

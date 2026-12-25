@@ -131,6 +131,14 @@ pub struct MetricsSidecar {
     pub history_stats: Option<MetricsIngestStats>,
 }
 
+/// One unmapped external leaf symbol attributed to an in-repo caller (`repo-atlas-metrics/1`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExternalCallee {
+    pub symbol: String,
+    pub pct: f64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProfileMetric {
@@ -140,6 +148,9 @@ pub struct ProfileMetric {
     /// Unmapped external leaf CPU / time percentage attributed to this innermost in-repo caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_self_pct: Option<f64>,
+    /// Top unmapped external leaf symbols attributed to this caller, sorted by descending `pct`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_callees: Vec<ExternalCallee>,
     /// Total (inclusive) CPU / time percentage (0.0..=100.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_pct: Option<f64>,

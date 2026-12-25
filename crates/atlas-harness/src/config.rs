@@ -63,6 +63,12 @@ pub struct Target {
     pub include_prefix: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub carry_over_on_error: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reprofile_on_promote: bool,
 }
 
 impl Default for Target {
@@ -81,6 +87,9 @@ impl Default for Target {
             seed_depth: None,
             include_prefix: Vec::new(),
             coverage: None,
+            build_concurrency: None,
+            carry_over_on_error: false,
+            reprofile_on_promote: false,
         }
     }
 }
@@ -880,8 +889,12 @@ pub struct Execution {
     pub sandbox_cmd: Option<CmdSpec>,
     pub ro_paths: Vec<PathBuf>,
     pub build: Option<CmdSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_cache_dir: Option<PathBuf>,
     pub release_bin: String,
     pub test: Option<CmdSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_test: Option<CmdSpec>,
     pub test_format: Option<TestFormat>,
     pub benchmark: Option<CmdSpec>,
     pub extra_check: Option<CmdSpec>,
@@ -918,6 +931,12 @@ pub struct Rsi {
     pub include_prefix: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub carry_over_on_error: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reprofile_on_promote: bool,
 }
 impl Rsi {
     fn override_scope(&mut self, m: &ArgMatches) {
@@ -946,6 +965,9 @@ impl Default for Rsi {
             seed_depth: None,
             include_prefix: Vec::new(),
             coverage: None,
+            build_concurrency: None,
+            carry_over_on_error: false,
+            reprofile_on_promote: false,
         }
     }
 }
@@ -1211,6 +1233,16 @@ impl ConfigV2 {
                 "provide a command argv",
             );
         }
+        require(
+            e.fast_test.as_ref().is_none_or(CmdSpec::valid),
+            "execution.fast_test",
+            "provide a command argv",
+        );
+        require(
+            self.rsi.build_concurrency != Some(0),
+            "rsi.build_concurrency",
+            "use a positive integer",
+        );
         require(
             !e.release_bin.trim().is_empty(),
             "execution.release_bin",
