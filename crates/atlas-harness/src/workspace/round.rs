@@ -241,7 +241,7 @@ impl Round<'_> {
         rows: &[Value],
     ) -> Result<Vec<TestMatch>> {
         let cfg = &self.fs.config;
-        let src = s.work.join("src");
+        let src = s.edit_src();
         let parent = self.fs.snapshot(self.parent);
         let base = &*self.base;
         let root = parent.join("src").join(&cfg.workspace.source_subdir);
@@ -391,7 +391,7 @@ impl Round<'_> {
     ) -> Result<(FrozenSource, CandidateIdentity)> {
         s.init()?;
         if let Some(diff) = patch {
-            let src = s.work.join("src");
+            let src = s.edit_src();
             for (file, bytes) in patch::apply_patch_to_dir(&src, diff)? {
                 fs::write(src.join(file), bytes)?;
             }
@@ -729,7 +729,7 @@ pub(super) fn disjoint(slots: &[Slot]) -> Result<()> {
     for s in slots {
         for dir in [
             "src",
-            "frozen-src",
+            "edit-src",
             "gen",
             "frozen-bin",
             "build",
@@ -952,8 +952,24 @@ impl FsWorkspace {
         };
         Ok((sidecar, previous.0.filter(|_| previous.1)))
     }
+    /// The rounds. However they end, no candidate slot is left under `work`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn optimize(
+        &self,
+        learning: &Learning,
+        a: &RunArgs,
+        m: &Manifest,
+        current: &mut Current,
+        corpus: &Path,
+        clock: &Clock,
+        progress: Option<&ProgressWriter>,
+    ) -> Result<&'static str> {
+        let end = self.optimize_inner(learning, a, m, current, corpus, clock, progress);
+        self.sweep_slots(&CarryOverMap::default());
+        end
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn optimize_inner(
         &self,
         learning: &Learning,
         a: &RunArgs,
@@ -1029,6 +1045,8 @@ impl FsWorkspace {
                         previous: previous.as_ref(),
                     };
                     let parent = current.snapshot_id.clone();
+                    // No pass waits here: a slot is of use only for the source it carries over.
+                    self.sweep_slots(&kept);
                     let carried: Vec<_> = (jobs.iter())
                         .map(|(arm, c)| kept.take_for_attempt(&parent, round, &c.id, *arm, attempt))
                         .collect();

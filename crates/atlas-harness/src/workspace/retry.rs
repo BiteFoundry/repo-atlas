@@ -2,8 +2,8 @@
 
 use crate::{ledger, measure::WorkloadBench};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// Why a rejected attempt's edits were carried over to the next attempt.
 #[derive(Debug, Clone)]
@@ -73,6 +73,13 @@ impl CarryOverMap {
 
     pub fn clear_for_parent(&mut self, parent_id: &str) {
         self.0.retain(|(parent, ..), _| parent != parent_id);
+    }
+
+    /// The slot folders whose frozen source an attempt may still start from.
+    pub(super) fn kept_works(&self) -> HashSet<&Path> {
+        (self.0.values())
+            .filter_map(|c| c.frozen_src.parent())
+            .collect()
     }
 }
 

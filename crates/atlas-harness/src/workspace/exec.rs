@@ -40,12 +40,14 @@ impl Slot {
     pub(super) fn reports(&self) -> PathBuf {
         self.work.join(format!("reports/attempt-{}", self.attempt))
     }
+    /// The source that the stages read: the baseline's, or a candidate's as it was frozen. It has
+    /// one name in every slot, which a compiler cache finds in the paths it reads.
     pub(super) fn src(&self) -> PathBuf {
-        self.work.join(if self.attempt == 0 {
-            "src"
-        } else {
-            "frozen-src"
-        })
+        self.work.join("src")
+    }
+    /// The copy that the agent of a candidate edits.
+    pub(super) fn edit_src(&self) -> PathBuf {
+        self.work.join("edit-src")
     }
     pub(super) fn bin(&self) -> PathBuf {
         self.work.join(if self.attempt == 0 {
@@ -248,7 +250,7 @@ impl FsWorkspace {
     pub(super) fn build(&self, s: &Slot) -> Result<()> {
         self.build_with_cache(s, true)
     }
-    /// `build` without `execution.compiler_cache_dir`: every object is compiled here.
+    /// `build` without `execution.compiler_cache_dir` or any ccache: every object is compiled here.
     pub(super) fn build_clean(&self, s: &Slot) -> Result<()> {
         self.build_with_cache(s, false)
     }
@@ -274,7 +276,7 @@ impl FsWorkspace {
             bind(&mut inv, dir, dir, true);
             for (key, value) in [
                 ("CCACHE_DIR", string(dir)),
-                // src or frozen-src, build and gen read the same in every slot.
+                // src, build and gen read the same in every slot, the baseline's too.
                 ("CCACHE_BASEDIR", string(&s.work)),
                 ("CCACHE_NOHASHDIR", "1".into()),
             ] {
@@ -283,6 +285,10 @@ impl FsWorkspace {
                     inv.env.insert(key.into(), value);
                 }
             }
+        }
+        if !use_cache {
+            // Also when the build command calls ccache by itself.
+            inv.env.insert("CCACHE_DISABLE".into(), "1".into());
         }
         Ok(inv)
     }
@@ -1031,8 +1037,10 @@ mod tests {
             ]
         );
 
+        let disabled = [pair("CCACHE_DISABLE", "1".into())];
         let clean = ws.build_invocation(&s, &v, false)?;
-        assert!(!mounted(&clean) && ccache(&clean).is_empty());
+        assert!(!mounted(&clean));
+        assert_eq!(ccache(&clean), disabled);
         for stage in [
             Stage::Agent,
             Stage::Generate,
@@ -1057,6 +1065,14 @@ mod tests {
         let user = ws.build_invocation(&s, &v, true)?;
         assert!(mounted(&user));
         assert_eq!(ccache(&user), [pair("CCACHE_NOHASHDIR", "1".into())]);
+        ws.config.execution.env.clear();
+
+        // Without a cache folder a build keeps whatever ccache the user has: only a clean one
+        // turns it off.
+        ws.config.execution.compiler_cache_dir = None;
+        let own = ws.build_invocation(&s, &v, true)?;
+        assert!(!mounted(&own) && ccache(&own).is_empty());
+        assert_eq!(ccache(&ws.build_invocation(&s, &v, false)?), disabled);
 
         // bwrap would hand the build a writable folder of the run's own: refused, and not made.
         let private = ws.private().join("ccache");
@@ -1065,7 +1081,7 @@ mod tests {
         let err = ws.build_invocation(&s, &v, true).unwrap_err();
         assert!(format!("{err:#}").contains("compiler_cache_dir"), "{err:#}");
         assert!(!private.exists());
-        assert!(ws.build_invocation(&s, &v, false).is_ok());
+        assert_eq!(ccache(&ws.build_invocation(&s, &v, false)?), disabled);
         remove_tree(&ws.run_dir)
     }
 
@@ -1104,6 +1120,12 @@ mod tests {
         let env = built(&clean)?;
         assert!(!ours(&clean).iter().any(|kv| env.contains(kv)), "{env:?}");
         assert!(env.contains(&"CCACHE_NOHASHDIR=user".to_owned()), "{env:?}");
+        assert!(env.contains(&"CCACHE_DISABLE=1".to_owned()), "{env:?}");
+        assert!(
+            !built(&s)?
+                .iter()
+                .any(|kv| kv.starts_with("CCACHE_DISABLE="))
+        );
         remove_tree(&ws.run_dir)
     }
 
@@ -1202,8 +1224,9 @@ mod tests {
         remove_tree(&ws.run_dir)
     }
 
-    /// Two slots compile the same file, each with the header of its own gen folder. Only paths
-    /// relative to the slot make the second compilation the first one's.
+    /// The baseline's slot and a candidate's compile the same file from their build folders, as a
+    /// build system does, each with the header of its own gen folder. Only paths that read the same
+    /// from there in both slots make the candidate's compilation the baseline's.
     #[cfg(unix)]
     #[test]
     fn real_ccache_hits_in_a_second_slot() -> Result<()> {
@@ -1215,9 +1238,10 @@ mod tests {
         let (mut ws, first) = workspace("exec-ccache")?;
         let cache = ws.run_dir.join("ccache");
         ws.config.execution.compiler_cache_dir = Some(cache.clone());
-        let compile = "ccache cc -I{build_dir} -I{gen_dir} -c {workspace}/a.c -o {build_dir}/app";
+        let compile = "cd \"{build_dir}\" && \
+                       ccache cc -I{build_dir} -I{gen_dir} -c {workspace}/a.c -o {build_dir}/app";
         ws.config.execution.build = Some(args(&[compile]));
-        let hits = || -> Result<u64> {
+        let direct_hits = || -> Result<u64> {
             let mut stats = Command::new("ccache");
             let out = stats
                 .arg("--print-stats")
@@ -1227,18 +1251,21 @@ mod tests {
             let counters = text
                 .lines()
                 .filter_map(|l| l.split_once(char::is_whitespace));
-            let hits = counters.filter(|(name, _)| name.ends_with("cache_hit"));
+            let hits = counters.filter(|(name, _)| *name == "direct_cache_hit");
             Ok(hits.filter_map(|(_, n)| n.trim().parse::<u64>().ok()).sum())
         };
-        let second = slot(&ws, "slot-1")?;
-        for (s, expected) in [(&first, false), (&second, true)] {
+        assert_eq!(first.attempt, 0);
+        let second = ws.slot("slot-1", 1)?;
+        fs::create_dir(second.src())?;
+        second.init()?;
+        for (s, expected) in [(&first, 0), (&second, 1)] {
             fs::write(
                 s.src().join("a.c"),
                 "#include \"answer.h\"\nint answer(void) { return ANSWER; }\n",
             )?;
             fs::write(s.work.join("gen/answer.h"), "#define ANSWER 42\n")?;
             ws.build(s)?;
-            assert_eq!(hits()? > 0, expected, "{}", s.name());
+            assert_eq!(direct_hits()?, expected, "{}", s.name());
         }
         remove_tree(&ws.run_dir)
     }

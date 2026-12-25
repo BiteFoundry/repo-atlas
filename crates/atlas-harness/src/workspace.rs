@@ -2961,7 +2961,7 @@ mod tests {
     fn stage_zero_checks_whole_tree_and_freezes_independent_bytes() -> Result<()> {
         let (ws, m, parent) = setup("stage-zero")?;
         let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
-        let src = s.work.join("src");
+        let src = s.edit_src();
         for path in ["product/core/locked.h", "product/other.cpp", "shared/data"] {
             let file = src.join(path);
             assert!(file.metadata()?.permissions().readonly());
@@ -3015,7 +3015,7 @@ mod tests {
     fn a_new_empty_folder_is_discarded_and_the_edit_kept() -> Result<()> {
         let (mut ws, m, parent) = setup("discard-folder")?;
         let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
-        let src = s.work.join("src");
+        let src = s.edit_src();
         fs::write(src.join("product/core/f.cpp"), "new")?;
         fs::create_dir(src.join("probe"))?;
         let err = ws.collect_and_freeze(&parent, &s, &m).unwrap_err();
@@ -3055,7 +3055,7 @@ mod tests {
         parent.meta_sha256 = digest(&meta)?;
         let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
         s.init()?;
-        fs::write(s.work.join("src/product/core/f.cpp"), "new")?;
+        fs::write(s.edit_src().join("product/core/f.cpp"), "new")?;
         let frozen = ws.collect_and_freeze(&parent, &s, &m)?;
         fs::create_dir(s.cdb())?;
         fs::write(s.bin(), "candidate")?;
@@ -3107,7 +3107,7 @@ mod tests {
         parent.meta_sha256 = digest(&meta)?;
         let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
         s.init()?;
-        fs::write(s.work.join("src/product/core/f.cpp"), "new")?;
+        fs::write(s.edit_src().join("product/core/f.cpp"), "new")?;
         let frozen = ws.collect_and_freeze(&parent, &s, &m)?;
         fs::create_dir(s.cdb())?;
         let cdb_bytes = serde_json::to_vec_pretty(&json!([{
