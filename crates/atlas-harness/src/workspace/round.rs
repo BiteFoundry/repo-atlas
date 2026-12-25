@@ -1175,9 +1175,6 @@ impl FsWorkspace {
             if expired() {
                 return Ok("max_wall_seconds");
             }
-            if usage.cost_exceeded(r.max_cost_usd) {
-                return Ok("max_cost_usd");
-            }
             if promoted == 0 {
                 return Ok("no_winner");
             }
