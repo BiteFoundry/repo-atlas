@@ -2,6 +2,7 @@
 //! commit or a rollback. Every attempt is one line of `.atlas-harness/log.jsonl`, with the `run` (the
 //! worktree's branch) it belongs to: what `--resume` continues and `report` sums up.
 
+use crate::agent::{self, AgentOptions};
 use crate::beam;
 use crate::config::{self, Config};
 use crate::context::{Pack, pack_with_memory_with_coverage};
@@ -13,7 +14,7 @@ use crate::triage::{
     self, Candidate, ScopeFilter, TriageScope, candidates_with_coverage, rsi_candidates,
 };
 use crate::workspace::{self, Learning};
-use crate::{Mode, Queue, RunArgs, agent, cpp, ledger, load_atlas, report};
+use crate::{Mode, Queue, RunArgs, cpp, ledger, load_atlas, report};
 use anyhow::{Context as _, Error};
 use atlas_engine::{CoverageSidecar, MetricsSidecar};
 use atlas_model::Atlas;
@@ -295,6 +296,36 @@ fn pending_candidates(
     Ok(queue)
 }
 
+/// Absolute, as the agent's MCP server needs it: the agent runs in the worktree, not here.
+fn abs_path(p: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
+    p.map(std::path::absolute).transpose()
+}
+
+/// The agent's command, its MCP server reading the sidecars of this run. `profiled` is the metrics
+/// file a round writes itself: when it is there, it is the one, and `--metrics` otherwise.
+fn agent_command(
+    gate: &Gate,
+    control: Option<&Path>,
+    profiled: Option<PathBuf>,
+) -> std::io::Result<(String, bool)> {
+    let queue = &gate.args.queue;
+    let metrics = match profiled.filter(|p| p.is_file()) {
+        Some(p) => Some(p),
+        None => abs_path(queue.metrics.as_deref())?,
+    };
+    let coverage = abs_path(queue.coverage.as_deref())?;
+    let opts = AgentOptions {
+        // v1 leaves the agent's output on the terminal, where JSON lines are of no use
+        stream_json: false,
+        metrics: metrics.as_deref(),
+        coverage: coverage.as_deref(),
+    };
+    let base = gate.state.join("base.json");
+    agent::command_with_options(
+        gate.args, gate.state, gate.wt, control, &base, gate.state, false, opts,
+    )
+}
+
 fn run_agent(gate: &Gate, agent_cmd: &str, on_stdin: bool, prompt: &str) -> anyhow::Result<()> {
     let prompt_file = gate.state.join("prompt.md");
     fs::write(&prompt_file, prompt)?;
@@ -328,7 +359,7 @@ fn run_queue(
     log_file: &Path,
 ) -> anyhow::Result<usize> {
     let a = gate.args;
-    let (agent_cmd, on_stdin) = agent::command(a, gate.state, gate.wt)?;
+    let (agent_cmd, on_stdin) = agent_command(gate, None, None)?;
     let guide = if agent::has_mcp(a.agent) {
         agent::MCP_GUIDE
     } else {
@@ -1372,9 +1403,9 @@ impl RsiRound<'_> {
                 stage("agent");
                 timed(&mut t.agent, 0, || {
                     let control = Gate::control_bin_exe(gate.run_state);
-                    let (cmd, stdin) =
-                        agent::command_with_control(gate.args, gate.state, gate.wt, Some(&control))
-                            .map_err(|e| e.to_string())?;
+                    let profiled = gate.run_state.join("metrics.json");
+                    let (cmd, stdin) = agent_command(gate, Some(&control), Some(profiled))
+                        .map_err(|e| e.to_string())?;
                     run_agent(
                         gate,
                         &cmd,
@@ -1708,6 +1739,57 @@ mod tests {
             let found: Vec<_> = found.iter().map(|(c, n)| (c.id.as_str(), *n)).collect();
             assert_eq!(found, want);
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_command_gives_the_mcp_server_absolute_sidecars_and_a_rounds_own_metrics_first() {
+        use clap::Parser as _;
+        let dir = temp("agent-command-sidecars");
+        let line =
+            "atlas-harness run . --mode struct --agent claude --metrics m.json --coverage c.json";
+        let crate::Cmd::Run(args) = crate::Cli::parse_from(line.split(' ')).command else {
+            unreachable!()
+        };
+        let gate = Gate {
+            wt: &dir,
+            run_state: &dir,
+            state: &dir,
+            target_dir: None,
+            control_bin_dir: None,
+            args: &args,
+            submodules: &[],
+            cpp: false,
+        };
+        let mcp_args = |profiled: Option<PathBuf>| {
+            agent_command(&gate, None, profiled).unwrap();
+            let written = fs::read(dir.join("mcp-config.json")).unwrap();
+            let written: Value = serde_json::from_slice(&written).unwrap();
+            written["mcpServers"]["repo_atlas"]["args"].clone()
+        };
+        let abs = |p: &str| std::path::absolute(p).unwrap();
+        let (base, profiled) = (dir.join("base.json"), dir.join("metrics.json"));
+        // v1, and a round that has not profiled yet: the sidecars of the command line, absolute
+        let given = json!([
+            "mcp",
+            base,
+            "--metrics",
+            abs("m.json"),
+            "--coverage",
+            abs("c.json")
+        ]);
+        assert_eq!(mcp_args(None), given);
+        assert_eq!(mcp_args(Some(profiled.clone())), given);
+        fs::write(&profiled, "{}").unwrap();
+        let own = json!([
+            "mcp",
+            base,
+            "--metrics",
+            profiled,
+            "--coverage",
+            abs("c.json")
+        ]);
+        assert_eq!(mcp_args(Some(profiled.clone())), own);
         fs::remove_dir_all(dir).unwrap();
     }
 
