@@ -310,13 +310,8 @@ impl FsWorkspace {
     }
     /// The exit code of the test command and what it reported.
     pub(super) fn tests(&self, s: &Slot) -> Result<(Option<i32>, TestOutcome)> {
-        let cfg = &self.config;
-        let v = s.vars();
-        if let Some(cmd) = &cfg.execution.extra_check {
-            execute(self, &invoke(self, Stage::Test, cmd, &v)?)?;
-        }
-        let inv = invoke(self, Stage::Test, cfg.execution.test.as_ref().unwrap(), &v)?;
-        test_runner::run_detailed(&cfg.execution, &self.protected(), &inv, &v["test_report"])
+        self.tests_with_output(s)
+            .map(|(code, outcome, _)| (code, outcome))
     }
     pub(super) fn tests_with_output(&self, s: &Slot) -> Result<(Option<i32>, TestOutcome, String)> {
         let cfg = &self.config;

@@ -63,12 +63,6 @@ pub struct Target {
     pub include_prefix: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_concurrency: Option<usize>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub carry_over_on_error: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub reprofile_on_promote: bool,
 }
 
 impl Default for Target {
@@ -87,9 +81,6 @@ impl Default for Target {
             seed_depth: None,
             include_prefix: Vec::new(),
             coverage: None,
-            build_concurrency: None,
-            carry_over_on_error: false,
-            reprofile_on_promote: false,
         }
     }
 }
