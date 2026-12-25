@@ -334,7 +334,6 @@ pub fn run_detailed(
 }
 
 /// `run_detailed` plus the formatted stdout/stderr tail from the test runner process.
-#[allow(dead_code)]
 pub fn run_detailed_with_output(
     execution: &Execution,
     ctx: &sandbox::ProtectedContext,

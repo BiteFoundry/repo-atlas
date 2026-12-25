@@ -762,6 +762,7 @@ fn prepared_config(
     let paths = [
         &mut cfg.cpp.cache_dir,
         &mut cfg.cpp.base_report,
+        &mut cfg.execution.compiler_cache_dir,
         &mut cfg.rsi.coverage,
     ];
     for path in paths.into_iter().flatten() {

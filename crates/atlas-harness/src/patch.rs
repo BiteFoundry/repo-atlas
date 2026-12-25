@@ -289,7 +289,6 @@ pub fn apply_patch(base: &Tree, patch: &[u8]) -> Result<Tree> {
 
 /// `apply_patch` on a folder, of which it reads only the files that the patch names. Returns the
 /// files that the patch changed or made: one that it deleted is not among them.
-#[allow(dead_code)] // Wave 2 applies a patch to a slot with it.
 pub fn apply_patch_to_dir(src_dir: &Path, unified_diff: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut base = Tree::new();
     for line in lines(unified_diff) {

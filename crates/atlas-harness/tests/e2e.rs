@@ -18,6 +18,8 @@ mod rsi;
 mod rsi_phase2;
 #[path = "e2e/rsi_phase4.rs"]
 mod rsi_phase4;
+#[path = "e2e/v010_harness_perf.rs"]
+mod v010_harness_perf;
 #[path = "e2e/v057_rsi.rs"]
 mod v057_rsi;
 #[path = "e2e/v080_phase2.rs"]

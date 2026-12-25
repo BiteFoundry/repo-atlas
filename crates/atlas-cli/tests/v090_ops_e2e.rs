@@ -1951,9 +1951,14 @@ fn the_share_of_an_external_leaf_goes_to_its_nearest_caller() {
     let (outer, inner) = (&profile["app::outer"], &profile["app::inner"]);
     assert_eq!(inner["selfPct"], 10.0);
     assert_eq!(inner["externalSelfPct"], 40.0);
+    assert_eq!(
+        inner["externalCallees"],
+        json!([{"symbol": "foreign", "pct": 40.0}])
+    );
     assert_eq!(inner["totalPct"], 70.0);
     assert_eq!(outer["selfPct"], 30.0);
     assert!(outer.get("externalSelfPct").is_none(), "{outer}");
+    assert!(outer.get("externalCallees").is_none(), "{outer}");
     assert_eq!(outer["totalPct"], 100.0);
     // the 20 % of the ambiguous leaf belong to no function
     assert_eq!(m["profileStats"]["ambiguousRecords"], 1);

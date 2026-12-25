@@ -1,7 +1,7 @@
 //! v2 RSI round loop, parallel beam batch execution, candidate queueing, and optimization.
 
 use super::{
-    Bench, Current, FrozenSource, FsWorkspace, Learning, Slot, TRIAGE_ATLAS, TreeData, adopt, bind,
+    Bench, Current, FrozenSource, FsWorkspace, Learning, Slot, TRIAGE_ATLAS, adopt, bind,
     check_exit, check_file, completed, digest, execute, invoke, load, render, retry, save,
     stage_run::Clock, string, tree_hash, utc_now,
 };
@@ -392,11 +392,8 @@ impl Round<'_> {
         s.init()?;
         if let Some(diff) = patch {
             let src = s.work.join("src");
-            let tree = TreeData::read(&src)?;
-            for (file, bytes) in patch::apply_patch(&tree.files, diff)? {
-                if tree.files[&file] != bytes {
-                    fs::write(src.join(file), bytes)?;
-                }
+            for (file, bytes) in patch::apply_patch_to_dir(&src, diff)? {
+                fs::write(src.join(file), bytes)?;
             }
         } else {
             self.stage(s, c, "agent");
@@ -655,7 +652,9 @@ impl Round<'_> {
                     Err(e) => {
                         let reason = format!("{e:#}");
                         let holdouts = row["holdouts"].to_string();
-                        s.tainted |= [&reason, &holdouts].iter().any(|t| t.contains("timed out"));
+                        let reason_timed_out = !reason.starts_with(ledger::FAST_TEST_FAIL_PREFIX)
+                            && reason.contains("timed out");
+                        s.tainted |= reason_timed_out || holdouts.contains("timed out");
                         row["tainted"] = json!(s.tainted);
                         row["outcome"] = json!("reject");
                         row["reason"] = json!(reason);

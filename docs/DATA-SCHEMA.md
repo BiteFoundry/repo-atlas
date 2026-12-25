@@ -448,7 +448,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `memorySource` | 선택 | 힙 메모리 프로파일이 어디서 왔는지(`dhat`). v0.5.0에서 더함 |
 | `historySource` | 선택 | 이력이 어디서 왔는지(`git`, `p4`, `json` 등) |
 | `historyGranularity` | 선택 | `history`의 단위. 지금은 `"file"`뿐: `git log --numstat`과 `p4 filelog`는 파일 단위로만 알려 줌 |
-| `profile` | 선택 | `{함수 id: {selfPct, externalSelfPct?, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `externalSelfPct`(v0.9.0)는 atlas에 없는 리프(표준 라이브러리 등)의 비율을 스택에서 가장 가까운 atlas 함수에 준 것(0이면 쓰지 않음), `samples`는 샘플 수. `dhat`만 넣었을 때는 하위 호환을 위해 `profile`에도 할당 비율(`selfPct`, `totalPct`, `samples`)을 함께 씀. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
+| `profile` | 선택 | `{함수 id: {selfPct, externalSelfPct?, externalCallees?, totalPct?, samples?, ambiguous?}}`. `selfPct`는 그 함수 자신의 CPU(시간) 비율(0–100, 없으면 0), `totalPct`는 그 함수가 부른 함수까지 넣은 비율, `externalSelfPct`(v0.9.0)는 atlas에 없는 리프(표준 라이브러리 등)의 비율을 스택에서 가장 가까운 atlas 함수에 준 것(0이면 쓰지 않음), `externalCallees`(v0.10.0)는 `folded`·`perf-script` 입력에서 그 외부 리프의 상위 3개 정규화 심볼과 비율 `[{symbol, pct}]`(비어 있으면 쓰지 않음), `samples`는 샘플 수. `dhat`만 넣었을 때는 하위 호환을 위해 `profile`에도 할당 비율(`selfPct`, `totalPct`, `samples`)을 함께 씀. `ambiguous: true`는 파일이나 오버로드를 가리지 못하고 이름만으로 맞췄다는 뜻(`perf report --stdio` 등) |
 | `memory` | 선택 | `{함수 id: {allocBytes, allocPct, totalAllocPct?, peakLiveBytes?, peakLivePct?, blocks?, ambiguous?}}`. DHAT(`dhat-rs`·Valgrind DHAT)의 직접 할당 바이트·비율, 스택 포함 누적 할당 비율(`totalAllocPct`), 전역 힙 피크 시점 생존 바이트·비율(`peakLiveBytes`, `peakLivePct`), 할당 블록 수. v0.5.0에서 더함 |
 | `history` | 선택 | `{저장소 기준 파일 경로: {commits, linesAdded?, linesDeleted?, authors?, lastChanged?, owners?}}`. 그 파일을 바꾼 커밋 수(필수), 더하고 뺀 줄 수, 작성자 수(없으면 0), 마지막으로 바뀐 때, 그 파일에 적용되는 OWNERS 목록 |
 | `profileStats`, `memoryStats`, `historyStats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, ambiguousRecords?, unmappedSample?, ambiguousSample?}`. `ambiguousRecords`(0이면 쓰지 않음)는 여러 함수에 맞아 어느 쪽에도 주지 않은 기록의 수, `ambiguousSample`은 그 예(둘 다 v0.8.0). 14장과 달리 `unmappedRecords`에 들지 않아 세 수의 합이 `totalRecords` (`memoryStats`는 v0.5.0에서 더함) |
@@ -473,7 +473,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 ```
 
 - 모르는 필드가 어디에든 있으면 파일 전체를 읽지 않음. 비어 있는 선택 필드는 쓰지 않음
-- 판 사이의 호환: v0.8은 v0.7이 만든 파일을 그대로 읽음. 거꾸로 `ambiguousRecords`가 0보다 큰 파일은 v0.7 이하가 모르는 필드로 보고 거부하므로 v0.8 이상으로 읽어야 함. 0이면 두 필드를 쓰지 않으므로 v0.7도 읽음 `externalSelfPct`가 있는 파일은 v0.9 이상으로 읽어야 함
+- 판 사이의 호환: v0.8은 v0.7이 만든 파일을 그대로 읽음. 거꾸로 `ambiguousRecords`가 0보다 큰 파일은 v0.7 이하가 모르는 필드로 보고 거부하므로 v0.8 이상으로 읽어야 함. 0이면 두 필드를 쓰지 않으므로 v0.7도 읽음. `externalSelfPct`가 있는 파일은 v0.9 이상으로, `externalCallees`가 있는 파일은 `deny_unknown_fields` 때문에 v0.10.0 이상으로 읽어야 함(비어 있으면 생략)
 - **이력은 파일 단위**(`historyGranularity: "file"`): 한 파일의 함수는 모두 그 파일의 churn, 작성자, OWNERS를 나눠 가짐. 어느 파일이 자주 바뀌는지는 알려 주지만, 그 안의 어느 함수가 바뀌었는지는 알려 주지 않음
 - `profile`과 `history`는 따로 만들어 한 파일에 합칠 수 있음(`--merge`)
 
@@ -483,7 +483,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
   - Rust 심볼은 끝의 해시(`::h…`)와 클로저(`::{{closure}}`)를 떼어 바깥 함수에 맞추고, `<T as Trait>::f`는 `T::f`로 맞춤
   - `클래스::이름`처럼 한정된 이름은 끝 이름만 같은 함수에 맞추지 않음. 여러 함수에 맞으면 어느 쪽에도 주지 않고 `ambiguousRecords`와 `ambiguousSample`에 셈(v0.8.0)
   - `folded`·`firefox`: 리프 프레임에 `selfPct`와 `samples`를 주고, `totalPct`는 스택에 그 함수가 몇 번 나오든(재귀, 클로저) 스택마다 한 번만 더함. `profileStats`의 레코드는 서로 다른 프레임 하나씩
-  - `externalSelfPct`(v0.9.0): 맞는 함수가 없는 리프만 올려 줌. 여러 함수에 맞은(`ambiguous`) 리프나 그런 프레임을 사이에 둔 리프는 주지 않음. 모든 함수의 `selfPct`와 `externalSelfPct`를 더해도 100을 넘지 않음
+  - `externalSelfPct`(v0.9.0) · `externalCallees`(v0.10.0): 맞는 함수가 없는 리프만 올려 줌. 여러 함수에 맞은(`ambiguous`) 리프나 그런 프레임을 사이에 둔 리프는 주지 않음. 모든 함수의 `selfPct`와 `externalSelfPct`를 더해도 100을 넘지 않음. `folded`와 `perf-script`에서는 같은 호출자에 귀속된 외부 리프 심볼을 정규화(템플릿 축약, 최대 120B UTF-8 안전 절단)해 다중 입력 평균 뒤 상위 3개를 `externalCallees`에 기록함(`firefox`는 미매핑 프레임을 `selfPct`로 귀속하므로 채우지 않음)
   - `dhat`: 할당 지점의 리프는 표준 라이브러리이므로, 리프에서 거슬러 올라가 처음 나오는 atlas 함수에 `allocBytes`/`allocPct`/`peakLiveBytes`/`blocks`를 주고, 스택 전체에 `totalAllocPct`를 집계함. `profile`이 비어 있거나 이전 `dhat` 값만 있으면 하위 호환을 위해 `profile`에도 미러링함
 - `repo-atlas ingest-history <atlas 파일> --input <파일> [--format auto|json|git|p4] [--strip-prefix <앞부분>]… [--owners-root <폴더>] [--merge <metrics.json>] -o <metrics.json>`: 파일별 변경 이력을 `history`, `historySource`, `historyGranularity`, `historyStats`로 씀. `--input`은 실제 파일 경로(stdin `-` 미지원). `git`은 `git log --numstat` 출력, `p4`는 `p4 filelog` 출력(리비전 수·고유 작성자 수·최근 날짜를 읽고 증감 줄 수는 0), `json`은 배열 또는 `{"files": [{"file": "src/a.cc", "commits": 3, "linesAdded": 10, "linesDeleted": 2, "authors": 2, "lastChanged": "2026-12-01", "owners": ["alice"]}]}`(필수 `file`·`commits`, 나머지 선택). `--owners-root`를 주면 `owners`가 비어 있는 파일에 폴더별 `OWNERS` 파일을 찾아 채움
 - `--merge <metrics.json>`: 이미 있는 지표 사이드카에 합쳐 씀. `ingest-profile`은 그 파일의 이력을, `ingest-history`는 프로파일을 그대로 둠
@@ -703,7 +703,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 - 새 정보는 선택 필드로만 더함. 그 필드가 없는 데이터는 전과 바이트 단위로 같게 읽히고, 검사되고, 패킹되어야 함. Stage 3이 더한 `refs`, `noCode`, `semHash`, `depHash`, `signature`, `metrics`, v0.3.0의 `semLines`, v0.3.8의 `repo.library`가 그 예이고, Stage 0~2의 fixture(`strata`, `synth-small`, `cpp-synth`)가 그대로 통과하는지를 시험이 봄
 - 새 필드는 비어 있으면 쓰지 않음(`skip_serializing_if`). 그래야 그 필드를 안 쓰는 추출기의 출력이 달라지지 않음
-- 사이드카도 같음: v0.9.0의 `repo-atlas-coverage/1`(`observedFiles`, `unmappedFiles`, `measuredZeroSymbols`, `tests[].mappedFiles`, `ambiguousRecords`, `ambiguousSample`)과 `repo-atlas-metrics/1`(`externalSelfPct`)의 새 필드는 모두 선택이라 v0.9는 옛 파일을 그대로 읽음. 새 필드가 든 파일은 v0.8 이하가 거부하므로 읽는 쪽을 먼저 올릴 것
+- 사이드카도 같음: v0.9.0의 `repo-atlas-coverage/1`(`observedFiles`, `unmappedFiles`, `measuredZeroSymbols`, `tests[].mappedFiles`, `ambiguousRecords`, `ambiguousSample`)과 `repo-atlas-metrics/1`(`externalSelfPct`), v0.10.0의 `repo-atlas-metrics/1`(`externalCallees`)의 새 필드는 모두 선택이라 새 판은 옛 파일을 그대로 읽음. 새 필드가 든 파일은 `deny_unknown_fields` 때문에 그 필드를 모르는 구버전 리더(예: `externalCallees`가 있는 사이드카는 v0.9.x 이하)가 거부하므로 읽는 쪽을 먼저 올릴 것
 - 모르는 필드는 받지 않음: 타입 있는 레코드는 모두 `deny_unknown_fields`이고 `validate`는 `field_unknown`으로 잡음(8장). 그래서 새 필드를 쓰는 데이터는 그 필드를 아는 판 이상의 repo-atlas로만 읽힘. 읽는 쪽(MCP 서버, CI의 `validate`)을 먼저 올리고 만드는 쪽(`build`)을 나중에 올릴 것
 - 필드를 더할 때 함께 고치는 것: `schema.rs`의 레코드, `validate.rs`의 허용 필드와 형식 검사, 이 문서의 표, 그리고 화면이 쓰지 않으면 `packed.rs`에서 뺀다는 것(9장 목록)
 - 뜻을 바꾸거나 필드를 없애야 하면 `repo-atlas/2`로 올림. `/1` 데이터는 다시 `build`해서 옮기고, 자동 변환은 두지 않음
