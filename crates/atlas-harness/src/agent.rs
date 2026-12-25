@@ -50,11 +50,24 @@ pub fn command_paths_for_sandbox(
     host: &Path,
     inside_bwrap: bool,
 ) -> std::io::Result<(String, bool)> {
+    let base = state.join("base.json");
+    command_paths_for_sandbox_with_base(a, state, wt, control_repo_atlas, &base, host, inside_bwrap)
+}
+/// As [`command_paths_for_sandbox`], for an MCP server that reads the atlas at `base_json` where
+/// it is, not a copy of it in `state`.
+pub fn command_paths_for_sandbox_with_base(
+    a: &RunArgs,
+    state: &Path,
+    wt: &Path,
+    control_repo_atlas: Option<&Path>,
+    base_json: &Path,
+    host: &Path,
+    inside_bwrap: bool,
+) -> std::io::Result<(String, bool)> {
     let Some(preset) = a.agent else {
         // the command line has --agent-cmd whenever it has no --agent
         return Ok((a.agent_cmd.clone().unwrap_or_default(), true));
     };
-    let base = state.join("base.json");
     let control = control_repo_atlas.unwrap_or(Path::new("repo-atlas"));
     let model =
         |flag: &str| (a.model.as_ref()).map_or(String::new(), |m| format!(" {flag} \"{m}\""));
@@ -65,7 +78,7 @@ pub fn command_paths_for_sandbox(
         AgentPreset::Claude => {
             let cfg = state.join("mcp-config.json");
             let servers = json!({"mcpServers": {"repo_atlas":
-                {"command": control, "args": ["mcp", base.display().to_string()]}}});
+                {"command": control, "args": ["mcp", base_json.display().to_string()]}}});
             std::fs::write(host.join("mcp-config.json"), servers.to_string())?;
             let cmd = format!(
                 "claude -p --permission-mode bypassPermissions --no-session-persistence \
@@ -87,7 +100,7 @@ pub fn command_paths_for_sandbox(
                  -c \"mcp_servers.repo_atlas.args=['mcp','{}']\"{} -",
                 slash(wt),
                 slash(control),
-                slash(&base),
+                slash(base_json),
                 model("-m")
             );
             (cmd, true)
@@ -180,6 +193,51 @@ mod tests {
         let (cmd, _) = preset("codex");
         let path = bin.display().to_string().replace('\\', "/");
         assert!(cmd.contains(&format!("mcp_servers.repo_atlas.command='{path}'")));
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn a_given_base_and_control_reach_the_mcp_server_where_they_are() {
+        let state = temp("agent-base");
+        let wt = state.join("wt-1");
+        // A frozen control binary keeps its Windows suffix: the agent starts it by this name.
+        let control = Path::new(r"C:\run\control-bin\repo-atlas.exe");
+        let base = Path::new("/run/snapshots/s1").join("base.json");
+        let preset = |name| {
+            let a = args(&["--agent", name]);
+            command_paths_for_sandbox_with_base(
+                &a,
+                &state,
+                &wt,
+                Some(control),
+                &base,
+                &state,
+                false,
+            )
+            .unwrap()
+        };
+        let (cmd, stdin) = preset("claude");
+        let cfg = state.join("mcp-config.json");
+        assert!(stdin && cmd.contains(&format!("--mcp-config \"{}\"", cfg.display())));
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cfg).unwrap()).unwrap();
+        let args_of = json!(["mcp", base.display().to_string()]);
+        assert_eq!(
+            written,
+            json!({"mcpServers": {"repo_atlas": {"command": control, "args": args_of}}})
+        );
+        let (cmd, stdin) = preset("codex");
+        let slash = |p: &Path| p.display().to_string().replace('\\', "/");
+        for part in [
+            "mcp_servers.repo_atlas.command='C:/run/control-bin/repo-atlas.exe'".to_owned(),
+            format!("mcp_servers.repo_atlas.args=['mcp','{}']", slash(&base)),
+        ] {
+            assert!(stdin && cmd.contains(&part), "{part}: {cmd}");
+        }
+        assert!(!cmd.contains(&slash(&state.join("base.json"))), "{cmd}");
+        // agy has no MCP server: it reads its prompt in the state folder as before.
+        let agy = args(&["--agent", "agy"]);
+        assert_eq!(preset("agy"), command(&agy, &state, &wt).unwrap());
         std::fs::remove_dir_all(state).unwrap();
     }
 
