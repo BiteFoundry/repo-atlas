@@ -1,6 +1,6 @@
 //! RSI experiment history from the harness log, in append order.
 
-use crate::workspace::retry::CarryOver;
+use crate::workspace::retry::{CarryOver, CarryOverKind};
 use crate::{measure, report};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -63,7 +63,6 @@ fn is_train(roles: &BTreeMap<String, String>, name: &str) -> bool {
 
 /// Shared prefix for `execution.fast_test` failure reasons so `learning_reason` distinguishes
 /// them from benchmark measurement failures.
-#[allow(dead_code)]
 pub(crate) const FAST_TEST_FAIL_PREFIX: &str = "fast_test ";
 
 /// The reason of a row without any holdout detail. v0.7.0 logged the raw error of whichever
@@ -95,7 +94,8 @@ pub(crate) fn learning_reason(
     };
     let verdict = reason.starts_with("no ") && reason.contains(" win at p < ")
         || roles.keys().any(|n| is_train(roles, n) && regressed(n));
-    if measuring && !verdict {
+    // The fast test fails before any workload is measured: its reason is no measurement error.
+    if measuring && !verdict && !reason.starts_with(FAST_TEST_FAIL_PREFIX) {
         return MEASUREMENT_FAILED.into();
     }
     reason.into()
@@ -223,8 +223,8 @@ pub fn v2_cumulative_retry_feedback(
     }
     let train = |w: &&measure::WorkloadBench| is_train(workload_roles, &w.name);
     let workloads = match &carry.kind {
-        crate::workspace::retry::CarryOverKind::Bench(w) => w.as_slice(),
-        crate::workspace::retry::CarryOverKind::Error { .. } => &[],
+        CarryOverKind::Bench(w) => w.as_slice(),
+        CarryOverKind::Error { .. } => &[],
     };
     let train: Vec<_> = workloads.iter().filter(train).collect();
     if !train.is_empty() {
@@ -236,16 +236,58 @@ pub fn v2_cumulative_retry_feedback(
     out.push_str(
         "\nBuild a second optimization step on top of these edits, or revert them and try a different approach.\n",
     );
+    out + &earlier_attempts(carry, rows, workload_roles, run, candidate)
+}
+
+/// The end of a section about the edits of `carry`: the attempts that failed before it.
+fn earlier_attempts(
+    carry: &CarryOver,
+    rows: &[Value],
+    workload_roles: &BTreeMap<String, String>,
+    run: &str,
+    candidate: &str,
+) -> String {
     let rows = project_v2_rows_for_learning(rows, workload_roles);
     let kept = (u64::from(carry.round), u64::from(carry.attempt));
     let earlier = failed_attempts(&rows, run, candidate, |r| {
         let at = r["round"].as_u64().zip(r["attempt"].as_u64());
         at.is_some_and(|at| at < kept)
     });
-    if !earlier.is_empty() {
-        write!(out, "\nEarlier attempts, newest first:\n\n{earlier}").unwrap();
+    if earlier.is_empty() {
+        return earlier;
     }
-    out
+    format!("\nEarlier attempts, newest first:\n\n{earlier}")
+}
+
+/// How much of a failed stage's error a prompt shows.
+const ERROR_DETAIL_BYTES: usize = 2000;
+
+/// The section of a v2 prompt for an attempt whose slot starts with the edits of `carry`, which
+/// failed `stage` with `detail` before they were measured. A detail that names a holdout is shown
+/// as its code alone.
+pub fn v2_error_carry_over_feedback(
+    carry: &CarryOver,
+    stage: &str,
+    detail: &str,
+    rows: &[Value],
+    workload_roles: &BTreeMap<String, String>,
+    run: &str,
+    candidate: &str,
+) -> String {
+    let mut out = format!(
+        "\n\n## Previous attempt kept in workspace\n\nYour edits from attempt {} are already in the workspace (static call-graph context and line numbers above refer to the parent snapshot); they failed the {stage} stage, before any benchmark ran.\n",
+        carry.attempt
+    );
+    if !carry.diff_stat.is_empty() {
+        write!(out, "\nKept edits:\n{}\n", carry.diff_stat).unwrap();
+    }
+    let detail = learning_reason(&Value::Null, detail, workload_roles);
+    let shown = &detail[..detail.floor_char_boundary(ERROR_DETAIL_BYTES)];
+    write!(out, "\nError of the {stage} stage:\n{}\n", shown.trim()).unwrap();
+    out.push_str(
+        "\nFix this error on top of these edits, or revert them and try a different approach.\n",
+    );
+    out + &earlier_attempts(carry, rows, workload_roles, run, candidate)
 }
 
 pub fn last_run_for_kind(rows: &[Value], rsi: bool) -> Option<&str> {
@@ -533,7 +575,7 @@ mod tests {
             attempt: 2,
             frozen_src: "src".into(),
             diff_stat: "1 file +3 -1".into(),
-            kind: crate::workspace::retry::CarryOverKind::Bench(mixed.to_vec()),
+            kind: CarryOverKind::Bench(mixed.to_vec()),
         };
         let kept = v2_cumulative_retry_feedback(&carry, &rows, &roles(), "r", "c");
         for part in [
@@ -558,12 +600,84 @@ mod tests {
         }
 
         carry.diff_stat.clear();
-        if let crate::workspace::retry::CarryOverKind::Bench(w) = &mut carry.kind {
+        if let CarryOverKind::Bench(w) = &mut carry.kind {
             w.remove(0);
         }
         let bare = v2_cumulative_retry_feedback(&carry, &[], &roles(), "r", "c");
         for absent in ["Kept edits", "Train measurements", "Earlier attempts"] {
             assert!(!bare.contains(absent), "{absent}: {bare}");
+        }
+    }
+
+    #[test]
+    fn a_fast_test_failure_keeps_its_reason_unless_it_names_a_holdout() {
+        // As the fast test leaves a row: an identity, and no workload measured yet.
+        let row = json!({"identity":{"candidateId":"x"},"outcome":"reject"});
+        let failed = format!("{FAST_TEST_FAIL_PREFIX}failed (exit=Some(1)\nstderr:\ndemo_test)");
+        assert_eq!(learning_reason(&row, &failed, &roles()), failed);
+        let other = learning_reason(&row, "custom oracle failed", &roles());
+        assert_eq!(other, MEASUREMENT_FAILED);
+        let leaky = format!("{FAST_TEST_FAIL_PREFIX}failed (read baseline/hidden.out 77.25)");
+        assert_eq!(learning_reason(&row, &leaky, &roles()), HOLDOUT_FAILED);
+    }
+
+    #[test]
+    fn error_feedback_cuts_the_detail_at_a_character_and_never_shows_a_holdout() {
+        let row = |attempt: u32, reason: &str| {
+            json!({"run":"r","round":2,"attempt":attempt,"candidate":{"id":"c"},
+                "outcome":"reject","reason":reason,
+                "holdouts":[{"name":"hidden","error":"secret crash 77.25"}]})
+        };
+        let rows = [
+            row(1, "holdout check failed: hidden: secret crash 77.25"),
+            row(2, "kept attempt"),
+            row(3, "later attempt"),
+        ];
+        let mut carry = CarryOver {
+            parent_id: "p".into(),
+            round: 2,
+            candidate_id: "c".into(),
+            arm_index: 0,
+            attempt: 2,
+            frozen_src: "src".into(),
+            diff_stat: "1 file +3 -1".into(),
+            kind: CarryOverKind::Bench(vec![]),
+        };
+        // 13 bytes, then two each: the limit falls inside the 994th of them.
+        let long = format!("Build failed\n{}", "é".repeat(1500));
+        let kept = v2_error_carry_over_feedback(&carry, "build", &long, &rows, &roles(), "r", "c");
+        for part in [
+            "## Previous attempt kept in workspace\n",
+            "Your edits from attempt 2 are already in the workspace",
+            "they failed the build stage, before any benchmark ran",
+            "\nKept edits:\n1 file +3 -1\n",
+            &format!(
+                "\nError of the build stage:\nBuild failed\n{}\n",
+                "é".repeat(993)
+            ),
+            "Fix this error on top of these edits, or revert them",
+            "\nEarlier attempts, newest first:\n\n- round 2 attempt 1: holdout_regression\n",
+        ] {
+            assert!(kept.contains(part), "{part}: {kept}");
+        }
+        for absent in ["start clean", "kept attempt", "later attempt"] {
+            assert!(!kept.contains(absent), "{absent}: {kept}");
+        }
+
+        carry.diff_stat.clear();
+        let leaky = "tests failed (read baseline/hidden.out: secret crash 77.25)";
+        let bare = v2_error_carry_over_feedback(&carry, "tests", leaky, &[], &roles(), "r", "c");
+        assert!(
+            bare.contains("\nError of the tests stage:\nholdout_failed\n"),
+            "{bare}"
+        );
+        for absent in ["Kept edits", "Earlier attempts"] {
+            assert!(!bare.contains(absent), "{absent}: {bare}");
+        }
+        for text in [&kept, &bare] {
+            for secret in ["hidden", "77.25", "secret"] {
+                assert!(!text.contains(secret), "{secret}: {text}");
+            }
         }
     }
 

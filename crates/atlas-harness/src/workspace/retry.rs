@@ -1,15 +1,29 @@
 //! In-memory cumulative 2-stage retry carry-over for v2 Stage 2b misses (Lane 4).
 
-use crate::measure::WorkloadBench;
-use std::collections::HashMap;
+use crate::{ledger, measure::WorkloadBench};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 /// Why a rejected attempt's edits were carried over to the next attempt.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) enum CarryOverKind {
     Bench(Vec<WorkloadBench>),
     Error { stage: &'static str, detail: String },
+}
+
+impl CarryOverKind {
+    /// The error of a failed `stage` for the next attempt to fix, none when an agent may not read
+    /// it: `detail` names a holdout by the workloads' `roles`, and that attempt starts clean.
+    pub fn error(
+        stage: &'static str,
+        detail: String,
+        roles: &BTreeMap<String, String>,
+    ) -> Option<Self> {
+        let seen = ledger::learning_reason(&Value::Null, &detail, roles);
+        let holdout = [ledger::HOLDOUT_FAILED, ledger::HOLDOUT_REGRESSION].contains(&seen.as_str());
+        (!holdout).then_some(Self::Error { stage, detail })
+    }
 }
 
 /// Preserved previous attempt state for a clean non-holdout retry carry-over.
@@ -121,6 +135,38 @@ mod tests {
         map.clear_for_parent("p");
         assert!(map.take_for_attempt("p", 1, "c", 0, 3).is_none());
         assert!(map.take_for_attempt("q", 1, "c", 0, 2).is_some());
+    }
+
+    #[test]
+    fn an_error_is_carried_like_a_measurement_unless_it_names_a_holdout() {
+        let role = |(n, r): (&str, &str)| (n.to_string(), r.to_string());
+        let roles = [("demo", "train"), ("hidden", "holdout")].map(role).into();
+        let error = |detail: &str| CarryOverKind::error("build", detail.into(), &roles);
+        for leaky in [
+            "Build failed (hidden.cc:3: error)",
+            "holdout check failed: timeout",
+            ledger::HOLDOUT_FAILED,
+        ] {
+            assert!(error(leaky).is_none(), "{leaky}");
+        }
+        let kind = error("Build failed (demo.cc:3: error in unhidden)").unwrap();
+        let CarryOverKind::Error { stage, detail } = &kind else {
+            panic!("{kind:?}");
+        };
+        assert_eq!(
+            (*stage, detail.as_str()),
+            ("build", "Build failed (demo.cc:3: error in unhidden)")
+        );
+        // The same key and life as a carry-over of measurements.
+        let mut map = CarryOverMap::default();
+        map.insert(CarryOver {
+            kind,
+            ..carry("p", 0, 1)
+        });
+        assert!(map.take_for_attempt("p", 1, "c", 0, 3).is_none());
+        let taken = map.take_for_attempt("p", 1, "c", 0, 2).unwrap();
+        assert!(matches!(taken.kind, CarryOverKind::Error { .. }));
+        assert!(map.take_for_attempt("p", 1, "c", 0, 2).is_none());
     }
 
     #[test]
