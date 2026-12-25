@@ -59,7 +59,7 @@ atlas-harness report <repo>                                                     
 - 지표의 `externalSelfPct`(v0.9)는 atlas에 없는 리프(표준 라이브러리 등)의 CPU 몫을 스택에서 가장 가까운 atlas 함수에 올린 값이고, `externalCallees`(v0.10, `folded`·`perf-script`)는 그 외부 심볼 상위 3개. `triage --brief`의 `evidence`와 에이전트 프롬프트에 `(via ...)`로 나옴
 - DHAT 메모리 후보는 힙 피크에 살아 있는 양(`peakLivePct`)으로 먼저 고름. 피크 전에 모두 해제된 할당(churn)은 버리지 않고 그 뒤에 할당 비율 순으로 둠(v0.9)
 - `triage --mode struct`는 `god_function`, `hub`, `duplicate` 스멜과 hotspot 상위, `--mode perf`는 프로파일 상위 함수와 `nested_loop`, `loop_hot_op`, `redundant_call` 스멜을 후보로 냄. `--brief`를 더하면 후보마다 근거와 가설, 부수 효과, 테스트가 붙음
-- `run`은 후보마다 git worktree에서 에이전트를 돌리고 게이트를 통과한 변경만 커밋함. `--agent`는 `claude`, `codex`, `agy` 중 하나이고 `claude`와 `codex`에는 `repo-atlas mcp`가 자동으로 붙음. 다른 에이전트는 `--agent-cmd "<명령>"`(프롬프트를 표준 입력으로 받음)
+- `run`은 후보마다 git worktree에서 에이전트를 돌리고 게이트를 통과한 변경만 커밋함. `--agent`는 `claude`, `codex`, `agy` 중 하나이고 `claude`와 `codex`에는 `repo-atlas mcp`가 자동으로 붙음. `--effort low|medium|high|xhigh|max`(v0.12.0)로 세 프리셋의 추론 강도를 지정할 수 있음. 다른 에이전트는 `--agent-cmd "<명령>"`(프롬프트를 표준 입력으로 받음)
 - `report`는 `<repo>/.atlas-harness/log.jsonl`에서 후보별 결과를 Markdown 표로 냄
 
 ## 버전 2 하네스 (격리 실행)
@@ -79,15 +79,15 @@ atlas-harness status <state_root>                                           # �
 - `plan`의 선택 인자(v0.8): `--atlas`와 `--cost-profile`(비용 추정), `--workload <이름>`, `--redact`(경로와 이름을 가림)
 - 후보 좁히기(v0.8): `--workload <이름>`(그 학습 워크로드만. holdout은 항상 검사), `--seed <커맨드|함수>`와 `--seed-direction`·`--seed-depth`, `--include-prefix <경로>`. `[[workloads]]`마다 `weight`와 `objective`를 따로 줄 수 있음
 - 다른 빌드의 atlas(v0.8): `--atlas-mode strict|partial|candidates-only`, 경로가 다르면 `--atlas-strip-prefix <앞부분>`
-- 실행 사이의 기억(v0.8): `state_root/rsi-memory.jsonl`에 시도 결과가 쌓여 다음 실행의 프롬프트와 큐 순서에 쓰임. `--memory <파일>`, `--no-memory`, `--retry-memory`(전에 실패한 후보를 뒤로 미루지 않음)
+- 실행 사이의 기억(v0.8, v0.12.0): `state_root/rsi-memory.jsonl`에 시도 결과와 결정론적 diff 요약(`edit`, 최대 400자, holdout 기각은 제외)이 쌓여 다음 실행의 프롬프트와 큐 순서에 쓰임. `--memory <파일>`, `--no-memory`, `--retry-memory`(전에 실패한 후보를 뒤로 미루지 않음). v0.12.0부터 v2는 이전 라운드에서 소진된 후보를 동일 해시인 동안 큐에서 제외하고, `beam_width > 1` 단일 후보 토너먼트에서 arm별 전략을 회전함
 - 진행 보기(v0.9): `run --progress-jsonl <파일>`은 진행 이벤트를 JSONL로 쓰고, `status [--run <ID>] [--format text|json]`은 남은 파일만 읽음. 둘 다 holdout을 드러내지 않음. v0.11.0부터 `agent.log`가 실행 중에 바로 쌓이고, 에이전트의 토큰과 비용이 `report.md`와 `status`에 나옴
 - 설정 키:
-  - `[workspace] new_files = "discard"`(v0.8): 에이전트가 만든 새 파일을 지우고 검증을 계속함(기본 `reject`)
+  - `[workspace] new_files = "discard"`(v0.8): 에이전트가 만든 새 파일을 지우고 검증을 계속함(기본 `reject`). `prepared`와 `prepare`는 모든 깊이의 `.git`을 자동으로 건너뜀(v0.12.0)
   - `[execution] test_format = "exit-code"`(v0.8): 이름 있는 결과 없이 종료 코드만 봄(그 밖에 `json`, `junit`, `ctest`). GoogleTest JUnit의 `DISABLED_*`는 오류가 아니라 비활성으로 읽음(v0.11.0)
   - `[execution] compiler_cache_dir`(v0.10): 빌드 단계에만 쓰기로 열리는 `ccache` 폴더. `fast_test`(v0.10): 벤치마크 앞에서 깨진 후보를 걸러 내는 빠른 테스트(`{selected_tests_file}`, `{selected_tests_regex}`)
   - `[rsi] build_concurrency`(동시 빌드 상한), `carry_over_on_error`(실패한 편집과 오류를 다음 시도로 넘김, `max_attempts >= 2`), `reprofile_on_promote`(승격 직후 다시 프로파일) (v0.10)
   - `[execution] agent_timeout_seconds`(v0.11.0): 에이전트 단계만의 시간 제한. 없으면 `command_timeout_seconds`
-  - `[rsi] max_cost_usd`(v0.11.0): 에이전트 누적 비용이 넘으면 새 배치를 시작하지 않음(이미 검증된 승리는 승격). 비용을 USD로 알리는 `--agent claude`용이며 `--agent codex`와는 함께 못 씀
+  - `[rsi] max_cost_usd`(v0.11.0)·`max_tokens`(v0.12.0, cache read 포함 총 토큰): 상한에 도달하면 새 배치를 시작하지 않음(이미 검증된 승리는 승격). `max_cost_usd`는 `codex`·`agy`에서, `max_tokens`는 `agy`에서 시작 시 거부. 두 상한은 지문에서 제외되어 예산 종료 뒤 상한을 올려 `--resume`으로 이어 실행 가능(v0.12.0)
 
 ## 오프라인 HTML 지도
 

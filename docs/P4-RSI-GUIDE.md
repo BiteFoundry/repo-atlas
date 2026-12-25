@@ -191,7 +191,7 @@ atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 \
 
 have는 파일별 `#have`를 사용한다. 열린 파일은 default와 numbered changelist 모두 수정 대상에서 빼고 해당 리비전을 복원한다. shelf는 `shelvesDetected`에 번호만 기록한다. 미오픈 edit/delete/move-delete와 수정 영역의 add는 기본적으로 중단한다. `restore-have`는 추적 파일을 복원하고 로컬 추가 파일은 제외한다. 수집 후 View, have, opened, reconcile과 복사한 파일 해시를 다시 확인한다. 원본이 변했으면 안정된 상태에서 새 실행을 시작한다.
 
-prepared_manifest는 모든 일반 파일의 workspace 상대 경로와 SHA-256을 대조한다. 다음 구조 또는 `{"product/core/a.cc":"<sha256>"}` 형식의 맵을 사용한다. 해시는 실제 64자리 소문자 16진수로 채운다. `symlinks`를 제공하면 전체 링크 맵도 일치해야 한다. manifest 자체는 입력 트리 밖에 둔다.
+prepared_manifest는 `.git`(디렉터리·worktree 파일·심볼릭 링크, 모든 깊이)을 제외한 모든 일반 파일의 workspace 상대 경로와 SHA-256을 대조한다(`baseline = "prepared"`와 `prepare`는 `.git` 엔트리를 자동으로 건너뛰며, `v0.11.0` 이전 매니페스트의 `.git` 행도 호환을 위해 무시한다). 다음 구조 또는 `{"product/core/a.cc":"<sha256>"}` 형식의 맵을 사용한다. 해시는 실제 64자리 소문자 16진수로 채운다. `symlinks`를 제공하면 전체 링크 맵도 일치해야 한다. manifest 자체는 입력 트리 밖에 둔다.
 
 ```json
 {"files":[{"workspaceRel":"product/core/a.cc","sha256":"<sha256>"}],"symlinks":{}}
@@ -366,9 +366,17 @@ root = "report_timing"
 
 - **`atlas-harness init <REPO> [--out <DIR>]`**: `<REPO>`를 읽기 전용으로 점검해 바로 편집 가능한 v2 `atlas-rsi.toml`과 POSIX `/bin/sh` 스타터 `tools/{build,test,measure}.sh`(Linux `bwrap` 미감지·차단 시 `tools/sandbox.sh` 포함; Windows에서는 설정 진단까지 검증하며 실행 래퍼는 환경에 맞게 바꾼다)를 생성한다. 쓰기 전에 메모리에서 `ConfigV2::diagnostics`를 검증하고 대상 파일이 하나라도 이미 있으면 덮어쓰지 않고 거부한다. CMake 저장소에 CDB가 없으면 `cpp.cdb_cmd`와 `path_map = ["{tmp}/cdb={build_dir}"]`를 함께 출력하며(단, `-DNAME=/abs/...` 매크로 인자에 configure 경로를 박아 넣는 저장소는 CDB remap 치환 대상이 아니므로 별도 처리가 필요하다), 기존 CDB가 있으면 절대 경로 `compile_commands`와 `path_map = ["<abs_repo>={workspace}"]`를 출력한다.
 - **`execution.agent_timeout_seconds`**: `Stage::Agent`에만 적용되는 시간 제한(미설정 시 `command_timeout_seconds` 사용). `Stage::Agent`는 stdout을 `reports/<slot>/attempt-<N>/agent.log`에 실시간 flush하므로 시간 초과 시에도 부분 로그가 보존된다. `--agent claude`는 `--output-format stream-json --verbose`, `--agent codex`는 `--json`으로 실행해 토큰·비용을 집계한다.
-- **`rsi.max_cost_usd`**: 누적 에이전트 비용 상한(USD, 에이전트 지문 범위). 새 에이전트 배치를 시작하기 전에만 검사하므로 이미 검증을 마친 승자는 버리지 않고 승격한 뒤 `stopReason = "max_cost_usd"`로 종료하며, `--resume` 시 `budget.json`의 누적 비용·토큰을 이어받는다. 보고서(`report.json`/`report.md`), `status`, `progress.jsonl`(`attempt_done`의 `costUsd`/`tokens`)에 집계와 `$/win`이 표시된다. 최종 `result` 이전에 시간 초과된 Claude 턴은 토큰만 집계되고 USD는 집계되지 않으며, `--agent codex`(USD 미보고)와 함께 설정하면 시작 시 오류로 거부하고 `--agent agy`나 USD를 출력하지 않는 `--agent-cmd` 에이전트도 집계되지 않는다.
+- **`rsi.max_cost_usd`**: 누적 에이전트 비용 상한(USD). 새 에이전트 배치를 시작하기 전에만 검사하므로 이미 검증을 마친 승자는 버리지 않고 승격한 뒤 `stopReason = "max_cost_usd"`로 종료하며, `--resume` 시 `budget.json`의 누적 비용·토큰을 이어받는다. 보고서(`report.json`/`report.md`), `status`, `progress.jsonl`(`attempt_done`의 `costUsd`/`tokens`)에 집계와 `$/win`이 표시된다. 최종 `result` 이전에 시간 초과된 Claude 턴은 토큰만 집계되고 USD는 집계되지 않으며, `--agent codex`(USD 미보고)나 `--agent agy`(usage 미보고, v0.12.0)와 함께 설정하면 시작 시 오류로 거부한다(USD를 출력하지 않는 `--agent-cmd`는 집계되지 않는다).
 - **MCP `--metrics`/`--coverage` 자동 연동**: `--agent claude|codex` 실행 시 라운드 프로파일(`metrics-<round>.json` 또는 `--metrics`)과 커버리지 사이드카(`--coverage`/`rsi.coverage`)를 `private/` 불변 일반 파일 사본으로 준비해 `repo-atlas mcp`에 자동 전달한다(`bwrap`에서는 `/atlas/metrics.json`, `/atlas/coverage.json` 읽기 전용 마운트).
 - **GoogleTest `DISABLED_*`, GCC `[abi:...]`, 후보 슬롯 자동 정리**: GoogleTest JUnit XML의 `status="notrun" result="suppressed"`(및 구버전 `DISABLED_` 이름)를 `Error`가 아닌 `Disabled`로 파싱해 정상 승격을 막지 않으며, `ingest-profile`은 GCC `[abi:cxx11]` 등의 ABI 태그를 정규화한다. 완료·기각·조기 종료된 후보 슬롯(`work/slot-*`)은 매 시도 시작과 최적화 종료 시 자동으로 unseal 후 삭제한다(`private/work-host/<slot>` 감사 로그는 유지).
+
+### 2.9 실전 격리·에이전트 제어·예산 재개 및 학습 고도화 (v0.12.0)
+
+- **`.git` 자동 격리**: `baseline = "prepared"`, `prepare`, `p4_have` `external_inputs` 워크는 모든 깊이의 `.git`(디렉터리·worktree 파일·심볼릭 링크)을 건너뛰어 `edit-src` 내 `git status` 등으로 인한 `binary edit .git/index` 오기각을 방지한다(`v0.11.0` 이전 `prepared_manifest`의 `.git` 파일 행도 호환 무시).
+- **`--effort <low|medium|high|xhigh|max>`**: `--model`과 동일하게 `--agent claude|codex|agy` 프리셋 전용 CLI 옵션으로 추론 강도를 전달한다(`claude`/`agy`는 `--effort`, `codex`는 `-c model_reasoning_effort=...`). 값이 있을 때만 `agent_config_sha256`에 포함되며 `--baseline-only`/`--benchmark-only` 전환 시 지정할 수 있다.
+- **`rsi.max_tokens` & 예산 상향 `--resume`**: 누적 총 토큰(`input + output + cache_read + cache_write`, cache read 포함이므로 보통 수백만 단위)이 상한에 도달하면 새 에이전트 배치를 시작하지 않고 `stopReason = "max_tokens"`로 종료한다(`claude`·`codex` 모두 지원, `--agent agy`는 시작 시 거부). `rsi.max_cost_usd`와 `rsi.max_tokens`는 S0·에이전트 지문 양쪽에서 제외되어, 예산으로 멈춘 실행에서 상한을 올리거나 제거한 뒤 `--resume`하면 S0 재실행 없이 중단 라운드부터 이어 실행한다(상한을 올리지 않으면 에이전트 호출 없이 즉시 재종료; `v0.11.0`에서 `max_cost_usd`를 켠 기존 실행은 `v0.11.0`으로 마무리해야 한다). `--model`, `--effort`, `agent_timeout_seconds`, `fast_test`, `seed` 등 비-예산 에이전트 설정은 `--baseline-only`/`--benchmark-only` 전환 시에만 변경할 수 있고 RSI 시작 후에는 지문으로 고정된다.
+- **Diff-Digest 학습 메모리 & train oracle 신호 복구**: v1/v2 모두 각 시도의 결정론적 diff 요약(`edit`, 최대 400자, LLM 호출 0회)을 `log.jsonl`(빌드 실패 행의 `changedFiles`/`stats` 포함)과 `rsi-memory.jsonl`에 기록해 재시도·교차실행 프롬프트에 표출한다. holdout 기각 행의 `edit`은 투영 단계에서 제거해 holdout 정보 누출을 차단한다. train 워크로드의 oracle mismatch 원문(`expected N bytes, got M bytes, first difference at byte offset K`)도 `measurement_failed`로 뭉개지 않고 그대로 전달한다.
+- **v2 탈진 후보 필터링 & 토너먼트 전략 로테이션**: v2가 시도 행에 `fnHash`를 기록해 이전 라운드에서 `max_attempts`를 소진한 후보를 동일 해시인 동안 다음 라운드 큐에서 제외한다(`--atlas-mode candidates-only`의 `ParentMap` 마이크로·매크로 해시 포함, `reapply` 행 제외). 단일 후보 다중 arm 토너먼트(`beam_width > 1`)에서는 arm별로 서로 다른 `Strategy:` 힌트를 프롬프트에 주입하고 `log.jsonl` `strategy`와 교차실행 메모리에 기록한다(`beam_width = 1`에서는 미기록).
 
 ## 3. 래퍼 계약
 

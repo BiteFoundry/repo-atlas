@@ -70,7 +70,6 @@ impl AgentUsage {
     }
 
     /// Whether the tokens of all four kinds have reached `cap`. No cap never has.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn tokens_exceeded(&self, cap: Option<u64>) -> bool {
         cap.is_some_and(|c| self.total_tokens() >= c)
     }
