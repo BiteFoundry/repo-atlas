@@ -29,7 +29,7 @@ pub enum PrepareVcsArg {
     #[default]
     Auto,
     P4,
-    /// A plain directory. Every file in it counts.
+    /// A plain directory. Every file in it counts, except what is named `.git` or below it.
     Prepared,
 }
 
@@ -339,7 +339,8 @@ impl Planner<'_> {
         parents.push(source.into());
         for name in names {
             let path = source.join(&name);
-            if self.inside(&path).is_some_and(|r| self.scan.excluded(r)) {
+            // The baseline has no `.git` either.
+            if name == ".git" || self.inside(&path).is_some_and(|r| self.scan.excluded(r)) {
                 continue;
             }
             let dest = dest.join(&name);
@@ -1173,6 +1174,35 @@ mod tests {
                 .contains("cdb_remap_failed")
         );
         assert!(!tmp.join("other").exists());
+        fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn git_entries_are_not_copied() -> Result<()> {
+        let (tmp, opts) = fixture("prepare-git");
+        put(&tmp.join("ws/.git/index"), "\0index");
+        put(&tmp.join("ws/product/lib/.git"), "gitdir: elsewhere\n");
+        // A linked folder outside the workspace is a clone as well.
+        put(&tmp.join("sdk/a.h"), "a");
+        put(&tmp.join("sdk/.git/HEAD"), "ref: refs/heads/main\n");
+        put(&tmp.join("sdk/sub/.git"), "gitdir: ../.git/modules/sub\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.join("sdk"), tmp.join("ws/product/lib/sdk"))?;
+        let report = run(&opts)?;
+        let m = manifest(&report);
+        let rows = m["files"].as_array().unwrap().iter();
+        let rows: Vec<_> = rows.map(|f| f["workspaceRel"].as_str().unwrap()).collect();
+        assert!(!rows.iter().any(|p| p.contains(".git")), "{rows:?}");
+        assert_eq!(rows.len(), if cfg!(unix) { 3 } else { 2 });
+        let out = &opts.out;
+        assert!(!out.join(".git").exists() && !out.join("product/lib/.git").exists());
+        #[cfg(unix)]
+        {
+            let sdk = out.join("product/lib/sdk");
+            assert_eq!(fs::read(sdk.join("a.h"))?, b"a");
+            assert!(!sdk.join(".git").exists() && !sdk.join("sub/.git").exists());
+        }
         fs::remove_dir_all(tmp)?;
         Ok(())
     }
