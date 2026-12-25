@@ -397,6 +397,20 @@ impl Clock {
             &json!({"elapsedSeconds":self.elapsed(),"round":round}),
         )
     }
+    /// As [`Self::save`], with what the agents used. The file is the same while they told nothing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn save_with_usage(
+        &self,
+        ws: &FsWorkspace,
+        round: u32,
+        usage: &crate::usage::AgentUsage,
+    ) -> Result<()> {
+        let mut budget = json!({"elapsedSeconds": self.elapsed(), "round": round});
+        if let Some(obj) = budget.as_object_mut() {
+            usage.write_into(obj);
+        }
+        save(&ws.private().join("budget.json"), &budget)
+    }
 }
 
 /// What a partial run prints. `tests` is s0/tests.json, for a stop at the tests.
@@ -984,6 +998,42 @@ mod tests {
         assert!((140..150).contains(&clock.elapsed()));
         let resumed = Clock::from_elapsed(stored, Instant::now());
         assert!((140..150).contains(&resumed.elapsed()));
+    }
+
+    #[test]
+    fn the_budget_has_what_the_agents_used_only_when_they_told() -> Result<()> {
+        use crate::usage::AgentUsage;
+        let run = Run::new("stage-usage")?;
+        let file = run.ws.private().join("budget.json");
+        // far from the next second
+        let clock = Clock::from_elapsed(7, Instant::now());
+        clock.save(&run.ws, 3)?;
+        let plain = fs::read(&file)?;
+        fs::remove_file(&file)?;
+        clock.save_with_usage(&run.ws, 3, &AgentUsage::default())?;
+        assert_eq!(fs::read(&file)?, plain);
+        assert_eq!(
+            load::<Value>(&file)?,
+            json!({"elapsedSeconds": 7, "round": 3})
+        );
+
+        let mut usage = AgentUsage::default();
+        usage.add(&AgentUsage {
+            cost_usd: Some(0.125),
+            input_tokens: 9,
+            cache_write_tokens: 4,
+            num_turns: Some(2),
+            ..AgentUsage::default()
+        });
+        clock.save_with_usage(&run.ws, 4, &usage)?;
+        let budget: Value = load(&file)?;
+        assert_eq!(
+            (&budget["elapsedSeconds"], &budget["round"]),
+            (&json!(7), &json!(4))
+        );
+        assert_eq!(budget.as_object().unwrap().len(), 6);
+        assert_eq!(AgentUsage::from_budget_json(&budget), usage);
+        Ok(())
     }
 
     fn shape(entries: &[(&str, &str, u32)]) -> Shape {
