@@ -1118,8 +1118,7 @@ fn compiler_cache_dir_real_ccache_hits_across_candidate_slots() {
         &build_sh,
         format!(
             "#!/bin/sh\nset -eu\n\
-             cd \"$2\"\n\
-             ccache {cc} -O2 -c \"$1/product/shared.c\" -o \"$2/shared.o\"\n\
+             (cd \"$2\" && ccache {cc} -O2 -c \"$1/product/shared.c\" -o \"$2/shared.o\")\n\
              \"$3\" build \"$2/app\"\n"
         ),
     )
