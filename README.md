@@ -252,7 +252,7 @@ cargo build --release
 ```
 
 - `triage <atlas.json> --mode struct|perf [--metrics <metrics.json>] [--limit <N>] [--exclude-prefix <경로>]…`: 고칠 후보 함수를 골라 JSON으로 냄. `struct`는 `god_function`, `hub`, `duplicate` 스멜과 hotspot 상위, `perf`는 프로파일 상위 함수(`--metrics`: `repo-atlas ingest-profile`이 만든 사이드카)와 `nested_loop`, `loop_hot_op`, `redundant_call` 스멜. `--limit` 기본 10. `--brief`는 후보마다 근거와 가설, 부수 효과, 테스트를 붙이고 `--format markdown`은 같은 내용을 문서로 냄
-- `run <저장소> --mode struct|perf --agent claude|codex|agy [--model <이름>] [--atlas <atlas.json>] [--resume]`: 후보마다 git worktree에서 에이전트를 돌리고 게이트 넷을 통과한 변경만 커밋함. 저장소의 작업 트리는 건드리지 않음. `--atlas`가 없으면 `--atlas-cmd`(기본 `repo-atlas build .`)로 만듦. 대상은 cargo workspace, 또는 `repo.lang`이 `c`나 `cpp`인 데이터의 CMake 저장소
+- `run <저장소> --mode struct|perf --agent claude|codex|agy [--model <이름>] [--effort low|medium|high|xhigh|max] [--atlas <atlas.json>] [--resume]`: 후보마다 git worktree에서 에이전트를 돌리고 게이트 넷을 통과한 변경만 커밋함. 저장소의 작업 트리는 건드리지 않음. `--atlas`가 없으면 `--atlas-cmd`(기본 `repo-atlas build .`)로 만듦. 대상은 cargo workspace, 또는 `repo.lang`이 `c`나 `cpp`인 데이터의 CMake 저장소
 - `--agent claude|codex`는 그 worktree의 기준 데이터로 `repo-atlas mcp`를 에이전트에 붙여 띄움(`repo-atlas`가 PATH에 있어야 함). `agy`는 MCP 없이 프롬프트 파일을 읽게 함. 다른 에이전트나 직접 만든 래퍼는 `--agent-cmd "<명령>"`: 셸(`sh -c`, Windows는 `cmd /C`)로 worktree에서 실행하고 프롬프트를 표준 입력으로 줌. `--agent`와 `--agent-cmd`는 하나만 줌
 - `--resume`: `<저장소>/.atlas-harness/log.jsonl`의 마지막 실행을 그 worktree에서 이어 감. 이미 끝난 후보(커밋됨, 마지막 게이트인 전체 테스트와 그래프 비교에서 실패, 시도 횟수를 다 씀)는 건너뜀
 - `run`의 그 밖 옵션: `--max-attempts`(기본 3), `--target <함수 id>`, `--readonly-prefix`, `--test-cmd`, `--extra-check`. `--mode perf`는 `--bench-bin`(hyperfine), `--bench-cmd`, C/C++의 `--gbench`(google/benchmark) 중 하나로 고치기 전후를 재고, `--min-speedup-pct`(기본 5)만큼 빨라지지 않은 변경은 버림
@@ -260,6 +260,7 @@ cargo build --release
 - `status <저장소|상태 폴더> [--run <ID>] [--format text|json]`(v0.9.0): 실행이 남긴 파일만 읽어 어디까지 갔는지 보임. `run --config <설정> --progress-jsonl <파일>`은 진행 이벤트를 JSONL로 씀. 둘 다 holdout은 드러내지 않음. `docs/P4-RSI-GUIDE.md` 4
 - `triage`와 `run`의 `--coverage <coverage.json>`(v0.9.0): `repo-atlas ingest-coverage`가 만든 사이드카의 테스트를 후보와 프롬프트에 씀
 - v2 하네스 처리량·수율 확장(v0.10.0): 스트리밍 트리 복사/해시/동결, `execution.compiler_cache_dir`(`ccache`), `execution.fast_test`, `rsi.build_concurrency`, `rsi.carry_over_on_error`, `rsi.reprofile_on_promote`, `externalCallees` 컨텍스트 노출. `docs/P4-RSI-GUIDE.md` 2.7
+- v2 운영·비용·학습 확장(v0.11.0–v0.12.0): `atlas-harness init`, `execution.agent_timeout_seconds`, 스트리밍 `agent.log`, MCP `--metrics`/`--coverage` 자동 연동, `.git` 격리, `--effort`, `rsi.max_cost_usd`·`rsi.max_tokens` 및 예산 상향 `--resume`, 결정론적 diff-digest 학습 메모리, v2 탈진 후보 필터링·토너먼트 전략 로테이션. `docs/P4-RSI-GUIDE.md` 2.8–2.9
 
 ## 데스크톱 앱 (`desktop/`)
 

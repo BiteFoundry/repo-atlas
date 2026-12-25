@@ -1244,7 +1244,15 @@ impl Gate<'_> {
     /// What the staged change adds, as a learning row and a prompt show it.
     pub fn staged_diff_digest(&self) -> Result<String, String> {
         let mut c = Command::new("git");
-        c.args(["-c", "core.quotepath=false", "diff", "--cached", "-U0"]);
+        c.args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-color",
+            "-U0",
+        ]);
         let out = self.at(c).output().map_err(|e| e.to_string())?;
         Ok(crate::patch::digest(&out.stdout))
     }
