@@ -356,10 +356,10 @@ root = "report_timing"
 
 ### 2.7 대형 저장소 처리량과 RSI 수율 옵션 (v0.10.0)
 
-- **`execution.compiler_cache_dir`**: 호스트의 공유 컴파일 캐시 폴더(설정 파일 기준 상대 경로 허용, `$HOME`·원본·`private/` 중첩 금지). `Stage::Build`에만 쓰기 가능 마운트되며 `[execution.env]`에 없는 키에 한해 `CCACHE_DIR`, `CCACHE_BASEDIR=<slot work>`, `CCACHE_NOHASHDIR=1`을 주입해 후보 슬롯·라운드 간 `ccache` 재사용을 가속한다(`final_verify`는 캐시 없이 깨끗하게 재빌드한다). S0 설정 지문에 포함된다.
+- **`execution.compiler_cache_dir`**: 호스트의 공유 컴파일 캐시 폴더(설정 파일 기준 상대 경로 허용, `$HOME` 자체·상위와 원본·`private/` 중첩 금지; `~/.cache/ccache` 같은 `$HOME` 하위 폴더는 허용). `Stage::Build`에만 쓰기 가능 마운트되며 `[execution.env]`에 없는 키에 한해 `CCACHE_DIR`, `CCACHE_BASEDIR=<slot work>`, `CCACHE_NOHASHDIR=1`을 주입해 후보 슬롯·라운드 간 `ccache` 재사용을 가속한다(`final_verify`는 캐시 없이 깨끗하게 재빌드한다). S0 설정 지문에 포함된다.
 - **`execution.fast_test`**: 빌드 통과 후 벤치마크 전에 실행하는 빠른 사전 필터(`Stage::Test`). `{selected_tests_file}`(테스트 이름 1줄 1건 파일)이나 `{selected_tests_regex}`(정규식, 24KB 초과 시 스킵)를 쓰면 선택된 테스트가 비어 있을 때 자동으로 건너뛰고, 두 플레이스홀더가 없는 고정 스모크 명령이면 항상 실행한다. 비0 종료 시 벤치마크를 생략하고 기각한다. 에이전트 지문 범위이므로 `--baseline-only` 이후 `--resume`에서 S0 재실행 없이 켤 수 있다.
 - **`rsi.build_concurrency`**: `beam_width > 1` 배치에서 동시에 실행할 `build` 수 상한(1 이상). 에이전트·검증은 병렬 진행하고, 벤치마크 측정 중에는 다른 슬롯의 빌드를 막아 측정을 보호한다. 결과는 완료순으로 검증하되 `log.jsonl`과 동점 승자 순서는 항상 작업 순서(`slot-0-`, `slot-1-`, …)로 결정적이다.
-- **`rsi.carry_over_on_error = true`**: `max_attempts >= 2`와 함께 사용한다. 빌드·`fast_test`·`tests`가 시간 초과나 holdout 노출 없이 실패하면, 다음 시도를 새 클린 슬롯(빈 `build` 폴더)에서 직전 `frozen-src` 편집 위에서 시작하고 실패 단계와 출력 끝부분(최대 2,000자)을 프롬프트에 전달한다. `freeze` 정책 위반·시간 초과·holdout 관련 실패·`reapply`에는 적용하지 않는다.
+- **`rsi.carry_over_on_error = true`**: `max_attempts >= 2`와 함께 사용한다. 빌드·`fast_test`·`tests`가 시간 초과나 holdout 노출 없이 실패하면, 다음 시도를 새 클린 슬롯(빈 `build` 폴더)에서 직전 `frozen-src` 편집 위에서 시작하고 실패 단계와 오류 상세(최대 2,000바이트)를 프롬프트에 전달한다. `freeze` 정책 위반·시간 초과·holdout 관련 실패·`reapply`에는 적용하지 않는다.
 - **`rsi.reprofile_on_promote = true`**: CPU 또는 메모리 프로파일 명령이 설정된 실행에서 한 그룹이 승격에 성공하면 같은 라운드의 나머지 구 그룹을 건너뛰고 즉시 다음 라운드로 넘어가 새 승격 바이너리로 재프로파일과 `ProfileDiff`를 계산한다(프로파일 미설정 시 동작 변화 없음).
 
 ## 3. 래퍼 계약
