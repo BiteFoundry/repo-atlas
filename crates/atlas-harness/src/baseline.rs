@@ -1640,7 +1640,12 @@ impl Snapshot<'_> {
             }
         } else if meta.is_dir() {
             for item in fs::read_dir(abs)? {
-                self.walk(path.join(item?.file_name()), include, scopes.as_deref_mut())?;
+                let item = item?.file_name();
+                // A copied tree is no Git checkout: `.git` is no baseline entry, whatever it is.
+                if include && item == ".git" {
+                    continue;
+                }
+                self.walk(path.join(item), include, scopes.as_deref_mut())?;
             }
         } else if include && !self.excluded.contains(&path) {
             ensure!(meta.is_file(), "unsupported input {}", path.display());
@@ -1862,6 +1867,8 @@ fn verify_prepared(m: &Manifest, path: &Path) -> Result<()> {
             hashes.insert(path, hash.as_str().context("invalid prepared sha256")?);
         }
     }
+    // A manifest from before v0.12.0 lists what a Git clone keeps in `.git`.
+    hashes.retain(|path, _| !path.split('/').any(|s| s == ".git"));
     for entry in &m.files {
         ensure!(
             hashes.remove(entry.workspace_rel.as_str()) == Some(&entry.sha256),
@@ -2300,6 +2307,56 @@ mod tests {
         cfg.output.directory = "{state}/out".into();
         cfg.workspace.state_root = tmp.clone();
         assert!(inspect(&cfg, None, false).is_err());
+        fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_skips_git_entries() -> Result<()> {
+        let tmp = temp("prepared-git");
+        let root = tmp.join("ws");
+        let mut cfg = config(&tmp);
+        cfg.vcs.baseline = Baseline::Prepared;
+        cfg.vcs.prepared_dir = Some(root.clone());
+        for (path, data) in [("a", "source"), ("sub/b", "nested"), ("linked/c", "c")] {
+            fs::create_dir_all(root.join("product").join(path).parent().unwrap())?;
+            fs::write(root.join("product").join(path), data)?;
+        }
+        let plain = inspect(&cfg, None, false)?;
+        // A clone at the root, the pointer of a worktree and a clone further down.
+        fs::create_dir_all(root.join(".git/objects"))?;
+        fs::write(root.join(".git/index"), "\0index")?;
+        fs::write(root.join(".git/objects/o"), "object")?;
+        fs::write(root.join("product/.git"), "gitdir: ../.git/worktrees/w\n")?;
+        fs::create_dir_all(root.join("product/sub/.git"))?;
+        fs::write(root.join("product/sub/.git/HEAD"), "ref: refs/heads/main\n")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../.git", root.join("product/linked/.git"))?;
+        let m = inspect(&cfg, None, false)?;
+        assert_eq!(m.snapshot_id, plain.snapshot_id);
+        let seen: Vec<_> = m.files.iter().map(|f| f.workspace_rel.as_str()).collect();
+        assert_eq!(seen, ["product/a", "product/linked/c", "product/sub/b"]);
+        assert!(m.symlinks.is_empty());
+
+        // A manifest of v0.11.0 lists what the clones hold.
+        let mut legacy = serde_json::to_value(&m)?;
+        let row = |p: &str| json!({"workspaceRel": p, "sha256": sha(b"old")});
+        let rows = legacy["files"].as_array_mut().unwrap();
+        rows.extend([".git/index", "product/.git", "product/sub/.git/HEAD"].map(row));
+        let manifest = tmp.join("manifest.json");
+        fs::write(&manifest, legacy.to_string())?;
+        cfg.vcs.prepared_manifest = Some(manifest.clone());
+        assert_eq!(inspect(&cfg, None, true)?.snapshot_id, plain.snapshot_id);
+        let dest = tmp.join("state/src");
+        assert_eq!(collect(&cfg, None, &dest)?.snapshot_id, plain.snapshot_id);
+        assert!(!dest.join(".git").exists() && !dest.join("product/.git").exists());
+        assert!(!dest.join("product/sub/.git").exists());
+        // Only a whole path component named `.git` is left out.
+        let rows = legacy["files"].as_array_mut().unwrap();
+        rows.push(row("product/.github/x"));
+        fs::write(&manifest, legacy.to_string())?;
+        let err = inspect(&cfg, None, true).unwrap_err().to_string();
+        assert!(err.contains("missing prepared files"), "{err}");
         fs::remove_dir_all(tmp)?;
         Ok(())
     }
