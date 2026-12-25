@@ -18,6 +18,7 @@ use crate::{
     test_runner::{self, TestOutcome, TestReport},
 };
 use anyhow::{Context, Error, Result, bail, ensure};
+use atlas_engine::TestMatch;
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -253,6 +254,48 @@ impl FsWorkspace {
         cdb_remap::remap(cfg, &paths).map_err(|e| anyhow::anyhow!("cdb_remap_failed ({e:#})"))
     }
     pub(super) fn build(&self, s: &Slot) -> Result<()> {
+        self.build_with_cache(s, true)
+    }
+    /// `build` without `execution.compiler_cache_dir`: every object is compiled here.
+    #[allow(dead_code)]
+    pub(super) fn build_clean(&self, s: &Slot) -> Result<()> {
+        self.build_with_cache(s, false)
+    }
+    /// The build command of the slot. With `use_cache` it gets `execution.compiler_cache_dir`,
+    /// writable, and ccache's variables for it. No other stage gets either.
+    fn build_invocation(&self, s: &Slot, v: &Vars, use_cache: bool) -> Result<Invocation> {
+        let cfg = &self.config;
+        let build = cfg.execution.build.as_ref().unwrap();
+        let mut inv = invoke(self, Stage::Build, build, v)?;
+        if use_cache && let Some(dir) = &cfg.execution.compiler_cache_dir {
+            if cfg.execution.sandbox == Sandbox::Bwrap {
+                check_exposed(
+                    cfg,
+                    &self.protected(),
+                    &inv.stage,
+                    "compiler_cache_dir",
+                    dir,
+                )?;
+            }
+            // bwrap resolves what it mounts.
+            fs::create_dir_all(dir)
+                .with_context(|| format!("compiler_cache_dir {}", dir.display()))?;
+            bind(&mut inv, dir, dir, true);
+            for (key, value) in [
+                ("CCACHE_DIR", string(dir)),
+                // src or frozen-src, build and gen read the same in every slot.
+                ("CCACHE_BASEDIR", string(&s.work)),
+                ("CCACHE_NOHASHDIR", "1".into()),
+            ] {
+                // The sandbox applies these after [execution.env], whose values are the user's.
+                if !cfg.execution.env.contains_key(key) {
+                    inv.env.insert(key.into(), value);
+                }
+            }
+        }
+        Ok(inv)
+    }
+    fn build_with_cache(&self, s: &Slot, use_cache: bool) -> Result<()> {
         let cfg = &self.config;
         let v = s.vars();
         let bin = PathBuf::from(
@@ -262,15 +305,7 @@ impl FsWorkspace {
             bin.starts_with(&v["build_dir"]) && !bin.try_exists()?,
             "release_bin must be fresh under build_dir"
         );
-        let out = execute(
-            self,
-            &invoke(
-                self,
-                Stage::Build,
-                cfg.execution.build.as_ref().unwrap(),
-                &v,
-            )?,
-        )?;
+        let out = execute(self, &self.build_invocation(s, &v, use_cache)?)?;
         check_file("invalid release_bin", &bin, &out)?;
         ensure!(
             bin.canonicalize()?
@@ -281,10 +316,6 @@ impl FsWorkspace {
         );
         fs::copy(bin, s.bin())?;
         permissions(&s.bin(), 0o555)
-    }
-    #[allow(dead_code)]
-    pub(super) fn build_clean(&self, s: &Slot) -> Result<()> {
-        self.build(s)
     }
     /// The exit code of the test command and what it reported.
     pub(super) fn tests(&self, s: &Slot) -> Result<(Option<i32>, TestOutcome)> {
@@ -311,13 +342,54 @@ impl FsWorkspace {
             &v["test_report"],
         )
     }
+    /// `execution.fast_test` for the selected tests. None without the command, and when it names
+    /// the selected tests and there is none, or more than its placeholder holds.
+    fn fast_test_invocation(&self, s: &Slot, selected: &[TestMatch]) -> Result<Option<Invocation>> {
+        const FILE: &str = "{selected_tests_file}";
+        const REGEX: &str = "{selected_tests_regex}";
+        let Some(cmd) = &self.config.execution.fast_test else {
+            return Ok(None);
+        };
+        let uses = |key: &str| cmd.argv().iter().any(|a| a.contains(key));
+        let regex = cpp::selected_tests_regex(selected);
+        if uses(REGEX) && regex.is_none() || uses(FILE) && selected.is_empty() {
+            return Ok(None);
+        }
+        let mut v = s.vars();
+        if uses(FILE) {
+            let path = s.reports().join("selected-tests.txt");
+            let names: String = selected.iter().map(|t| format!("{}\n", t.name)).collect();
+            fs::write(&path, names)?;
+            v.insert("selected_tests_file", path);
+        }
+        let mut inv = invoke(self, Stage::Test, cmd, &v)?;
+        // Last, and not as a path: a test name is not a template.
+        if let Some(regex) = &regex {
+            for arg in &mut inv.argv {
+                *arg = arg.replace(REGEX, regex);
+            }
+        }
+        Ok(Some(inv))
+    }
+    /// Runs `execution.fast_test` before the benchmark. Some is why the candidate failed it; None
+    /// is a pass, or nothing to run. A timeout is an error, as it is for every other command.
     #[allow(dead_code)]
-    pub(super) fn fast_test(
-        &self,
-        _s: &Slot,
-        _selected: &[atlas_engine::TestMatch],
-    ) -> Result<Option<String>> {
-        Ok(None)
+    pub(super) fn fast_test(&self, s: &Slot, selected: &[TestMatch]) -> Result<Option<String>> {
+        let cfg = &self.config.execution;
+        let Some(inv) = self.fast_test_invocation(s, selected)? else {
+            return Ok(None);
+        };
+        let out = sandbox::run_with_context(cfg, &self.protected(), &inv)?;
+        let tail = sandbox::format_output_tail(&out);
+        let seconds = cfg.command_timeout_seconds;
+        ensure!(
+            !out.timed_out,
+            "stage test timed out after {seconds}s ({tail})"
+        );
+        Ok((out.exit_code != Some(0)).then(|| {
+            let prefix = ledger::FAST_TEST_FAIL_PREFIX;
+            format!("{prefix}failed (exit {:?}):\n{tail}", out.exit_code)
+        }))
     }
     pub(super) fn check_base(&self, base: &atlas_model::Atlas) -> Result<()> {
         if cpp::is_cpp(base) {
@@ -870,4 +942,320 @@ pub(super) fn tuple(dir: &Path) -> Result<Value> {
         v["triageAtlas"] = json!(digest(&triage)?);
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::remove_tree;
+    use super::*;
+    use crate::{config::ConfigV2, fixture::temp};
+
+    fn args(argv: &[&str]) -> CmdSpec {
+        CmdSpec::Args(argv.iter().map(|a| a.to_string()).collect())
+    }
+    fn test(name: &str) -> TestMatch {
+        TestMatch {
+            name: name.into(),
+            krate: None,
+            framework: None,
+            source: "static".into(),
+            distance: None,
+            entry: None,
+        }
+    }
+    /// A run in a new folder whose commands are lines of the system's shell, and its first slot.
+    fn workspace(name: &str) -> Result<(FsWorkspace, Slot)> {
+        let run_dir = config::normalized(&temp(name))?;
+        let mut config = ConfigV2::default();
+        config.execution.sandbox = Sandbox::Custom;
+        config.execution.sandbox_cmd = Some(args(if cfg!(windows) {
+            &["cmd.exe", "/D", "/C"]
+        } else {
+            &["/bin/sh", "-c"]
+        }));
+        config.execution.command_timeout_seconds = 60;
+        config.execution.release_bin = "{build_dir}/app".into();
+        let ws = FsWorkspace {
+            cli_root: run_dir.join("original"),
+            original_root: run_dir.join("original"),
+            run_dir,
+            config,
+            memory_file: None,
+            coverage: None,
+        };
+        fs::create_dir_all(ws.run_dir.join("work"))?;
+        fs::create_dir_all(ws.private().join("work-host"))?;
+        let s = slot(&ws, "slot-0")?;
+        Ok((ws, s))
+    }
+    fn slot(ws: &FsWorkspace, id: &str) -> Result<Slot> {
+        let s = ws.slot(id, 0)?;
+        fs::create_dir(s.src())?;
+        s.init()?;
+        Ok(s)
+    }
+    fn fast_argv(
+        ws: &mut FsWorkspace,
+        s: &Slot,
+        cmd: &[&str],
+        selected: &[TestMatch],
+    ) -> Result<Option<Vec<String>>> {
+        ws.config.execution.fast_test = Some(args(cmd));
+        let inv = ws.fast_test_invocation(s, selected)?;
+        assert!(inv.iter().all(|inv| matches!(inv.stage, Stage::Test)));
+        Ok(inv.map(|inv| inv.argv))
+    }
+    fn fast(
+        ws: &mut FsWorkspace,
+        s: &Slot,
+        cmd: &[&str],
+        selected: &[TestMatch],
+    ) -> Result<Option<String>> {
+        ws.config.execution.fast_test = Some(args(cmd));
+        ws.fast_test(s, selected)
+    }
+
+    #[test]
+    fn the_compiler_cache_is_for_the_cached_build_alone() -> Result<()> {
+        let (mut ws, s) = workspace("exec-cache-mount")?;
+        let cache = ws.run_dir.join("cache/ccache");
+        ws.config.execution.build = Some(args(&["build"]));
+        ws.config.execution.compiler_cache_dir = Some(cache.clone());
+        let v = s.vars();
+        let mounted = |inv: &Invocation| {
+            let cache = |p: &Path| p.starts_with(&cache) || cache.starts_with(p);
+            inv.mounts
+                .iter()
+                .any(|m| cache(&m.source) || cache(&m.target))
+        };
+        let ccache = |inv: &Invocation| -> Vec<(String, String)> {
+            let named = inv.env.iter().filter(|(k, _)| k.contains("CCACHE"));
+            named.map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let pair = |k: &str, v: String| (k.to_owned(), v);
+
+        let cached = ws.build_invocation(&s, &v, true)?;
+        assert!(cache.is_dir());
+        let binds: Vec<_> = cached.mounts.iter().filter(|m| m.source == cache).collect();
+        assert!(matches!(binds[..], [m] if m.target == cache && m.writable));
+        assert_eq!(
+            ccache(&cached),
+            [
+                pair("CCACHE_BASEDIR", string(&s.work)),
+                pair("CCACHE_DIR", string(&cache)),
+                pair("CCACHE_NOHASHDIR", "1".into()),
+            ]
+        );
+
+        let clean = ws.build_invocation(&s, &v, false)?;
+        assert!(!mounted(&clean) && ccache(&clean).is_empty());
+        for stage in [
+            Stage::Agent,
+            Stage::Generate,
+            Stage::Cdb,
+            Stage::Index,
+            Stage::Test,
+            Stage::Measure,
+            Stage::Profile,
+            Stage::Compare,
+        ] {
+            let inv = invoke(&ws, stage, &args(&["tool"]), &v)?;
+            assert!(!mounted(&inv) && ccache(&inv).is_empty(), "{:?}", inv.stage);
+        }
+        ws.config.execution.fast_test = Some(args(&["smoke"]));
+        let smoke = ws.fast_test_invocation(&s, &[])?.unwrap();
+        assert!(!mounted(&smoke) && ccache(&smoke).is_empty());
+
+        // What [execution.env] names is the user's: only the rest is added.
+        for key in ["CCACHE_DIR", "CCACHE_BASEDIR"] {
+            ws.config.execution.env.insert(key.into(), "user".into());
+        }
+        let user = ws.build_invocation(&s, &v, true)?;
+        assert!(mounted(&user));
+        assert_eq!(ccache(&user), [pair("CCACHE_NOHASHDIR", "1".into())]);
+
+        // bwrap would hand the build a writable folder of the run's own: refused, and not made.
+        let private = ws.private().join("ccache");
+        ws.config.execution.sandbox = Sandbox::Bwrap;
+        ws.config.execution.compiler_cache_dir = Some(private.clone());
+        let err = ws.build_invocation(&s, &v, true).unwrap_err();
+        assert!(format!("{err:#}").contains("compiler_cache_dir"), "{err:#}");
+        assert!(!private.exists());
+        assert!(ws.build_invocation(&s, &v, false).is_ok());
+        remove_tree(&ws.run_dir)
+    }
+
+    #[test]
+    fn a_build_runs_with_the_cache_variables_and_a_clean_build_without() -> Result<()> {
+        let (mut ws, s) = workspace("exec-cache-env")?;
+        let cache = ws.run_dir.join("ccache");
+        // The binary is the environment that the build ran in.
+        ws.config.execution.build = Some(args(&[if cfg!(windows) {
+            "set > {build_dir}\\app"
+        } else {
+            "env > {build_dir}/app"
+        }]));
+        ws.config.execution.compiler_cache_dir = Some(cache.clone());
+        let user = ("CCACHE_NOHASHDIR".to_owned(), "user".to_owned());
+        ws.config.execution.env = BTreeMap::from([user]);
+        let built = |s: &Slot| -> Result<Vec<String>> {
+            // Not UTF-8 on every host: the rest of the environment is the host's.
+            let env = fs::read(s.bin())?;
+            let env = String::from_utf8_lossy(&env);
+            Ok(env.lines().map(str::to_owned).collect())
+        };
+        let ours = |s: &Slot| {
+            [
+                format!("CCACHE_DIR={}", cache.display()),
+                format!("CCACHE_BASEDIR={}", s.work.display()),
+            ]
+        };
+        ws.build(&s)?;
+        let env = built(&s)?;
+        assert!(ours(&s).iter().all(|kv| env.contains(kv)), "{env:?}");
+        assert!(env.contains(&"CCACHE_NOHASHDIR=user".to_owned()), "{env:?}");
+
+        let clean = slot(&ws, "slot-1")?;
+        ws.build_clean(&clean)?;
+        let env = built(&clean)?;
+        assert!(!ours(&clean).iter().any(|kv| env.contains(kv)), "{env:?}");
+        assert!(env.contains(&"CCACHE_NOHASHDIR=user".to_owned()), "{env:?}");
+        remove_tree(&ws.run_dir)
+    }
+
+    #[test]
+    fn fast_test_names_the_selected_tests_or_does_not_run() -> Result<()> {
+        let (mut ws, s) = workspace("exec-fast-select")?;
+        let selected = [test("Store.Get"), test("Math/Add.Sum(1+2)")];
+        let many: Vec<TestMatch> = (0..2000)
+            .map(|i| test(&format!("Suite.number_{i}")))
+            .collect();
+        let file = s.reports().join("selected-tests.txt");
+        assert_eq!(ws.fast_test(&s, &selected)?, None, "no command");
+
+        let by_file = ["run", "--from={selected_tests_file}"];
+        assert_eq!(
+            fast_argv(&mut ws, &s, &by_file, &selected)?.unwrap(),
+            ["run", &format!("--from={}", file.display())]
+        );
+        assert_eq!(fs::read_to_string(&file)?, "Store.Get\nMath/Add.Sum(1+2)\n");
+        let by_regex = [
+            "ctest",
+            "--test-dir",
+            "{build_dir}",
+            "-R",
+            "{selected_tests_regex}",
+        ];
+        assert_eq!(
+            fast_argv(&mut ws, &s, &by_regex, &selected)?.unwrap(),
+            [
+                "ctest",
+                "--test-dir",
+                &string(&s.work.join("build")),
+                "-R",
+                r"^(Store\.Get|Math/Add\.Sum\(1\+2\))$"
+            ]
+        );
+
+        // No test to name, or more than a command line holds: the full tests decide.
+        fs::remove_file(&file)?;
+        assert_eq!(fast_argv(&mut ws, &s, &by_file, &[])?, None);
+        assert_eq!(fast_argv(&mut ws, &s, &by_regex, &[])?, None);
+        assert_eq!(fast_argv(&mut ws, &s, &by_regex, &many)?, None);
+        let both = ["run", "{selected_tests_file}", "{selected_tests_regex}"];
+        assert_eq!(fast_argv(&mut ws, &s, &both, &many)?, None);
+        assert!(!file.exists());
+        assert!(fast_argv(&mut ws, &s, &by_file, &many)?.is_some());
+        assert_eq!(fs::read_to_string(&file)?.lines().count(), many.len());
+        // A command that names none runs whatever was selected.
+        for selected in [&selected[..], &[]] {
+            assert_eq!(
+                fast_argv(&mut ws, &s, &["smoke"], selected)?.unwrap(),
+                ["smoke"]
+            );
+        }
+        remove_tree(&ws.run_dir)
+    }
+
+    #[test]
+    fn fast_test_passes_or_fails_with_the_output_and_a_timeout_is_an_error() -> Result<()> {
+        let (mut ws, s) = workspace("exec-fast-run")?;
+        let selected = [test("Store.Get")];
+        // A missing file fails either command, as the placeholder left as it is would.
+        let read: &[&str] = if cfg!(windows) {
+            &["type", "{selected_tests_file}"]
+        } else {
+            &["grep -qx Store.Get \"$0\"", "{selected_tests_file}"]
+        };
+        assert_eq!(fast(&mut ws, &s, read, &selected)?, None);
+        #[cfg(unix)]
+        {
+            let equal = ["test \"$0\" = '^(Store\\.Get)$'", "{selected_tests_regex}"];
+            assert_eq!(fast(&mut ws, &s, &equal, &selected)?, None);
+        }
+        // The command without a placeholder runs with no test selected: here it fails.
+        let failing = ["echo out&& echo err 1>&2&& exit 3"];
+        assert_eq!(
+            fast(&mut ws, &s, &failing, &[])?.unwrap(),
+            format!(
+                "{}failed (exit Some(3)):\nexit=Some(3)\nstderr:\nerr\nstdout:\nout",
+                ledger::FAST_TEST_FAIL_PREFIX
+            )
+        );
+        assert_eq!(fast(&mut ws, &s, &["exit 0"], &[])?, None);
+
+        ws.config.execution.command_timeout_seconds = 1;
+        let slow: &[&str] = if cfg!(windows) {
+            &["ping", "-n", "30", "127.0.0.1"]
+        } else {
+            &["sleep 30"]
+        };
+        let err = fast(&mut ws, &s, slow, &[]).unwrap_err().to_string();
+        assert!(
+            err.starts_with("stage test timed out after 1s (exit="),
+            "{err}"
+        );
+        remove_tree(&ws.run_dir)
+    }
+
+    /// Two slots compile the same file, each with the header of its own gen folder. Only paths
+    /// relative to the slot make the second compilation the first one's.
+    #[cfg(unix)]
+    #[test]
+    fn real_ccache_hits_in_a_second_slot() -> Result<()> {
+        let on_path = |tool: &str| Command::new(tool).arg("--version").output().is_ok();
+        if !on_path("ccache") || !on_path("cc") {
+            eprintln!("real_ccache_hits_in_a_second_slot: skipped, no ccache or cc on PATH");
+            return Ok(());
+        }
+        let (mut ws, first) = workspace("exec-ccache")?;
+        let cache = ws.run_dir.join("ccache");
+        ws.config.execution.compiler_cache_dir = Some(cache.clone());
+        let compile = "ccache cc -I{build_dir} -I{gen_dir} -c {workspace}/a.c -o {build_dir}/app";
+        ws.config.execution.build = Some(args(&[compile]));
+        let hits = || -> Result<u64> {
+            let mut stats = Command::new("ccache");
+            let out = stats
+                .arg("--print-stats")
+                .env("CCACHE_DIR", &cache)
+                .output()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            let counters = text
+                .lines()
+                .filter_map(|l| l.split_once(char::is_whitespace));
+            let hits = counters.filter(|(name, _)| name.ends_with("cache_hit"));
+            Ok(hits.filter_map(|(_, n)| n.trim().parse::<u64>().ok()).sum())
+        };
+        let second = slot(&ws, "slot-1")?;
+        for (s, expected) in [(&first, false), (&second, true)] {
+            fs::write(
+                s.src().join("a.c"),
+                "#include \"answer.h\"\nint answer(void) { return ANSWER; }\n",
+            )?;
+            fs::write(s.work.join("gen/answer.h"), "#define ANSWER 42\n")?;
+            ws.build(s)?;
+            assert_eq!(hits()? > 0, expected, "{}", s.name());
+        }
+        remove_tree(&ws.run_dir)
+    }
 }

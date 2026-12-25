@@ -54,13 +54,19 @@ pub fn ctest(build_dir: &Path, tests: &[TestMatch]) -> (Command, bool) {
     c.arg("--test-dir")
         .arg(build_dir)
         .arg("--output-on-failure");
+    let regex = selected_tests_regex(tests);
+    if let Some(regex) = &regex {
+        c.args(["--no-tests=error", "-R", regex]);
+    }
+    (c, regex.is_none())
+}
+
+/// One regular expression that matches the names of `tests` and nothing else. None for no test,
+/// and for more names than a command line holds.
+pub(crate) fn selected_tests_regex(tests: &[TestMatch]) -> Option<String> {
     let names: Vec<String> = tests.iter().map(|t| regex_escape(&t.name)).collect();
     let regex = format!("^({})$", names.join("|"));
-    let all = tests.is_empty() || regex.len() > COMMAND_LINE_MAX;
-    if !all {
-        c.args(["--no-tests=error", "-R", &regex]);
-    }
-    (c, all)
+    (!tests.is_empty() && regex.len() <= COMMAND_LINE_MAX).then_some(regex)
 }
 
 /// A test name as ctest's regular expression reads it literally.
@@ -433,6 +439,19 @@ mod tests {
         let (command, full) = ctest(dir, &many);
         assert!(full);
         assert_eq!(args(&command), all);
+        // the same expression, for a command that is not ctest
+        assert_eq!(
+            selected_tests_regex(&[test("a.b"), test("c[0]")]).unwrap(),
+            r"^(a\.b|c\[0\])$"
+        );
+        assert_eq!(selected_tests_regex(&[]), None);
+        assert_eq!(selected_tests_regex(&many), None);
+        let longest = test(&"n".repeat(COMMAND_LINE_MAX - 4));
+        assert_eq!(
+            selected_tests_regex(std::slice::from_ref(&longest)).map(|r| r.len()),
+            Some(COMMAND_LINE_MAX)
+        );
+        assert_eq!(selected_tests_regex(&[longest, test("n")]), None);
     }
 
     const GBENCH: &str = r#"{"context": {"date": "2026-12-08", "num_cpus": 8}, "benchmarks": [
