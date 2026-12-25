@@ -233,6 +233,14 @@ fn pm(
     }
 }
 
+fn callees(of: &[(&str, f64)]) -> Vec<ExternalCallee> {
+    let callee = |&(symbol, pct): &(&str, f64)| ExternalCallee {
+        symbol: symbol.into(),
+        pct,
+    };
+    of.iter().map(callee).collect()
+}
+
 fn hm(
     commits: u32,
     lines: (u64, u64),
@@ -607,6 +615,7 @@ svc::main;svc::run;core::fmt::write 20
             "svc::run".to_string(),
             ProfileMetric {
                 external_self_pct: Some(20.0),
+                external_callees: callees(&[("core::fmt::write", 20.0)]),
                 ..pm(0.0, Some(100.0), None, false)
             },
         ),
@@ -2650,9 +2659,12 @@ svc::run;svc::walk 30
     let m = metrics(&dir.join("out.json"));
     let external = |pct: f64, m: ProfileMetric| ProfileMetric {
         external_self_pct: Some(pct),
+        external_callees: callees(&[("ext::leaf", pct)]),
         ..m
     };
+    // the leaf under the tie is named for no caller either
     let run = pm(0.0, Some(100.0), None, false);
+    assert!(run.external_callees.is_empty());
     assert_eq!(m.profile["svc::run"], run);
     let walk = pm(30.0, Some(70.0), Some(30), false);
     assert_eq!(m.profile["svc::walk"], external(40.0, walk));
@@ -2664,6 +2676,141 @@ svc::run;svc::walk 30
     assert_eq!(m.profile["svc::run"], run);
     let walk = pm(65.0, Some(85.0), Some(31), false);
     assert_eq!(m.profile["svc::walk"], external(20.0, walk));
+}
+
+#[test]
+fn the_three_largest_external_leaves_are_named_by_share_then_by_name() {
+    let dir = scratch("external-top");
+    rust_atlas(&dir);
+    // weights of 128 in all, whose shares are exact
+    let folded = "\
+svc::run;ext::d 8
+svc::run;ext::c 16
+svc::run;ext::b 16
+svc::run;ext::a 4
+svc::run;ext::e 32
+svc::run;svc::walk 52
+";
+    done(ingest(&dir, &put(&dir, "a.folded", folded), "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    let run = &m.profile["svc::run"];
+    assert_eq!(run.external_self_pct, Some(59.375));
+    let want = callees(&[("ext::e", 25.0), ("ext::b", 12.5), ("ext::c", 12.5)]);
+    assert_eq!(run.external_callees, want);
+
+    // written under the caller only, and not at all for a function that has none
+    let text = std::fs::read_to_string(dir.join("out.json")).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    let leaf = json!({"symbol": "ext::e", "pct": 25.0});
+    assert_eq!(doc["profile"]["svc::run"]["externalCallees"][0], leaf);
+    assert_eq!(doc["profile"]["svc::walk"]["selfPct"], 40.625);
+    assert_eq!(text.matches("externalCallees").count(), 1, "{text}");
+}
+
+#[test]
+fn external_leaves_are_ranked_after_the_average_over_the_inputs() {
+    let dir = scratch("external-average");
+    rust_atlas(&dir);
+    // `ext::d` is the fourth of the first input and the first of the second
+    let one = "\
+svc::run;ext::a 32
+svc::run;ext::b 24
+svc::run;ext::c 16
+svc::run;ext::d 8
+svc::run;svc::walk 48
+";
+    let two = "\
+svc::run;ext::d 64
+svc::run;ext::a 8
+svc::run;svc::walk 56
+";
+    let (one, two) = (put(&dir, "one.folded", one), put(&dir, "two.folded", two));
+    done(run_ingest_profile(workloads(&dir, &[&one, &two])));
+    let m = metrics(&dir.join("out.json"));
+    let run = &m.profile["svc::run"];
+    assert_eq!(run.external_self_pct, Some(59.375));
+    let want = callees(&[("ext::d", 28.125), ("ext::a", 15.625), ("ext::b", 9.375)]);
+    assert_eq!(run.external_callees, want);
+}
+
+#[test]
+fn an_external_leaf_goes_by_its_bare_name_of_at_most_120_bytes() {
+    let named = |function: &str| {
+        external_symbol(&Locator {
+            function: Some(function.into()),
+            ..Locator::default()
+        })
+    };
+    for (function, want) in [
+        (
+            "std::vector<int, std::allocator<int> >::push_back(int const&)",
+            "std::vector::push_back",
+        ),
+        (
+            "void std::vector<kv::Entry>::push_back(kv::Entry&&) [clone .cold]",
+            "std::vector::push_back",
+        ),
+        (
+            "__memmove_avx_unaligned_erms",
+            "__memmove_avx_unaligned_erms",
+        ),
+        ("malloc", "malloc"),
+        ("core::fmt::write::h0123456789abcdef", "core::fmt::write"),
+        // nothing of it is a name, so it stays as written
+        ("(below main)", "(below main)"),
+    ] {
+        assert_eq!(named(function), want);
+    }
+    // cut between two characters, the dots within the limit
+    assert_eq!(named(&"a".repeat(120)), "a".repeat(120));
+    assert_eq!(named(&"a".repeat(121)), format!("{}...", "a".repeat(117)));
+    assert_eq!(named(&"é".repeat(100)), format!("{}...", "é".repeat(58)));
+
+    // the instantiations of one template add up
+    let dir = scratch("external-names");
+    rust_atlas(&dir);
+    let folded = "\
+svc::run;std::vector<int, std::allocator<int> >::push_back(int const&) 16
+svc::run;std::vector<long, std::allocator<long> >::push_back(long&&) 16
+svc::run;svc::walk 32
+";
+    done(ingest(&dir, &put(&dir, "a.folded", folded), "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    let want = callees(&[("std::vector::push_back", 50.0)]);
+    assert_eq!(m.profile["svc::run"].external_callees, want);
+}
+
+#[test]
+fn the_source_line_of_an_external_leaf_is_not_in_its_name() {
+    let dir = scratch("external-srcline");
+    atlas(&dir);
+    // `perf script -F +srcline`: one leaf sampled at two of its lines
+    let script = "\
+ app 1 1.0: 30 cycles:
+\t7f00 __memmove_avx_unaligned_erms+0x1c (/usr/lib64/libc-2.28.so)
+  /usr/src/glibc/memmove-vec-unaligned-erms.S:314
+\t401400 helper+0x8 (/build/ws/bin/app)
+
+ app 1 1.1: 10 cycles:
+\t7f09 __memmove_avx_unaligned_erms+0x2c (/usr/lib64/libc-2.28.so)
+  /usr/src/glibc/memmove-vec-unaligned-erms.S:320
+\t401400 helper+0x8 (/build/ws/bin/app)
+
+ app 1 1.2: 24 cycles:
+\t401400 helper+0x8 (/build/ws/bin/app)
+";
+    let leaf = &perf_script(script)[1].0[1];
+    assert_eq!(leaf.line, Some(320));
+    assert!(leaf.label().starts_with("/usr/src/glibc/"));
+
+    done(ingest(&dir, &put(&dir, "a.script", script), "auto", None));
+    let m = metrics(&dir.join("out.json"));
+    let want = ProfileMetric {
+        external_self_pct: Some(62.5),
+        external_callees: callees(&[("__memmove_avx_unaligned_erms", 62.5)]),
+        ..pm(37.5, Some(100.0), Some(1), false)
+    };
+    assert_eq!(m.profile["app::helper"], want);
 }
 
 #[test]

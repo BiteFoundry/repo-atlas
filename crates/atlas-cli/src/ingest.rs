@@ -10,8 +10,8 @@ use crate::{
 use anyhow::{Context, anyhow};
 use atlas_common::history::unquote_git_path;
 use atlas_engine::{
-    COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
-    METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
+    COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, ExternalCallee,
+    HistoryFileMetric, METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
 };
 use atlas_model::{Atlas, binary::ReadSections, schema::Function};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -455,6 +455,12 @@ fn add_cpu(sum: &mut ProfileMetric, m: &ProfileMetric) {
         *sum.samples.get_or_insert(0) += n;
     }
     sum.ambiguous |= m.ambiguous;
+    for c in &m.external_callees {
+        match (sum.external_callees.iter_mut()).find(|s| s.symbol == c.symbol) {
+            Some(s) => s.pct += c.pct,
+            None => sum.external_callees.push(c.clone()),
+        }
+    }
 }
 
 /// A record that names several functions counts for none of them.
@@ -499,6 +505,8 @@ struct Weights {
     own: Sum,
     /// of the leaves outside the atlas that it is the nearest caller of
     ext_own: Sum,
+    /// `ext_own` by the name of the leaf
+    ext_callees: BTreeMap<String, Sum>,
     total: Sum,
     samples: Option<u64>,
 }
@@ -543,18 +551,48 @@ fn scale_to_whole(cpu: &mut Cpu) {
         for m in cpu.values_mut() {
             m.self_pct *= 100.0 / whole;
             m.external_self_pct = m.external_self_pct.map(|p| p * (100.0 / whole));
+            for c in &mut m.external_callees {
+                c.pct *= 100.0 / whole;
+            }
         }
     }
 }
 
-/// Summed sample weights as percentages of `whole`, divided once.
+/// The most external leaves that a function names, and the longest name of one.
+const MAX_EXTERNAL_CALLEES: usize = 3;
+const MAX_EXTERNAL_SYMBOL_BYTES: usize = 120;
+
+/// Keeps the largest external leaves of each function, the first by name of equals, none above
+/// the external share they are part of. A function without that share names none.
+fn finalize_external_callees(cpu: &mut Cpu) {
+    for m in cpu.values_mut() {
+        let ext = m.external_self_pct.unwrap_or(0.0);
+        let callees = &mut m.external_callees;
+        callees.retain(|c| ext > 0.0 && c.pct > 0.0);
+        callees.sort_by(|a, b| {
+            b.pct
+                .total_cmp(&a.pct)
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
+        callees.truncate(MAX_EXTERNAL_CALLEES);
+        callees.iter_mut().for_each(|c| c.pct = c.pct.min(ext));
+    }
+}
+
+/// Summed sample weights as percentages of `whole`, divided once. The external leaves are all
+/// here: which of them are the largest is known only after the average over the inputs.
 fn shares(sums: BTreeMap<&str, Weights>, whole: Sum) -> Cpu {
     let pct = |w: Sum| w.get() / whole.get() * 100.0;
     let share = |(id, w): (&str, Weights)| {
+        let callee = |(symbol, w): (String, Sum)| ExternalCallee {
+            symbol,
+            pct: pct(w),
+        };
+        let callees = w.ext_callees.into_iter().map(callee);
         let metric = ProfileMetric {
             self_pct: pct(w.own),
             external_self_pct: Some(pct(w.ext_own)).filter(|p| *p > 0.0),
-            external_callees: Vec::new(),
+            external_callees: callees.filter(|c| c.pct > 0.0).collect(),
             total_pct: Some(pct(w.total)),
             samples: w.samples,
             ambiguous: false,
@@ -759,9 +797,11 @@ pub(crate) fn run_ingest_profile(args: IngestProfileArgs) -> Result<String, Fail
         for m in sums.profile.values_mut() {
             m.self_pct /= n;
             m.external_self_pct = m.external_self_pct.map(|p| p / n).filter(|p| *p > 0.0);
+            m.external_callees.iter_mut().for_each(|c| c.pct /= n);
             m.total_pct = m.total_pct.map(|p| p / n);
         }
         trim_overshoot(sums.profile.values_mut().map(cpu_parts));
+        finalize_external_callees(&mut sums.profile);
         sidecar.profile = sums.profile;
         sidecar.profile_source = Some(source.clone());
         sidecar.profile_stats = sums.profile_stats;
@@ -1555,7 +1595,8 @@ fn merge_dhat(
 /// Each function's share of the stacks it is on anywhere (once per stack, however many of its
 /// frames and closures are there). A stack's own share and samples go to its innermost frame. When
 /// that one is outside the atlas, the share is the external one of its nearest caller in the atlas,
-/// unless a frame that matches several functions comes before it.
+/// under the leaf's [`external_symbol`], unless a frame that matches several functions comes
+/// before it.
 /// Frames that match no one function count for none, but their stacks stay in the whole.
 fn stack_shares(
     ix: &AtlasIndex<'_>,
@@ -1569,14 +1610,14 @@ fn stack_shares(
     for (stack, weight, samples) in stacks {
         whole.add(*weight);
         let mut on = BTreeSet::new();
-        let mut uplift_needed = false;
+        let mut external_leaf = None;
         for (depth, at) in stack.iter().rev().enumerate() {
             let find = || (at.label(), matched(&ix.find(at, strip)));
             let (_, (hit, outcome)) = frames.entry(at.key()).or_insert_with(find);
             match outcome {
-                MatchOutcome::Unmapped => uplift_needed |= depth == 0,
-                MatchOutcome::Ambiguous => uplift_needed = false,
-                MatchOutcome::Mapped => {}
+                MatchOutcome::Unmapped if depth == 0 => external_leaf = Some(at),
+                MatchOutcome::Ambiguous => external_leaf = None,
+                MatchOutcome::Unmapped | MatchOutcome::Mapped => {}
             }
             let Some(id) = *hit else { continue };
             let w = sums.entry(id).or_default();
@@ -1584,8 +1625,10 @@ fn stack_shares(
                 w.own.add(*weight);
                 *w.samples.get_or_insert(0) += samples;
             }
-            if std::mem::take(&mut uplift_needed) {
+            if let Some(leaf) = external_leaf.take() {
                 w.ext_own.add(*weight);
+                let callee = w.ext_callees.entry(external_symbol(leaf)).or_default();
+                callee.add(*weight);
             }
             if on.insert(id) {
                 w.total.add(*weight);
@@ -1596,6 +1639,32 @@ fn stack_shares(
         tally_outcome(stats, outcome, || label);
     }
     shares(sums, whole)
+}
+
+/// The name a leaf outside the atlas goes by in its caller's external share: the bare qualified
+/// name of its function ([`skeleton`]), so that the instantiations and clones of one function add
+/// up, and never the `file:line` of the frame, which `perf script -F +srcline` gives per sample.
+/// At most [`MAX_EXTERNAL_SYMBOL_BYTES`] long.
+fn external_symbol(at: &Locator) -> String {
+    let function = at.function.as_deref().map(str::trim);
+    let label;
+    let raw = match function.filter(|f| !f.is_empty()) {
+        Some(function) => function,
+        None => {
+            label = at.label();
+            label.trim()
+        }
+    };
+    let raw = raw.split(" [clone ").next().unwrap_or(raw).trim();
+    let mut name = skeleton(raw);
+    if name.is_empty() {
+        name = raw.into();
+    }
+    if name.len() > MAX_EXTERNAL_SYMBOL_BYTES {
+        name.truncate(name.floor_char_boundary(MAX_EXTERNAL_SYMBOL_BYTES - 3));
+        name.push_str("...");
+    }
+    name
 }
 
 /// `git log --numstat`, headed by `Author:`/`Date:` lines or by `COMMIT|author|date` lines

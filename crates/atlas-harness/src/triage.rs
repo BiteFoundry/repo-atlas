@@ -502,6 +502,18 @@ pub(crate) fn cpu_share(p: &ProfileMetric) -> f64 {
     p.self_pct + p.external_self_pct.unwrap_or(0.0)
 }
 
+/// The external leaves that a profile names for a function's external share, largest first.
+pub(crate) fn external_via(p: &ProfileMetric) -> String {
+    if p.external_callees.is_empty() {
+        return String::new();
+    }
+    let leaves = p.external_callees.iter();
+    let leaves: Vec<_> = leaves
+        .map(|c| format!("`{}` {:.1}%", c.symbol, c.pct))
+        .collect();
+    format!(" (via {})", leaves.join(", "))
+}
+
 /// Unexplained inclusive share hints at external or unmapped calls for ranking.
 /// Overlapping callee costs and incomplete edges prevent a mathematical lower bound. The external
 /// share already counts for the function.
@@ -1228,6 +1240,12 @@ fn brief(
                 if share > 0.0 {
                     let _ = write!(line, ", {label} {share:.1}%");
                 }
+            }
+            if let Some(p) = metric(&s.profile, f)
+                && let Some(ext) = p.external_self_pct.filter(|&ext| ext >= 1.0)
+                && !p.external_callees.is_empty()
+            {
+                let _ = write!(line, ", external {ext:.1}%{}", external_via(p));
             }
             let ambiguous = metric(&s.profile, f).is_some_and(|p| p.ambiguous)
                 || metric(&s.memory, f).is_some_and(|m| m.ambiguous);
@@ -2116,6 +2134,33 @@ mod tests {
         .unwrap();
         let view = base_view(&a).unwrap();
         assert_eq!(unattributed_cpu_pct(&view, &s, &a.base.functions[0]), 5.0);
+    }
+
+    #[test]
+    fn briefs_name_the_external_leaves_of_a_member() {
+        let a = atlas(
+            &[("a", 1, "fn a() {}"), ("b", 2, "fn b() {}")],
+            &[("a", "b", 0)],
+            &[],
+            &["a"],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profile":{
+            "a":{"selfPct":8,"externalSelfPct":20,"externalCallees":[
+                {"symbol":"memcpy","pct":12.34},{"symbol":"malloc","pct":5}]},
+            "b":{"selfPct":3,"externalSelfPct":0.5,"externalCallees":[
+                {"symbol":"free","pct":0.5}]}}}"#,
+        )
+        .unwrap();
+        let mut found = triage(&a, Mode::Perf, Some(&s), 9).unwrap();
+        assert_eq!(found[0].id, "a");
+        found[0].members = vec!["a".into(), "b".into()];
+        attach_briefs(&a, &mut found, Some(&s), None).unwrap();
+        let evidence = &found[0].brief.as_ref().unwrap().evidence;
+        let via = ", cpu 28.0%, external 20.0% (via `memcpy` 12.3%, `malloc` 5.0%)";
+        assert!(evidence[1].ends_with(via), "{evidence:?}");
+        // an external share under 1% is not worth its leaves
+        assert!(evidence[2].ends_with(", cpu 3.5%"), "{evidence:?}");
     }
 
     #[test]
