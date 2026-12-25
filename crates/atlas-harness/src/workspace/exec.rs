@@ -1,11 +1,13 @@
 //! Slot command invocation, build, tests, C++ indexing, and benchmark measurement.
 
 use super::{
-    FsWorkspace, Slot, TRIAGE_ATLAS, TreeData,
+    FsWorkspace, Slot, TRIAGE_ATLAS,
     adopt::{self, AtlasUse},
     cache_dirs, check_exposed, digest, load, permissions, save,
     stage_run::Clock,
-    string, tree_hash,
+    string,
+    tree::{regular_files, scan_shape, seal_generated_tree},
+    tree_hash,
 };
 use crate::{
     RunArgs,
@@ -211,25 +213,15 @@ impl FsWorkspace {
             cdb_dir: s.cdb(),
             response_roots: vec![],
         };
-        let generated = TreeData::read(&paths.gen_dir)?;
-        ensure!(
-            generated
-                .shape
-                .values()
-                .all(|(k, _)| !k.starts_with("link:")),
-            "generated symlink"
-        );
-        let mut headers = Vec::new();
-        for path in generated.files.keys() {
-            let p = paths.gen_dir.join(path);
-            permissions(&p, 0o444)?;
-            headers.push(p);
-        }
-        generated.seal_dirs(&paths.gen_dir)?;
+        let mut headers: Vec<PathBuf> = seal_generated_tree(&paths.gen_dir)?
+            .into_iter()
+            .map(|path| paths.gen_dir.join(path))
+            .collect();
         for p in &cfg.workspace.static_generated_inputs {
             let dir = s.src().join(p);
             if dir.is_dir() {
-                headers.extend(TreeData::read(&dir)?.files.keys().map(|n| dir.join(n)));
+                let shape = scan_shape(&dir)?;
+                headers.extend(regular_files(&shape.entries).map(|n| dir.join(n)));
             } else {
                 headers.push(dir);
             }
@@ -257,7 +249,6 @@ impl FsWorkspace {
         self.build_with_cache(s, true)
     }
     /// `build` without `execution.compiler_cache_dir`: every object is compiled here.
-    #[allow(dead_code)]
     pub(super) fn build_clean(&self, s: &Slot) -> Result<()> {
         self.build_with_cache(s, false)
     }
@@ -327,7 +318,6 @@ impl FsWorkspace {
         let inv = invoke(self, Stage::Test, cfg.execution.test.as_ref().unwrap(), &v)?;
         test_runner::run_detailed(&cfg.execution, &self.protected(), &inv, &v["test_report"])
     }
-    #[allow(dead_code)]
     pub(super) fn tests_with_output(&self, s: &Slot) -> Result<(Option<i32>, TestOutcome, String)> {
         let cfg = &self.config;
         let v = s.vars();
@@ -373,7 +363,6 @@ impl FsWorkspace {
     }
     /// Runs `execution.fast_test` before the benchmark. Some is why the candidate failed it; None
     /// is a pass, or nothing to run. A timeout is an error, as it is for every other command.
-    #[allow(dead_code)]
     pub(super) fn fast_test(&self, s: &Slot, selected: &[TestMatch]) -> Result<Option<String>> {
         let cfg = &self.config.execution;
         let Some(inv) = self.fast_test_invocation(s, selected)? else {

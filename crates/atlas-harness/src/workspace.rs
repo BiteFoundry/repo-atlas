@@ -43,7 +43,10 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 pub(crate) use tree::sha;
-use tree::{TreeData, digest, hex, permissions, remove_tree, tree_hash, unseal_tree};
+use tree::{
+    TreeData, copy_tree_streaming, diff_dirs, digest, hex, permissions, remove_tree, seal_tree,
+    tree_hash, unseal_tree,
+};
 
 /// In S0 of `--atlas-mode candidates-only`: the supplied atlas, which candidates are picked from.
 const TRIAGE_ATLAS: &str = "triage-atlas.json";
@@ -144,13 +147,15 @@ fn discover_root(
     Ok((root, client))
 }
 
-/// Read the [cpp] cache and report paths and [rsi].coverage against the configuration file.
+/// Read the [cpp] cache and report paths, [execution].compiler_cache_dir and [rsi].coverage
+/// against the configuration file.
 fn resolve_config_paths(cfg: &mut ConfigV2, file: &Path) -> Result<()> {
     let file = std::path::absolute(file)?;
     let dir = file.parent().context("missing config folder")?;
     let paths = [
         &mut cfg.cpp.cache_dir,
         &mut cfg.cpp.base_report,
+        &mut cfg.execution.compiler_cache_dir,
         &mut cfg.rsi.coverage,
     ];
     for path in paths.into_iter().flatten() {
@@ -214,7 +219,11 @@ fn preflight(cfg: &ConfigV2, ctx: &ProtectedContext) -> Result<()> {
     sandbox::preflight_with_context(&cfg.execution, ctx)?;
     cache_dirs(cfg)
         .iter()
-        .try_for_each(|dir| check_exposed(cfg, ctx, &Stage::Index, "cpp.cache_dir", dir))
+        .try_for_each(|dir| check_exposed(cfg, ctx, &Stage::Index, "cpp.cache_dir", dir))?;
+    if let Some(dir) = &cfg.execution.compiler_cache_dir {
+        check_exposed(cfg, ctx, &Stage::Build, "execution.compiler_cache_dir", dir)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -911,6 +920,9 @@ fn check_execution(
     if cfg.execution.extra_check.is_some() {
         readiness["extraCheck"] = command(Stage::Test, cfg.execution.extra_check.as_ref());
     }
+    if cfg.execution.fast_test.is_some() {
+        readiness["fastTest"] = command(Stage::Test, cfg.execution.fast_test.as_ref());
+    }
     let profile = cfg.profile.cpu_cmd.iter().chain(&cfg.profile.mem_cmd);
     let profile: Vec<_> = profile.map(|c| command(Stage::Profile, Some(c))).collect();
     if !profile.is_empty() {
@@ -1311,6 +1323,8 @@ impl Redactor {
                     | "{report_out"
                     | "{snapshot_id"
                     | "{cache_dir"
+                    | "{selected_tests_file"
+                    | "{selected_tests_regex"
             ) {
             format!("{var}}}{}", self.relative(&p4::slash(tail)))
         } else {
@@ -1379,8 +1393,8 @@ impl Redactor {
                     // [rsi].seed and [profile].root name functions or commands.
                     "seed" | "root" => self.id("seed", s),
                     "protectedRule" | "max_rss" | "maxRss" => return,
-                    "build" | "test" | "benchmark" | "executable" | "argv" | "cwd"
-                    | "buildRoot" | "index_cmd" => self.arg(s),
+                    "build" | "test" | "fast_test" | "fastTest" | "benchmark" | "executable"
+                    | "argv" | "cwd" | "buildRoot" | "index_cmd" => self.arg(s),
                     "queryScope" | "queryScopes" | "scope" => self.path(&p4::unescape_p4_depot(s)),
                     "presentFields" if is_standard_p4_field(s) => return,
                     "presentFields" => self.id("field", s),
@@ -1680,9 +1694,25 @@ impl FsWorkspace {
         let mut scope = serde_json::Map::new();
         if let Some(rsi) = settings[0]["rsi"].as_object_mut() {
             rsi.retain(|k, v| {
-                let agent = k.starts_with("seed") || k == "include_prefix";
+                let agent = k.starts_with("seed")
+                    || matches!(
+                        k.as_str(),
+                        "include_prefix"
+                            | "build_concurrency"
+                            | "carry_over_on_error"
+                            | "reprofile_on_promote"
+                    );
                 if agent {
                     scope.insert(k.clone(), v.take());
+                }
+                !agent
+            });
+        }
+        if let Some(execution) = settings[0]["execution"].as_object_mut() {
+            execution.retain(|k, v| {
+                let agent = k == "fast_test";
+                if agent {
+                    scope.insert(format!("execution.{k}"), v.take());
                 }
                 !agent
             });
@@ -1781,7 +1811,7 @@ impl FsWorkspace {
             (S0Stage::GenerateCdb, s.work.join("gen")),
         ] {
             if done.contains(&stage) {
-                TreeData::read(&dir)?.seal(&dir)?;
+                seal_tree(&dir)?;
             }
         }
         Ok(progress)
@@ -1871,7 +1901,7 @@ impl FsWorkspace {
             S0Stage::CollectS0 => {
                 let m = baseline::collect(&self.config, client, &s.src())?;
                 save(&p.join("baseline.json"), &m)?;
-                TreeData::read(&s.src())?.seal(&s.src())?;
+                seal_tree(&s.src())?;
                 s.init()
             }
             S0Stage::GenerateCdb => self.generate(&s).map(drop),
@@ -2206,26 +2236,26 @@ impl FsWorkspace {
                 tainted: false,
             };
             fs::create_dir_all(&s.work)?;
-            for sub in ["src", "gen", "cdb"] {
-                let mut tree = TreeData::read(&src.join(sub))?;
-                if sub == "cdb" {
-                    for (file, bytes) in &mut tree.files {
-                        let escape = |p: &Path| {
-                            if file.ends_with(".json") {
-                                string(p).replace('\\', "\\\\")
-                            } else {
-                                string(p)
-                            }
-                        };
-                        *bytes = String::from_utf8(std::mem::take(bytes))?
-                            .replace(&escape(&src), &escape(&s.work))
-                            .into_bytes();
-                    }
-                }
-                tree.write(&s.work.join(sub), |_| false)?;
+            let link = self.config.execution.sandbox == Sandbox::Bwrap;
+            for sub in ["src", "gen"] {
+                copy_tree_streaming(&src.join(sub), &s.work.join(sub), |_| false, link)?;
             }
+            let mut cdb = TreeData::read(&src.join("cdb"))?;
+            for (file, bytes) in &mut cdb.files {
+                let escape = |p: &Path| {
+                    if file.ends_with(".json") {
+                        string(p).replace('\\', "\\\\")
+                    } else {
+                        string(p)
+                    }
+                };
+                *bytes = String::from_utf8(std::mem::take(bytes))?
+                    .replace(&escape(&src), &escape(&s.work))
+                    .into_bytes();
+            }
+            cdb.write(&s.work.join("cdb"), |_| false)?;
             s.init()?;
-            self.build(&s)?;
+            self.build_clean(&s)?;
             if name == "final" {
                 return Bench {
                     clock: None,
@@ -2262,19 +2292,18 @@ impl FsWorkspace {
                     || (!v.snapshot_id.is_empty() && v.snapshot_id != m.snapshot_id)
             });
         let rows = report::rows(&crate::read(&self.private().join("log.jsonl"))?);
-        let base = TreeData::read(&self.s0().src())?;
-        let head = TreeData::read(&self.snapshot(current).join("src"))?;
-        let (accepted_patch, stats) = patch::diff_trees(&base.files, &head.files)?;
+        let s0_src = self.s0().src();
+        let head_src = self.snapshot(current).join("src");
+        let diff = diff_dirs(&s0_src, &head_src)?;
         let by_path: BTreeMap<&str, &baseline::ManifestEntry> = m
             .files
             .iter()
             .map(|f| (f.workspace_rel.as_str(), f))
             .collect();
-        let changes: Vec<_> = base
-            .files
+        let changes: Vec<_> = diff
+            .changes
             .iter()
-            .filter(|(k, b)| head.files[*k] != **b)
-            .map(|(k, b)| {
+            .map(|(k, before_sha, after_sha)| {
                 let entry = by_path.get(k.as_str()).copied();
                 let analysis_rel = entry.and_then(|e| e.analysis_rel.as_deref());
                 let accepted = rows.iter().rev().find(|r| {
@@ -2292,8 +2321,8 @@ impl FsWorkspace {
                     "analysisPath": analysis_rel,
                     "depotFile": entry.and_then(|e| e.depot_file.as_deref()),
                     "haveRev": entry.and_then(|e| e.have_rev),
-                    "beforeSha256": sha(b),
-                    "afterSha256": sha(&head.files[k]),
+                    "beforeSha256": before_sha,
+                    "afterSha256": after_sha,
                     "acceptedRound": accepted.and_then(|r| r["round"].as_u64()),
                     "acceptedCandidate": accepted.and_then(|r| r["candidate"]["id"].as_str()),
                     "acceptedSnapshotId": accepted.and_then(|r| r["snapshotId"].as_str()),
@@ -2305,21 +2334,20 @@ impl FsWorkspace {
             "chain":current.chain,"sandbox":self.config.execution.sandbox,"p4Verified":m.p4_verified,
             "originalClientDrifted":drift,"stopReason":reason,
             "baselineSummary":load::<Value>(&self.private().join("baseline-summary.json"))?,
-            "finalVerify":verification,"stats":stats,"memory":learning.summary(&rows),"rows":rows
+            "finalVerify":verification,"stats":diff.stats,"memory":learning.summary(&rows),"rows":rows
         });
         let report_md = report::markdown(&report_json);
         save(&self.private().join("report.json"), &report_json)?;
-        ensure!(
-            base.shape == head.shape
-                && patch::apply_patch(&base.files, &accepted_patch)? == head.files,
-            "export patch mismatch"
-        );
+        let applied: patch::Tree = patch::apply_patch_to_dir(&s0_src, &diff.patch)?
+            .into_iter()
+            .collect();
+        ensure!(applied == diff.changed_new, "export patch mismatch");
         export::publish(
             output,
             self.id(),
             &export::Bundle {
                 baseline: m,
-                accepted_patch,
+                accepted_patch: diff.patch,
                 changes: json!(changes),
                 report_json,
                 report_md,

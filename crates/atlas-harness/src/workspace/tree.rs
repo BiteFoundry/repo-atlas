@@ -101,10 +101,7 @@ impl TreeData {
         }
         Ok(Self { shape, files })
     }
-    /// Makes the files read-only too. Their executable bits stay.
-    pub(super) fn seal(&self, root: &Path) -> Result<()> {
-        seal(root, &self.shape)
-    }
+    #[cfg(test)]
     pub(super) fn seal_dirs(&self, root: &Path) -> Result<()> {
         seal_dirs(root, &self.shape)
     }
@@ -124,7 +121,7 @@ impl TreeData {
         })
     }
 }
-fn regular_files(shape: &Shape) -> impl Iterator<Item = &String> {
+pub(super) fn regular_files(shape: &Shape) -> impl Iterator<Item = &String> {
     let files = shape.iter().filter(|(_, (kind, _))| kind == "file");
     files.map(|(name, _)| name)
 }
@@ -148,13 +145,11 @@ pub(super) fn seal_dirs(root: &Path, shape: &Shape) -> Result<()> {
     permissions(root, 0o555)
 }
 /// Makes the files read-only too, having read none of them. Their executable bits stay.
-#[allow(dead_code)] // Wave 2 seals with it.
 pub(super) fn seal_tree(root: &Path) -> Result<()> {
     seal(root, &scan_shape(root)?.entries)
 }
 /// Seals what the generator left, without its executable bits, and names its files. A symlink is
 /// refused.
-#[allow(dead_code)] // Wave 2 seals the generated inputs with it.
 pub(super) fn seal_generated_tree(root: &Path) -> Result<Vec<String>> {
     let shape = scan_shape(root)?.entries;
     ensure!(
@@ -446,6 +441,41 @@ pub(super) fn hash_shape_and_files(
 }
 pub(super) fn tree_hash(dir: &Path) -> Result<String> {
     Ok(hash_shape_and_files(dir, &scan_shape(dir)?)?.0)
+}
+
+/// Streaming diff between two sealed trees: reads unchanged files in chunks and loads only changed
+/// files for diffing and export verification.
+pub(super) struct ExportDiff {
+    pub(super) patch: Vec<u8>,
+    pub(super) stats: patch::PatchStats,
+    pub(super) changed_new: Tree,
+    pub(super) changes: Vec<(String, String, String)>,
+}
+pub(super) fn diff_dirs(base_dir: &Path, head_dir: &Path) -> Result<ExportDiff> {
+    let base_shape = scan_shape(base_dir)?.entries;
+    let head_shape = scan_shape(head_dir)?.entries;
+    ensure!(base_shape == head_shape, "export patch mismatch");
+    let mut bufs = [Vec::with_capacity(CHUNK), Vec::with_capacity(CHUNK)];
+    let (mut changed_old, mut changed_new) = (Tree::new(), Tree::new());
+    let mut changes = Vec::new();
+    for name in regular_files(&base_shape) {
+        let (old_path, new_path) = (base_dir.join(name), head_dir.join(name));
+        if same_bytes(&old_path, &new_path, &mut bufs)?.is_some() {
+            continue;
+        }
+        let old_bytes = fs::read(&old_path)?;
+        let new_bytes = fs::read(&new_path)?;
+        changes.push((name.clone(), sha(&old_bytes), sha(&new_bytes)));
+        changed_old.insert(name.clone(), old_bytes);
+        changed_new.insert(name.clone(), new_bytes);
+    }
+    let (patch, stats) = patch::diff_trees(&changed_old, &changed_new)?;
+    Ok(ExportDiff {
+        patch,
+        stats,
+        changed_new,
+        changes,
+    })
 }
 
 #[cfg(test)]

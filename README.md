@@ -214,7 +214,7 @@ cargo build --release
 - `cache prune [--dry-run] [--all] [--cache-dir <폴더>] [--format json]`: 더는 읽지 않는 C/C++ 파싱 캐시 항목(옛 형식, 실행 파일 해시가 든 v0.7 열쇠, 옛 추출 버전)과 PCH 매니페스트를 지움. `.pch`, 뒤 판이나 다른 libclang의 항목, 임시 파일, 캐시가 아닌 파일은 남김. `--all`은 `.pch`와 지금 쓰는 것까지 지우고, 캐시 파일이 아닌 것이 섞여 있으면 아무것도 지우지 않음
 - `cache stats|verify|inspect`(v0.9.0): 캐시를 고치지 않고 크기와 남은 PCH(`stats`), 깨진 항목(`verify [--deep]`, 있으면 종료 코드 1), 번역 단위마다 캐시가 맞지 않는 까닭(`inspect <폴더> --compile-commands <파일>`)을 보임
 - `ingest-coverage <atlas> --input <파일|폴더> [--format auto|json|llvm-cov|lcov] -o <coverage.json>`: 테스트 커버리지를 사이드카로 만듦. LCOV는 v0.9.0부터 읽음. 테스트가 없는 함수에는 MCP가 그 까닭(`zeroTestsReason`)을 답함
-- `ingest-profile <atlas> --input <파일>… -o <metrics.json>`: 프로파일을 지표 사이드카로 만듦. `perf script` 텍스트(RHEL 8의 perf 4.18 포함)와 Valgrind 3.16의 DHAT v1(`aps`)도 읽음. `--root <함수|커맨드>`는 그 함수 아래의 호출 사슬만 집계함(`folded`, `perf script`, `firefox`, `dhat`). `perf.data` 바이너리를 주거나 유효한 기록이 0건인 입력이 있으면 사이드카를 쓰지 않고 종료 코드 2
+- `ingest-profile <atlas> --input <파일>… -o <metrics.json>`: 프로파일을 지표 사이드카로 만듦. `perf script` 텍스트(RHEL 8의 perf 4.18 포함)와 Valgrind 3.16의 DHAT v1(`aps`)도 읽음. `--root <함수|커맨드>`는 그 함수 아래의 호출 사슬만 집계함(`folded`, `perf script`, `firefox`, `dhat`). `folded`·`perf-script`에서는 외부 리프 상위 3개 심볼(`externalCallees`, v0.10.0)을 함께 기록함. `perf.data` 바이너리를 주거나 유효한 기록이 0건인 입력이 있으면 사이드카를 쓰지 않고 종료 코드 2
 - `update <기준 파일> <저장소> --out <delta.json>`: 기준 데이터와 지금 작업 트리의 차이만 담은 delta를 만듦. Rust와 C/C++ 데이터에서 되고(기준 데이터의 언어를 따름), `--no-ir`는 기준을 만든 `build`와 같은 값으로 줌. `mcp --delta`와 `diff-data --delta`가 읽음. 형식은 `docs/DATA-SCHEMA.md` 12장
 - `build --jobs <N>`: 히스토리(`--commits`, `--last`, `--append`)에서 커밋 N개를 동시에 색인함(기본 1). 커밋마다 따로 색인하므로 결과는 같고, rust-analyzer가 N개 떠서 메모리도 N배(uv에서 하나에 약 7GB). 히스토리용 임시 worktree는 대상 저장소의 target 폴더를 같이 써서 의존성의 빌드 스크립트와 proc-macro를 커밋마다 다시 빌드하지 않음
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
@@ -259,6 +259,7 @@ cargo build --release
 - `report <저장소|log.jsonl> [--run <branch>]`: 실행 기록에서 후보별 표(시도 수, 결과, 커밋이나 실패한 게이트, 속도 향상, 메모리, 걸린 시간)와 요약을 Markdown으로 냄. `--run`이 없으면 마지막 실행
 - `status <저장소|상태 폴더> [--run <ID>] [--format text|json]`(v0.9.0): 실행이 남긴 파일만 읽어 어디까지 갔는지 보임. `run --config <설정> --progress-jsonl <파일>`은 진행 이벤트를 JSONL로 씀. 둘 다 holdout은 드러내지 않음. `docs/P4-RSI-GUIDE.md` 4
 - `triage`와 `run`의 `--coverage <coverage.json>`(v0.9.0): `repo-atlas ingest-coverage`가 만든 사이드카의 테스트를 후보와 프롬프트에 씀
+- v2 하네스 처리량·수율 확장(v0.10.0): 스트리밍 트리 복사/해시/동결, `execution.compiler_cache_dir`(`ccache`), `execution.fast_test`, `rsi.build_concurrency`, `rsi.carry_over_on_error`, `rsi.reprofile_on_promote`, `externalCallees` 컨텍스트 노출. `docs/P4-RSI-GUIDE.md` 2.7
 
 ## 데스크톱 앱 (`desktop/`)
 

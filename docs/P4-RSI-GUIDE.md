@@ -160,11 +160,12 @@ atlas-harness plan /work/dev/product --config atlas-rsi.toml --vcs p4 \
 | execution | `cwd="{workspace}"`, `env={}` | 기본 작업 경로와 문자열 환경변수 맵. P4로 시작하는 키 금지 |
 | execution | `sandbox="bwrap"`, `sandbox_cmd`, `ro_paths` | bwrap 또는 custom. custom은 격리 CmdSpec 필수. ro_paths는 bwrap의 추가 절대 경로 |
 | execution.stage.<name> | `network=false`, `ro_paths` | bwrap의 단계별 네트워크와 추가 읽기 전용 경로(§2.4) |
-| execution | `build`, `release_bin` | 필수 CmdSpec과 새 실행 파일 경로 |
-| execution | `test`, `test_format`, `extra_check` | 필수 테스트 CmdSpec과 json/junit/ctest/exit-code. 선택 검사 CmdSpec을 먼저 실행 |
+| execution | `build`, `release_bin`, `compiler_cache_dir` | 필수 CmdSpec과 새 실행 파일 경로. `compiler_cache_dir`(v0.10.0)는 `Stage::Build`에만 rw 마운트하고 `ccache` 환경변수(`CCACHE_DIR`, `CCACHE_BASEDIR`, `CCACHE_NOHASHDIR`)를 기본 주입해 후보 슬롯·라운드 간 증분 빌드를 가속(`final_verify`는 무캐시 빌드) |
+| execution | `test`, `test_format`, `extra_check`, `fast_test` | 필수 테스트 CmdSpec과 json/junit/ctest/exit-code. 선택 `extra_check`는 전체 테스트 앞에, `fast_test`(v0.10.0)는 벤치마크 앞에 실행해 깨진 후보를 조기 기각(`{selected_tests_file}`, `{selected_tests_regex}` 지원) |
 | execution | `benchmark`, `command_timeout_seconds=600` | 측정 CmdSpec 생략 시 hyperfine. 명령별 제한 시간 |
 | rsi | `objective="runtime"`, `scope="micro"` | runtime/memory/pareto, micro/macro/hybrid |
-| rsi | `beam_width=1`, `max_rounds=2`, `candidates_per_round=2`, `max_attempts=1`, `max_wall_seconds=3600` | 병렬 폭, 라운드, 후보 수, 시도 수, 누적 시간 예산 |
+| rsi | `beam_width=1`, `build_concurrency`, `max_rounds=2`, `candidates_per_round=2`, `max_attempts=1`, `max_wall_seconds=3600` | 병렬 폭, 동시 빌드 상한(v0.10.0, 생략 시 배치 크기), 라운드, 후보 수, 시도 수, 누적 시간 예산 |
+| rsi | `carry_over_on_error=false`, `reprofile_on_promote=false` | 빌드·`fast_test`·`tests` 오류 시 직전 편집+오류 tail을 새 클린 슬롯으로 이어감(`max_attempts >= 2`와 함께 사용), 승격 직후 다음 라운드에서 즉시 재프로파일(v0.10.0) |
 | rsi | `seed`, `seed_direction`, `seed_depth`, `include_prefix` | 후보 범위: 시드 배열, callees/callers/both, 홉 수, 파일 접두사 배열(§2.5) |
 | rsi | `coverage` | `repo-atlas ingest-coverage`가 만든 커버리지 사이드카. 설정 파일 기준 경로(v0.9.0, §2.6) |
 | profile | `cpu_cmd`, `mem_cmd`, `strip_prefix` | 채널별 CmdSpec 배열과 프로파일 경로에서 제거할 접두사 배열 |
@@ -351,7 +352,15 @@ root = "report_timing"
 - 정적 호출 그래프로 함수에 닿는 테스트와 실행된 기록이 있는 테스트가 `confidence: high`의 근거와 선택 테스트가 된다. `high`에는 프로파일 측정값도 있어야 한다. 파일에 짝지어졌을 뿐인 테스트(`file_map`)는 어느 쪽도 되지 않으며 `[file_map]`으로 표시한다.
 - v2는 파일의 SHA-256을 실행 지문에 넣으므로 내용이 바뀌면 `--resume`을 거부한다. `plan --redact`는 이 경로도 치환한다. `atlas_mode = "candidates-only"`이면 S0의 함수 ID를 후보를 고르는 atlas의 ID로 옮겨 맞춘다.
 - 메모리 후보는 힙 피크에 살아 있는 양(`peakLivePct`)으로 먼저 고른다. 피크 전에 모두 해제된 할당(`peakLivePct`가 0, churn)은 버리지 않고 그 뒤에 할당 비율 순으로 둔다. macro 묶음은 피크에 살아 있는 멤버가 하나도 없을 때만 churn으로 점수를 매긴다.
-- CPU 후보는 `selfPct`에 `externalSelfPct`(부른 외부 리프의 몫)를 더해 고른다.
+- CPU 후보는 `selfPct`에 `externalSelfPct`(부른 외부 리프의 몫)를 더해 고른다. `folded`·`perf-script` 프로파일에 `externalCallees`(v0.10.0)가 있으면 `triage --brief`의 `evidence`와 에이전트 프롬프트에 상위 3개 외부 심볼이 `(via ...)`로 함께 표시된다.
+
+### 2.7 대형 저장소 처리량과 RSI 수율 옵션 (v0.10.0)
+
+- **`execution.compiler_cache_dir`**: 호스트의 공유 컴파일 캐시 폴더(설정 파일 기준 상대 경로 허용, `$HOME`·원본·`private/` 중첩 금지). `Stage::Build`에만 쓰기 가능 마운트되며 `[execution.env]`에 없는 키에 한해 `CCACHE_DIR`, `CCACHE_BASEDIR=<slot work>`, `CCACHE_NOHASHDIR=1`을 주입해 후보 슬롯·라운드 간 `ccache` 재사용을 가속한다(`final_verify`는 캐시 없이 깨끗하게 재빌드한다). S0 설정 지문에 포함된다.
+- **`execution.fast_test`**: 빌드 통과 후 벤치마크 전에 실행하는 빠른 사전 필터(`Stage::Test`). `{selected_tests_file}`(테스트 이름 1줄 1건 파일)이나 `{selected_tests_regex}`(정규식, 24KB 초과 시 스킵)를 쓰면 선택된 테스트가 비어 있을 때 자동으로 건너뛰고, 두 플레이스홀더가 없는 고정 스모크 명령이면 항상 실행한다. 비0 종료 시 벤치마크를 생략하고 기각한다. 에이전트 지문 범위이므로 `--baseline-only` 이후 `--resume`에서 S0 재실행 없이 켤 수 있다.
+- **`rsi.build_concurrency`**: `beam_width > 1` 배치에서 동시에 실행할 `build` 수 상한(1 이상). 에이전트·검증은 병렬 진행하고, 벤치마크 측정 중에는 다른 슬롯의 빌드를 막아 측정을 보호한다. 결과는 완료순으로 검증하되 `log.jsonl`과 동점 승자 순서는 항상 작업 순서(`slot-0-`, `slot-1-`, …)로 결정적이다.
+- **`rsi.carry_over_on_error = true`**: `max_attempts >= 2`와 함께 사용한다. 빌드·`fast_test`·`tests`가 시간 초과나 holdout 노출 없이 실패하면, 다음 시도를 새 클린 슬롯(빈 `build` 폴더)에서 직전 `frozen-src` 편집 위에서 시작하고 실패 단계와 출력 끝부분(최대 2,000자)을 프롬프트에 전달한다. `freeze` 정책 위반·시간 초과·holdout 관련 실패·`reapply`에는 적용하지 않는다.
+- **`rsi.reprofile_on_promote = true`**: CPU 또는 메모리 프로파일 명령이 설정된 실행에서 한 그룹이 승격에 성공하면 같은 라운드의 나머지 구 그룹을 건너뛰고 즉시 다음 라운드로 넘어가 새 승격 바이너리로 재프로파일과 `ProfileDiff`를 계산한다(프로파일 미설정 시 동작 변화 없음).
 
 ## 3. 래퍼 계약
 
@@ -439,7 +448,7 @@ holdout의 이름, 역할이나 수치는 다음 운영자용 파일에 남는�
 
 기본 bwrap은 에이전트도 네트워크와 PID 네임스페이스를 분리하고 호스트 홈, 원본 경로, P4 티켓을 노출하지 않는다. `ro_paths`에 추가 도구와 SDK를 절대 경로로 지정하되 원본, HOME, P4TICKETS, private과 겹치지 않게 한다. 한 단계에만 필요한 경로와 네트워크는 §2.4로 연다. 자식 환경에서 P4 키는 제거하고 `P4CONFIG=__atlas_harness_disabled__`, `P4PORT=disabled:0`, `P4CLIENT=__disabled__`, `P4TICKETS=/nonexistent`로 재설정한다. 다른 환경변수는 상속될 수 있으므로 비밀값이 없는 환경에서 시작한다.
 
-§2.2의 custom 래퍼에서 `--`는 구분자가 필요할 때 명시한다. 별도 JSON 봉투나 자동 마운트는 없다. 실행 cwd는 대상 명령이 결정한다. 표준 입출력과 종료 상태를 전달한다. 원본·private·인증 자료와 P4 접근을 차단하고 각 명령에 필요한 임시·결과 경로만 쓰도록 한다. 두 실행 파일, 정답과 corpus는 읽기 전용으로 제공한다. 원격 에이전트에는 필요한 목적지만 허용한다. 단순 전달 스크립트는 격리를 제공하지 않는다.
+§2.2의 custom 래퍼에서 `--`는 구분자가 필요할 때 명시한다. 별도 JSON 봉투나 자동 마운트는 없다. 실행 cwd는 대상 명령이 결정한다. 표준 입출력과 종료 상태를 전달한다. 원본·private·인증 자료와 P4 접근을 차단하고 각 명령에 필요한 임시·결과 경로만 쓰도록 한다. 단, `sandbox = "custom"`에서 `--agent claude` 또는 `--agent codex`(MCP 서버 기동)를 쓰면 에이전트 단계가 `<run_dir>/private/control-bin`과 `<run_dir>/private/snapshots/*/base.json`을 읽기 전용으로 열 수 있어야 한다(v0.10.0부터 비-bwrap 에이전트는 슬롯마다 바이너리와 `base.json`을 복사하지 않고 이 경로를 직접 참조한다). 두 실행 파일, 정답과 corpus는 읽기 전용으로 제공한다. 원격 에이전트에는 필요한 목적지만 허용한다. 단순 전달 스크립트는 격리를 제공하지 않는다.
 
 ## 4. 재개, 검토와 로컬 검증
 
