@@ -282,10 +282,28 @@ directory = "{{state}}/export"
     Ok((files, detected))
 }
 
+fn bwrap_usable() -> bool {
+    cfg!(target_os = "linux")
+        && on_path("bwrap")
+        && std::process::Command::new("bwrap")
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--unshare-user",
+                "--unshare-pid",
+                "true",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
 /// Writes the scaffold and returns what to tell the user, the next command included.
 pub fn run(args: &InitArgs) -> Result<String> {
     let tools = Tools {
-        bwrap: cfg!(target_os = "linux") && on_path("bwrap"),
+        bwrap: bwrap_usable(),
         ninja: on_path("ninja"),
         ccache: on_path("ccache"),
     };
