@@ -942,6 +942,8 @@ pub struct Rsi {
     pub reprofile_on_promote: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
 }
 impl Rsi {
     fn override_scope(&mut self, m: &ArgMatches) {
@@ -974,6 +976,7 @@ impl Default for Rsi {
             carry_over_on_error: false,
             reprofile_on_promote: false,
             max_cost_usd: None,
+            max_tokens: None,
         }
     }
 }
@@ -1260,6 +1263,11 @@ impl ConfigV2 {
                 .is_none_or(|c| c.is_finite() && c > 0.0),
             "rsi.max_cost_usd",
             "use a positive number",
+        );
+        require(
+            self.rsi.max_tokens != Some(0),
+            "rsi.max_tokens",
+            "use a positive integer",
         );
         require(
             !e.release_bin.trim().is_empty(),
@@ -1670,7 +1678,7 @@ oracle = "file-equal"
             ("execution", "stage agent_timeout_seconds"),
             (
                 "rsi",
-                "seed seed_direction seed_depth include_prefix max_cost_usd",
+                "seed seed_direction seed_depth include_prefix max_cost_usd max_tokens",
             ),
             ("profile", "root"),
         ] {
@@ -1776,6 +1784,28 @@ oracle = "file-equal"
                 "{bad_toml} -> {:?}",
                 fields(&bad)
             );
+        }
+    }
+
+    #[test]
+    fn max_tokens_parses_and_must_be_positive() {
+        let diagnostic = |text: &str| {
+            let cfg: ConfigV2 = toml::from_str(text).unwrap();
+            let found = cfg.diagnostics(Path::new("client")).unwrap();
+            let of = found.into_iter().find(|d| d.field == "rsi.max_tokens");
+            (cfg.rsi.max_tokens, of.map(|d| d.fix))
+        };
+        assert_eq!(diagnostic("[rsi]\n"), (None, None));
+        assert_eq!(
+            diagnostic("[rsi]\nmax_tokens = 2000000\n"),
+            (Some(2_000_000), None)
+        );
+        assert_eq!(
+            diagnostic("[rsi]\nmax_tokens = 0\n"),
+            (Some(0), Some("use a positive integer".into()))
+        );
+        for text in ["[rsi]\nmax_tokens = -1\n", "[rsi]\nmax_tokens = 1.5\n"] {
+            assert!(toml::from_str::<ConfigV2>(text).is_err(), "{text}");
         }
     }
 

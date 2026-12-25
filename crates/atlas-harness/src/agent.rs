@@ -124,6 +124,8 @@ pub fn command_with_options(
     let control = control_repo_atlas.unwrap_or(Path::new("repo-atlas"));
     let model =
         |flag: &str| (a.model.as_ref()).map_or(String::new(), |m| format!(" {flag} \"{m}\""));
+    let effort =
+        |flag: &str| (a.effort).map_or(String::new(), |e| format!(" {flag}{}", e.as_str()));
     // codex reads these as TOML literal strings ('...'), where a backslash would be kept as written
     // but a forward slash needs no thought at all, in cmd /S /C as in sh -c
     let slash = |p: &Path| p.display().to_string().replace('\\', "/");
@@ -141,9 +143,10 @@ pub fn command_with_options(
             };
             let cmd = format!(
                 "claude -p{stream} --permission-mode bypassPermissions --no-session-persistence \
-                 --strict-mcp-config --mcp-config \"{}\"{}",
+                 --strict-mcp-config --mcp-config \"{}\"{}{}",
                 cfg.display(),
-                model("--model")
+                model("--model"),
+                effort("--effort ")
             );
             (cmd, true)
         }
@@ -160,11 +163,12 @@ pub fn command_with_options(
             let cmd = format!(
                 "codex exec{json} --sandbox {sandbox} --skip-git-repo-check -C \"{}\" \
                  -c \"mcp_servers.repo_atlas.command='{}'\" \
-                 -c \"mcp_servers.repo_atlas.args=[{}]\"{} -",
+                 -c \"mcp_servers.repo_atlas.args=[{}]\"{}{} -",
                 slash(wt),
                 slash(control),
                 mcp.join(","),
-                model("-m")
+                model("-m"),
+                effort("-c model_reasoning_effort=")
             );
             (cmd, true)
         }
@@ -172,10 +176,11 @@ pub fn command_with_options(
         AgentPreset::Agy => {
             let cmd = format!(
                 "agy -p \"Read {} and do exactly what it says\" --add-dir \"{}\" \
-                 --dangerously-skip-permissions --disable-slash-commands{}",
+                 --dangerously-skip-permissions --disable-slash-commands{}{}",
                 state.join("prompt.md").display(),
                 state.display(),
-                model("--model")
+                model("--model"),
+                effort("--effort ")
             );
             (cmd, false)
         }
@@ -416,6 +421,39 @@ mod tests {
         let a = args(&["--agent", "agy", "--model", "pro"]);
         let (cmd, _) = command(&a, &state, &wt).unwrap();
         assert_eq!(cmd, format!("{want} --model \"pro\""));
+    }
+
+    #[test]
+    fn effort_reaches_each_preset_in_its_own_flag_and_only_when_given() {
+        let state = temp("agent-effort");
+        let wt = state.join("wt-1");
+        let made = |extra: &[&str]| command(&args(extra), &state, &wt).unwrap().0;
+        for (name, model, flag) in [
+            ("claude", " --model \"m\"", " --effort xhigh"),
+            ("codex", " -m \"m\"", " -c model_reasoning_effort=xhigh"),
+            ("agy", " --model \"m\"", " --effort xhigh"),
+        ] {
+            // codex keeps the `-` that reads the prompt on standard input at the end
+            let tail = if name == "codex" { " -" } else { "" };
+            let plain = made(&["--agent", name]);
+            let head = plain.strip_suffix(tail).unwrap();
+            let asked = made(&["--agent", name, "--effort", "xhigh"]);
+            assert_eq!(asked, format!("{head}{flag}{tail}"));
+            let both = made(&["--agent", name, "--effort", "xhigh", "--model", "m"]);
+            assert_eq!(both, format!("{head}{model}{flag}{tail}"));
+        }
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            let a = args(&["--agent", "claude", "--effort", level]);
+            assert_eq!(a.effort.map(crate::Effort::as_str), Some(level));
+        }
+        // a level of the list, and only with a preset
+        let parses = |extra: &[&str]| {
+            let base = ["atlas-harness", "run", ".", "--mode", "struct"];
+            Cli::try_parse_from(base.iter().chain(extra)).is_ok()
+        };
+        assert!(!parses(&["--agent", "claude", "--effort", "extreme"]));
+        assert!(!parses(&["--agent-cmd", "x", "--effort", "high"]));
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

@@ -218,6 +218,26 @@ pub enum AgentPreset {
     Agy,
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Mode {
     /// 구조 리팩터링: god_function, hub, duplicate 스멜과 hotspot 상위
@@ -411,6 +431,9 @@ pub struct RunArgs {
     // clap drops a requirement whose target conflicts with what was given, so both are said
     #[arg(long, requires = "agent", conflicts_with = "agent_cmd")]
     pub model: Option<String>,
+    /// --agent 프리셋에 넘길 추론 강도
+    #[arg(long, value_enum, requires = "agent", conflicts_with = "agent_cmd")]
+    pub effort: Option<Effort>,
     /// 중단된 마지막 실행을 그 worktree에서 이어 간다: 로그에서 이미 끝난 후보는 건너뛴다
     #[arg(long)]
     pub resume: bool,

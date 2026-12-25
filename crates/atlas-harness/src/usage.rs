@@ -69,6 +69,12 @@ impl AgentUsage {
         cap.is_some_and(|c| self.cost_usd.unwrap_or(0.0) >= c)
     }
 
+    /// Whether the tokens of all four kinds have reached `cap`. No cap never has.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tokens_exceeded(&self, cap: Option<u64>) -> bool {
+        cap.is_some_and(|c| self.total_tokens() >= c)
+    }
+
     /// `agentUsage` of report.json, none of a run whose agents told nothing.
     pub fn to_report_json(&self, wins: usize) -> Option<Value> {
         if self.is_empty() {
@@ -270,6 +276,20 @@ mod tests {
         calls.add(&AgentUsage::default());
         assert!(!calls.is_empty() && !calls.cost_exceeded(Some(0.01)));
         assert_eq!(calls.to_report_json(1), Some(json!({"agentCalls": 1})));
+    }
+
+    #[test]
+    fn the_tokens_of_a_run_reach_the_cap_at_its_total() {
+        let sum = usage(None, [10, 2, 30, 4], None);
+        assert_eq!(sum.total_tokens(), 46);
+        assert!(!sum.tokens_exceeded(None));
+        assert!(!sum.tokens_exceeded(Some(47)));
+        assert!(sum.tokens_exceeded(Some(46)));
+        assert!(sum.tokens_exceeded(Some(45)));
+        // a run that used nothing has not reached a cap, and one past u64 has reached any
+        assert!(!AgentUsage::default().tokens_exceeded(Some(1)));
+        let full = usage(None, [u64::MAX, 1, 0, 0], None);
+        assert!(full.tokens_exceeded(Some(u64::MAX)));
     }
 
     #[test]

@@ -968,6 +968,9 @@ fn check_execution(
     if let Some(cap) = cfg.rsi.max_cost_usd {
         budget_scope["maxCostUsd"] = json!(cap);
     }
+    if let Some(cap) = cfg.rsi.max_tokens {
+        budget_scope["maxTokens"] = json!(cap);
+    }
     v["budgetScope"] = budget_scope;
 }
 
@@ -1665,13 +1668,17 @@ impl FsWorkspace {
                 self.program_digest(Stage::Index, cmd, &v)?,
             );
         }
-        let (s0_config, scope) = self.s0_config(a, corpus)?;
+        let (s0_config, mut scope) = self.s0_config(a, corpus)?;
         let mut agent = vec![
             json!(a.target),
             json!(a.agent_cmd),
             json!(a.agent),
             json!(a.model),
         ];
+        // Without --effort nothing here differs from v0.11.0.
+        if let Some(effort) = a.effort {
+            scope.insert("cli.effort".into(), json!(effort.as_str()));
+        }
         if !scope.is_empty() {
             agent.push(scope.into());
         }
@@ -1690,7 +1697,8 @@ impl FsWorkspace {
         })?)
     }
     /// The digest of the settings that S0 depends on, and the seed scope. That picks candidates
-    /// only, so it belongs to the agent settings.
+    /// only, so it belongs to the agent settings. A budget cap belongs to neither: a resumed run
+    /// may raise it.
     fn s0_config(
         &self,
         a: &RunArgs,
@@ -1707,6 +1715,9 @@ impl FsWorkspace {
         let mut scope = serde_json::Map::new();
         if let Some(rsi) = settings[0]["rsi"].as_object_mut() {
             rsi.retain(|k, v| {
+                if matches!(k.as_str(), "max_cost_usd" | "max_tokens") {
+                    return false;
+                }
                 let agent = k.starts_with("seed")
                     || matches!(
                         k.as_str(),
@@ -1714,7 +1725,6 @@ impl FsWorkspace {
                             | "build_concurrency"
                             | "carry_over_on_error"
                             | "reprofile_on_promote"
-                            | "max_cost_usd"
                     );
                 if agent {
                     scope.insert(k.clone(), v.take());
@@ -2417,6 +2427,11 @@ fn run_isolated(
         config.rsi.max_cost_usd.is_none() || a.agent != Some(crate::AgentPreset::Codex),
         "rsi.max_cost_usd is unsupported with --agent codex (codex --json reports tokens without USD)"
     );
+    ensure!(
+        a.agent != Some(crate::AgentPreset::Agy)
+            || (config.rsi.max_cost_usd.is_none() && config.rsi.max_tokens.is_none()),
+        "rsi.max_cost_usd/rsi.max_tokens is unsupported with --agent agy (agy reports no usage)"
+    );
     let coverage = config.rsi.coverage.as_deref();
     let coverage = coverage.map(crate::load_coverage_with_digest).transpose()?;
     config::select_train_workloads(&mut config.workloads, &a.workload)?;
@@ -2599,6 +2614,16 @@ fn run_isolated(
             save(&p.join("run_fingerprint.json"), &fingerprint)?;
             budget["stopReason"] = Value::Null;
             budget["round"] = json!(1);
+            save(&p.join("budget.json"), &budget)?;
+        }
+        // A run that a budget cap stopped goes on at its round with what it has used: a cap that
+        // was not raised stops it again before any agent call.
+        let capped = matches!(
+            budget["stopReason"].as_str(),
+            Some("max_cost_usd" | "max_tokens")
+        );
+        if capped && stop.is_none() {
+            budget["stopReason"] = Value::Null;
             save(&p.join("budget.json"), &budget)?;
         }
         let elapsed = budget["elapsedSeconds"]
@@ -2946,6 +2971,57 @@ mod tests {
             meta_sha256: String::new(),
         };
         Ok((ws, m, parent))
+    }
+
+    #[test]
+    fn effort_is_an_agent_setting_and_a_budget_cap_is_in_no_fingerprint() -> Result<()> {
+        let (mut ws, m, _) = setup("fingerprint-budget")?;
+        let (p, dir) = (ws.private(), ws.run_dir.clone());
+        let (control, corpus, tool) = (dir.join("control"), dir.join("corpus"), dir.join("test"));
+        for made in [p.join("baseline"), p.join("control-bin"), corpus.clone()] {
+            fs::create_dir_all(made)?;
+        }
+        fs::create_dir_all(ws.s0().cdb())?;
+        for file in [&control, &ws.control(), &tool] {
+            fs::write(file, "tool")?;
+        }
+        ws.config.execution.sandbox = Sandbox::Custom;
+        ws.config.execution.test = Some(CmdSpec::Args(vec![string(&tool)]));
+        let mut a = crate::fixture::run_args(&[]);
+        let hashes = |ws: &FsWorkspace, a: &RunArgs| -> Result<[Value; 2]> {
+            let full = ws.fingerprint(a, &m, &control, &corpus)?;
+            let [s0, agent] = ["s0ConfigSha256", "agentConfigSha256"].map(|k| full[k].clone());
+            assert!(s0.is_string() && agent.is_string(), "{full}");
+            Ok([s0, agent])
+        };
+        let base = hashes(&ws, &a)?;
+        for (cost, tokens) in [
+            (Some(1.5), None),
+            (Some(9.0), Some(1)),
+            (None, Some(u64::MAX)),
+        ] {
+            (ws.config.rsi.max_cost_usd, ws.config.rsi.max_tokens) = (cost, tokens);
+            assert_eq!(hashes(&ws, &a)?, base, "{cost:?} {tokens:?}");
+        }
+        // The settings beside the caps stay locked, each in its own digest.
+        ws.config.execution.agent_timeout_seconds = Some(60);
+        let timed = hashes(&ws, &a)?;
+        assert!(timed[0] == base[0] && timed[1] != base[1]);
+        ws.config.execution.agent_timeout_seconds = None;
+        ws.config.gate.ab_pairs += 1;
+        assert_ne!(hashes(&ws, &a)?[0], base[0]);
+        ws.config.gate.ab_pairs -= 1;
+        let mut seen = vec![base[1].clone()];
+        for effort in [crate::Effort::Low, crate::Effort::Max] {
+            a.effort = Some(effort);
+            let with = hashes(&ws, &a)?;
+            assert!(with[0] == base[0] && !seen.contains(&with[1]), "{effort:?}");
+            seen.push(with[1].clone());
+        }
+        a.effort = None;
+        assert_eq!(hashes(&ws, &a)?, base);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
