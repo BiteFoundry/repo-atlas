@@ -688,6 +688,48 @@ set_tests_properties(slow PROPERTIES TIMEOUT 0.2)
     }
 
     #[test]
+    fn a_failed_exit_code_run_keeps_its_output() {
+        let dir = temp("test-with-output");
+        let shell: &[&str] = if cfg!(windows) {
+            &["cmd.exe", "/D", "/C"]
+        } else {
+            &["/bin/sh", "-c"]
+        };
+        let execution = Execution {
+            sandbox: crate::config::Sandbox::Custom,
+            sandbox_cmd: Some(crate::config::CmdSpec::Args(
+                shell.iter().map(|s| s.to_string()).collect(),
+            )),
+            command_timeout_seconds: 60,
+            test_format: Some(TestFormat::ExitCode),
+            ..Default::default()
+        };
+        let invocation = Invocation {
+            cwd: dir.clone(),
+            argv: vec!["echo out&& echo err 1>&2&& exit 3".into()],
+            env: Default::default(),
+            stage: sandbox::Stage::Test,
+            mounts: vec![],
+            stdin: vec![],
+        };
+        // exit-code names no report, so the output is all that says what failed.
+        let (code, outcome, tail) = run_detailed_with_output(
+            &execution,
+            &sandbox::ProtectedContext::default(),
+            &invocation,
+            &dir.join("no-report"),
+        )
+        .unwrap();
+        assert_eq!(code, Some(3));
+        match outcome {
+            TestOutcome::Completed(report) => assert_eq!(report.tests[0].status, Fail),
+            TestOutcome::RunnerError(e) => panic!("{e}"),
+        }
+        assert_eq!(tail, "exit=Some(3)\nstderr:\nerr\nstdout:\nout");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn promotion_compares_both_ancestors_by_name() {
         let report = |a, b| TestReport {
             tests: [a, b]
