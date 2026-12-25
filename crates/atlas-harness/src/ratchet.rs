@@ -1312,6 +1312,9 @@ pub struct Evidence {
     pub holdouts: Vec<WorkloadBench>,
     pub violations: Vec<Value>,
     pub diff_stat: String,
+    /// `patch::digest` of the staged change, empty when nothing is staged.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub edit: String,
     pub seconds: f64,
 }
 
@@ -1539,6 +1542,7 @@ impl RsiRound<'_> {
             } else {
                 String::new()
             },
+            edit: gate.staged_diff_digest().unwrap_or_default(),
             seconds: t.agent
                 + t.stage0
                 + t.stage1
@@ -1559,6 +1563,9 @@ impl RsiRound<'_> {
         });
         if !e.holdouts.is_empty() {
             row["holdouts"] = json!(e.holdouts);
+        }
+        if !e.edit.is_empty() {
+            row["edit"] = json!(e.edit);
         }
         let fields = row.as_object_mut().unwrap();
         fields.extend(id.as_object().unwrap().clone());

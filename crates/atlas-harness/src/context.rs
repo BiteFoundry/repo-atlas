@@ -63,8 +63,12 @@ impl Notes {
         before += &clip(shift, DIFF_BYTES);
         let mut after = clip(ledger, LEDGER_BYTES);
         if !lessons.is_empty() {
+            let mut note = String::new();
+            if lessons.iter().any(|l| l.contains("\n  edit: ")) {
+                note = format!("{}\n", crate::ledger::EDIT_NOTE);
+            }
             let lessons = format!(
-                "## Lessons from earlier runs\n\n- {}\n\n",
+                "## Lessons from earlier runs\n\n{note}- {}\n\n",
                 lessons.join("\n- ")
             );
             after += &clip(lessons, LESSONS_BYTES);
@@ -1402,7 +1406,14 @@ mod tests {
                 }
                 let notes = rest.split_once("- tried\n").expect("ledger").1;
                 assert!(notes.contains(lesson) && rest.contains(source), "{n}");
+                assert!(!text.contains(crate::ledger::EDIT_NOTE));
             }
+            // a lesson that shows an edit brings the sentence about edits
+            let edited = "fail: slow\n  edit: a.cc (+1 -0)\n    + x();";
+            let text = pack(&c, &["commit".into(), edited.into()]);
+            let note = crate::ledger::EDIT_NOTE;
+            let lessons = format!("## Lessons from earlier runs\n\n{note}\n- commit\n- {edited}\n");
+            assert!(text.contains(&lessons), "{text}");
             // every note longer than its share, at any alignment of its characters
             for pad in 0..3 {
                 brief.hypothesis = "x".repeat(pad) + &"한".repeat(MACRO_CONTEXT_MAX_BYTES);

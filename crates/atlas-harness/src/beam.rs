@@ -24,6 +24,11 @@ const STRATEGIES: &[&str] = &[
     "Strategy: batch work across calls.",
 ];
 
+/// The strategy of an arm when all arms try one candidate. None for a batch of several.
+pub(crate) fn strategy_for_arm(tournament: bool, arm_index: usize) -> Option<&'static str> {
+    tournament.then(|| STRATEGIES[arm_index % STRATEGIES.len()])
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     gate::run(Command::new("git").current_dir(dir).args(args)).map_err(Error::msg)
 }
@@ -358,11 +363,7 @@ impl Batch {
     }
 
     fn hint(&self, i: usize) -> &'static str {
-        if self.tournament {
-            STRATEGIES[i % STRATEGIES.len()]
-        } else {
-            ""
-        }
+        strategy_for_arm(self.tournament, i).unwrap_or("")
     }
 
     fn path(main: &Gate) -> PathBuf {
@@ -697,6 +698,17 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_arms_of_a_tournament_have_a_strategy_and_they_take_turns() {
+        let n = STRATEGIES.len();
+        for arm in 0..2 * n {
+            assert_eq!(strategy_for_arm(true, arm), Some(STRATEGIES[arm % n]));
+            assert_eq!(strategy_for_arm(false, arm), None);
+        }
+        assert_ne!(strategy_for_arm(true, 0), strategy_for_arm(true, 1));
+        assert_eq!(strategy_for_arm(true, 0), strategy_for_arm(true, n));
+    }
 
     #[test]
     fn relative_build_aliases_collide() {

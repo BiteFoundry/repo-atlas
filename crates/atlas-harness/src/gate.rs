@@ -1241,6 +1241,14 @@ impl Gate<'_> {
             .to_owned())
     }
 
+    /// What the staged change adds, as a learning row and a prompt show it.
+    pub fn staged_diff_digest(&self) -> Result<String, String> {
+        let mut c = Command::new("git");
+        c.args(["-c", "core.quotepath=false", "diff", "--cached", "-U0"]);
+        let out = self.at(c).output().map_err(|e| e.to_string())?;
+        Ok(crate::patch::digest(&out.stdout))
+    }
+
     fn run_cmd(&self, cmd: &str, bin: Option<&Path>) -> Result<(), String> {
         let vars = TemplateVars {
             bin,
@@ -2499,6 +2507,11 @@ mod tests {
         let error = gate.check_changed_loc(Some(3)).unwrap_err();
         assert!(error.contains("4 changed lines exceed limit 3"), "{error}");
         assert!(error.contains("edited (3), added (1)"), "{error}");
+        // The digest of the same staged change: the rename and the binary file add no line.
+        assert_eq!(
+            gate.staged_diff_digest().unwrap(),
+            "added (+1 -0)\n  + new\nedited (+2 -1)\n  + one\n  + two"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

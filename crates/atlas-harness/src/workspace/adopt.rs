@@ -523,6 +523,17 @@ impl<'a> ParentMap<'a> {
         }
         Some(c)
     }
+    /// The id and hash that the log has for the parent's function, as `ledger::exhausted` gives them.
+    pub(crate) fn parent_fn_key(&self, triage_id: &str) -> Option<(String, String)> {
+        let f = self.functions.get(triage_id)?;
+        Some((f.id.clone(), f.hash.clone()))
+    }
+    /// `parent_fn_key` of a candidate: a cluster's hash is that of all its parent functions.
+    pub(crate) fn parent_candidate_key(&self, c: &Candidate) -> Option<(String, String)> {
+        let c = self.candidate(c.clone())?;
+        let r = crate::triage::resolve_candidate(self.parent, &c)?;
+        Some((r.id, r.fn_hash))
+    }
 }
 
 #[cfg(test)]
