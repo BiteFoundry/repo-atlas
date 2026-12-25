@@ -1,5 +1,9 @@
 //! Partial S0 runs and their resume, and what a candidate changed besides file contents.
-use super::{FsWorkspace, TreeData, digest, load, remove_tree, save, sha, tree_hash, unseal_tree};
+use super::{
+    FsWorkspace, digest, load, remove_tree, save,
+    tree::{hash_shape_and_files, scan_shape},
+    tree_hash, unseal_tree,
+};
 use crate::{
     RunArgs,
     baseline::{self, Manifest},
@@ -117,10 +121,9 @@ impl S0Progress {
         let Some(build_digests) = self.stage_digests.get(&S0Stage::Build) else {
             return Ok(());
         };
-        let tree = TreeData::read(&ws.s0().work.join("build"))?;
+        let shape = scan_shape(&ws.s0().work.join("build"))?.entries;
         let added = self.test_added_build_files.get_or_insert_default();
-        for name in tree
-            .shape
+        for name in shape
             .iter()
             .filter(|(_, (k, _))| k != "dir")
             .map(|(n, _)| n)
@@ -208,11 +211,10 @@ pub(crate) fn stage_digests(
         S0Stage::Build => {
             add("release_bin_sha256", digest(&s.bin())?);
             let build_dir = s.work.join("build");
-            add("build_dir_tree_sha256", tree_hash(&build_dir)?);
-            let tree = TreeData::read(&build_dir)?;
-            for (name, (kind, bits)) in tree.shape.iter().filter(|(_, (k, _))| k != "dir") {
-                let bytes = tree.files.get(name);
-                let value = bytes.map_or_else(|| kind.clone(), |b| format!("{}:{bits:o}", sha(b)));
+            // One reading of each file gives both the hash of the tree and the file's own.
+            let (tree, files) = hash_shape_and_files(&build_dir, &scan_shape(&build_dir)?)?;
+            add("build_dir_tree_sha256", tree);
+            for (name, value) in files {
                 add(&format!("{BUILD_FILE}{name}"), value);
             }
         }
@@ -537,6 +539,7 @@ pub(crate) fn discard_new_files(
 mod tests {
     #[cfg(unix)]
     use super::super::permissions;
+    use super::super::{TreeData, sha};
     use super::*;
     use crate::{
         config::{self, ConfigV2, Sandbox, WorkloadV2},
