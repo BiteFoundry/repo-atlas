@@ -1,7 +1,7 @@
 //! One candidate's context pack: what the agent needs to know about the function, as Markdown.
 
 use crate::triage::{
-    Candidate, brief_markdown, cpu_share, file_map_mark, metric, resolve_candidate,
+    Candidate, brief_markdown, cpu_share, external_via, file_map_mark, metric, resolve_candidate,
     resolve_macro_type_def, unattributed_cpu_pct,
 };
 use crate::{cpp, macro_plan};
@@ -225,11 +225,13 @@ fn annotation(channel: &Channel<'_>, f: &Function) -> String {
     String::new()
 }
 
-/// The share of the external leaves a function calls, when it is worth a mention.
+/// The share of the external leaves a function calls, when it is worth a mention, and the leaves
+/// that the profile names for it.
 fn external(p: &atlas_engine::ProfileMetric) -> String {
+    let via = external_via(p);
     p.external_self_pct
         .filter(|&ext| ext >= 1.0)
-        .map_or(String::new(), |ext| format!(", external {ext:.1}%"))
+        .map_or(String::new(), |ext| format!(", external {ext:.1}%{via}"))
 }
 
 fn block_average(m: &atlas_engine::MemoryMetric) -> String {
@@ -989,6 +991,40 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want} missing in {text}");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn packs_name_the_external_leaves_that_a_profile_has() {
+        let root = temp("external-leaves");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "fn a() {}\nfn b() {}").unwrap();
+        let a = atlas(
+            &[("a", 1, "fn a() {}"), ("b", 2, "fn b() {}")],
+            &[("a", "b", 0)],
+            &[],
+            &[],
+        );
+        let s = MetricsSidecar::from_json(
+            r#"{"schema":"repo-atlas-metrics/1","profile":{
+            "a":{"selfPct":1,"externalSelfPct":20,"externalCallees":[
+                {"symbol":"memcpy","pct":12.34},{"symbol":"malloc","pct":5}]},
+            "b":{"selfPct":3,"externalSelfPct":0.5,"externalCallees":[
+                {"symbol":"free","pct":0.5}]}}}"#,
+        )
+        .unwrap();
+        let mut cluster = candidate("macro:chain:a");
+        cluster.members = vec!["a".into(), "b".into()];
+        let render = |c: &Candidate| {
+            let pack = pack_with_diff(&a, &root, c, Some(&s), None, "").unwrap();
+            pack.unwrap().text
+        };
+        let via = ", external 20.0% (via `memcpy` 12.3%, `malloc` 5.0%)\n";
+        let text = render(&candidate("a"));
+        assert!(text.contains(&format!("- profile: self 1%{via}")), "{text}");
+        // an external share under 1% is not mentioned, and neither are its leaves
+        let text = render(&cluster);
+        assert!(text.contains(via) && !text.contains("`free`"), "{text}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
