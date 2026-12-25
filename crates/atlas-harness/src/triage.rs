@@ -740,7 +740,11 @@ pub fn rsi_candidates_scoped_with_memory_with_coverage(
             && filter.function(f)
             && (target == Some(&f.id)
                 || (!skip_ids.contains(&f.id)
-                    && !exhausted.contains(&(f.id.clone(), f.hash.clone()))))
+                    // The log names the parent's function and hash.
+                    && !parent.map_or_else(
+                        || exhausted.contains(&(f.id.clone(), f.hash.clone())),
+                        |p| p.parent_fn_key(&f.id).is_some_and(|k| exhausted.contains(&k)),
+                    )))
     };
     let index = compute_static_metrics(atlas, &view);
     let with_macros = target.is_none() && (scope == Scope::Macro || scope == Scope::Hybrid);
@@ -765,7 +769,13 @@ pub fn rsi_candidates_scoped_with_memory_with_coverage(
                 parent.is_none_or(|p| p.candidate_id(&c.id, &c.members).is_some())
                     && resolve_candidate(atlas, c).is_some_and(|r| {
                         filter.candidate(&r)
-                            && !exhausted.contains(&(r.id, r.fn_hash))
+                            && !parent.map_or_else(
+                                || exhausted.contains(&(r.id, r.fn_hash)),
+                                |p| {
+                                    (p.parent_candidate_key(c))
+                                        .is_some_and(|k| exhausted.contains(&k))
+                                },
+                            )
                             && !skip_ids.contains(&c.id)
                     })
             });
@@ -1552,6 +1562,53 @@ mod tests {
             pick(&exhausted, &HashSet::from(["macro:chain:b".into()])).id,
             "macro:chain:c"
         );
+    }
+
+    /// The log of a run that only takes its candidates from an atlas names the functions of the
+    /// parent, each by the id and hash it has there.
+    #[test]
+    fn a_parent_map_finds_an_exhausted_candidate_by_the_key_of_the_parent() {
+        let (triage, s) = paired();
+        let mut parent = triage.clone();
+        for f in &mut parent.base.functions {
+            f.id = format!("core::{}", f.id);
+            f.hash = format!("parent-{}", f.hash);
+        }
+        let map = ParentMap::new(&triage, &parent);
+        let q = crate::fixture::run_args(&["--limit", "1"]).queue;
+        let pick = |scope, exhausted: &HashSet<(String, String)>| {
+            rsi_candidates_scoped_with_memory(
+                &triage,
+                &q,
+                Objective::Runtime,
+                Some(&s),
+                &[],
+                exhausted,
+                &HashSet::new(),
+                None,
+                scope,
+                Path::new("."),
+                &Default::default(),
+                None,
+                Some(&map),
+            )
+            .unwrap()
+            .remove(0)
+        };
+        for (scope, micro) in [(Scope::Micro, true), (Scope::Macro, false)] {
+            let winner = pick(scope, &HashSet::new());
+            assert_eq!(winner.members.is_empty(), micro);
+            // as a round logs it: the candidate of the parent, resolved in the parent's base
+            let logged = resolve_candidate(&parent, &map.candidate(winner.clone()).unwrap());
+            let logged = logged.map(|r| (r.id, r.fn_hash)).unwrap();
+            let own = resolve_candidate(&triage, &winner).unwrap();
+            let own = (own.id, own.fn_hash);
+            assert!(logged.0 != own.0 && logged.1 != own.1, "{logged:?} {own:?}");
+            assert_eq!(pick(scope, &HashSet::from([own])).id, winner.id);
+            let next = pick(scope, &HashSet::from([logged]));
+            assert_ne!(next.id, winner.id);
+            assert_eq!(next.members.is_empty(), micro);
+        }
     }
 
     #[test]

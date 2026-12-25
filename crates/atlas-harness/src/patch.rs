@@ -8,6 +8,8 @@ use std::path::Path;
 pub type Tree = BTreeMap<String, Vec<u8>>;
 type Line<'a> = &'a [u8];
 const NO_NL: &[u8] = b"\\ No newline at end of file\n";
+/// How many characters of a patch a learning row and a prompt keep.
+const EDIT_CHARS: usize = 400;
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchStats {
@@ -207,6 +209,78 @@ fn span(raw: &str) -> Result<(usize, usize)> {
     Ok((offset, count))
 }
 
+/// The two line counts of `@@ -a[,b] +c[,d] @@`.
+fn hunk(line: &str) -> Option<(usize, usize)> {
+    let spans = line.strip_prefix("@@ -")?.split_once(" @@")?.0;
+    let (old, new) = spans.split_once(" +")?;
+    Some((span(old).ok()?.1, span(new).ok()?.1))
+}
+
+/// What a patch adds, in at most `EDIT_CHARS` characters: each changed file as `path (+a -d)`, then
+/// its added lines. Reads our own patches and those of `git diff`, whatever the encoding of the
+/// sources. The line counts of a hunk tell its lines from the headers of the next file.
+pub fn digest(patch: &[u8]) -> String {
+    // path, added, deleted, the added lines
+    let mut files: Vec<(String, usize, usize, String)> = Vec::new();
+    let (mut old_rem, mut new_rem) = (0, 0);
+    let mut old = None;
+    // A path that `header` refuses, as git quotes one, is shown as it is written.
+    let path = |raw: &[u8], tag: &[u8], prefix: &str| {
+        let written = || {
+            String::from_utf8_lossy(&raw[tag.len()..])
+                .trim_end()
+                .to_owned()
+        };
+        header(raw, tag, prefix).unwrap_or_else(|_| Some(written()))
+    };
+    for raw in patch.split(|&b| b == b'\n') {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let line = String::from_utf8_lossy(raw);
+        if old_rem == 0 && new_rem == 0 {
+            if raw.starts_with(b"--- ") {
+                old = path(raw, b"--- ", "a/");
+            } else if raw.starts_with(b"+++ ") {
+                let name = path(raw, b"+++ ", "b/").or(old.take());
+                files.push((name.unwrap_or_default(), 0, 0, String::new()));
+            } else if !files.is_empty() {
+                (old_rem, new_rem) = hunk(&line).unwrap_or_default();
+            }
+            continue;
+        }
+        let (_, added, deleted, body) = files.last_mut().expect("a hunk follows its file");
+        match raw.first() {
+            Some(b'+') => {
+                new_rem = new_rem.saturating_sub(1);
+                *added += 1;
+                let text = line[1..].trim();
+                if !text.is_empty() {
+                    body.push_str("\n  + ");
+                    body.push_str(text);
+                }
+            }
+            Some(b'-') => {
+                old_rem = old_rem.saturating_sub(1);
+                *deleted += 1;
+            }
+            Some(b' ') => {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+            }
+            // `\ No newline at end of file`
+            _ => {}
+        }
+    }
+    let changed = files.iter().filter(|f| f.1 + f.2 > 0);
+    let out: Vec<_> = changed
+        .map(|(path, added, deleted, body)| format!("{path} (+{added} -{deleted}){body}"))
+        .collect();
+    let out = out.join("\n");
+    if out.chars().count() <= EDIT_CHARS {
+        return out;
+    }
+    out.chars().take(EDIT_CHARS - 1).chain(['…']).collect()
+}
+
 pub fn apply_patch(base: &Tree, patch: &[u8]) -> Result<Tree> {
     let mut result = base.clone();
     let mut input = lines(patch).into_iter().peekable();
@@ -365,6 +439,80 @@ mod tests {
         drop(lock);
         fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn a_digest_reads_git_and_our_own_patches_and_keeps_hunk_lines_out_of_the_headers() -> Result<()>
+    {
+        // As `git diff --cached -U0` writes it: a preamble, a binary file, a rename, a new file.
+        let git = b"diff --git a/src/a.cc b/src/a.cc\n\
+index 1111111..2222222 100644\n\
+--- a/src/a.cc\n\
++++ b/src/a.cc\n\
+@@ -3 +3,2 @@ int f() {\n\
+-  return slow();\r\n\
++  static int cache = slow();\r\n\
++\t\n\
+@@ -9,2 +10 @@\n\
+--- a/not/a/header\n\
+-gone\n\
++++ b/not/a/header\n\
+\\ No newline at end of file\n\
+diff --git a/img.png b/img.png\n\
+index 3333333..4444444 100644\n\
+Binary files a/img.png and b/img.png differ\n\
+diff --git a/old.h b/new.h\n\
+similarity index 100%\n\
+rename from old.h\n\
+rename to new.h\n\
+diff --git a/mode.sh b/mode.sh\n\
+old mode 100644\n\
+new mode 100755\n\
+diff --git \"a/dir/a b.cc\" \"b/dir/a b.cc\"\n\
+new file mode 100644\n\
+index 0000000..5555555\n\
+--- /dev/null\n\
++++ \"b/dir/a b.cc\"\n\
+@@ -0,0 +1 @@\n\
++caf\xe9();\n\
+diff --git a/gone.cc b/gone.cc\n\
+deleted file mode 100644\n\
+index 6666666..0000000\n\
+--- a/gone.cc\n\
++++ /dev/null\n\
+@@ -1 +0,0 @@\n\
+-bye\n";
+        assert_eq!(
+            digest(git),
+            "src/a.cc (+3 -3)\n  + static int cache = slow();\n  + ++ b/not/a/header\n\
+             dir/a b.cc (+1 -0)\n  + caf\u{fffd}();\n\
+             gone.cc (+0 -1)"
+        );
+        // Our own patch has context lines and no preamble.
+        let (own, _) = diff_file("a b.cc", b"ctx\nbefore\n", b"ctx\nafter")?;
+        assert_eq!(digest(&own), "a b.cc (+1 -1)\n  + after");
+        // A path that `header` refuses stays as written: git's quoting, another prefix.
+        let quoted = b"--- \"a/\\355.cc\"\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n";
+        assert_eq!(digest(quoted), "\"a/\\355.cc\" (+0 -1)");
+        let prefixed = b"--- c/y.cc\n+++ i/y.cc\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(digest(prefixed), "i/y.cc (+1 -1)\n  + b");
+        let unchanged = b"diff --git a/x b/x\nold mode 100644\nnew mode 100755\n";
+        for nothing in [&b""[..], unchanged] {
+            assert_eq!(digest(nothing), "");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_digest_ends_at_400_characters() {
+        // "f (+65 -0)", then six characters for each added line
+        let of = |n: usize| digest(&diff_file("f", b"", "한\n".repeat(n).as_bytes()).unwrap().0);
+        let fits = of(65);
+        assert_eq!(fits.chars().count(), EDIT_CHARS);
+        assert!(fits.ends_with("\n  + 한"));
+        let cut = of(66);
+        assert_eq!(cut.chars().count(), EDIT_CHARS);
+        assert!(cut.starts_with("f (+66 -0)\n  + 한\n") && cut.ends_with("\n  + 한\n  + …"));
     }
 
     #[test]

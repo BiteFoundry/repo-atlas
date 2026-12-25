@@ -10,6 +10,8 @@ use std::fmt::Write as _;
 pub const HOLDOUT_FAILED: &str = "holdout_failed";
 pub const HOLDOUT_REGRESSION: &str = "holdout_regression";
 pub const MEASUREMENT_FAILED: &str = "measurement_failed";
+/// Said above a list that shows the edit of an attempt.
+pub(crate) const EDIT_NOTE: &str = "Each edit below was tried and got the result on its line; do not repeat a rejected one unchanged.";
 
 /// The fields of a row that an agent may learn from. `workloads` and `reason` are projected.
 const LEARNING_KEYS: [&str; 24] = [
@@ -57,6 +59,19 @@ pub fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
+/// The arm in the name of a log row's slot, `slot-<arm>-<time>`.
+pub(crate) fn slot_arm(row: &Value) -> Option<usize> {
+    let name = row["slot"].as_str()?.strip_prefix("slot-")?;
+    name.split('-').next()?.parse().ok()
+}
+
+/// Whether a reason, as logged or as projected, says that a holdout refused the change.
+pub(crate) fn is_holdout_reason(reason: &str) -> bool {
+    reason == HOLDOUT_FAILED
+        || reason == HOLDOUT_REGRESSION
+        || reason.starts_with(measure::HOLDOUT_FAILED)
+}
+
 fn is_train(roles: &BTreeMap<String, String>, name: &str) -> bool {
     roles.get(name).is_some_and(|role| role == "train")
 }
@@ -88,9 +103,13 @@ pub(crate) fn learning_reason(
     }
     // A v2 row has its identity before measuring starts and its workloads after all passed.
     let measuring = !row["identity"].is_null() && row["workloads"].is_null();
+    // What a workload says against the change: it got slower or larger, or its output is wrong.
     let regressed = |name: &String| {
         let detail = reason.strip_prefix(name.as_str());
-        detail.is_some_and(|d| d.starts_with(": ") && d.contains(" regressed by "))
+        detail.is_some_and(|d| {
+            d.starts_with(": ") && d.contains(" regressed by ")
+                || d.starts_with(": expected ") && d.contains(" first difference at byte offset ")
+        })
     };
     let verdict = reason.starts_with("no ") && reason.contains(" win at p < ")
         || roles.keys().any(|n| is_train(roles, n) && regressed(n));
@@ -125,9 +144,15 @@ pub fn project_v2_rows_for_learning(
                 all.iter().filter(train).cloned().collect(),
             );
         }
+        let mut holdout = false;
         if let Some(reason) = row["reason"].as_str() {
             let reason = learning_reason(row, reason, workload_roles);
+            holdout = is_holdout_reason(&reason);
             out.insert("reason".into(), json!(reason));
+        }
+        // The edit that a holdout refused tells about the holdout. Any other is the agent's own.
+        if let Some(edit) = row.get("edit").filter(|_| !holdout) {
+            out.insert("edit".into(), edit.clone());
         }
         Value::Object(out)
     };
@@ -184,8 +209,20 @@ fn failed_attempts(
         if !train.is_empty() {
             writeln!(out, "  train measurements: {}", train.join("; ")).unwrap();
         }
+        if let Some(edit) = row["edit"].as_str().filter(|e| !e.is_empty()) {
+            writeln!(out, "  edit: {}", edit.replace('\n', "\n    ")).unwrap();
+        }
     }
     out
+}
+
+/// `EDIT_NOTE` as one more sentence, when a list of `failed_attempts` shows an edit.
+fn edit_note(list: &str) -> String {
+    if list.contains("\n  edit: ") {
+        format!(" {EDIT_NOTE}")
+    } else {
+        String::new()
+    }
 }
 
 /// The section of a v2 prompt about the failed attempts on a candidate. Unlike a v1 worktree, a
@@ -202,7 +239,8 @@ pub fn v2_retry_feedback(
         return out;
     }
     format!(
-        "\n\n## Failed attempts on this candidate\n\nYou start clean from the parent snapshot: the edits of these attempts are not in the folder. Newest first:\n\n{out}"
+        "\n\n## Failed attempts on this candidate\n\nYou start clean from the parent snapshot: the edits of these attempts are not in the folder.{} Newest first:\n\n{out}",
+        edit_note(&out)
     )
 }
 
@@ -256,7 +294,10 @@ fn earlier_attempts(
     if earlier.is_empty() {
         return earlier;
     }
-    format!("\nEarlier attempts, newest first:\n\n{earlier}")
+    format!(
+        "\nEarlier attempts, newest first:{}\n\n{earlier}",
+        edit_note(&earlier)
+    )
 }
 
 /// How much of a failed stage's error a prompt shows.
@@ -308,10 +349,22 @@ pub fn exhausted(rows: &[Value], run: &str, max_attempts: u32) -> HashSet<(Strin
     let mut blocked = HashSet::new();
     let mut groups = HashMap::new();
     for row in rows.iter().filter(|r| r["run"] == run) {
-        let (Some(id), Some(hash)) = (
-            row["candidate"].as_str(),
-            row["fnHash"].as_str().filter(|s| !s.is_empty()),
-        ) else {
+        let Some(hash) = row["fnHash"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(id) = row["candidate"].as_str() else {
+            // A v2 row. One that applied a passed change again says nothing about the candidate.
+            if let Some(id) = row["candidate"]["id"]
+                .as_str()
+                .filter(|_| row["stack"] != true)
+            {
+                let failed = row["outcome"] == "reject"
+                    && row["attempt"].as_u64() >= Some(max_attempts.into());
+                groups
+                    .entry((row["round"].as_u64(), id, hash))
+                    .or_insert_with(HashMap::new)
+                    .insert(slot_arm(row).unwrap_or(0) as u64, failed);
+            }
             continue;
         };
         let failed = terminal_failure(row, max_attempts);
@@ -384,6 +437,7 @@ pub fn prompt_section_for_cluster(
     files: &[&str],
 ) -> String {
     let mut lines = Vec::new();
+    let mut edits = Vec::new();
     let mut failures = HashMap::new();
     // Newest first so the pack's byte limit drops older experiments first.
     for row in rows.iter().rev().filter(|r| r["run"] == run) {
@@ -396,6 +450,7 @@ pub fn prompt_section_for_cluster(
                 .filter_map(Value::as_str)
                 .any(|s| values.contains(&s))
         };
+        let mut edit = "";
         let detail = match row["outcome"].as_str() {
             Some("fail")
                 if ids.contains(&id)
@@ -408,8 +463,12 @@ pub fn prompt_section_for_cluster(
                     .and_then(|s| s.lines().next())
                     .unwrap_or_default();
                 let stage = &row["stage"];
+                let raw = row["reason"].as_str().unwrap_or_default();
+                edit = (row["edit"].as_str())
+                    .filter(|_| !is_holdout_reason(raw))
+                    .unwrap_or_default();
                 let (_, count) = failures
-                    .entry((id, stage, reason))
+                    .entry((id, stage, reason, edit))
                     .or_insert((lines.len(), 0));
                 *count += 1;
                 if *count > 1 {
@@ -437,6 +496,7 @@ pub fn prompt_section_for_cluster(
             }
         }
         lines.push(out);
+        edits.push(edit);
     }
     if lines.is_empty() {
         return String::new();
@@ -444,6 +504,11 @@ pub fn prompt_section_for_cluster(
     for (index, count) in failures.into_values() {
         if count >= 2 {
             write!(lines[index], " (×{count})").unwrap();
+        }
+    }
+    for (line, edit) in lines.iter_mut().zip(edits) {
+        if !edit.is_empty() {
+            write!(line, "\n  edit: {}", edit.replace('\n', "\n    ")).unwrap();
         }
     }
     format!(
@@ -537,6 +602,146 @@ mod tests {
         );
         assert_eq!(v2_retry_feedback(&rows, &roles(), "r", "other"), "");
         assert_eq!(v2_retry_feedback(&rows, &roles(), "s", "c"), "");
+    }
+
+    #[test]
+    fn an_edit_is_shown_unless_a_holdout_refused_it() {
+        // the code may have the name of a holdout as a word: it is the agent's own
+        let edit = "src/hidden.cc (+2 -1)\n  + int hidden = demo();\n  + return hidden;";
+        let row = |attempt: u32, reason: &str| {
+            json!({"run":"r","round":1,"attempt":attempt,"candidate":{"id":"c"},
+                "identity":{"candidateId":"x"},"outcome":"reject","reason":reason,"edit":edit})
+        };
+        let slower = "demo: wall regressed by 9%, limit 2%";
+        let wrong = "demo: expected 2 bytes, got 2 bytes, first difference at byte offset 1";
+        let other = "hidden: expected 2 bytes, got 2 bytes, first difference at byte offset 1";
+        let regressed = "holdout check failed: hidden: wall regressed by 77.25%, limit 2%";
+        for (reason, want, kept) in [
+            (slower, slower, true),
+            // a training oracle's verdict is no measurement error
+            (wrong, wrong, true),
+            ("custom oracle failed", MEASUREMENT_FAILED, true),
+            (other, HOLDOUT_FAILED, false),
+            (regressed, HOLDOUT_REGRESSION, false),
+            ("holdout check failed", HOLDOUT_FAILED, false),
+            (HOLDOUT_FAILED, HOLDOUT_FAILED, false),
+            (HOLDOUT_REGRESSION, HOLDOUT_REGRESSION, false),
+        ] {
+            let rows = project_v2_rows_for_learning(&[row(1, reason)], &roles());
+            assert_eq!(rows[0]["reason"], want);
+            assert_eq!(
+                rows[0].get("edit"),
+                kept.then_some(&json!(edit)),
+                "{reason}"
+            );
+            assert_eq!(project_v2_rows_for_learning(&rows, &roles()), rows);
+        }
+        assert_eq!(learning_reason(&row(1, wrong), wrong, &roles()), wrong);
+        let mut commit = row(1, "");
+        commit["outcome"] = json!("commit");
+        commit.as_object_mut().unwrap().remove("reason");
+        let rows = project_v2_rows_for_learning(&[commit], &roles());
+        assert_eq!(rows[0]["edit"], edit);
+
+        let shown =
+            "  edit: src/hidden.cc (+2 -1)\n      + int hidden = demo();\n      + return hidden;\n";
+        let log = [row(1, regressed), row(2, slower), row(3, other)];
+        assert_eq!(
+            v2_retry_feedback(&log, &roles(), "r", "c"),
+            format!(
+                "\n\n## Failed attempts on this candidate\n\nYou start clean from the parent snapshot: the edits of these attempts are not in the folder. {EDIT_NOTE} Newest first:\n\n\
+                 - round 1 attempt 3: holdout_failed\n\
+                 - round 1 attempt 2: {slower}\n{shown}\
+                 - round 1 attempt 1: holdout_regression\n"
+            )
+        );
+        // no edit to show: the section of v0.11.0
+        assert_eq!(
+            v2_retry_feedback(&[row(1, regressed), row(3, other)], &roles(), "r", "c"),
+            "\n\n## Failed attempts on this candidate\n\nYou start clean from the parent snapshot: the edits of these attempts are not in the folder. Newest first:\n\n\
+             - round 1 attempt 3: holdout_failed\n\
+             - round 1 attempt 1: holdout_regression\n"
+        );
+        let carry = CarryOver {
+            parent_id: "p".into(),
+            round: 1,
+            candidate_id: "c".into(),
+            arm_index: 0,
+            attempt: 3,
+            frozen_src: "src".into(),
+            diff_stat: String::new(),
+            kind: CarryOverKind::Bench(vec![]),
+        };
+        let kept = v2_cumulative_retry_feedback(&carry, &log, &roles(), "r", "c");
+        let earlier = format!(
+            "\nEarlier attempts, newest first: {EDIT_NOTE}\n\n- round 1 attempt 2: {slower}\n{shown}- round 1 attempt 1: holdout_regression\n"
+        );
+        assert!(kept.ends_with(&earlier), "{kept}");
+    }
+
+    #[test]
+    fn a_v1_failure_shows_its_edit_and_two_edits_are_two_failures() {
+        let log = rows(
+            r#"{"run":"r","round":1,"candidate":"x","outcome":"fail","stage":2,"reason":"slow","edit":"a.cc (+1 -0)\n  + one();"}
+            {"run":"r","round":1,"candidate":"x","outcome":"fail","stage":2,"reason":"slow","edit":"a.cc (+1 -0)\n  + two();"}
+            {"run":"r","round":2,"candidate":"x","outcome":"fail","stage":2,"reason":"slow","edit":"a.cc (+1 -0)\n  + two();"}
+            {"run":"r","round":2,"candidate":"y","outcome":"commit","diffStat":"1 file","edit":"b.cc (+1 -0)\n  + won();"}
+            {"run":"r","round":2,"candidate":"x","outcome":"fail","stage":2,"reason":"holdout_failed","edit":"a.cc (+1 -0)\n  + secret();"}
+            {"run":"r","round":2,"candidate":"x","outcome":"fail","stage":2,"reason":"holdout check failed","edit":"a.cc (+1 -0)\n  + secret();"}"#,
+        );
+        assert_eq!(
+            prompt_section(&log, "r", "x", ""),
+            "## Previous experiments in this run\n\n\
+             - round 2 x: failed stage 2: holdout check failed\n\
+             - round 2 x: failed stage 2: holdout_failed\n\
+             - round 2 y: committed 1 file\n\
+             - round 2 x: failed stage 2: slow (×2)\n  edit: a.cc (+1 -0)\n      + two();\n\
+             - round 1 x: failed stage 2: slow\n  edit: a.cc (+1 -0)\n      + one();\n"
+        );
+    }
+
+    #[test]
+    fn a_v2_candidate_is_exhausted_when_the_last_attempt_of_every_arm_was_rejected() {
+        assert_eq!(slot_arm(&json!({"slot":"slot-3-17"})), Some(3));
+        for other in [
+            json!({}),
+            json!({"slot":"wt-3"}),
+            json!({"slot":"slot-x-1"}),
+        ] {
+            assert_eq!(slot_arm(&other), None);
+        }
+        let row = |slot: &str, attempt: u32, outcome: &str| {
+            json!({"run":"r","round":1,"attempt":attempt,"candidate":{"id":"c"},"fnHash":"h",
+                "slot":slot,"outcome":outcome})
+        };
+        let blocked = HashSet::from([("c".to_string(), "h".to_string())]);
+        let mut log = vec![row("slot-0-1", 1, "reject")];
+        assert!(exhausted(&log, "r", 2).is_empty());
+        assert_eq!(exhausted(&log, "r", 1), blocked);
+        log.push(row("slot-0-2", 2, "reject"));
+        assert_eq!(exhausted(&log, "r", 2), blocked);
+        assert!(exhausted(&log, "other", 2).is_empty());
+        // the function has changed since: another hash is another candidate
+        assert!(!exhausted(&log, "r", 2).contains(&("c".into(), "new".into())));
+        // a tournament ends when each of its arms has
+        log.push(row("slot-1-3", 1, "reject"));
+        assert!(exhausted(&log, "r", 2).is_empty());
+        log.push(row("slot-1-4", 2, "reject"));
+        assert_eq!(exhausted(&log, "r", 2), blocked);
+        for outcome in ["commit", "pass"] {
+            let mut won = log.clone();
+            won.push(row("slot-1-5", 2, outcome));
+            assert!(exhausted(&won, "r", 2).is_empty(), "{outcome}");
+        }
+        // a change that passed and could not be applied again has not failed
+        let mut again = row("slot-0-2", 2, "reject");
+        again["stack"] = json!(true);
+        assert!(exhausted(std::slice::from_ref(&again), "r", 2).is_empty());
+        assert!(exhausted(&[row("slot-0-1", 2, "pass"), again], "r", 2).is_empty());
+        // a row from before v0.12.0 has no hash
+        let mut old = row("slot-0-1", 2, "reject");
+        old.as_object_mut().unwrap().remove("fnHash");
+        assert!(exhausted(&[old], "r", 2).is_empty());
     }
 
     #[test]

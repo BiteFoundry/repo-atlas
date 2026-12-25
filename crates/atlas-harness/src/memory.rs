@@ -66,11 +66,17 @@ impl MemoryView {
         // newest first
         for e in snapshot.entries.iter().rev() {
             let hint = view.by_candidate.entry(e.candidate_id.clone()).or_default();
+            // The edit is code of the agent's, where a holdout's name is only a word.
+            let text = if e.edit.is_empty() {
+                e.lesson.clone()
+            } else {
+                format!("{}\n  edit: {}", e.lesson, e.edit.replace('\n', "\n  "))
+            };
             if hint.lessons.len() < MAX_LESSONS
-                && !hint.lessons.contains(&e.lesson)
+                && !hint.lessons.contains(&text)
                 && !holdouts().any(|(name, _)| ledger::mentions(&e.lesson, name))
             {
-                hint.lessons.push(e.lesson.clone());
+                hint.lessons.push(text);
             }
         }
         view
@@ -102,6 +108,9 @@ pub struct MemoryEntry {
     /// The change passed its gates, whether or not another arm was promoted.
     pub success: bool,
     pub lesson: String,
+    /// `patch::digest` of what the arm changed. Empty for an older entry and a holdout's refusal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub edit: String,
 }
 
 impl MemoryEntry {
@@ -147,6 +156,7 @@ impl MemoryEntry {
             reapply: row["stack"] == true,
             success,
             lesson: lesson.chars().take(MAX_LESSON_CHARS).collect(),
+            edit: row["edit"].as_str().unwrap_or_default().into(),
         })
     }
 
@@ -437,6 +447,15 @@ mod tests {
             reapply: false,
             success,
             lesson: format!("{run} {round} {arm}"),
+            edit: String::new(),
+        }
+    }
+
+    fn entry_of(round: u64, lesson: &str, edit: &str) -> MemoryEntry {
+        MemoryEntry {
+            lesson: lesson.into(),
+            edit: edit.into(),
+            ..entry("r", round, "a", false)
         }
     }
 
@@ -593,6 +612,53 @@ mod tests {
         let v = view(ON, &[old, entry("r", 2, "a", false)]);
         assert_eq!(v.hint_for("c").unwrap().lessons, ["r 2 a"]);
         assert!(v.is_demoted("c"));
+    }
+
+    #[test]
+    fn an_entry_has_the_edit_of_a_training_result_and_a_lesson_shows_it() {
+        // the code may have the name of a holdout as a word
+        let edit = "src/hidden.cc (+1 -0)\n  + int hidden = 1;";
+        let row = |reason: &str| {
+            json!({"run":"r","round":1,"attempt":1,"candidate":{"id":"c"},"slot":"slot-0-9",
+                "identity":{},"outcome":"reject","reason":reason,"edit":edit,
+                "workloads":[{"name":"demo","speedupPct":1.0}]})
+        };
+        let train = MemoryEntry::from_row(&row("no Runtime win at p < 0.05"), &roles()).unwrap();
+        assert_eq!(train.edit, edit);
+        let raw = "holdout check failed: hidden: wall regressed by 77.25%, limit 2%";
+        let held = MemoryEntry::from_row(&row(raw), &roles()).unwrap();
+        assert_eq!(held.edit, "");
+        let text = serde_json::to_string(&held).unwrap();
+        assert!(!text.contains("edit") && !text.contains("hidden"), "{text}");
+
+        // a memory from before v0.12.0 is read and written as it was
+        let old = r#"{"run":"r","round":1,"candidateId":"c","attempt":1,"armId":"a","reapply":false,"success":false,"lesson":"fail: slow"}"#;
+        let e: MemoryEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(e, entry_of(1, "fail: slow", ""));
+        assert_eq!(serde_json::to_string(&e).unwrap(), old);
+        let new = serde_json::to_string(&train).unwrap();
+        assert_eq!(serde_json::from_str::<MemoryEntry>(&new).unwrap(), train);
+
+        // One lesson for each edit. Only the lesson tells of a workload that is a holdout now.
+        let one = "a.cc (+1 -0)\n  + one();";
+        let v = view(
+            ON,
+            &[
+                entry_of(1, "fail: slow", one),
+                entry_of(2, "fail: slow", one),
+                entry_of(3, "fail: slow", edit),
+                entry_of(4, "fail: slow, hidden speedup -1.00%", one),
+                entry_of(5, "fail: slow", ""),
+            ],
+        );
+        assert_eq!(
+            v.hint_for("c").unwrap().lessons,
+            [
+                "fail: slow",
+                "fail: slow\n  edit: src/hidden.cc (+1 -0)\n    + int hidden = 1;",
+                "fail: slow\n  edit: a.cc (+1 -0)\n    + one();",
+            ]
+        );
     }
 
     #[test]
