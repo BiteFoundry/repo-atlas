@@ -2,6 +2,40 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.10.0 (2026-12-25)
+
+대형 C/C++ 저장소에서 `atlas-harness` v2의 실행 시간·피크 RAM 병목(스트리밍 트리 복사/해시/동결·조건부 불변 하드링크, `Stage::Build` 공유 컴파일 캐시 `execution.compiler_cache_dir`, `BuildGate` + `mpsc` 완료순 파이프라이닝, 라운드 내 `Arc<Atlas>` 공유 및 비-bwrap 직접 경로)과 RSI 유효 벤치 도달률·최적화 수율 병목(벤치마크 사전 필터 `execution.fast_test`, 빌드·테스트 오류 `CarryOver` 확장 `rsi.carry_over_on_error`, 승격 직후 조기 재프로파일 `rsi.reprofile_on_promote`, `ingest-profile` 외부 리프 Top-3 심볼 `externalCallees` 추출 및 브리프·컨텍스트 노출)을 동시에 해소한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1`, `ABIN` v1 **유지**
+- **신규 선택 사이드카 필드 (`deny_unknown_fields` 유지, 비어 있을 때 직렬화 생략)**:
+  - `repo-atlas-metrics/1`: `ProfileMetric.externalCallees` (`[{symbol, pct}]`, 최대 3건, `folded`/`perf-script` 입력) 추가
+  - `v0.10.0`은 구버전 사이드카를 모두 읽고, `externalCallees`가 비어 있는 파일은 `v0.9.x`도 읽을 수 있다. `externalCallees`가 채워진 사이드카는 `deny_unknown_fields` 때문에 `v0.10.0+` 리더가 필요하다.
+- **v2 설정 하위 호환성 & 지문 분리**:
+  - 신규 선택 필드 5개(`execution.compiler_cache_dir`, `execution.fast_test`, `rsi.build_concurrency`, `rsi.carry_over_on_error = false`, `rsi.reprofile_on_promote = false`)는 기본값에서 직렬화 생략(`skip_serializing_if`)되어 미설정 시 `s0_config_sha256`, `agent_config_sha256`, `RunFingerprint`, `attempt_stage` 순서가 `v0.9.0`과 바이트 단위로 동일하다.
+  - `execution.fast_test`와 `rsi.{build_concurrency, carry_over_on_error, reprofile_on_promote}`는 에이전트 지문 범위에 분리되어 `--baseline-only` 완료 후 `--resume`에서 S0 재실행 없이 활성화할 수 있다(`execution.compiler_cache_dir`는 S0 지문에 포함).
+  - `sandbox = "custom"`에서 `--agent claude|codex`(MCP 서버) 사용 시 비-bwrap 에이전트가 `<run_dir>/private/control-bin`과 `<run_dir>/private/snapshots/*/base.json`을 복사 없이 직접 참조하므로 해당 경로의 읽기 전용 접근을 허용해야 한다.
+- **파싱 캐시 (`EXTRACT_VERSION = 1`, `repo-atlas-cpp-cache/28` / `AC28` 유지)**: `v0.9.0`에서 생성한 `.r28` TU/PCH 캐시를 100% 재사용한다.
+- **묶은 형식(`packed`)**: 판 **4 유지**(`atlas-engine` `ExternalCallee` 및 `v0.10.0` 버전 동기화에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.10.0`**으로 동기화
+
+### 주요 변경 사항
+
+- **스트리밍 트리 복사·해시·동결 & 변경 파일 전용 패치 (`crates/atlas-harness/src/{workspace.rs, workspace/tree.rs, workspace/stage_run.rs, workspace/exec.rs, patch.rs}`)**:
+  - `workspace.rs`를 `workspace/{tree.rs, exec.rs, round.rs}`로 분리하고 `scan_shape`·64 KiB 스트리밍 `digest`/`tree_hash`/`hash_shape_and_files`·`seal_tree`·`seal_generated_tree`·`copy_tree_streaming`·`diff_dirs`·`patch::apply_patch_to_dir`를 도입해 대형 저장소 전체 메모리 적재를 제거
+  - `work/<slot>/src`와 Windows는 항상 커널 `fs::copy`로 부모 불변성을 보장하고, Unix `Sandbox::Bwrap`의 이미 밀봉된(`0o444 | exec`) 불변 파일에만 `chmod` 없는 조건부 `hard_link`(`fs::copy` 폴백)를 적용; `freeze`는 `(size, mtime)` 스킵 없이 64 KiB 이중 버퍼 스트리밍 비교·NUL 검사를 수행
+- **공유 컴파일 캐시(`execution.compiler_cache_dir`) & 벤치마크 사전 필터(`execution.fast_test`) (`crates/atlas-harness/src/{config.rs, workspace.rs, workspace/exec.rs, prepare.rs, cpp.rs, test_runner.rs}`)**:
+  - `execution.compiler_cache_dir`를 `Stage::Build`에만 쓰기 가능 마운트하고 `[execution.env]`에 없는 키에 한해 `CCACHE_DIR`, `CCACHE_BASEDIR = <slot work>`, `CCACHE_NOHASHDIR=1`을 주입해 후보 슬롯·라운드 간 `ccache` 재사용을 가속(`final_verify`는 `build_clean`으로 무캐시 검증, `preflight`/`plan --redact`/`prepare` 경로 정규화 연결)
+  - `execution.fast_test`로 빌드 직후·벤치마크 전 `{selected_tests_file}`/`{selected_tests_regex}` 또는 고정 스모크 명령을 실행해 깨진 후보를 조기 기각(선택 테스트 없음·24KB 초과 시 자동 스킵, `test_runner::run_detailed_with_output`으로 `exit-code` 출력 tail 보존)
+- **라운드 파이프라이닝·오류 `CarryOver`·조기 재프로파일 (`crates/atlas-harness/src/{workspace/round.rs, workspace/retry.rs, agent.rs, ledger.rs}`)**:
+  - 무의존 `BuildGate`(`rsi.build_concurrency` 상한 + `acquire_bench` 벤치마크 배타성)와 `mpsc` 완료순 파이프라이닝 도입(작업 순서 `pending_rejects` 버퍼·`Pass.arm_index` 타이브레이크·단일 스레드 `Clock::save`로 결정론 유지), 라운드 내 `Arc<Atlas>` 1회 공유 및 비-bwrap 에이전트 직접 경로 전달
+  - `rsi.carry_over_on_error = true`(`max_attempts >= 2`)로 빌드·`fast_test`·`tests` 오류 시 새 클린 슬롯(빈 `build`)에서 직전 `frozen-src` 편집과 오류 상세(최대 2,000바이트)를 이어받아 복구(`timeout`·`freeze` 위반·`reapply` 제외, `ledger::learning_reason`으로 holdout 노출 차단 및 `FAST_TEST_FAIL_PREFIX` 오분류 방지)
+  - `rsi.reprofile_on_promote = true`로 프로파일 설정 실행에서 그룹 승격 시 구 그룹을 건너뛰고 즉시 다음 라운드로 넘어가 새 바이너리로 재프로파일 + `ProfileDiff` 계산(크래시 후 `--resume` 호환, 프로파일 미설정 시 no-op)
+- **외부 리프 Top-3 소비처(`externalCallees`) 추출 & 브리프/컨텍스트 노출 (`crates/atlas-engine/src/{sidecar.rs, lib.rs}`, `crates/atlas-cli/src/ingest.rs`, `crates/atlas-harness/src/{triage.rs, context.rs}`)**:
+  - `ingest-profile`(`folded`/`perf-script`)에서 `Unmapped` 외부 리프 심볼을 정규화(템플릿 축약, 최대 120B UTF-8 안전 절단)해 다중 입력 평균 뒤 호출자별 Top-3 `externalCallees`를 기록(`Ambiguous` 비귀속, `c.pct <= externalSelfPct`)하고 `triage --brief`의 `evidence`와 에이전트 프롬프트에 `(via ...)`로 표시
+
 ## v0.9.0 (2026-12-25)
 
 대규모 C/C++ 색인·운영 진단 도구(`cache stats|verify|inspect`, `cdb audit --semantic --sample-by-config`, `build --progress-jsonl`, `atlas-harness status`, 외부 커버리지·`tests: 0` 5종 분해)와 RSI 진단·리포트 고도화(외부 리프 호출자 `externalSelfPct` 승격·DHAT churn 분리, v1/v2 누적 2단계 retry, `instructions` 프로브/폴백, A/B `min..max` 범위 및 v2 리포트 표)를 통합한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
