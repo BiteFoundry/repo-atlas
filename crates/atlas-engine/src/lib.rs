@@ -52,8 +52,9 @@ pub use refs::{
 pub use scene::{Item, LIMIT, Region, Scene, SceneEdge, SceneNode};
 pub use search::{SearchHit, SearchIndex, search, tokens};
 pub use sidecar::{
-    COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
-    METRICS_SCHEMA, MemoryMetric, MetricsIngestStats, MetricsSidecar, ProfileMetric,
+    COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, ExternalCallee,
+    HistoryFileMetric, METRICS_SCHEMA, MemoryMetric, MetricsIngestStats, MetricsSidecar,
+    ProfileMetric,
 };
 pub use smells::{SmellItem, SmellKind, SmellOptions, SmellSeverity, SmellsResult, smells};
 pub use statechart::{ChartReport, OffPath, chart_report};

@@ -4,7 +4,15 @@ use crate::measure::WorkloadBench;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// Preserved previous attempt state for a clean non-holdout Stage 2b benchmark miss.
+/// Why a rejected attempt's edits were carried over to the next attempt.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) enum CarryOverKind {
+    Bench(Vec<WorkloadBench>),
+    Error { stage: &'static str, detail: String },
+}
+
+/// Preserved previous attempt state for a clean non-holdout retry carry-over.
 #[derive(Debug, Clone)]
 pub(crate) struct CarryOver {
     pub parent_id: String,
@@ -14,7 +22,7 @@ pub(crate) struct CarryOver {
     pub attempt: u32,
     pub frozen_src: PathBuf,
     pub diff_stat: String,
-    pub workloads: Vec<WorkloadBench>,
+    pub kind: CarryOverKind,
 }
 
 /// The carry-overs of a run by (parent id, round, candidate id, arm index).
@@ -75,7 +83,7 @@ mod tests {
             attempt,
             frozen_src: PathBuf::new(),
             diff_stat: String::new(),
-            workloads: vec![],
+            kind: CarryOverKind::Bench(vec![]),
         }
     }
 

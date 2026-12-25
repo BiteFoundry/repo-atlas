@@ -329,6 +329,18 @@ pub fn run_detailed(
     invocation: &Invocation,
     report: &Path,
 ) -> Result<(Option<i32>, TestOutcome)> {
+    run_detailed_with_output(execution, ctx, invocation, report)
+        .map(|(code, outcome, _)| (code, outcome))
+}
+
+/// `run_detailed` plus the formatted stdout/stderr tail from the test runner process.
+#[allow(dead_code)]
+pub fn run_detailed_with_output(
+    execution: &Execution,
+    ctx: &sandbox::ProtectedContext,
+    invocation: &Invocation,
+    report: &Path,
+) -> Result<(Option<i32>, TestOutcome, String)> {
     let format = execution
         .test_format
         .ok_or_else(|| anyhow::anyhow!("missing execution.test_format"))?;
@@ -336,7 +348,8 @@ pub fn run_detailed(
         crate::measure::clear_output(report).map_err(anyhow::Error::msg)?;
     }
     let out = sandbox::run_with_context(execution, ctx, invocation)?;
-    Ok((out.exit_code, evaluate_output(&out, format, report)?))
+    let tail = sandbox::format_output_tail(&out);
+    Ok((out.exit_code, evaluate_output(&out, format, report)?, tail))
 }
 
 #[derive(Debug, Default, Serialize)]
