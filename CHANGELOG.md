@@ -2,6 +2,39 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.11.0 (2026-12-25)
+
+`v0.10.0` `yaml-cpp` 실전 Live RSI Dogfood에서 확인한 6건의 현장 결함(GoogleTest `DISABLED_*` 오기각, 타임아웃 시 0바이트 `agent.log` 및 에이전트 자체 빌드·벤치마크 낭비, S0→slot 1 `ccache` 경로 불일치, `final_verify` clean build 캐시 유출, GCC `[abi:...]` 인제스트 미매핑, 밀봉 `0o555` 후보 슬롯 잔존)을 해소하고, 에이전트 운영·비용 제어(`execution.agent_timeout_seconds`, `rsi.max_cost_usd`, 스트리밍 `agent.log` + 토큰·비용/`$/win` 표출), MCP `--metrics`/`--coverage` 사이드카 자동 연동, `atlas-harness init` v2 스캐폴딩, 그리고 `SKILL.md`·`AGENT-PROMPT.md` 최신화를 통합한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1`, `ABIN` v1, `atlas-harness-progress/1`, `atlas-harness-status/1` **유지**
+- **v2 설정 하위 호환성 & 지문 분리**:
+  - 신규 선택 필드 2개(`execution.agent_timeout_seconds`, `rsi.max_cost_usd`)는 기본값에서 직렬화 생략(`skip_serializing_if = "Option::is_none"`)되어 미설정 시 `s0_config_sha256`, `agent_config_sha256`, `budgetScope`, `budget.json`, `report.md`, `status`, `progress.jsonl`이 `v0.10.0`과 바이트 단위로 동일하다.
+  - 두 필드 모두 `s0_config()`에서 에이전트 지문 범위로 분리되어 `--baseline-only` 완료 후 `--resume`에서 S0 재실행 없이 조정할 수 있다.
+  - `rsi.max_cost_usd`는 에이전트가 보고한 USD(예: Claude `stream-json`) 기준으로 새 에이전트 배치 시작 전에만 검사하므로 검증 완료된 승자를 버리지 않는다. USD를 보고하지 않는 `--agent codex`와 함께 설정하면 시작 시 오류로 거부한다.
+- **파싱 캐시 (`EXTRACT_VERSION = 1`, `repo-atlas-cpp-cache/28` / `AC28` 유지)**: `v0.10.0`에서 생성한 `.r28` TU/PCH 캐시를 100% 재사용한다.
+- **묶은 형식(`packed`)**: 판 **4 유지**(`v0.11.0` 버전 동기화에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.11.0`**으로 동기화
+
+### 주요 변경 사항
+
+- **실전 Dogfood 핵심 수정 (`crates/atlas-harness/src/{test_runner.rs, workspace/exec.rs, workspace/tree.rs, workspace/retry.rs, workspace/round.rs}`, `crates/atlas-cli/src/ingest.rs`)**:
+  - **GoogleTest `DISABLED_*` 및 `GTEST_SKIP()` 파싱 수정**: JUnit XML의 `status="notrun" result="suppressed"`(및 구버전 gtest `DISABLED_` 이름 조각)를 `TestStatus::Disabled`로, `result="skipped"`를 `TestStatus::Skip`으로 매핑해 정상 승격이 `TestDiff.errors`로 기각되지 않도록 수정(CTest `status="notrun"`은 `Error` 유지, `Pass -> Disabled`는 회귀 기각 유지)
+  - **S0→slot 1 `ccache` 경로 정렬 & `final_verify` `CCACHE_DISABLE=1`**: 후보 동결 소스 경로를 S0와 동일한 `work/<slot>/src`로 통일하고 에이전트 편집 트리를 `work/<slot>/edit-src`로 분리해 out-of-source CMake 빌드에서도 S0→slot 1 직접 캐시 히트를 달성(`yaml-cpp` 실측 47/48 = 97.9%). `build_clean`(`!use_cache`)에 독립 `CCACHE_DISABLE=1`을 주입해 clean build 캐시 유출 차단(일반 빌드의 사용자 ccache 유지)
+  - **GCC `[abi:...]` 정규화**: `ingest-profile`의 `scoped_skeleton()`이 `depth == 0`에서 `[abi:cxx11]` 등 GCC ABI 태그를 건너뛰어(`operator[]` 보존) 내부 함수 매핑 누락과 `externalCallees` 유출을 해소
+  - **후보 슬롯 자동 정리(`sweep_slots`)**: 매 시도 시작(`take_for_attempt` 직전)과 `optimize()` 종료(정상/오류/조기 중단 모두) 시 carry-over 대상이 아닌 `work/slot-*`를 자동 unseal·삭제(`private/work-host/<slot>` 감사 로그 보존)
+- **에이전트 스트리밍·비용/토큰 추적·타임아웃 분리 & 프롬프트 개선 (`crates/atlas-harness/src/{usage.rs, sandbox.rs, workspace/stage_run.rs, workspace/round.rs, workspace.rs, report.rs, status.rs, progress.rs}`)**:
+  - `execution.agent_timeout_seconds`로 `Stage::Agent` 시간 제한을 분리하고 `sandbox::run_with_context_to_log`가 8 KiB 청크 단위로 `agent.log`에 실시간 flush해 타임아웃 시에도 부분 stdout/stderr와 부분 토큰을 보존
+  - v2 `--agent claude`에 `--output-format stream-json --verbose`, `--agent codex`에 `--json`을 부여하고 `usage::parse_usage`로 Claude `result`(타임아웃 시 `assistant` `message.id` 중복 제거 합산) 및 Codex `turn.completed`(캐시 이중 집계 제외) 토큰·비용을 집계해 `budget.json`(`--resume` 누적 복원), `report.json`/`report.md`(`$/win` 포함), `status`, `progress.jsonl`(`attempt_done` `costUsd`/`tokens`, holdout 정제 유지)에 표출
+  - v2 프롬프트 2행에 자체 빌드·테스트·벤치마크 금지 지침을 명시해 `yaml-cpp` 실전 에이전트 턴 타임아웃(3/4 → 0/4) 해소
+- **MCP `--metrics`/`--coverage` 사이드카 자동 연동 (`crates/atlas-harness/src/{agent.rs, ratchet.rs, workspace.rs, workspace/round.rs, sandbox.rs}`)**:
+  - v2(`Bwrap` `/atlas/{metrics,coverage}.json` 읽기 전용 허용 목록 + `private/` 불변 일반 파일 사본으로 심볼릭 링크·실행 중 원본 변경 차단, `Custom` 직접 경로)와 v1(`ratchet.rs` 절대 경로) 모두에서 `repo-atlas mcp`에 `--metrics`/`--coverage`를 자동 전달하고 `MCP_GUIDE`에 `atlas_hotspots`를 추가
+- **`atlas-harness init` 스캐폴딩 & 문서/스킬 동기화 (`crates/atlas-harness/src/{init.rs, main.rs}`, `docs/skills/repo-atlas/SKILL.md`, `docs/AGENT-PROMPT.md`, `docs/P4-RSI-GUIDE.md`)**:
+  - `<REPO>`를 읽기 전용으로 점검해 바로 편집 가능한 v2 `atlas-rsi.toml`과 POSIX 스타터 `tools/{build,test,measure}.sh`(Linux `bwrap` userns 실행 불가·미설치 시 `tools/sandbox.sh` 자동 폴백)를 생성하며, CMake `cdb_cmd` + `path_map = ["{tmp}/cdb={build_dir}"]` 및 기존 CDB 절대 경로 + `path_map = ["<abs_repo>={workspace}"]`를 자동 설정하고 쓰기 전 메모리 내 `ConfigV2::diagnostics` 검증 및 기존 대상 파일 전체 덮어쓰기 보호를 수행
+  - `docs/skills/repo-atlas/SKILL.md`를 v0.7~v0.11.0 기능 전체로, `docs/AGENT-PROMPT.md`를 11개 MCP 도구 기준으로, `docs/P4-RSI-GUIDE.md`를 `v0.11.0` 계약으로 동기화
+
 ## v0.10.0 (2026-12-25)
 
 대형 C/C++ 저장소에서 `atlas-harness` v2의 실행 시간·피크 RAM 병목(스트리밍 트리 복사/해시/동결·조건부 불변 하드링크, `Stage::Build` 공유 컴파일 캐시 `execution.compiler_cache_dir`, `BuildGate` + `mpsc` 완료순 파이프라이닝, 라운드 내 `Arc<Atlas>` 공유 및 비-bwrap 직접 경로)과 RSI 유효 벤치 도달률·최적화 수율 병목(벤치마크 사전 필터 `execution.fast_test`, 빌드·테스트 오류 `CarryOver` 확장 `rsi.carry_over_on_error`, 승격 직후 조기 재프로파일 `rsi.reprofile_on_promote`, `ingest-profile` 외부 리프 Top-3 심볼 `externalCallees` 추출 및 브리프·컨텍스트 노출)을 동시에 해소한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
