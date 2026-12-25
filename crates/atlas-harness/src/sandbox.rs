@@ -1510,6 +1510,8 @@ mod tests {
             mount("/src", true),
             mount("/src/locked", false),
             mount("/atlas/base.json", false),
+            mount("/atlas/metrics.json", false),
+            mount("/atlas/coverage.json", false),
             mount("/bench/before-bin", false),
             mount("/bench/after-bin", false),
         ];
@@ -1532,6 +1534,13 @@ mod tests {
                 "/src/locked",
                 "/src/locked"
             ]));
+        for sidecar in ["/atlas/metrics.json", "/atlas/coverage.json"] {
+            assert!(
+                args.windows(3)
+                    .any(|w| w == ["--ro-bind", sidecar, sidecar]),
+                "{sidecar}: {args:?}"
+            );
+        }
         assert!(
             args.windows(3)
                 .any(|w| w == ["--ro-bind", "/dev/null", "/usr/bin/p4"])
@@ -1540,6 +1549,8 @@ mod tests {
         inv.mounts.swap(0, 1);
         assert!(build(&inv).is_err());
         inv.mounts = vec![mount("/bench/after-bin", true)];
+        assert!(build(&inv).is_err());
+        inv.mounts = vec![mount("/atlas/metrics.json", true)];
         assert!(build(&inv).is_err());
         let here = env::current_dir()?;
         for tickets in [here.join("tickets"), here.parent().unwrap().to_owned()] {
