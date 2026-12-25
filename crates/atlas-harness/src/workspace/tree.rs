@@ -1,6 +1,6 @@
 //! Candidate source trees, sealing, hashing, and freeze operations.
 
-use super::{Current, FrozenSource, FsWorkspace, Slot, load, stage_run};
+use super::{Current, FrozenSource, FsWorkspace, Slot, load, retry::CarryOverMap, stage_run};
 use crate::{
     baseline::{self, Manifest},
     config::{NewFilesPolicy, Sandbox},
@@ -288,7 +288,7 @@ impl FsWorkspace {
         let allowed = baseline::editable_baseline_files(&self.config, &m)?;
         // Never a hard link: the agent may write to any of these files.
         let editable = |p: &str| allowed.contains_key(p);
-        copy_tree_streaming(source, &slot.work.join("src"), editable, false)?;
+        copy_tree_streaming(source, &slot.edit_src(), editable, false)?;
         Ok(slot)
     }
     pub fn collect_and_freeze(
@@ -309,7 +309,7 @@ impl FsWorkspace {
         discarded: &mut Vec<String>,
     ) -> Result<FrozenSource> {
         let parent_src = self.snapshot(parent).join("src");
-        let work_src = slot.work.join("src");
+        let work_src = slot.edit_src();
         let base = scan_shape(&parent_src)?.entries;
         let mut edited = scan_shape(&work_src)?.entries;
         if self.config.workspace.new_files == NewFilesPolicy::Discard
@@ -388,6 +388,20 @@ impl FsWorkspace {
             remove_tree(path)?;
         }
         Ok(())
+    }
+    /// Removes the candidate slots under `work`, sealed as they are, but those whose frozen source
+    /// `keep` carries over. The baseline, the profiles and what a slot left under `private` stay.
+    pub(super) fn sweep_slots(&self, keep: &CarryOverMap) {
+        let kept = keep.kept_works();
+        let slots = fs::read_dir(self.run_dir.join("work"));
+        for path in slots.into_iter().flatten().flatten().map(|e| e.path()) {
+            let candidate =
+                (path.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("slot-"));
+            if candidate && !kept.contains(path.as_path()) {
+                // What stays is tried again by the next sweep, and takes no part in a run.
+                let _ = remove_tree(&path);
+            }
+        }
     }
 }
 
@@ -480,7 +494,10 @@ pub(super) fn diff_dirs(base_dir: &Path, head_dir: &Path) -> Result<ExportDiff> 
 
 #[cfg(test)]
 mod tests {
-    use super::super::save;
+    use super::super::{
+        retry::{CarryOver, CarryOverKind},
+        save,
+    };
     use super::*;
     use crate::{
         config::{self, ConfigV2},
@@ -575,7 +592,7 @@ mod tests {
         let (ws, m, parent) = setup("freeze-same-time", &FILES)?;
         let s = ws.prepare_candidate(&parent, "slot-0", 1)?;
         let edit = |path: &str, text: &[u8]| -> Result<()> {
-            let (file, old) = (s.work.join("src").join(path), ws.s0().src().join(path));
+            let (file, old) = (s.edit_src().join(path), ws.s0().src().join(path));
             permissions(&file, 0o644)?;
             fs::write(&file, text)?;
             let then = old.metadata()?.modified()?;
@@ -623,14 +640,14 @@ mod tests {
                 Ok(())
             };
             // The slot has its own copy: a chmod and a write there are refused and reach no parent.
-            let locked = s.work.join("src/product/other.cpp");
+            let locked = s.edit_src().join("product/other.cpp");
             permissions(&locked, 0o644)?;
             fs::write(&locked, "changed")?;
             let e = ws.collect_and_freeze(&parent, &s, &m).unwrap_err();
             assert_eq!(e.to_string(), "read-only edit product/other.cpp");
             sealed("product/other.cpp")?;
             fs::write(&locked, b"old\r\n")?;
-            fs::write(s.work.join("src/product/core/f.cpp"), "new")?;
+            fs::write(s.edit_src().join("product/core/f.cpp"), "new")?;
             ws.collect_and_freeze(&parent, &s, &m)?;
 
             let frozen = s.src().join("product/other.cpp");
@@ -675,7 +692,7 @@ mod tests {
         let files: Vec<&str> = names.iter().map(String::as_str).collect();
         let (ws, m, parent) = setup("freeze-2000", &files)?;
         let s = ws.prepare_candidate_from(&ws.s0().src(), "slot-0", 1)?;
-        fs::write(s.work.join("src").join(files[1234]), "new\n")?;
+        fs::write(s.edit_src().join(files[1234]), "new\n")?;
         let frozen = ws.collect_and_freeze(&parent, &s, &m)?;
         assert_eq!(frozen.changed_files, ["core/d14/f1234.cpp"]);
         assert_eq!(frozen.stats.files, 1);
@@ -689,6 +706,51 @@ mod tests {
             assert!(file.metadata()?.permissions().readonly());
         }
         ws.discard(&s)?;
+        remove_tree(&ws.run_dir)
+    }
+
+    #[test]
+    fn a_sweep_removes_the_candidate_slots_that_carry_nothing_over() -> Result<()> {
+        let (ws, m, parent) = setup("sweep-slots", &FILES)?;
+        let frozen = |id: &str| -> Result<Slot> {
+            let s = ws.prepare_candidate(&parent, id, 1)?;
+            fs::write(s.edit_src().join("product/core/f.cpp"), "new")?;
+            ws.collect_and_freeze(&parent, &s, &m)?;
+            assert!(s.src().metadata()?.permissions().readonly());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(s.src().metadata()?.mode() & 0o777, 0o555);
+            }
+            Ok(s)
+        };
+        let (dead, carried) = (frozen("slot-0-1")?, frozen("slot-1-1")?);
+        let profile = ws.run_dir.join("work/profile-1");
+        fs::create_dir(&profile)?;
+        let mut keep = CarryOverMap::default();
+        keep.insert(CarryOver {
+            parent_id: "S0".into(),
+            round: 1,
+            candidate_id: "c".into(),
+            arm_index: 1,
+            attempt: 1,
+            frozen_src: carried.src(),
+            diff_stat: String::new(),
+            kind: CarryOverKind::Bench(vec![]),
+        });
+        ws.sweep_slots(&keep);
+        assert!(!dead.work.exists());
+        let s0 = ws.s0().src().join(FILES[0]);
+        let stays = [&carried.host, &dead.host, &profile, &s0];
+        for path in stays.into_iter().chain([&carried.src().join(FILES[0])]) {
+            assert!(path.exists(), "{}", path.display());
+        }
+        // The next attempt has taken it: nothing carries the slot over any more.
+        ws.sweep_slots(&CarryOverMap::default());
+        assert!(!carried.work.exists());
+        for path in stays {
+            assert!(path.exists(), "{}", path.display());
+        }
         remove_tree(&ws.run_dir)
     }
 

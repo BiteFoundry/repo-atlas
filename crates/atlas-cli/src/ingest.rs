@@ -2041,8 +2041,8 @@ fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
 }
 
 /// A demangled name or signature as a bare qualified name, without return type, template
-/// arguments, parameters or qualifiers (`void ns::A<int>::f(int) const` -> `ns::A::f`); operator
-/// names stay whole (`ns::A::operator()`, `operator<`).
+/// arguments, parameters, qualifiers or GCC ABI tags (`void ns::A<int>::f[abi:cxx11](int) const`
+/// -> `ns::A::f`); operator names stay whole (`ns::A::operator()`, `operator<`).
 fn skeleton(sig: &str) -> String {
     scoped_skeleton(sig).0
 }
@@ -2064,6 +2064,12 @@ fn scoped_skeleton(sig: &str) -> (String, bool) {
             let called = op.starts_with("()") || op.starts_with("[]");
             step = 8 + if called { 2 } else { op.len() - spelled.len() };
             out.push_str(&rest[..step]);
+        } else if depth == 0
+            && let Some(tag) = rest.strip_prefix("[abi:")
+            && let Some(end) = tag.find(']')
+        {
+            // GCC's ABI tag, after the name that has it: `name[abi:cxx11]()`.
+            step = "[abi:".len() + end + 1;
         } else if matches!(c, '<' | '(') {
             depth += 1;
         } else if matches!(c, '>' | ')') {

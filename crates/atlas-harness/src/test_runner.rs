@@ -63,7 +63,7 @@ pub fn parse(format: TestFormat, bytes: &[u8]) -> Result<TestReport> {
     let report = match format {
         TestFormat::ExitCode => bail!("exit-code does not provide named test results"),
         TestFormat::Json => serde_json::from_slice(bytes)?,
-        TestFormat::Junit | TestFormat::Ctest => junit(std::str::from_utf8(bytes)?)?,
+        TestFormat::Junit | TestFormat::Ctest => junit(format, std::str::from_utf8(bytes)?)?,
     };
     report.index()?;
     Ok(report)
@@ -144,7 +144,7 @@ fn failure(tag: &str, message: &str, kind: &str) -> TestStatus {
     }
 }
 
-fn junit(xml: &str) -> Result<TestReport> {
+fn junit(format: TestFormat, xml: &str) -> Result<TestReport> {
     use TestStatus::*;
     let mut xml = xml.trim_start_matches('\u{feff}');
     let mut tests = Vec::new();
@@ -204,19 +204,32 @@ fn junit(xml: &str) -> Result<TestReport> {
                 "testsuite" => suites.push(get("name").to_owned()),
                 "testcase" => {
                     ensure!(case.is_none(), "nested testcase");
+                    let suite = suites.last().cloned().unwrap_or_default();
+                    let (classname, name, result) = (get("classname"), get("name"), get("result"));
+                    // GoogleTest does not run a disabled test. Before 1.8.1 only the name says
+                    // that it is one, in any part of a parameterized name.
+                    let disabled = result == "suppressed"
+                        || format == TestFormat::Junit
+                            && [name, classname, suite.as_str()]
+                                .iter()
+                                .any(|s| s.split('/').any(|part| part.starts_with("DISABLED_")));
+                    let status = match get("status") {
+                        "notrun" if disabled => Disabled,
+                        "notrun" => Error,
+                        "error" => Error,
+                        "timeout" => Timeout,
+                        "disabled" => Disabled,
+                        "fail" | "failed" => Fail,
+                        "skipped" => Skip,
+                        // GTEST_SKIP() in a GoogleTest that writes no <skipped/> for it.
+                        "run" | "" if result == "skipped" => Skip,
+                        _ => Pass,
+                    };
                     case = Some(TestCase {
-                        suite: suites.last().cloned().unwrap_or_default(),
-                        classname: get("classname").into(),
-                        name: get("name").into(),
-                        status: match get("status") {
-                            "notrun" => Error,
-                            "error" => Error,
-                            "timeout" => Timeout,
-                            "disabled" => Disabled,
-                            "fail" | "failed" => Fail,
-                            "skipped" => Skip,
-                            _ => Pass,
-                        },
+                        suite,
+                        classname: classname.into(),
+                        name: name.into(),
+                        status,
                     });
                 }
                 "failure" | "error" | "skipped" => {
@@ -496,6 +509,85 @@ mod tests {
                 parse(TestFormat::Ctest, xml.as_bytes()).unwrap().tests[0].status,
                 Error
             );
+        }
+    }
+
+    /// The status of one case of a suite, as GoogleTest and CTest write them.
+    fn case_status(format: TestFormat, names: [&str; 3], attrs: &str, body: &str) -> TestStatus {
+        let [suite, classname, name] = names;
+        let xml = format!(
+            "<testsuites><testsuite name='{suite}'><testcase name='{name}' \
+             classname='{classname}' {attrs}>{body}</testcase></testsuite></testsuites>"
+        );
+        parse(format, xml.as_bytes()).unwrap().tests[0].status
+    }
+
+    #[test]
+    fn googletest_disabled_and_skipped_cases() {
+        let (suppressed, notrun) = ("status='notrun' result='suppressed'", "status='notrun'");
+        let (ran, skipped) = (
+            "status='run' result='completed'",
+            "status='run' result='skipped'",
+        );
+        let failure = "<failure message='expected'/>";
+        for (names, attrs, body, want) in [
+            // since 1.8.1 the result says it
+            (["S", "S", "DISABLED_T"], suppressed, "", Disabled),
+            (["S", "S", "T"], suppressed, "", Disabled),
+            // before it only the name, of the test or of its suite, in any of its parts
+            (["S", "S", "DISABLED_T"], notrun, "", Disabled),
+            (["DISABLED_S", "", "T"], notrun, "", Disabled),
+            (["", "DISABLED_S", "T"], notrun, "", Disabled),
+            (
+                ["P/DISABLED_S", "P/DISABLED_S", "T/0"],
+                notrun,
+                "",
+                Disabled,
+            ),
+            (["P/S", "P/S", "DISABLED_T/0"], notrun, "", Disabled),
+            (["S", "S", "T"], notrun, "", Error),
+            (["S", "S", "NOT_DISABLED_T"], notrun, "", Error),
+            // --gtest_also_run_disabled_tests
+            (["S", "S", "DISABLED_T"], ran, "", Pass),
+            (["S", "S", "DISABLED_T"], ran, failure, Fail),
+            // GTEST_SKIP(), with and without the element
+            (["S", "S", "T"], skipped, "", Skip),
+            (["S", "S", "T"], "result='skipped'", "", Skip),
+            (["S", "S", "T"], skipped, "<skipped message='later'/>", Skip),
+            (["S", "S", "T"], skipped, failure, Fail),
+            (["S", "S", "T"], skipped, "<error/>", Error),
+        ] {
+            let got = case_status(TestFormat::Junit, names, attrs, body);
+            assert_eq!(got, want, "{names:?} {attrs} {body}");
+        }
+        // CTest names its tests as the user did: a test that it could not run is an error.
+        let ctest = |names, attrs| case_status(TestFormat::Ctest, names, attrs, "");
+        assert_eq!(ctest(["S", "S", "DISABLED_T"], notrun), Error);
+        assert_eq!(ctest(["DISABLED_S", "DISABLED_S", "T"], notrun), Error);
+        assert_eq!(ctest(["S", "S", "T"], suppressed), Disabled);
+    }
+
+    #[test]
+    fn a_disabled_test_may_stay_disabled_but_no_passing_test_becomes_one() {
+        let report = |second: &str| {
+            let xml = format!(
+                "<testsuites><testsuite name='S'>\
+                 <testcase name='T' classname='S' status='run' result='completed'/>\
+                 <testcase name='DISABLED_U' classname='S' {second}/>\
+                 </testsuite></testsuites>"
+            );
+            parse(TestFormat::Junit, xml.as_bytes()).unwrap()
+        };
+        let off = report("status='notrun' result='suppressed'");
+        let on = report("status='run' result='completed'");
+        assert_eq!(off.tests[1].status, Disabled);
+        compare(&off, &off, &off).unwrap();
+        compare(&off, &off, &on).unwrap();
+        let key = ("S", "S", "DISABLED_U");
+        for (s0, parent) in [(&on, &on), (&on, &off), (&off, &on)] {
+            let diff = diff_reports(s0, parent, &off).unwrap();
+            assert_eq!(diff.regressions, [key]);
+            assert!(compare(s0, parent, &off).is_err());
         }
     }
 

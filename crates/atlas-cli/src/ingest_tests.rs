@@ -3004,6 +3004,49 @@ fn a_bare_name_keeps_the_statics_until_the_file_and_object_decide() {
     assert_eq!(m.profile.keys().collect::<Vec<_>>(), [a]);
 }
 
+/// GCC writes an ABI tag after the name that has it: no part of the name in the atlas.
+#[test]
+fn skeleton_leaves_a_gcc_abi_tag_out() {
+    for (signature, want) in [
+        ("kv::Store::name[abi:cxx11]() const", "kv::Store::name"),
+        ("kv::Store::name[abi:a][abi:b]()", "kv::Store::name"),
+        ("ns::Box[abi:cxx11]::get[abi:v2]<int>(int)", "ns::Box::get"),
+        (
+            "ns::Vec::operator[][abi:cxx11](unsigned long)",
+            "ns::Vec::operator[]",
+        ),
+        ("(anonymous namespace)::f[abi:cxx11](int)", "f"),
+        // what a profiler names a frame without a symbol stays whole
+        ("[unknown]", "[unknown]"),
+        ("[kernel]", "[kernel]"),
+    ] {
+        assert_eq!(skeleton(signature), want, "{signature}");
+    }
+    let anonymous = scoped_skeleton("(anonymous namespace)::f[abi:cxx11](int)");
+    assert_eq!(anonymous, ("f".to_string(), true));
+}
+
+/// So the function is found as the atlas's own, and is no external leaf of its caller.
+#[test]
+fn perf_script_matches_a_function_with_an_abi_tag() {
+    let dir = scratch("perf-abi-tag");
+    atlas(&dir);
+    let script = "\
+ app 1 1.0: 30 cycles:
+\t10 kv::Store::get[abi:cxx11](std::string const&) const+0x1c (/build/ws/bin/app)
+\t20 main+0x10 (/build/ws/bin/app)
+";
+    let input = put(&dir, "a.script", script);
+    done(ingest(&dir, &input, "perf-script", None));
+    let m = metrics(&dir.join("out.json"));
+    let get = &m.profile["app::kv::Store::get(const std::string &)"];
+    assert_eq!((get.self_pct, get.total_pct), (100.0, Some(100.0)));
+    assert_eq!(m.profile["app::main"].self_pct, 0.0);
+    let text = std::fs::read_to_string(dir.join("out.json")).unwrap();
+    assert!(!text.contains("externalCallees"), "{text}");
+    assert_eq!(counts(m.profile_stats), (2, 2, 0, Vec::new()));
+}
+
 /// The skeleton leaves an anonymous namespace out, but its function is still no method.
 #[test]
 fn a_function_of_an_anonymous_namespace_is_never_a_method_of_its_name() {
