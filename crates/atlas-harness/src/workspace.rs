@@ -914,6 +914,9 @@ fn check_execution(
         readiness["index"] = command(Stage::Index, cfg.cpp.index_cmd.as_ref());
         stages.insert(4, "index");
     }
+    if cfg.execution.agent_timeout_seconds.is_some() {
+        stages.retain(|&s| s != "agent");
+    }
     if cfg.cpp.gen_cmd.is_some() {
         readiness["generate"] = command(Stage::Generate, cfg.cpp.gen_cmd.as_ref());
     }
@@ -954,8 +957,18 @@ fn check_execution(
         });
     }
     v["readiness"] = readiness;
-    v["budgetScope"] = json!({"commandTimeoutSeconds":cfg.execution.command_timeout_seconds,"maxWallSeconds":cfg.rsi.max_wall_seconds,
-        "commandTimeoutAppliesTo":stages});
+    let mut budget_scope = json!({
+        "commandTimeoutSeconds": cfg.execution.command_timeout_seconds,
+        "maxWallSeconds": cfg.rsi.max_wall_seconds,
+        "commandTimeoutAppliesTo": stages
+    });
+    if let Some(secs) = cfg.execution.agent_timeout_seconds {
+        budget_scope["agentTimeoutSeconds"] = json!(secs);
+    }
+    if let Some(cap) = cfg.rsi.max_cost_usd {
+        budget_scope["maxCostUsd"] = json!(cap);
+    }
+    v["budgetScope"] = budget_scope;
 }
 
 /// A command as a bwrap stage would start it. The source is mounted where a slot has it, so that a path
@@ -1701,6 +1714,7 @@ impl FsWorkspace {
                             | "build_concurrency"
                             | "carry_over_on_error"
                             | "reprofile_on_promote"
+                            | "max_cost_usd"
                     );
                 if agent {
                     scope.insert(k.clone(), v.take());
@@ -1710,7 +1724,7 @@ impl FsWorkspace {
         }
         if let Some(execution) = settings[0]["execution"].as_object_mut() {
             execution.retain(|k, v| {
-                let agent = k == "fast_test";
+                let agent = matches!(k.as_str(), "fast_test" | "agent_timeout_seconds");
                 if agent {
                     scope.insert(format!("execution.{k}"), v.take());
                 }
@@ -2329,13 +2343,19 @@ impl FsWorkspace {
                 })
             })
             .collect();
-        let report_json = json!({
+        let mut report_json = json!({
             "runId":self.id(),"s0SnapshotId":m.snapshot_id,"snapshotId":current.snapshot_id,
             "chain":current.chain,"sandbox":self.config.execution.sandbox,"p4Verified":m.p4_verified,
             "originalClientDrifted":drift,"stopReason":reason,
             "baselineSummary":load::<Value>(&self.private().join("baseline-summary.json"))?,
             "finalVerify":verification,"stats":diff.stats,"memory":learning.summary(&rows),"rows":rows
         });
+        let budget: Value = load(&self.private().join("budget.json"))?;
+        let usage = crate::usage::AgentUsage::from_budget_json(&budget);
+        let wins = rows.iter().filter(|r| r["outcome"] == "commit").count();
+        if let Some(u) = usage.to_report_json(wins) {
+            report_json["agentUsage"] = u;
+        }
         let report_md = report::markdown(&report_json);
         save(&self.private().join("report.json"), &report_json)?;
         let applied: patch::Tree = patch::apply_patch_to_dir(&s0_src, &diff.patch)?
@@ -2393,6 +2413,10 @@ fn run_isolated(
     if let Some(file) = &a.queue.coverage {
         config.rsi.coverage = Some(std::path::absolute(file)?);
     }
+    ensure!(
+        config.rsi.max_cost_usd.is_none() || a.agent != Some(crate::AgentPreset::Codex),
+        "rsi.max_cost_usd is unsupported with --agent codex (codex --json reports tokens without USD)"
+    );
     let coverage = config.rsi.coverage.as_deref();
     let coverage = coverage.map(crate::load_coverage_with_digest).transpose()?;
     config::select_train_workloads(&mut config.workloads, &a.workload)?;
@@ -2538,6 +2562,26 @@ fn run_isolated(
             fs::create_dir(&corpus)?;
         }
     }
+    let snapshot_sidecars = |ws: &FsWorkspace| -> Result<()> {
+        for (src, dst) in [
+            (
+                ws.config.rsi.coverage.as_deref(),
+                ws.private().join("coverage-sidecar.json"),
+            ),
+            (
+                a.queue.metrics.as_deref(),
+                ws.private().join("metrics-input.json"),
+            ),
+        ] {
+            if let Some(src) = src
+                && !dst.exists()
+            {
+                fs::copy(src, &dst)
+                    .with_context(|| format!("copy MCP sidecar {}", src.display()))?;
+            }
+        }
+        Ok(())
+    };
     let workloads = &ws.config.workloads;
     let learning = Learning::open(&p, policy, memory_path, a.resume, workloads)?;
     let mut s0 = S0Progress::default();
@@ -2572,6 +2616,7 @@ fn run_isolated(
         let mut run = || {
             if !a.resume {
                 ws.create(&control)?;
+                snapshot_sidecars(&ws)?;
             }
             ws.run_s0(&inputs, client.as_ref(), &clock, &mut s0, progress)?;
             if partial.is_none() {
@@ -2598,18 +2643,32 @@ fn run_isolated(
     }
     let mut current = load(&p.join("current.json"))?;
     let budget: Value = load(&p.join("budget.json"))?;
+    let mut usage = crate::usage::AgentUsage::from_budget_json(&budget);
     let m = load(&p.join("baseline.json"))?;
     let reason = if let Some(stop) = stop {
         stage_run::stage_stop_reason(stop).to_owned()
     } else if let Some(reason) = budget["stopReason"].as_str() {
         reason.to_owned()
     } else {
-        ws.optimize(&learning, &a, &m, &mut current, &corpus, &clock, progress)?
-            .into()
+        snapshot_sidecars(&ws)?;
+        ws.optimize(
+            &learning,
+            &a,
+            &m,
+            &mut current,
+            &corpus,
+            &clock,
+            &mut usage,
+            progress,
+        )?
+        .into()
     };
     let mut budget: Value = load(&p.join("budget.json"))?;
     budget["stopReason"] = json!(reason);
     budget["elapsedSeconds"] = json!(clock.elapsed());
+    if let Some(obj) = budget.as_object_mut() {
+        usage.write_into(obj);
+    }
     save(&p.join("budget.json"), &budget)?;
     let verify = if stop.is_none() && ws.config.gate.final_verify {
         if let Some(p) = progress {

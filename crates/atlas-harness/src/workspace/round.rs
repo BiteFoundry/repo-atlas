@@ -145,6 +145,8 @@ struct Byproducts {
     selected: Vec<TestMatch>,
     /// The frozen edits and the error of a build that failed, but not by its time limit.
     build_fail: Option<(FrozenSource, String)>,
+    /// Usage parsed from the agent's NDJSON stdout, also when the agent timed out or failed.
+    usage: Option<crate::usage::AgentUsage>,
 }
 /// Best first, and of two that score the same the arm that comes first: workers finish in any
 /// order.
@@ -239,6 +241,7 @@ impl Round<'_> {
         c: &Candidate,
         carried: Option<&CarryOver>,
         rows: &[Value],
+        usage_out: &mut Option<crate::usage::AgentUsage>,
     ) -> Result<Vec<TestMatch>> {
         let cfg = &self.fs.config;
         let src = s.edit_src();
@@ -261,7 +264,8 @@ impl Round<'_> {
         )?;
         let (text, selected) = pack.map(|p| (p.text, p.tests)).unwrap_or_default();
         let mut prompt = format!(
-            "Optimize {:?} in {} {}:{} (analysis root {}). Preserve behavior, calls and tests. Edit existing writable files only. Arm {}.\n{}",
+            "Optimize {:?} in {} {}:{} (analysis root {}). Preserve behavior, calls and tests. Edit existing writable files only. Arm {}.\n\
+             The harness builds, runs tests, checks oracles, and runs A/B benchmarks after you exit. Do not run CMake, full builds, test suites, or benchmarks yourself; make focused edits to existing writable files and exit.\n{}",
             cfg.rsi.objective,
             c.id,
             c.file,
@@ -280,10 +284,32 @@ impl Round<'_> {
         } else {
             (self.fs.control(), parent.join("base.json"))
         };
+        let host_metrics = [
+            self.fs
+                .private()
+                .join(format!("metrics-{}.json", self.round)),
+            self.fs.private().join("metrics-input.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        let host_coverage = {
+            let p = self.fs.private().join("coverage-sidecar.json");
+            p.is_file().then_some(p)
+        };
+        let metrics_arg = if bwrap {
+            host_metrics.as_ref().map(|_| inside.join("metrics.json"))
+        } else {
+            host_metrics.clone()
+        };
+        let coverage_arg = if bwrap {
+            host_coverage.as_ref().map(|_| inside.join("coverage.json"))
+        } else {
+            host_coverage.clone()
+        };
         if agent::has_mcp(self.args.agent) {
             prompt.push_str(agent::MCP_GUIDE);
         }
-        let (cmd, stdin) = agent::command_paths_for_sandbox_with_base(
+        let (cmd, stdin) = agent::command_with_options(
             self.args,
             inside,
             &src,
@@ -291,6 +317,11 @@ impl Round<'_> {
             &base_json,
             &host,
             bwrap,
+            agent::AgentOptions {
+                stream_json: true,
+                metrics: metrics_arg.as_deref(),
+                coverage: coverage_arg.as_deref(),
+            },
         )?;
         #[cfg(unix)]
         let argv = vec!["sh".into(), "-c".into(), cmd];
@@ -318,9 +349,11 @@ impl Round<'_> {
         if agent::has_mcp(self.args.agent) {
             let config = host.join("mcp-config.json");
             if !config.exists() {
+                let args =
+                    agent::mcp_args(&base_json, metrics_arg.as_deref(), coverage_arg.as_deref());
                 save(
                     &config,
-                    &json!({"mcpServers":{"repo_atlas":{"command":bin,"args":["mcp",base_json]}}}),
+                    &json!({"mcpServers":{"repo_atlas":{"command":bin,"args":args}}}),
                 )?;
             }
             for (from, to) in [
@@ -329,6 +362,12 @@ impl Round<'_> {
                 (config, inside.join("mcp-config.json")),
             ] {
                 bind(&mut inv, &from, &to, false);
+            }
+            if let (Some(from), Some(to)) = (&host_metrics, &metrics_arg) {
+                bind(&mut inv, from, to, false);
+            }
+            if let (Some(from), Some(to)) = (&host_coverage, &coverage_arg) {
+                bind(&mut inv, from, to, false);
             }
         }
         let allowed = baseline::editable_baseline_files(cfg, self.manifest)?;
@@ -366,16 +405,14 @@ impl Round<'_> {
                 last = Some(p);
             }
         }
-        let out = sandbox::run_with_context(&cfg.execution, &self.fs.protected(), &inv)?;
         let log = self.fs.run_dir.join(self.agent_log(s));
-        fs::create_dir_all(log.parent().unwrap())?;
-        let parts: [&[u8]; 4] = [
-            b"== stdout ==\n",
-            &out.stdout,
-            b"\n== stderr ==\n",
-            &out.stderr,
-        ];
-        fs::write(log, parts.concat())?;
+        let out = sandbox::run_with_context_to_log(
+            &cfg.execution,
+            &self.fs.protected(),
+            &inv,
+            Some(&log),
+        )?;
+        *usage_out = crate::usage::parse_usage(&out.stdout);
         check_exit(&inv.stage, &out)?;
         Ok(selected)
     }
@@ -397,7 +434,7 @@ impl Round<'_> {
             }
         } else {
             self.stage(s, c, "agent");
-            left.selected = self.agent(s, c, carried, rows)?;
+            left.selected = self.agent(s, c, carried, rows, &mut left.usage)?;
         }
         let is_macro = !c.members.is_empty();
         let discarded = &mut left.discarded;
@@ -540,13 +577,19 @@ impl Round<'_> {
         attempt: u32,
         reapply: Option<&Pass>,
         carried: &[Option<CarryOver>],
+        usage: &mut crate::usage::AgentUsage,
     ) -> Result<(Vec<Pass>, Vec<CarryOver>)> {
         let patch = reapply.map(|p| p.patch.as_slice());
         let mut slots = Vec::new();
         let seq = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let roles = &self.learning.roles;
-        let done = |s: &Slot, c: &Candidate, row: &Value| {
-            let event = |p: &ProgressWriter, a: &Attempt| p.attempt_done(a, row, roles);
+        let done = |s: &Slot,
+                    c: &Candidate,
+                    row: &Value,
+                    attempt_usage: Option<&crate::usage::AgentUsage>| {
+            let event = |p: &ProgressWriter, a: &Attempt| {
+                p.attempt_done_with_usage(a, row, roles, attempt_usage)
+            };
             tell(self.progress, self.round, s, &c.id, event);
         };
         let carry = |i: usize| carried.get(i).and_then(Option::as_ref);
@@ -605,6 +648,10 @@ impl Round<'_> {
                 if let Some(log) = &agent_log {
                     row["agentLog"] = json!(log);
                 }
+                if let Some(u) = &left.usage {
+                    row["agentUsage"] = json!(u);
+                    usage.add(u);
+                }
                 if !left.discarded.is_empty() {
                     row["discardedFiles"] = json!(left.discarded);
                 }
@@ -636,7 +683,7 @@ impl Round<'_> {
                             Some(&config::workload_objectives(&cfg.workloads)),
                         );
                         row["outcome"] = json!("pass");
-                        done(&s, c, &row);
+                        done(&s, c, &row, left.usage.as_ref());
                         save(&s.attempt().join("row.json"), &row)?;
                         passes.push(Pass {
                             slot: s,
@@ -658,7 +705,7 @@ impl Round<'_> {
                         row["tainted"] = json!(s.tainted);
                         row["outcome"] = json!("reject");
                         row["reason"] = json!(reason);
-                        done(&s, c, &row);
+                        done(&s, c, &row, left.usage.as_ref());
                         if let Some(kind) = missed.filter(|_| !s.tainted && reapply.is_none()) {
                             kept.push(CarryOver {
                                 parent_id: self.parent.snapshot_id.clone(),
@@ -680,7 +727,7 @@ impl Round<'_> {
                     rejected.push(row);
                     Ok(())
                 })?;
-                self.clock.save(self.fs, self.round)
+                self.clock.save_with_usage(self.fs, self.round, usage)
             });
             // Every one of them, also after an error: the scope would panic for one left unjoined.
             let panicked = threads.into_iter().filter_map(|t| t.join().err()).count();
@@ -962,9 +1009,10 @@ impl FsWorkspace {
         current: &mut Current,
         corpus: &Path,
         clock: &Clock,
+        usage: &mut crate::usage::AgentUsage,
         progress: Option<&ProgressWriter>,
     ) -> Result<&'static str> {
-        let end = self.optimize_inner(learning, a, m, current, corpus, clock, progress);
+        let end = self.optimize_inner(learning, a, m, current, corpus, clock, usage, progress);
         self.sweep_slots(&CarryOverMap::default());
         end
     }
@@ -977,6 +1025,7 @@ impl FsWorkspace {
         current: &mut Current,
         corpus: &Path,
         clock: &Clock,
+        usage: &mut crate::usage::AgentUsage,
         progress: Option<&ProgressWriter>,
     ) -> Result<&'static str> {
         let r = &self.config.rsi;
@@ -991,9 +1040,12 @@ impl FsWorkspace {
         let profile = &self.config.profile;
         let has_profile = !(profile.cpu_cmd.is_empty() && profile.mem_cmd.is_empty());
         for round in first..=r.max_rounds {
-            clock.save(self, round)?;
+            clock.save_with_usage(self, round, usage)?;
             if expired() {
                 return Ok("max_wall_seconds");
+            }
+            if usage.cost_exceeded(r.max_cost_usd) {
+                return Ok("max_cost_usd");
             }
             let path = self.private().join(format!("round-{round}.json"));
             let candidates: Vec<Candidate> = if path.is_file() {
@@ -1030,6 +1082,9 @@ impl FsWorkspace {
                     if expired() {
                         return Ok("max_wall_seconds");
                     }
+                    if usage.cost_exceeded(r.max_cost_usd) {
+                        return Ok("max_cost_usd");
+                    }
                     let ctx = Round {
                         clock,
                         fs: self,
@@ -1050,7 +1105,7 @@ impl FsWorkspace {
                     let carried: Vec<_> = (jobs.iter())
                         .map(|(arm, c)| kept.take_for_attempt(&parent, round, &c.id, *arm, attempt))
                         .collect();
-                    let (passes, missed) = ctx.batch(&jobs, attempt, None, &carried)?;
+                    let (passes, missed) = ctx.batch(&jobs, attempt, None, &carried, usage)?;
                     for carry in missed {
                         kept.insert(carry);
                     }
@@ -1093,7 +1148,8 @@ impl FsWorkspace {
                                 previous: previous.as_ref(),
                             };
                             let job = [(0, next.candidate.clone())];
-                            if let Some(pass) = ctx.batch(&job, attempt, Some(&next), &[])?.0.pop()
+                            if let Some(pass) =
+                                ctx.batch(&job, attempt, Some(&next), &[], usage)?.0.pop()
                             {
                                 if expired() {
                                     return Ok("max_wall_seconds");
@@ -1112,12 +1168,15 @@ impl FsWorkspace {
                     break;
                 }
             }
-            clock.save(self, round.saturating_add(1))?;
+            clock.save_with_usage(self, round.saturating_add(1), usage)?;
             if let Some(p) = progress {
                 p.round_end(round, promoted);
             }
             if expired() {
                 return Ok("max_wall_seconds");
+            }
+            if usage.cost_exceeded(r.max_cost_usd) {
+                return Ok("max_cost_usd");
             }
             if promoted == 0 {
                 return Ok("no_winner");

@@ -209,14 +209,16 @@ fn main() {
             let cdir = env::var("CCACHE_DIR").unwrap_or_default();
             let basedir = env::var("CCACHE_BASEDIR").unwrap_or_default();
             let nohash = env::var("CCACHE_NOHASHDIR").unwrap_or_default();
+            let disable = env::var("CCACHE_DISABLE").unwrap_or_default();
             log(
                 "build-env.log",
                 &format!(
-                    "work={} CCACHE_DIR={} CCACHE_BASEDIR={} CCACHE_NOHASHDIR={}",
+                    "work={} CCACHE_DIR={} CCACHE_BASEDIR={} CCACHE_NOHASHDIR={} CCACHE_DISABLE={}",
                     work_dir.display(),
                     cdir,
                     basedir,
-                    nohash
+                    nohash,
+                    disable
                 ),
             );
             if env::var("CONCURRENCY_TRACK").is_ok_and(|v| v == "1") {
@@ -636,11 +638,13 @@ fn compiler_cache_dir_wires_env_override_clean_final_verify_redaction_and_prefli
             cached.contains(&format!("CCACHE_BASEDIR={work}")),
             "{cached}"
         );
+        assert!(cached.ends_with("CCACHE_DISABLE="), "{cached}");
     }
     for clean in &lines[2..4] {
         assert!(clean.contains("CCACHE_DIR= "), "{clean}");
         assert!(clean.contains("CCACHE_BASEDIR= "), "{clean}");
         assert!(clean.contains("CCACHE_NOHASHDIR=user_override"), "{clean}");
+        assert!(clean.ends_with("CCACHE_DISABLE=1"), "{clean}");
     }
     // Streaming finish exported a valid report and non-empty accepted.patch.
     let patch = read(p.dir.join("export/accepted.patch"));
@@ -1107,12 +1111,14 @@ fn compiler_cache_dir_real_ccache_hits_across_candidate_slots() {
     }));
     fs::write(p.dir.join("compile_commands.json"), json!(cdb).to_string()).unwrap();
 
-    // Real ccache build script: compiles shared.c through `ccache <cc> -c` and writes the cost marker app.
+    // Real ccache build script: compiles shared.c out-of-source from build_dir (`cd "$2"`),
+    // exercising S0 -> candidate slot-1 cache reuse under CCACHE_BASEDIR = s.work.
     let build_sh = p.dir.join("bin/ccache-build.sh");
     fs::write(
         &build_sh,
         format!(
             "#!/bin/sh\nset -eu\n\
+             cd \"$2\"\n\
              ccache {cc} -O2 -c \"$1/product/shared.c\" -o \"$2/shared.o\"\n\
              \"$3\" build \"$2/app\"\n"
         ),
@@ -1167,7 +1173,7 @@ fn compiler_cache_dir_real_ccache_hits_across_candidate_slots() {
         })
         .sum();
     assert!(
-        hits >= 1,
-        "expected ccache hit across candidate slots:\n{out}"
+        hits >= 2,
+        "expected S0 -> slot1 AND slot2 ccache hits across slots:\n{out}"
     );
 }

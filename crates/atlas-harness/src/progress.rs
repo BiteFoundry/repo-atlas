@@ -168,7 +168,6 @@ impl ProgressWriter {
 
     /// As [`Self::attempt_done`], with the cost and the tokens of the attempt's agent when it told
     /// them. They are the agent's own, and tell of no workload.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn attempt_done_with_usage(
         &self,
         attempt: &Attempt,

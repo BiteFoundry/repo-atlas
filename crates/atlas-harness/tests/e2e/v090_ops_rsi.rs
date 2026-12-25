@@ -73,7 +73,8 @@ fn tell_no_holdout(events: &[Value], secrets: &[&str]) {
         .collect();
     for (key, v) in events.iter().flat_map(|e| e.as_object().unwrap()) {
         match key.as_str() {
-            "ts" | "elapsedMs" | "wallMs" => assert!(v.is_u64(), "{key}: {v}"),
+            "ts" | "elapsedMs" | "wallMs" | "tokens" => assert!(v.is_u64(), "{key}: {v}"),
+            "costUsd" => assert!(v.is_f64(), "{key}: {v}"),
             // These have a time or a hash in them, so any digits.
             "runId" | "slot" | "snapshotId" => hides(v.as_str().unwrap(), &words),
             _ => {

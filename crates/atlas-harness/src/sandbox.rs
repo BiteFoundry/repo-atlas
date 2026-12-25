@@ -1287,7 +1287,7 @@ fn custom(execution: &Execution, inv: &Invocation) -> Result<Command> {
                 .is_some_and(|name| names.iter().any(|n| name == *n))
         })
     };
-    let workspace = target(&["src", "edit-src", "frozen-src"]).unwrap_or(&inv.cwd);
+    let workspace = target(&["src", "edit-src"]).unwrap_or(&inv.cwd);
     let slot = workspace.parent().unwrap_or(workspace);
     for arg in &args[1..] {
         cmd.arg(
