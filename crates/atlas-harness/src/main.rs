@@ -27,6 +27,8 @@ mod cost_plan;
 mod cpp;
 pub mod export;
 mod gate;
+#[cfg_attr(not(test), allow(dead_code))]
+mod init;
 mod ledger;
 mod macro_plan;
 mod measure;
@@ -42,6 +44,8 @@ mod status;
 pub mod test_runner;
 #[cfg_attr(not(test), allow(dead_code))] // as in context
 mod triage;
+#[cfg_attr(not(test), allow(dead_code))]
+mod usage;
 pub mod workspace;
 
 use anyhow::Context as _;
