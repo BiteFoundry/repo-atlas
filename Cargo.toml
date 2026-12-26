@@ -60,7 +60,7 @@ debug = false
 [profile.release]
 codegen-units = 1
 lto = "thin"
-strip = true
+strip = "debuginfo"
 
 # The viewer's WebAssembly engine (scripts/build-viewer.sh): small rather than fast, except the
 # crates that reading the data and the first comparison spend their time in.

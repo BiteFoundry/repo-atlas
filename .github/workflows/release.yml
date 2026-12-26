@@ -88,10 +88,44 @@ jobs:
           key: ${{ matrix.target }}${{ matrix.zigbuild && '-glibc228' || '' }}
       - name: Build release binaries (Linux GLIBC 2.28 via cargo-zigbuild)
         if: matrix.zigbuild
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: "false" # zig cc 0.13.0 turns --strip-debug into a full strip
         run: cargo zigbuild --release --locked --target "${TARGET}.2.28" -p atlas-cli --bin repo-atlas -p atlas-harness --bin atlas-harness
       - name: Build release binaries
         if: '!matrix.zigbuild'
         run: cargo build --release --locked --target "$TARGET" -p atlas-cli --bin repo-atlas -p atlas-harness --bin atlas-harness
+      - name: Strip DWARF, keep function symbols (Linux)
+        if: matrix.zigbuild
+        run: |
+          SYSROOT="$(rustc --print sysroot)"
+          OBJCOPY="$SYSROOT/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-objcopy"
+          for bin in "target/$TARGET/release/repo-atlas" "target/$TARGET/release/atlas-harness"; do
+            if [ -x "$OBJCOPY" ]; then
+              # its RUNPATH does not reach the toolchain's libLLVM
+              LD_LIBRARY_PATH="$SYSROOT/lib" "$OBJCOPY" --strip-debug "$bin"
+            else
+              zig objcopy --strip-debug "$bin" "$bin.stripped"
+              mv "$bin.stripped" "$bin"
+            fi
+            sections=$(readelf -SW "$bin")
+            if ! grep -qF ' .symtab ' <<<"$sections" || grep -qF ' .debug_info ' <<<"$sections"; then
+              echo "::error::$bin must have .symtab and no .debug_info"
+              exit 1
+            fi
+            if ! readelf -sW "$bin" | awk '$4 == "FUNC" && $7 != "UND" && $8 ~ /repo_atlas|atlas_/ { n++ } END { exit !n }'; then
+              echo "::error::$bin has no repo-atlas function symbols"
+              exit 1
+            fi
+          done
+      - name: Verify function symbols (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          for bin in "target/$TARGET/release/repo-atlas" "target/$TARGET/release/atlas-harness"; do
+            if ! nm "$bin" | awk '$2 ~ /^[Tt]$/ && $3 ~ /repo_atlas|atlas_/ { n++ } END { exit !n }'; then
+              echo "::error::$bin has no repo-atlas function symbols"
+              exit 1
+            fi
+          done
       - name: Verify Linux GLIBC <= 2.28 compatibility
         if: matrix.zigbuild
         run: |
@@ -161,13 +195,20 @@ jobs:
           cp "target/$TARGET/release/repo-atlas$EXE" "target/$TARGET/release/atlas-harness$EXE" LICENSE THIRD-PARTY-NOTICES.md README.md "$name/"
           if [ "${{ matrix.ext }}" = zip ]; then
             7z a "$name.zip" "$name"
+            mkdir "$name-symbols"
+            for pdb in repo_atlas.pdb atlas_harness.pdb; do
+              test -s "target/$TARGET/release/$pdb"
+              cp "target/$TARGET/release/$pdb" "$name-symbols/"
+            done
+            7z a "$name-symbols.zip" "$name-symbols"
           else
             tar -czf "$name.tar.gz" "$name"
           fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: repo-atlas-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.ext }}
+          # on Windows also the -symbols.zip
+          path: repo-atlas-${{ env.TAG }}-${{ matrix.target }}*.${{ matrix.ext }}
           if-no-files-found: error
 
   publish:

@@ -306,7 +306,7 @@ cargo build --release --manifest-path desktop/Cargo.toml
 
 CI는 `.github/workflows/ci.yml`(PR과 `main` 푸시): Linux에서 `check.sh`, 라이선스 고지 확인, `scripts/eval_ab.test.py`. Windows에서 `cargo test --workspace`. macOS(`macos-15`)에서 `repo-atlas`와 `atlas-harness`의 릴리스 빌드. Linux에서 `check-desktop.sh`.
 
-릴리스는 `.github/workflows/release.yml`: `vX.Y.Z` 태그를 푸시하면 `repo-atlas`와 `atlas-harness`를 담은 6개 플랫폼 아카이브(`x86_64`/`aarch64-unknown-linux-gnu`, `x86_64`/`aarch64-pc-windows-msvc`, `aarch64`/`x86_64-apple-darwin`)를 GitHub Release와 npm(`@bitefoundry/repo-atlas`)에 올림. Linux 실행 파일은 `cargo-zigbuild`로 glibc 2.28을 타깃해 AlmaLinux 8 / RHEL 8 이상에서 돎(`scripts/verify-glibc.mjs` 및 `almalinux:8` 컨테이너 스모크 검증 포함). 손으로 돌리면(`workflow_dispatch`) 게시 없이 빌드·검증만 함.
+릴리스는 `.github/workflows/release.yml`: `vX.Y.Z` 태그를 푸시하면 `repo-atlas`와 `atlas-harness`를 담은 6개 플랫폼 아카이브(`x86_64`/`aarch64-unknown-linux-gnu`, `x86_64`/`aarch64-pc-windows-msvc`, `aarch64`/`x86_64-apple-darwin`)를 GitHub Release와 npm(`@bitefoundry/repo-atlas`)에 올림. Linux 실행 파일은 `cargo-zigbuild`로 glibc 2.28을 타깃해 AlmaLinux 8 / RHEL 8 이상에서 돎(`scripts/verify-glibc.mjs` 및 `almalinux:8` 컨테이너 스모크 검증 포함). Linux와 macOS 실행 파일은 DWARF만 떼고 함수 심볼 표(Linux는 `.symtab`)를 남겨 프로파일러가 함수 이름을 보여 주며, Windows의 PDB는 GitHub Release에 `repo-atlas-<태그>-<타깃>-symbols.zip`으로 따로 올림. 손으로 돌리면(`workflow_dispatch`) 게시 없이 빌드·검증만 함.
 
 ## 라이선스 고지
 
@@ -343,6 +343,8 @@ python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.js
 ```
 
 - 재는 것: 데이터 크기(바이트, 함수와 엣지 수, `refs`가 차지하는 비율, `noCode`), 서버 시작 시간(실행부터 `initialize`와 `tools/list`의 답까지)과 서버 프로세스의 상주 메모리(Linux `/proc`, Windows `GetProcessMemoryInfo`, 그 밖에는 없음), 서버가 `tools/list`로 알려 주는 모든 도구의 지연 시간(첫 호출 `coldMs`, 그 뒤 `p50Ms`, `p95Ms`). 도구가 9개인 예전 실행 파일에서도 됨
+- 서버가 읽은 바이트(Linux `/proc/<pid>/io`, 그 밖에는 `null`): 시작할 때 `startupReadBytes`, 도구마다 첫 호출 뒤의 호출당 `readBytesPerCall`. `validateMs`는 같은 데이터에 `repo-atlas validate`를 돌린 시간
+- 게이트(걸리면 종료 코드 1): `--gate-io`는 `readBytesPerCall`이 0보다 큰 도구가 있을 때(`--report`를 주면 `atlas_coverage`는 뺌), `--gate-startup-io`는 `startupReadBytes`가 데이터 크기의 2.5배를 넘을 때(`build`가 쓴 JSON에만 씀), `--gate-latency`는 `atlas_search`, `atlas_trace`, `atlas_symbol`, `atlas_refs`의 p95가 10ms를 넘거나 서버 시작이 `validateMs`의 1.5배를 넘을 때(큰 데이터와 릴리스 빌드용)
 - `--report`(C/C++ `build --report`)를 주면 단계별 시간, 번역 단위당 파싱 시간(`msPerTu`), 빌드의 최대 메모리도 적음
 - 한 줄 요약과 JSON을 냄. `--out`이 없으면 JSON은 stdout, 요약은 stderr. Python 3 표준 라이브러리만 씀. 종료 코드 2는 서버를 못 띄웠거나 답이 끊긴 것
 
