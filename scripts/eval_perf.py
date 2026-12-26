@@ -238,6 +238,11 @@ def run(args, cache):
         end_rss, peak = process_rss(mcp.proc)
     finally:
         mcp.close()
+    if sys.platform.startswith("linux"):
+        if args.gate_startup_io and startup_read is None:
+            raise McpError("cannot read /proc/<pid>/io for --gate-startup-io")
+        if args.gate_io and any(t["readBytesTotal"] is None for t in latency.values()):
+            raise McpError("cannot read /proc/<pid>/io for --gate-io")
     report["mcp"] = {
         "startupMs": round(startup, 3), "validateMs": validate, "startupReadBytes": startup_read,
         "tools": tools, "toolCount": len(tools),
