@@ -343,10 +343,10 @@ python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.js
 ```
 
 - 재는 것: 데이터 크기(바이트, 함수와 엣지 수, `refs`가 차지하는 비율, `noCode`), 서버 시작 시간(실행부터 `initialize`와 `tools/list`의 답까지)과 서버 프로세스의 상주 메모리(Linux `/proc`, Windows `GetProcessMemoryInfo`, 그 밖에는 없음), 서버가 `tools/list`로 알려 주는 모든 도구의 지연 시간(첫 호출 `coldMs`, 그 뒤 `p50Ms`, `p95Ms`). 도구가 9개인 예전 실행 파일에서도 됨
-- 서버가 읽은 바이트(Linux `/proc/<pid>/io`, 그 밖에는 `null`): 시작할 때 `startupReadBytes`, 도구마다 첫 호출 뒤의 호출당 `readBytesPerCall`. `validateMs`는 같은 데이터에 `repo-atlas validate`를 돌린 시간
-- 게이트(걸리면 종료 코드 1): `--gate-io`는 `readBytesPerCall`이 0보다 큰 도구가 있을 때(`--report`를 주면 `atlas_coverage`는 뺌), `--gate-startup-io`는 `startupReadBytes`가 데이터 크기의 2.5배를 넘을 때(`build`가 쓴 JSON에만 씀), `--gate-latency`는 `atlas_search`, `atlas_trace`, `atlas_symbol`, `atlas_refs`의 p95가 10ms를 넘거나 서버 시작이 `validateMs`의 1.5배를 넘을 때(큰 데이터와 릴리스 빌드용)
+- 서버가 읽은 바이트(Linux `/proc/<pid>/io`, 그 밖에는 `null`): 시작할 때 `startupReadBytes`, 도구마다 첫 호출 뒤의 합계 `readBytesTotal`과 호출당 `readBytesPerCall`. `validateMs`는 같은 데이터에 `repo-atlas validate`를 돌린 시간
+- 게이트(걸리면 종료 코드 1): `--gate-io`는 `readBytesTotal`이 0보다 큰 도구가 있을 때(`--report`를 주면 `atlas_coverage`는 뺌), `--gate-startup-io`는 `startupReadBytes`가 데이터 크기의 2.5배를 넘을 때(`build`가 쓴 JSON에만 씀), `--gate-latency`는 `atlas_search`, `atlas_trace`, `atlas_symbol`, `atlas_refs`의 p95가 10ms를 넘거나 서버 시작이 `validateMs`의 1.5배를 넘을 때(큰 데이터와 릴리스 빌드용)
 - `--report`(C/C++ `build --report`)를 주면 단계별 시간, 번역 단위당 파싱 시간(`msPerTu`), 빌드의 최대 메모리도 적음
-- 한 줄 요약과 JSON을 냄. `--out`이 없으면 JSON은 stdout, 요약은 stderr. Python 3 표준 라이브러리만 씀. 종료 코드 2는 서버를 못 띄웠거나 답이 끊긴 것
+- 한 줄 요약과 JSON을 냄. `--out`이 없으면 JSON은 stdout, 요약은 stderr. Python 3 표준 라이브러리만 씀. 종료 코드 2는 서버를 못 띄웠거나 답이 끊겼거나 `validate`·Linux I/O 카운터 읽기가 실패한 것
 
 `scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌. `--features <a,b>`는 모든 `build`에 같은 feature 옵션을 넘기고 결과를 따로 씀(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/archive/RESULT-rust-10.md`의 10-3(uv)과 `docs/archive/RESULT-rust-11.md`의 11-3(qdrant)
 
