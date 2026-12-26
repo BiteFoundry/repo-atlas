@@ -1,7 +1,7 @@
 //! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot, or over several named
 //! ones (`--data NAME=PATH`, picked per call by `snapshot`; the first is the default) (`atlas_search`,
 //! `atlas_trace`, `atlas_path`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`,
-//! `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, `atlas_smells`) with hot reload by mtime, length and content, an optional
+//! `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, `atlas_smells`) with mtime+len hot reload, an optional
 //! personal-workspace delta (`--delta`) applied over it in memory, and optional coverage (`--coverage`) and metrics
 //! (`--metrics`) sidecars, read again whenever their files change, and with `--repo` each answered
 //! function's file checked against the hash the atlas recorded for it.
@@ -16,7 +16,7 @@ use atlas_engine::{
     RefsIndex, StaticMetricsIndex, View, apply_delta,
 };
 use atlas_model::Atlas;
-use atlas_model::binary::{ReadSections, content_hash};
+use atlas_model::binary::ReadSections;
 use serde_json::json;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -211,24 +211,14 @@ fn repo_root(dir: &Path) -> anyhow::Result<PathBuf> {
 pub(crate) struct FileStamp {
     modified: Option<SystemTime>,
     len: u64,
-    /// of the content: a file can be replaced by one as long and as old. None for a pipe, which can
-    /// be read only once.
-    sha256: Option<[u8; 32]>,
 }
 
 pub(crate) fn file_stamp(path: &Path) -> anyhow::Result<FileStamp> {
-    let unread = || format!("{} 상태 확인 실패", path.display());
-    let mut meta = std::fs::metadata(path).with_context(unread)?;
-    let mut sha256 = None;
-    if meta.is_file() {
-        let mut file = std::fs::File::open(path).with_context(unread)?;
-        meta = file.metadata().with_context(unread)?;
-        sha256 = Some(content_hash(&mut file).with_context(unread)?.0);
-    }
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("{} 상태 확인 실패", path.display()))?;
     Ok(FileStamp {
         modified: meta.modified().ok(),
         len: meta.len(),
-        sha256,
     })
 }
 
@@ -257,11 +247,11 @@ struct Delta {
 
 fn load_initial(path: &Path) -> Result<(Atlas, FileStamp), Failure> {
     let stamp = file_stamp(path)?;
-    Ok((crate::read_checked(path)?, stamp))
+    Ok((crate::read_checked_with_cache(path, false)?, stamp))
 }
 
 fn load_reload(path: &Path) -> anyhow::Result<Atlas> {
-    crate::load_validated_result(path, ReadSections::ALL, true)?
+    crate::load_validated_result(path, ReadSections::ALL, false)?
         .map_err(|report| crate::data_error(&report))
 }
 
@@ -314,8 +304,9 @@ struct Reload {
 }
 
 /// None while neither file changed since `loaded`. An error leaves `loaded` as it is.
-/// When `force` is true (after a prior reload error), re-reads even if the stamp is the one from
-/// before the error.
+/// When `force` is true (after a prior reload error), re-reads even if `(mtime, len)` matches the
+/// pre-error stamp, so a same-size replacement within the same coarse mtime tick or with its mtime
+/// restored is not missed.
 fn reload(
     path: &Path,
     delta_path: Option<&Path>,
@@ -482,17 +473,30 @@ pub(crate) fn run(
 #[cfg(test)]
 mod reload_tests {
     use super::*;
+    use std::time::Duration;
 
-    /// Writes `text` at `path` with the time the file there has.
-    fn replace(path: &Path, text: &str) {
-        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    fn replace_with_mtime(path: &Path, text: &str, modified: SystemTime) {
         std::fs::write(path, text).unwrap();
         let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_modified(modified).unwrap();
     }
 
+    fn modified(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// Writes `text` at `path` with the time the file there has.
+    fn replace(path: &Path, text: &str) {
+        replace_with_mtime(path, text, modified(path));
+    }
+
+    /// Writes `text` at `path` with a time one second after that of the file there.
+    fn rewrite(path: &Path, text: &str) {
+        replace_with_mtime(path, text, modified(path) + Duration::from_secs(1));
+    }
+
     #[test]
-    fn a_file_as_long_and_as_old_is_read_again() {
+    fn a_rewritten_file_is_read_again_and_one_as_long_and_as_old_is_not_opened() {
         let dir = std::env::temp_dir().join(format!("atlas-reload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (path, delta) = (dir.join("a.json"), dir.join("delta.json"));
@@ -517,20 +521,26 @@ mod reload_tests {
         let name = format!("\"name\":\"{}\"", atlas.repo.name);
         let renamed = name.to_uppercase().replace("NAME", "name");
         assert_ne!(name, renamed);
-        replace(&path, &text.replacen(&name, &renamed, 1));
+        let renamed = text.replacen(&name, &renamed, 1);
+        replace(&path, &renamed);
+        assert!(run(&loaded, false).unwrap().is_none());
+        rewrite(&path, &renamed);
         let (base, stamp) = run(&loaded, false).unwrap().unwrap().base.unwrap();
         assert_eq!(base.repo.name, atlas.repo.name.to_uppercase());
         (loaded.base, loaded.stamp) = (base, stamp);
 
         // errors name the file and what is wrong, and leave what was loaded
-        replace(&path, &text.replacen("repo-atlas/1", "repo-atlas/9", 1));
+        rewrite(&path, &text.replacen("repo-atlas/1", "repo-atlas/9", 1));
         let err = format!("{:#}", run(&loaded, false).err().unwrap());
         assert!(
             err.contains("a.json") && err.contains("데이터 오류 "),
             "{err}"
         );
-        replace(&path, &text.replacen(&name, &renamed, 1));
-        assert!(run(&loaded, true).unwrap().unwrap().base.is_some());
+        // good again under the stamp from before the error: only `force` reads it
+        replace_with_mtime(&path, &renamed, loaded.stamp.modified.unwrap());
+        assert!(run(&loaded, false).unwrap().is_none());
+        let (base, stamp) = run(&loaded, true).unwrap().unwrap().base.unwrap();
+        (loaded.base, loaded.stamp) = (base, stamp);
 
         // the delta alone: over the base that is loaded
         let functions = loaded.base.base.functions.len();
@@ -541,11 +551,11 @@ mod reload_tests {
         assert!(next.base.is_none());
         assert_eq!(next.delta.overlay.as_ref().unwrap()["label"], "one");
         loaded.delta = next.delta;
-        replace(&delta, &given.to_string().replace("one", "two"));
+        rewrite(&delta, &given.to_string().replace("one", "two"));
         let next = run(&loaded, false).unwrap().unwrap();
         assert_eq!(next.delta.overlay.unwrap()["label"], "two");
 
-        std::fs::remove_file(atlas_model::binary::cache_path(&path).unwrap()).unwrap();
+        assert!(!atlas_model::binary::cache_path(&path).unwrap().exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

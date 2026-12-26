@@ -1,5 +1,7 @@
 //! Black-box stdio JSON-RPC tests of `repo-atlas mcp` (acceptance gates 1-4): the binary
 //! runs as a child process and every request and answer goes through its pipes, one JSON per line.
+use atlas_engine::compute_delta;
+use atlas_model::Atlas;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -68,15 +70,24 @@ struct Server {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// bytes written to the child's stdin
+    sent: u64,
 }
 
 impl Server {
     fn start(atlas: &Path, report: Option<&Path>) -> Self {
+        Self::start_with(atlas, |cmd| {
+            if let Some(r) = report {
+                cmd.arg("--report").arg(r);
+            }
+        })
+    }
+
+    /// `setup` adds options and environment variables to `repo-atlas mcp <atlas>`.
+    fn start_with(atlas: &Path, setup: impl FnOnce(&mut Command)) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
         cmd.arg("mcp").arg(atlas);
-        if let Some(r) = report {
-            cmd.arg("--report").arg(r);
-        }
+        setup(&mut cmd);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
@@ -85,6 +96,7 @@ impl Server {
             child,
             stdin,
             stdout,
+            sent: 0,
         }
     }
 
@@ -98,8 +110,17 @@ impl Server {
 
     /// One frame: `line` and a newline (pass a trailing `\r` for CRLF).
     fn send(&mut self, line: &str) {
-        writeln!(self.stdin, "{line}").unwrap();
+        let frame = format!("{line}\n");
+        self.stdin.write_all(frame.as_bytes()).unwrap();
         self.stdin.flush().unwrap();
+        self.sent += frame.len() as u64;
+    }
+
+    /// All bytes the child has read so far, files and stdin (Linux).
+    fn rchar(&self) -> u64 {
+        let io = std::fs::read_to_string(format!("/proc/{}/io", self.child.id())).unwrap();
+        let rchar = io.lines().find_map(|l| l.strip_prefix("rchar: "));
+        rchar.unwrap().parse().unwrap()
     }
 
     fn recv(&mut self) -> Value {
@@ -610,4 +631,65 @@ fn gate5_symbol_graph_diff_and_direct_only() {
     );
     assert!(near["inbound"].get("completeness").is_none(), "{near}");
     s.finish();
+}
+
+#[test]
+fn unchanged_files_are_not_read_again() {
+    let dir = tmp("unchanged");
+    let _ = std::fs::remove_dir_all(&dir); // of a failed run
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let [path, coverage, metrics, delta] =
+        ["atlas", "coverage", "metrics", "delta"].map(|n| dir.join(format!("{n}.json")));
+    std::fs::copy(fixture("synth-small/atlas-data.json"), &path).unwrap();
+    let atlas = Atlas::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    write_json(
+        &coverage,
+        &json!({"schema": "repo-atlas-coverage/1", "symbols": ["f0"],
+                "tests": [{"id": "t0", "symbolIndices": [0]}]}),
+    );
+    write_json(
+        &metrics,
+        &json!({"schema": "repo-atlas-metrics/1", "profile": {"f0": {"selfPct": 5.0}}}),
+    );
+    write_json(&delta, &json!(compute_delta(&atlas, &atlas, None)));
+
+    let mut s = Server::start_with(&path, |cmd| {
+        cmd.arg("--coverage").arg(&coverage);
+        cmd.arg("--metrics").arg(&metrics);
+        cmd.arg("--delta").arg(&delta);
+        cmd.env("XDG_CACHE_HOME", &cache);
+    });
+    s.request(json!(0), "initialize", init_params("2025-03-26"));
+    s.send(INITIALIZED);
+    s.request(json!(1), "tools/list", json!({}));
+    let linux = cfg!(target_os = "linux");
+    if linux {
+        let (read, len) = (s.rchar(), std::fs::metadata(&path).unwrap().len());
+        assert!(read < 3 * len, "{read} bytes read to load {len}");
+    }
+
+    let round = |s: &mut Server| {
+        let found = s.tool(2, "atlas_search", json!({"query": "f0"}));
+        assert_eq!(found["snapshot"]["overlay"]["applied"], true, "{found}");
+        s.tool(3, "atlas_trace", json!({"target": "f0"}));
+        s.tool(4, "atlas_tests_for", json!({"target": "f0"}));
+        s.tool(5, "atlas_hotspots", json!({}));
+        for offset in [0, 1] {
+            let args = json!({"basePath": path, "offset": offset});
+            s.tool(6, "atlas_graph_diff", args);
+        }
+    };
+    round(&mut s);
+    let before = linux.then(|| (s.rchar(), s.sent));
+    for _ in 0..30 {
+        round(&mut s);
+    }
+    if let Some((rchar, sent)) = before {
+        assert_eq!(s.rchar() - rchar, s.sent - sent, "bytes read, bytes sent");
+    }
+    s.finish();
+    // no `.abin`, nor a folder for one
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
 }
