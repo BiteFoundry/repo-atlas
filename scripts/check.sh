@@ -77,5 +77,7 @@ time (
     END { if (!found) exit 1 }
   ' "$oracle/build.log"
   node scripts/oracle.mjs "$root" "$oracle/atlas.json"
+  python3 -B "$root/scripts/eval_perf.py" --exe "$root/target/debug/repo-atlas" \
+    --atlas "$oracle/atlas.json" --iters 30 --gate-io --gate-startup-io --out "$oracle/perf.json"
 )
 echo "check: PASS"

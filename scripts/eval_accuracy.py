@@ -45,14 +45,16 @@ class McpError(Exception):
 class Mcp:
     """`repo-atlas mcp` over stdio: one JSON-RPC message per line each way."""
 
-    def __init__(self, command, client="eval_accuracy"):
+    def __init__(self, command, client="eval_accuracy", env=None):
         # str(Path): Windows does not start a relative path written with "/"
         command = [str(Path(command[0])), *command[1:]]
         try:
             self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         text=True, encoding="utf-8")
+                                         text=True, encoding="utf-8", env=env)
         except OSError as e:
             raise McpError(f"cannot start {command[0]}: {e}") from e
+        self.proc.stdin.reconfigure(newline="\n")  # no "\r\n" on Windows: sent_bytes is what the server reads
+        self.sent_bytes = 0
         self.next_id = 0
         self.latencies = []  # (tool, ms) for every tools/call
         self.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
@@ -60,7 +62,9 @@ class Mcp:
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def send(self, message):
-        self.proc.stdin.write(json.dumps(message) + "\n")
+        line = json.dumps(message) + "\n"
+        self.sent_bytes += len(line.encode("utf-8"))
+        self.proc.stdin.write(line)
         self.proc.stdin.flush()
 
     def request(self, method, params):

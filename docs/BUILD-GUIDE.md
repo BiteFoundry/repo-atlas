@@ -314,7 +314,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
     - 분산 부분 병합(`SG01`): `--shard K/N --shard-by block --shard-gather-out <파일>`로 샤드별 부분 `Gather`를 기록한 뒤, 마지막에 `--merge-shards <파일|폴더>…`로 검증·순차 병합해 단일 빌드와 바이트 단위로 같은 `atlas-data.json`과 `--diagnostics-out`을 만듦(문맥·인덱스 오류는 즉시 거부, 헤더·캐시가 바뀐 stale 구간만 자동 재수집)
     - 사전 추정(`--estimate`): 파싱과 출력 파일 예약 없이 번역 단위 수·휴리스틱 비용·(프로파일이 있으면) 예상 파싱 시간·(기존 `--cache-dir`와 `libclang`이 있으면) 캐시 메타데이터 적중 건수를 추정함(`--report` JSON, `--cost-profile-out` 출력 지원)
     - PCH 실효성 통계: 일반 빌드·`--shard`·`--pch-warm` 보고서에 `pch`(`PchStats`: 종류별 재사용/컴파일/실패/시간/크기, 소비 TU 수, 폴백 사유, 비효율 그룹 플래그)가 기록됨
-    - 바이너리 캐시(`ABIN` v1): `--bin-cache`로 빌드 직후 사용자 캐시 폴더(`$XDG_CACHE_HOME/repo-atlas/atlas-bin` / `%LOCALAPPDATA%\repo-atlas\atlas-bin`)에 무손실 섹션 시크 바이너리 캐시를 즉시 생성할 수 있고(`--no-bin-cache`로 비활성), 읽기 명령(`mcp`, `triage`, `gate`, `cdb slice`, `diff-data`, `update`)은 원본 SHA-256 일치 시 자동으로 `ABIN` 캐시를 재사용함
+    - 바이너리 캐시(`ABIN` v1): `--bin-cache`로 빌드 직후 사용자 캐시 폴더(`$XDG_CACHE_HOME/repo-atlas/atlas-bin` / `%LOCALAPPDATA%\repo-atlas\atlas-bin`)에 무손실 섹션 시크 바이너리 캐시를 즉시 생성할 수 있고(`--no-bin-cache`로 비활성), 읽기 명령(`triage`, `gate`, `cdb slice`, `update`)은 원본 SHA-256 일치 시 자동으로 `ABIN` 캐시를 재사용함. `mcp`와 `diff-data`는 캐시 없이 JSON을 바로 읽음(`.abin` 파일을 직접 주는 것은 됨)
     - `#include` 누락·파싱 실패 번역 단위는 `--cache-errors`가 없으면 캐시에 저장되지 않아 최종 빌드에서 다시 파싱됨
   - **다른 절대 경로 워크스페이스 간 캐시 공유**: 캐시는 체크아웃 루트(`\u0001R`)와 도구가 직접 CMake configure한 빌드 폴더(`\u0001B`)만 자리표시로 치환함. 기존 외부 `compile_commands.json`을 읽을 때는 `cmake_build`가 없으므로 DB 안의 옛 경로는 `--path-map`으로 접근 가능한 경로에 맞추고, `--include-root`와 `--clang-resource-dir`은 `--path-map`과 별도로 키에 직접 들어가므로 작업 공간마다 같은 경로를 써야 캐시가 맞음. 또한 캐시 적중에는 캐시 형식과 `EXTRACT_VERSION`, `libclang` 버전, 유효 인자, 소스와 의존 파일 내용이 모두 일치해야 함. 실행 파일은 같은 것이 아니어도 됨(v0.8.0)
   - **스파스 뷰(일부 디렉터리만 쓰기 가능, 나머지는 심볼릭링크 베이스라인)**: 기본 `--symlinks resolve`는 링크가 저장소 밖 베이스라인으로 풀려 스코프 외로 제외되므로 **`--symlinks keep`**을 사용함(`keep`에서도 캐시가 링크 대상 파일의 실제 내용 해시를 검사하므로 대상이 바뀌면 안전하게 무효화됨). 저장소 안에 링크되지 않은 외부 공용 트리는 `--include-root label=/path`로 함께 색인하고(결과 경로 `@label/…`), 헤더 탐색용 `-I`는 컴파일 명령에 포함해야 함
@@ -633,3 +633,37 @@ CARGO_TARGET_DIR=~/atlas-oracle-target node scripts/oracle.mjs ~/work/project ~/
 - 호출자와 피호출자가 같은 방향의 엣지가 있으면 종류와 관계없이 한 쌍을 찾은 것으로 센다. 누락은 두 함수 ID와 소스 위치를 보인다. 종료 코드는 0 새 누락 없음, 1 새 누락 있음, 2 입력이나 컴파일 오류.
 - `--known-missing <파일>`에 `caller`, `callee`, `reason`을 가진 JSON 배열을 주면 그 쌍은 알려진 누락으로 표시한다. `caller`와 `callee`는 지도 함수 ID다.
 - `scripts/check.sh`는 검사 중인 트리의 `repo-atlas`를 빌드해 자기 지도를 만들고 `target/check/oracle/`에서 대조한다. dyn 호출 후보, 함수 값, 추론 엣지의 정밀도는 비교 범위 밖이다.
+
+### 7.9 repo-atlas로 자기 성능 회귀 찾기
+
+앞 릴리스보다 `mcp`가 느려졌거나 7.8의 검사 뒤에 도는 `scripts/eval_perf.py` 게이트가 실패했을 때, 어느 함수가 원인인지 자기 지도로 좁힌다. Linux에서 돌린다.
+
+1. 좋은 태그와 의심되는 체크아웃에서 각각 지도를 만든다.
+
+   ```bash
+   repo-atlas build ~/work/good --out good.json
+   repo-atlas build ~/work/bad --out bad.json
+   ```
+
+2. 의심되는 실행 파일(`$BAD`, 심볼이 있는 릴리스 빌드)의 읽은 바이트를 재고, 도구를 되풀이해 부르는 동안 서버를 프로파일한다. `pgrep`은 `eval_perf.py`가 `validate`를 마치고 서버를 띄운 뒤에 찾는다.
+
+   ```bash
+   python3 -B scripts/eval_perf.py --exe "$BAD" --atlas bad.json --iters 30 --gate-io --gate-startup-io --out perf.json
+   python3 -B scripts/eval_perf.py --exe "$BAD" --atlas bad.json --iters 2000 --out /dev/null &
+   until pid=$(pgrep -f 'repo-atlas mcp bad.json'); do sleep 0.1; done
+   perf record -g -p "$pid" -o mcp.data
+   perf script -i mcp.data > mcp.perf
+   ```
+
+3. 샘플을 지도의 함수에 맞춘다. 실행 파일의 크레이트 이름은 `repo_atlas`이고 지도의 크레이트 id는 `atlas_cli`라서 이름을 먼저 바꾼다. 한 함수 아래만 보려면 `mcp.perf`에 실제로 나오는(인라인되지 않은) 함수를 골라 `--root <함수>`를 더한다.
+
+   ```bash
+   sed -i 's/repo_atlas::/atlas_cli::/g' mcp.perf
+   repo-atlas ingest-profile bad.json --input mcp.perf --format perf-script --out metrics.json
+   ```
+
+4. `repo-atlas mcp bad.json --metrics metrics.json`을 에이전트에 붙여 `atlas_hotspots`로 뜨거운 함수를, `atlas_trace`로 그 함수를 부르는 경로를 본다. 두 지도의 호출 그래프 차이는 따로 견준다.
+
+   ```bash
+   repo-atlas diff-data good.json bad.json --format json
+   ```

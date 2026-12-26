@@ -726,7 +726,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 
 - 태그는 SemVer `vX.Y.Z`이고 workspace `Cargo.toml`의 `version`과 같게 둠. 데이터의 `snapshot.toolVersion`이 이 값
 - 올리는 자리: 선택 필드, 명령, 옵션, MCP 도구를 더하면 minor(1.0 전에는 `0.Y`가 minor 구실). 데이터나 답이 달라지지 않는 수정은 patch. `schema`를 `/2`로 올리거나 명령, 옵션, MCP 답의 필드를 없애면 major
-- 릴리스 전에 `./scripts/check.sh`, `node scripts/third-party-notices.mjs --check`, 그리고 성능이 걸린 변경이면 `python -B scripts/eval_perf.py`로 앞 릴리스와 견줌
+- 릴리스 전에 `./scripts/check.sh`, `node scripts/third-party-notices.mjs --check`, 그리고 성능이 걸린 변경이면 `python3 -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas <build로 만든 대형 atlas> --iters 30 --gate-io --gate-startup-io --gate-latency`가 통과하는지 보고 수치를 앞 릴리스와 견줌
 - 릴리스 노트에 적는 것: 더한 필드와 그 필드를 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판을 올렸는지(첫 빌드가 느려짐), 묶은 형식 판을 올렸는지
 
 **소유자와 이슈 접수 (초안)**
