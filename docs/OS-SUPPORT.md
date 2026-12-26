@@ -14,6 +14,8 @@ repo-atlas는 Linux(Ubuntu 24.04)와 Windows(x64, MSVC)에서 빌드하고 시�
 | 경로 | 그대로 | `\`, 드라이브 문자, 대소문자, `\\?\`, UNC 경로가 같은 상대 경로(`/`)가 되는 것을 단위 시험과 Windows 파일 시스템에서 확인 | Linux와 같음 |
 | 파싱 프로세스(`cpp-worker`) | 시험함 | 시험함 | 시험하지 않음. 표준 라이브러리의 프로세스 실행과 파이프만 씀 |
 
+프로파일링에 쓰는 함수 심볼은 Linux와 macOS에서는 릴리스 실행 파일 안에 있고(Linux는 `.symtab`, DWARF는 뺌), Windows에서는 GitHub Release의 `repo-atlas-<태그>-<타깃>-symbols.zip`에 든 PDB(`repo_atlas.pdb`, `atlas_harness.pdb`)에 있다.
+
 데이터의 파일 경로와 함수 id는 OS와 상관없이 저장소 폴더에서 본 상대 경로이고 `/`로 나눈다. 같은 저장소의 같은 커밋이면 Linux와 Windows의 데이터가 같아야 한다. 다만 C/C++는 표준 라이브러리 헤더가 OS마다 달라(glibc와 MSVC) 저장소 밖으로 가는 호출 수와 `#ifdef _WIN32` 아래 코드가 다를 수 있다.
 
 ## 2. Windows
