@@ -198,8 +198,13 @@ pub(crate) fn map_functions<T: Send>(
     of: impl Fn(&Function) -> T + Sync,
 ) -> Vec<T> {
     let all = |part: &[&Function]| -> Vec<T> { part.iter().map(|f| of(f)).collect() };
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    if functions.len() < 256 || threads == 1 {
+    if functions.len() < 256 {
+        return all(functions);
+    }
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let threads =
+        *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
+    if threads == 1 {
         return all(functions);
     }
     let all = &all;
