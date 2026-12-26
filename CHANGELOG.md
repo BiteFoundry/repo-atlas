@@ -2,6 +2,35 @@
 
 릴리스 노트에 적는 항목(더한 필드와 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판, 묶은 형식 판)은 `docs/DATA-SCHEMA.md` 20장의 기준을 따른다.
 
+## v0.12.1 (2026-12-26)
+
+`v0.7.0`(`162b263`)에서 유입된 MCP 서버의 질의당 전체 파일 SHA-256 읽기(429–519 MB atlas에서 질의당 2.2–2.9초)와 시작 지연(1.6초 → 6–13초) 회귀를 해소하고, `atlas_smells`의 Linux cgroup 반복 읽기를 제거하며, I/O·지연 회귀 방지 게이트(`scripts/eval_perf.py` + `scripts/check.sh`)와 릴리스 바이너리 함수 심볼(`.symtab` / Windows PDB `-symbols.zip`)을 추가한 패치 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
+
+### 호환성 및 마이그레이션 안내
+
+- **스키마**: `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1`, `ABIN` v1, `atlas-harness-progress/1`, `atlas-harness-status/1` **유지**
+- **MCP 파일 변경 감지 계약 (`docs/DATA-SCHEMA.md`와 일치 복원)**:
+  - `repo-atlas mcp`의 파일 변경 감지가 `v0.6.0`과 동일한 `mtime + len` 메타데이터 비교로 복원됐다(atlas 슬롯, `--delta`, `--coverage`, `--metrics`, 경로 기반 `atlas_graph_diff` 캐시 키 공통). 파일 크기와 수정 시각(`mtime`)이 모두 같은 상태로 인위 교체(`utimes`)된 파일은 다음 변경 또는 재시작 전까지 기존 메모리 상태를 유지한다.
+  - `repo-atlas mcp`는 `.json` 입력 로드·리로드 시 사용자 `ABIN` 캐시를 읽거나 쓰지 않고 단일 스트리밍 로더를 사용한다(명시적 `.abin` 입력은 기존대로 직접 로드 지원).
+- **파싱 캐시 (`EXTRACT_VERSION = 1`, `repo-atlas-cpp-cache/28` / `AC28` 유지)**: `v0.12.0`에서 생성한 `.r28` TU/PCH 캐시를 100% 재사용한다.
+- **묶은 형식(`packed`)**: 판 **4 유지**(`atlas-engine` `OnceLock` 및 `v0.12.1` 버전 동기화에 맞춰 `viewer/dist/atlas.wasm` 재빌드됨)
+- **번들 `libclang` 사이드카**: `@bitefoundry/repo-atlas-clang-*@0.3.0` (ABI v3) **유지**
+- **데스크톱 앱(`desktop/`)**: `desktop/Cargo.toml`·`desktop/tauri.conf.json` 버전을 **`0.12.1`**으로 동기화
+
+### 주요 변경 사항
+
+- **MCP 질의당 0바이트 읽기 & 시작 속도 복원 (`crates/atlas-cli/src/mcp/mod.rs`, `crates/atlas-cli/tests/mcp.rs`, `crates/atlas-engine/src/hotspots.rs`)**:
+  - `FileStamp`에서 `content_hash` SHA-256 계산을 제거해 미변경 파일에 대한 `tools/call`·사이드카·`atlas_graph_diff` 페이지네이션 파일 읽기를 **0바이트**로 복원
+  - `mcp::load_initial`/`load_reload`가 `.json` 입력에서 `use_bin_cache = false`로 직독하도록 변경해 불필요한 SHA-256 2~3회 및 동기 `.abin` 직렬화를 제거(정규 `build` JSON 시작 읽기 `5.00×`/`2.24×` → `2.00×`, `v0.6.0` 수준 복원)
+  - `atlas_engine::hotspots::map_functions`가 `std::thread::available_parallelism()`을 `OnceLock`으로 1회 캐싱하도록 수정해 Linux cgroup v2에서 `atlas_smells` 반복 호출 시 발생하던 매 호출 81B `/proc/self/cgroup`·`cpu.max` 읽기를 제거
+  - `reload_tests`에서 `force` 오류 복구(마지막 정상 mtime 복원) 및 `.abin` 미생성을 검증하고, `tests/mcp.rs`에 Linux `/proc/<pid>/io` `rchar` 0바이트 읽기·`.abin` 미생성 통합 테스트(`unchanged_files_are_not_read_again`) 추가
+- **I/O·지연 회귀 방지 게이트 & 자가 도그푸딩 레시피 (`scripts/eval_perf.py`, `scripts/eval_accuracy.py`, `scripts/check.sh`, `docs/DATA-SCHEMA.md`, `docs/BUILD-GUIDE.md`)**:
+  - `scripts/eval_perf.py`에 Linux `/proc/<pid>/io` 기반 `mcp.startupReadBytes`, `mcp.validateMs`, 도구별 워밍업 이후 `readBytesTotal`/`readBytesPerCall` 계측과 `--gate-io`(`--report` 지정 시 의도된 `atlas_coverage` 재읽기 제외), `--gate-startup-io`(`<= 2.5×`, 정규 `build` JSON용), `--gate-latency`(`LOOKUP_TOOLS` p95 `<= 10 ms` 및 `startupMs <= 1.5× validateMs`) 추가(Linux I/O 카운터 읽기 실패 시 exit 2)
+  - `scripts/check.sh` oracle 단계에서 자체 atlas에 `--gate-io --gate-startup-io`를 자동 실행하도록 연결하고 `docs/BUILD-GUIDE.md` 7.9절에 `repo-atlas` 자체로 성능 회귀를 추적하는 도그푸드 절차를 문서화
+- **릴리스 바이너리 함수 심볼 제공 (`Cargo.toml`, `.github/workflows/release.yml`, `README.md`, `docs/OS-SUPPORT.md`)**:
+  - `[profile.release]`를 `strip = "debuginfo"`로 전환하고, Linux `zigbuild`는 `zig cc 0.13.0`의 전체 스트립을 우회해 `CARGO_PROFILE_RELEASE_STRIP=false` + `LD_LIBRARY_PATH="$SYSROOT/lib" rust-objcopy --strip-debug`(부재 시 2-인자 `zig objcopy`) 후 `readelf`로 `.symtab` 보존·`.debug_info` 부재·`FUNC` 심볼을 검증(macOS는 `nm` 검증)
+  - Windows x64/ARM64는 기존 MSVC PDB(`repo_atlas.pdb`, `atlas_harness.pdb`)를 `repo-atlas-v0.12.1-<target>-symbols.zip`으로 GitHub Release에만 첨부(npm 패키지 크기 무영향)
+
 ## v0.12.0 (2026-12-25)
 
 `atlas-harness` 실전 마찰 제거(준비 워크스페이스 `.git/` 전 깊이 격리), 에이전트 추론 강도·토큰 예산 제어(`--effort`, `rsi.max_tokens`, `--agent agy` 예산 거부, 예산 상향 `--resume`), 그리고 교차 라운드·재시도 학습 루프 고도화(diff-digest `edit` 메모리, train 오라클 불일치 복원, 빌드 실패 통계 기록, v2 `exhausted` 회피 및 토너먼트 전략 순환)를 통합한 마이너 릴리스. 신규 외부 크레이트 0개, `#![forbid(unsafe_code)]`, `atlas-wasm`의 `lz4_flex`/`postcard` 미포함, `atlas-harness`의 `atlas-cpp` 비의존 경계를 유지한다.
